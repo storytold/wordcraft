@@ -855,10 +855,27 @@ struct XmlScan {
     compat: Compat,
 }
 
+/// Per-part scan completion flags passed into [`PartFacts::new`].
+#[derive(Clone, Copy)]
+struct PartScanStatus {
+    syntax_complete: bool,
+    xml_parsed_complete: bool,
+    unexamined_content: bool,
+    skipped_alt_comment_ex: bool,
+    skipped_alt_comment_ids: bool,
+    note_role_known: bool,
+    references_complete: bool,
+    drawing_refs_complete: bool,
+}
+
 /// Per-part facts retain completeness beside each collection, rather than in a global pool.
 struct PartFacts {
     name: String,
     syntax: Completeness,
+    xml_parsed_complete: bool,
+    unexamined_content: bool,
+    skipped_alt_comment_ex: bool,
+    skipped_alt_comment_ids: bool,
     references: Observed<Vec<RefFact>>,
     drawing_refs_complete: bool,
     content: Observed<Vec<RelId>>,
@@ -869,14 +886,7 @@ struct PartFacts {
 }
 impl PartFacts {
     /// Create empty auxiliary observations with the exact source availability before distributing budgeted values.
-    fn new(
-        name: &str,
-        facts: scan::StoryFacts,
-        syntax_complete: bool,
-        note_role_known: bool,
-        references_complete: bool,
-        drawing_refs_complete: bool,
-    ) -> Self {
+    fn new(name: &str, facts: scan::StoryFacts, status: PartScanStatus) -> Self {
         observation_contract! {
             rules: "-";
             collections: "type.Observed*6,type.Vec*6";
@@ -886,17 +896,21 @@ impl PartFacts {
             package_loss: "independent";
         }
 
-        let syntax = if syntax_complete { Completeness::Complete } else { Completeness::Incomplete("XML source incomplete") };
-        let note_status = if note_role_known { syntax } else { Completeness::Incomplete("conflicting note role") };
+        let syntax = if status.syntax_complete { Completeness::Complete } else { Completeness::Incomplete("XML source incomplete") };
+        let note_status = if status.note_role_known { syntax } else { Completeness::Incomplete("conflicting note role") };
         Self {
             name: name.to_string(),
             syntax,
+            xml_parsed_complete: status.xml_parsed_complete,
+            unexamined_content: status.unexamined_content,
+            skipped_alt_comment_ex: status.skipped_alt_comment_ex,
+            skipped_alt_comment_ids: status.skipped_alt_comment_ids,
             facts,
             references: Observed::with_status(
                 Vec::new(),
-                if references_complete { Completeness::Complete } else { Completeness::Incomplete("relationship reference source or budget") },
+                if status.references_complete { Completeness::Complete } else { Completeness::Incomplete("relationship reference source or budget") },
             ),
-            drawing_refs_complete,
+            drawing_refs_complete: status.drawing_refs_complete,
             content: Observed::with_status(Vec::new(), syntax),
             exemptions: Observed::with_status(Vec::new(), syntax),
             listings: (Observed::with_status(Vec::new(), note_status), Observed::with_status(Vec::new(), note_status)),
@@ -1036,6 +1050,66 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
     !entry.content_unavailable && xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.syntax == Completeness::Complete)
 }
 
+/// Whether the part's XML source is available, well-formed, and finished within the main scan's
+/// event/depth budget so readable entries may still be extracted (even when unexamined content
+/// entities mark the extracted definition set incomplete).
+fn xml_source_readable(xml: &XmlScan, entry: &package::Entry) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.parts*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    !entry.content_unavailable && xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.xml_parsed_complete)
+}
+
+/// Whether the main XML scan observed an unexamined content entity reference in this part.
+fn xml_part_unexamined_content(xml: &XmlScan, entry: &package::Entry) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.parts*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unexamined entity replacement text; unresolvable DOCTYPE subset";
+        fallback: "mark extracted definition sets incomplete while retaining readable entries for directional checks";
+        package_loss: "independent";
+    }
+
+    xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.unexamined_content)
+}
+
+/// Whether the main XML scan skipped an `mc:AlternateContent` (or unresolved-namespace
+/// `AlternateContent`) subtree containing a possible `w15:commentEx` or unexamined content entity.
+fn xml_part_skipped_alt_ex(xml: &XmlScan, entry: &package::Entry) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.parts*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; skipped mc:AlternateContent subtree with possible commentEx or unexamined entity";
+        fallback: "mark extracted commentEx definition sets incomplete while retaining readable siblings for directional checks";
+        package_loss: "independent";
+    }
+
+    xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.skipped_alt_comment_ex)
+}
+
+/// Whether the main XML scan skipped an `mc:AlternateContent` (or unresolved-namespace
+/// `AlternateContent`) subtree containing a possible `w16cid:commentId` or unexamined content entity.
+fn xml_part_skipped_alt_ids(xml: &XmlScan, entry: &package::Entry) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.parts*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; skipped mc:AlternateContent subtree with possible commentId or unexamined entity";
+        fallback: "mark extracted commentsIds definition sets incomplete while retaining readable siblings for directional checks";
+        package_loss: "independent";
+    }
+
+    xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.skipped_alt_comment_ids)
+}
+
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
@@ -1153,7 +1227,20 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         let drawing_refs_complete = scanned.drawing_refs_complete && role.is_story() && !role.conflicting();
         parts.insert(
             PartId::new(&e.name),
-            PartFacts::new(&e.name, scanned.facts, scanned.syntax_complete, !role.conflicting(), references_complete, drawing_refs_complete),
+            PartFacts::new(
+                &e.name,
+                scanned.facts,
+                PartScanStatus {
+                    syntax_complete: scanned.syntax_complete,
+                    xml_parsed_complete: scanned.xml_parsed_complete,
+                    unexamined_content: scanned.unexamined_content,
+                    skipped_alt_comment_ex: scanned.skipped_alt_comment_ex,
+                    skipped_alt_comment_ids: scanned.skipped_alt_comment_ids,
+                    note_role_known: !role.conflicting(),
+                    references_complete,
+                    drawing_refs_complete,
+                },
+            ),
         );
         if scanned.content_part_capped {
             content_part_capped_any = true;
@@ -2936,7 +3023,7 @@ fn check_style_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             per_owner.push(None);
             continue;
         }
-        let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&["style"]);
+        let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&[(NS_W, "style")]);
         let parsed = entry.decoded.as_deref().map(|text| scan::parse_style_ids(text, cap, &mut guard));
         if !guard.exhausted() && guard.unresolved() {
             acc.note(format!("{} has a style definition whose namespace is not resolved; style-reference absence was not checked", entry.name));
@@ -3331,7 +3418,8 @@ fn process_numbering_part(pkg: &Package, xml: &XmlScan, name: &str, cap: usize, 
         acc.note(format!("{name} could not be read; list numbering references were not checked"));
         return None;
     };
-    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&["num", "abstractNum", "abstractNumId"]);
+    let mut guard =
+        scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&[(NS_W, "num"), (NS_W, "abstractNum"), (NS_W, "abstractNumId")]);
     let defs = scan::parse_numbering(text, cap, &mut guard);
     if !guard.exhausted() && guard.unresolved() {
         acc.note(format!("{name} has a numbering definition whose namespace is not resolved; list numbering absence was not checked"));
@@ -3570,7 +3658,13 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         let ex_para = ext.as_ref().and_then(|(_, e)| {
             Observed::with_status(
                 e.entries.iter().map(|(p, _)| p.clone()).collect::<HashSet<_>>(),
-                if e.capped { Completeness::Incomplete("commentEx budget") } else { Completeness::Complete },
+                if e.capped {
+                    Completeness::Incomplete("commentEx budget")
+                } else if e.unresolved {
+                    Completeness::Incomplete("commentEx unresolved namespace")
+                } else {
+                    Completeness::Complete
+                },
             )
             .into_complete_set()
         });
@@ -3633,13 +3727,13 @@ fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         rules: "COMMENTEX-LINK";
         collections: "parser.parse_comments_extended*1";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unresolved namespace or unreadable paraId key attribute; unreadable paraIdParent reference attribute; skipped mc:AlternateContent subtree (resolved MC or declared MC-possible unresolved namespace) with possible commentEx paraId key or unexamined entity; unexamined entity replacement text; unresolvable DOCTYPE subset";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set; unreadable paraIdParent withholds only that parent-reference edge while keeping the commentEx definition set usable";
         package_loss: "independent";
     }
 
     let name = &entry.name;
-    if !xml_source_complete(xml, entry) {
+    if !xml_source_readable(xml, entry) {
         acc.note(format!("{name} was not fully examined; commentEx definition absence was not checked"));
         acc.set_incomplete();
         return None;
@@ -3648,17 +3742,39 @@ fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         acc.note(format!("{name} could not be read; comment-threading links were not checked"));
         return None;
     };
-    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
+    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&[(NS_W15, "commentEx")]);
     let ext = scan::parse_comments_extended(text, cap, &mut guard);
     if guard.exhausted() {
         acc.note(format!("{name} exceeded the XML {} budget; comment-threading links were not checked", guard.budget()));
         acc.set_incomplete();
         return None;
     }
-    let Some(ext) = ext else {
+    let Some(mut ext) = ext else {
         acc.note(format!("{name} does not parse; comment-threading links were not checked"));
         return None;
     };
+    let identity_unresolved = guard.has_unresolved_identity() || ext.unresolved;
+    let unexamined_entity = guard.has_unexamined_entity() || xml_part_unexamined_content(xml, entry);
+    let skipped_alt = guard.has_skipped_alt() || xml_part_skipped_alt_ex(xml, entry);
+    if identity_unresolved {
+        acc.note(format!(
+            "{name} has a commentEx element whose namespace or identifier is not resolved; commentEx definition absence was not checked"
+        ));
+    }
+    if unexamined_entity {
+        acc.note(format!("{name} has an unexamined entity reference in content; commentEx definition absence was not checked"));
+    }
+    if skipped_alt {
+        acc.note(format!("{name} contains mc:AlternateContent whose definitions were skipped; commentEx definition absence was not checked"));
+    }
+    if identity_unresolved || unexamined_entity || skipped_alt {
+        acc.set_incomplete();
+        ext.unresolved = true;
+    }
+    if ext.parent_unresolved {
+        acc.note(format!("{name} has a commentEx element whose paraIdParent could not be read; that parent reference was not checked"));
+        acc.set_incomplete();
+    }
     if ext.capped {
         acc.note(format!(
             "{name} exceeded the {cap}-entry budget; later commentEx entries were not recorded and commentEx definition absence was not checked"
@@ -3675,19 +3791,19 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         rules: "COMMENTEX-LINK";
         collections: "parser.parse_comments_ids*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unresolved namespace or unreadable key attribute; skipped mc:AlternateContent subtree (resolved MC or declared MC-possible unresolved namespace) with possible commentId paraId key or unexamined entity; unexamined entity replacement text; unresolvable DOCTYPE subset";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
     let name = &entry.name;
-    if !xml_source_complete(xml, entry) {
+    if !xml_source_readable(xml, entry) {
         acc.note(format!("{name} was not fully examined; commentsIds definition absence was not checked"));
         acc.set_incomplete();
         return None;
     }
     let text = entry.decoded.as_deref()?;
-    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
+    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&[(NS_W16CID, "commentId")]);
     let parsed = scan::parse_comments_ids(text, cap, &mut guard);
     if guard.exhausted() {
         acc.note(format!("{name} exceeded the XML {} budget; comment-threading links were not checked", guard.budget()));
@@ -3695,13 +3811,30 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         return None;
     }
     let (ids, capped) = parsed?;
+    let identity_unresolved = guard.has_unresolved_identity();
+    let unexamined_entity = guard.has_unexamined_entity() || xml_part_unexamined_content(xml, entry);
+    let skipped_alt = guard.has_skipped_alt() || xml_part_skipped_alt_ids(xml, entry);
+    if identity_unresolved {
+        acc.note(format!(
+            "{name} has a commentId element whose namespace or identifier is not resolved; commentsIds definition absence was not checked"
+        ));
+    }
+    if unexamined_entity {
+        acc.note(format!("{name} has an unexamined entity reference in content; commentsIds definition absence was not checked"));
+    }
+    if skipped_alt {
+        acc.note(format!("{name} contains mc:AlternateContent whose definitions were skipped; commentsIds definition absence was not checked"));
+    }
+    if identity_unresolved || unexamined_entity || skipped_alt {
+        acc.set_incomplete();
+    }
     if capped {
         acc.note(format!(
             "{name} exceeded the {cap}-entry budget; later paraIds were not recorded and commentsIds definition absence was not checked"
         ));
         acc.set_incomplete();
     }
-    Some((entry.name.clone(), ids, !capped))
+    Some((entry.name.clone(), ids, !capped && !(identity_unresolved || unexamined_entity || skipped_alt)))
 }
 
 /// Report custom XML item-properties schema references missing from settings.xml as coverage.
@@ -3809,7 +3942,7 @@ fn check_custom_xml(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             per_owner.push(None);
             continue;
         };
-        let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&["attachedSchema"]);
+        let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&[(NS_W, "attachedSchema")]);
         let parsed = scan::parse_attached_schemas(text, cap, &mut guard);
         if parsed.is_some() && !guard.exhausted() && guard.unresolved() {
             acc.note(format!(
@@ -11656,5 +11789,2667 @@ mod round8_fallback_contributor_tests {
             let cell = resolve_doctype_cell(DOCTYPE_CELLS, Some(role), form).unwrap();
             assert!(cell.disposition() == DoctypeDisposition::MeasuredTolerated);
         }
+    }
+}
+
+#[cfg(test)]
+mod entity_spelling_8183_tests {
+    //! Regression tests for #8183: entity spelling must not manufacture absence findings
+    //! (`COMMENTEX-LINK`, `STRUCT-TC-NO-P`) for identical expanded content.
+    use super::*;
+    use std::io::{Cursor, Write};
+
+    const NS_W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    const NS_W14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
+    const NS_W15: &str = "http://schemas.microsoft.com/office/word/2012/wordml";
+    const NS_W16CID: &str = "http://schemas.microsoft.com/office/word/2016/wordml/cid";
+    const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const NS_REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+    fn zip_parts(entries: &[(&str, String)]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, body) in entries {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn doc_check(bytes: &[u8]) -> Report {
+        let mut acc = Acc::default();
+        let pkg = package::load(bytes, &mut acc).unwrap();
+        check_document(&pkg, &mut acc);
+        acc.finish()
+    }
+
+    fn commentex_package_with_comments(comments_xml: &str, comments_ext: &str, comments_ids: Option<&str>) -> Vec<u8> {
+        let mut overrides = format!(
+            concat!(
+                r#"<Override PartName="/word/document.xml" ContentType="{}"/>"#,
+                r#"<Override PartName="/word/comments.xml" ContentType="{}"/>"#,
+                r#"<Override PartName="/word/commentsExtended.xml" ContentType="{}"/>"#,
+            ),
+            package::MAIN_CONTENT_TYPE,
+            package::COMMENTS_CONTENT_TYPE,
+            package::COMMENTS_EXTENDED_CONTENT_TYPE,
+        );
+        let mut rel_entries = format!(
+            concat!(
+                r#"<Relationship Id="rC" Type="{}/comments" Target="comments.xml"/>"#,
+                r#"<Relationship Id="rCE" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="commentsExtended.xml"/>"#,
+            ),
+            NS_R,
+        );
+        let mut parts: Vec<(&str, String)> = vec![
+            (
+                "_rels/.rels",
+                format!(
+                    r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                ),
+            ),
+            ("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#)),
+            ("word/comments.xml", comments_xml.to_string()),
+            ("word/commentsExtended.xml", comments_ext.to_string()),
+        ];
+        if let Some(cids) = comments_ids {
+            overrides.push_str(&format!(r#"<Override PartName="/word/commentsIds.xml" ContentType="{}"/>"#, package::COMMENTS_IDS_CONTENT_TYPE));
+            rel_entries.push_str(
+                r#"<Relationship Id="rCID" Type="http://schemas.microsoft.com/office/2016/09/relationships/commentsIds" Target="commentsIds.xml"/>"#,
+            );
+            parts.push(("word/commentsIds.xml", cids.to_string()));
+        }
+        parts
+            .push(("word/_rels/document.xml.rels", format!(r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}">{rel_entries}</Relationships>"#)));
+        parts.push((
+            "[Content_Types].xml",
+            format!(
+                r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>{overrides}</Types>"#
+            ),
+        ));
+        zip_parts(&parts)
+    }
+
+    fn commentex_package(comments_ext: &str, comments_ids: Option<&str>) -> Vec<u8> {
+        let default_comments = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+        );
+        commentex_package_with_comments(&default_comments, comments_ext, comments_ids)
+    }
+
+    fn table_cell_package(doctype: &str, cell_body: &str) -> Vec<u8> {
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+        );
+        let pkg_rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        );
+        let doc = format!(
+            r#"<?xml version="1.0"?>{doctype}<w:document xmlns:w="{NS_W}"><w:body><w:tbl><w:tr><w:tc>{cell_body}</w:tc></w:tr></w:tbl><w:p/></w:body></w:document>"#
+        );
+        zip_parts(&[("[Content_Types].xml", ct), ("_rels/.rels", pkg_rels), ("word/document.xml", doc)])
+    }
+
+    #[test]
+    fn case1_commentex_literal_and_negative_controls() {
+        let literal_ext = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let literal_cids = format!(
+            r#"<?xml version="1.0"?><w16cid:commentsIds xmlns:w16cid="{NS_W16CID}"><w16cid:commentId w16cid:paraId="00000001" w16cid:durableId="00000001"/><w16cid:commentId w16cid:paraId="00000002" w16cid:durableId="00000002"/></w16cid:commentsIds>"#
+        );
+
+        let literal_report = doc_check(&commentex_package(&literal_ext, None));
+        assert_eq!(literal_report.verdict, Verdict::Pass, "{literal_report:?}");
+        assert!(literal_report.findings.is_empty(), "{literal_report:?}");
+
+        let literal_with_cids = doc_check(&commentex_package(&literal_ext, Some(&literal_cids)));
+        assert_eq!(literal_with_cids.verdict, Verdict::Pass, "{literal_with_cids:?}");
+        assert!(literal_with_cids.findings.is_empty(), "{literal_with_cids:?}");
+
+        // Negative control: genuinely dangling paraIdParent (literal spelling) produces COMMENTEX-LINK.
+        let dangling_ext = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000099"/></w15:commentsEx>"#
+        );
+        let dangling_report = doc_check(&commentex_package(&dangling_ext, None));
+        let links: Vec<_> = dangling_report.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(links.len(), 1, "{dangling_report:?}");
+        assert!(links[0].message.contains("paraIdParent 00000099"), "{dangling_report:?}");
+
+        // Negative control: unrelated unresolved element beside genuinely dangling paraIdParent still reports COMMENTEX-LINK.
+        let unrelated_ext = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY yr "2012">]><w15:commentsEx xmlns:w15="{NS_W15}"><q:vendor xmlns:q="http://schemas.microsoft.com/office/word/&yr;/wordml"/><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000099"/></w15:commentsEx>"#
+        );
+        let unrelated_report = doc_check(&commentex_package(&unrelated_ext, None));
+        assert!(
+            unrelated_report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent 00000099")),
+            "{unrelated_report:?}"
+        );
+    }
+
+    #[test]
+    fn case1_commentex_per_element_entity_namespace_withholds_link() {
+        let per_elem_ext = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY yr "2012">]><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx xmlns:w15="http://schemas.microsoft.com/office/word/&yr;/wordml" w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let bytes = commentex_package(&per_elem_ext, None);
+        let report = doc_check(&bytes);
+        assert!(
+            !report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+            "entity-spelled commentEx must not manufacture COMMENTEX-LINK: {report:?}"
+        );
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        let full = validate_bytes(&bytes);
+        assert!(!full.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{full:?}");
+    }
+
+    #[test]
+    fn case1_commentex_root_entity_namespace_withholds_link() {
+        let literal_cids = format!(
+            r#"<?xml version="1.0"?><w16cid:commentsIds xmlns:w16cid="{NS_W16CID}"><w16cid:commentId w16cid:paraId="00000001" w16cid:durableId="00000001"/><w16cid:commentId w16cid:paraId="00000002" w16cid:durableId="00000002"/></w16cid:commentsIds>"#
+        );
+        let root_ext = r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY yr "2012">]><w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/&yr;/wordml"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#;
+
+        let root_alone = doc_check(&commentex_package(root_ext, None));
+        assert!(!root_alone.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{root_alone:?}");
+        assert_eq!(root_alone.verdict, Verdict::Incomplete, "{root_alone:?}");
+
+        let root_with_cids = doc_check(&commentex_package(root_ext, Some(&literal_cids)));
+        assert!(
+            !root_with_cids.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+            "root-level entity-spelled commentsEx must not manufacture commentsIds COMMENTEX-LINK: {root_with_cids:?}"
+        );
+        assert_eq!(root_with_cids.verdict, Verdict::Incomplete, "{root_with_cids:?}");
+    }
+
+    #[test]
+    fn case1_comments_ids_entity_namespace_withholds_link() {
+        let literal_ext = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let per_elem_cids = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w16cid:commentsIds [<!ENTITY yr "2016">]><w16cid:commentsIds xmlns:w16cid="{NS_W16CID}"><w16cid:commentId xmlns:w16cid="http://schemas.microsoft.com/office/word/&yr;/wordml/cid" w16cid:paraId="00000001" w16cid:durableId="00000001"/><w16cid:commentId w16cid:paraId="00000002" w16cid:durableId="00000002"/></w16cid:commentsIds>"#
+        );
+        let report = doc_check(&commentex_package(&literal_ext, Some(&per_elem_cids)));
+        assert!(
+            !report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+            "entity-spelled commentId must not manufacture COMMENTEX-LINK: {report:?}"
+        );
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+    }
+
+    #[test]
+    fn case1_commentex_entity_para_id_attr_withholds_link() {
+        let entity_attr_ext = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY p1 "00000001">]><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="&p1;"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let report = doc_check(&commentex_package(&entity_attr_ext, None));
+        assert!(
+            !report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+            "entity-spelled w15:paraId must not manufacture COMMENTEX-LINK: {report:?}"
+        );
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+    }
+
+    #[test]
+    fn case2_cell_literal_and_empty_controls() {
+        // Control 1: literal <w:p/> passes cleanly.
+        let literal_pass = doc_check(&table_cell_package("", "<w:p/>"));
+        assert_eq!(literal_pass.verdict, Verdict::Pass, "{literal_pass:?}");
+        assert!(literal_pass.findings.is_empty(), "{literal_pass:?}");
+
+        // Control 2: genuinely empty cell fails with STRUCT-TC-NO-P.
+        let empty_cell = doc_check(&table_cell_package("", ""));
+        assert_eq!(empty_cell.verdict, Verdict::Fail, "{empty_cell:?}");
+        assert!(empty_cell.findings.iter().any(|f| f.rule == "STRUCT-TC-NO-P"), "{empty_cell:?}");
+
+        // Control 3: plain-text entity (no markup or nested refs -> Ok by scan_general_ref)
+        // cannot deliver a block element, so STRUCT-TC-NO-P still fires (Fail).
+        let plain_text = doc_check(&table_cell_package(r#"<!DOCTYPE w:document [<!ENTITY txt "hello">]>"#, "&txt;"));
+        assert_eq!(plain_text.verdict, Verdict::Fail, "{plain_text:?}");
+        assert!(plain_text.findings.iter().any(|f| f.rule == "STRUCT-TC-NO-P"), "{plain_text:?}");
+
+        // Control 4: entity ref inside a non-tc child (<w:r>&para;</w:r>) cannot deliver a direct block child of w:tc.
+        let nested_in_run = doc_check(&table_cell_package(r#"<!DOCTYPE w:document [<!ENTITY para "<w:p/>">]>"#, "<w:r>&para;</w:r>"));
+        assert_eq!(nested_in_run.verdict, Verdict::Fail, "{nested_in_run:?}");
+        assert!(nested_in_run.findings.iter().any(|f| f.rule == "STRUCT-TC-NO-P"), "{nested_in_run:?}");
+    }
+
+    #[test]
+    fn case2_cell_entity_delivered_paragraph_withholds_struct_tc_no_p() {
+        let para_bytes = table_cell_package(r#"<!DOCTYPE w:document [<!ENTITY para "<w:p/>">]>"#, "&para;");
+        let para_report = doc_check(&para_bytes);
+        assert!(
+            !para_report.findings.iter().any(|f| f.rule == "STRUCT-TC-NO-P"),
+            "entity-delivered <w:p/> must withhold STRUCT-TC-NO-P: {para_report:?}"
+        );
+        assert_eq!(para_report.verdict, Verdict::Incomplete, "{para_report:?}");
+        assert!(para_report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{para_report:?}");
+        let full_para = validate_bytes(&para_bytes);
+        assert!(!full_para.findings.iter().any(|f| f.rule == "STRUCT-TC-NO-P"), "{full_para:?}");
+    }
+
+    #[test]
+    fn case2_cell_entity_non_paragraph_markup_and_known_block_variants() {
+        // Non-paragraph markup (<w:r/>) is classified UncheckedReplacement (scanner does not examine
+        // replacement markup), so STRUCT-TC-NO-P is withheld (Incomplete, NOT Fail).
+        let run_markup = doc_check(&table_cell_package(r#"<!DOCTYPE w:document [<!ENTITY run "<w:r/>">]>"#, "&run;"));
+        assert!(!run_markup.findings.iter().any(|f| f.rule == "STRUCT-TC-NO-P"), "{run_markup:?}");
+        assert_eq!(run_markup.verdict, Verdict::Incomplete, "{run_markup:?}");
+
+        // Entity from an unresolvable DOCTYPE subset (UnresolvedSubset) also withholds STRUCT-TC-NO-P.
+        let unresolved_subset = doc_check(&table_cell_package(r#"<!DOCTYPE w:document [<!ENTITY % pe "<!ENTITY para '<w:p/>'>">%pe;]>"#, "&para;"));
+        assert!(!unresolved_subset.findings.iter().any(|f| f.rule == "STRUCT-TC-NO-P"), "{unresolved_subset:?}");
+        assert_eq!(unresolved_subset.verdict, Verdict::Incomplete, "{unresolved_subset:?}");
+
+        // Cell with known block content AND an entity ref still has no STRUCT-TC-NO-P finding.
+        let with_known = doc_check(&table_cell_package(r#"<!DOCTYPE w:document [<!ENTITY para "<w:p/>">]>"#, "<w:p/>&para;"));
+        assert!(!with_known.findings.iter().any(|f| f.rule == "STRUCT-TC-NO-P"), "{with_known:?}");
+        assert_eq!(with_known.verdict, Verdict::Incomplete, "{with_known:?}");
+        assert!(!with_known.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{with_known:?}");
+    }
+
+    // ---- Round 2 regression tests (Astra delta findings 1–5) ----
+
+    #[test]
+    fn r2_finding1_foreign_w15_w16cid_elements_do_not_poison_styles_numbering_or_schemas() {
+        let wml = "application/vnd.openxmlformats-officedocument.wordprocessingml.";
+        for foreign_ns in [NS_W15, NS_W16CID] {
+            // 1. styles.xml: <q:style data="&x;"/> bound literally to W15/W16CID must NOT suppress REF-STYLE.
+            let styles_pkg = |attr_val: &str| {
+                let styles = format!(
+                    r#"<?xml version="1.0"?><!DOCTYPE w:styles [<!ENTITY x "A">]><w:styles xmlns:w="{NS_W}" xmlns:q="{foreign_ns}"><q:style data="{attr_val}"/></w:styles>"#
+                );
+                zip_parts(&[
+                    (
+                        "[Content_Types].xml",
+                        format!(
+                            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/styles.xml" ContentType="{wml}styles+xml"/></Types>"#,
+                            package::MAIN_CONTENT_TYPE,
+                        ),
+                    ),
+                    (
+                        "_rels/.rels",
+                        format!(
+                            r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                        ),
+                    ),
+                    (
+                        "word/document.xml",
+                        format!(
+                            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:pPr><w:pStyle w:val="Missing"/></w:pPr></w:p></w:body></w:document>"#
+                        ),
+                    ),
+                    (
+                        "word/_rels/document.xml.rels",
+                        format!(
+                            r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rS" Type="{NS_R}/styles" Target="styles.xml"/></Relationships>"#
+                        ),
+                    ),
+                    ("word/styles.xml", styles),
+                ])
+            };
+            let styles_lit = doc_check(&styles_pkg("A"));
+            let styles_ent = doc_check(&styles_pkg("&x;"));
+            assert!(styles_lit.findings.iter().any(|f| f.rule == "REF-STYLE"), "{foreign_ns}: {styles_lit:?}");
+            assert!(
+                styles_ent.findings.iter().any(|f| f.rule == "REF-STYLE"),
+                "foreign q:style ({foreign_ns}) with entity attr must not drop REF-STYLE: {styles_ent:?}"
+            );
+            assert_ne!(styles_ent.verdict, Verdict::Incomplete, "{foreign_ns}: {styles_ent:?}");
+
+            // 2. numbering.xml: <q:num data="&x;"/> bound literally to W15/W16CID must NOT suppress NUM-DANGLING.
+            let num_pkg = |attr_val: &str| {
+                let numbering = format!(
+                    r#"<?xml version="1.0"?><!DOCTYPE w:numbering [<!ENTITY x "A">]><w:numbering xmlns:w="{NS_W}" xmlns:q="{foreign_ns}"><q:num data="{attr_val}"/><w:num w:numId="2"><w:abstractNumId w:val="99"/></w:num></w:numbering>"#
+                );
+                zip_parts(&[
+                    (
+                        "[Content_Types].xml",
+                        format!(
+                            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/numbering.xml" ContentType="{wml}numbering+xml"/></Types>"#,
+                            package::MAIN_CONTENT_TYPE,
+                        ),
+                    ),
+                    (
+                        "_rels/.rels",
+                        format!(
+                            r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                        ),
+                    ),
+                    (
+                        "word/document.xml",
+                        format!(
+                            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:p></w:body></w:document>"#
+                        ),
+                    ),
+                    (
+                        "word/_rels/document.xml.rels",
+                        format!(
+                            r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rN" Type="{NS_R}/numbering" Target="numbering.xml"/></Relationships>"#
+                        ),
+                    ),
+                    ("word/numbering.xml", numbering),
+                ])
+            };
+            let num_lit = doc_check(&num_pkg("A"));
+            let num_ent = doc_check(&num_pkg("&x;"));
+            let lit_num_count = num_lit.findings.iter().filter(|f| f.rule == "NUM-DANGLING").count();
+            let ent_num_count = num_ent.findings.iter().filter(|f| f.rule == "NUM-DANGLING").count();
+            assert_eq!(lit_num_count, 2, "{foreign_ns}: {num_lit:?}");
+            assert_eq!(ent_num_count, 2, "foreign q:num ({foreign_ns}) with entity attr must not drop NUM-DANGLING: {num_ent:?}");
+            assert_ne!(num_ent.verdict, Verdict::Incomplete, "{foreign_ns}: {num_ent:?}");
+
+            // 3. settings.xml: <q:attachedSchema data="&x;"/> bound literally to W15/W16CID must NOT suppress
+            // the unattached customXml schema coverage note.
+            let schema_pkg = |attr_val: &str| {
+                let settings = format!(
+                    r#"<?xml version="1.0"?><!DOCTYPE w:settings [<!ENTITY x "A">]><w:settings xmlns:w="{NS_W}" xmlns:q="{foreign_ns}"><q:attachedSchema data="{attr_val}"/></w:settings>"#
+                );
+                let item_props = format!(
+                    r#"<?xml version="1.0"?><ds:datastoreItem xmlns:ds="{NS_DS}" ds:itemID="{{00000000-0000-0000-0000-000000000001}}"><ds:schemaRefs><ds:schemaRef ds:uri="urn:example:unattached"/></ds:schemaRefs></ds:datastoreItem>"#
+                );
+                zip_parts(&[
+                    (
+                        "[Content_Types].xml",
+                        format!(
+                            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/settings.xml" ContentType="{wml}settings+xml"/><Override PartName="/customXml/itemProps1.xml" ContentType="{}"/></Types>"#,
+                            package::MAIN_CONTENT_TYPE,
+                            package::CUSTOM_XML_PROPS_CONTENT_TYPE,
+                        ),
+                    ),
+                    (
+                        "_rels/.rels",
+                        format!(
+                            r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                        ),
+                    ),
+                    ("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#)),
+                    (
+                        "word/_rels/document.xml.rels",
+                        format!(
+                            r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rSet" Type="{NS_R}/settings" Target="settings.xml"/><Relationship Id="rCx" Type="{NS_R}/customXml" Target="../customXml/item1.xml"/></Relationships>"#
+                        ),
+                    ),
+                    ("word/settings.xml", settings),
+                    ("customXml/item1.xml", r#"<?xml version="1.0"?><root/>"#.to_string()),
+                    (
+                        "customXml/_rels/item1.xml.rels",
+                        format!(
+                            r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rP" Type="{NS_R}/customXmlProps" Target="itemProps1.xml"/></Relationships>"#
+                        ),
+                    ),
+                    ("customXml/itemProps1.xml", item_props),
+                ])
+            };
+            let schema_lit = doc_check(&schema_pkg("A"));
+            let schema_ent = doc_check(&schema_pkg("&x;"));
+            assert!(
+                schema_lit.coverage_notes.iter().any(|n| n.contains("urn:example:unattached") && n.contains("not attached in settings.xml")),
+                "{foreign_ns}: {schema_lit:?}"
+            );
+            assert!(
+                schema_ent.coverage_notes.iter().any(|n| n.contains("urn:example:unattached") && n.contains("not attached in settings.xml")),
+                "foreign q:attachedSchema ({foreign_ns}) with entity attr must not drop unattached schema note: {schema_ent:?}"
+            );
+            assert_ne!(schema_ent.verdict, Verdict::Incomplete, "{foreign_ns}: {schema_ent:?}");
+        }
+    }
+
+    #[test]
+    fn r2_finding2_unrelated_comment_attrs_do_not_hide_broken_links() {
+        // 1. Entity-spelled w15:done="&x;" on entry 1 must NOT hide entry 2's genuine dangling paraIdParent 00000099.
+        let ext_done_entity = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY x "1">]><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001" w15:done="&x;"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000099"/></w15:commentsEx>"#
+        );
+        let done_report = doc_check(&commentex_package(&ext_done_entity, None));
+        assert!(
+            done_report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent 00000099")),
+            "entity-spelled w15:done must not erase dangling paraIdParent: {done_report:?}"
+        );
+        assert_ne!(done_report.verdict, Verdict::Incomplete, "w15:done entity must not mark Incomplete: {done_report:?}");
+
+        // 2. Entity-spelled w16cid:durableId="&x;" on commentId 00000001 must NOT hide missing counterpart for 00000002.
+        let literal_ext = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let cids_durable_entity = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w16cid:commentsIds [<!ENTITY x "00000001">]><w16cid:commentsIds xmlns:w16cid="{NS_W16CID}"><w16cid:commentId w16cid:paraId="00000001" w16cid:durableId="&x;"/></w16cid:commentsIds>"#
+        );
+        let durable_report = doc_check(&commentex_package(&literal_ext, Some(&cids_durable_entity)));
+        assert!(
+            durable_report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("00000002") && f.message.contains("commentsIds")),
+            "entity-spelled w16cid:durableId must not erase missing commentsIds counterpart: {durable_report:?}"
+        );
+        assert_ne!(durable_report.verdict, Verdict::Incomplete, "durableId entity must not mark Incomplete: {durable_report:?}");
+    }
+
+    #[test]
+    fn r2_finding2_unreadable_para_id_parent_is_scoped_to_parent_check() {
+        // Entry 1 has readable paraId 00000001 and entity-spelled paraIdParent="&p2;".
+        // Entry 2 has readable paraId 00000002 and genuine dangling paraIdParent="00000099".
+        // Entry 1's paraId MUST still join ex_para so entry 2's dangling parent is still reported,
+        // while verdict is Incomplete because entry 1's own parent reference could not be checked.
+        let ext_parent_entity = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY p2 "00000002">]><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001" w15:paraIdParent="&p2;"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000099"/></w15:commentsEx>"#
+        );
+        let report = doc_check(&commentex_package(&ext_parent_entity, None));
+        assert!(
+            report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent 00000099")),
+            "unreadable paraIdParent on entry 1 must not hide entry 2's dangling paraIdParent: {report:?}"
+        );
+        assert_eq!(report.verdict, Verdict::Incomplete, "unreadable paraIdParent must mark Incomplete: {report:?}");
+
+        // When entry 2's parent is valid (00000001) and entry 1's parent is unreadable, zero findings and Incomplete.
+        let ext_valid_sibling = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY p2 "00000002">]><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001" w15:paraIdParent="&p2;"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let sibling_report = doc_check(&commentex_package(&ext_valid_sibling, None));
+        assert!(!sibling_report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{sibling_report:?}");
+        assert_eq!(sibling_report.verdict, Verdict::Incomplete, "{sibling_report:?}");
+
+        // Positive control: entity-spelled w16cid:paraId="&p1;" still withholds missing counterpart and marks Incomplete.
+        let literal_ext = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let cids_para_entity = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w16cid:commentsIds [<!ENTITY p1 "00000001">]><w16cid:commentsIds xmlns:w16cid="{NS_W16CID}"><w16cid:commentId w16cid:paraId="&p1;" w16cid:durableId="00000001"/><w16cid:commentId w16cid:paraId="00000002" w16cid:durableId="00000002"/></w16cid:commentsIds>"#
+        );
+        let para_ent_report = doc_check(&commentex_package(&literal_ext, Some(&cids_para_entity)));
+        assert!(!para_ent_report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{para_ent_report:?}");
+        assert_eq!(para_ent_report.verdict, Verdict::Incomplete, "{para_ent_report:?}");
+    }
+
+    #[test]
+    fn r2_finding3_entity_delivered_comment_definitions_under_unresolved_subset() {
+        let literal_comments = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+        );
+        let literal_ext = format!(
+            r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/><e:commentEx e:paraId="00000002" e:paraIdParent="00000001"/></e:commentsEx>"#
+        );
+        let literal_cids = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/><c:commentId c:paraId="00000002" c:durableId="00000002"/></c:commentsIds>"#
+        );
+
+        // Shape 1: commentsExtended.xml delivers entry 1 via &entry; under an unmodelled DOCTYPE subset (<!ELEMENT>).
+        let ext_delivered = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY entry '<e:commentEx e:paraId="00000001"/>'>]><e:commentsEx xmlns:e="{NS_W15}">&entry;<e:commentEx e:paraId="00000002" e:paraIdParent="00000001"/></e:commentsEx>"#
+        );
+        let bytes_ext = commentex_package_with_comments(&literal_comments, &ext_delivered, Some(&literal_cids));
+        let rep_ext = doc_check(&bytes_ext);
+        assert!(
+            !rep_ext.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+            "entity-delivered commentEx under UnresolvedSubset must not manufacture COMMENTEX-LINK: {rep_ext:?}"
+        );
+        assert_eq!(rep_ext.verdict, Verdict::Incomplete, "{rep_ext:?}");
+        let full_ext = validate_bytes(&bytes_ext);
+        assert!(!full_ext.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{full_ext:?}");
+
+        // Direct aux parser check: parse_comments_extended flags unresolved on unexamined content ref,
+        // and leaves guard clean on plain-text entity or literal content.
+        let mut g_ext_sub = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+        assert!(scan::parse_comments_extended(&ext_delivered, 100, &mut g_ext_sub).is_some());
+        assert!(g_ext_sub.unresolved(), "parse_comments_extended must mark unresolved on UnresolvedSubset &entry;");
+
+        let ext_plain = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY txt "hello">]><e:commentsEx xmlns:e="{NS_W15}">&txt;<e:commentEx e:paraId="00000001"/></e:commentsEx>"#
+        );
+        let mut g_ext_plain = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+        assert!(scan::parse_comments_extended(&ext_plain, 100, &mut g_ext_plain).is_some());
+        assert!(!g_ext_plain.unresolved(), "plain-text entity in content must not poison parse_comments_extended");
+
+        // Shape 2: commentsIds.xml delivers entry 1 via &entry; under an unmodelled DOCTYPE subset (<!ELEMENT>).
+        let cids_delivered = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY entry '<c:commentId c:paraId="00000001" c:durableId="00000001"/>'>]><c:commentsIds xmlns:c="{NS_W16CID}">&entry;<c:commentId c:paraId="00000002" c:durableId="00000002"/></c:commentsIds>"#
+        );
+        let bytes_cids = commentex_package_with_comments(&literal_comments, &literal_ext, Some(&cids_delivered));
+        let rep_cids = doc_check(&bytes_cids);
+        assert!(
+            !rep_cids.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+            "entity-delivered commentId under UnresolvedSubset must not manufacture COMMENTEX-LINK: {rep_cids:?}"
+        );
+        assert_eq!(rep_cids.verdict, Verdict::Incomplete, "{rep_cids:?}");
+        let full_cids = validate_bytes(&bytes_cids);
+        assert!(!full_cids.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{full_cids:?}");
+
+        let mut g_cids_sub = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+        assert!(scan::parse_comments_ids(&cids_delivered, 100, &mut g_cids_sub).is_some());
+        assert!(g_cids_sub.unresolved(), "parse_comments_ids must mark unresolved on UnresolvedSubset &entry;");
+
+        // Shape 3: comments.xml delivers paragraph 1 via &para; under an unmodelled DOCTYPE subset (<!ELEMENT>).
+        let comments_delivered = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:comments [<!ELEMENT w:comments ANY><!ENTITY para '<w:p w14:paraId="00000001"/>'>]><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1">&para;<w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+        );
+        let bytes_comments = commentex_package_with_comments(&comments_delivered, &literal_ext, Some(&literal_cids));
+        let rep_comments = doc_check(&bytes_comments);
+        assert!(
+            !rep_comments.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+            "entity-delivered paragraph in comments.xml under UnresolvedSubset must not manufacture COMMENTEX-LINK: {rep_comments:?}"
+        );
+        assert_eq!(rep_comments.verdict, Verdict::Incomplete, "{rep_comments:?}");
+        let full_comments = validate_bytes(&bytes_comments);
+        assert!(!full_comments.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{full_comments:?}");
+    }
+
+    #[test]
+    fn r2_finding4_comments_para_id_entity_value_and_binding_withhold_link() {
+        let literal_ext = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let literal_cids = format!(
+            r#"<?xml version="1.0"?><w16cid:commentsIds xmlns:w16cid="{NS_W16CID}"><w16cid:commentId w16cid:paraId="00000001" w16cid:durableId="00000001"/><w16cid:commentId w16cid:paraId="00000002" w16cid:durableId="00000002"/></w16cid:commentsIds>"#
+        );
+
+        // Shape 4a: entity-spelled attribute value w14:paraId="&x;".
+        let value_spelled = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:comments [<!ENTITY x "00000001">]><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="&x;"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+        );
+        let bytes_val = commentex_package_with_comments(&value_spelled, &literal_ext, Some(&literal_cids));
+        let rep_val = doc_check(&bytes_val);
+        assert!(
+            !rep_val.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+            "entity-spelled w14:paraId value must not manufacture COMMENTEX-LINK: {rep_val:?}"
+        );
+        assert_eq!(rep_val.verdict, Verdict::Incomplete, "{rep_val:?}");
+        let full_val = validate_bytes(&bytes_val);
+        assert!(!full_val.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{full_val:?}");
+
+        // Shape 4b: entity-spelled root W14 namespace binding.
+        let binding_spelled = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:comments [<!ENTITY yr "2010">]><w:comments xmlns:w="{NS_W}" xmlns:w14="http://schemas.microsoft.com/office/word/&yr;/wordml"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+        );
+        let bytes_bind = commentex_package_with_comments(&binding_spelled, &literal_ext, Some(&literal_cids));
+        let rep_bind = doc_check(&bytes_bind);
+        assert!(
+            !rep_bind.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+            "entity-spelled W14 binding in comments.xml must not manufacture COMMENTEX-LINK: {rep_bind:?}"
+        );
+        assert_eq!(rep_bind.verdict, Verdict::Incomplete, "{rep_bind:?}");
+        let full_bind = validate_bytes(&bytes_bind);
+        assert!(!full_bind.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{full_bind:?}");
+
+        // Independent check preserved: dangling paraIdParent in commentsExtended.xml still reports even when comments.xml paraId is unreadable.
+        let dangling_ext = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000099"/></w15:commentsEx>"#
+        );
+        let rep_indep = doc_check(&commentex_package_with_comments(&value_spelled, &dangling_ext, Some(&literal_cids)));
+        assert!(
+            rep_indep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent 00000099")),
+            "independent dangling parent check must still run: {rep_indep:?}"
+        );
+        assert_eq!(rep_indep.verdict, Verdict::Incomplete, "{rep_indep:?}");
+
+        // Negative control: unrelated entity-spelled attribute on w:p must NOT hide a genuinely missing paragraph.
+        let unrelated_attr = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:comments [<!ENTITY x "00000001">]><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w:rsidR="&x;" w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let rep_neg = doc_check(&commentex_package_with_comments(&unrelated_attr, &literal_ext, Some(&literal_cids)));
+        assert!(
+            rep_neg.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("00000002") && f.message.contains("comments.xml")),
+            "unrelated entity-spelled attr on w:p must not hide genuinely missing paragraph: {rep_neg:?}"
+        );
+        assert_ne!(rep_neg.verdict, Verdict::Incomplete, "{rep_neg:?}");
+    }
+
+    #[test]
+    fn r2_finding5_withheld_cell_note_reports_accurate_cause() {
+        // Direct &para; delivering <w:p/> with all namespaces literal: STRUCT-TC-NO-P note must NOT blame unresolved namespace.
+        let ent_report = doc_check(&table_cell_package(r#"<!DOCTYPE w:document [<!ENTITY para "<w:p/>">]>"#, "&para;"));
+        let ent_note =
+            ent_report.coverage_notes.iter().find(|n| n.contains("STRUCT-TC-NO-P")).expect("STRUCT-TC-NO-P withholding note must be present");
+        assert!(!ent_note.contains("unresolved namespace"), "entity-withheld STRUCT-TC-NO-P note must not blame unresolved namespace: {ent_note}");
+        assert!(ent_note.contains("entity"), "entity-withheld note should name entity cause: {ent_note}");
+
+        // UnresolvedSubset &para; with all namespaces literal: same accurate cause.
+        let subset_report = doc_check(&table_cell_package(r#"<!DOCTYPE w:document [<!ENTITY % pe "<!ENTITY para '<w:p/>'>">%pe;]>"#, "&para;"));
+        let subset_note =
+            subset_report.coverage_notes.iter().find(|n| n.contains("STRUCT-TC-NO-P")).expect("STRUCT-TC-NO-P withholding note must be present");
+        assert!(
+            !subset_note.contains("unresolved namespace"),
+            "subset-entity-withheld STRUCT-TC-NO-P note must not blame unresolved namespace: {subset_note}"
+        );
+        assert!(subset_note.contains("entity"), "subset-entity-withheld note should name entity cause: {subset_note}");
+
+        // Control: actual unresolved-namespace element <q:p/> still names unresolved namespace.
+        let ns_report = doc_check(&table_cell_package(
+            r#"<!DOCTYPE w:document [<!ENTITY yr "2006">]>"#,
+            r#"<q:p xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/&yr;/main"/>"#,
+        ));
+        let ns_note =
+            ns_report.coverage_notes.iter().find(|n| n.contains("STRUCT-TC-NO-P")).expect("STRUCT-TC-NO-P withholding note must be present");
+        assert!(ns_note.contains("unresolved namespace"), "unresolved-namespace STRUCT-TC-NO-P note must preserve namespace reason: {ns_note}");
+    }
+
+    // ---- Round 3 regression tests (Astra delta-2 M1–M4) ----
+
+    #[test]
+    fn r3_m1_unexamined_content_preserves_readable_comment_entries() {
+        let two_para_comments = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+        );
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+
+        // Direction 1: commentsExtended has readable entry 00000003 + &entry; delivering 00000001 under <!ELEMENT>.
+        let ext_lit = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY entry '<e:commentEx e:paraId="00000001"/>'>]><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000003"/><e:commentEx e:paraId="00000001"/></e:commentsEx>"#
+        );
+        let ext_ent = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY entry '<e:commentEx e:paraId="00000001"/>'>]><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000003"/>&entry;</e:commentsEx>"#
+        );
+        let ext_lit_rep = doc_check(&commentex_package_with_comments(&two_para_comments, &ext_lit, Some(&cids_only_1)));
+        let ext_lit_links: Vec<_> = ext_lit_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(ext_lit_links.len(), 2, "literal control must earn both ID 3 warnings: {ext_lit_rep:?}");
+
+        let ext_ent_bytes = commentex_package_with_comments(&two_para_comments, &ext_ent, Some(&cids_only_1));
+        let ext_ent_rep = doc_check(&ext_ent_bytes);
+        let ext_ent_links: Vec<_> = ext_ent_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(ext_ent_links.len(), 2, "readable ID 3 must keep both proven warnings: {ext_ent_rep:?}");
+        assert!(
+            ext_ent_links.iter().any(|f| f.message.contains("00000003") && f.message.contains("comments.xml")),
+            "missing paragraph warning for ID 3 must survive: {ext_ent_rep:?}"
+        );
+        assert!(
+            ext_ent_links.iter().any(|f| f.message.contains("00000003") && f.message.contains("commentsIds")),
+            "missing commentsIds counterpart warning for ID 3 must survive: {ext_ent_rep:?}"
+        );
+        assert!(
+            !ext_ent_links.iter().any(|f| f.message.contains("00000001")),
+            "entity-delivered ID 1 must not manufacture any warning: {ext_ent_rep:?}"
+        );
+        assert_eq!(ext_ent_rep.verdict, Verdict::Incomplete, "{ext_ent_rep:?}");
+        let ext_ent_full = validate_bytes(&ext_ent_bytes);
+        let ext_ent_full_links: Vec<_> = ext_ent_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(ext_ent_full_links.len(), 2, "full validation must keep both ID 3 warnings: {ext_ent_full:?}");
+
+        // Pure markup entity without <!ELEMENT> (UncheckedReplacement) must preserve readable ID 3 identically.
+        let ext_markup = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY entry '<e:commentEx e:paraId="00000001"/>'>]><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000003"/>&entry;</e:commentsEx>"#
+        );
+        let ext_markup_rep = doc_check(&commentex_package_with_comments(&two_para_comments, &ext_markup, Some(&cids_only_1)));
+        let ext_markup_links: Vec<_> = ext_markup_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(ext_markup_links.len(), 2, "UncheckedReplacement &entry; must keep both ID 3 warnings: {ext_markup_rep:?}");
+        assert!(!ext_markup_links.iter().any(|f| f.message.contains("00000001")), "{ext_markup_rep:?}");
+        assert_eq!(ext_markup_rep.verdict, Verdict::Incomplete, "{ext_markup_rep:?}");
+
+        // Direction 2 (reverse): commentsIds has readable ID 4 + &entry; delivering ID 1; commentsExtended has only ID 1.
+        let cids_lit = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY entry '<c:commentId c:paraId="00000001" c:durableId="00000001"/>'>]><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000004" c:durableId="00000004"/><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+        let cids_ent = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY entry '<c:commentId c:paraId="00000001" c:durableId="00000001"/>'>]><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000004" c:durableId="00000004"/>&entry;</c:commentsIds>"#
+        );
+        let cids_lit_rep = doc_check(&commentex_package_with_comments(&two_para_comments, &ext_only_1, Some(&cids_lit)));
+        let cids_lit_links: Vec<_> = cids_lit_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(cids_lit_links.len(), 1, "literal control must earn ID 4 warning: {cids_lit_rep:?}");
+
+        let cids_ent_bytes = commentex_package_with_comments(&two_para_comments, &ext_only_1, Some(&cids_ent));
+        let cids_ent_rep = doc_check(&cids_ent_bytes);
+        let cids_ent_links: Vec<_> = cids_ent_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(cids_ent_links.len(), 1, "readable ID 4 must keep its proven warning: {cids_ent_rep:?}");
+        assert!(
+            cids_ent_links[0].message.contains("00000004") && cids_ent_links[0].message.contains("commentEx"),
+            "missing commentEx counterpart warning for ID 4 must survive: {cids_ent_rep:?}"
+        );
+        assert!(
+            !cids_ent_links.iter().any(|f| f.message.contains("00000001")),
+            "entity-delivered ID 1 must not manufacture any warning: {cids_ent_rep:?}"
+        );
+        assert_eq!(cids_ent_rep.verdict, Verdict::Incomplete, "{cids_ent_rep:?}");
+        let cids_ent_full = validate_bytes(&cids_ent_bytes);
+        let cids_ent_full_links: Vec<_> = cids_ent_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(cids_ent_full_links.len(), 1, "full validation must keep ID 4 warning: {cids_ent_full:?}");
+    }
+
+    #[test]
+    fn r3_m2_nested_attribute_refs_stay_local_to_key_and_parent() {
+        // 1. Nested paraIdParent: Astra exact repro shape.
+        // comments.xml has para 1; ext has 1 (parent 99) and 3 (parent &nested;); ids has 1 and 4.
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_nested_parent = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY p "00000001"><!ENTITY nested "&p;">]><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001" e:paraIdParent="00000099"/><e:commentEx e:paraId="00000003" e:paraIdParent="&nested;"/></e:commentsEx>"#
+        );
+        let cids_1_4 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/><c:commentId c:paraId="00000004" c:durableId="00000004"/></c:commentsIds>"#
+        );
+        let parent_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_nested_parent, Some(&cids_1_4)));
+        let parent_links: Vec<_> = parent_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(parent_links.len(), 4, "all 4 proven warnings must survive nested paraIdParent: {parent_rep:?}");
+        assert!(parent_links.iter().any(|f| f.message.contains("paraIdParent 00000099")), "{parent_rep:?}");
+        assert!(parent_links.iter().any(|f| f.message.contains("00000003") && f.message.contains("comments.xml")), "{parent_rep:?}");
+        assert!(parent_links.iter().any(|f| f.message.contains("00000003") && f.message.contains("commentsIds")), "{parent_rep:?}");
+        assert!(parent_links.iter().any(|f| f.message.contains("00000004") && f.message.contains("commentEx")), "{parent_rep:?}");
+        assert_eq!(parent_rep.verdict, Verdict::Incomplete, "nested paraIdParent must mark Incomplete: {parent_rep:?}");
+
+        // 2. Nested non-key w15:done: dangling parent 99 retained; global attribute-barrier marks Incomplete (as base).
+        let ext_nested_done = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY d "1"><!ENTITY nested "&d;">]><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001" w15:done="&nested;"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000099"/></w15:commentsEx>"#
+        );
+        let done_rep = doc_check(&commentex_package(&ext_nested_done, None));
+        assert!(
+            done_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent 00000099")),
+            "nested w15:done must not erase dangling parent 99: {done_rep:?}"
+        );
+        assert_eq!(done_rep.verdict, Verdict::Incomplete, "nested attribute unchecked replacement marks Incomplete as base: {done_rep:?}");
+
+        // 3. Nested non-key w16cid:durableId: missing ID 2 counterpart retained; global attribute-barrier marks Incomplete (as base).
+        let literal_ext_1_2 = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let cids_nested_durable = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w16cid:commentsIds [<!ENTITY id "00000001"><!ENTITY nested "&id;">]><w16cid:commentsIds xmlns:w16cid="{NS_W16CID}"><w16cid:commentId w16cid:paraId="00000001" w16cid:durableId="&nested;"/></w16cid:commentsIds>"#
+        );
+        let durable_rep = doc_check(&commentex_package(&literal_ext_1_2, Some(&cids_nested_durable)));
+        assert!(
+            durable_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("00000002") && f.message.contains("commentsIds")),
+            "nested w16cid:durableId must not erase missing counterpart: {durable_rep:?}"
+        );
+        assert_eq!(durable_rep.verdict, Verdict::Incomplete, "nested attribute unchecked replacement marks Incomplete as base: {durable_rep:?}");
+
+        // 4. Nested non-key w:rsidR in comments.xml: missing paragraph 2 retained; global attribute-barrier marks Incomplete (as base).
+        let comments_nested_rsid = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:comments [<!ENTITY r "00000001"><!ENTITY nested "&r;">]><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w:rsidR="&nested;" w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let literal_cids_1_2 = format!(
+            r#"<?xml version="1.0"?><w16cid:commentsIds xmlns:w16cid="{NS_W16CID}"><w16cid:commentId w16cid:paraId="00000001" w16cid:durableId="00000001"/><w16cid:commentId w16cid:paraId="00000002" w16cid:durableId="00000002"/></w16cid:commentsIds>"#
+        );
+        let rsid_rep = doc_check(&commentex_package_with_comments(&comments_nested_rsid, &literal_ext_1_2, Some(&literal_cids_1_2)));
+        assert!(
+            rsid_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("00000002") && f.message.contains("comments.xml")),
+            "nested w:rsidR must not erase missing paragraph 2: {rsid_rep:?}"
+        );
+        assert_eq!(rsid_rep.verdict, Verdict::Incomplete, "nested attribute unchecked replacement marks Incomplete as base: {rsid_rep:?}");
+
+        // 5. Positive control: nested key attribute w15:paraId="&nested;" still withholds dependent absence + Incomplete,
+        // while keeping readable sibling checks intact.
+        let ext_nested_key = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY p "00000001"><!ENTITY nested "&p;">]><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="&nested;"/><e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+        );
+        let key_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_nested_key, Some(&cids_1_4)));
+        assert!(!key_rep.findings.iter().any(|f| f.message.contains("00000001")), "{key_rep:?}");
+        assert!(key_rep.findings.iter().any(|f| f.message.contains("00000003") && f.message.contains("comments.xml")), "{key_rep:?}");
+        assert!(key_rep.findings.iter().any(|f| f.message.contains("00000003") && f.message.contains("commentsIds")), "{key_rep:?}");
+        assert_eq!(key_rep.verdict, Verdict::Incomplete, "{key_rep:?}");
+    }
+
+    #[test]
+    fn r3_m3_skipped_alternate_content_withholds_counterpart_and_keeps_siblings() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+
+        // Direction 1: commentsExtended puts ID 1 in mc:AlternateContent/mc:Fallback (both literal and &entry;).
+        for (label, fallback_body) in [("literal", r#"<e:commentEx e:paraId="00000001"/>"#), ("entity", "&entry;")] {
+            let ext_alt = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY entry '<e:commentEx e:paraId="00000001"/>'>]><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:unused"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback>{fallback_body}</mc:Fallback></mc:AlternateContent></e:commentsEx>"#
+            );
+            let bytes = commentex_package_with_comments(&comments_1, &ext_alt, Some(&cids_only_1));
+            let rep = doc_check(&bytes);
+            assert!(
+                !rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+                "ext AlternateContent ({label}) must not manufacture COMMENTEX-LINK: {rep:?}"
+            );
+            assert_eq!(rep.verdict, Verdict::Incomplete, "ext AlternateContent ({label}) must be Incomplete: {rep:?}");
+            let full = validate_bytes(&bytes);
+            assert!(
+                !full.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+                "full validation ext AlternateContent ({label}) must not manufacture COMMENTEX-LINK: {full:?}"
+            );
+            // Direct aux call must return zero entries AND unresolved = true for both spellings.
+            let mut guard = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            let parsed = scan::parse_comments_extended(&ext_alt, 100, &mut guard).expect("valid XML");
+            assert!(parsed.entries.is_empty(), "direct ext AlternateContent ({label}) entries must be empty");
+            assert!(guard.unresolved(), "direct ext AlternateContent ({label}) must set guard.unresolved()");
+        }
+
+        // Direction 1 with readable sibling outside mc:AlternateContent: proven warnings for ID 3 survive, no false ID 1 warning.
+        let ext_alt_sibling = format!(
+            r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:unused"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback><e:commentEx e:paraId="00000001"/></mc:Fallback></mc:AlternateContent><e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+        );
+        let rep_ext_sib = doc_check(&commentex_package_with_comments(&comments_1, &ext_alt_sibling, Some(&cids_only_1)));
+        let ext_sib_links: Vec<_> = rep_ext_sib.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(ext_sib_links.len(), 2, "readable sibling ID 3 must retain both proven warnings: {rep_ext_sib:?}");
+        assert!(!ext_sib_links.iter().any(|f| f.message.contains("00000001")), "{rep_ext_sib:?}");
+        assert_eq!(rep_ext_sib.verdict, Verdict::Incomplete, "{rep_ext_sib:?}");
+
+        // Direction 2 (reverse): commentsIds puts ID 1 in mc:AlternateContent/mc:Fallback (both literal and &entry;).
+        for (label, fallback_body) in [("literal", r#"<c:commentId c:paraId="00000001" c:durableId="00000001"/>"#), ("entity", "&entry;")] {
+            let cids_alt = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY entry '<c:commentId c:paraId="00000001" c:durableId="00000001"/>'>]><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{NS_MC}" xmlns:u="urn:unused"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback>{fallback_body}</mc:Fallback></mc:AlternateContent></c:commentsIds>"#
+            );
+            let bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_alt));
+            let rep = doc_check(&bytes);
+            assert!(
+                !rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+                "ids AlternateContent ({label}) must not manufacture COMMENTEX-LINK: {rep:?}"
+            );
+            assert_eq!(rep.verdict, Verdict::Incomplete, "ids AlternateContent ({label}) must be Incomplete: {rep:?}");
+            let full = validate_bytes(&bytes);
+            assert!(
+                !full.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+                "full validation ids AlternateContent ({label}) must not manufacture COMMENTEX-LINK: {full:?}"
+            );
+            // Direct aux call must return zero entries AND unresolved = true for both spellings.
+            let mut guard = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+            let (ids, _) = scan::parse_comments_ids(&cids_alt, 100, &mut guard).expect("valid XML");
+            assert!(ids.is_empty(), "direct ids AlternateContent ({label}) entries must be empty");
+            assert!(guard.unresolved(), "direct ids AlternateContent ({label}) must set guard.unresolved()");
+        }
+
+        // Direction 2 with readable sibling outside mc:AlternateContent: proven warning for ID 4 survives, no false ID 1 warning.
+        let cids_alt_sibling = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{NS_MC}" xmlns:u="urn:unused"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback><c:commentId c:paraId="00000001" c:durableId="00000001"/></mc:Fallback></mc:AlternateContent><c:commentId c:paraId="00000004" c:durableId="00000004"/></c:commentsIds>"#
+        );
+        let rep_cids_sib = doc_check(&commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_alt_sibling)));
+        let cids_sib_links: Vec<_> = rep_cids_sib.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(cids_sib_links.len(), 1, "readable sibling ID 4 must retain its proven warning: {rep_cids_sib:?}");
+        assert!(cids_sib_links[0].message.contains("00000004"), "{rep_cids_sib:?}");
+        assert!(!cids_sib_links.iter().any(|f| f.message.contains("00000001")), "{rep_cids_sib:?}");
+        assert_eq!(rep_cids_sib.verdict, Verdict::Incomplete, "{rep_cids_sib:?}");
+    }
+
+    #[test]
+    fn r3_m4_aux_entities_repeated_plain_refs_and_classifications() {
+        let plain_val = "a".repeat(4096);
+        let refs = "&p;".repeat(4096);
+        let ext_xml = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY p "{plain_val}">]><e:commentsEx xmlns:e="{NS_W15}">{refs}&amp;&lt;&gt;&apos;&quot;&#32;&#x20;<e:commentEx e:paraId="00000001"/></e:commentsEx>"#
+        );
+        let mut g_ext = scan::ParseGuard::new(20_000, 64).watching(&[(NS_W15, "commentEx")]);
+        let ext = scan::parse_comments_extended(&ext_xml, 100, &mut g_ext).expect("valid XML");
+        assert!(!g_ext.exhausted());
+        assert!(!g_ext.unresolved(), "plain-text entity, predefined entities and char refs must stay resolved");
+        assert_eq!(ext.entries.len(), 1);
+
+        let cids_xml = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ENTITY p "{plain_val}">]><c:commentsIds xmlns:c="{NS_W16CID}">{refs}&amp;&lt;&gt;&apos;&quot;&#32;&#x20;<c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+        let mut g_cids = scan::ParseGuard::new(20_000, 64).watching(&[(NS_W16CID, "commentId")]);
+        let (ids, capped) = scan::parse_comments_ids(&cids_xml, 100, &mut g_cids).expect("valid XML");
+        assert!(!g_cids.exhausted());
+        assert!(!g_cids.unresolved(), "plain-text entity, predefined entities and char refs must stay resolved");
+        assert!(!capped);
+        assert_eq!(ids.len(), 1);
+
+        // Nested reference, markup replacement, and undeclared entities must still mark unresolved.
+        for (label, doctype, body) in [
+            ("markup", r#"<!DOCTYPE e:commentsEx [<!ENTITY m "<e:commentEx/>">]>"#, "&m;"),
+            ("nested", r#"<!DOCTYPE e:commentsEx [<!ENTITY a "x"><!ENTITY b "&a;">]>"#, "&b;"),
+            ("undeclared", r#"<!DOCTYPE e:commentsEx [<!ENTITY a "x">]>"#, "&undef;"),
+        ] {
+            let xml = format!(r#"<?xml version="1.0"?>{doctype}<e:commentsEx xmlns:e="{NS_W15}">{body}</e:commentsEx>"#);
+            let mut g = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            assert!(scan::parse_comments_extended(&xml, 100, &mut g).is_some());
+            assert!(g.unresolved(), "{label} must mark parse_comments_extended unresolved");
+        }
+    }
+
+    // ---- Round 4 regression tests (Astra delta-3 N1–N5) ----
+
+    #[test]
+    fn r4_n1_nested_comment_and_note_ids_restore_completion_barrier() {
+        let wml = "application/vnd.openxmlformats-officedocument.wordprocessingml.";
+
+        // 1. Matching w:comment/@w:id nested (&n;) -> no false ID-COMMENT-REF, verdict Incomplete.
+        let comment_def_pkg = |id_val: &str| {
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/comments.xml" ContentType="{wml}comments+xml"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:commentReference w:id="1"/></w:r></w:p></w:body></w:document>"#
+                    ),
+                ),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rC" Type="{NS_R}/comments" Target="comments.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/comments.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><!DOCTYPE w:comments [<!ENTITY a "1"><!ENTITY n "&a;"><!ELEMENT w:comments ANY>]><w:comments xmlns:w="{NS_W}"><w:comment w:id="{id_val}"><w:p/></w:comment></w:comments>"#
+                    ),
+                ),
+            ])
+        };
+        let cdef_lit = validate_bytes(&comment_def_pkg("1"));
+        assert_eq!(cdef_lit.verdict, Verdict::Pass, "{cdef_lit:?}");
+        assert!(!cdef_lit.findings.iter().any(|f| f.rule == "ID-COMMENT-REF"), "{cdef_lit:?}");
+        let cdef_nested = validate_bytes(&comment_def_pkg("&n;"));
+        assert!(
+            !cdef_nested.findings.iter().any(|f| f.rule == "ID-COMMENT-REF"),
+            "nested comment/@w:id must not emit false ID-COMMENT-REF: {cdef_nested:?}"
+        );
+        assert_eq!(cdef_nested.verdict, Verdict::Incomplete, "{cdef_nested:?}");
+
+        // 2. Matching w:footnote/@w:id nested (&n;) -> no false REF-NOTE, verdict Incomplete.
+        let footnote_pkg = |id_val: &str| {
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/footnotes.xml" ContentType="{wml}footnotes+xml"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:body></w:document>"#
+                    ),
+                ),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rF" Type="{NS_R}/footnotes" Target="footnotes.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/footnotes.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><!DOCTYPE w:footnotes [<!ENTITY a "1"><!ENTITY n "&a;"><!ELEMENT w:footnotes ANY>]><w:footnotes xmlns:w="{NS_W}"><w:footnote w:id="{id_val}"><w:p/></w:footnote></w:footnotes>"#
+                    ),
+                ),
+            ])
+        };
+        let fn_lit = validate_bytes(&footnote_pkg("1"));
+        assert_eq!(fn_lit.verdict, Verdict::Pass, "{fn_lit:?}");
+        let fn_nested = validate_bytes(&footnote_pkg("&n;"));
+        assert!(!fn_nested.findings.iter().any(|f| f.rule == "REF-NOTE"), "nested footnote/@w:id must not emit false REF-NOTE: {fn_nested:?}");
+        assert_eq!(fn_nested.verdict, Verdict::Incomplete, "{fn_nested:?}");
+
+        // 3. Matching w:endnote/@w:id nested (&n;) -> no false REF-NOTE, verdict Incomplete.
+        let endnote_pkg = |id_val: &str| {
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/endnotes.xml" ContentType="{wml}endnotes+xml"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:endnoteReference w:id="1"/></w:r></w:p></w:body></w:document>"#
+                    ),
+                ),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rE" Type="{NS_R}/endnotes" Target="endnotes.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/endnotes.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><!DOCTYPE w:endnotes [<!ENTITY a "1"><!ENTITY n "&a;"><!ELEMENT w:endnotes ANY>]><w:endnotes xmlns:w="{NS_W}"><w:endnote w:id="{id_val}"><w:p/></w:endnote></w:endnotes>"#
+                    ),
+                ),
+            ])
+        };
+        let en_lit = validate_bytes(&endnote_pkg("1"));
+        assert_eq!(en_lit.verdict, Verdict::Pass, "{en_lit:?}");
+        let en_nested = validate_bytes(&endnote_pkg("&n;"));
+        assert!(!en_nested.findings.iter().any(|f| f.rule == "REF-NOTE"), "nested endnote/@w:id must not emit false REF-NOTE: {en_nested:?}");
+        assert_eq!(en_nested.verdict, Verdict::Incomplete, "{en_nested:?}");
+
+        // 4. Dangling w:commentReference/@w:id nested (no comment definition) -> must NOT Pass (Incomplete as base).
+        let dangling_cref_pkg = |id_val: &str| {
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY a "1"><!ENTITY n "&a;"><!ELEMENT w:document ANY>]><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:commentReference w:id="{id_val}"/></w:r></w:p></w:body></w:document>"#
+                    ),
+                ),
+            ])
+        };
+        let dcref_lit = validate_bytes(&dangling_cref_pkg("1"));
+        assert_eq!(dcref_lit.verdict, Verdict::Fail, "{dcref_lit:?}");
+        assert!(dcref_lit.findings.iter().any(|f| f.rule == "ID-COMMENT-REF"), "{dcref_lit:?}");
+        let dcref_nested = validate_bytes(&dangling_cref_pkg("&n;"));
+        assert_ne!(dcref_nested.verdict, Verdict::Pass, "dangling nested commentReference must not Pass: {dcref_nested:?}");
+        assert_eq!(dcref_nested.verdict, Verdict::Incomplete, "{dcref_nested:?}");
+
+        // 5. Matching w:commentReference/@w:id nested -> no false "never referenced" note, verdict Incomplete.
+        let matching_cref_pkg = |id_val: &str| {
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/comments.xml" ContentType="{wml}comments+xml"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY a "1"><!ENTITY n "&a;"><!ELEMENT w:document ANY>]><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:commentReference w:id="{id_val}"/></w:r></w:p></w:body></w:document>"#
+                    ),
+                ),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rC" Type="{NS_R}/comments" Target="comments.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/comments.xml",
+                    format!(r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}"><w:comment w:id="1"><w:p/></w:comment></w:comments>"#),
+                ),
+            ])
+        };
+        let mcref_lit = validate_bytes(&matching_cref_pkg("1"));
+        assert_eq!(mcref_lit.verdict, Verdict::Pass, "{mcref_lit:?}");
+        assert!(!mcref_lit.coverage_notes.iter().any(|n| n.contains("never referenced")), "{mcref_lit:?}");
+        let mcref_nested = validate_bytes(&matching_cref_pkg("&n;"));
+        assert!(
+            !mcref_nested.coverage_notes.iter().any(|n| n.contains("never referenced")),
+            "nested commentReference must not emit false 'never referenced' note: {mcref_nested:?}"
+        );
+        assert_eq!(mcref_nested.verdict, Verdict::Incomplete, "{mcref_nested:?}");
+    }
+
+    #[test]
+    fn r4_n2_nested_relationship_ids_restore_completion_barrier() {
+        // 1. Consumed w:contentPart/@r:id nested -> no false CT-MISMATCH, verdict Incomplete.
+        let content_part_pkg = |rid: &str| {
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/customXml/item1.xml" ContentType="text/xml"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY a "rId1"><!ENTITY n "&a;"><!ELEMENT w:document ANY>]><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:contentPart r:id="{rid}"/></w:p></w:body></w:document>"#
+                    ),
+                ),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/customXml" Target="../customXml/item1.xml"/></Relationships>"#
+                    ),
+                ),
+                ("customXml/item1.xml", r#"<?xml version="1.0"?><root/>"#.to_string()),
+            ])
+        };
+        let cp_lit = validate_bytes(&content_part_pkg("rId1"));
+        assert_eq!(cp_lit.verdict, Verdict::Pass, "{cp_lit:?}");
+        assert!(!cp_lit.findings.iter().any(|f| f.rule == "CT-MISMATCH"), "{cp_lit:?}");
+        let cp_nested = validate_bytes(&content_part_pkg("&n;"));
+        assert!(
+            !cp_nested.findings.iter().any(|f| f.rule == "CT-MISMATCH"),
+            "nested contentPart/@r:id must not emit false CT-MISMATCH: {cp_nested:?}"
+        );
+        assert_eq!(cp_nested.verdict, Verdict::Incomplete, "{cp_nested:?}");
+
+        // 2. Dangling w:hyperlink/@r:id nested -> must NOT Pass (Incomplete as base).
+        let hyperlink_pkg = |rid: &str| {
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY a "rId1"><!ENTITY n "&a;"><!ELEMENT w:document ANY>]><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:hyperlink r:id="{rid}"><w:r><w:t>x</w:t></w:r></w:hyperlink></w:p></w:body></w:document>"#
+                    ),
+                ),
+                ("word/_rels/document.xml.rels", format!(r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"/>"#)),
+            ])
+        };
+        let hl_lit = validate_bytes(&hyperlink_pkg("rId1"));
+        assert_eq!(hl_lit.verdict, Verdict::Fail, "{hl_lit:?}");
+        assert!(hl_lit.findings.iter().any(|f| f.rule == "REL-REF-MISSING"), "{hl_lit:?}");
+        let hl_nested = validate_bytes(&hyperlink_pkg("&n;"));
+        assert_ne!(hl_nested.verdict, Verdict::Pass, "dangling nested hyperlink/@r:id must not Pass: {hl_nested:?}");
+        assert_eq!(hl_nested.verdict, Verdict::Incomplete, "{hl_nested:?}");
+    }
+
+    #[test]
+    fn r4_n3_nested_pairing_endpoints_restore_completion_barrier() {
+        let doc_pkg = |doctype: &str, body: &str| {
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(r#"<?xml version="1.0"?>{doctype}<w:document xmlns:w="{NS_W}"><w:body><w:p>{body}</w:p></w:body></w:document>"#),
+                ),
+            ])
+        };
+        let dtd_id = r#"<!DOCTYPE w:document [<!ENTITY a "1"><!ENTITY n "&a;"><!ELEMENT w:document ANY>]>"#;
+
+        // 1. Bookmark endpoint nested -> no false BOOKMARK-UNPAIRED, verdict Incomplete.
+        let bm_lit = validate_bytes(&doc_pkg(dtd_id, r#"<w:bookmarkStart w:id="1" w:name="item"/><w:bookmarkEnd w:id="1"/>"#));
+        assert_eq!(bm_lit.verdict, Verdict::Pass, "{bm_lit:?}");
+        assert!(!bm_lit.findings.iter().any(|f| f.rule == "BOOKMARK-UNPAIRED"), "{bm_lit:?}");
+        let bm_nested = validate_bytes(&doc_pkg(dtd_id, r#"<w:bookmarkStart w:id="1" w:name="item"/><w:bookmarkEnd w:id="&n;"/>"#));
+        assert!(
+            !bm_nested.findings.iter().any(|f| f.rule == "BOOKMARK-UNPAIRED"),
+            "nested bookmarkEnd must not emit BOOKMARK-UNPAIRED: {bm_nested:?}"
+        );
+        assert_eq!(bm_nested.verdict, Verdict::Incomplete, "{bm_nested:?}");
+
+        // 2. Comment range endpoint nested -> no false COMMENT-RANGE-UNPAIRED, verdict Incomplete.
+        let cr_lit = validate_bytes(&doc_pkg(dtd_id, r#"<w:commentRangeStart w:id="1"/><w:commentRangeEnd w:id="1"/>"#));
+        assert_eq!(cr_lit.verdict, Verdict::Pass, "{cr_lit:?}");
+        assert!(!cr_lit.findings.iter().any(|f| f.rule == "COMMENT-RANGE-UNPAIRED"), "{cr_lit:?}");
+        let cr_nested = validate_bytes(&doc_pkg(dtd_id, r#"<w:commentRangeStart w:id="1"/><w:commentRangeEnd w:id="&n;"/>"#));
+        assert!(
+            !cr_nested.findings.iter().any(|f| f.rule == "COMMENT-RANGE-UNPAIRED"),
+            "nested commentRangeEnd must not emit COMMENT-RANGE-UNPAIRED: {cr_nested:?}"
+        );
+        assert_eq!(cr_nested.verdict, Verdict::Incomplete, "{cr_nested:?}");
+
+        // 3. Move range endpoint/name nested -> no false STRUCT-MOVE-UNPAIRED, verdict Incomplete.
+        let dtd_mv = r#"<!DOCTYPE w:document [<!ENTITY a "mv"><!ENTITY n "&a;"><!ELEMENT w:document ANY>]>"#;
+        let mv_lit = validate_bytes(&doc_pkg(
+            dtd_mv,
+            r#"<w:moveFromRangeStart w:id="1" w:name="mv"/><w:moveFromRangeEnd w:id="1"/><w:moveToRangeStart w:id="2" w:name="mv"/><w:moveToRangeEnd w:id="2"/>"#,
+        ));
+        assert_eq!(mv_lit.verdict, Verdict::Pass, "{mv_lit:?}");
+        assert!(!mv_lit.findings.iter().any(|f| f.rule == "STRUCT-MOVE-UNPAIRED"), "{mv_lit:?}");
+        let mv_nested = validate_bytes(&doc_pkg(
+            dtd_mv,
+            r#"<w:moveFromRangeStart w:id="1" w:name="mv"/><w:moveFromRangeEnd w:id="1"/><w:moveToRangeStart w:id="2" w:name="&n;"/><w:moveToRangeEnd w:id="2"/>"#,
+        ));
+        assert!(
+            !mv_nested.findings.iter().any(|f| f.rule == "STRUCT-MOVE-UNPAIRED"),
+            "nested moveToRangeStart/@w:name must not emit STRUCT-MOVE-UNPAIRED: {mv_nested:?}"
+        );
+        assert_eq!(mv_nested.verdict, Verdict::Incomplete, "{mv_nested:?}");
+    }
+
+    #[test]
+    fn r4_n4_irrelevant_alternate_content_preserves_warnings_and_pass() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+
+        for (label, fallback_body) in [("foreign", "<u:other/>"), ("empty", "")] {
+            let irrelevant_alt =
+                format!(r#"<mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback>{fallback_body}</mc:Fallback></mc:AlternateContent>"#);
+
+            // 1. Ex part: unrelated wrapper beside readable Ex 3 + para 1 + CID 1 -> all 3 warnings retained, verdict matches no-wrapper (Pass).
+            let ext_no_alt = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000003"/></e:commentsEx>"#);
+            let ext_with_alt = format!(
+                r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:u">{irrelevant_alt}<e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+            );
+            let base_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_no_alt, Some(&cids_only_1)));
+            let alt_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_with_alt, Some(&cids_only_1)));
+            let base_links: Vec<_> = base_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            let alt_links: Vec<_> = alt_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(base_links.len(), 3, "{label}: {base_rep:?}");
+            assert_eq!(alt_links.len(), 3, "irrelevant wrapper ({label}) in Ex must retain all 3 warnings (incl. CID 1 missing Ex): {alt_rep:?}");
+            assert_eq!(alt_rep.verdict, base_rep.verdict, "irrelevant wrapper ({label}) verdict must match no-wrapper: {alt_rep:?}");
+
+            // 2. IDs part: unrelated wrapper beside readable CID 4 + Ex 1 -> both warnings retained, verdict Pass.
+            let cids_with_alt = format!(
+                r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{NS_MC}" xmlns:u="urn:u">{irrelevant_alt}<c:commentId c:paraId="00000004" c:durableId="00000004"/></c:commentsIds>"#
+            );
+            let ids_alt_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_with_alt)));
+            let ids_alt_links: Vec<_> = ids_alt_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(ids_alt_links.len(), 2, "irrelevant wrapper ({label}) in IDs must retain both warnings: {ids_alt_rep:?}");
+            assert_eq!(ids_alt_rep.verdict, Verdict::Pass, "{label}: {ids_alt_rep:?}");
+
+            // 3. Dangling parent 99 beside unrelated wrapper -> parent warning retained, verdict Pass.
+            let ext_parent_alt = format!(
+                r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:u">{irrelevant_alt}<e:commentEx e:paraId="00000001" e:paraIdParent="00000099"/></e:commentsEx>"#
+            );
+            let parent_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_parent_alt, Some(&cids_only_1)));
+            assert!(
+                parent_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent 00000099")),
+                "irrelevant wrapper ({label}) must not hide dangling parent 99: {parent_rep:?}"
+            );
+            assert_eq!(parent_rep.verdict, Verdict::Pass, "{label}: {parent_rep:?}");
+
+            // 4. Fully matched sets + unrelated wrapper -> zero warnings and Verdict::Pass (both directions).
+            let ext_matched_alt = format!(
+                r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:u">{irrelevant_alt}<e:commentEx e:paraId="00000001"/></e:commentsEx>"#
+            );
+            let matched_ext_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_matched_alt, Some(&cids_only_1)));
+            assert!(matched_ext_rep.findings.is_empty(), "{label}: {matched_ext_rep:?}");
+            assert_eq!(matched_ext_rep.verdict, Verdict::Pass, "matched sets + irrelevant wrapper ({label}) in Ex must Pass: {matched_ext_rep:?}");
+
+            let cids_matched_alt = format!(
+                r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{NS_MC}" xmlns:u="urn:u">{irrelevant_alt}<c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+            );
+            let matched_cids_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_matched_alt)));
+            assert!(matched_cids_rep.findings.is_empty(), "{label}: {matched_cids_rep:?}");
+            assert_eq!(matched_cids_rep.verdict, Verdict::Pass, "matched sets + irrelevant wrapper ({label}) in IDs must Pass: {matched_cids_rep:?}");
+
+            // Direct aux parsers must also stay resolved when skipped subtree has no possible definitions.
+            let mut g_ext = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            assert!(scan::parse_comments_extended(&ext_matched_alt, 100, &mut g_ext).is_some());
+            assert!(!g_ext.unresolved(), "direct parse_comments_extended must stay resolved for irrelevant wrapper ({label})");
+
+            let mut g_cids = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+            assert!(scan::parse_comments_ids(&cids_matched_alt, 100, &mut g_cids).is_some());
+            assert!(!g_cids.unresolved(), "direct parse_comments_ids must stay resolved for irrelevant wrapper ({label})");
+        }
+    }
+
+    #[test]
+    fn r4_n5_unresolved_mc_namespace_suppresses_alternate_content_in_aux_parsers() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+
+        // Direction 1: Ex part with Choice Ex 3 and Fallback Ex 1 under literal, &a;, and &n; MC namespace bindings.
+        for (label, mc_attr) in [("literal", NS_MC), ("single-entity", "&a;"), ("nested-entity", "&n;")] {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY a "{NS_MC}"><!ENTITY n "&a;"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{mc_attr}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"><e:commentEx e:paraId="00000003"/></mc:Choice><mc:Fallback><e:commentEx e:paraId="00000001"/></mc:Fallback></mc:AlternateContent></e:commentsEx>"#
+            );
+            let bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let rep = doc_check(&bytes);
+            assert!(
+                !rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+                "Ex MC binding ({label}) must not leak unselected Choice Ex 3 warnings: {rep:?}"
+            );
+            assert_eq!(rep.verdict, Verdict::Incomplete, "Ex MC binding ({label}) must be Incomplete: {rep:?}");
+            let full = validate_bytes(&bytes);
+            assert!(!full.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "full Ex MC ({label}): {full:?}");
+            assert_eq!(full.verdict, Verdict::Incomplete, "full Ex MC ({label}): {full:?}");
+
+            // Direct aux parse: zero leaked entries and guard.unresolved() == true.
+            let mut guard = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            let parsed = scan::parse_comments_extended(&ext_xml, 100, &mut guard).expect("valid XML");
+            assert!(parsed.entries.is_empty(), "direct Ex MC ({label}) must suppress both branches");
+            assert!(guard.unresolved(), "direct Ex MC ({label}) must mark guard unresolved");
+        }
+
+        // Direction 1 with genuine sibling Ex 5 outside unresolved-MC wrapper: Ex 5 keeps its 2 warnings, Ex 3/1 earn 0.
+        let ext_sibling = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY a "{NS_MC}"><!ENTITY n "&a;"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="&a;" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"><e:commentEx e:paraId="00000003"/></mc:Choice><mc:Fallback><e:commentEx e:paraId="00000001"/></mc:Fallback></mc:AlternateContent><e:commentEx e:paraId="00000005"/></e:commentsEx>"#
+        );
+        let ext_sib_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_sibling, Some(&cids_only_1)));
+        let ext_sib_links: Vec<_> = ext_sib_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(ext_sib_links.len(), 2, "genuine sibling Ex 5 must retain its 2 warnings: {ext_sib_rep:?}");
+        assert!(ext_sib_links.iter().all(|f| f.message.contains("00000005")), "{ext_sib_rep:?}");
+        assert_eq!(ext_sib_rep.verdict, Verdict::Incomplete, "{ext_sib_rep:?}");
+
+        // Direction 2: IDs part with Choice CID 4 and Fallback CID 1 under literal, &a;, and &n; MC bindings.
+        for (label, mc_attr) in [("literal", NS_MC), ("single-entity", "&a;"), ("nested-entity", "&n;")] {
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ENTITY a "{NS_MC}"><!ENTITY n "&a;"><!ELEMENT c:commentsIds ANY>]><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{mc_attr}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"><c:commentId c:paraId="00000004" c:durableId="00000004"/></mc:Choice><mc:Fallback><c:commentId c:paraId="00000001" c:durableId="00000001"/></mc:Fallback></mc:AlternateContent></c:commentsIds>"#
+            );
+            let bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let rep = doc_check(&bytes);
+            assert!(
+                !rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+                "IDs MC binding ({label}) must not leak unselected Choice CID 4 warning: {rep:?}"
+            );
+            assert_eq!(rep.verdict, Verdict::Incomplete, "IDs MC binding ({label}) must be Incomplete: {rep:?}");
+            let full = validate_bytes(&bytes);
+            assert!(!full.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "full IDs MC ({label}): {full:?}");
+            assert_eq!(full.verdict, Verdict::Incomplete, "full IDs MC ({label}): {full:?}");
+
+            let mut guard = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+            let (ids, _) = scan::parse_comments_ids(&cids_xml, 100, &mut guard).expect("valid XML");
+            assert!(ids.is_empty(), "direct IDs MC ({label}) must suppress both branches");
+            assert!(guard.unresolved(), "direct IDs MC ({label}) must mark guard unresolved");
+        }
+
+        // Direction 2 with genuine sibling CID 5 outside unresolved-MC wrapper: CID 5 keeps its 1 warning, CID 4/1 earn 0.
+        let cids_sibling = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ENTITY a "{NS_MC}"><!ENTITY n "&a;"><!ELEMENT c:commentsIds ANY>]><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="&a;" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"><c:commentId c:paraId="00000004" c:durableId="00000004"/></mc:Choice><mc:Fallback><c:commentId c:paraId="00000001" c:durableId="00000001"/></mc:Fallback></mc:AlternateContent><c:commentId c:paraId="00000005" c:durableId="00000005"/></c:commentsIds>"#
+        );
+        let cids_sib_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_sibling)));
+        let cids_sib_links: Vec<_> = cids_sib_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(cids_sib_links.len(), 1, "genuine sibling CID 5 must retain its 1 warning: {cids_sib_rep:?}");
+        assert!(cids_sib_links[0].message.contains("00000005"), "{cids_sib_rep:?}");
+        assert_eq!(cids_sib_rep.verdict, Verdict::Incomplete, "{cids_sib_rep:?}");
+    }
+
+    #[test]
+    fn r5_p1_bystander_dup_checks_do_not_suppress_entity_spelled_vendor_wrapper() {
+        // 1. docProps/custom.xml: P1 exact repro — duplicate property inside <v:AlternateContent>
+        // must remain PROP-DUP-NAME Fail for both literal and entity-spelled vendor URIs.
+        let custom_props_pkg = |v_uri: &str| {
+            let custom_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE cp:Properties [<!ENTITY a "urn:vendor"><!ENTITY n "&a;"><!ELEMENT cp:Properties ANY>]><cp:Properties xmlns:w="{NS_W}" xmlns:cp="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:v="{v_uri}"><cp:property name="Example" pid="2"/><v:AlternateContent><cp:property name="Example" pid="3"/></v:AlternateContent></cp:Properties>"#
+            );
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/docProps/custom.xml" ContentType="{}"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                        package::CUSTOM_PROPERTIES_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="{NS_R}/custom-properties" Target="docProps/custom.xml"/></Relationships>"#
+                    ),
+                ),
+                ("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#)),
+                ("docProps/custom.xml", custom_xml),
+            ])
+        };
+        for (label, v_uri) in [("literal", "urn:vendor"), ("single-entity", "&a;"), ("nested-entity", "&n;")] {
+            let bytes = custom_props_pkg(v_uri);
+            let doc_rep = doc_check(&bytes);
+            assert_eq!(doc_rep.verdict, Verdict::Fail, "custom props doc_check ({label}) must Fail: {doc_rep:?}");
+            assert!(
+                doc_rep.findings.iter().any(|f| f.rule == "PROP-DUP-NAME"),
+                "custom props doc_check ({label}) must report PROP-DUP-NAME: {doc_rep:?}"
+            );
+            let full_rep = validate_bytes(&bytes);
+            assert_eq!(full_rep.verdict, Verdict::Fail, "custom props validate_bytes ({label}) must Fail: {full_rep:?}");
+            assert!(
+                full_rep.findings.iter().any(|f| f.rule == "PROP-DUP-NAME"),
+                "custom props validate_bytes ({label}) must report PROP-DUP-NAME: {full_rep:?}"
+            );
+        }
+
+        // 2. word/fontTable.xml analog: duplicate font inside <v:AlternateContent> keeps FONT-DUP-NAME.
+        let font_pkg = |v_uri: &str| {
+            let fonts_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE w:fonts [<!ENTITY a "urn:vendor"><!ENTITY n "&a;"><!ELEMENT w:fonts ANY>]><w:fonts xmlns:w="{NS_W}" xmlns:v="{v_uri}"><w:font w:name="Arial"/><v:AlternateContent><w:font w:name="Arial"/></v:AlternateContent></w:fonts>"#
+            );
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/fontTable.xml" ContentType="{}"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                        package::FONT_TABLE_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                ("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#)),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rF" Type="{NS_R}/fontTable" Target="fontTable.xml"/></Relationships>"#
+                    ),
+                ),
+                ("word/fontTable.xml", fonts_xml),
+            ])
+        };
+        for (label, v_uri) in [("literal", "urn:vendor"), ("single-entity", "&a;")] {
+            let rep = doc_check(&font_pkg(v_uri));
+            assert!(rep.findings.iter().any(|f| f.rule == "FONT-DUP-NAME"), "fontTable ({label}) must report FONT-DUP-NAME: {rep:?}");
+        }
+    }
+
+    #[test]
+    fn r5_p2_bystander_definition_sets_do_not_suppress_entity_spelled_vendor_wrapper() {
+        let wml = "application/vnd.openxmlformats-officedocument.wordprocessingml.";
+
+        // 1. styles.xml: <w:style w:styleId="MyStyle"/> inside <v:AlternateContent> -> no false REF-STYLE.
+        let styles_pkg = |v_uri: &str| {
+            let styles = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE w:styles [<!ENTITY a "urn:vendor"><!ENTITY n "&a;"><!ELEMENT w:styles ANY>]><w:styles xmlns:w="{NS_W}" xmlns:v="{v_uri}"><v:AlternateContent><w:style w:type="paragraph" w:styleId="MyStyle"/></v:AlternateContent></w:styles>"#
+            );
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/styles.xml" ContentType="{wml}styles+xml"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:pPr><w:pStyle w:val="MyStyle"/></w:pPr></w:p></w:body></w:document>"#
+                    ),
+                ),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rS" Type="{NS_R}/styles" Target="styles.xml"/></Relationships>"#
+                    ),
+                ),
+                ("word/styles.xml", styles),
+            ])
+        };
+        for (label, v_uri) in [("literal", "urn:vendor"), ("single-entity", "&a;")] {
+            let rep = doc_check(&styles_pkg(v_uri));
+            assert!(!rep.findings.iter().any(|f| f.rule == "REF-STYLE"), "styles ({label}) must not manufacture REF-STYLE: {rep:?}");
+            assert_eq!(rep.verdict, Verdict::Pass, "styles ({label}): {rep:?}");
+        }
+
+        // 2. numbering.xml: <w:abstractNum w:abstractNumId="2"/> inside <v:AlternateContent> -> no false NUM-DANGLING.
+        let num_pkg = |v_uri: &str| {
+            let numbering = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE w:numbering [<!ENTITY a "urn:vendor"><!ENTITY n "&a;"><!ELEMENT w:numbering ANY>]><w:numbering xmlns:w="{NS_W}" xmlns:v="{v_uri}"><v:AlternateContent><w:abstractNum w:abstractNumId="2"/></v:AlternateContent><w:num w:numId="1"><w:abstractNumId w:val="2"/></w:num></w:numbering>"#
+            );
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/numbering.xml" ContentType="{wml}numbering+xml"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:p></w:body></w:document>"#
+                    ),
+                ),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rN" Type="{NS_R}/numbering" Target="numbering.xml"/></Relationships>"#
+                    ),
+                ),
+                ("word/numbering.xml", numbering),
+            ])
+        };
+        for (label, v_uri) in [("literal", "urn:vendor"), ("single-entity", "&a;")] {
+            let rep = doc_check(&num_pkg(v_uri));
+            assert!(!rep.findings.iter().any(|f| f.rule == "NUM-DANGLING"), "numbering ({label}) must not manufacture NUM-DANGLING: {rep:?}");
+            assert_eq!(rep.verdict, Verdict::Pass, "numbering ({label}): {rep:?}");
+        }
+
+        // 3. settings.xml: <w:attachedSchema w:val="urn:example"/> inside <v:AlternateContent> -> no false unattached note.
+        let schema_pkg = |v_uri: &str| {
+            let settings = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE w:settings [<!ENTITY a "urn:vendor"><!ENTITY n "&a;"><!ELEMENT w:settings ANY>]><w:settings xmlns:w="{NS_W}" xmlns:v="{v_uri}"><v:AlternateContent><w:attachedSchema w:val="urn:example"/></v:AlternateContent></w:settings>"#
+            );
+            let item_props = format!(
+                r#"<?xml version="1.0"?><ds:datastoreItem xmlns:ds="{NS_DS}" ds:itemID="{{00000000-0000-0000-0000-000000000001}}"><ds:schemaRefs><ds:schemaRef ds:uri="urn:example"/></ds:schemaRefs></ds:datastoreItem>"#
+            );
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/settings.xml" ContentType="{wml}settings+xml"/><Override PartName="/customXml/itemProps1.xml" ContentType="{}"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                        package::CUSTOM_XML_PROPS_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                ("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#)),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rSet" Type="{NS_R}/settings" Target="settings.xml"/><Relationship Id="rCx" Type="{NS_R}/customXml" Target="../customXml/item1.xml"/></Relationships>"#
+                    ),
+                ),
+                ("word/settings.xml", settings),
+                ("customXml/item1.xml", r#"<?xml version="1.0"?><root/>"#.to_string()),
+                (
+                    "customXml/_rels/item1.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rP" Type="{NS_R}/customXmlProps" Target="itemProps1.xml"/></Relationships>"#
+                    ),
+                ),
+                ("customXml/itemProps1.xml", item_props),
+            ])
+        };
+        for (label, v_uri) in [("literal", "urn:vendor"), ("single-entity", "&a;")] {
+            let rep = doc_check(&schema_pkg(v_uri));
+            assert!(
+                !rep.coverage_notes.iter().any(|n| n.contains("is not attached in settings.xml")),
+                "settings ({label}) must not emit false unattached-schema note: {rep:?}"
+            );
+            assert_eq!(rep.verdict, Verdict::Pass, "settings ({label}): {rep:?}");
+        }
+    }
+
+    #[test]
+    fn r5_p3_provably_foreign_entity_wrapper_preserves_comment_links() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+
+        // Direction 1 (Ex): provably foreign wrappers must retain all 3 COMMENTEX-LINK warnings
+        // (matching the literal urn:vendor control), and plain-entity cases stay Pass.
+        let ex_cases: &[(&str, &str, &str, Verdict)] = &[
+            ("literal", r#"<!ENTITY a "urn:vendor"><!ENTITY n "&a;">"#, r#"<v:AlternateContent xmlns:v="urn:vendor">"#, Verdict::Pass),
+            ("single-entity-full", r#"<!ENTITY a "urn:vendor"><!ENTITY n "&a;">"#, r#"<v:AlternateContent xmlns:v="&a;">"#, Verdict::Pass),
+            ("prefixed-entity", r#"<!ENTITY a "xyz">"#, r#"<v:AlternateContent xmlns:v="urn:vendor:&a;">"#, Verdict::Pass),
+            ("default-ns-entity", r#"<!ENTITY a "urn:vendor">"#, r#"<AlternateContent xmlns="&a;">"#, Verdict::Pass),
+            ("nested-entity-full", r#"<!ENTITY a "urn:vendor"><!ENTITY n "&a;">"#, r#"<v:AlternateContent xmlns:v="&n;">"#, Verdict::Incomplete),
+        ];
+        for &(label, entities_dtd, open_tag, expected_verdict) in ex_cases {
+            let close_tag = if open_tag.starts_with("<v:") { "</v:AlternateContent>" } else { "</AlternateContent>" };
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [{entities_dtd}<!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}">{open_tag}<e:commentEx e:paraId="00000003"></e:commentEx>{close_tag}</e:commentsEx>"#
+            );
+            let bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let rep = doc_check(&bytes);
+            let links: Vec<_> = rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(links.len(), 3, "Ex provably foreign wrapper ({label}) must retain all 3 warnings: {rep:?}");
+            assert_eq!(rep.verdict, expected_verdict, "Ex provably foreign wrapper ({label}) verdict: {rep:?}");
+            let full = validate_bytes(&bytes);
+            let full_links: Vec<_> = full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(full_links.len(), 3, "Ex validate_bytes ({label}): {full:?}");
+            assert_eq!(full.verdict, expected_verdict, "Ex validate_bytes ({label}) verdict: {full:?}");
+        }
+
+        // Direction 2 (CID): provably foreign wrappers must retain both COMMENTEX-LINK warnings.
+        let cid_cases: &[(&str, &str, &str, Verdict)] = &[
+            ("literal", r#"<!ENTITY a "urn:vendor"><!ENTITY n "&a;">"#, r#"<v:AlternateContent xmlns:v="urn:vendor">"#, Verdict::Pass),
+            ("single-entity-full", r#"<!ENTITY a "urn:vendor"><!ENTITY n "&a;">"#, r#"<v:AlternateContent xmlns:v="&a;">"#, Verdict::Pass),
+            ("prefixed-entity", r#"<!ENTITY a "xyz">"#, r#"<v:AlternateContent xmlns:v="urn:vendor:&a;">"#, Verdict::Pass),
+            ("default-ns-entity", r#"<!ENTITY a "urn:vendor">"#, r#"<AlternateContent xmlns="&a;">"#, Verdict::Pass),
+            ("nested-entity-full", r#"<!ENTITY a "urn:vendor"><!ENTITY n "&a;">"#, r#"<v:AlternateContent xmlns:v="&n;">"#, Verdict::Incomplete),
+        ];
+        for &(label, entities_dtd, open_tag, expected_verdict) in cid_cases {
+            let close_tag = if open_tag.starts_with("<v:") { "</v:AlternateContent>" } else { "</AlternateContent>" };
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [{entities_dtd}<!ELEMENT c:commentsIds ANY>]><c:commentsIds xmlns:c="{NS_W16CID}">{open_tag}<c:commentId c:paraId="00000004" c:durableId="00000004"></c:commentId>{close_tag}</c:commentsIds>"#
+            );
+            let bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let rep = doc_check(&bytes);
+            let links: Vec<_> = rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(links.len(), 2, "CID provably foreign wrapper ({label}) must retain both warnings: {rep:?}");
+            assert_eq!(rep.verdict, expected_verdict, "CID provably foreign wrapper ({label}) verdict: {rep:?}");
+            let full = validate_bytes(&bytes);
+            let full_links: Vec<_> = full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(full_links.len(), 2, "CID validate_bytes ({label}): {full:?}");
+            assert_eq!(full.verdict, expected_verdict, "CID validate_bytes ({label}) verdict: {full:?}");
+        }
+
+        // Control: MC-possible entity bindings (exact MC URI via default namespace, or matching MC prefix
+        // with unknown entity) still suppress conservatively and mark Incomplete.
+        let mc_default_ext = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY a "{NS_MC}"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}" xmlns:u="urn:u"><AlternateContent xmlns="&a;"><Choice Requires="u"><e:commentEx e:paraId="00000003"/></Choice><Fallback><e:commentEx e:paraId="00000001"/></Fallback></AlternateContent></e:commentsEx>"#
+        );
+        let mc_def_rep = doc_check(&commentex_package_with_comments(&comments_1, &mc_default_ext, Some(&cids_only_1)));
+        assert!(!mc_def_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "MC default-ns control: {mc_def_rep:?}");
+        assert_eq!(mc_def_rep.verdict, Verdict::Incomplete, "MC default-ns control: {mc_def_rep:?}");
+
+        let mc_uncertain_ext = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY yr "2006">]><e:commentsEx xmlns:e="{NS_W15}" xmlns:u="urn:u"><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/&yr;"><mc:Choice Requires="u"><e:commentEx e:paraId="00000003"/></mc:Choice><mc:Fallback><e:commentEx e:paraId="00000001"/></mc:Fallback></mc:AlternateContent></e:commentsEx>"#
+        );
+        let mc_unc_rep = doc_check(&commentex_package_with_comments(&comments_1, &mc_uncertain_ext, Some(&cids_only_1)));
+        assert!(!mc_unc_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "MC uncertain-prefix control: {mc_unc_rep:?}");
+        assert_eq!(mc_unc_rep.verdict, Verdict::Incomplete, "MC uncertain-prefix control: {mc_unc_rep:?}");
+    }
+
+    #[test]
+    fn r5_p4_undeclared_prefix_wrapper_does_not_suppress_comment_definitions() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+
+        // Ex with DTD removed and xmlns:v omitted: commentEx inside <v:AlternateContent> is read
+        // (all 3 COMMENTEX-LINK warnings retained) and main scan still reports XML-UNDECLARED-PREFIX.
+        let ext_xml = format!(
+            r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+        );
+        let mut g_ext = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+        let parsed_ext = scan::parse_comments_extended(&ext_xml, 100, &mut g_ext).expect("valid XML");
+        assert_eq!(parsed_ext.entries.len(), 1, "undeclared prefix wrapper must not suppress commentEx");
+        assert!(!g_ext.unresolved(), "undeclared prefix wrapper must not mark Ex guard unresolved");
+
+        let ex_bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+        let ex_full = validate_bytes(&ex_bytes);
+        let ex_links: Vec<_> = ex_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(ex_links.len(), 3, "undeclared prefix wrapper in Ex must keep all 3 links: {ex_full:?}");
+        assert!(ex_full.findings.iter().any(|f| f.rule == "XML-UNDECLARED-PREFIX"), "Ex must still report XML-UNDECLARED-PREFIX: {ex_full:?}");
+
+        // CID analog: commentId inside <v:AlternateContent> is read (both COMMENTEX-LINK warnings retained).
+        let cids_xml = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><v:AlternateContent><c:commentId c:paraId="00000004" c:durableId="00000004"></c:commentId></v:AlternateContent></c:commentsIds>"#
+        );
+        let mut g_cid = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+        let (parsed_ids, _) = scan::parse_comments_ids(&cids_xml, 100, &mut g_cid).expect("valid XML");
+        assert_eq!(parsed_ids.len(), 1, "undeclared prefix wrapper must not suppress commentId");
+        assert!(!g_cid.unresolved(), "undeclared prefix wrapper must not mark CID guard unresolved");
+
+        let cid_bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+        let cid_full = validate_bytes(&cid_bytes);
+        let cid_links: Vec<_> = cid_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(cid_links.len(), 2, "undeclared prefix wrapper in CID must keep both links: {cid_full:?}");
+        assert!(cid_full.findings.iter().any(|f| f.rule == "XML-UNDECLARED-PREFIX"), "CID must still report XML-UNDECLARED-PREFIX: {cid_full:?}");
+    }
+
+    #[test]
+    fn r5_p5_skipped_comment_element_without_possible_key_does_not_withhold() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+
+        // Ex: keyless and foreign-keyed commentEx inside skipped Fallback (empty and explicit start/end tags)
+        // must keep all 3 warnings and Pass, matching the unwrapped control.
+        for (label, inner) in [
+            ("empty-keyless", "<e:commentEx/>"),
+            ("explicit-keyless", "<e:commentEx></e:commentEx>"),
+            ("empty-foreign-key", r#"<e:commentEx u:paraId="00000001"/>"#),
+            ("explicit-foreign-key", r#"<e:commentEx u:paraId="00000001"></e:commentEx>"#),
+        ] {
+            let unwrapped = format!(
+                r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}" xmlns:u="urn:u">{inner}<e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+            );
+            let wrapped = format!(
+                r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback>{inner}</mc:Fallback></mc:AlternateContent><e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+            );
+            let un_rep = doc_check(&commentex_package_with_comments(&comments_1, &unwrapped, Some(&cids_only_1)));
+            let wr_rep = doc_check(&commentex_package_with_comments(&comments_1, &wrapped, Some(&cids_only_1)));
+            let un_links: Vec<_> = un_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            let wr_links: Vec<_> = wr_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(un_links.len(), 3, "Ex unwrapped ({label}): {un_rep:?}");
+            assert_eq!(wr_links.len(), 3, "Ex wrapped ({label}) must keep all 3 warnings: {wr_rep:?}");
+            assert_eq!(wr_rep.verdict, Verdict::Pass, "Ex wrapped ({label}) must Pass: {wr_rep:?}");
+
+            let mut g_ext = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            assert!(scan::parse_comments_extended(&wrapped, 100, &mut g_ext).is_some());
+            assert!(!g_ext.unresolved(), "direct Ex parse ({label}) must stay resolved");
+        }
+
+        // CID: keyless and foreign-keyed commentId inside skipped Fallback must keep both warnings and Pass.
+        for (label, inner) in [
+            ("empty-keyless", "<c:commentId/>"),
+            ("explicit-keyless", "<c:commentId></c:commentId>"),
+            ("empty-foreign-key", r#"<c:commentId u:paraId="00000001"/>"#),
+            ("explicit-foreign-key", r#"<c:commentId u:paraId="00000001"></c:commentId>"#),
+        ] {
+            let unwrapped = format!(
+                r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:u="urn:u">{inner}<c:commentId c:paraId="00000004" c:durableId="00000004"/></c:commentsIds>"#
+            );
+            let wrapped = format!(
+                r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback>{inner}</mc:Fallback></mc:AlternateContent><c:commentId c:paraId="00000004" c:durableId="00000004"/></c:commentsIds>"#
+            );
+            let un_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_only_1, Some(&unwrapped)));
+            let wr_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_only_1, Some(&wrapped)));
+            let un_links: Vec<_> = un_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            let wr_links: Vec<_> = wr_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(un_links.len(), 2, "CID unwrapped ({label}): {un_rep:?}");
+            assert_eq!(wr_links.len(), 2, "CID wrapped ({label}) must keep both warnings: {wr_rep:?}");
+            assert_eq!(wr_rep.verdict, Verdict::Pass, "CID wrapped ({label}) must Pass: {wr_rep:?}");
+
+            let mut g_cid = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+            assert!(scan::parse_comments_ids(&wrapped, 100, &mut g_cid).is_some());
+            assert!(!g_cid.unresolved(), "direct CID parse ({label}) must stay resolved");
+        }
+
+        // Controls: real W15 key, entity-spelled W15 key, and unresolved-prefix paraId still withhold + Incomplete.
+        for (label, dtd, extra_ns, inner) in [
+            ("real-key", "", "", r#"<e:commentEx e:paraId="00000001"/>"#),
+            ("entity-key", r#"<!DOCTYPE e:commentsEx [<!ENTITY p "00000001"><!ELEMENT e:commentsEx ANY>]>"#, "", r#"<e:commentEx e:paraId="&p;"/>"#),
+            (
+                "unresolved-key-ns",
+                r#"<!DOCTYPE e:commentsEx [<!ENTITY w "{NS_W15}"><!ELEMENT e:commentsEx ANY>]>"#,
+                r#" xmlns:x="&w;""#,
+                r#"<e:commentEx x:paraId="00000001"/>"#,
+            ),
+        ] {
+            let dtd = dtd.replace("{NS_W15}", NS_W15);
+            let wrapped = format!(
+                r#"<?xml version="1.0"?>{dtd}<e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"{extra_ns}><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback>{inner}</mc:Fallback></mc:AlternateContent><e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+            );
+            let rep = doc_check(&commentex_package_with_comments(&comments_1, &wrapped, Some(&cids_only_1)));
+            let links: Vec<_> = rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(links.len(), 2, "Ex control ({label}) must withhold CID 1 missing-Ex warning: {rep:?}");
+            assert_eq!(rep.verdict, Verdict::Incomplete, "Ex control ({label}) must be Incomplete: {rep:?}");
+        }
+    }
+
+    #[test]
+    fn r6_r5_1_literal_suffix_rules_out_mc_when_declaration_unavailable() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+        let mc_head = "http://schemas.openxmlformats.org/markup-compatibility/";
+
+        // Both declaration orders (ENTITY first vs ELEMENT first) x both directions (Ex and CID)
+        // for `H&a;X`: trailing literal `X` provably cannot end in MC URI's `6`, so the wrapper
+        // must never suppress and must retain all genuine warnings in both entry points (with
+        // Pass when `&a;`'s declaration is verified or literal, and independent DTD-verification
+        // Incomplete — never skipped-definition loss — when `<!ELEMENT>` precedes `<!ENTITY>`).
+        for (order, dtd_ex, dtd_cid, binding, expected_verdict) in [
+            (
+                "entity-first",
+                r#"<!DOCTYPE e:commentsEx [<!ENTITY a "2007"><!ELEMENT e:commentsEx ANY>]>"#,
+                r#"<!DOCTYPE c:commentsIds [<!ENTITY a "2007"><!ELEMENT c:commentsIds ANY>]>"#,
+                format!("{mc_head}&a;X"),
+                Verdict::Pass,
+            ),
+            (
+                "element-first",
+                r#"<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY a "2007">]>"#,
+                r#"<!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY a "2007">]>"#,
+                format!("{mc_head}&a;X"),
+                Verdict::Incomplete,
+            ),
+            (
+                "element-first-literal-control",
+                r#"<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY a "2007">]>"#,
+                r#"<!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY a "2007">]>"#,
+                format!("{mc_head}2007X"),
+                Verdict::Pass,
+            ),
+            (
+                "element-first-charref-suffix",
+                r#"<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY a "2006">]>"#,
+                r#"<!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY a "2006">]>"#,
+                format!("{mc_head}&a;&#x58;"),
+                Verdict::Incomplete,
+            ),
+        ] {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?>{dtd_ex}<e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="{binding}"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let mut g_ext = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            let parsed_ext = scan::parse_comments_extended(&ext_xml, 100, &mut g_ext).expect("valid XML");
+            assert_eq!(parsed_ext.entries.len(), 1, "R5-1 direct Ex ({order}) must read wrapped commentEx");
+            assert!(!g_ext.unresolved(), "R5-1 direct Ex ({order}) must not mark guard unresolved");
+
+            let ex_bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let ex_rep = doc_check(&ex_bytes);
+            let ex_links: Vec<_> = ex_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(ex_links.len(), 3, "R5-1 Ex ({order}) must keep all 3 warnings: {ex_rep:?}");
+            assert_eq!(ex_rep.verdict, expected_verdict, "R5-1 Ex ({order}) verdict: {ex_rep:?}");
+            assert!(
+                !ex_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R5-1 Ex ({order}) must not report skipped definitions: {ex_rep:?}"
+            );
+            let ex_full = validate_bytes(&ex_bytes);
+            let ex_full_links: Vec<_> = ex_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(ex_full_links.len(), 3, "R5-1 Ex validate_bytes ({order}): {ex_full:?}");
+            assert_eq!(ex_full.verdict, expected_verdict, "R5-1 Ex validate_bytes ({order}) verdict: {ex_full:?}");
+
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?>{dtd_cid}<c:commentsIds xmlns:c="{NS_W16CID}"><v:AlternateContent xmlns:v="{binding}"><c:commentId c:paraId="00000004" c:durableId="00000004"></c:commentId></v:AlternateContent></c:commentsIds>"#
+            );
+            let mut g_cid = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+            let (parsed_ids, _) = scan::parse_comments_ids(&cids_xml, 100, &mut g_cid).expect("valid XML");
+            assert_eq!(parsed_ids.len(), 1, "R5-1 direct CID ({order}) must read wrapped commentId");
+            assert!(!g_cid.unresolved(), "R5-1 direct CID ({order}) must not mark guard unresolved");
+
+            let cid_bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let cid_rep = doc_check(&cid_bytes);
+            let cid_links: Vec<_> = cid_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(cid_links.len(), 2, "R5-1 CID ({order}) must keep both warnings: {cid_rep:?}");
+            assert_eq!(cid_rep.verdict, expected_verdict, "R5-1 CID ({order}) verdict: {cid_rep:?}");
+            assert!(
+                !cid_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R5-1 CID ({order}) must not report skipped definitions: {cid_rep:?}"
+            );
+            let cid_full = validate_bytes(&cid_bytes);
+            let cid_full_links: Vec<_> = cid_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(cid_full_links.len(), 2, "R5-1 CID validate_bytes ({order}): {cid_full:?}");
+            assert_eq!(cid_full.verdict, expected_verdict, "R5-1 CID validate_bytes ({order}) verdict: {cid_full:?}");
+        }
+
+        // Controls: `H&a;` alone with unavailable declaration (and `H&a;6`, compatible tail) must
+        // stay conservatively suppressed + Incomplete; readable `<!ENTITY a "2006">` must also suppress.
+        for (label, dtd_ex, binding) in [
+            ("unavailable-prefix-only", r#"<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY a "2007">]>"#, format!("{mc_head}&a;")),
+            ("unavailable-compatible-tail", r#"<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY a "200">]>"#, format!("{mc_head}&a;6")),
+            ("readable-exact-mc", r#"<!DOCTYPE e:commentsEx [<!ENTITY a "2006"><!ELEMENT e:commentsEx ANY>]>"#, format!("{mc_head}&a;")),
+        ] {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?>{dtd_ex}<e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="{binding}"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1)));
+            assert!(!rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "R5-1 control ({label}) must suppress: {rep:?}");
+            assert_eq!(rep.verdict, Verdict::Incomplete, "R5-1 control ({label}) must be Incomplete: {rep:?}");
+        }
+    }
+
+    #[test]
+    fn r6_r5_2_entity_spelled_foreign_key_and_element_ns_do_not_withhold() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+
+        // Ex direction: entity-spelled provably foreign key namespace AND foreign element namespace
+        // inside skipped Fallback (empty and paired tags) must keep all 3 warnings and Pass, matching
+        // the literal `urn:vendor:vendor` control in both entry points.
+        for (label, inner) in [
+            ("literal-foreign-key-empty", r#"<e:commentEx xmlns:z="urn:vendor:vendor" z:paraId="00000001"/>"#),
+            ("entity-foreign-key-empty", r#"<e:commentEx xmlns:z="urn:vendor:&a;" z:paraId="00000001"/>"#),
+            ("entity-foreign-key-paired", r#"<e:commentEx xmlns:z="urn:vendor:&a;" z:paraId="00000001"></e:commentEx>"#),
+            ("entity-foreign-elem-empty", r#"<z:commentEx xmlns:z="urn:vendor:&a;" e:paraId="00000001"/>"#),
+            ("entity-foreign-elem-paired", r#"<z:commentEx xmlns:z="urn:vendor:&a;" e:paraId="00000001"></z:commentEx>"#),
+        ] {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY a "vendor"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback>{inner}</mc:Fallback></mc:AlternateContent><e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+            );
+            let bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let rep = doc_check(&bytes);
+            let links: Vec<_> = rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(links.len(), 3, "R5-2 Ex ({label}) must keep all 3 warnings: {rep:?}");
+            assert_eq!(rep.verdict, Verdict::Pass, "R5-2 Ex ({label}) must Pass: {rep:?}");
+            let full = validate_bytes(&bytes);
+            let full_links: Vec<_> = full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(full_links.len(), 3, "R5-2 Ex validate_bytes ({label}): {full:?}");
+            assert_eq!(full.verdict, Verdict::Pass, "R5-2 Ex validate_bytes ({label}) verdict: {full:?}");
+
+            let mut g_ext = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            assert!(scan::parse_comments_extended(&ext_xml, 100, &mut g_ext).is_some());
+            assert!(!g_ext.unresolved(), "R5-2 direct Ex parse ({label}) must stay resolved");
+        }
+
+        // CID direction: entity-spelled provably foreign key/element namespace inside skipped Fallback
+        // must keep both warnings and Pass in both entry points.
+        for (label, inner) in [
+            ("literal-foreign-key-empty", r#"<c:commentId xmlns:z="urn:vendor:vendor" z:paraId="00000001"/>"#),
+            ("entity-foreign-key-empty", r#"<c:commentId xmlns:z="urn:vendor:&a;" z:paraId="00000001"/>"#),
+            ("entity-foreign-key-paired", r#"<c:commentId xmlns:z="urn:vendor:&a;" z:paraId="00000001"></c:commentId>"#),
+            ("entity-foreign-elem-empty", r#"<z:commentId xmlns:z="urn:vendor:&a;" c:paraId="00000001"/>"#),
+            ("entity-foreign-elem-paired", r#"<z:commentId xmlns:z="urn:vendor:&a;" c:paraId="00000001"></z:commentId>"#),
+        ] {
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ENTITY a "vendor"><!ELEMENT c:commentsIds ANY>]><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback>{inner}</mc:Fallback></mc:AlternateContent><c:commentId c:paraId="00000004" c:durableId="00000004"/></c:commentsIds>"#
+            );
+            let bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let rep = doc_check(&bytes);
+            let links: Vec<_> = rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(links.len(), 2, "R5-2 CID ({label}) must keep both warnings: {rep:?}");
+            assert_eq!(rep.verdict, Verdict::Pass, "R5-2 CID ({label}) must Pass: {rep:?}");
+            let full = validate_bytes(&bytes);
+            let full_links: Vec<_> = full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(full_links.len(), 2, "R5-2 CID validate_bytes ({label}): {full:?}");
+            assert_eq!(full.verdict, Verdict::Pass, "R5-2 CID validate_bytes ({label}) verdict: {full:?}");
+
+            let mut g_cid = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+            assert!(scan::parse_comments_ids(&cids_xml, 100, &mut g_cid).is_some());
+            assert!(!g_cid.unresolved(), "R5-2 direct CID parse ({label}) must stay resolved");
+        }
+
+        // Controls: entity binding to the actual W15 / W16CID URI (on key or element) still withholds
+        // the one counterpart edge and marks Incomplete; undeclared key prefix also stays possible.
+        for (label, inner) in [
+            ("w15-key-entity", r#"<e:commentEx xmlns:z="&w;" z:paraId="00000001"/>"#),
+            ("w15-elem-entity", r#"<z:commentEx xmlns:z="&w;" e:paraId="00000001"/>"#),
+        ] {
+            let ex_w15_ctrl = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY w "{NS_W15}"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback>{inner}</mc:Fallback></mc:AlternateContent><e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+            );
+            let ex_w15_rep = doc_check(&commentex_package_with_comments(&comments_1, &ex_w15_ctrl, Some(&cids_only_1)));
+            assert_eq!(
+                ex_w15_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                2,
+                "R5-2 Ex control ({label}) must withhold 1 edge: {ex_w15_rep:?}"
+            );
+            assert_eq!(ex_w15_rep.verdict, Verdict::Incomplete, "R5-2 Ex control ({label}) verdict: {ex_w15_rep:?}");
+        }
+
+        for (label, inner) in [
+            ("w16cid-key-entity", r#"<c:commentId xmlns:z="&w;" z:paraId="00000001"/>"#),
+            ("w16cid-elem-entity", r#"<z:commentId xmlns:z="&w;" c:paraId="00000001"/>"#),
+        ] {
+            let cid_w16_ctrl = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ENTITY w "{NS_W16CID}"><!ELEMENT c:commentsIds ANY>]><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback>{inner}</mc:Fallback></mc:AlternateContent><c:commentId c:paraId="00000004" c:durableId="00000004"/></c:commentsIds>"#
+            );
+            let cid_w16_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cid_w16_ctrl)));
+            assert_eq!(
+                cid_w16_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                1,
+                "R5-2 CID control ({label}) must withhold 1 edge: {cid_w16_rep:?}"
+            );
+            assert_eq!(cid_w16_rep.verdict, Verdict::Incomplete, "R5-2 CID control ({label}) verdict: {cid_w16_rep:?}");
+        }
+
+        // Undeclared key prefix control: matches existing literal-control behavior (still treated as possible).
+        let ex_undecl_key = format!(
+            r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback><e:commentEx z:paraId="00000001"/></mc:Fallback></mc:AlternateContent><e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+        );
+        let mut g_undecl = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+        assert!(scan::parse_comments_extended(&ex_undecl_key, 100, &mut g_undecl).is_some());
+        assert!(g_undecl.unresolved(), "R5-2 undeclared key prefix control must stay possible");
+    }
+
+    #[test]
+    fn r6_r5_3_over_budget_padded_binding_returns_uncertain() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+
+        // Short padded numeric ref (22 bytes total: `&a;` + `&#000000000000117;rn` = `'u'rn`, foreign):
+        // fits well within the 512-byte budget, so it proves Foreign and retains all 3 warnings
+        // (verdict is Incomplete because the entity replacement text contains `&`).
+        let short_repl = format!("&#{}117;rn:vendor", "0".repeat(12));
+        let short_ext = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY a "{short_repl}"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="&a;"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+        );
+        let short_rep = doc_check(&commentex_package_with_comments(&comments_1, &short_ext, Some(&cids_only_1)));
+        assert_eq!(
+            short_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+            3,
+            "R5-3 short padded foreign binding must classify Foreign: {short_rep:?}"
+        );
+        assert_eq!(short_rep.verdict, Verdict::Incomplete, "R5-3 short padded foreign binding verdict: {short_rep:?}");
+
+        // Over-512-byte padded numeric ref (~522 and ~1,036 bytes total): must exhaust the real byte
+        // budget BEFORE decoding and fall back to Uncertain (suppressing conservatively + Incomplete).
+        for zeros in [512usize, 1026usize] {
+            let padded_repl = format!("&#{z}117;rn:vendor", z = "0".repeat(zeros));
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY a "{padded_repl}"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="&a;"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1)));
+            assert!(
+                !rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+                "R5-3 over-budget padded binding ({zeros} zeros) must fall back to Uncertain/suppressed: {rep:?}"
+            );
+            assert_eq!(rep.verdict, Verdict::Incomplete, "R5-3 over-budget padded binding ({zeros} zeros) verdict: {rep:?}");
+        }
+    }
+
+    #[test]
+    fn r7_r6_1_nested_numeric_ampersand_does_not_hide_outer_suffix() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+        let mc_head = "http://schemas.openxmlformats.org/markup-compatibility/";
+
+        // R6-1 wrapper path: `<!ENTITY b "2007"><!ENTITY a "&#38;b;">` (and hex `&#x26;b;`) with
+        // `H&a;X` in BOTH declaration orders (ENTITY first and ELEMENT first), both Ex and CID.
+        for (label, dtd_ex, dtd_cid) in [
+            (
+                "entity-first-dec",
+                r#"<!DOCTYPE e:commentsEx [<!ENTITY b "2007"><!ENTITY a "&#38;b;"><!ELEMENT e:commentsEx ANY>]>"#,
+                r#"<!DOCTYPE c:commentsIds [<!ENTITY b "2007"><!ENTITY a "&#38;b;"><!ELEMENT c:commentsIds ANY>]>"#,
+            ),
+            (
+                "entity-first-hex",
+                r#"<!DOCTYPE e:commentsEx [<!ENTITY b "2007"><!ENTITY a "&#x26;b;"><!ELEMENT e:commentsEx ANY>]>"#,
+                r#"<!DOCTYPE c:commentsIds [<!ENTITY b "2007"><!ENTITY a "&#x26;b;"><!ELEMENT c:commentsIds ANY>]>"#,
+            ),
+            (
+                "element-first-dec",
+                r#"<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY b "2007"><!ENTITY a "&#38;b;">]>"#,
+                r#"<!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY b "2007"><!ENTITY a "&#38;b;">]>"#,
+            ),
+            (
+                "element-first-hex",
+                r#"<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY b "2007"><!ENTITY a "&#x26;b;">]>"#,
+                r#"<!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY b "2007"><!ENTITY a "&#x26;b;">]>"#,
+            ),
+        ] {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?>{dtd_ex}<e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="{mc_head}&a;X"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let mut g_ext = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            let parsed_ext = scan::parse_comments_extended(&ext_xml, 100, &mut g_ext).expect("valid XML");
+            assert_eq!(parsed_ext.entries.len(), 1, "R6-1 direct Ex ({label}) must read wrapped commentEx");
+            assert!(!g_ext.unresolved(), "R6-1 direct Ex ({label}) must not mark guard unresolved");
+
+            let ex_bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let ex_rep = doc_check(&ex_bytes);
+            assert_eq!(
+                ex_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                3,
+                "R6-1 Ex ({label}) must retain all 3 warnings: {ex_rep:?}"
+            );
+            assert!(
+                !ex_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R6-1 Ex ({label}) must not report skipped definitions: {ex_rep:?}"
+            );
+            let ex_full = validate_bytes(&ex_bytes);
+            assert_eq!(ex_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(), 3, "R6-1 Ex validate_bytes ({label}): {ex_full:?}");
+
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?>{dtd_cid}<c:commentsIds xmlns:c="{NS_W16CID}"><v:AlternateContent xmlns:v="{mc_head}&a;X"><c:commentId c:paraId="00000004" c:durableId="00000004"></c:commentId></v:AlternateContent></c:commentsIds>"#
+            );
+            let mut g_cid = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+            let (parsed_ids, _) = scan::parse_comments_ids(&cids_xml, 100, &mut g_cid).expect("valid XML");
+            assert_eq!(parsed_ids.len(), 1, "R6-1 direct CID ({label}) must read wrapped commentId");
+            assert!(!g_cid.unresolved(), "R6-1 direct CID ({label}) must not mark guard unresolved");
+
+            let cid_bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let cid_rep = doc_check(&cid_bytes);
+            assert_eq!(
+                cid_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                2,
+                "R6-1 CID ({label}) must retain both warnings: {cid_rep:?}"
+            );
+            assert!(
+                !cid_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R6-1 CID ({label}) must not report skipped definitions: {cid_rep:?}"
+            );
+            let cid_full = validate_bytes(&cid_bytes);
+            assert_eq!(cid_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(), 2, "R6-1 CID validate_bytes ({label}): {cid_full:?}");
+        }
+
+        // R6-1 skipped-key path: `xmlns:z="&a;X"` with `z:paraId` inside skipped Fallback must not
+        // withhold the counterpart edge (3 Ex / 2 CID warnings retained).
+        for (label, amp) in [("dec", "&#38;"), ("hex", "&#x26;")] {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY b "2007"><!ENTITY a "{amp}b;"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback><e:commentEx xmlns:z="&a;X" z:paraId="00000001"/></mc:Fallback></mc:AlternateContent><e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+            );
+            let ex_bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let ex_rep = doc_check(&ex_bytes);
+            assert_eq!(
+                ex_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                3,
+                "R6-1 skipped-key Ex ({label}) must retain all 3 warnings: {ex_rep:?}"
+            );
+            let ex_full = validate_bytes(&ex_bytes);
+            assert_eq!(
+                ex_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                3,
+                "R6-1 skipped-key Ex validate_bytes ({label}): {ex_full:?}"
+            );
+
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ENTITY b "2007"><!ENTITY a "{amp}b;"><!ELEMENT c:commentsIds ANY>]><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback><c:commentId xmlns:z="&a;X" z:paraId="00000001"/></mc:Fallback></mc:AlternateContent><c:commentId c:paraId="00000004" c:durableId="00000004"/></c:commentsIds>"#
+            );
+            let cid_bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let cid_rep = doc_check(&cid_bytes);
+            assert_eq!(
+                cid_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                2,
+                "R6-1 skipped-key CID ({label}) must retain both warnings: {cid_rep:?}"
+            );
+            let cid_full = validate_bytes(&cid_bytes);
+            assert_eq!(
+                cid_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                2,
+                "R6-1 skipped-key CID validate_bytes ({label}): {cid_full:?}"
+            );
+        }
+
+        // Controls that must stay conservatively suppressed (0 warnings, Incomplete):
+        // b="2006" with no suffix (generated `b;` must NOT be treated as literal), and b="200" with compatible suffix `6`.
+        for (label, b_val, suffix) in [("exact-no-suffix", "2006", ""), ("compatible-suffix-6", "200", "6")] {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY b "{b_val}"><!ENTITY a "&#38;b;"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="{mc_head}&a;{suffix}"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1)));
+            assert!(!rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "R6-1 control ({label}) must suppress: {rep:?}");
+            assert_eq!(rep.verdict, Verdict::Incomplete, "R6-1 control ({label}) must be Incomplete: {rep:?}");
+        }
+    }
+
+    #[test]
+    fn r7_r6_2_incompatible_buffered_segment_decided_before_budget_exit() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+        let mc_head = "http://schemas.openxmlformats.org/markup-compatibility/";
+        let pad500 = "0".repeat(500);
+
+        // ELEMENT first (declaration of `&a;` unavailable -> wildcard mode): literal middle segments
+        // `02` and `X` lie wholly within the first ~60 bytes and occur nowhere in remaining `2006`.
+        // Both short `&#54;` and 500-zero-padded `&#000...54;` must classify Foreign and keep 3/2 warnings.
+        for (label, middle, ref_tail) in [
+            ("middle-02-short", "02", "&#54;".to_string()),
+            ("middle-02-padded", "02", format!("&#{pad500}54;")),
+            ("middle-X-short", "X", "&#54;".to_string()),
+            ("middle-X-padded", "X", format!("&#{pad500}54;")),
+        ] {
+            let binding = format!("{mc_head}&a;{middle}{ref_tail}");
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY a "2">]><e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="{binding}"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let mut g_ext = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            let parsed_ext = scan::parse_comments_extended(&ext_xml, 100, &mut g_ext).expect("valid XML");
+            assert_eq!(parsed_ext.entries.len(), 1, "R6-2 direct Ex ({label}) must read wrapped commentEx");
+            assert!(!g_ext.unresolved(), "R6-2 direct Ex ({label}) must not mark guard unresolved");
+
+            let ex_bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let ex_rep = doc_check(&ex_bytes);
+            assert_eq!(
+                ex_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                3,
+                "R6-2 Ex ({label}) must keep all 3 warnings: {ex_rep:?}"
+            );
+            assert!(
+                !ex_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R6-2 Ex ({label}) must not report skipped definitions: {ex_rep:?}"
+            );
+            let ex_full = validate_bytes(&ex_bytes);
+            assert_eq!(ex_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(), 3, "R6-2 Ex validate_bytes ({label}): {ex_full:?}");
+
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY a "2">]><c:commentsIds xmlns:c="{NS_W16CID}"><v:AlternateContent xmlns:v="{binding}"><c:commentId c:paraId="00000004" c:durableId="00000004"></c:commentId></v:AlternateContent></c:commentsIds>"#
+            );
+            let mut g_cid = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+            let (parsed_ids, _) = scan::parse_comments_ids(&cids_xml, 100, &mut g_cid).expect("valid XML");
+            assert_eq!(parsed_ids.len(), 1, "R6-2 direct CID ({label}) must read wrapped commentId");
+            assert!(!g_cid.unresolved(), "R6-2 direct CID ({label}) must not mark guard unresolved");
+
+            let cid_bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let cid_rep = doc_check(&cid_bytes);
+            assert_eq!(
+                cid_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                2,
+                "R6-2 CID ({label}) must keep both warnings: {cid_rep:?}"
+            );
+            assert!(
+                !cid_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R6-2 CID ({label}) must not report skipped definitions: {cid_rep:?}"
+            );
+            let cid_full = validate_bytes(&cid_bytes);
+            assert_eq!(cid_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(), 2, "R6-2 CID validate_bytes ({label}): {cid_full:?}");
+        }
+
+        // Compatible controls (`00` occurs inside `2006`): both short `&#54;`, padded `&#000...54;`,
+        // and padded `&#000...55;` (over-budget token must stay unread) must stay suppressed (0 warnings, Incomplete).
+        for (label, ref_tail) in [
+            ("middle-00-short-54", "&#54;".to_string()),
+            ("middle-00-padded-54", format!("&#{pad500}54;")),
+            ("middle-00-padded-55-unread", format!("&#{pad500}55;")),
+        ] {
+            let binding = format!("{mc_head}&a;00{ref_tail}");
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY a "2">]><e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="{binding}"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1)));
+            assert!(!rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "R6-2 control ({label}) must suppress: {rep:?}");
+            assert_eq!(rep.verdict, Verdict::Incomplete, "R6-2 control ({label}) must be Incomplete: {rep:?}");
+        }
+    }
+
+    #[test]
+    fn r7_r6_3_crlf_at_byte_512_preserves_foreign_classification() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+        // 508-byte entity replacement + 3-byte `&a;` = 511 bytes; byte 512 is CR/LF.
+        let repl_508 = format!("&#{}104;", "0".repeat(502));
+        assert_eq!(repl_508.len(), 508);
+
+        for (label, eol) in [("crlf", "\r\n"), ("cr", "\r"), ("lf", "\n")] {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY a "{repl_508}"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="&a;{eol}X"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let ex_bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let ex_rep = doc_check(&ex_bytes);
+            assert_eq!(
+                ex_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                3,
+                "R6-3 Ex ({label}) must retain all 3 warnings: {ex_rep:?}"
+            );
+            assert!(
+                !ex_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R6-3 Ex ({label}) must not report skipped definitions: {ex_rep:?}"
+            );
+            let ex_full = validate_bytes(&ex_bytes);
+            assert_eq!(ex_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(), 3, "R6-3 Ex validate_bytes ({label}): {ex_full:?}");
+
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ENTITY a "{repl_508}"><!ELEMENT c:commentsIds ANY>]><c:commentsIds xmlns:c="{NS_W16CID}"><v:AlternateContent xmlns:v="&a;{eol}X"><c:commentId c:paraId="00000004" c:durableId="00000004"></c:commentId></v:AlternateContent></c:commentsIds>"#
+            );
+            let cid_bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let cid_rep = doc_check(&cid_bytes);
+            assert_eq!(
+                cid_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                2,
+                "R6-3 CID ({label}) must retain both warnings: {cid_rep:?}"
+            );
+            assert!(
+                !cid_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R6-3 CID ({label}) must not report skipped definitions: {cid_rep:?}"
+            );
+            let cid_full = validate_bytes(&cid_bytes);
+            assert_eq!(cid_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(), 2, "R6-3 CID validate_bytes ({label}): {cid_full:?}");
+        }
+    }
+
+    #[test]
+    fn r8_r7_1_generated_ref_inner_literal_and_known_resolution_retain_warnings() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+        let mc_head = "http://schemas.openxmlformats.org/markup-compatibility/";
+
+        // Helper closure to assert both Ex (3 warnings) and CID (2 warnings) wrapper paths via
+        // direct parsers, doc_check, and validate_bytes.
+        let assert_wrapper_foreign = |label: &str, ex_subset: &str, cid_subset: &str, binding: &str| {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [{ex_subset}]><e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="{binding}"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let mut g_ext = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            let parsed_ext = scan::parse_comments_extended(&ext_xml, 100, &mut g_ext).expect("valid XML");
+            assert_eq!(parsed_ext.entries.len(), 1, "R7-1 direct Ex ({label}) must read wrapped commentEx");
+            assert!(!g_ext.unresolved(), "R7-1 direct Ex ({label}) must not mark guard unresolved");
+
+            let ex_bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let ex_rep = doc_check(&ex_bytes);
+            assert_eq!(
+                ex_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                3,
+                "R7-1 Ex ({label}) must retain all 3 warnings: {ex_rep:?}"
+            );
+            assert!(
+                !ex_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R7-1 Ex ({label}) must not report skipped definitions: {ex_rep:?}"
+            );
+            let ex_full = validate_bytes(&ex_bytes);
+            assert_eq!(ex_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(), 3, "R7-1 Ex validate_bytes ({label}): {ex_full:?}");
+
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [{cid_subset}]><c:commentsIds xmlns:c="{NS_W16CID}"><v:AlternateContent xmlns:v="{binding}"><c:commentId c:paraId="00000004" c:durableId="00000004"></c:commentId></v:AlternateContent></c:commentsIds>"#
+            );
+            let mut g_cid = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+            let (parsed_ids, _) = scan::parse_comments_ids(&cids_xml, 100, &mut g_cid).expect("valid XML");
+            assert_eq!(parsed_ids.len(), 1, "R7-1 direct CID ({label}) must read wrapped commentId");
+            assert!(!g_cid.unresolved(), "R7-1 direct CID ({label}) must not mark guard unresolved");
+
+            let cid_bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let cid_rep = doc_check(&cid_bytes);
+            assert_eq!(
+                cid_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                2,
+                "R7-1 CID ({label}) must retain both warnings: {cid_rep:?}"
+            );
+            assert!(
+                !cid_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R7-1 CID ({label}) must not report skipped definitions: {cid_rep:?}"
+            );
+            let cid_full = validate_bytes(&cid_bytes);
+            assert_eq!(cid_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(), 2, "R7-1 CID validate_bytes ({label}): {cid_full:?}");
+        };
+
+        let assert_wrapper_suppressed = |label: &str, ex_subset: &str, cid_subset: &str, binding: &str| {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [{ex_subset}]><e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="{binding}"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let ex_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1)));
+            assert!(!ex_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "R7-1 control Ex ({label}) must suppress: {ex_rep:?}");
+            assert_eq!(ex_rep.verdict, Verdict::Incomplete, "R7-1 control Ex ({label}) verdict: {ex_rep:?}");
+
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [{cid_subset}]><c:commentsIds xmlns:c="{NS_W16CID}"><v:AlternateContent xmlns:v="{binding}"><c:commentId c:paraId="00000004" c:durableId="00000004"></c:commentId></v:AlternateContent></c:commentsIds>"#
+            );
+            let cid_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml)));
+            assert!(!cid_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "R7-1 control CID ({label}) must suppress: {cid_rep:?}");
+            assert_eq!(cid_rep.verdict, Verdict::Incomplete, "R7-1 control CID ({label}) verdict: {cid_rep:?}");
+        };
+
+        let assert_skipped_key = |label: &str, ex_subset: &str, cid_subset: &str, binding: &str, ex_expected: usize, cid_expected: usize| {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [{ex_subset}]><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback><e:commentEx xmlns:z="{binding}" z:paraId="00000001"/></mc:Fallback></mc:AlternateContent><e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+            );
+            let ex_bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let ex_rep = doc_check(&ex_bytes);
+            assert_eq!(
+                ex_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                ex_expected,
+                "R7-1 skipped-key Ex ({label}): {ex_rep:?}"
+            );
+            let ex_full = validate_bytes(&ex_bytes);
+            assert_eq!(
+                ex_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                ex_expected,
+                "R7-1 skipped-key Ex validate_bytes ({label}): {ex_full:?}"
+            );
+
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [{cid_subset}]><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback><c:commentId xmlns:z="{binding}" z:paraId="00000001"/></mc:Fallback></mc:AlternateContent><c:commentId c:paraId="00000004" c:durableId="00000004"/></c:commentsIds>"#
+            );
+            let cid_bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let cid_rep = doc_check(&cid_bytes);
+            assert_eq!(
+                cid_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                cid_expected,
+                "R7-1 skipped-key CID ({label}): {cid_rep:?}"
+            );
+            let cid_full = validate_bytes(&cid_bytes);
+            assert_eq!(
+                cid_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                cid_expected,
+                "R7-1 skipped-key CID validate_bytes ({label}): {cid_full:?}"
+            );
+        };
+
+        for (amp_label, amp) in [("dec", "&#38;"), ("hex", "&#x26;")] {
+            // 1. Exact Astra repro: b="", a="{amp}b;2007", H&a; (ENTITY-first and a-before-ELEMENT).
+            assert_wrapper_foreign(
+                &format!("inner-2007-entity-first-{amp_label}"),
+                &format!(r#"<!ENTITY b ""><!ENTITY a "{amp}b;2007"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b ""><!ENTITY a "{amp}b;2007"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;"),
+            );
+            assert_wrapper_foreign(
+                &format!("inner-2007-unavail-b-{amp_label}"),
+                &format!(r#"<!ENTITY a "{amp}b;2007"><!ELEMENT e:commentsEx ANY><!ENTITY b "">"#),
+                &format!(r#"<!ENTITY a "{amp}b;2007"><!ELEMENT c:commentsIds ANY><!ENTITY b "">"#),
+                &format!("{mc_head}&a;"),
+            );
+
+            // 2. Inner vs outer literal without empty entity: b="2006" + X.
+            assert_wrapper_foreign(
+                &format!("inner-x-b2006-{amp_label}"),
+                &format!(r#"<!ENTITY b "2006"><!ENTITY a "{amp}b;X"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "2006"><!ENTITY a "{amp}b;X"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;"),
+            );
+            assert_wrapper_foreign(
+                &format!("outer-x-b2006-elem-first-{amp_label}"),
+                &format!(r#"<!ELEMENT e:commentsEx ANY><!ENTITY b "2006"><!ENTITY a "{amp}b;">"#),
+                &format!(r#"<!ELEMENT c:commentsIds ANY><!ENTITY b "2006"><!ENTITY a "{amp}b;">"#),
+                &format!("{mc_head}&a;X"),
+            );
+
+            // 3. No following literal: b="2007", a="{amp}b;", H&a; matches a="&b;".
+            assert_wrapper_foreign(
+                &format!("no-tail-b2007-{amp_label}"),
+                &format!(r#"<!ENTITY b "2007"><!ENTITY a "{amp}b;"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "2007"><!ENTITY a "{amp}b;"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;"),
+            );
+
+            // 4. R7-2 package-level foreign case: b="2006", a="{amp}b;", H&a;6 -> H20066 (Foreign).
+            assert_wrapper_foreign(
+                &format!("b2006-outer-6-{amp_label}"),
+                &format!(r#"<!ENTITY b "2006"><!ENTITY a "{amp}b;"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "2006"><!ENTITY a "{amp}b;"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;6"),
+            );
+
+            // 5. Multiple generated references in one replacement: mid X, tail X, and matching control.
+            assert_wrapper_foreign(
+                &format!("multi-mid-x-{amp_label}"),
+                &format!(r#"<!ENTITY b "2"><!ENTITY d "006"><!ENTITY a "{amp}b;X{amp}d;"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "2"><!ENTITY d "006"><!ENTITY a "{amp}b;X{amp}d;"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;"),
+            );
+            assert_wrapper_foreign(
+                &format!("multi-tail-x-{amp_label}"),
+                &format!(r#"<!ENTITY b "2"><!ENTITY d "006"><!ENTITY a "{amp}b;{amp}d;X"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "2"><!ENTITY d "006"><!ENTITY a "{amp}b;{amp}d;X"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;"),
+            );
+            assert_wrapper_foreign(
+                &format!("multi-tail-x-unavail-{amp_label}"),
+                &format!(r#"<!ENTITY a "{amp}b;{amp}d;X"><!ELEMENT e:commentsEx ANY><!ENTITY b "2"><!ENTITY d "006">"#),
+                &format!(r#"<!ENTITY a "{amp}b;{amp}d;X"><!ELEMENT c:commentsIds ANY><!ENTITY b "2"><!ENTITY d "006">"#),
+                &format!("{mc_head}&a;"),
+            );
+            assert_wrapper_suppressed(
+                &format!("multi-matching-control-{amp_label}"),
+                &format!(r#"<!ENTITY b "2"><!ENTITY d "006"><!ENTITY a "{amp}b;{amp}d;"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "2"><!ENTITY d "006"><!ENTITY a "{amp}b;{amp}d;"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;"),
+            );
+
+            // 6. Controls that MUST stay suppressed in both ENTITY-first and ELEMENT-first orders.
+            assert_wrapper_suppressed(
+                &format!("b2006-no-suffix-entity-first-{amp_label}"),
+                &format!(r#"<!ENTITY b "2006"><!ENTITY a "{amp}b;"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "2006"><!ENTITY a "{amp}b;"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;"),
+            );
+            assert_wrapper_suppressed(
+                &format!("b2006-no-suffix-elem-first-{amp_label}"),
+                &format!(r#"<!ELEMENT e:commentsEx ANY><!ENTITY b "2006"><!ENTITY a "{amp}b;">"#),
+                &format!(r#"<!ELEMENT c:commentsIds ANY><!ENTITY b "2006"><!ENTITY a "{amp}b;">"#),
+                &format!("{mc_head}&a;"),
+            );
+            assert_wrapper_suppressed(
+                &format!("b200-suffix-6-entity-first-{amp_label}"),
+                &format!(r#"<!ENTITY b "200"><!ENTITY a "{amp}b;"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "200"><!ENTITY a "{amp}b;"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;6"),
+            );
+            assert_wrapper_suppressed(
+                &format!("b200-suffix-6-elem-first-{amp_label}"),
+                &format!(r#"<!ELEMENT e:commentsEx ANY><!ENTITY b "200"><!ENTITY a "{amp}b;">"#),
+                &format!(r#"<!ELEMENT c:commentsIds ANY><!ENTITY b "200"><!ENTITY a "{amp}b;">"#),
+                &format!("{mc_head}&a;6"),
+            );
+            // Unestablished boundaries (char refs constructing token parts) must stay suppressed.
+            assert_wrapper_suppressed(
+                &format!("char-ref-semi-{amp_label}"),
+                &format!(r#"<!ENTITY b ""><!ENTITY a "{amp}b&#59;2007"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b ""><!ENTITY a "{amp}b&#59;2007"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;"),
+            );
+            assert_wrapper_suppressed(
+                &format!("char-ref-name-{amp_label}"),
+                &format!(r#"<!ENTITY b ""><!ENTITY a "{amp}&#98;;2007"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b ""><!ENTITY a "{amp}&#98;;2007"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;"),
+            );
+
+            // 7. Skipped-key path (`xmlns:z="&a;"`): inner 2007, known b=2007, and multi-ref X retain 3/2,
+            // while an exact W15/W16CID binding withholds the counterpart (2/1).
+            assert_skipped_key(
+                &format!("inner-2007-{amp_label}"),
+                &format!(r#"<!ENTITY b ""><!ENTITY a "{amp}b;2007"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b ""><!ENTITY a "{amp}b;2007"><!ELEMENT c:commentsIds ANY>"#),
+                "&a;",
+                3,
+                2,
+            );
+            assert_skipped_key(
+                &format!("inner-2007-unavail-b-{amp_label}"),
+                &format!(r#"<!ENTITY a "{amp}b;2007"><!ELEMENT e:commentsEx ANY><!ENTITY b "">"#),
+                &format!(r#"<!ENTITY a "{amp}b;2007"><!ELEMENT c:commentsIds ANY><!ENTITY b "">"#),
+                "&a;",
+                3,
+                2,
+            );
+            assert_skipped_key(
+                &format!("no-tail-b2007-{amp_label}"),
+                &format!(r#"<!ENTITY b "2007"><!ENTITY a "{amp}b;"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "2007"><!ENTITY a "{amp}b;"><!ELEMENT c:commentsIds ANY>"#),
+                "&a;",
+                3,
+                2,
+            );
+            assert_skipped_key(
+                &format!("multi-mid-x-{amp_label}"),
+                &format!(r#"<!ENTITY b "2"><!ENTITY d "006"><!ENTITY a "{amp}b;X{amp}d;"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "2"><!ENTITY d "006"><!ENTITY a "{amp}b;X{amp}d;"><!ELEMENT c:commentsIds ANY>"#),
+                "&a;",
+                3,
+                2,
+            );
+            assert_skipped_key(
+                &format!("exact-target-control-{amp_label}"),
+                &format!(r#"<!ENTITY b "{NS_W15}"><!ENTITY a "{amp}b;"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "{NS_W16CID}"><!ENTITY a "{amp}b;"><!ELEMENT c:commentsIds ANY>"#),
+                "&a;",
+                2,
+                1,
+            );
+        }
+    }
+    #[test]
+    fn cr_item4_foreign_entity_spelled_key_bystander_keeps_sets_complete() {
+        // comments.xml (main scan, w14:paraId site): q:paraId bound through a plain entity to a
+        // provably foreign URI must not invalidate comment_para_ids; a genuinely missing
+        // paragraph (00000003) must still be reported.
+        let comments = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:comments [<!ENTITY suffix "x">]><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001" xmlns:q="urn:vendor:&suffix;" q:paraId="00000009"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+        );
+        let ext = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/><w15:commentEx w15:paraId="00000003"/></w15:commentsEx>"#
+        );
+        let report = doc_check(&commentex_package_with_comments(&comments, &ext, None));
+        assert!(
+            report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("00000003")),
+            "genuinely missing paragraph must still be reported beside a foreign bystander: {report:?}"
+        );
+
+        // commentsExtended (w15:paraId site): foreign q:paraId bystander must not poison the
+        // definition set; a genuinely dangling parent must still be reported.
+        let ext2 = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY suffix "x">]><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001" xmlns:q="urn:vendor:&suffix;" q:paraId="00000009"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000099"/></w15:commentsEx>"#
+        );
+        let report2 = doc_check(&commentex_package(&ext2, None));
+        assert!(
+            report2.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent 00000099")),
+            "genuinely dangling parent must still be reported beside a foreign bystander: {report2:?}"
+        );
+
+        // commentsIds (w16cid:paraId site): foreign q:paraId bystander must not poison the
+        // definition set; a commentEx with no commentsIds counterpart must still be reported.
+        let ext3 = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let cids = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w16cid:commentsIds [<!ENTITY suffix "x">]><w16cid:commentsIds xmlns:w16cid="{NS_W16CID}"><w16cid:commentId w16cid:paraId="00000001" xmlns:q="urn:vendor:&suffix;" q:paraId="00000009"/></w16cid:commentsIds>"#
+        );
+        let report3 = doc_check(&commentex_package(&ext3, Some(&cids)));
+        assert!(
+            report3.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("00000002") && f.message.contains("commentsIds")),
+            "commentEx without commentsIds counterpart must still be reported beside a foreign bystander: {report3:?}"
+        );
+    }
+
+    #[test]
+    fn cr_item5_foreign_entity_spelled_parent_bystander_not_unresolved() {
+        // q:paraIdParent bound through a plain entity to a provably foreign URI is not an
+        // unreadable w15:paraIdParent: the report must not flip to Incomplete.
+        let ext = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY suffix "x">]><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001" xmlns:q="urn:vendor:&suffix;" q:paraIdParent="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let report = doc_check(&commentex_package(&ext, None));
+        assert_ne!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(!report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{report:?}");
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("paraIdParent could not be read")), "{report:?}");
     }
 }
