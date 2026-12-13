@@ -14,6 +14,7 @@ struct SuccessContext<'a> {
     dirty_before: Option<bool>,
     rev_restore: Option<u64>,
     pushed: bool,
+    step_depth: u64,
     mutates: bool,
     ime_caret_before: ImeCaretState,
     rev_before: u64,
@@ -221,6 +222,7 @@ impl Session {
         } else if spec.id.starts_with("caret.") {
             self.typing_open = false;
         }
+        let step_depth = self.undo_steps_so_far();
         // Only the paste right after a tracked cut makes it a move. A command that fails
         // changed nothing, so the move it would have dropped is put back (below).
         let move_before = self.pending_move.clone();
@@ -300,6 +302,7 @@ impl Session {
                 dirty_before,
                 rev_restore,
                 pushed,
+                step_depth,
                 mutates,
                 ime_caret_before,
                 rev_before,
@@ -433,6 +436,7 @@ impl Session {
             dirty_before,
             rev_restore,
             pushed,
+            step_depth,
             mutates,
             ime_caret_before,
             rev_before,
@@ -502,7 +506,7 @@ impl Session {
         self.clamp_selection();
         let edit_after = self.edit_after.take().unwrap_or_else(|| self.sel.clone());
         self.edit_after = edit_after_before;
-        if spec.mutates && !no_op && !matches!(id, "edit.undo" | "edit.redo" | "view.markdownSourceText") {
+        if spec.mutates && !no_op && !matches!(id, "edit.undo" | "edit.redo" | "view.markdownSourceText") && self.undo_steps_so_far() == step_depth {
             self.record_edit_location(pushed, id == "document.setText", sel_before, &edit_after);
         }
         if id == "document.setText" {

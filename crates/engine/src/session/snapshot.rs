@@ -99,7 +99,7 @@ impl Session {
             clipboard_html: _,
             clipboard_rtf: _,
             clip_history: _,
-            find: _,
+            find,
             goal_x: _,
             page_hint: _,
             registry: _,
@@ -212,6 +212,7 @@ impl Session {
             join_anchor: *join_anchor,
             dirty: *dirty,
             ime_body_epoch: *ime_body_epoch,
+            find: find.clone(),
         }
     }
 
@@ -235,6 +236,7 @@ impl Session {
             join_anchor,
             dirty,
             ime_body_epoch,
+            find,
         } = snap;
         let gone = usize::try_from(self.undo_evicted.saturating_sub(evicted)).unwrap_or(usize::MAX);
         if gone > 0 {
@@ -256,6 +258,7 @@ impl Session {
         self.equation_join_next = equation_join_next;
         self.ime_text_join = ime_text_join;
         self.ime_body_epoch = ime_body_epoch;
+        self.find = find;
         self.join_anchor = join_anchor;
         self.touch();
         self.dirty = dirty;

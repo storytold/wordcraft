@@ -331,3 +331,45 @@ fn table_cell_insertions_and_deletions_map_or_clear_scoped_results() {
     assert!(s.find.results_selection.is_none());
     assert!(s.find_results().is_empty());
 }
+
+#[test]
+fn autocorrect_push_undo_preserves_typing_and_autoformat_metadata() {
+    let mut s = crate::Session::new(Document::from_text("cat cat"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 4), "focus": Pos::body(0, 7)}));
+    run(&mut s, "edit.advancedFind", json!({"text": "cat", "in": "selection"}));
+    assert_eq!(offsets(&mut s), [(4, 7)]);
+
+    // Typing a space at offset 3 triggers AutoCorrect ("cat" -> "Cat") and pushes a separate AutoFormat step.
+    let depth_before = s.undo_depth();
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+    run(&mut s, "text.insert", json!({"text": " "}));
+    assert_eq!(s.undo_depth(), depth_before + 2);
+    assert_eq!(offsets(&mut s), [(5, 8)]);
+
+    // First Undo reverts AutoFormat; second Undo reverts the typed space and restores bounds 4..7.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(offsets(&mut s), [(5, 8)]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.find.results_selection, Some((Pos::body(0, 4), Pos::body(0, 7))));
+    assert_eq!(offsets(&mut s), [(4, 7)]);
+}
+
+#[test]
+fn edit_snapshot_restore_preserves_scoped_find_state() {
+    let mut s = crate::Session::new(Document::from_text("ab"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 1)}));
+    run(&mut s, "edit.advancedFind", json!({"text": "a", "in": "selection"}));
+    assert_eq!(offsets(&mut s), [(0, 1)]);
+
+    let snap = s.edit_snapshot();
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 1)}));
+    run(&mut s, "text.delete", json!({}));
+    assert!(s.find.results_selection.is_none());
+    assert!(s.find.results_revision.is_none());
+    assert!(s.find_results().is_empty());
+
+    s.restore(snap);
+    assert_eq!(s.find.results_selection, Some((Pos::body(0, 0), Pos::body(0, 1))));
+    assert!(s.find.results_revision.is_some());
+    assert_eq!(offsets(&mut s), [(0, 1)]);
+}

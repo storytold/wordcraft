@@ -1,4 +1,4 @@
-use crate::doc_state::{ColumnBlock, Selection, Undo};
+use crate::doc_state::{ColumnBlock, FindState, Selection, Undo};
 use std::sync::Arc;
 
 use wordcraft_doc::Document;
@@ -34,6 +34,9 @@ pub struct EditSnapshot {
     /// The body's replacement epoch then: a previewed replacement that is rolled back is not a
     /// replacement after all.
     pub(super) ime_body_epoch: u64,
+    /// Find/Navigation results and scope then, so a rolled-back transaction does not leave
+    /// cleared or shifted results behind.
+    pub(super) find: FindState,
 }
 
 /// Undo steps that the commands run between [`Session::edit_snapshot`] and [`Session::restore`]

@@ -62,6 +62,12 @@ impl Session {
     /// Record `doc`/`sel` as their own undo step after the fact and close the typing group, so
     /// Undo right after an automatic change (AutoFormat, AutoCorrect) reverts only that change.
     pub fn push_undo(&mut self, label: &str, doc: Document, sel: Selection) {
+        if let Some(prev) = self.history.last_mut() {
+            let u = Arc::make_mut(prev);
+            if u.edit_before.is_some() {
+                u.edit_after = Some(sel.clone());
+            }
+        }
         self.history.push(Arc::new(Undo {
             label: label.to_string(),
             doc,
