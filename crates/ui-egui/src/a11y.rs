@@ -302,12 +302,7 @@ impl<'a, 'o> Walk<'a, 'o> {
             flush(&mut cur, &mut pieces, &mut runs, first_run);
 
             let horizontal = at.turn == TextDirection::Horizontal && !(line.rtl || !line.vis.is_empty());
-            // The run's reading direction: turned text reads down or up, the rest follows the line's own.
-            let direction = match at.turn {
-                TextDirection::Down => RunDirection::TopToBottom,
-                TextDirection::Up => RunDirection::BottomToTop,
-                _ => RunDirection::horizontal(line.rtl),
-            };
+            let direction = run_direction(at.turn, line.rtl);
             let line_rect = at.rect(wordcraft_geom::Rect::new(line.left, top, 0.0, line.height));
             let mut nodes: Vec<(AccessNode, usize)> = Vec::new();
             for piece in pieces {
@@ -364,6 +359,16 @@ impl<'a, 'o> Walk<'a, 'o> {
         let i = entries.partition_point(|e| e.0 < off);
         let (_, run, idx) = entries.get(i).or(entries.last())?;
         Some(AccessPosition::new(*run, *idx))
+    }
+}
+
+/// The run's screen reading direction: turned text reads vertically (inverted for RTL lines),
+/// while horizontal text follows the line's own direction.
+fn run_direction(turn: TextDirection, rtl: bool) -> RunDirection {
+    match (turn, rtl) {
+        (TextDirection::Horizontal, rtl) => RunDirection::horizontal(rtl),
+        (TextDirection::Down, false) | (TextDirection::Up, true) => RunDirection::TopToBottom,
+        (TextDirection::Down, true) | (TextDirection::Up, false) => RunDirection::BottomToTop,
     }
 }
 
@@ -613,5 +618,15 @@ mod tests {
         describer.describe(&placed, &mut out);
         assert!(!out.is_empty() && out.len() <= MAX_NODES);
         assert!(describer.selection().is_some(), "an offset past the end lands at the end");
+    }
+
+    #[test]
+    fn turned_run_direction_accounts_for_rtl() {
+        assert_eq!(run_direction(TextDirection::Horizontal, false), RunDirection::LeftToRight);
+        assert_eq!(run_direction(TextDirection::Horizontal, true), RunDirection::RightToLeft);
+        assert_eq!(run_direction(TextDirection::Down, false), RunDirection::TopToBottom);
+        assert_eq!(run_direction(TextDirection::Down, true), RunDirection::BottomToTop);
+        assert_eq!(run_direction(TextDirection::Up, false), RunDirection::BottomToTop);
+        assert_eq!(run_direction(TextDirection::Up, true), RunDirection::TopToBottom);
     }
 }
