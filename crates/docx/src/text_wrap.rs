@@ -3253,6 +3253,7 @@ impl InlineFlatten<'_> {
             match item {
                 Node::Text(s) | Node::CData(s) if emit_text => {
                     if !s.is_empty()
+                        && (self.ctx.ns.preserve_space() || !is_xml_blank(&s))
                         && let Some(run_el) = make_text_run(self.rtpl, self.tag, s, &mut self.ctx.budget)
                     {
                         self.out.push(Node::El(run_el));
@@ -3756,6 +3757,50 @@ mod tests {
             })
             .unwrap_or_default();
         assert_eq!(pretty_paras, vec!["X"]);
+    }
+
+    #[test]
+    fn inline_flatten_drops_xml_indentation_and_preserves_explicit_space() {
+        let para_text = |xml: &str| -> String {
+            let out = normalize_xml(xml.as_bytes()).expect("should normalize");
+            let root = parse_strict_ns(&out);
+            let body = root
+                .children
+                .iter()
+                .find_map(|n| match n {
+                    Node::El(e) if e.name == "w:body" => Some(e),
+                    _ => None,
+                })
+                .expect("expected w:body");
+            let paras: Vec<String> = body
+                .children
+                .iter()
+                .filter_map(|n| match n {
+                    Node::El(e) if e.name == "w:p" => Some(e.deep_text()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(paras.len(), 1, "expected one paragraph: {}", String::from_utf8_lossy(&out));
+            paras.into_iter().next().unwrap_or_default()
+        };
+
+        // Pretty-printed paragraph nested inside a hyperlink (no xml:space="preserve").
+        let pretty_hyperlink =
+            format!("{DOC_OPEN}<w:p><w:hyperlink><w:r><w:t>\n  <w:p><w:r><w:t>X</w:t></w:r></w:p>\n</w:t></w:r></w:hyperlink></w:p>{DOC_CLOSE}");
+        assert_eq!(para_text(&pretty_hyperlink), "X");
+
+        // Pretty-printed inline children inside a body paragraph's w:t (no xml:space="preserve").
+        let pretty_inline = format!("{DOC_OPEN}<w:p><w:r><w:t>\n  <w:r><w:t>X</w:t></w:r>\n</w:t></w:r></w:p>{DOC_CLOSE}");
+        assert_eq!(para_text(&pretty_inline), "X");
+
+        // Explicit xml:space="preserve" keeps whitespace-only fragments in both inline flatten paths.
+        let preserved_hyperlink = format!(
+            r#"{DOC_OPEN}<w:p><w:hyperlink><w:r><w:t xml:space="preserve"> <w:p><w:r><w:t>X</w:t></w:r></w:p> </w:t></w:r></w:hyperlink></w:p>{DOC_CLOSE}"#
+        );
+        assert_eq!(para_text(&preserved_hyperlink), " X ");
+
+        let preserved_inline = format!(r#"{DOC_OPEN}<w:p><w:r><w:t xml:space="preserve"> <w:r><w:t>X</w:t></w:r> </w:t></w:r></w:p>{DOC_CLOSE}"#);
+        assert_eq!(para_text(&preserved_inline), " X ");
     }
 
     #[test]
