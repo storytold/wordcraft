@@ -92,9 +92,9 @@ fn clone_io_error(err: &std::io::Error) -> std::io::Error {
 
 /// First underlying OS/disk I/O error observed on a [`BoundedFile`], preserved across wrapper
 /// layers (`zip`, `flate2`, `BufReader`) so disk errors always propagate to `validate_path`
-/// instead of being mistaken for archive-format or decompression defects.
+/// instead of being mistaken for archive-format defects or hidden by fallback paths.
 #[derive(Clone, Default)]
-struct IoErrorSlot(Rc<RefCell<Option<std::io::Error>>>);
+pub(crate) struct IoErrorSlot(Rc<RefCell<Option<std::io::Error>>>);
 
 impl IoErrorSlot {
     fn record(&self, err: &std::io::Error) {
@@ -104,8 +104,15 @@ impl IoErrorSlot {
         }
     }
 
-    fn take(&self) -> Option<std::io::Error> {
-        self.0.borrow_mut().take()
+    fn recorded(&self) -> Option<std::io::Error> {
+        self.0.borrow().as_ref().map(clone_io_error)
+    }
+
+    pub(crate) fn check(&self) -> std::io::Result<()> {
+        if let Some(err) = self.recorded() {
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -154,6 +161,10 @@ pub(crate) struct BoundedFile {
 impl BoundedFile {
     pub(crate) fn new(file: std::fs::File, len: u64) -> Self {
         Self { file: FileInner::Fs(file), len, pos: 0, io_error: IoErrorSlot::default() }
+    }
+
+    pub(crate) fn io_error_slot(&self) -> IoErrorSlot {
+        self.io_error.clone()
     }
 
     #[cfg(test)]
@@ -268,8 +279,11 @@ impl<'a> ArchiveReader<'a> {
         }
     }
 
-    fn take_io_error(&self) -> Option<std::io::Error> {
-        self.io_error_slot().and_then(|slot| slot.take())
+    fn check_io_error(&self) -> std::io::Result<()> {
+        match self {
+            Self::Bytes(_) => Ok(()),
+            Self::File(reader) => reader.get_ref().io_error.check(),
+        }
     }
 
     fn total_len(&self) -> u64 {
@@ -773,13 +787,13 @@ impl Package {
         let io_slot = file.io_error.clone();
         file.seek(SeekFrom::Start(0))?;
         match zip::ZipArchive::new(BufReader::with_capacity(STREAM_BUF_BYTES, RefMutFile(file))) {
-            Ok(zip) => Ok(Some(EntryReader(EntryReaderInner::File(zip, io_slot)))),
+            Ok(zip) => {
+                io_slot.check()?;
+                Ok(Some(EntryReader(EntryReaderInner::File(zip, io_slot))))
+            }
             Err(_) => {
-                if let Some(err) = io_slot.take() {
-                    Err(err)
-                } else {
-                    Err(std::io::Error::other("archive changed while reopening for media check"))
-                }
+                io_slot.check()?;
+                Err(std::io::Error::other("archive changed while reopening for media check"))
             }
         }
     }
@@ -802,10 +816,9 @@ fn read_verified_zip_entry_into<R: Read + Seek>(
         package_loss: "independent";
     }
     buf.clear();
+    let check_io = || -> std::io::Result<()> { io_slot.map_or(Ok(()), IoErrorSlot::check) };
     let fail = |msg: String| -> std::io::Result<bool> {
-        if let Some(err) = io_slot.and_then(IoErrorSlot::take) {
-            return Err(err);
-        }
+        check_io()?;
         if is_file { Err(std::io::Error::other(msg)) } else { Ok(false) }
     };
     let Some(id) = entry.reload else {
@@ -815,7 +828,10 @@ fn read_verified_zip_entry_into<R: Read + Seek>(
         return fail(format!("entry {} length exceeds per-part limit on reload", entry.name));
     }
     let mut f = match zip.by_index(id.zip_index) {
-        Ok(f) => f,
+        Ok(f) => {
+            check_io()?;
+            f
+        }
         Err(_) => return fail(format!("archive changed: could not reopen {}", entry.name)),
     };
     let raw_name = f.name();
@@ -842,6 +858,7 @@ fn read_verified_zip_entry_into<R: Read + Seek>(
     if (&mut f).take(id.decompressed_len.saturating_add(1)).read_to_end(buf).is_err() {
         return fail(format!("archive entry {} failed decompression or checksum on re-read", entry.name));
     }
+    check_io()?;
     if buf.len() as u64 != id.decompressed_len || buf.get(..usize::from(entry.prefix_len)) != Some(&entry.prefix[..usize::from(entry.prefix_len)]) {
         return fail(format!("archive entry {} payload changed between reads", entry.name));
     }
@@ -896,6 +913,7 @@ fn is_encrypted_package(reader: &mut ArchiveReader<'_>, max_bytes: usize) -> std
             file_reader.seek(SeekFrom::Start(0))?;
             let mut buf = Vec::with_capacity(len.min(1 << 20));
             file_reader.take(len as u64).read_to_end(&mut buf)?;
+            file_reader.get_ref().io_error.check()?;
             let Ok(cf) = craft_cfb::CompoundFile::open(&buf) else {
                 return Ok(false);
             };
@@ -1015,8 +1033,8 @@ struct LoadIoContext<'a> {
 }
 
 impl LoadIoContext<'_> {
-    fn take_io_error(&self) -> Option<std::io::Error> {
-        self.io_slot.and_then(IoErrorSlot::take)
+    fn check_io_error(&self) -> std::io::Result<()> {
+        self.io_slot.map_or(Ok(()), IoErrorSlot::check)
     }
 }
 
@@ -1063,7 +1081,9 @@ fn load_opened_entry<R: Read>(
     let read_cap = limits.part_bytes.min(remaining_total);
     if is_text_part(&name) {
         let mut buf = Vec::with_capacity(meta.declared_size.min(read_cap).min(1 << 20) as usize);
-        match f.take(read_cap.saturating_add(1)).read_to_end(&mut buf) {
+        let read_res = f.take(read_cap.saturating_add(1)).read_to_end(&mut buf);
+        io_ctx.check_io_error()?;
+        match read_res {
             Ok(_) if buf.len() as u64 > limits.part_bytes => {
                 *total = total.saturating_add(buf.len() as u64);
                 acc.note(format!("part {name} decompresses past the {}-byte per-part limit and was not checked", limits.part_bytes));
@@ -1082,9 +1102,6 @@ fn load_opened_entry<R: Read>(
                 Ok(LoadEntryResult::Done(text_entry(name, meta.into_reload_identity(len), buf)))
             }
             Err(_) => {
-                if let Some(err) = io_ctx.take_io_error() {
-                    return Err(err);
-                }
                 *total = total.saturating_add(buf.len() as u64);
                 acc.note(format!("part {name} could not be decompressed and was not checked"));
                 acc.set_incomplete();
@@ -1092,7 +1109,9 @@ fn load_opened_entry<R: Read>(
             }
         }
     } else {
-        match stream_binary_entry(f, read_cap, scratch) {
+        let stream_res = stream_binary_entry(f, read_cap, scratch);
+        io_ctx.check_io_error()?;
+        match stream_res {
             Ok((len, _, _)) if len > limits.part_bytes => {
                 *total = total.saturating_add(len);
                 acc.note(format!("part {name} decompresses past the {}-byte per-part limit and was not checked", limits.part_bytes));
@@ -1110,9 +1129,6 @@ fn load_opened_entry<R: Read>(
                 Ok(LoadEntryResult::Done(binary_entry(name, meta.into_reload_identity(len), prefix, prefix_len)))
             }
             Err(partial) => {
-                if let Some(err) = io_ctx.take_io_error() {
-                    return Err(err);
-                }
                 if meta.compression != zip::CompressionMethod::Stored {
                     return Ok(LoadEntryResult::ReplayCorrupt(name, read_cap));
                 }
@@ -1146,11 +1162,12 @@ fn replay_corrupt_binary_entry<R: Read + Seek>(
         package_loss: "independent";
     }
     let mut f = match zip.by_index(meta.zip_index) {
-        Ok(f) => f,
+        Ok(f) => {
+            io_ctx.check_io_error()?;
+            f
+        }
         Err(_) => {
-            if let Some(err) = io_ctx.take_io_error() {
-                return Err(err);
-            }
+            io_ctx.check_io_error()?;
             if io_ctx.is_file {
                 return Err(std::io::Error::other(format!("archive changed while re-reading {name}")));
             }
@@ -1160,11 +1177,10 @@ fn replay_corrupt_binary_entry<R: Read + Seek>(
         }
     };
     let mut buf = Vec::with_capacity(meta.declared_size.min(read_cap).min(1 << 20) as usize);
-    match (&mut f).take(read_cap.saturating_add(1)).read_to_end(&mut buf) {
+    let read_res = (&mut f).take(read_cap.saturating_add(1)).read_to_end(&mut buf);
+    io_ctx.check_io_error()?;
+    match read_res {
         Err(_) => {
-            if let Some(err) = io_ctx.take_io_error() {
-                return Err(err);
-            }
             *total = total.saturating_add(buf.len() as u64);
             acc.note(format!("part {name} could not be decompressed and was not checked"));
             acc.set_incomplete();
@@ -1224,19 +1240,22 @@ fn decode_unconventional_xml_entries(
     }
     let is_file = reader.is_file();
     let io_slot = reader.io_error_slot();
+    let check_io = || -> std::io::Result<()> { io_slot.as_ref().map_or(Ok(()), IoErrorSlot::check) };
     if let Err(err) = reader.seek(SeekFrom::Start(0)) {
+        check_io()?;
         if is_file {
-            return Err(io_slot.as_ref().and_then(IoErrorSlot::take).unwrap_or(err));
+            return Err(err);
         }
         mark_unconventional_xml_unreadable(entries, &pending, acc);
         return Ok(());
     }
     let mut zip = match zip::ZipArchive::new(reader) {
-        Ok(zip) => zip,
+        Ok(zip) => {
+            check_io()?;
+            zip
+        }
         Err(_) => {
-            if let Some(err) = io_slot.as_ref().and_then(IoErrorSlot::take) {
-                return Err(err);
-            }
+            check_io()?;
             if is_file {
                 return Err(std::io::Error::other("archive changed while reopening unconventional XML parts"));
             }
@@ -1255,6 +1274,7 @@ fn decode_unconventional_xml_entries(
             }
         }
     }
+    check_io()?;
     Ok(())
 }
 
@@ -1277,12 +1297,12 @@ pub(crate) fn load<'a>(source: impl Into<ArchiveSource<'a>>, acc: &mut Acc) -> s
     let io_slot = reader.io_error_slot();
     let io_ctx = LoadIoContext { io_slot: io_slot.as_ref(), is_file };
     let Ok(mut zip) = zip::ZipArchive::new(&mut reader) else {
-        if let Some(err) = io_ctx.take_io_error() {
-            return Err(err);
-        }
+        io_ctx.check_io_error()?;
         report_not_zip(&mut reader, acc)?;
+        io_ctx.check_io_error()?;
         return Ok(None);
     };
+    io_ctx.check_io_error()?;
     let limits = acc.limits;
     let entries_truncated = zip.len() > limits.entries;
     if entries_truncated {
@@ -1302,11 +1322,12 @@ pub(crate) fn load<'a>(source: impl Into<ArchiveSource<'a>>, acc: &mut Acc) -> s
         // the same index, so the recovered name can never disagree with the entry that failed.
         let name = zip.name_for_index(i).map(|n| n.trim_start_matches('/').to_string());
         let mut f = match zip.by_index(i) {
-            Ok(f) => f,
+            Ok(f) => {
+                io_ctx.check_io_error()?;
+                f
+            }
             Err(_) => {
-                if let Some(err) = io_ctx.take_io_error() {
-                    return Err(err);
-                }
+                io_ctx.check_io_error()?;
                 let described = match &name {
                     Some(n) => format!("entry {i} ({n})"),
                     None => format!("entry {i}"),
@@ -1359,6 +1380,7 @@ pub(crate) fn load<'a>(source: impl Into<ArchiveSource<'a>>, acc: &mut Acc) -> s
     drop(zip);
 
     let (cd, directory_disagreement) = reader_checked_directory(&mut reader, &summary, acc.limits.entries, acc)?;
+    io_ctx.check_io_error()?;
     unknown_unreadable |= directory_disagreement;
     if directory_disagreement {
         // The reader may have retained an arbitrary decoded-name twin. Even a
@@ -1427,6 +1449,7 @@ pub(crate) fn load<'a>(source: impl Into<ArchiveSource<'a>>, acc: &mut Acc) -> s
         && !package_rels.is_some_and(|rp| rp.incomplete);
     let xml_parts = classified_xml_parts(&entries, &content_types, &rels, discovery_complete);
     decode_unconventional_xml_entries(&mut reader, &mut entries, &xml_parts, limits.part_bytes, acc)?;
+    io_ctx.check_io_error()?;
 
     acc.ran("PKG-NO-MAIN");
     let package_rels_collapsed = collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
@@ -2147,15 +2170,11 @@ fn directory_matches_reader(dir: &CentralDirectory, summary: &ReaderSummary) -> 
 /// Read exact bytes from `reader` during central-directory traversal: propagates underlying disk
 /// I/O errors while returning `Ok(false)` when a corrupt archive reaches bounded EOF.
 fn read_exact_or_eof(reader: &mut ArchiveReader<'_>, buf: &mut [u8]) -> std::io::Result<bool> {
-    match reader.read_exact(buf) {
+    let res = reader.read_exact(buf);
+    reader.check_io_error()?;
+    match res {
         Ok(()) => Ok(true),
-        Err(_) => {
-            if let Some(err) = reader.take_io_error() {
-                Err(err)
-            } else {
-                Ok(false)
-            }
-        }
+        Err(_) => Ok(false),
     }
 }
 

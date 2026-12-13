@@ -230,6 +230,13 @@ pub(crate) fn validate_file_limited(file: std::fs::File, len: u64, limits: Limit
 
 /// Validate a bounded seekable file source, propagating underlying OS I/O or concurrent-change errors.
 pub(crate) fn validate_bounded_file_limited(file: package::BoundedFile, limits: Limits) -> std::io::Result<Report> {
+    let io_slot = file.io_error_slot();
+    let res = validate_bounded_file_limited_inner(file, limits);
+    io_slot.check()?;
+    res
+}
+
+fn validate_bounded_file_limited_inner(file: package::BoundedFile, limits: Limits) -> std::io::Result<Report> {
     let mut acc = Acc::with_limits(limits);
     let Some(pkg) = package::load(package::ArchiveSource::File(file), &mut acc)? else {
         return Ok(acc.finish());
@@ -11900,46 +11907,62 @@ mod budget_tests {
     /// reload (H5 XML or mismatched media) are rejected.
     #[test]
     fn disk_io_errors_propagate_and_reloads_reject_mutated_sources() {
+        use std::cell::Cell;
         use std::io::{Read, Seek, SeekFrom};
+        use std::rc::Rc;
+
+        const INJECTED_EIO: i32 = 5;
+
+        #[derive(Default)]
+        struct IoCounts {
+            reads: Cell<usize>,
+            seeks: Cell<usize>,
+            seek_zeros: Cell<usize>,
+            fired: Cell<bool>,
+        }
 
         struct FaultyReader {
             data: Vec<u8>,
             pos: usize,
             eintr_every: usize,
-            read_calls: usize,
             fail_on_read_call: Option<usize>,
-            fail_on_seek_zero_count: Option<usize>,
-            seek_zero_seen: usize,
+            fail_on_seek_call: Option<usize>,
             shrink_after_read_call: Option<usize>,
             swap_on_seek_zero: Option<(usize, Vec<u8>)>,
+            counts: Rc<IoCounts>,
         }
 
         impl FaultyReader {
-            fn new(data: Vec<u8>) -> Self {
-                Self {
-                    data,
-                    pos: 0,
-                    eintr_every: 0,
-                    read_calls: 0,
-                    fail_on_read_call: None,
-                    fail_on_seek_zero_count: None,
-                    seek_zero_seen: 0,
-                    shrink_after_read_call: None,
-                    swap_on_seek_zero: None,
-                }
+            fn new(data: Vec<u8>) -> (Self, Rc<IoCounts>) {
+                let counts = Rc::new(IoCounts::default());
+                (
+                    Self {
+                        data,
+                        pos: 0,
+                        eintr_every: 0,
+                        fail_on_read_call: None,
+                        fail_on_seek_call: None,
+                        shrink_after_read_call: None,
+                        swap_on_seek_zero: None,
+                        counts: Rc::clone(&counts),
+                    },
+                    counts,
+                )
             }
         }
 
         impl Read for FaultyReader {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                self.read_calls += 1;
-                if self.eintr_every > 0 && self.read_calls.is_multiple_of(self.eintr_every) {
+                let n_reads = self.counts.reads.get() + 1;
+                self.counts.reads.set(n_reads);
+                if self.eintr_every > 0 && n_reads.is_multiple_of(self.eintr_every) {
                     return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "simulated EINTR"));
                 }
-                if self.fail_on_read_call == Some(self.read_calls) {
-                    return Err(std::io::Error::other("simulated disk EIO"));
+                if self.fail_on_read_call == Some(n_reads) {
+                    self.counts.fired.set(true);
+                    return Err(std::io::Error::from_raw_os_error(INJECTED_EIO));
                 }
-                if self.shrink_after_read_call.is_some_and(|n| self.read_calls >= n) {
+                if self.shrink_after_read_call.is_some_and(|n| n_reads >= n) {
                     return Ok(0);
                 }
                 let avail = self.data.len().saturating_sub(self.pos);
@@ -11952,6 +11975,8 @@ mod budget_tests {
 
         impl Seek for FaultyReader {
             fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+                let n_seeks = self.counts.seeks.get() + 1;
+                self.counts.seeks.set(n_seeks);
                 let target: i128 = match style {
                     SeekFrom::Start(n) => i128::from(n),
                     SeekFrom::End(off) => i128::from(self.data.len() as u64) + i128::from(off),
@@ -11960,14 +11985,16 @@ mod budget_tests {
                 if target < 0 {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "negative seek"));
                 }
+                if self.fail_on_seek_call == Some(n_seeks) {
+                    self.counts.fired.set(true);
+                    return Err(std::io::Error::from_raw_os_error(INJECTED_EIO));
+                }
                 let next = (target as usize).min(self.data.len());
                 if next == 0 {
-                    self.seek_zero_seen += 1;
-                    if self.fail_on_seek_zero_count == Some(self.seek_zero_seen) {
-                        return Err(std::io::Error::other("simulated seek EIO"));
-                    }
+                    let zeros = self.counts.seek_zeros.get() + 1;
+                    self.counts.seek_zeros.set(zeros);
                     if let Some((trigger, replacement)) = &self.swap_on_seek_zero
-                        && *trigger == self.seek_zero_seen
+                        && *trigger == zeros
                     {
                         self.data = replacement.clone();
                     }
@@ -11976,6 +12003,35 @@ mod budget_tests {
                 Ok(self.pos as u64)
             }
         }
+
+        let assert_every_read_and_seek_propagates_eio = |label: &str, archive: &[u8]| -> (Report, usize, usize, usize) {
+            let (clean_reader, clean_counts) = FaultyReader::new(archive.to_vec());
+            let clean_report =
+                validate_bounded_file_limited(package::BoundedFile::from_custom(Box::new(clean_reader), archive.len() as u64), Limits::default())
+                    .unwrap_or_else(|e| panic!("{label}: clean run failed unexpectedly: {e}"));
+            let total_reads = clean_counts.reads.get();
+            let total_seeks = clean_counts.seeks.get();
+            let total_seek_zeros = clean_counts.seek_zeros.get();
+            assert!(total_reads > 0 && total_seeks > 0, "{label}: clean run performed no I/O");
+
+            for fail_at in 1..=total_reads {
+                let (mut faulty, counts) = FaultyReader::new(archive.to_vec());
+                faulty.fail_on_read_call = Some(fail_at);
+                let res = validate_bounded_file_limited(package::BoundedFile::from_custom(Box::new(faulty), archive.len() as u64), Limits::default());
+                assert!(counts.fired.get(), "{label}: read injection #{fail_at}/{total_reads} never fired");
+                let err = res.expect_err(&format!("{label}: read injection #{fail_at}/{total_reads} was swallowed as Ok"));
+                assert_eq!(err.raw_os_error(), Some(INJECTED_EIO), "{label}: read injection #{fail_at}/{total_reads} returned wrong error: {err:?}");
+            }
+            for fail_at in 1..=total_seeks {
+                let (mut faulty, counts) = FaultyReader::new(archive.to_vec());
+                faulty.fail_on_seek_call = Some(fail_at);
+                let res = validate_bounded_file_limited(package::BoundedFile::from_custom(Box::new(faulty), archive.len() as u64), Limits::default());
+                assert!(counts.fired.get(), "{label}: seek injection #{fail_at}/{total_seeks} never fired");
+                let err = res.expect_err(&format!("{label}: seek injection #{fail_at}/{total_seeks} was swallowed as Ok"));
+                assert_eq!(err.raw_os_error(), Some(INJECTED_EIO), "{label}: seek injection #{fail_at}/{total_seeks} returned wrong error: {err:?}");
+            }
+            (clean_report, total_reads, total_seeks, total_seek_zeros)
+        };
 
         let ct = format!(
             r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/weird.dat" ContentType="application/xml"/></Types>"#,
@@ -11997,62 +12053,78 @@ mod budget_tests {
                 ("word/weird.dat", weird_dat),
             ])
         };
+        let append_dup_footer = |mut zip: Vec<u8>, declare_comment: bool| {
+            let tail_start = zip.len() - 22;
+            let footer = zip[tail_start..].to_vec();
+            if declare_comment {
+                zip[tail_start + 20..tail_start + 22].copy_from_slice(&22u16.to_le_bytes());
+            }
+            zip.extend_from_slice(&footer);
+            zip
+        };
         let base_png = vec![b'!'; 100];
         let base_weird = b"<root/>".to_vec();
         let fixture = make_doc(base_png.clone(), base_weird.clone());
         let expected_json = serde_json::to_string(&validate_bytes_limited(&fixture, Limits::default())).unwrap();
 
         // M1a: Interrupted (EINTR) reads are retried and match validate_bytes byte-for-byte.
-        let mut eintr = FaultyReader::new(fixture.clone());
+        let (mut eintr, _) = FaultyReader::new(fixture.clone());
         eintr.eintr_every = 2;
         let rep = validate_bounded_file_limited(package::BoundedFile::from_custom(Box::new(eintr), fixture.len() as u64), Limits::default()).unwrap();
         assert_eq!(serde_json::to_string(&rep).unwrap(), expected_json);
 
-        // M1b: Disk EIO on EVERY read call (initial ZIP tail, entries, raw CD, H5 reload, media reload)
-        // must return Err(io::Error), never Ok(PKG-NOT-ZIP) or silent omission.
-        let mut saw_err = 0usize;
-        for fail_at in 1..=25usize {
-            let mut faulty = FaultyReader::new(fixture.clone());
-            faulty.fail_on_read_call = Some(fail_at);
-            match validate_bounded_file_limited(package::BoundedFile::from_custom(Box::new(faulty), fixture.len() as u64), Limits::default()) {
-                Err(_) => saw_err += 1,
-                Ok(r) => {
-                    // Only acceptable if the clean run finishes in fewer than `fail_at` reads.
-                    assert_eq!(serde_json::to_string(&r).unwrap(), expected_json, "fail_at={fail_at} produced corrupted report instead of Err");
-                }
-            }
-        }
-        assert!(saw_err >= 4, "expected EIO failures across initial load + reloads, saw only {saw_err}");
+        // M1b (incl. New Minor): Trace the clean run and inject one-shot EIO at EVERY single read
+        // and seek position across initial open, raw CD, H5 reload, and media reload; require every
+        // injection to fire and propagate the exact original OS error.
+        let (clean_rep, total_reads, total_seeks, total_seek_zeros) = assert_every_read_and_seek_propagates_eio("ordinary-fixture", &fixture);
+        assert_eq!(serde_json::to_string(&clean_rep).unwrap(), expected_json);
+        assert!(total_reads >= 35, "expected clean trace to cover H5 + media reload reads, got {total_reads}");
+        assert!(total_seek_zeros >= 4, "expected clean trace to cover H5 + media reload seeks, got {total_seek_zeros} (total seeks {total_seeks})");
 
-        // M1c: EIO during CFB encrypted-package fallback must propagate as Err, not PKG-NOT-ZIP.
+        // M1c (two-footer recoverable ZIP, Pass variant): appending a duplicate 22-byte EOCD with
+        // comment length 22 lets ZipArchive fall back to the first footer after EIO on the second
+        // footer (e.g. read 2). Every single read/seek injection MUST still return the original EIO,
+        // never Ok(Pass).
+        let pass_two_footer = append_dup_footer(make_doc(b"\x89PNG".to_vec(), base_weird.clone()), true);
+        let (pass_clean, pass_reads, _, _) = assert_every_read_and_seek_propagates_eio("two-footer-pass", &pass_two_footer);
+        assert_eq!(pass_clean.verdict, Verdict::Pass, "{pass_clean:?}");
+        assert!(pass_clean.findings.is_empty() && pass_clean.coverage_notes.is_empty(), "{pass_clean:?}");
+        assert!(pass_reads >= 2, "expected read 2 to be exercised");
+
+        // M1d (two-footer recoverable ZIP, 100-byte mismatch variant, both with and without
+        // declaring the first footer's comment length): every read/seek injection across initial
+        // open, H5 reopen, and media reopen MUST return the original EIO, never Ok(Fail).
+        for (label, declare_comment) in [("two-footer-mismatch-comment", true), ("two-footer-mismatch-nocomment", false)] {
+            let dup = append_dup_footer(fixture.clone(), declare_comment);
+            let (dup_clean, dup_reads, _, dup_seek_zeros) = assert_every_read_and_seek_propagates_eio(label, &dup);
+            assert_eq!(dup_clean.verdict, Verdict::Fail, "{label}: {dup_clean:?}");
+            assert!(
+                dup_reads >= 35 && dup_seek_zeros >= 4,
+                "{label}: expected H5 + media reload coverage ({dup_reads} reads, {dup_seek_zeros} zero seeks)"
+            );
+        }
+
+        // M1e: EIO during CFB encrypted-package fallback must propagate as Err, not PKG-NOT-ZIP.
         let mut cfb_cursor = std::io::Cursor::new(Vec::new());
         {
             let mut cf = cfb::CompoundFile::create(&mut cfb_cursor).unwrap();
             cf.create_stream("EncryptedPackage").unwrap();
         }
         let cfb_bytes = cfb_cursor.into_inner();
-        let mut cfb_faulty = FaultyReader::new(cfb_bytes.clone());
+        let (mut cfb_faulty, cfb_counts) = FaultyReader::new(cfb_bytes.clone());
         cfb_faulty.fail_on_read_call = Some(3);
-        assert!(
+        let cfb_err =
             validate_bounded_file_limited(package::BoundedFile::from_custom(Box::new(cfb_faulty), cfb_bytes.len() as u64), Limits::default())
-                .is_err(),
-            "EIO during CFB check must propagate as Err"
-        );
+                .expect_err("EIO during CFB check must propagate as Err");
+        assert!(cfb_counts.fired.get(), "CFB EIO injection must fire");
+        assert_eq!(cfb_err.raw_os_error(), Some(INJECTED_EIO));
 
-        // M1d: Concurrent file shrinkage (Ok(0) before bounded len) must fail with UnexpectedEof.
-        let mut shrunk = FaultyReader::new(fixture.clone());
+        // M1f: Concurrent file shrinkage (Ok(0) before bounded len) must fail with UnexpectedEof.
+        let (mut shrunk, _) = FaultyReader::new(fixture.clone());
         shrunk.shrink_after_read_call = Some(2);
         let err =
             validate_bounded_file_limited(package::BoundedFile::from_custom(Box::new(shrunk), fixture.len() as u64), Limits::default()).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
-
-        // M1e: Seek EIO on H5 reopen and on mismatched-media reopen must propagate as Err.
-        for seek_trigger in [1usize, 2usize, 3usize] {
-            let mut faulty = FaultyReader::new(fixture.clone());
-            faulty.fail_on_seek_zero_count = Some(seek_trigger);
-            let res = validate_bounded_file_limited(package::BoundedFile::from_custom(Box::new(faulty), fixture.len() as u64), Limits::default());
-            assert!(res.is_err(), "seek_zero #{seek_trigger} failure must propagate as Err");
-        }
 
         // M2: In-place file mutations preserving total archive byte length so `ZipArchive::new`
         // succeeds and `read_verified_zip_entry` itself must detect and reject every mismatch.
@@ -12113,7 +12185,7 @@ mod budget_tests {
         ];
         for (label, initial, trigger, replacement) in same_len_cases {
             assert_eq!(initial.len(), replacement.len(), "case {label} length mismatch");
-            let mut mutated = FaultyReader::new(initial.clone());
+            let (mut mutated, _) = FaultyReader::new(initial.clone());
             mutated.swap_on_seek_zero = Some((trigger, replacement));
             let res = validate_bounded_file_limited(package::BoundedFile::from_custom(Box::new(mutated), initial.len() as u64), Limits::default());
             assert!(res.is_err(), "M2 mutation `{label}` must be rejected on reload");
