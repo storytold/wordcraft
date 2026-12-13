@@ -130,6 +130,185 @@ def drawing_xml(docpr_id: int, rid: str, name: str) -> str:
     )
 
 
+def make_paused_tiff_74() -> bytes:
+    """74-byte classic LE TIFF (D0 -> SubIFD=[D1 malformed, D2 valid]) that pauses in phase 1."""
+    d0_off = 8
+    d1_off = d0_off + 2 + 2 * 12 + 4  # 38
+    d2_off = d1_off + 10              # 48
+    sub_arr_off = d2_off + 2 + 12 + 4 # 66
+    out = bytearray(b"II*\x00\x08\x00\x00\x00")
+    out += struct.pack("<H", 2)
+    out += struct.pack("<HHII", 330, 4, 2, sub_arr_off)
+    out += struct.pack("<HHII", 40001, 4, 1, 0)
+    out += struct.pack("<I", 0)
+    assert len(out) == d1_off
+    # D1 declares 5 entries but only 10 bytes precede D2 -> pauses with D2 queued.
+    out += struct.pack("<H", 5) + bytes(8)
+    assert len(out) == d2_off
+    # D2 valid 1-entry directory.
+    out += struct.pack("<H", 1)
+    out += struct.pack("<HHII", 40002, 4, 1, 0)
+    out += struct.pack("<I", 0)
+    assert len(out) == sub_arr_off
+    out += struct.pack("<II", d1_off, d2_off)
+    assert len(out) == 74
+    return bytes(out)
+
+
+def write_raw_zip(out_path: str, entries: list) -> None:
+    """Write a deterministic raw ZIP archive from (name, method, crc, uncomp_size, payload) tuples."""
+    local_chunks = []
+    central_chunks = []
+    offset = 0
+    for name, method, crc, uncomp_size, payload in entries:
+        name_bytes = name.encode("utf-8")
+        comp_size = len(payload)
+        local_hdr = struct.pack(
+            "<IHHHHHIIIHH",
+            0x04034B50,
+            20,
+            0,
+            method,
+            0,
+            0x0021,  # 1980-01-01
+            crc & 0xFFFFFFFF,
+            comp_size,
+            uncomp_size & 0xFFFFFFFF,
+            len(name_bytes),
+            0,
+        )
+        local_chunks.append(local_hdr)
+        local_chunks.append(name_bytes)
+        local_chunks.append(payload)
+        central_hdr = struct.pack(
+            "<IHHHHHHIIIHHHHHII",
+            0x02014B50,
+            20,
+            20,
+            0,
+            method,
+            0,
+            0x0021,
+            crc & 0xFFFFFFFF,
+            comp_size,
+            uncomp_size & 0xFFFFFFFF,
+            len(name_bytes),
+            0,
+            0,
+            0,
+            0,
+            0,
+            offset,
+        )
+        central_chunks.append(central_hdr)
+        central_chunks.append(name_bytes)
+        offset += len(local_hdr) + len(name_bytes) + comp_size
+
+    cd_bytes = b"".join(central_chunks)
+    eocd = struct.pack(
+        "<IHHHHIIH",
+        0x06054B50,
+        0,
+        0,
+        len(entries),
+        len(entries),
+        len(cd_bytes),
+        offset,
+        0,
+    )
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "wb") as f:
+        for chunk in local_chunks:
+            f.write(chunk)
+        f.write(cd_bytes)
+        f.write(eocd)
+
+
+def deflate_zeros_stream(output_bytes: int, bad_final_block: bool) -> tuple:
+    """Raw level-1 DEFLATE of b'\\x89PNG' + zeros totaling output_bytes; returns (compressed, crc32)."""
+    assert output_bytes >= 4
+    prefix = b"\x89PNG"
+    comp = zlib.compressobj(level=1, method=zlib.DEFLATED, wbits=-15)
+    crc = zlib.crc32(prefix)
+    chunks = [comp.compress(prefix)]
+    rem = output_bytes - len(prefix)
+    block = bytes(1024 * 1024)
+    while rem > 0:
+        n = min(len(block), rem)
+        piece = block if n == len(block) else block[:n]
+        crc = zlib.crc32(piece, crc)
+        chunks.append(comp.compress(piece))
+        rem -= n
+    if bad_final_block:
+        chunks.append(comp.flush(zlib.Z_SYNC_FLUSH))
+        chunks.append(b"\x07")
+    else:
+        chunks.append(comp.flush(zlib.Z_FINISH))
+    return b"".join(chunks), crc & 0xFFFFFFFF
+
+
+def generate_corrupt_binary_docx(out_path: str, output_bytes: int, variant: str) -> dict:
+    """Build a minimal valid .docx with one large compressed PNG (valid, bad-CRC, or bad-final-block)."""
+    content_types = (
+        XML_DECL
+        + f'<Types xmlns="{NS_CT}">'
+        + '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        + '<Default Extension="xml" ContentType="application/xml"/>'
+        + '<Default Extension="png" ContentType="image/png"/>'
+        + '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        + '</Types>'
+    ).encode("utf-8")
+    pkg_rels = (
+        XML_DECL
+        + f'<Relationships xmlns="{NS_PKG_REL}">'
+        + f'<Relationship Id="rId1" Type="{NS_REL}/officeDocument" Target="word/document.xml"/>'
+        + '</Relationships>'
+    ).encode("utf-8")
+    doc_rels = (
+        XML_DECL
+        + f'<Relationships xmlns="{NS_PKG_REL}">'
+        + f'<Relationship Id="rId1" Type="{NS_REL}/image" Target="media/bullet.png"/>'
+        + '</Relationships>'
+    ).encode("utf-8")
+    doc_xml = (
+        XML_DECL
+        + f'<w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}" xmlns:wp="{NS_WP}">'
+        + '<w:body><w:p>'
+        + drawing_xml(1, "rId1", "bullet.png")
+        + '</w:p></w:body></w:document>'
+    ).encode("utf-8")
+
+    bad_final = variant == "corrupt-final-block"
+    compressed, crc = deflate_zeros_stream(output_bytes, bad_final_block=bad_final)
+    if variant == "corrupt-crc":
+        crc ^= 1
+
+    entries = []
+    total_uncompressed = 0
+    for name, data in (
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", pkg_rels),
+        ("word/_rels/document.xml.rels", doc_rels),
+        ("word/document.xml", doc_xml),
+    ):
+        entries.append((name, 0, zlib.crc32(data) & 0xFFFFFFFF, len(data), data))
+        total_uncompressed += len(data)
+    entries.append(("word/media/bullet.png", 8, crc, output_bytes, compressed))
+    total_uncompressed += output_bytes
+    write_raw_zip(out_path, entries)
+    file_size = os.path.getsize(out_path)
+    return {
+        "path": out_path,
+        "file_bytes": file_size,
+        "uncompressed_bytes": total_uncompressed,
+        "media_parts": 1,
+        "stored_entries": 4,
+        "deflated_entries": 1,
+        "seed": 8122,
+        "variant": variant,
+    }
+
+
 def write_zip_entry(zf: zipfile.ZipFile, name: str, data: bytes, compress_type: int) -> None:
     zi = zipfile.ZipInfo(filename=name, date_time=PINNED_DATE_TIME)
     zi.compress_type = compress_type
@@ -137,7 +316,20 @@ def write_zip_entry(zf: zipfile.ZipFile, name: str, data: bytes, compress_type: 
     zf.writestr(zi, data, compress_type=compress_type, compresslevel=1 if compress_type == zipfile.ZIP_DEFLATED else None)
 
 
-def generate_large_media(out_path: str, target_mb: float, parts_count: int, seed: int, mismatch_magic: bool = False) -> dict:
+def generate_large_media(
+    out_path: str,
+    target_mb: float,
+    parts_count: int,
+    seed: int,
+    mismatch_magic: bool = False,
+    variant: str = "valid",
+    pairs: int = 15,
+) -> dict:
+    if mismatch_magic and variant == "valid":
+        variant = "mismatch-magic"
+    if variant in ("corrupt-crc", "corrupt-final-block", "valid-zeros"):
+        return generate_corrupt_binary_docx(out_path, int(round(target_mb * 1_000_000)), variant)
+
     rng = random.Random(seed)
     target_bytes = int(target_mb * 1_000_000)
     per_part = max(4096, target_bytes // parts_count)
@@ -293,21 +485,40 @@ def generate_large_media(out_path: str, target_mb: float, parts_count: int, seed
             total_uncompressed += len(data)
             deflated_count += 1
 
-        for _, name, ext, _, _, compress in media_specs:
-            if ext == "png":
-                payload = make_png(rng, per_part)
-            elif ext == "jpeg":
-                payload = make_jpeg(rng, per_part)
-            else:
-                payload = make_bmp(rng, per_part)
-            if mismatch_magic and len(payload) >= 4:
-                payload = b"????" + payload[4:]
-            write_zip_entry(zf, name, payload, compress)
-            total_uncompressed += len(payload)
-            if compress == zipfile.ZIP_STORED:
+        tiff_74 = make_paused_tiff_74() if variant in ("mismatch-tiff-alternating", "mismatch-tiff-last") else None
+        big_mismatch = (b"????" + bytes(10_000_000 - 4)) if tiff_74 is not None else None
+        if variant in ("mismatch-tiff-alternating", "mismatch-tiff-last"):
+            planned = []
+            for slot_idx, (_, name, _, _, _, _) in enumerate(media_specs):
+                if slot_idx < pairs * 2:
+                    is_tiff = (slot_idx % 2 == 1)
+                    payload = tiff_74 if is_tiff else big_mismatch
+                else:
+                    is_tiff = False
+                    payload = b"????"
+                planned.append((is_tiff, name, payload))
+            if variant == "mismatch-tiff-last":
+                planned = [item for item in planned if not item[0]] + [item for item in planned if item[0]]
+            for _, name, payload in planned:
+                write_zip_entry(zf, name, payload, zipfile.ZIP_STORED)
+                total_uncompressed += len(payload)
                 stored_count += 1
-            else:
-                deflated_count += 1
+        else:
+            for _, name, ext, _, _, compress in media_specs:
+                if ext == "png":
+                    payload = make_png(rng, per_part)
+                elif ext == "jpeg":
+                    payload = make_jpeg(rng, per_part)
+                else:
+                    payload = make_bmp(rng, per_part)
+                if variant == "mismatch-magic" and len(payload) >= 4:
+                    payload = b"????" + payload[4:]
+                write_zip_entry(zf, name, payload, compress)
+                total_uncompressed += len(payload)
+                if compress == zipfile.ZIP_STORED:
+                    stored_count += 1
+                else:
+                    deflated_count += 1
 
     file_size = os.path.getsize(out_path)
     return {
@@ -318,7 +529,9 @@ def generate_large_media(out_path: str, target_mb: float, parts_count: int, seed
         "stored_entries": stored_count,
         "deflated_entries": deflated_count,
         "seed": seed,
-        "mismatch_magic": mismatch_magic,
+        "mismatch_magic": variant == "mismatch-magic",
+        "variant": variant,
+        "pairs": pairs,
     }
 
 
@@ -333,13 +546,41 @@ def main(argv=None) -> int:
         action="store_true",
         help="replace the first 4 bytes of every media payload with '????' (valid CRCs) to benchmark mismatched-media streaming",
     )
+    ap.add_argument(
+        "--variant",
+        choices=(
+            "valid",
+            "mismatch-magic",
+            "mismatch-tiff-alternating",
+            "mismatch-tiff-last",
+            "corrupt-crc",
+            "corrupt-final-block",
+            "valid-zeros",
+        ),
+        default="valid",
+        help="corpus variant to generate (default: valid)",
+    )
+    ap.add_argument(
+        "--pairs",
+        type=int,
+        default=15,
+        help="number of (10 MB mismatch, 74 B paused TIFF) pairs for mismatch-tiff-* variants (default: 15)",
+    )
     args = ap.parse_args(argv)
-    info = generate_large_media(args.out, args.target_mb, args.parts, args.seed, mismatch_magic=args.mismatch_magic)
+    info = generate_large_media(
+        args.out,
+        args.target_mb,
+        args.parts,
+        args.seed,
+        mismatch_magic=args.mismatch_magic,
+        variant=args.variant,
+        pairs=args.pairs,
+    )
     print(
         f"OK large-media: path={info['path']} size={info['file_bytes']} "
         f"({info['file_bytes'] / 1e6:.2f} MB) uncompressed={info['uncompressed_bytes']} "
         f"media_parts={info['media_parts']} stored={info['stored_entries']} "
-        f"deflated={info['deflated_entries']} seed={info['seed']} mismatch_magic={info['mismatch_magic']}"
+        f"deflated={info['deflated_entries']} seed={info['seed']} variant={info['variant']}"
     )
     return 0
 
