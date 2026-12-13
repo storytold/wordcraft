@@ -235,24 +235,32 @@ pub(crate) struct RelsPart {
 
 /// Everything loaded from a package once.
 pub(crate) struct Package {
+    /// Zip entries retained in archive order for lookup and non-colliding tie-breaking.
     pub entries: Vec<Entry>,
+    /// Canonical diagnostic iteration order over `entries` when `case_collided_names` is
+    /// non-empty (preserving relative archive order among non-colliding slash aliases); empty on
+    /// non-colliding archives so diagnostic passes walk `entries` directly without extra work.
+    diagnostic_entry_order: Vec<usize>,
     /// Decoded, leading-slash-trimmed names with unexamined competing records.
     pub collapsed_names: HashSet<String>,
     /// Lowercased, leading-slash-trimmed names of non-directory entries with ASCII case-colliding
     /// twins across both the examined raw central-directory prefix and the bounded reader entry
     /// list (`0..zip.len().min(limits.entries)`), while `PKG-CASE-COLLISION` findings remain
-    /// bounded to the raw central-directory prefix. When this set is empty, `entries` keeps
-    /// archive order so `canonical_entry` / `entry_by_name` return the first match in archive
-    /// order; when non-empty, `load` sorts `entries` by `(name, leading_slashes)` so first-match
-    /// lookup selects the lexicographically first stored spelling (breaking trimmed-name ties by
-    /// leading-slash count) for a fully observed case group. Separately, `Package::main` uses the
-    /// `officeDocument` relationship target spelling when the main target is case-collided.
-    /// Selection and dependent absence checks treat names in this set as unestablished so findings
-    /// never depend on ZIP entry order (mirroring `collapsed_names`).
+    /// bounded to the raw central-directory prefix. `entries` and `rels` remain in archive order
+    /// so non-colliding lookups and slash-alias tie-breaks preserve base semantics; when this set
+    /// is non-empty, `load` reads admitted entries in a deterministic schedule and diagnostic
+    /// passes iterate through [`diagnostic_entries`] / [`diagnostic_rels`]. Separately,
+    /// `Package::main` uses the `officeDocument` relationship target spelling when the main
+    /// target is case-collided. Selection and dependent absence checks treat names in this set as
+    /// unestablished so findings never depend on ZIP entry order (mirroring `collapsed_names`).
     pub case_collided_names: HashSet<String>,
     pub content_types: ContentTypes,
     pub content_types_present: bool,
+    /// Parsed `.rels` parts retained in archive order matching `entries`.
     pub rels: Vec<RelsPart>,
+    /// Canonical diagnostic iteration order over `rels` when `case_collided_names` is non-empty;
+    /// empty on non-colliding archives.
+    diagnostic_rels_order: Vec<usize>,
     pub main: Resolution<String>,
     /// The uniquely selected glossary, from the main document's relationships or content type.
     pub glossary: Resolution<String>,
@@ -316,7 +324,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.Vec*5";
+        collections: "field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.Vec*6";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -345,14 +353,15 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let reader_only_collisions = extend_reader_case_collisions(directory_disagreement, cd.as_ref(), &zip, limit, &mut case_collided_names);
     let has_case_collisions = !case_collided_names.is_empty();
     let reader_collapsed = precheck_reader_collapsed(cd.as_ref(), &case_collided_names);
-    let mut entries = Vec::new();
+    let read_schedule = build_read_schedule(&zip, limit, &case_collided_names);
+    let mut entry_slots: Vec<Option<Entry>> = (0..limit).map(|_| None).collect();
     let mut pending_read_notes: Vec<PendingReadNote> = Vec::new();
     let mut blanked_exact_case: Vec<String> = Vec::new();
     let mut total: u64 = 0;
     // Set when an entry that failed to open could not be named at all. Its identity is unknown, so
     // nothing can be concluded about what is absent from the package while it is set.
     let mut unknown_unreadable = false;
-    for i in 0..limit {
+    for i in read_schedule {
         // The identity is read before opening: `by_index` holds a mutable borrow of the archive for
         // the whole match, so the name must be cloned first. Both come from the same table, keyed by
         // the same index, so the recovered name can never disagree with the entry that failed.
@@ -364,7 +373,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
             // body bytes nor survivor-specific open/decompress/size errors can leak archive order.
             blanked_exact_case.push(reader_key(n, slashes));
             acc.set_incomplete();
-            entries.push(blank_entry(n.clone(), slashes, false));
+            entry_slots[i] = Some(blank_entry(n.clone(), slashes, false));
             continue;
         }
         let f = match zip.by_index(i) {
@@ -383,11 +392,11 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                 match name_parts {
                     // A directory entry: never register it as a part (the readable path skips
                     // directories too, and the unreadable path must not invent one).
-                    Some((n, slashes)) if n.ends_with('/') => entries.push(blank_entry(n, slashes, true)),
+                    Some((n, slashes)) if n.ends_with('/') => entry_slots[i] = Some(blank_entry(n, slashes, true)),
                     // Register the part as present-but-unchecked. Its content is marked unavailable,
                     // which is what makes every cross-part check that would conclude absence from it
                     // skip; the marker, not the mere registration, is the mechanism.
-                    Some((n, slashes)) => entries.push(blank_entry(n, slashes, false)),
+                    Some((n, slashes)) => entry_slots[i] = Some(blank_entry(n, slashes, false)),
                     // `name_for_index` and `by_index` index the same table and the loop is bounded
                     // by `zip.len()`, so this should be unreachable. If it happens, an entry of
                     // unknown identity exists: it could be any part, so no absence conclusion is
@@ -397,8 +406,9 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                 continue;
             }
         };
-        entries.push(read_opened_entry(f, i, &mut total, has_case_collisions, &mut pending_read_notes, acc));
+        entry_slots[i] = Some(read_opened_entry(f, i, &mut total, has_case_collisions, &mut pending_read_notes, acc));
     }
+    let mut entries: Vec<Entry> = entry_slots.into_iter().flatten().collect();
 
     unknown_unreadable |= directory_disagreement;
     if directory_disagreement {
@@ -422,9 +432,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     emit_case_collisions(&case_collisions, &reader_only_collisions, acc);
     emit_pending_read_notes(pending_read_notes, acc);
     emit_blanked_exact_case_notes(blanked_exact_case, acc);
-    if has_case_collisions {
-        entries.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.leading_slashes.cmp(&b.leading_slashes)));
-    }
+    let diagnostic_entry_order = build_entry_order(&entries, &case_collided_names);
 
     let ct_at = entries.iter().position(|e| !e.is_dir && e.name.eq_ignore_ascii_case("[Content_Types].xml"));
     acc.ran("PKG-NO-CONTENT-TYPES");
@@ -463,7 +471,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
 
-    let rels = load_rels(&entries, acc);
+    let (rels, diagnostic_rels_order) = load_rels(&entries, &diagnostic_entry_order, acc);
 
     // Classify XML parts once (J4) and decode every classified part, whichever its file name, so a
     // supporting or story part with an unconventional name still has its checks run (H5). The
@@ -527,11 +535,13 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let reachable = reachability(&rels, &case_collided_names, main_name);
     Some(Package {
         entries,
+        diagnostic_entry_order,
         collapsed_names,
         case_collided_names,
         content_types,
         content_types_present,
         rels,
+        diagnostic_rels_order,
         main,
         glossary,
         roots_ambiguous,
@@ -659,6 +669,105 @@ fn glossary_part(
         return Resolution::Ambiguous("multiple glossary-content-typed fallback candidates compete");
     }
     Resolution::One(first.name.clone())
+}
+
+/// Build the order in which admitted reader indices (`0..limit`) are opened and read against the
+/// package decompression budget. Non-colliding archives read in exact archive order; colliding
+/// archives sort admitted indices stably by `(trimmed_name, collided_leading_slashes)` so budget
+/// consumption does not depend on archive order while non-colliding slash aliases keep their
+/// relative archive order.
+fn build_read_schedule(zip: &zip::ZipArchive<Cursor<&[u8]>>, limit: usize, case_collided_names: &HashSet<String>) -> Vec<usize> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*1,type.Vec*2";
+        scope: "admitted reader-prefix indices ordered for bounded decompression";
+        loss: "reader entry cap limits the admitted prefix";
+        fallback: "retain deterministic schedule over admitted indices without changing the prefix boundary";
+        package_loss: "independent";
+    }
+
+    if case_collided_names.is_empty() {
+        return (0..limit).collect();
+    }
+    let mut keyed: Vec<(usize, Option<(String, usize)>)> = (0..limit)
+        .map(|i| {
+            let key = zip.name_for_index(i).map(|raw| {
+                let (name, slashes) = split_leading_slashes(raw);
+                let tie = if has_case_collision_name(case_collided_names, &name) { slashes } else { 0 };
+                (name, tie)
+            });
+            (i, key)
+        })
+        .collect();
+    keyed.sort_by(|a, b| match (&a.1, &b.1) {
+        (Some(ka), Some(kb)) => ka.cmp(kb),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    keyed.into_iter().map(|(i, _)| i).collect()
+}
+
+/// Build the canonical diagnostic iteration order over `entries` when case collisions exist,
+/// preserving relative archive order among non-colliding slash aliases. Returns an empty vector
+/// when no case collisions exist so non-colliding archives iterate `entries` directly.
+fn build_entry_order(entries: &[Entry], case_collided_names: &HashSet<String>) -> Vec<usize> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.entries*1,type.HashSet*1,type.Vec*4";
+        scope: "canonical diagnostic index view over loaded entries";
+        loss: "none beyond loaded entries";
+        fallback: "empty index map selects direct archive-order iteration";
+        package_loss: "independent";
+    }
+
+    if case_collided_names.is_empty() {
+        return Vec::new();
+    }
+    let slashes: Vec<usize> =
+        entries.iter().map(|e| if has_case_collision_name(case_collided_names, &e.name) { e.leading_slashes } else { 0 }).collect();
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&a, &b| entries[a].name.cmp(&entries[b].name).then_with(|| slashes[a].cmp(&slashes[b])));
+    order
+}
+
+/// Iterate package entries in archive order when no case collisions exist, or in deterministic
+/// canonical diagnostic order when case collisions exist (keeping non-colliding slash aliases in
+/// their relative archive order).
+pub(crate) fn diagnostic_entries(pkg: &Package) -> impl Iterator<Item = &Entry> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.diagnostic_entry_order*3,field.entries*2";
+        scope: "deterministic diagnostic view over loaded package entries";
+        loss: "none beyond loaded entries";
+        fallback: "direct archive-order iteration on non-colliding archives";
+        package_loss: "independent";
+    }
+
+    let len = if pkg.diagnostic_entry_order.is_empty() { pkg.entries.len() } else { pkg.diagnostic_entry_order.len() };
+    (0..len).map(move |pos| {
+        let idx = pkg.diagnostic_entry_order.get(pos).copied().unwrap_or(pos);
+        &pkg.entries[idx]
+    })
+}
+
+/// Iterate parsed `.rels` parts in archive order when no case collisions exist, or in
+/// deterministic canonical diagnostic order when case collisions exist.
+pub(crate) fn diagnostic_rels(pkg: &Package) -> impl Iterator<Item = &RelsPart> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.diagnostic_rels_order*3,field.rels*2";
+        scope: "deterministic diagnostic view over parsed package relationships";
+        loss: "none beyond loaded relationships";
+        fallback: "direct archive-order iteration on non-colliding archives";
+        package_loss: "independent";
+    }
+
+    let len = if pkg.diagnostic_rels_order.is_empty() { pkg.rels.len() } else { pkg.diagnostic_rels_order.len() };
+    (0..len).map(move |pos| {
+        let idx = pkg.diagnostic_rels_order.get(pos).copied().unwrap_or(pos);
+        &pkg.rels[idx]
+    })
 }
 
 /// Read one opened ZIP entry within per-part and total decompression limits, recording any
@@ -963,12 +1072,11 @@ fn has_case_collision_name(case_collided_names: &HashSet<String>, name: &str) ->
 /// Whether `name` (case-insensitive, leading `/` ignored) has ASCII case-colliding twins across
 /// either the examined raw central-directory prefix or the bounded reader entry list
 /// (`0..zip.len().min(limits.entries)`), while `PKG-CASE-COLLISION` findings remain bounded to the
-/// raw central-directory prefix. When `pkg.case_collided_names` is non-empty, `pkg.entries` is
-/// sorted by `(name, leading_slashes)` during `load`, so `canonical_entry` / `entry_by_name`
-/// resolve to the lexicographically first stored spelling for a fully observed case group (while
-/// `Package::main` separately retains the `officeDocument` relationship target spelling when
-/// collided). Selection and dependent absence checks consult this predicate so results never
-/// depend on one competing twin.
+/// raw central-directory prefix. `pkg.entries` stays in archive order so non-colliding lookups
+/// keep base semantics, while `Package::main` retains the `officeDocument` relationship target
+/// spelling when collided and diagnostic passes iterate via [`diagnostic_entries`] /
+/// [`diagnostic_rels`]. Selection and dependent absence checks consult this predicate so results
+/// never depend on one competing twin.
 pub(crate) fn is_case_collided(pkg: &Package, name: &str) -> bool {
     observation_contract! {
         rules: "-";
@@ -1964,11 +2072,11 @@ fn emit_blanked_exact_case_notes(mut blanked: Vec<String>, acc: &mut Acc) {
     }
 }
 
-/// Parse all `.rels` relationship parts within the package entries up to configured resource limits.
-fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
+/// Parse one `.rels` entry into a [`RelsPart`] up to configured resource limits.
+fn load_one_rels(e: &Entry, dir: &str, acc: &mut Acc) -> RelsPart {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*1,parser.parse_rels*1,type.Vec*3";
+        collections: "field.entries*1,parser.parse_rels*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1977,41 +2085,81 @@ fn load_rels(entries: &[Entry], acc: &mut Acc) -> Vec<RelsPart> {
 
     let cap = acc.limits.entries;
     let limits = acc.limits;
-    let mut rels = Vec::new();
-    for e in entries.iter().filter(|e| !e.is_dir) {
-        if !e.name.to_ascii_lowercase().ends_with(".rels") {
-            continue;
-        }
-        let Some(dir) = rels_dir(&e.name) else { continue };
-        let Some(text) = &e.decoded else {
-            // An unreadable declaration source disables relationship-dependent joins too.
-            acc.note(format!("{} declarations could not be read; dependent absence checks were skipped", e.name));
-            acc.set_incomplete();
-            rels.push(RelsPart { name: e.name.clone(), rels: Vec::new(), incomplete: true, inventory_complete: false });
-            continue;
-        };
-        let mut guard = ParseGuard::new(limits.events, limits.depth);
-        // A relationships part is read as expat delivers it: an internal entity whose replacement text is a
-        // declaration is that declaration. The expansion is a read-only view for this walk; the part's decoded
-        // source (what the XML diagnostics and the duplicate-DOCTYPE check read) stays the original.
-        let expanded = crate::scan::expand_content_entities(text);
-        let (parsed, c, complete, inventory_complete) = parse_rels(&dir, expanded.as_deref().unwrap_or(text), cap, &mut guard);
-        if c {
-            acc.note(format!("{} declares more than {cap} relationships; later ones were not recorded", e.name));
-            acc.set_incomplete();
-        }
-        if guard.exhausted() {
-            acc.note(format!("{} exceeded the XML {} budget; later relationships were not recorded", e.name, guard.budget()));
-            acc.set_incomplete();
-        }
-        if !complete {
-            // Suppression without report-level incompleteness would manufacture PASS.
-            acc.note(format!("{} declarations were not fully examined; dependent absence checks were skipped", e.name));
-            acc.set_incomplete();
-        }
-        rels.push(RelsPart { name: e.name.clone(), rels: parsed, incomplete: !complete, inventory_complete });
+    let Some(text) = &e.decoded else {
+        // An unreadable declaration source disables relationship-dependent joins too.
+        acc.note(format!("{} declarations could not be read; dependent absence checks were skipped", e.name));
+        acc.set_incomplete();
+        return RelsPart { name: e.name.clone(), rels: Vec::new(), incomplete: true, inventory_complete: false };
+    };
+    let mut guard = ParseGuard::new(limits.events, limits.depth);
+    // A relationships part is read as expat delivers it: an internal entity whose replacement text is a
+    // declaration is that declaration. The expansion is a read-only view for this walk; the part's decoded
+    // source (what the XML diagnostics and the duplicate-DOCTYPE check read) stays the original.
+    let expanded = crate::scan::expand_content_entities(text);
+    let (parsed, c, complete, inventory_complete) = parse_rels(dir, expanded.as_deref().unwrap_or(text), cap, &mut guard);
+    if c {
+        acc.note(format!("{} declares more than {cap} relationships; later ones were not recorded", e.name));
+        acc.set_incomplete();
     }
-    rels
+    if guard.exhausted() {
+        acc.note(format!("{} exceeded the XML {} budget; later relationships were not recorded", e.name, guard.budget()));
+        acc.set_incomplete();
+    }
+    if !complete {
+        // Suppression without report-level incompleteness would manufacture PASS.
+        acc.note(format!("{} declarations were not fully examined; dependent absence checks were skipped", e.name));
+        acc.set_incomplete();
+    }
+    RelsPart { name: e.name.clone(), rels: parsed, incomplete: !complete, inventory_complete }
+}
+
+/// Parse all `.rels` relationship parts within the package entries up to configured resource limits.
+/// Returns `(rels_in_archive_order, diagnostic_rels_order)`. When `diagnostic_entry_order` is
+/// non-empty, parsing runs in canonical diagnostic order so coverage notes and caps are
+/// order-independent while the returned `rels` vector stays in archive order for lookup semantics.
+fn load_rels(entries: &[Entry], diagnostic_entry_order: &[usize], acc: &mut Acc) -> (Vec<RelsPart>, Vec<usize>) {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*8";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if diagnostic_entry_order.is_empty() {
+        let mut rels = Vec::new();
+        for e in entries.iter().filter(|e| !e.is_dir) {
+            if !e.name.to_ascii_lowercase().ends_with(".rels") {
+                continue;
+            }
+            let Some(dir) = rels_dir(&e.name) else { continue };
+            rels.push(load_one_rels(e, &dir, acc));
+        }
+        return (rels, Vec::new());
+    }
+    let mut slot_for_entry: Vec<Option<(usize, String)>> = Vec::with_capacity(entries.len());
+    let mut rels_count = 0usize;
+    for e in entries {
+        if !e.is_dir
+            && e.name.to_ascii_lowercase().ends_with(".rels")
+            && let Some(dir) = rels_dir(&e.name)
+        {
+            slot_for_entry.push(Some((rels_count, dir)));
+            rels_count += 1;
+        } else {
+            slot_for_entry.push(None);
+        }
+    }
+    let mut rels_slots: Vec<Option<RelsPart>> = (0..rels_count).map(|_| None).collect();
+    let mut diagnostic_rels_order = Vec::with_capacity(rels_count);
+    for &ei in diagnostic_entry_order {
+        if let Some((ri, ref dir)) = slot_for_entry[ei] {
+            rels_slots[ri] = Some(load_one_rels(&entries[ei], dir, acc));
+            diagnostic_rels_order.push(ri);
+        }
+    }
+    (rels_slots.into_iter().flatten().collect(), diagnostic_rels_order)
 }
 
 /// The source directory of a `.rels` part, or `None` when it is not a relationship part.
@@ -2036,12 +2184,11 @@ pub(crate) fn rels_part_name(part: &str) -> String {
 }
 
 /// Find the stored case-preserving entry name matching `name` (case-insensitive, leading slash
-/// stripped). Selection rule: first matching entry in `entries` — archive order when the package
-/// has no case collisions, or lexicographically first `(name, leading_slashes)` after load-time
-/// sorting when `case_collided_names` is non-empty. (`load` separately preserves the relationship
-/// target spelling for `Package::main` when the `officeDocument` target is case-collided.)
-/// Consumers whose truth depends on the full content of a part must consult [`is_case_collided`]
-/// (or `Package::case_collided_names`) rather than drawing absence conclusions from one twin.
+/// stripped). Selection rule: first matching entry in archive order (`entries`). (`load`
+/// separately preserves the relationship target spelling for `Package::main` when the
+/// `officeDocument` target is case-collided.) Consumers whose truth depends on the full content
+/// of a part must consult [`is_case_collided`] (or `Package::case_collided_names`) rather than
+/// drawing absence conclusions from one twin.
 fn canonical(entries: &[Entry], name: &str) -> Option<String> {
     observation_contract! {
         rules: "-";
@@ -2057,12 +2204,11 @@ fn canonical(entries: &[Entry], name: &str) -> Option<String> {
 }
 
 /// The stored spelling of the part at `name` (case-insensitive, leading `/` ignored).
-/// Selection rule: first matching entry in `pkg.entries` — archive order when no case collisions
-/// exist, or lexicographically first `(name, leading_slashes)` when `pkg.case_collided_names` is
-/// non-empty (separately, `Package::main` retains the relationship target spelling for a collided
-/// main target). A missing candidate is Absent only after complete entry-identity discovery,
-/// otherwise Unknown. For content-dependent or absence checks on case-colliding parts, callers
-/// must consult [`is_case_collided`].
+/// Selection rule: first matching entry in archive order (`pkg.entries`; separately,
+/// `Package::main` retains the relationship target spelling for a collided main target). A missing
+/// candidate is Absent only after complete entry-identity discovery, otherwise Unknown. For
+/// content-dependent or absence checks on case-colliding parts, callers must consult
+/// [`is_case_collided`].
 pub(crate) fn canonical_entry(pkg: &Package, name: &str) -> Resolution<String> {
     observation_contract! {
         rules: "-";
@@ -2077,11 +2223,10 @@ pub(crate) fn canonical_entry(pkg: &Package, name: &str) -> Resolution<String> {
 }
 
 /// The entry at `name` (case-insensitive, leading `/` ignored), with entry-identity completeness.
-/// Selection rule: first matching entry in `pkg.entries` — archive order when no case collisions
-/// exist, or lexicographically first `(name, leading_slashes)` when `pkg.case_collided_names` is
-/// non-empty. Named unreadable entries remain One; an unexamined suffix or unnamed entry prevents
-/// Absent. Consumers whose conclusions depend on the full content of a part must not rely on
-/// first-match alone when [`is_case_collided`] is true.
+/// Selection rule: first matching entry in archive order (`pkg.entries`). Named unreadable entries
+/// remain One; an unexamined suffix or unnamed entry prevents Absent. Consumers whose conclusions
+/// depend on the full content of a part must not rely on first-match alone when
+/// [`is_case_collided`] is true.
 pub(crate) fn entry_by_name<'a>(pkg: &'a Package, name: &str) -> Resolution<&'a Entry> {
     observation_contract! {
         rules: "-";

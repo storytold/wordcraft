@@ -266,7 +266,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
 fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
-        collections: "field.bytes*1,field.entries*1";
+        collections: "field.bytes*1";
         scope: "original prolog of every XML and relationships part, independent of ownership and profile; grading resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
         loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
         fallback: "The probed matrix in DOCTYPE_CELLS contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md), plus 7 unmeasured matrix cells. The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured), XHTML altChunk in external PUBLIC identifier form without an internal subset (external SYSTEM is unmeasured), and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations retain Error severity with ByConstruction evidence pending complete attestations. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
@@ -277,7 +277,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     let mut roles = None;
     let mut alt_chunk_targets = None;
     let mut custom_xml_targets = None;
-    for entry in pkg.entries.iter().filter(|entry| !entry.is_dir && package::is_xml_part(pkg, &entry.name)) {
+    for entry in package::diagnostic_entries(pkg).filter(|entry| !entry.is_dir && package::is_xml_part(pkg, &entry.name)) {
         let declared = match entry.decoded.as_deref() {
             Some(text) => scan::doctype_in_prolog(text),
             None if matches!(entry.decode_error, Some(DecodeError::Malformed(_))) => {
@@ -627,7 +627,7 @@ pub fn validate_path(path: &Path) -> std::io::Result<Report> {
 fn check_content_types(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-DUP-DEFAULT,CT-DUP-MAIN,CT-DUP-OVERRIDE,CT-MAIN-TYPE,CT-UNDECLARED";
-        collections: "access.missing*1,field.bytes*1,field.content_types*7,field.dup_defaults*1,field.dup_overrides*1,field.entries*1,field.incomplete*2,lookup.content_unavailable*1";
+        collections: "access.missing*1,field.bytes*1,field.content_types*7,field.dup_defaults*1,field.dup_overrides*1,field.incomplete*2,lookup.content_unavailable*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -649,7 +649,7 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
     }
     acc.ran("CT-UNDECLARED");
     let mut internal_targets = None;
-    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+    for e in package::diagnostic_entries(pkg).filter(|e| !e.is_dir) {
         let l = e.name.to_ascii_lowercase();
         if l == "[content_types].xml" || l.ends_with(".rels") {
             continue;
@@ -748,7 +748,7 @@ fn is_main_typed(pkg: &Package, name: &str) -> bool {
 fn check_dup_main(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-DUP-MAIN";
-        collections: "access.missing*1,field.bytes*1,field.content_types*3,field.entries*1,type.Vec*2";
+        collections: "access.missing*1,field.bytes*1,field.content_types*3,type.Vec*2";
         scope: "main-typed OPC parts; inert classification requires a selected ordinary main and complete internal target discovery";
         loss: "selection unavailable or ambiguous; incomplete content-type or relationship discovery";
         fallback: "retain proven cardinality findings when inertness cannot be established";
@@ -761,7 +761,7 @@ fn check_dup_main(pkg: &Package, acc: &mut Acc) {
     // examined. Every such excluded part with an XML content type is noted, main-typed or not.
     let alt_chunks = relationship_targets(pkg, "aFChunk");
     let mut main_typed: Vec<&str> = Vec::new();
-    for e in pkg.entries.iter().filter(|e| !e.is_dir && !e.name.eq_ignore_ascii_case("[Content_Types].xml")) {
+    for e in package::diagnostic_entries(pkg).filter(|e| !e.is_dir && !e.name.eq_ignore_ascii_case("[Content_Types].xml")) {
         let name = e.name.as_str();
         let main = is_main_typed(pkg, name);
         let embedded = alt_chunks.contains(&name.to_ascii_lowercase())
@@ -1033,7 +1033,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*15";
+        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*15";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1077,7 +1077,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut refs_pooled_capped = false;
     let mut refs_pooled_part: Option<String> = None;
     let mut dml_coordinate_warnings: Vec<DeferredDmlWarning> = Vec::new();
-    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+    for e in package::diagnostic_entries(pkg).filter(|e| !e.is_dir) {
         if !package::is_xml_part(pkg, &e.name) {
             continue;
         }
@@ -1907,7 +1907,7 @@ fn story_roles(pkg: &Package) -> HashMap<String, scan::PartRole> {
 fn report_unknown_story_reachability(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*1,field.entries*1,field.reachable*1";
+        collections: "field.content_types*1,field.reachable*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1917,7 +1917,7 @@ fn report_unknown_story_reachability(pkg: &Package, acc: &mut Acc) {
     if ownership_discovery_complete(pkg) {
         return;
     }
-    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+    for e in package::diagnostic_entries(pkg).filter(|e| !e.is_dir) {
         if !pkg.reachable.contains(&e.name.to_ascii_lowercase()) && content_type_role(pkg.content_types.of(&e.name)).is_some() {
             acc.note(format!("story reachability for {} is unknown; story-scoped checks were not performed for this part", e.name));
             acc.set_incomplete();
@@ -1956,7 +1956,7 @@ fn relationship_role(kind: Option<&str>) -> Option<scan::PartRole> {
 fn check_rels(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "REL-DANGLING,REL-DUP-ID,REL-REF-MISSING,REL-TYPED";
-        collections: "field.references*1,field.rels*3,lookup.canonical_entry*1";
+        collections: "field.references*1,field.rels*1,lookup.canonical_entry*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1965,11 +1965,11 @@ fn check_rels(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
 
     let refs = xml.references();
     acc.ran("REL-DUP-ID");
-    for rp in &pkg.rels {
+    for rp in package::diagnostic_rels(pkg) {
         report_duplicate_rel_ids(rp, acc);
     }
     acc.ran("REL-DANGLING");
-    for rp in &pkg.rels {
+    for rp in package::diagnostic_rels(pkg) {
         for r in &rp.rels {
             let Some(target) = &r.target_abs else { continue };
             // An unexamined archive suffix may still contain this target.
@@ -2342,7 +2342,7 @@ fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart) -> Observed<
 fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-MISMATCH";
-        collections: "access.into_complete_set*1,access.missing*1,field.content_types*1,field.rels*2,lookup.canonical_entry*1,type.HashSet*2";
+        collections: "access.into_complete_set*1,access.missing*1,field.content_types*1,field.rels*1,lookup.canonical_entry*1,type.HashSet*2";
         scope: "per owning XML part consumption; first-bound contentPart relationship only; skipped text/xml and native InkML exemptions separate";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "suppress customXml pairing when consumption unavailable; keep other relationships and independent contentPart presence/type findings";
@@ -2362,7 +2362,7 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         .map(|owner| rels_part_name(owner).to_ascii_lowercase())
         .collect();
     let mut skipped_consumption = HashSet::new();
-    for rp in &pkg.rels {
+    for rp in package::diagnostic_rels(pkg) {
         let is_non_main_owner = non_main_owner_rels.contains(&rp.name.to_ascii_lowercase());
         let rp_key = rp.name.to_ascii_lowercase();
         let consumed = content_consumption(pkg, xml, rp).into_complete_set();
@@ -4281,7 +4281,7 @@ fn plausible_jp2_header(data: &[u8]) -> bool {
 fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "MEDIA-MAGIC";
-        collections: "access.missing*1,field.bytes*1,field.content_types*1,field.entries*1,type.Vec*6";
+        collections: "access.missing*1,field.bytes*1,field.content_types*1,type.Vec*6";
         scope: "existing media candidates and signatures; prove non-consumption from drawing-reference coverage or verify alternate raster bytes with the shared bounded decoder";
         loss: "incomplete relationship or reference discovery, unsupported alternate encoding, or decode budget";
         fallback: "retain the signature Error when neither basis for a Warning is established; a decode budget stop, or a recognized encoding with a plausible header that the validator cannot decode, is a lost assessment that grades nothing, explains the loss and marks the run incomplete; an implausible header keeps the Error; explain incomplete TIFF directories";
@@ -4298,7 +4298,7 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     let mut tiff_directory_bound = Vec::new();
     let mut deferred_tiffs: Vec<(&str, &str, DeferredTiff<'_>)> = Vec::new();
     let mut warnings = Vec::new();
-    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+    for e in package::diagnostic_entries(pkg).filter(|e| !e.is_dir) {
         let l = e.name.to_ascii_lowercase();
         if !l.starts_with("word/media/") && !image_targets.contains(&l) {
             continue;
@@ -9516,6 +9516,80 @@ mod budget_tests {
             assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
             assert!(!report.findings.iter().any(|f| f.rule == "REL-REF-MISSING"), "{report:?}");
         }
+    }
+
+    #[test]
+    fn cr5_4903320483_total_read_budget_is_entry_order_independent_for_colliding_twins() {
+        let ct = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+            r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+            r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+            r#"</Types>"#,
+        );
+        let root_rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            r#"</Relationships>"#,
+        );
+        let doc = format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#);
+        let malformed = "<broken>";
+        let well_formed = "<ok/>   ";
+        assert_eq!(malformed.len(), 8);
+        assert_eq!(well_formed.len(), 8);
+
+        let base_total = (ct.len() + root_rels.len() + doc.len()) as u64;
+        let limits = Limits { total_bytes: base_total + 10, ..Limits::default() };
+
+        let build = |twins: [(&str, &str); 2]| {
+            let mut entries: Vec<(&str, Vec<u8>)> = vec![
+                ("[Content_Types].xml", ct.as_bytes().to_vec()),
+                ("_rels/.rels", root_rels.as_bytes().to_vec()),
+                ("word/document.xml", doc.as_bytes().to_vec()),
+            ];
+            entries.push((twins[0].0, twins[0].1.as_bytes().to_vec()));
+            entries.push((twins[1].0, twins[1].1.as_bytes().to_vec()));
+            tiny_zip(&entries)
+        };
+
+        let fwd = validate_bytes_limited(&build([("word/a.xml", malformed), ("word/A.xml", well_formed)]), limits);
+        let rev = validate_bytes_limited(&build([("word/A.xml", well_formed), ("word/a.xml", malformed)]), limits);
+
+        assert_eq!(fwd.verdict, rev.verdict, "verdict flipped across twin order");
+        assert_eq!(&*fwd.findings, &*rev.findings, "findings flipped across twin order:\n  fwd: {:?}\n  rev: {:?}", fwd.findings, rev.findings);
+        assert_eq!(fwd.checks_run, rev.checks_run, "checks_run flipped across twin order");
+        let mut fwd_notes = fwd.coverage_notes.clone();
+        let mut rev_notes = rev.coverage_notes.clone();
+        fwd_notes.sort();
+        rev_notes.sort();
+        assert_eq!(fwd_notes, rev_notes, "coverage_notes flipped across twin order");
+        assert!(
+            fwd.coverage_notes.iter().any(|n| n.contains("total limit and was not checked")),
+            "expected total-limit enforcement note: {:?}",
+            fwd.coverage_notes
+        );
+    }
+
+    #[test]
+    fn cr5_4903320484_entry_by_name_keeps_archive_order_under_unrelated_collision() {
+        let entries = vec![
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", format!(r#"<w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#).into_bytes()),
+            ("/word/note.xml", b"first-archive-entry".to_vec()),
+            ("word/note.xml", b"second-archive-entry".to_vec()),
+            ("A.dat", b"a".to_vec()),
+            ("a.dat", b"b".to_vec()),
+        ];
+        let mut acc = Acc::default();
+        let pkg = package::load(&tiny_zip(&entries), &mut acc).expect("package loads");
+        let Resolution::One(entry) = package::entry_by_name(&pkg, "word/note.xml") else {
+            panic!("expected word/note.xml to resolve");
+        };
+        assert_eq!(entry.leading_slashes, 1, "entry_by_name must keep archive-order first match");
+        assert_eq!(entry.bytes.as_deref(), Some(b"first-archive-entry".as_slice()));
     }
 }
 

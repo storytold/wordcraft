@@ -1508,3 +1508,32 @@ fn round4_minor_e_mixed_slash_and_case_package_roots() {
         );
     }
 }
+
+/// CR 4903320484: adding an unrelated case-colliding pair (`A.dat`/`a.dat`) must not alter
+/// archive-order lookup semantics for non-colliding slash aliases (e.g. `/word/_rels/document.xml.rels`
+/// before `word/_rels/document.xml.rels`), keeping `XML-MALFORMED` at `Error` (matching base).
+#[test]
+fn cr5_4903320484_unrelated_collision_preserves_archive_order_slash_alias_lookup() {
+    let mut base = Doc::minimal();
+    base.remove("word/_rels/document.xml.rels");
+    base.set("word/bad.xml", "<broken>");
+    // Archive order: empty `/word/_rels/document.xml.rels` first, then linking `word/_rels/document.xml.rels` last.
+    // On base, last-wins in `reachability` selects the linking record, so `word/bad.xml` is reachable (Error).
+    base.entries.push(("/word/_rels/document.xml.rels".to_string(), rels_xml("")));
+    base.entries.push(("word/_rels/document.xml.rels".to_string(), rels_xml(&rel("rBad", "header", "bad.xml"))));
+
+    let control = validate_bytes(&base.build());
+    assert!(
+        control.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/bad.xml") && f.severity == Severity::Error),
+        "control (no case collision) must grade reachable word/bad.xml as Error: {:?}",
+        control.findings
+    );
+
+    let reports = validate_cd_permutations(&base, &[("A.dat", b"x".to_vec()), ("a.dat", b"y".to_vec())]);
+    assert_all_permutations_invariant(&reports, "CR 4903320484 unrelated collision + slash-alias rels");
+    assert!(
+        reports[0].findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/bad.xml") && f.severity == Severity::Error),
+        "unrelated A.dat/a.dat collision must not drop word/bad.xml XML-MALFORMED from Error to Warning: {:?}",
+        reports[0].findings
+    );
+}
