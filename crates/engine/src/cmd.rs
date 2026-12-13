@@ -262,10 +262,13 @@ pub fn join_next_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Pa
     }
     let next = path.with_last(path.last().saturating_add(1));
     let len = s.doc.para(story, path).map(|p| p.len()).unwrap_or(0);
-    let revs = s.doc.para(story, &next).map(|p| (p.mark.ins, p.mark.del)).unwrap_or_default();
+    // #10131 review 4903771216: keep the next paragraph's *full* mark, not only its insertion
+    // and deletion ids. A structural paste can put a heading's differently-sized mark on the
+    // right half; on Reject All the join restored the text but dropped that mark formatting.
+    let mark = s.doc.para(story, &next).map(|p| p.mark.clone()).unwrap_or_default();
     s.doc.delete_range(&Pos { story, path: path.clone(), off: len }, &Pos { story, path: next, off: 0 })?;
     let p = s.doc.para_mut(story, path)?;
-    (p.mark.ins, p.mark.del) = revs;
+    p.mark = mark;
     p.touch();
     Ok(true)
 }
@@ -866,5 +869,27 @@ mod saved_time_tests {
             let problem = epoch_problem(Some(loud)).unwrap_or_else(|| panic!("{loud:?} should be reported"));
             assert!(problem.contains(&format!("{loud:?}")) && problem.contains("clock"), "{problem}");
         }
+    }
+}
+
+#[cfg(test)]
+mod join_mark_tests {
+    use super::*;
+    use wordcraft_doc::{CharProps, Paragraph, Revision, RevisionKind};
+
+    #[test]
+    fn joining_keeps_the_next_paragraphs_full_mark() {
+        // #10131 review 4903771216: a structural paste can leave a different-sized mark on the
+        // right half. Joining on Reject All must keep that whole mark, not only ins/del ids.
+        let mut doc = wordcraft_doc::Document::from_text("left\nright");
+        doc.revisions.push(Revision::new(RevisionKind::Insert, "Alice", "2026-01-01T00:00:00Z"));
+        let right = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+        right.mark = CharProps { ins: Some(0), size: Some(20.0), italic: Some(true), ..Default::default() };
+        let mut s = Session::new(doc);
+        assert!(super::join_next_para(&mut s, StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap());
+        let merged = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        assert_eq!(merged.mark.size, Some(20.0), "the right mark's font size survives the join");
+        assert_eq!(merged.mark.italic, Some(true), "the right mark's other formatting survives too");
+        assert_eq!(merged.mark.ins, Some(0), "and its insertion revision is kept");
     }
 }

@@ -707,10 +707,18 @@ fn stamp_bookmark_ids(doc: &mut wordcraft_doc::Document) {
 /// safe move look like a rebind when two starts share an end (#10131 review 4903257512): with
 /// `Start X, Start X, End X` in A and another `End X` in B, moving A after B keeps both starts'
 /// next end unchanged, but FIFO drops the second pair. Drain all pending starts for the end.
-fn bookmark_pairs(doc: &wordcraft_doc::Document) -> Vec<(String, String, String)> {
+fn bookmark_pairs(
+    doc: &wordcraft_doc::Document,
+    max_depth: Option<usize>,
+) -> Vec<(String, String, String)> {
     let mut markers = Vec::new();
     if let Some(bl) = doc.story(StoryRef::Body) {
         bookmark_markers_at_depth(bl, &mut Vec::new(), 0, &mut markers);
+    }
+    // #10131 review 4903771197: Go To walks only to PARA_WALK_DEPTH. A deep end it cannot see
+    // must not define an association at that depth, so compare there too when requested.
+    if let Some(max_depth) = max_depth {
+        markers.retain(|(path, _)| (path.0.len().saturating_sub(1)) / 3 <= max_depth);
     }
     let mut open: std::collections::HashMap<String, std::collections::VecDeque<String>> = std::collections::HashMap::new();
     let mut pairs = Vec::new();
@@ -753,7 +761,11 @@ fn move_rebinds_bookmark(doc: &wordcraft_doc::Document, container: &[u32], first
     // before the move; otherwise the ordinals are reassigned in the moved order and no rebind
     // can ever be observed.
     stamp_bookmark_ids(&mut probe);
-    let before = bookmark_pairs(&probe);
+    // #10131 review 4903771197: compare associations at both the full editor depth and Go To's
+    // PARA_WALK_DEPTH. A move that inserts a complete same-named pair between a shallow start
+    // and a deep end keeps the full-depth pairs but flips what Go To actually resolves to.
+    let before_full = bookmark_pairs(&probe, None);
+    let before_goto = bookmark_pairs(&probe, Some(wordcraft_doc::PARA_WALK_DEPTH));
     let mut path = Path(container.to_vec());
     path.0.push(first as u32);
     let taken: Vec<_> = {
@@ -766,7 +778,89 @@ fn move_rebinds_bookmark(doc: &wordcraft_doc::Document, container: &[u32], first
     let Ok(blocks) = probe.container_mut(StoryRef::Body, &landing) else { return false };
     if to > blocks.len() { return false; }
     blocks.splice(to..to, taken);
-    before != bookmark_pairs(&probe)
+    bookmark_pairs(&probe, None) != before_full
+        || bookmark_pairs(&probe, Some(wordcraft_doc::PARA_WALK_DEPTH)) != before_goto
+}
+
+
+/// Field endpoints pair by document order: a `FieldStart` closes with the next `FieldEnd`.
+/// Each marker carries a stable id from the pre-move document so a standalone `FieldEnd` moved
+/// into an existing field is detected as a changed association (#10131 review 4903771199).
+#[derive(Clone, PartialEq)]
+struct FieldMarker {
+    block: usize,   // top-level block index in the body
+    id: usize,      // stable ordinal among field markers in the original document
+    start: bool,
+    instr: String,  // FieldStart instruction; empty for FieldEnd
+}
+
+fn field_markers(doc: &wordcraft_doc::Document) -> Vec<FieldMarker> {
+    let mut markers = Vec::new();
+    if let Some(bl) = doc.story(StoryRef::Body) {
+        let mut raw = Vec::new();
+        bookmark_markers_at_depth(bl, &mut Vec::new(), 0, &mut raw);
+        let mut id = 0;
+        for (path, obj) in raw {
+            let (start, instr) = match obj {
+                wordcraft_doc::InlineObject::FieldStart { instr, .. } => (true, instr),
+                wordcraft_doc::InlineObject::FieldEnd => (false, String::new()),
+                _ => continue,
+            };
+            markers.push(FieldMarker { block: path.0.first().copied().unwrap_or(0) as usize, id, start, instr });
+            id += 1;
+        }
+    }
+    markers
+}
+
+/// Pair field markers with stack semantics and return each `FieldStart` id together with the
+/// `FieldEnd` id that closed it (id 0 when it stayed unpaired). Order-independent: a safe move
+/// that keeps every pair intact produces the same signature.
+fn field_pairs(markers: &[FieldMarker]) -> Vec<(usize, usize, String)> {
+    let mut open: Vec<&FieldMarker> = Vec::new();
+    let mut pairs = Vec::new();
+    for m in markers {
+        if m.start {
+            open.push(m);
+        } else if let Some(s) = open.pop() {
+            pairs.push((s.id, m.id, s.instr.clone()));
+        }
+    }
+    for s in open {
+        pairs.push((s.id, 0, s.instr.clone()));
+    }
+    pairs.sort();
+    pairs
+}
+
+/// #10131 review 4903771199: a section carrying a standalone `FieldEnd` can move before an
+/// existing field's end and close that field early. The source-split check cannot see it
+/// because the end was unpaired before the move. Reorder the field markers the way the block
+/// splice does and compare pair identities; a safe move keeps all pairs intact.
+fn move_rebinds_field(doc: &wordcraft_doc::Document, container: &[u32], first: usize, end: usize, to: usize) -> bool {
+    if !container.is_empty() {
+        return false; // body-level move only; nested containers keep the existing checks
+    }
+    let markers = field_markers(doc);
+    if markers.is_empty() {
+        return false;
+    }
+    let before = field_pairs(&markers);
+    // New top-level block order after drain(first..end) then splice(landing..landing, taken).
+    let total = doc.story(StoryRef::Body).map(|b| b.len()).unwrap_or(0);
+    if first >= total || end > total { return false; }
+    let landing = if to > end { to - (end - first) } else { to };
+    let remaining: Vec<usize> = (0..first).chain(end..total).collect();
+    let insert_at = landing.min(remaining.len());
+    let mut new_order: Vec<usize> = remaining[..insert_at].to_vec();
+    new_order.extend(first..end);
+    new_order.extend(remaining[insert_at..].iter().copied());
+    let mut after = markers.clone();
+    after.sort_by_key(|m| {
+        let pos = new_order.iter().position(|b| *b == m.block).unwrap_or(usize::MAX);
+        (pos, m.id)
+    });
+    before != field_pairs(&after)
 }
 
 /// Preflight a whole-block removal while the document and clipboard are still untouched. A
@@ -964,6 +1058,9 @@ fn move_to(s: &mut Session, v: &Value) -> CmdResult {
     let landing_at = if at > end { at - (end - first) } else { at };
     if move_rebinds_bookmark(&s.doc, &container, first, end, landing_at) {
         return Err(CmdError::Failed("moving this section would rebind a bookmark".into()));
+    }
+    if move_rebinds_field(&s.doc, &container, first, end, landing_at) {
+        return Err(CmdError::Failed("moving this section would rebind a field".into()));
     }
     // Check the destination in the original document, before draining shifts block indices. A
     // zero-length edit refuses a point strictly inside a content control locked against edits
@@ -1398,6 +1495,77 @@ mod tests {
         assert!(!super::move_rebinds_bookmark(&s.doc, &[], 4, 6, 2), "B after A's end leaves A's pair intact");
     }
 
+
+
+    #[test]
+    fn moving_a_section_with_a_standalone_field_end_into_a_field_is_refused() {
+        // #10131 review 4903771199: B holds a standalone FieldEnd with no partner. Moving it
+        // between A's FieldStart and FieldEnd closes A's field early; the source-split check
+        // misses it because the end was unpaired before the move.
+        let mut s = two_sections();
+        let props = CharProps::default();
+        let put = |s: &mut Session, block, mark: InlineObject| {
+            let p = s.doc.para_mut(StoryRef::Body, &Path::top(block)).unwrap();
+            let at = p.len();
+            p.insert_object(at, mark, &props).unwrap();
+        };
+        put(&mut s, 0, InlineObject::FieldStart { instr: "REF A".into(), locked: false, dirty: false });
+        put(&mut s, 1, InlineObject::FieldEnd);
+        put(&mut s, 4, InlineObject::FieldEnd); // standalone in B
+        let before = texts(&s);
+        assert!(s.run("nav.move", &json!({"path": [4], "before": [1]})).is_err(),
+            "B's standalone end must not close A's field early");
+        assert_eq!(texts(&s), before, "the refused move leaves the document untouched");
+        assert!(s.run("nav.move", &json!({"path": [4], "before": [2]})).is_ok(),
+            "moving B after A's complete field stays allowed");
+    }
+
+    #[test]
+    fn bookmark_pairs_at_go_to_depth_skips_deep_endpoints() {
+        // #10131 review 4903771197: Go To walks only to PARA_WALK_DEPTH (16). A bookmark end in
+        // a depth-17 cell is invisible to it, so at Go To depth the start pairs with the later
+        // shallow end instead. Comparing associations at both depths lets the move guard catch a
+        // rebind that the full-depth view alone misses.
+        use std::sync::Arc;
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("document.setText", &json!({"text": "A\nA body\nB\nB body"})).unwrap();
+        for block in [0usize, 2] {
+            s.run("select.range", &json!({"anchor": {"block": block, "off": 0}, "focus": {"block": block, "off": 0}})).unwrap();
+            s.run("para.heading1", &json!({})).unwrap();
+        }
+        let props = CharProps::default();
+        // Start in A's heading; the shallow end lives in B's body (block 3) so that the deep
+        // end below (inserted earlier in document order) is the one full-depth pairing sees.
+        let head = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        head.insert_object(head.len(), InlineObject::BookmarkStart { name: "X".into() }, &props).unwrap();
+        let shallow = s.doc.para_mut(StoryRef::Body, &Path::top(3)).unwrap();
+        shallow.insert_object(shallow.len(), InlineObject::BookmarkEnd { name: "X".into() }, &props).unwrap();
+        // A deeper end between them: nest a table past PARA_WALK_DEPTH with an end X.
+        let mut table = Table::new(1, 1, 100.0);
+        if let Some(cell) = table.rows.get_mut(0).and_then(|r| r.cells.get_mut(0))
+            && let Block::Para(p) = Arc::make_mut(&mut cell.blocks[0])
+        {
+            p.insert_object(p.len(), InlineObject::BookmarkEnd { name: "X".into() }, &props).unwrap();
+        }
+        for _ in 1..17 {
+            let mut outer = Table::new(1, 1, 100.0);
+            if let Some(cell) = outer.rows.get_mut(0).and_then(|r| r.cells.get_mut(0)) {
+                cell.blocks.insert(0, Arc::new(Block::Table(table)));
+            }
+            table = outer;
+        }
+        s.doc.insert_block(StoryRef::Body, &Path::top(2), Block::Table(table)).unwrap();
+
+        super::stamp_bookmark_ids(&mut s.doc);
+        let full = super::bookmark_pairs(&s.doc, None);
+        let goto = super::bookmark_pairs(&s.doc, Some(wordcraft_doc::PARA_WALK_DEPTH));
+        // Full depth sees the deep end and pairs the start with it; Go To skips the deep cell and
+        // pairs with the shallow end in A's body. The two views must differ for the guard to work.
+        assert_ne!(full, goto, "the deep end must change the association only in the full-depth view");
+        assert!(goto.iter().any(|(name, _, end)| name == "X" && end.starts_with("e")),
+            "Go To still pairs the start with a shallow end X");
+    }
+
     #[test]
     fn bookmark_pairs_maps_every_pending_start_to_the_next_matching_end() {
         // #10131 review 4903257512: Go To closes *every* pending same-named start with the next
@@ -1416,7 +1584,7 @@ mod tests {
         put(&mut s, 5, InlineObject::BookmarkEnd { name: "X".into() });
 
         super::stamp_bookmark_ids(&mut s.doc);
-        let pairs = super::bookmark_pairs(&s.doc);
+        let pairs = super::bookmark_pairs(&s.doc, None);
         assert_eq!(pairs.len(), 2, "both starts close with the first end; the trailing end is unpaired");
         assert_eq!(pairs[0].0, "X");
         assert_eq!(pairs[1].0, "X");

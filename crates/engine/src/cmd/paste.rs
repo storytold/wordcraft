@@ -567,9 +567,11 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
     // source can use id 1 for a decimal list while the destination's id 1 is a bullet list; an
     // unconditional reserve would bind pasted decimal paragraphs to the unrelated bullet list.
     // A conflicting same-ID definition goes through the normal path below and gets a fresh id.
+    // #10131 review 4903771211: abstract ID 0 is valid; only *num* ID 0 means no list.
+    // Reserving an equivalent same-ID abstract must include ID 0 too, or a redefined
+    // abstract 1 can consume destination abstract 0 and orphan the source's own abstract 0.
     for a in source.abstracts.iter() {
-        if a.id != 0
-            && existing_abstracts.iter().any(|d| {
+        if existing_abstracts.iter().any(|d| {
                 d.id == a.id && {
                     let mut probe = a.clone();
                     probe.id = 0;
@@ -1234,6 +1236,35 @@ mod numbering_tests {
         let a_abstract = s.doc.numbering.nums.iter().find(|n| n.id == a).unwrap().abstract_id;
         let def = s.doc.numbering.abstracts.iter().find(|x| x.id == a_abstract).unwrap();
         assert_eq!(def.nsid.as_deref(), Some("decimal"), "A keeps its pasted definition");
+    }
+
+    #[test]
+    fn abstract_id_zero_is_reserved_when_its_definition_is_unchanged() {
+        // #10131 review 4903771211: abstract ID 0 is valid; only num ID 0 means no list.
+        // Source has equivalent abstracts [1, 0]; destination redefines abstract 1. The old
+        // abstract 1 then tries to reuse destination abstract 0 — if abstract 0 was not reserved
+        // first, the source's own abstract 0 gets a fresh id and its paragraphs restart at 1.
+        let mut source = Document::from_text("");
+        for (id, nsid) in [(1u32, "old-decimal"), (0, "stable-decimal")] {
+            Arc::make_mut(&mut source.numbering).abstracts.push(AbstractNum {
+                id, nsid: Some(nsid.into()), ..Default::default()
+            });
+            Arc::make_mut(&mut source.numbering).nums.push(Num { id, abstract_id: id, ..Default::default() });
+        }
+        let snapshot = source.numbering.clone();
+        let mut dest = Document::from_text("");
+        Arc::make_mut(&mut dest.numbering).abstracts.push(AbstractNum {
+            id: 0, nsid: Some("stable-decimal".into()), ..Default::default()
+        });
+        Arc::make_mut(&mut dest.numbering).nums.push(Num { id: 0, abstract_id: 0, ..Default::default() });
+        Arc::make_mut(&mut dest.numbering).abstracts.push(AbstractNum {
+            id: 1, nsid: Some("bullet".into()), ..Default::default()
+        });
+        Arc::make_mut(&mut dest.numbering).nums.push(Num { id: 1, abstract_id: 1, ..Default::default() });
+        let mut s = Session::new(dest);
+        let map = import_numbering(&mut s, &snapshot);
+        assert_eq!(map.get(&0).copied(), Some(0),
+            "the unchanged abstract 0 must be reserved, not given a fresh id");
     }
 
     #[test]
