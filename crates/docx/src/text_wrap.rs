@@ -4059,6 +4059,359 @@ mod tests {
         assert!(normalize_package_encrypted_with_limits(&zip, roomy).is_some());
     }
 
+    fn encode_utf16(s: &str, little_endian: bool, with_bom: bool) -> Vec<u8> {
+        let mut out = Vec::with_capacity(s.len().saturating_mul(2) + 2);
+        if with_bom {
+            out.extend_from_slice(if little_endian { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] });
+        }
+        for unit in s.encode_utf16() {
+            out.extend_from_slice(&if little_endian { unit.to_le_bytes() } else { unit.to_be_bytes() });
+        }
+        out
+    }
+
+    struct ParseCallRecord {
+        ptr: usize,
+        len: usize,
+        borrowed_cow: bool,
+        borrowed_same_slice: bool,
+    }
+
+    struct WipeRecord {
+        ptr: usize,
+        len: usize,
+        saw_sentinel: bool,
+        all_zero_after: bool,
+    }
+
+    struct TranscodeProbe {
+        parse_calls: Rc<std::cell::RefCell<Vec<ParseCallRecord>>>,
+        wiped_inputs: Rc<std::cell::RefCell<Vec<WipeRecord>>>,
+        wiped_outputs: Rc<std::cell::RefCell<Vec<WipeRecord>>>,
+    }
+
+    impl TranscodeProbe {
+        fn new(sentinel: &'static [u8]) -> (Self, NormalizeObservers) {
+            let parse_calls: Rc<std::cell::RefCell<Vec<ParseCallRecord>>> = Rc::new(std::cell::RefCell::new(Vec::new()));
+            let wiped_inputs: Rc<std::cell::RefCell<Vec<WipeRecord>>> = Rc::new(std::cell::RefCell::new(Vec::new()));
+            let wiped_outputs: Rc<std::cell::RefCell<Vec<WipeRecord>>> = Rc::new(std::cell::RefCell::new(Vec::new()));
+
+            let make_wipe_observer = |records: Rc<std::cell::RefCell<Vec<WipeRecord>>>| -> WipeObserver {
+                let pending: Rc<std::cell::Cell<(usize, usize, bool)>> = Rc::new(std::cell::Cell::new((0, 0, false)));
+                Rc::new(move |phase, bytes| match phase {
+                    WipePhase::BeforeDrop => {
+                        let saw = !sentinel.is_empty() && bytes.windows(sentinel.len()).any(|w| w == sentinel);
+                        pending.set((bytes.as_ptr() as usize, bytes.len(), saw));
+                    }
+                    WipePhase::AfterDrop => {
+                        let (ptr, len, saw_sentinel) = pending.get();
+                        let all_zero_after = bytes.len() == len && bytes.iter().all(|&b| b == 0);
+                        records.borrow_mut().push(WipeRecord { ptr, len, saw_sentinel, all_zero_after });
+                    }
+                    WipePhase::BeforeGrow | WipePhase::AfterGrow => {}
+                })
+            };
+
+            let parse_input: ParseInputObserver = {
+                let parse_calls = Rc::clone(&parse_calls);
+                Rc::new(move |bytes| {
+                    let cow = craft_xml::to_utf8(bytes);
+                    let (borrowed_cow, borrowed_same_slice) = match cow {
+                        std::borrow::Cow::Borrowed(slice) => (true, slice.as_ptr() == bytes.as_ptr() && slice.len() == bytes.len()),
+                        std::borrow::Cow::Owned(_) => (false, false),
+                    };
+                    parse_calls.borrow_mut().push(ParseCallRecord {
+                        ptr: bytes.as_ptr() as usize,
+                        len: bytes.len(),
+                        borrowed_cow,
+                        borrowed_same_slice,
+                    });
+                })
+            };
+
+            let observers = NormalizeObservers {
+                input_wipe: Some(make_wipe_observer(Rc::clone(&wiped_inputs))),
+                parse_input: Some(parse_input),
+                output_wipe: Some(make_wipe_observer(Rc::clone(&wiped_outputs))),
+            };
+
+            (Self { parse_calls, wiped_inputs, wiped_outputs }, observers)
+        }
+
+        fn assert_single_guarded_parse(&self, ctx: &str) {
+            let parses = self.parse_calls.borrow();
+            let wipes = self.wiped_inputs.borrow();
+            assert_eq!(parses.len(), 1, "{ctx}: expected one parser invocation");
+            assert!(parses[0].borrowed_cow && parses[0].borrowed_same_slice, "{ctx}: parser input must borrow via to_utf8");
+            assert_eq!(wipes.len(), 1, "{ctx}: guarded transcode must wipe once");
+            assert_eq!((parses[0].ptr, parses[0].len), (wipes[0].ptr, wipes[0].len), "{ctx}: parser must read the exact MaybeWipe buffer");
+            assert!(wipes[0].saw_sentinel && wipes[0].all_zero_after, "{ctx}: transcode buffer must hold sentinel then zeroize");
+        }
+    }
+
+    #[test]
+    fn encrypted_utf16_story_transcode_is_borrowed_by_parser_and_wiped_across_outcomes() {
+        let sentinel = "ENCRYPTED_UTF16_STORY_SENTINEL";
+        let sentinel_bytes = sentinel.as_bytes();
+        let big_rpr = format!(r#"<w:rPr><w:rStyle w:val="{}"/></w:rPr>"#, "S".repeat(160));
+        let valid_doc =
+            format!(r#"{DOC_OPEN}<w:p><w:r>{big_rpr}<w:t>{sentinel}<w:tab/>A<w:tab/>B<w:tab/>C<w:tab/>D<w:tab/>E</w:t></w:r></w:p>{DOC_CLOSE}"#);
+        let malformed_doc = format!(r#"{DOC_OPEN}<w:p><w:r><w:t>{sentinel}<w:tab/>B</w:t></w:z></w:p>{DOC_CLOSE}"#);
+        let plain_doc = format!(r#"{DOC_OPEN}<w:p><w:r><w:t>{sentinel}</w:t></w:r></w:p>{DOC_CLOSE}"#);
+        let fixed_ref = normalize_xml(valid_doc.as_bytes()).expect("valid story normalizes");
+
+        for (label, little_endian, with_bom) in
+            [("utf16le+bom", true, true), ("utf16le-nobom", true, false), ("utf16be+bom", false, true), ("utf16be-nobom", false, false)]
+        {
+            let valid_u16 = encode_utf16(&valid_doc, little_endian, with_bom);
+            assert!(fixed_ref.len() > valid_u16.len(), "{label}: repaired output must exceed raw UTF-16 length for size-fallback test");
+
+            // 1. Success: parser borrows guarded transcode buffer and wipes it on drop; serialized output also wipes on drop.
+            let (probe, observers) = TranscodeProbe::new(sentinel_bytes);
+            let mut budget = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
+            let fixed = normalize_xml_into_budget_inner(&valid_u16, &mut budget, MAX_PART, MAX_ATTRS_TOTAL, true, &observers)
+                .unwrap_or_else(|| panic!("{label}: valid UTF-16 story must repair"));
+            assert_eq!(fixed.bytes, fixed_ref, "{label}: repaired UTF-16 output matches UTF-8 reference");
+            probe.assert_single_guarded_parse(&format!("{label} success"));
+            drop(fixed);
+            let out_wipes = probe.wiped_outputs.borrow();
+            assert_eq!(out_wipes.len(), 1, "{label} success: serialized output must wipe on drop");
+            assert!(out_wipes[0].saw_sentinel && out_wipes[0].all_zero_after, "{label} success: serialized output must zeroize");
+
+            // 2. Malformed XML after positive scan: parse fails and guarded transcode buffer is wiped.
+            let malformed_u16 = encode_utf16(&malformed_doc, little_endian, with_bom);
+            let (probe, observers) = TranscodeProbe::new(sentinel_bytes);
+            let mut budget = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
+            assert!(normalize_xml_into_budget_inner(&malformed_u16, &mut budget, MAX_PART, MAX_ATTRS_TOTAL, true, &observers).is_none());
+            probe.assert_single_guarded_parse(&format!("{label} malformed"));
+            assert!(probe.wiped_outputs.borrow().is_empty(), "{label} malformed: no serialized output created");
+
+            // 3. Size fallback: raw UTF-16 fits max_part, repaired UTF-8 exceeds max_part -> both input transcode and output wipe.
+            let tight_cap = (fixed_ref.len() - 1) as u64;
+            assert!(valid_u16.len() as u64 <= tight_cap, "{label} size fallback: raw UTF-16 fits tight_cap");
+            let (probe, observers) = TranscodeProbe::new(sentinel_bytes);
+            let mut budget = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
+            assert!(normalize_xml_into_budget_inner(&valid_u16, &mut budget, tight_cap, MAX_ATTRS_TOTAL, true, &observers).is_none());
+            assert!(budget.exhausted, "{label} size fallback: must mark budget exhausted");
+            probe.assert_single_guarded_parse(&format!("{label} size fallback"));
+            let out_wipes = probe.wiped_outputs.borrow();
+            assert_eq!(out_wipes.len(), 1, "{label} size fallback: serialized output must wipe");
+            assert_eq!(out_wipes[0].len, fixed_ref.len(), "{label} size fallback: wiped output len matches serialized size");
+            assert!(out_wipes[0].saw_sentinel && out_wipes[0].all_zero_after, "{label} size fallback: serialized output must zeroize");
+
+            // 4. Negative scan: ordinary UTF-16 text skips parser and wipes its scan transcode buffer.
+            let plain_u16 = encode_utf16(&plain_doc, little_endian, with_bom);
+            let (probe, observers) = TranscodeProbe::new(sentinel_bytes);
+            let mut budget = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
+            assert!(normalize_xml_into_budget_inner(&plain_u16, &mut budget, MAX_PART, MAX_ATTRS_TOTAL, true, &observers).is_none());
+            assert!(probe.parse_calls.borrow().is_empty(), "{label} negative scan: parser must not run");
+            let wipes = probe.wiped_inputs.borrow();
+            assert_eq!(wipes.len(), 1, "{label} negative scan: scan transcode must wipe");
+            assert!(wipes[0].saw_sentinel && wipes[0].all_zero_after, "{label} negative scan: scan transcode must zeroize");
+        }
+    }
+
+    #[test]
+    fn encrypted_utf16_metadata_and_package_parses_borrow_guarded_transcode() {
+        let sentinel = "META_AND_STORY_SENTINEL";
+        let sentinel_bytes = sentinel.as_bytes();
+        let ct_xml = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/ct_{sentinel}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/></Types>"#
+        );
+        let root_rels_xml = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/main_{sentinel}.xml"/></Relationships>"#
+        );
+        let main_doc = format!(r#"{DOC_OPEN}<w:p><w:r><w:t>{sentinel}<w:tab/>Main</w:t></w:r></w:p>{DOC_CLOSE}"#);
+        let hdr_doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>{sentinel}<w:tab/>Hdr</w:t></w:r></w:p></w:hdr>"#
+        );
+        let malformed_ct_xml =
+            format!(r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/{sentinel}.xml""#);
+        let malformed_rels_xml = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="word/{sentinel}.xml""#
+        );
+
+        for (label, little_endian, with_bom) in
+            [("utf16le+bom", true, true), ("utf16le-nobom", true, false), ("utf16be+bom", false, true), ("utf16be-nobom", false, false)]
+        {
+            let mut zw = ZipWriter::new();
+            zw.add("[Content_Types].xml", &encode_utf16(&ct_xml, little_endian, with_bom), Compression::Deflated).expect("ct");
+            zw.add("_rels/.rels", &encode_utf16(&root_rels_xml, little_endian, with_bom), Compression::Deflated).expect("rels");
+            zw.add(&format!("word/main_{sentinel}.xml"), &encode_utf16(&main_doc, little_endian, with_bom), Compression::Deflated).expect("main");
+            zw.add(&format!("word/ct_{sentinel}.xml"), &encode_utf16(&hdr_doc, little_endian, with_bom), Compression::Deflated).expect("hdr");
+            let zip = zw.finish().expect("zip");
+
+            let (probe, observers) = TranscodeProbe::new(sentinel_bytes);
+            let cursor =
+                normalize_package_into_inner(&zip, true, PackageLimits::DEFAULT, || ZipWriter::to_writer(ZeroizingCursor::new()), &observers)
+                    .unwrap_or_else(|| panic!("{label}: encrypted package with UTF-16 metadata and stories must repair"));
+            let repaired = cursor.into_zeroizing();
+
+            // Verify both custom stories discovered via UTF-16 [Content_Types].xml and UTF-16 _rels/.rels were repaired.
+            let mut archive = Archive::open(&repaired, ZipLimits { max_entries: 64, max_total_bytes: MAX_TOTAL }).expect("valid zip");
+            let main_out = archive.read(&format!("word/main_{sentinel}.xml"), MAX_PART).expect("read main").expect("main present");
+            let hdr_out = archive.read(&format!("word/ct_{sentinel}.xml"), MAX_PART).expect("read hdr").expect("hdr present");
+            assert!(!might_have_element_inside_text_tag(&main_out), "{label}: main story must be repaired");
+            assert!(!might_have_element_inside_text_tag(&hdr_out), "{label}: header discovered via content types must be repaired");
+
+            // Every parser invocation across metadata and story parts must borrow a wiped MaybeWipe buffer.
+            let parses = probe.parse_calls.borrow();
+            let wipes = probe.wiped_inputs.borrow();
+            assert_eq!(parses.len(), 4, "{label}: expected 4 parses (content types, root rels, main story, header story)");
+            for (idx, p) in parses.iter().enumerate() {
+                assert!(p.borrowed_cow && p.borrowed_same_slice, "{label} parse #{idx}: must borrow via to_utf8");
+                let matched = wipes.iter().any(|w| w.ptr == p.ptr && w.len == p.len && w.saw_sentinel && w.all_zero_after);
+                assert!(matched, "{label} parse #{idx}: parser buffer must match a zeroized MaybeWipe drop");
+            }
+
+            // Malformed UTF-16 metadata parses also borrow and wipe their transcoded buffers.
+            let mut bad_zw = ZipWriter::new();
+            bad_zw.add("[Content_Types].xml", &encode_utf16(&malformed_ct_xml, little_endian, with_bom), Compression::Deflated).expect("bad ct");
+            bad_zw.add("_rels/.rels", &encode_utf16(&malformed_rels_xml, little_endian, with_bom), Compression::Deflated).expect("bad rels");
+            let bad_zip = bad_zw.finish().expect("bad zip");
+            let mut scan = Archive::open(&bad_zip, ZipLimits { max_entries: 16, max_total_bytes: MAX_TOTAL }).expect("open bad zip");
+            let mut by_lower = HashMap::new();
+            for i in 0..scan.len() {
+                let name = scan.virtual_entry_name(i).expect("name").expect("present");
+                by_lower.insert(normalize_opc_path(&name).to_ascii_lowercase(), i);
+            }
+            let (bad_probe, bad_observers) = TranscodeProbe::new(sentinel_bytes);
+            let _ = select_zip_story_parts_inner(&mut scan, &by_lower, true, MAX_PART, &bad_observers);
+            let bad_parses = bad_probe.parse_calls.borrow();
+            let bad_wipes = bad_probe.wiped_inputs.borrow();
+            assert_eq!(bad_parses.len(), 2, "{label} malformed metadata: expected parses for content types and root rels");
+            assert_eq!(bad_wipes.len(), 2, "{label} malformed metadata: expected two wiped transcode buffers");
+            for (p, w) in bad_parses.iter().zip(bad_wipes.iter()) {
+                assert!(p.borrowed_cow && p.borrowed_same_slice, "{label} malformed metadata: parser must borrow");
+                assert_eq!((p.ptr, p.len), (w.ptr, w.len), "{label} malformed metadata: parser must read the MaybeWipe buffer");
+                assert!(w.saw_sentinel && w.all_zero_after, "{label} malformed metadata: transcode must zeroize");
+            }
+        }
+    }
+
+    #[test]
+    fn utf8_fast_path_and_encoding_detection_are_preserved() {
+        let sentinel = "FAST_PATH_ENCODING_SENTINEL";
+        let sentinel_bytes = sentinel.as_bytes();
+        let doc = format!(r#"{DOC_OPEN}<w:p><w:r><w:t>{sentinel}<w:tab/>B</w:t></w:r></w:p>{DOC_CLOSE}"#);
+        let mut doc_with_utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        doc_with_utf8_bom.extend_from_slice(doc.as_bytes());
+        let ct = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/></Types>"#;
+        let mut ct_with_utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        ct_with_utf8_bom.extend_from_slice(ct.as_bytes());
+
+        // Borrowed UTF-8 fast path (with and without UTF-8 BOM, both non-encrypted and encrypted):
+        // zero MaybeWipe transcode allocations and parser borrows directly from the original slice.
+        for (label, raw) in [("utf8", doc.as_bytes()), ("utf8+bom", doc_with_utf8_bom.as_slice())] {
+            for wipe in [false, true] {
+                let (probe, observers) = TranscodeProbe::new(sentinel_bytes);
+                let mut budget = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
+                let fixed = normalize_xml_into_budget_inner(raw, &mut budget, MAX_PART, MAX_ATTRS_TOTAL, wipe, &observers)
+                    .unwrap_or_else(|| panic!("{label} wipe={wipe}: UTF-8 story must repair"));
+                assert!(!fixed.bytes.is_empty());
+                let parses = probe.parse_calls.borrow();
+                assert_eq!(parses.len(), 1, "{label} wipe={wipe}: expected one parse");
+                assert_eq!(parses[0].ptr, raw.as_ptr() as usize, "{label} wipe={wipe}: parser must borrow original UTF-8 slice");
+                assert!(parses[0].borrowed_cow, "{label} wipe={wipe}: to_utf8 on parser input must borrow");
+                assert!(probe.wiped_inputs.borrow().is_empty(), "{label} wipe={wipe}: borrowed UTF-8 must not allocate MaybeWipe transcode");
+            }
+        }
+        for (label, raw) in [("meta-utf8", ct.as_bytes()), ("meta-utf8+bom", ct_with_utf8_bom.as_slice())] {
+            let (probe, observers) = TranscodeProbe::new(b"header1");
+            assert!(parse_metadata_xml(raw, MAX_PART, true, &observers).is_some(), "{label}: metadata parses");
+            let parses = probe.parse_calls.borrow();
+            assert_eq!(parses.len(), 1);
+            assert_eq!(parses[0].ptr, raw.as_ptr() as usize, "{label}: metadata parser borrows original UTF-8");
+            assert!(parses[0].borrowed_cow);
+            assert!(probe.wiped_inputs.borrow().is_empty());
+        }
+
+        // UTF-8 BOM followed by UTF-16 BOM bytes stays borrowed on raw bytes (no re-transcoding).
+        let mut utf8_bom_then_utf16_bom = vec![0xEF, 0xBB, 0xBF, 0xFF, 0xFE];
+        utf8_bom_then_utf16_bom.extend_from_slice(doc.as_bytes());
+        let (probe, observers) = TranscodeProbe::new(sentinel_bytes);
+        let mut budget = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
+        assert!(normalize_xml_into_budget_inner(&utf8_bom_then_utf16_bom, &mut budget, MAX_PART, MAX_ATTRS_TOTAL, true, &observers).is_none());
+        let parses = probe.parse_calls.borrow();
+        assert_eq!(parses.len(), 1);
+        assert_eq!(parses[0].ptr, utf8_bom_then_utf16_bom.as_ptr() as usize);
+        assert!(parses[0].borrowed_cow, "raw UTF-8 BOM input must stay borrowed in to_utf8");
+        assert!(probe.wiped_inputs.borrow().is_empty());
+
+        // UTF-16 with double BOM (U+FEFF after BOM) or NUL-interleaved leading bytes is rejected
+        // before Options::parse so the parser never re-strips a BOM or allocates Cow::Owned, and
+        // the guarded transcode buffer is wiped.
+        let double_bom_u16 = encode_utf16(&format!("\u{FEFF}{doc}"), true, true);
+        let nul_prefix_u16 = encode_utf16(&format!("<\0a\0{doc}"), true, true);
+        for (label, raw) in [("double-bom-utf16", double_bom_u16.as_slice()), ("nul-prefix-utf16", nul_prefix_u16.as_slice())] {
+            let (probe, observers) = TranscodeProbe::new(sentinel_bytes);
+            let mut budget = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
+            assert!(
+                normalize_xml_into_budget_inner(raw, &mut budget, MAX_PART, MAX_ATTRS_TOTAL, true, &observers).is_none(),
+                "{label}: must decline parsing"
+            );
+            assert!(probe.parse_calls.borrow().is_empty(), "{label}: must reject before Options::parse");
+            let wipes = probe.wiped_inputs.borrow();
+            assert_eq!(wipes.len(), 1, "{label}: guarded transcode must wipe on rejection");
+            assert!(wipes[0].saw_sentinel && wipes[0].all_zero_after, "{label}: transcode buffer must zeroize");
+        }
+    }
+
+    #[test]
+    fn utf16_raw_and_decoded_size_limits_are_preserved() {
+        let sentinel = "UTF16_LIMITS_SENTINEL";
+        let sentinel_bytes = sentinel.as_bytes();
+        let doc = format!(r#"{DOC_OPEN}<w:p><w:r><w:t>{sentinel}<w:tab/>B</w:t></w:r></w:p>{DOC_CLOSE}"#);
+        let ct = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/></Types>"#;
+
+        // 1. Raw size limit is checked BEFORE transcoding: an ASCII UTF-16 part exceeding max_part
+        //    is rejected even though its decoded UTF-8 length would fit max_part.
+        let doc_u16 = encode_utf16(&doc, true, true);
+        let raw_cap = (doc_u16.len() - 1) as u64;
+        assert!(doc.len() as u64 <= raw_cap, "decoded UTF-8 fits raw_cap while raw UTF-16 exceeds it");
+        let (probe, observers) = TranscodeProbe::new(sentinel_bytes);
+        let mut budget = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
+        assert!(normalize_xml_into_budget_inner(&doc_u16, &mut budget, raw_cap, MAX_ATTRS_TOTAL, true, &observers).is_none());
+        assert!(probe.parse_calls.borrow().is_empty(), "over-limit raw UTF-16 must not reach parser");
+        assert!(probe.wiped_inputs.borrow().is_empty(), "over-limit raw UTF-16 must reject before transcoding");
+
+        let ct_u16 = encode_utf16(ct, true, true);
+        let ct_raw_cap = (ct_u16.len() - 1) as u64;
+        assert!(ct.len() as u64 <= ct_raw_cap);
+        let (probe, observers) = TranscodeProbe::new(b"header1");
+        assert!(parse_metadata_xml(&ct_u16, ct_raw_cap, true, &observers).is_none());
+        assert!(probe.parse_calls.borrow().is_empty() && probe.wiped_inputs.borrow().is_empty());
+
+        // 2. Decoded UTF-8 expansion up to 1.5x (3-byte CJK chars in UTF-16): raw fits max_part
+        //    while decoded UTF-8 exceeds max_part, matching single-pass parse(raw) limits.
+        let cjk = "\u{4E00}".repeat(512);
+        let cjk_ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/{cjk}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/></Types>"#
+        );
+        let cjk_ct_u16 = encode_utf16(&cjk_ct, true, true);
+        assert!(cjk_ct.len() > cjk_ct_u16.len(), "CJK UTF-8 must exceed raw UTF-16 byte length");
+        let (probe, observers) = TranscodeProbe::new(b"header+xml");
+        assert!(
+            parse_metadata_xml(&cjk_ct_u16, cjk_ct_u16.len() as u64, true, &observers).is_some(),
+            "UTF-16 metadata within raw max_part and 1.5x decoded bound must parse"
+        );
+        probe.assert_single_guarded_parse("cjk-metadata");
+
+        // Same 1.5x decoded case for a story whose repaired UTF-8 output exceeds max_part ->
+        // triggers post-serialization size fallback and wipes both transcoded input and output.
+        let cjk_doc = format!(r#"{DOC_OPEN}<w:p><w:r><w:t>{sentinel}{cjk}<w:tab/>B</w:t></w:r></w:p>{DOC_CLOSE}"#);
+        let cjk_doc_u16 = encode_utf16(&cjk_doc, true, true);
+        assert!(cjk_doc.len() > cjk_doc_u16.len(), "CJK story UTF-8 exceeds raw UTF-16");
+        let (probe, observers) = TranscodeProbe::new(sentinel_bytes);
+        let mut budget = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
+        let res = normalize_xml_into_budget_inner(&cjk_doc_u16, &mut budget, cjk_doc_u16.len() as u64, MAX_ATTRS_TOTAL, true, &observers);
+        assert!(res.is_none() && budget.exhausted, "repaired CJK story exceeding max_part must fall back");
+        probe.assert_single_guarded_parse("cjk-story");
+        let out_wipes = probe.wiped_outputs.borrow();
+        assert_eq!(out_wipes.len(), 1);
+        assert!(out_wipes[0].saw_sentinel && out_wipes[0].all_zero_after);
+    }
+
     #[test]
     fn zip_repair_aborts_when_rewritten_part_or_total_exceeds_reader_limits() {
         let root_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
