@@ -171,6 +171,8 @@ impl WordApp {
             #[cfg(not(target_arch = "wasm32"))]
                 agents: _,
             pass_roots: _,
+            // One AI Assistant conversation for the app: it works on whichever document is active.
+            assistant: _,
             capture_token: _,
             file_panel_queue: _,
             fallback_chooser: _,

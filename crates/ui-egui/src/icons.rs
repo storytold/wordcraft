@@ -293,6 +293,7 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
     ("sources", include_bytes!("../icons/sources.svg")),
     ("spaceAfter", include_bytes!("../icons/spaceAfter.svg")),
     ("spaceBefore", include_bytes!("../icons/spaceBefore.svg")),
+    ("sparkle", include_bytes!("../icons/sparkle.svg")),
     ("spelling", include_bytes!("../icons/spelling.svg")),
     ("wordcraft.split", include_bytes!("../icons/split.svg")),
     ("splitCells", include_bytes!("../icons/splitCells.svg")),
@@ -369,6 +370,10 @@ pub(crate) const ART_RED: Color32 = Color32::from_rgb(0xD1, 0x3B, 0x3B);
 pub(crate) const ART_GREEN: Color32 = Color32::from_rgb(0x2E, 0x8B, 0x57);
 pub(crate) const ART_ORANGE: Color32 = Color32::from_rgb(0xE0, 0x7B, 0x1F);
 pub(crate) const ART_PINK: Color32 = Color32::from_rgb(0xE8, 0x6F, 0xA0);
+/// The AI Assistant's mark (`icons/sparkle.svg`), drawn in its pane at sizes the icon set has none for: the large
+/// star's blue and the small star's violet.
+pub(crate) const ART_SPARK_BLUE: Color32 = Color32::from_rgb(0x4C, 0x7B, 0xF0);
+pub(crate) const ART_SPARK_VIOLET: Color32 = Color32::from_rgb(0x9B, 0x5D, 0xE5);
 pub(crate) const ART_SHADOW: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 40);
 
 const OWN_OVER_CATALOG: &[(&str, &str)] = &[

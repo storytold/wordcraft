@@ -56,6 +56,8 @@ pub enum Pane {
     RestrictEditing,
     Proofing,
     Comments,
+    /// The AI Assistant's chat ([`crate::assistant`]).
+    Assistant,
 }
 
 impl Pane {
@@ -72,6 +74,7 @@ impl Pane {
             Self::RestrictEditing => "Restrict Editing",
             Self::Proofing => "Proofing",
             Self::Comments => "Comments",
+            Self::Assistant => "AI Assistant",
         }
     }
 
@@ -90,6 +93,7 @@ impl Pane {
             Self::RestrictEditing => (PaneEdge::End, 270.0),
             Self::Proofing => (PaneEdge::End, 400.0),
             Self::Comments => (PaneEdge::End, 290.0),
+            Self::Assistant => (PaneEdge::End, 340.0),
         }
     }
 
@@ -100,6 +104,8 @@ impl Pane {
         let mut spec = PaneSpec::new(tl!(self.title()).to_owned(), self.default_state(), float);
         spec.limits = SizeLimits::at_least(vec2(size.pane.least, 0.0));
         spec.edges = PaneEdges::SIDES;
+        // The assistant scrolls its conversation itself and keeps its message box in view.
+        spec.collection_body = self == Self::Assistant;
         spec
     }
 
@@ -123,10 +129,11 @@ impl Pane {
             Self::RestrictEditing => "restrictEditing",
             Self::Proofing => "proofing",
             Self::Comments => "comments",
+            Self::Assistant => "assistant",
         }
     }
 
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::SmartArtText,
         Self::Navigation,
         Self::Clipboard,
@@ -138,6 +145,7 @@ impl Pane {
         Self::RestrictEditing,
         Self::Proofing,
         Self::Comments,
+        Self::Assistant,
     ];
 
     fn from_key(key: &str) -> Option<Self> {
@@ -156,12 +164,14 @@ impl Pane {
             Self::AltText => Some("view.altTextPane"),
             Self::FormatShape => Some("view.formatShapePane"),
             Self::Comments => Some("view.commentsPane"),
+            Self::Assistant => Some("ui.assistant"),
             Self::RestrictEditing | Self::Proofing => None,
         }
     }
 }
 
-/// Draws the body of `pane`. The pane area scrolls it, so no body brings a scroll area of its own.
+/// Draws the body of `pane`. The pane area scrolls it, so no body brings a scroll area of its own, except the
+/// assistant's (`collection_body`), which keeps its message box in view under its scrolling conversation.
 fn pane_body(app: &mut WordApp, ui: &mut Ui, pane: Pane) {
     match pane {
         Pane::SmartArtText => crate::dialogs_smart_art::text_pane(app, ui),
@@ -175,6 +185,7 @@ fn pane_body(app: &mut WordApp, ui: &mut Ui, pane: Pane) {
         Pane::RestrictEditing => crate::restrict_pane::show(app, ui),
         Pane::Proofing => crate::proofing_pane::show(app, ui),
         Pane::Comments => comments(app, ui),
+        Pane::Assistant => crate::assistant::pane(app, ui),
     }
 }
 

@@ -136,6 +136,17 @@ impl WordApp {
         self.agents.as_ref().and_then(|agents| agents.roots.clone())
     }
 
+    /// The folders the AI Assistant's file commands are confined to ([`crate::assistant`]): the agent
+    /// folders of File › Options › Agents, whether or not the agent link serves. Folders that can't be
+    /// used give no access at all.
+    pub(crate) fn agent_folders(&self) -> Arc<AutomationRoots> {
+        let default = match &self.agents {
+            Some(agents) => agents.default_folder.clone(),
+            None => craft::control::agents::default_folder(AGENT_APP_NAME),
+        };
+        roots_for(&self.ui.integrations.agents, default.as_deref()).0
+    }
+
     /// The roots for this frame: the agent link's while the frame plays input it sent. A click or a
     /// key from the channel acts for the agent, not the person; a click of the person's in the same
     /// frame is confined too, which errs the safe way.

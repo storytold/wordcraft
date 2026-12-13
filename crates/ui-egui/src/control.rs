@@ -13,6 +13,7 @@
 //!   (without `path`, the reply carries the PNG as base64: `base64` for a screenshot, `png` for a render)
 //! - `ui.resize`, `ui.focus`, `ui.closeWindow`, `ui.clipboard`, `ui.replayAt`, `ui.accessTree`
 //! - `ui.parity`: feature catalog parity
+//! - `assistant.ask {text, files?}`: send a message to the AI Assistant; `assistant.inspect`: its conversation
 //!
 //! `engine.execute`, `document.inspect` and `ui.render` take `doc`, the id of an open document
 //! (`view.switchWindows` lists them): they work on that document while the window keeps showing

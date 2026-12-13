@@ -264,6 +264,8 @@ impl WordApp {
             interface(CommandRef::new("ui.resetInterfaceSize"), "Reset Interface Size", "Mod+Shift+0");
             // The File keytips fire it (one badge per page); without an entry it shows its id as its label.
             defs.push(CommandDef::new(CommandRef::new("ui.backstage"), tl!("File"), Scope::app()));
+            // The title bar's AI Assistant end runs it; the command search lists it by its name.
+            defs.push(CommandDef::new(CommandRef::new("ui.assistant"), tl!("AI Assistant"), Scope::app()));
             for (id, label) in GATED_UI_COMMANDS {
                 defs.push(CommandDef::new(CommandRef::new(*id), tl!(*label), Scope::app()));
             }

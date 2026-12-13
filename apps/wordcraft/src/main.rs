@@ -375,6 +375,17 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
         templates_dir: wordcraft_control_key::settings_dir().map(|d| d.join("Templates")),
         make_default_app,
         intake: Some(intake),
+        pick_attachments: Some(Box::new(|| {
+            rfd::FileDialog::new()
+                .set_title(wordcraft_ui_egui::i18n::t("Attach files"))
+                .add_filter(
+                    wordcraft_ui_egui::i18n::t("Pictures, PDFs, documents and text"),
+                    &["png", "jpg", "jpeg", "gif", "webp", "pdf", "docx", "docm", "doc", "odt", "rtf", "txt", "md", "csv", "html", "json"],
+                )
+                .add_filter(wordcraft_ui_egui::i18n::t("All files"), &["*"])
+                .pick_files()
+                .unwrap_or_default()
+        })),
         ..Default::default()
     }
 }
@@ -973,6 +984,8 @@ fn main() -> eframe::Result {
             app.replace_startup_document(doc);
         }
         app.tell_about_font_downloads();
+        // The AI Assistant keeps its API key and model choice beside the other settings.
+        app.assistant.set_settings_dir(wordcraft_control_key::settings_dir().filter(|_| prefs::enabled()));
         if prefs::enabled()
             && let Some(dir) = wordcraft_control_key::settings_dir()
         {

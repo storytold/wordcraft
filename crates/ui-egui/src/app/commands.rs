@@ -782,6 +782,8 @@ impl WordApp {
                 json!({"pending": "contextMenu"})
             }
             "ui.paneDock" => return Some(panes::dock_command(self, p)),
+            // The AI Assistant pane: `{"value"?: bool}`, no value toggles it.
+            "ui.assistant" => crate::assistant::command(self, p),
             "ui.collapseRibbon" => {
                 self.ui.ribbon_collapsed = !self.ui.ribbon_collapsed;
                 json!({"collapsed": self.ui.ribbon_collapsed})

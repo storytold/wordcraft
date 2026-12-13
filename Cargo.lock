@@ -8968,6 +8968,7 @@ dependencies = [
  "sys-locale",
  "toml",
  "toml_edit",
+ "ureq",
  "web-time",
  "wordcraft-doc",
  "wordcraft-engine",

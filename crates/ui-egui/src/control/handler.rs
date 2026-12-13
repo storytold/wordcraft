@@ -420,6 +420,11 @@ fn handle_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest) 
             Err(e) => err(e),
         },
         "ui.inspect" => ok(inspect(app, ctx)),
+        "assistant.ask" => match crate::assistant::ask(app, ctx, p) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        },
+        "assistant.inspect" => ok(crate::assistant::inspect(app)),
         "ui.parity" => ok(wordcraft_engine::catalog::parity(&app.session.registry)),
         "ui.clickText" => click_text(app, ctx, p),
         "ui.screenshot" => match craft::automation::screenshot::ScreenshotParams::from_params(p) {
