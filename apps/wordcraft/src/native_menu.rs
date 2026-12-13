@@ -169,6 +169,16 @@ fn route(field: bool, id: &str) -> Route {
     }
 }
 
+/// The command and parameters a click runs by id with the page focused. A menu click carries null params, but
+/// `edit.paste` fills them from the system clipboard only when they are an object, as `run_fired` does for the ribbon
+/// and shortcuts; and Delete in an equation is `equation.delete`, as the Delete key runs there (`equation_input`),
+/// since `text.delete` would leave the equation and delete the character after it.
+fn page_command(id: &str, params: serde_json::Value, editing_equation: bool) -> (String, serde_json::Value) {
+    let params = if params.is_null() { json!({}) } else { params };
+    let id = if editing_equation && id == "text.delete" { "equation.delete" } else { id };
+    (id.to_owned(), params)
+}
+
 /// Whether a real text field has the keys in the window that has them. egui keeps focus per viewport and the menu is
 /// updated in the root one, where a field focused in a document window does not show; the page, which the framework
 /// counts as a text editor, is told apart by [`WordApp::page_has_keys`].
@@ -217,7 +227,8 @@ pub(super) fn update(menu: &mut NativeMenu, app: &mut WordApp, ctx: &egui::Conte
             send_to_field(ctx, input);
             continue;
         }
-        if let Err(error) = app.run(&command.id, command.params) {
+        let (id, params) = page_command(&command.id, command.params, app.session.math.is_some());
+        if let Err(error) = app.run(&id, params) {
             log::warn!("application menu: {error}");
         }
     }
@@ -401,6 +412,19 @@ mod tests {
         assert!(!on(mask, "edit.cut") && !on(mask, "edit.copy"), "Cut and Copy need a selection on the page");
         assert!(on(mask, "edit.undo"));
         assert_eq!(enabled_mask(in_field(true, false), no_selection), ALL_EDIT_ENABLED);
+    }
+
+    /// A menu click's null params become `{}` so Paste reads the system clipboard, and Delete is `equation.delete` only while
+    /// an equation is edited, as the Delete key is.
+    #[test]
+    fn page_clicks_get_object_params_and_equation_delete() {
+        let (id, params) = page_command("edit.paste", serde_json::Value::Null, false);
+        assert_eq!((id.as_str(), &params), ("edit.paste", &json!({})));
+        assert_eq!(page_command("edit.copy", json!({"a": 1}), false).1, json!({"a": 1}), "given params are kept");
+
+        assert_eq!(page_command("text.delete", json!({}), true).0, "equation.delete");
+        assert_eq!(page_command("text.delete", json!({}), false).0, "text.delete");
+        assert_eq!(page_command("edit.cut", json!({}), true).0, "edit.cut", "only Delete changes in an equation");
     }
 
     /// Edit › Cut and Copy follow selection state and dispatch clicks to `WordApp::run` (#7712).
