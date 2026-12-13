@@ -616,16 +616,16 @@ fn splits_field(s: &Session, container: &[u32], first: usize, end: usize) -> boo
     false
 }
 
-fn splits_bookmark(s: &Session, container: &[u32], first: usize, end: usize) -> bool {
+/// Pair endpoints in document order, the same way Go To resolves a bookmark: a start closes
+/// with the next same-named end *after* it. A standalone end that precedes any start is not a
+/// pair and must not be zipped onto a later start (#10131 review finding 4901301215).
+fn bookmark_pairing_splits(
+    markers: impl IntoIterator<Item = (wordcraft_doc::Path, wordcraft_doc::InlineObject)>,
+    container: &[u32],
+    first: usize,
+    end: usize,
+) -> bool {
     use std::collections::HashMap;
-    let mut markers = Vec::new();
-    if let Some(bl) = s.doc.story(StoryRef::Body) {
-        bookmark_markers_at_depth(bl, &mut Vec::new(), 0, &mut markers);
-    }
-    // Pair endpoints in document order, the same way Go To resolves a bookmark: a start closes
-    // with the next same-named end *after* it. A standalone end that precedes any start is not a
-    // pair and must not be zipped onto a later start (#10131 review finding 4901301215).
-    // `Vec<bool>` is the stack of unclosed starts per name, holding their `removed` flag.
     let mut open: HashMap<String, Vec<bool>> = HashMap::new();
     let mut split = false;
     for (path, obj) in markers {
@@ -633,11 +633,9 @@ fn splits_bookmark(s: &Session, container: &[u32], first: usize, end: usize) -> 
         match obj {
             wordcraft_doc::InlineObject::BookmarkStart { name } => open.entry(name).or_default().push(removed),
             wordcraft_doc::InlineObject::BookmarkEnd { name } => {
-                // #10131 review finding 4902316899: Go To uses the *first* same-named start and
-                // the next matching end, so every pending start of this name closes with this end.
-                // With Start X(A), Start X(B), End X(B), deleting B orphans A's start even though
-                // B's own start/end are both removed. Check all pending starts, not just pop one.
-                // A lone end with no preceding start is standalone and pairs with nothing.
+                // Go To uses the *first* same-named start and the next matching end, so every
+                // pending start of this name closes with this end. Deleting a later pair must not
+                // orphan an earlier start; check all pending starts, not just pop one.
                 if let Some(pending) = open.get_mut(&name) {
                     for start_removed in pending.iter() {
                         split |= *start_removed != removed;
@@ -649,6 +647,24 @@ fn splits_bookmark(s: &Session, container: &[u32], first: usize, end: usize) -> 
         }
     }
     split
+}
+
+fn splits_bookmark(s: &Session, container: &[u32], first: usize, end: usize) -> bool {
+    let mut markers = Vec::new();
+    if let Some(bl) = s.doc.story(StoryRef::Body) {
+        bookmark_markers_at_depth(bl, &mut Vec::new(), 0, &mut markers);
+    }
+    // Keep the editor-depth walk: a bookmark whose only end lives in a depth-17 cell is still
+    // protected even though Go To cannot see it. Also run the walk Go To actually uses, which
+    // stops at PARA_WALK_DEPTH; otherwise a deep end can hide the shallow end that defines the
+    // navigable range and a section edit would silently break Go To (#10131 review 6318723012).
+    if bookmark_pairing_splits(markers.iter().cloned(), container, first, end) {
+        return true;
+    }
+    let visible = markers.into_iter().filter(|(path, _)| {
+        (path.0.len().saturating_sub(1)) / 3 <= wordcraft_doc::PARA_WALK_DEPTH
+    });
+    bookmark_pairing_splits(visible, container, first, end)
 }
 
 /// Give every bookmark endpoint a stable identity equal to its original document-order ordinal.
@@ -1214,6 +1230,39 @@ mod tests {
         let before = s.doc.clone();
         assert!(s.run("nav.remove", &json!({"path": [1]})).is_err(), "the depth-17 bookmark end must be seen");
         assert_eq!(s.doc, before, "a refused delete leaves the document untouched");
+    }
+
+    #[test]
+    fn deleting_a_section_that_breaks_the_go_to_bookmark_pair_is_refused() {
+        // #10131 review 6318723012: a depth-17 end hides a shallower end from the editor-depth
+        // walk, but Go To skips the deep cell and pairs the start with the shallow end. Deleting
+        // the section holding that shallow end must be refused too.
+        use std::sync::Arc;
+        let mut s = two_sections();
+        let props = CharProps::default();
+        let mut table = Table::new(1, 1, 100.0);
+        if let Some(cell) = table.rows.get_mut(0).and_then(|r| r.cells.get_mut(0))
+            && let Block::Para(p) = Arc::make_mut(&mut cell.blocks[0])
+        {
+            p.insert_object(p.len(), InlineObject::BookmarkEnd { name: "go".into() }, &props).unwrap();
+        }
+        for _ in 1..17 {
+            let mut outer = Table::new(1, 1, 100.0);
+            if let Some(cell) = outer.rows.get_mut(0).and_then(|r| r.cells.get_mut(0)) {
+                cell.blocks.insert(0, Arc::new(Block::Table(table)));
+            }
+            table = outer;
+        }
+        s.doc.insert_block(StoryRef::Body, &Path::top(2), Block::Table(table)).unwrap();
+        let start = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        start.insert_object(start.len(), InlineObject::BookmarkStart { name: "go".into() }, &props).unwrap();
+        let shallow = s.doc.para_mut(StoryRef::Body, &Path::top(6)).unwrap();
+        shallow.insert_object(shallow.len(), InlineObject::BookmarkEnd { name: "go".into() }, &props).unwrap();
+
+        let before = texts(&s);
+        assert!(s.run("nav.remove", &json!({"path": [5]})).is_err(),
+            "the end Go To actually uses must stay paired with the start");
+        assert_eq!(texts(&s), before, "the refused delete leaves the document untouched");
     }
 
     #[test]

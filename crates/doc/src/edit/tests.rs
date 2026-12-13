@@ -1,5 +1,5 @@
 use super::*;
-use crate::{StoryRef, Table};
+use crate::{StoryRef, Style, Table};
 
 fn doc(lines: &[&str]) -> Document {
     Document::from_text(&lines.join("\n"))
@@ -1805,7 +1805,7 @@ fn tracked_heading_table_with_endpoint_placeholder_keeps_the_original_mark_untra
     d.settings.track_changes = true;
     let (_end, breaks, structural) = d.insert_fragment_with_breaks(&Pos::body(0, 0), &frag).unwrap();
     assert!(structural, "the heading-table fragment is structural even with a trailing placeholder");
-    let (from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
+    let (_from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
     assert_eq!(to, 2, "the destination's original paragraph mark must stay out of the inserted bounds");
 }
 
@@ -1827,4 +1827,22 @@ fn empty_heading_endpoint_does_not_split_an_inline_paste() {
     assert_eq!(end.path.last(), 1, "the caret stays in the right half after the split");
     let right_style = d.para(StoryRef::Body, &Path::top(1)).unwrap().props.style.as_deref();
     assert_ne!(right_style, Some("Heading2"), "the tail keeps the destination style");
+}
+
+/// #10131 review 6318723012: navigation recognizes TOC styles by display name as well as id.
+/// A localized TOC entry that kept a non-TOC id must not become a structural heading just because
+/// its style carries an outline level.
+#[test]
+fn toc_style_name_with_a_non_toc_id_is_not_a_heading() {
+    let mut d = doc(&["entry"]);
+    Arc::make_mut(&mut d.styles).upsert(Style {
+        id: "Sumrio3".into(),
+        name: "toc 3".into(),
+        kind: crate::StyleKind::Paragraph,
+        para: crate::ParaProps { outline_level: Some(2), ..Default::default() },
+        ..Default::default()
+    });
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Sumrio3".into());
+    let blocks: Vec<Block> = d.body.iter().map(|b| (**b).clone()).collect();
+    assert!(!fragment_has_heading(&d, &blocks), "the localized TOC name must exclude heading detection");
 }

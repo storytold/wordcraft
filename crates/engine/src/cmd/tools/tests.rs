@@ -265,6 +265,37 @@ fn reject_all_removes_an_inserted_heading_immediately_before_a_table() {
 }
 
 #[test]
+fn rejecting_an_inserted_heading_before_a_table_leaves_the_caret_on_text() {
+    // #10131 review 6318723012: removing the heading leaves a table at its path. A caret in the
+    // removed heading must move to the previous paragraph's end, not clamp back to its start.
+    use wordcraft_doc::{Block, Paragraph, para_block};
+    let fixture = || {
+        let mut doc = Document::from_text("");
+        doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Alice", ""));
+        let mut table = wordcraft_doc::table::Table::new(1, 1, 100.0);
+        table.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("cell", Default::default()))];
+        let mut heading = Paragraph::default();
+        heading.props.style = Some("Heading2".into());
+        heading.mark.ins = Some(0);
+        doc.body = vec![
+            para_block(Paragraph::with_text("target", Default::default())),
+            para_block(heading),
+            std::sync::Arc::new(Block::Table(table)),
+            para_block(Paragraph::with_text("next", Default::default())),
+        ];
+        let mut s = Session::new(doc);
+        s.sel = Selection::caret(wordcraft_doc::Pos::body(1, 0));
+        s
+    };
+    for command in ["review.rejectAll", "review.reject"] {
+        let mut s = fixture();
+        s.run(command, &json!({})).unwrap();
+        assert_eq!(s.sel.anchor.path, wordcraft_doc::Path::top(0), "{command} must leave the caret in text");
+        assert_eq!(s.sel.anchor.off, "target".len(), "{command} must leave the caret at the removal boundary");
+    }
+}
+
+#[test]
 fn reject_all_removes_an_inserted_heading_in_a_cell_before_a_nested_table() {
     // #10131 review 4903013918: the structural-heading removal path must also work in a cell,
     // where the next block is a nested table.

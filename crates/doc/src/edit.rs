@@ -2216,7 +2216,12 @@ fn fragment_has_heading(doc: &Document, blocks: &[Block]) -> bool {
             }
             let resolved = doc.styles.resolve_para(&p.props);
             let style = resolved.style.to_ascii_lowercase();
-            if !style.starts_with("toc") && resolved.outline_level.is_some_and(|l| l < 9) {
+            // Navigation excludes TOC entries by either id or localized display name. A copied
+            // entry whose style keeps a non-TOC id (because TOC3 was already taken) must not
+            // count as a heading just because it carries an outline level (#10131 review).
+            let named_toc = doc.styles.get(&resolved.style)
+                .is_some_and(|st| st.name.trim().to_ascii_lowercase().starts_with("toc"));
+            if !style.starts_with("toc") && !named_toc && resolved.outline_level.is_some_and(|l| l < 9) {
                 found = true;
             }
         });

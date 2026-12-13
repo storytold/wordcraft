@@ -419,8 +419,12 @@ fn scan_para_styles(b: &mut wordcraft_doc::Block, used: &mut Vec<String>, has_nu
         // style on Reject All. Import its dependencies too, as for retained old numbering.
         push_style(used, p.props.fmt_change.as_ref().and_then(|c| c.old.style.as_deref()));
         push_style(used, p.mark.style.as_deref());
+        // #10131 review 6318723012: retained formatting revisions can restore an old character
+        // style on Reject All too. Import their definitions as well as the current ones.
+        push_style(used, p.mark.fmt_change.as_ref().and_then(|c| c.old.style.as_deref()));
         for r in &p.runs {
             push_style(used, r.props.style.as_deref());
+            push_style(used, r.props.fmt_change.as_ref().and_then(|c| c.old.style.as_deref()));
         }
         *has_numbers |= para_has_number(p);
     });
@@ -661,6 +665,10 @@ pub(super) fn merge_fragment(s: &mut Session, v: &Value) -> Result<Fragment, Cmd
     s.forget_carried();
     let mut fragment = pasted.into_fragment();
     merge_formatting_from(s, &mut fragment, &source_styles);
+    // #10131 review 6318723012: Merge Formatting adopts the destination's heading style, which
+    // would otherwise make a copied boundary flag look structural and split the destination.
+    // Merge is always an inline edit; only ordinary Paste may take the structural heading path.
+    fragment.includes_paragraph_boundary = false;
     Ok(fragment)
 }
 
@@ -938,6 +946,33 @@ mod numbering_tests {
     use super::*;
     use wordcraft_doc::{Pos, StoryRef};
 
+    /// #10131 review 6318723012: a retained character-style revision on the copied paragraph
+    /// mark must import its old style, or Reject All cannot restore the original formatting.
+    #[test]
+    fn style_scan_collects_the_old_style_of_a_retained_mark_revision() {
+        let mut source = Document::from_text("Heading\nnext");
+        source.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Insert, "Alice", ""));
+        Arc::make_mut(&mut source.styles).upsert(wordcraft_doc::Style {
+            id: "OldChar".into(), name: "OldChar".into(), kind: StyleKind::Character,
+            ..Default::default()
+        });
+        source.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("Heading2".into());
+        let mark = source.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        mark.mark.fmt_change = wordcraft_doc::props::PropChange::boxed(
+            0, CharProps { style: Some("OldChar".into()), ..Default::default() },
+        );
+        let frag = source.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+
+        let mut s = Session::new(Document::from_text("target"));
+        s.clipboard = Some(frag);
+        s.clipboard_styles = Some(source.styles.clone());
+        s.clipboard_numbering = Some(source.numbering.clone());
+        s.sel = Selection::caret(Pos::body(0, 3));
+        s.run("edit.pasteSpecial", &json!({"as": "formatted"})).unwrap();
+
+        assert!(s.doc.styles.get("OldChar").is_some(), "the retained old character style must be adopted");
+    }
+
     #[test]
     fn same_id_list_definitions_are_reserved_before_content_matching() {
         // #10131 review 4903013915: source A holds list A's old definition while the destination
@@ -1000,6 +1035,29 @@ mod numbering_tests {
             .map(|p| s.doc.para(StoryRef::Body, &p).and_then(|x| x.props.style.clone())).collect();
         assert!(styles.iter().any(|x| x.as_deref() == Some("MyHeading")), "the empty custom heading must be inserted: {styles:?}");
         assert!(s.doc.styles.get("MyHeading").is_some(), "Paste Special must adopt the missing style definition, not just its id");
+    }
+
+    /// #10131 review 6318723012: Merge Formatting adopts the destination's heading style, so a
+    /// copied boundary flag must not push it onto the structural heading path and split "left"
+    /// from "right".
+    #[test]
+    fn paste_merge_keeps_an_inline_edit_when_the_destination_is_a_heading() {
+        let src = Document::from_text("Body");
+        let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(0, 4));
+        assert!(frag.includes_paragraph_boundary);
+
+        let mut dest = Document::from_text("leftright");
+        dest.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("Heading2".into());
+        let mut s = Session::new(dest);
+        s.clipboard = Some(frag);
+        s.clipboard_styles = Some(src.styles.clone());
+        s.clipboard_numbering = Some(src.numbering.clone());
+        s.sel = Selection::caret(Pos::body(0, 4));
+        s.run("edit.pasteMerge", &json!({})).unwrap();
+
+        let text: Vec<String> = s.doc.para_paths(StoryRef::Body).into_iter()
+            .filter_map(|p| s.doc.para(StoryRef::Body, &p).map(|x| x.text.clone())).collect();
+        assert_eq!(text, ["leftBodyright"], "Merge Formatting must stay inline");
     }
 
     #[test]

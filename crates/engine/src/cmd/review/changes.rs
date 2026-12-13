@@ -397,7 +397,20 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
             }
             end.path = dest;
         } else if &end.path == path {
-            *offset = (*offset).min(prefix_len);
+            // #10131 review 6318723012: an inserted paragraph immediately before a table is
+            // removed rather than joined, so this path now names the table. Leaving the caret
+            // there makes final clamping jump to the start of the *previous* paragraph. Move it
+            // explicitly to that paragraph's end instead; a joined paragraph keeps prefix_len.
+            if s.doc.para(story, path).is_none()
+                && s.doc.block(story, path).is_some_and(|b| matches!(b, wordcraft_doc::Block::Table(_)))
+            {
+                let previous = path.with_last(path.last().saturating_sub(1));
+                let end_off = s.doc.para(story, &previous).map_or(0, Paragraph::len);
+                end.path = previous;
+                *offset = end_off;
+            } else {
+                *offset = (*offset).min(prefix_len);
+            }
         } else {
             continue;
         }
@@ -1104,7 +1117,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     // A caret in a paragraph whose own formatting changed (and no tracked text around it).
     let mut caret_props = None;
     let ranged = a != b;
-    let (a, b) = if a == b {
+    let (mut a, b) = if a == b {
         // The change at the caret: the run around it, else the paragraph mark right after it,
         // else the paragraph's formatting, else the table cell's.
         let found = s.doc.para_at(&a).and_then(|p| revision_span(p, a.off));
@@ -1146,6 +1159,17 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     }
     crate::cmd::moves::resolve(s, &moves, accept)?;
     resolve_styles_sel(s, whole_body, accept)?;
+    // #10131 review 6318723012: rejecting a caret inside an inserted paragraph immediately
+    // before a table removes that paragraph, leaving a table at its path. Put the caret on the
+    // previous paragraph's end instead of clamping it to that paragraph's start.
+    if s.doc.para(a.story, &a.path).is_none()
+        && s.doc.block(a.story, &a.path).is_some_and(|b| matches!(b, wordcraft_doc::Block::Table(_)))
+    {
+        let previous = a.path.with_last(a.path.last().saturating_sub(1));
+        if let Some(p) = s.doc.para(a.story, &previous) {
+            a = Pos { path: previous, off: p.len(), ..a };
+        }
+    }
     s.sel = Selection::caret(a);
     s.clamp_selection();
     if next { select_next_unresolved(s) } else { sel_result(s) }

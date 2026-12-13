@@ -478,22 +478,23 @@ pub(super) fn cover_page(s: &mut Session, v: &Value) -> CmdResult {
 /// and in one that starts with a space. A selection must be fit throughout (what Dropped and In
 /// margin need), unless a paragraph in it has a drop cap for None to take away.
 pub(super) fn drop_cap_off(s: &Session) -> Option<&'static str> {
-    let why = drop_cap_selection_off(s)?;
     // #10131 review finding 4901301203: `insert.dropCap` does not match the `format.`/`para.`
     // column-per-row dispatch prefixes, so a column selection is collapsed to its first segment
-    // before the handler runs. For a column, check only that dispatched paragraph — checking a
-    // later capped segment could enable a removal that clears only the first and misses the cap.
+    // before the handler runs. Check that dispatched paragraph for both the eligibility reason
+    // and any existing cap; a zero-offset endpoint in a later column segment must not disable a
+    // drop cap the command will apply to the first segment (#10131 review 6318723012).
     // An ordinary range selection is edited in full, so keep checking every selected paragraph.
     // Use `column_segments()` rather than `column.is_some()`: `select.range` can change `s.sel`
     // without clearing a stale `s.column`, and `column_segments()` rejects that stale block, so
     // an ordinary range is correctly treated as a range (#10131 review finding 4902316890).
     let positions = crate::cmd::selected_positions(s);
-    let mut targets: Box<dyn Iterator<Item = _>> = if s.column_segments().is_some() {
-        Box::new(positions.into_iter().take(1))
+    let targets: Vec<_> = if s.column_segments().is_some() {
+        positions.into_iter().take(1).collect()
     } else {
-        Box::new(positions.into_iter())
+        positions
     };
-    let has_cap = targets.any(|at| s.doc.para(at.story, &at.path).is_some_and(|p| p.props.drop_cap.is_some()));
+    let why = drop_cap_positions_off(s, &targets)?;
+    let has_cap = targets.iter().any(|at| s.doc.para(at.story, &at.path).is_some_and(|p| p.props.drop_cap.is_some()));
     (!has_cap).then_some(why)
 }
 
@@ -505,9 +506,9 @@ fn drop_cap_first_letter(first: Option<char>) -> Option<&'static str> {
     }
 }
 
-/// The same check for every selected paragraph, as the command formats them all.
-fn drop_cap_selection_off(s: &Session) -> Option<&'static str> {
-    for at in crate::cmd::selected_positions(s) {
+/// The same check for the paragraphs a command will actually format.
+fn drop_cap_positions_off(s: &Session, positions: &[wordcraft_doc::Pos]) -> Option<&'static str> {
+    for at in positions {
         if at.path.cell().is_some() {
             return Some("drop caps can't go in a table");
         }
@@ -517,6 +518,11 @@ fn drop_cap_selection_off(s: &Session) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// The same check for every selected paragraph, as the command formats them all.
+fn drop_cap_selection_off(s: &Session) -> Option<&'static str> {
+    drop_cap_positions_off(s, &crate::cmd::selected_positions(s))
 }
 
 /// Insert › Drop Cap and Drop Cap Options: none, or the letter dropped into the text or hung in
@@ -735,6 +741,28 @@ mod date_time_locale_tests {
         assert_eq!(s.column_segments().map(|s| s.len()), Some(2), "the fixture must be a live two-segment column");
         // The command dispatches to the first (uncapped) paragraph; removal is not available.
         assert!(super::drop_cap_off(&s).is_some(), "a cap only on a later column segment must not enable removal");
+    }
+
+    /// #10131 review 6318723012: a column whose last segment ends at offset zero of an empty
+    /// paragraph must still allow a drop cap on the first segment the command will edit.
+    #[test]
+    fn drop_cap_availability_checks_only_the_dispatched_first_column_segment() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("document.setText", &json!({"text": "Eligible\n"})).unwrap();
+        let segs = vec![
+            (wordcraft_doc::Pos::body(0, 0), wordcraft_doc::Pos::body(0, 8)),
+            (wordcraft_doc::Pos::body(1, 0), wordcraft_doc::Pos::body(1, 0)),
+        ];
+        s.sel = Selection { anchor: segs[0].0.clone(), focus: segs[1].1.clone() };
+        s.column = Some(crate::doc_state::ColumnBlock {
+            sel: s.sel.clone(),
+            anchor_x: 0.0,
+            focus_x: 100.0,
+            segments: segs,
+            cells: None,
+        });
+        assert_eq!(s.column_segments().map(|s| s.len()), Some(2), "the fixture must be a live two-segment column");
+        assert!(super::drop_cap_off(&s).is_none(), "the empty later endpoint must not disable the first segment's drop cap");
     }
 
     /// #10131 review finding 4902316890: a stale `s.column` must not shrink an ordinary range

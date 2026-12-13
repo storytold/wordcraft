@@ -251,6 +251,7 @@ pub(super) fn line_spacing(s: &mut Session, v: &Value) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use crate::{ColumnBlock, Selection};
     use wordcraft_doc::{PartKind, Paragraph, Pos, StoryRef, para_block};
     use wordcraft_doc::numbering::ListKind;
@@ -294,6 +295,22 @@ mod tests {
         assert_eq!(s.doc.para(header, &wordcraft_doc::Path::top(0)).unwrap().props.align, Some(Align::Center));
         assert_eq!(s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.align, Some(Align::Center),
             "the body paragraph must be updated with its own story, not the focus story twice");
+    }
+
+    #[test]
+    fn define_bullet_configures_each_selected_storys_own_level() {
+        let (mut s, header) = two_story_column();
+        let num = Arc::make_mut(&mut s.doc.numbering).add_list(ListKind::Numbered);
+        for (story, level) in [(StoryRef::Body, 0), (header, 1)] {
+            s.doc.para_mut(story, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = Some(NumRef { num, level });
+        }
+        crate::cmd::lists::define_bullet(&mut s, &json!({"char": "★"})).unwrap();
+        let header_num = s.doc.para(header, &wordcraft_doc::Path::top(0)).unwrap().props.numbering.unwrap().num;
+        let body_num = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering.unwrap().num;
+        assert_eq!(body_num, header_num, "one new list covers both stories");
+        let levels = crate::cmd::lists::levels_of(&s, body_num).unwrap();
+        assert_eq!(levels[0].text, "★", "the body's level 0 was configured");
+        assert_eq!(levels[1].text, "★", "the header's level 1 was configured, not its default");
     }
 
     #[test]

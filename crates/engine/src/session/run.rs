@@ -91,11 +91,23 @@ impl Session {
         let document_before = self.document_id;
         let waiting_before = (self.pending.clone(), self.pending_at.clone());
         let sel_before = self.sel.clone();
+        let review_target_before = self.review_target.clone();
         let result = self.run_command(id, params);
+        // #10131 review 6318723012: a self-targeted Move that reports zero moved blocks leaves
+        // the document and selection where they were, so the navigated change must survive. The
+        // dispatcher clears it before the handler runs, and a column dispatch may also restore
+        // the selection; restore the target here for that one no-op outcome. A real move still
+        // invalidates it below, as any other selection-changing edit does.
+        let no_op_move = id == "nav.move"
+            && result.as_ref().is_ok_and(|v| v.get("moved").and_then(Value::as_u64) == Some(0));
+        if no_op_move {
+            self.review_target = review_target_before;
+        }
         // A command that moves the selection (a caret or select command, Next Comment, Find…)
         // ends the change Next / Previous Change selected, unless it is that navigation or the
         // Accept or Reject that follows it, which set or end it themselves.
-        if self.sel != sel_before
+        if !no_op_move
+            && self.sel != sel_before
             && !matches!(
                 id,
                 "review.nextChange" | "review.previousChange" | "review.accept" | "review.reject" | "review.acceptAndNext" | "review.rejectAndNext"
