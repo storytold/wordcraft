@@ -2373,16 +2373,42 @@ fn extract_content_type_entry(e: &BytesStart) -> Option<PendingContentType> {
 
 /// Validate and normalize a manifest entry key (`PartName` for `Override`, `Extension` for `Default`).
 ///
-/// Extensions must be non-empty ASCII tokens in `[A-Za-z0-9_+-]` (a strict subset of OPC
-/// `ST_Extension`, excluding `;`, `.`, `/` and whitespace).
+/// Extensions must match the full ECMA-376 Part 2 `ST_Extension` grammar
+/// `([!$&'\(\)\*\+,:=]|(%[0-9a-fA-F][0-9a-fA-F])|[:@]|[a-zA-Z0-9\-_~])+`:
+/// a non-empty sequence of those literal characters or complete `%HH` percent-encodings
+/// (so `;`, `.`, `/`, whitespace and a bare or truncated `%` are all rejected).
 fn normalize_manifest_key(is_override: bool, raw: &str) -> Option<String> {
     if is_override {
         let trimmed = raw.trim_start_matches('/');
         (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
     } else {
-        let valid = !raw.is_empty() && raw.as_bytes().iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+'));
-        valid.then(|| raw.to_ascii_lowercase())
+        valid_extension(raw).then(|| raw.to_ascii_lowercase())
     }
+}
+
+/// Whether `raw` matches ECMA-376 Part 2 `ST_Extension` (see `normalize_manifest_key`).
+fn valid_extension(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if bytes.len() - i < 3 || !bytes[i + 1].is_ascii_hexdigit() || !bytes[i + 2].is_ascii_hexdigit() {
+                return false;
+            }
+            i += 3;
+        } else if b.is_ascii_alphanumeric()
+            || matches!(b, b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b':' | b'=' | b'@' | b'-' | b'_' | b'~')
+        {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether a validated `type/subtype` essence denotes XML (`+xml` suffix, `text/xml`, or
@@ -2406,7 +2432,7 @@ fn normalize_content_type(raw: &str) -> Option<ContentTypeEntry> {
     }
     let is_xml = is_xml_media_type(ty, subtype);
     let value = if let Some(params) = params_raw {
-        if !valid_media_params(params.as_bytes()) {
+        if !valid_media_params(params) {
             return None;
         }
         let mut out = String::with_capacity(raw.len());
@@ -2429,55 +2455,68 @@ fn is_media_token(s: &str) -> bool {
     !s.is_empty() && s.as_bytes().iter().all(|&b| is_media_token_byte(b))
 }
 
-fn skip_ascii_ws(bytes: &[u8]) -> &[u8] {
-    let start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(bytes.len());
-    &bytes[start..]
-}
-
 /// Validate one or more `; name=value` parameter segments starting at the leading `;`.
-fn valid_media_params(mut bytes: &[u8]) -> bool {
-    while !bytes.is_empty() {
-        let Some((&b';', tail)) = skip_ascii_ws(bytes).split_first() else {
+fn valid_media_params(mut rest: &str) -> bool {
+    while !rest.is_empty() {
+        let tail = skip_ascii_ws_str(rest);
+        let Some(tail) = tail.strip_prefix(';') else {
             return false;
         };
-        let tail = skip_ascii_ws(tail);
-        let name_len = tail.iter().take_while(|&&b| is_media_token_byte(b)).count();
+        let tail = skip_ascii_ws_str(tail);
+        let name_len = tail.as_bytes().iter().take_while(|&&b| is_media_token_byte(b)).count();
         if name_len == 0 {
             return false;
         }
-        let Some((&b'=', val_start)) = tail[name_len..].split_first() else {
+        let Some(val_start) = tail[name_len..].strip_prefix('=') else {
             return false;
         };
         let Some(after_val) = consume_param_value(val_start) else {
             return false;
         };
-        bytes = after_val;
+        rest = after_val;
     }
     true
 }
 
-/// Consume a parameter value (either an HTTP token or a double-quoted string with ASCII escapes).
-fn consume_param_value(bytes: &[u8]) -> Option<&[u8]> {
-    if let Some(mut rest) = bytes.strip_prefix(b"\"") {
-        while let Some((&b, next)) = rest.split_first() {
-            match b {
-                b'"' => return Some(next),
-                b'\\' => {
-                    let (&escaped, after) = next.split_first()?;
+fn skip_ascii_ws_str(s: &str) -> &str {
+    s.trim_start_matches(|c: char| c.is_ascii_whitespace())
+}
+
+/// Consume a parameter value (either an HTTP token or a double-quoted string whose
+/// characters follow the ECMA-376 Part 2 `ST_ContentType` quoted-string repertoire:
+/// Basic Latin and Latin-1 Supplement characters other than Cc controls and the
+/// quote itself, whitespace, and backslash escapes of any Basic Latin character).
+fn consume_param_value(rest: &str) -> Option<&str> {
+    if let Some(mut inner) = rest.strip_prefix('"') {
+        loop {
+            let c = inner.chars().next()?;
+            let after = &inner[c.len_utf8()..];
+            match c {
+                '"' => return Some(after),
+                '\\' => {
+                    let escaped = after.chars().next()?;
                     if !escaped.is_ascii() {
                         return None;
                     }
-                    rest = after;
+                    inner = &after[escaped.len_utf8()..];
                 }
-                b' ' | b'\t' | 0x21..=0x7E => rest = next,
+                ' ' | '\t' | '\n' | '\r' => inner = after,
+                _ if valid_quoted_char(c) => inner = after,
                 _ => return None,
             }
         }
-        None
     } else {
-        let len = bytes.iter().take_while(|&&b| is_media_token_byte(b)).count();
-        (len > 0).then(|| &bytes[len..])
+        let len = rest.as_bytes().iter().take_while(|&&b| is_media_token_byte(b)).count();
+        (len > 0).then(|| &rest[len..])
     }
+}
+
+/// Whether `c` may appear unescaped inside an `ST_ContentType` quoted parameter value:
+/// a Basic Latin or Latin-1 Supplement character that is neither a Cc control nor `"`.
+/// (Whitespace reaches this check only as space; tab/newline/CR are handled by the
+/// caller's whitespace arm, per the schema's separate `(\s+)` alternative.)
+fn valid_quoted_char(c: char) -> bool {
+    !c.is_control() && c != '"' && (c as u32) <= 0xFF
 }
 
 /// Parse a `.rels` part. Returns `(relationships, capped, complete, inventory_complete)` where `capped` is set when the budget
@@ -2610,5 +2649,78 @@ mod tests {
         assert!(ct.of_is_xml("word/overridden.png"));
         assert!(!ct.of_is_xml("word/c1.chart"));
         assert!(!ct.of_is_xml("word/note.txt"));
+    }
+
+    /// #8182 CR 6319079053 item 1: `Default` extensions must be accepted over the full
+    /// ECMA-376 Part 2 `ST_Extension` grammar, not the `[A-Za-z0-9_+-]` subset: `foo~`
+    /// types `word/data.foo~`, as do the other literal characters and complete `%HH`
+    /// encodings. Malformed extensions (`;`, `.`, `/`, whitespace, bare/truncated `%`)
+    /// still drop only their own declaration.
+    #[test]
+    fn content_types_accept_full_st_extension_grammar() {
+        let manifest = r#"<?xml version="1.0"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="foo~" ContentType="application/octet-stream"/>
+  <Default Extension="a!b" ContentType="text/plain"/>
+  <Default Extension="x@y" ContentType="text/plain"/>
+  <Default Extension="a:b" ContentType="text/plain"/>
+  <Default Extension="a%20B" ContentType="text/plain"/>
+  <Default Extension="UP~" ContentType="text/plain"/>
+  <Default Extension="chart;bad" ContentType="text/plain"/>
+  <Default Extension="a%2" ContentType="text/plain"/>
+  <Default Extension="a%zz" ContentType="text/plain"/>
+  <Default Extension="a b" ContentType="text/plain"/>
+  <Default Extension="a.b" ContentType="text/plain"/>
+</Types>"#;
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(1024, 32);
+        assert!(!parse_content_types(manifest, &mut ct, 64, &mut guard));
+        assert!(!ct.incomplete);
+
+        assert_eq!(ct.of("word/data.foo~"), Some("application/octet-stream"));
+        assert_eq!(ct.of("word/data.a!b"), Some("text/plain"));
+        assert_eq!(ct.of("word/data.x@y"), Some("text/plain"));
+        assert_eq!(ct.of("word/data.a:b"), Some("text/plain"));
+        assert_eq!(ct.of("word/data.a%20b"), Some("text/plain"));
+        assert_eq!(ct.of("word/data.up~"), Some("text/plain"));
+
+        // Malformed extensions confer no type.
+        assert_eq!(ct.of("word/data.chart;bad"), None);
+        assert_eq!(ct.of("word/data.a%2"), None);
+        assert_eq!(ct.of("word/data.a%zz"), None);
+        assert_eq!(ct.of("word/data.a b"), None);
+    }
+
+    /// #8182 CR 6319079053 item 2: quoted parameter values accept the ECMA-376 Part 2
+    /// `ST_ContentType` quoted-string repertoire (Basic Latin + Latin-1 Supplement minus
+    /// Cc controls and the quote), so `note="café"` is preserved verbatim and the entry
+    /// still types its part. Characters above U+00FF, unescaped Cc controls, and
+    /// non-ASCII characters in unquoted token values still invalidate the entry.
+    #[test]
+    fn content_types_preserve_latin1_quoted_params() {
+        let manifest = r#"<?xml version="1.0"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Override PartName="/word/doc.xml" ContentType='application/xml; note="café"'/>
+  <Default Extension="bin" ContentType='application/octet-stream; note="café"'/>
+  <Default Extension="esc" ContentType='application/octet-stream; note="a\"b"'/>
+  <Default Extension="euro" ContentType='application/octet-stream; note="caf€"'/>
+  <Default Extension="tok" ContentType="application/octet-stream; note=café"/>
+</Types>"#;
+        let nel_manifest =
+            manifest.replace("</Types>", "  <Default Extension=\"nel\" ContentType='application/octet-stream; note=\"a\u{85}b\"'/>\n</Types>");
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(1024, 32);
+        assert!(!parse_content_types(&nel_manifest, &mut ct, 64, &mut guard));
+        assert!(!ct.incomplete);
+
+        assert_eq!(ct.of("word/doc.xml"), Some(r#"application/xml; note="café""#));
+        assert!(ct.of_is_xml("word/doc.xml"));
+        assert_eq!(ct.of("word/data.bin"), Some(r#"application/octet-stream; note="café""#));
+        assert_eq!(ct.of("word/data.esc"), Some(r#"application/octet-stream; note="a\"b""#));
+
+        // Out-of-repertoire quoted characters and non-ASCII token values confer no type.
+        assert_eq!(ct.of("word/data.euro"), None);
+        assert_eq!(ct.of("word/data.nel"), None);
+        assert_eq!(ct.of("word/data.tok"), None);
     }
 }
