@@ -3499,6 +3499,15 @@ const PROVENANCE: &[ProvenanceEntry] = &[
         },
     },
     ProvenanceEntry {
+        rule: "CHART-EXTERNAL-DATA",
+        variant: "default",
+        basis: Basis::Measured {
+            probes: &["30-chart-external-win", "fn-e3-chart-external-ac-win", "fn-e5-chart-external-ms2011-win", "fn-e2-chart-external-web"],
+            isolation: Isolation::OneFactor,
+            spec: None,
+        },
+    },
+    ProvenanceEntry {
         rule: "CONTENTPART-TYPE",
         variant: "default",
         basis: pending_attestation(&[], Isolation::OneFactor, Some("MS-OI29500 Part 1 §17.3.3.2(a)")),
