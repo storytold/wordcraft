@@ -2690,6 +2690,27 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_is_refused_after_a_column_moved_the_repaired_cell() {
+        let mut doc = table_only(3, 1);
+        {
+            let table = doc.table_mut(StoryRef::Body, &Path::top(0)).expect("the table");
+            table.rows[0].cells[0].props.vmerge = wordcraft_doc::props::VMerge::Restart;
+            table.rows[1].cells[0].props.vmerge = wordcraft_doc::props::VMerge::Continue;
+            table.rows[2].cells[0].props.vmerge = wordcraft_doc::props::VMerge::Continue;
+        }
+        let mut ids = IdMap::bind(&doc, 1);
+        let table = ids.id_at(0).expect("the table id");
+        let effect = apply(&mut doc, &mut ids, &Edit::RemoveRow { table, index: 0 }).expect("the row goes");
+        // A peer inserts a column: the repaired cell keeps its id and flag but moves to grid
+        // column 1, so the saved one-cell row no longer supplies a merge cell there.
+        let minted = ids.allocate_many(4).expect("two rows gain a cell and a paragraph");
+        apply(&mut doc, &mut ids, &Edit::InsertColumn { table, index: 0, ids: minted }).expect("the column lands");
+        let before = doc.table(StoryRef::Body, &Path::top(0)).expect("the table").clone();
+        assert_eq!(apply(&mut doc, &mut ids, &effect.inverse), Err(EditError::Unsupported), "the columns do not line up");
+        assert_eq!(doc.table(StoryRef::Body, &Path::top(0)), Some(&before), "nothing changed");
+    }
+
+    #[test]
     fn a_column_cannot_be_inserted_into_an_empty_grid() {
         let mut doc = table_only(1, 1);
         doc.table_mut(StoryRef::Body, &Path::top(0)).expect("the table").grid.clear();
@@ -2819,6 +2840,34 @@ mod tests {
         validate_markers(&doc, &ids, &across).expect("removal still accepts an imported pair split across stories");
         let within = vec![CommentAnchor { block: note, at: 1, end: false }, CommentAnchor { block: note, at: 3, end: true }];
         validate_creation_markers(&doc, &ids, &within).expect("a range inside one story still validates");
+    }
+
+    #[test]
+    fn a_thread_whose_end_marker_sits_in_a_reply_story_is_removed_whole() {
+        let mut doc = document(&["hello"]);
+        let root_part = doc.add_part(PartKind::Comment, vec![std::sync::Arc::new(Block::Para(Paragraph::with_text("why?", CharProps::default())))]);
+        let reply_part = doc.add_part(PartKind::Comment, vec![std::sync::Arc::new(Block::Para(Paragraph::with_text("yes", CharProps::default())))]);
+        doc.comments.insert(0, Comment { part: root_part, author: "alice".into(), date: "2026-12-13T00:00:00Z".into(), ..Comment::default() });
+        doc.comments.insert(
+            1,
+            Comment { part: reply_part, parent: Some(0), author: "bob".into(), date: "2026-12-13T00:01:00Z".into(), ..Comment::default() },
+        );
+        doc.para_mut(StoryRef::Body, &Path::top(0))
+            .expect("the body paragraph")
+            .insert_object(5, InlineObject::CommentStart { id: 0 }, &CharProps::default())
+            .expect("the start lands");
+        doc.para_mut(StoryRef::Part(reply_part), &Path::top(0))
+            .expect("the reply paragraph")
+            .insert_object(1, InlineObject::CommentEnd { id: 0 }, &CharProps::default())
+            .expect("the end lands in the reply story");
+        let ids = IdMap::bind(&doc, 1);
+        let body = ids.id_at(0).expect("the body paragraph id");
+        let reply = ids.id_for_story(StoryRef::Part(reply_part), &[0]).expect("the reply paragraph id");
+        let anchors = vec![CommentAnchor { block: body, at: 5, end: false }, CommentAnchor { block: reply, at: 1, end: true }];
+        let mut ids = ids;
+        apply(&mut doc, &mut ids, &Edit::RemoveCommentThread { id: 0, anchors }).expect("the imported thread is removed whole");
+        assert!(doc.comments.is_empty(), "both entries went");
+        assert!(doc.parts.is_empty(), "both comment stories went");
     }
 
     #[test]
