@@ -8573,7 +8573,7 @@ fn alternate_content_coverage_note_names_skipping_checks() {
     );
     let report = validate(&doc);
     assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.findings);
-    let expected = "word/document.xml contains mc:AlternateContent; its branch contents were skipped by the reference, content-part and structure/pairing checks";
+    let expected = "word/document.xml contains mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
     assert!(
         report.coverage_notes.iter().any(|note| note == expected),
         "expected scoped AlternateContent coverage note, got: {:?}",
@@ -8588,7 +8588,7 @@ fn alternate_content_coverage_note_names_skipping_checks() {
 
 #[test]
 fn dml_coordinate_fallback_finding_and_alternate_content_note_agree() {
-    let expected_note = "word/document.xml contains mc:AlternateContent; its branch contents were skipped by the reference, content-part and structure/pairing checks";
+    let expected_note = "word/document.xml contains mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
 
     // Leading mc:Fallback carrying fractional DML geometry produces DML-COORDINATE Error findings
     // from the branch contents alongside the scoped coverage note.
@@ -8618,4 +8618,63 @@ fn dml_coordinate_fallback_finding_and_alternate_content_note_agree() {
     assert!(fixture_dml.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::Observed), "{fixture_dml:?}");
     assert!(fixture_report.coverage_notes.iter().any(|note| note == expected_note), "{:?}", fixture_report.coverage_notes);
     assert!(!fixture_report.coverage_notes.iter().any(|note| note.contains("its contents were skipped")), "{:?}", fixture_report.coverage_notes);
+}
+
+#[test]
+fn entity_mc_namespace_style_num_id_and_alternate_content_note_coexist() {
+    let build_doc = |mc_binding: &str| {
+        let mut d = Doc::minimal();
+        d.set("[Content_Types].xml", content_types_xml(&[], &[("/word/numbering.xml", CT_NUMBERING), ("/word/styles.xml", CT_STYLES)]));
+        d.set(
+            "word/numbering.xml",
+            format!(
+                r#"<?xml version="1.0"?><w:numbering xmlns:w="{W_NS}"><w:abstractNum w:abstractNumId="0"/><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+            ),
+        );
+        d.set(
+            "word/styles.xml",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE w:styles [<!ENTITY mcns "{MC_NS}">]><w:styles xmlns:w="{W_NS}" xmlns:mc="{mc_binding}"><w:style w:type="paragraph" w:styleId="List"><w:pPr><mc:AlternateContent><mc:Choice Requires="w"><w:numPr><w:numId w:val="99"/></w:numPr></mc:Choice></mc:AlternateContent><w:numPr><w:numId w:val="98"/></w:numPr></w:pPr></w:style></w:styles>"#
+            ),
+        );
+        d.set_doc_rels(concat!(
+            r#"<Relationship Id="rN" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>"#,
+            r#"<Relationship Id="rS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
+        ));
+        d
+    };
+
+    // Entity-valued xmlns:mc="&mcns;" is unresolved for the auxiliary styles parser, so
+    // NUM-DANGLING reports both the post-block reference (98) and the branch-only reference (99).
+    let entity_report = validate(&build_doc("&mcns;"));
+    let entity_num: Vec<&Finding> =
+        entity_report.findings.iter().filter(|f| f.rule == "NUM-DANGLING" && f.part.as_deref() == Some("word/styles.xml")).collect();
+    assert_eq!(entity_num.len(), 2, "auxiliary styles parser reports both 98 and branch-only 99: {:?}", entity_report.findings);
+    assert!(entity_num.iter().any(|f| f.message.contains("98")), "{entity_num:?}");
+    assert!(entity_num.iter().any(|f| f.message.contains("99")), "{entity_num:?}");
+
+    // Control with the literal MC URI binding: auxiliary styles parser suppresses the resolved
+    // mc:AlternateContent branch, so NUM-DANGLING reports only 98.
+    let literal_report = validate(&build_doc(MC_NS));
+    let literal_num: Vec<&Finding> =
+        literal_report.findings.iter().filter(|f| f.rule == "NUM-DANGLING" && f.part.as_deref() == Some("word/styles.xml")).collect();
+    assert_eq!(literal_num.len(), 1, "literal MC URI binding suppresses branch-only 99: {:?}", literal_report.findings);
+    assert!(literal_num[0].message.contains("98"), "{}", literal_num[0].message);
+    assert!(!literal_num.iter().any(|f| f.message.contains("99")), "{literal_num:?}");
+
+    // The main-scan-scoped coverage note coexists with the auxiliary NUM-DANGLING finding without
+    // contradicting it.
+    let expected_note = "word/styles.xml contains mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
+    assert!(
+        entity_report.coverage_notes.iter().any(|note| note == expected_note),
+        "entity binding expected main-scan-scoped note, got: {:?}",
+        entity_report.coverage_notes
+    );
+    assert!(
+        literal_report.coverage_notes.iter().any(|note| note == expected_note),
+        "literal binding expected main-scan-scoped note, got: {:?}",
+        literal_report.coverage_notes
+    );
+    assert!(!entity_report.coverage_notes.iter().any(|note| note.contains("its contents were skipped")), "{:?}", entity_report.coverage_notes);
+    assert!(!literal_report.coverage_notes.iter().any(|note| note.contains("its contents were skipped")), "{:?}", literal_report.coverage_notes);
 }
