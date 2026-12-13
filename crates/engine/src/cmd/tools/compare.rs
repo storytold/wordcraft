@@ -317,7 +317,19 @@ fn diff_notes(
     }
     for &orig_id in &notes.deleted {
         if let Some(part) = ctx.doc.parts.get_mut(&orig_id) {
-            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(ctx.del), &|_| {}))).collect();
+            part.blocks = part
+                .blocks
+                .iter()
+                .map(|b| {
+                    Arc::new(mark_block(
+                        b,
+                        &|c| {
+                            c.del.get_or_insert(ctx.del);
+                        },
+                        &|_| {},
+                    ))
+                })
+                .collect();
         }
     }
 }
@@ -472,7 +484,10 @@ fn diff_blocks(ctx: &mut CompareCtx<'_>, old: &[Arc<Block>], new: &[Arc<Block>],
                         k += 1;
                         continue;
                     }
-                    let mut p = strip_para_revs(pb, 0);
+                    let (mut p, has_rev_del) = carry_revised_deletions(pb, ctx.del);
+                    if has_rev_del {
+                        *ctx.changes += 1;
+                    }
                     if pa.text == pb.text {
                         restore_orig_para_fmt_changes(pa, &mut p, ctx.orig_revs);
                         if ctx.opts.formatting {
@@ -1929,13 +1944,30 @@ fn diff_tables(ctx: &mut CompareCtx<'_>, out: &mut Vec<Arc<Block>>, a: &Arc<Bloc
         if depth < wordcraft_doc::table::MAX_TABLE_DEPTH
             && same_table_cells_for_media(ta, tb, ctx)
             && ta.rows.len() <= MAX_ROWS
-            && let Some(tbl) = table_diff(ctx, ta, tb, depth, true)
+            && let Some(tbl) = table_diff(ctx, ta, tb, depth, true, true)
         {
             out.push(Arc::new(Block::Table(tbl)));
-        } else {
+            return;
+        }
+        if ctx.opts.key(&block_text(a, depth)) == ctx.opts.key(&block_text(b, depth)) {
             out.push(clean_block(a, ctx.orig_revs));
             *ctx.table_fallbacks = ctx.table_fallbacks.saturating_add(1);
+            return;
         }
+        if depth >= PARA_WALK_DEPTH {
+            out.push(clean_revised_block(b));
+            *ctx.table_fallbacks = ctx.table_fallbacks.saturating_add(1);
+            return;
+        }
+        out.push(Arc::new(mark_block(
+            a,
+            &|c| {
+                c.del.get_or_insert(ctx.del);
+            },
+            &|_| {},
+        )));
+        out.push(Arc::new(mark_inserted_block(b, ctx.ins)));
+        *ctx.changes += 1;
         return;
     }
     if depth >= PARA_WALK_DEPTH {
@@ -1946,7 +1978,7 @@ fn diff_tables(ctx: &mut CompareCtx<'_>, out: &mut Vec<Arc<Block>>, a: &Arc<Bloc
     if same_grid(&ta.grid, &tb.grid)
         && ta.rows.len() == tb.rows.len()
         && tb.rows.len() <= MAX_ROWS
-        && let Some(tbl) = table_diff(ctx, ta, tb, depth, false)
+        && let Some(tbl) = table_diff(ctx, ta, tb, depth, ctx.opts.formatting && !ctx.plain_revised, false)
     {
         out.push(Arc::new(Block::Table(tbl)));
         return;
@@ -1967,9 +1999,22 @@ fn diff_tables(ctx: &mut CompareCtx<'_>, out: &mut Vec<Arc<Block>>, a: &Arc<Bloc
             .zip(&tb.rows)
             .all(|(ra, rb)| ra.cells.len() == rb.cells.len() && ra.cells.iter().zip(&rb.cells).all(|(ca, cb)| ca.blocks == cb.blocks));
     if cells_identical {
-        // Layout-only change (grid/span) with identical cell contents and media: keep revised
-        // table as a single table with 0 changes, matching `main`.
-        out.push(clean_revised_block(b));
+        // Layout-only change (grid/span) with identical cell contents and media: keep the revised
+        // grid and properties, and put the original's cleaned cell blocks back so pending marks
+        // survive.
+        let mut tbl = match strip_block_revs(b, 0, 0) {
+            Block::Table(t) => t,
+            other => {
+                out.push(Arc::new(other));
+                return;
+            }
+        };
+        for (ra, rb) in ta.rows.iter().zip(&mut tbl.rows) {
+            for (ca, cb) in ra.cells.iter().zip(&mut rb.cells) {
+                cb.blocks = ca.blocks.iter().map(|blk| clean_block(blk, ctx.orig_revs)).collect();
+            }
+        }
+        out.push(Arc::new(Block::Table(tbl)));
         return;
     }
     out.push(Arc::new(mark_block(
@@ -2031,6 +2076,32 @@ fn para_has_foreign_revs(p: &Paragraph, orig_revs: u32) -> bool {
                 || run.props.del.is_some_and(|r| r >= orig_revs)
                 || run.props.fmt_change.as_ref().is_some_and(|c| c.rev >= orig_revs)
         })
+}
+
+/// Strips foreign revision indices from `pb` while carrying any tracked deletions from `pb`
+/// forward stamped with `del`. Returns `(paragraph, carried_any_deletion)`.
+fn carry_revised_deletions(pb: &Paragraph, del: u32) -> (Paragraph, bool) {
+    let mut p = pb.clone();
+    p.props.fmt_change = None;
+    p.props.num_change = None;
+    p.mark.ins = None;
+    p.mark.del = None;
+    p.mark.fmt_change = None;
+    let mut has_del = false;
+    for r in &mut p.runs {
+        r.props.ins = None;
+        if r.props.del.is_some() {
+            r.props.del = Some(del);
+            has_del = true;
+        }
+        r.props.fmt_change = None;
+    }
+    if let Some(sec) = p.section.as_deref_mut() {
+        sec.fmt_change = None;
+    }
+    p.normalize();
+    p.touch();
+    (p, has_del)
 }
 
 /// A copy of `pb` with foreign or out-of-bounds revision indices (index >= `orig_revs`) cleared
@@ -2287,7 +2358,7 @@ fn clean_revised_block(b: &Arc<Block>) -> Arc<Block> {
 /// the table whole rather than emitting row marks that a `.docx` save would drop. Likewise, when
 /// table, row or cell properties differ (unless `formatting` is off and no text/structural edit
 /// occurred), returns `None` so Reject All can still restore the original properties.
-fn table_diff(ctx: &mut CompareCtx<'_>, ta: &Table, tb: &Table, depth: usize, track_container_fmt: bool) -> Option<Table> {
+fn table_diff(ctx: &mut CompareCtx<'_>, ta: &Table, tb: &Table, depth: usize, track_container_fmt: bool, allow_width_diff: bool) -> Option<Table> {
     if ta.controls != tb.controls {
         return None;
     }
@@ -2338,7 +2409,7 @@ fn table_diff(ctx: &mut CompareCtx<'_>, ta: &Table, tb: &Table, depth: usize, tr
     while let Some(&op) = ops.get(k) {
         if op == Op::Same {
             let (ra, rb) = (ta.rows.get(i)?, tb.rows.get(j)?);
-            if !track_container_fmt && !same_shape(ra, rb) {
+            if !allow_width_diff && !same_shape(ra, rb) {
                 return None;
             }
             pairs.push((ra, rb));
@@ -2357,7 +2428,7 @@ fn table_diff(ctx: &mut CompareCtx<'_>, ta: &Table, tb: &Table, depth: usize, tr
             }
             for x in 0..dels {
                 let (ra, rb) = (ta.rows.get(i + x)?, tb.rows.get(j + x)?);
-                if !track_container_fmt && !same_shape(ra, rb) {
+                if !allow_width_diff && !same_shape(ra, rb) {
                     return None;
                 }
                 pairs.push((ra, rb));
@@ -2608,10 +2679,32 @@ fn block_text(b: &Block, depth: usize) -> String {
     }
 }
 
-/// Returns a copy of `b` (from the revised document) stripped of foreign revision indices and
-/// marked inserted with `ins`.
+/// Returns a copy of `b` (from the revised document) with tracked-deleted runs removed, foreign
+/// revision indices stripped, and remaining content marked inserted with `ins`.
 fn mark_inserted_block(b: &Block, ins: u32) -> Block {
-    let clean = strip_block_revs(b, 0, 0);
+    let mut without_deleted = b.clone();
+    let mut todo = vec![&mut without_deleted];
+    while let Some(blk) = todo.pop() {
+        match blk {
+            Block::Para(p) => {
+                let del_ranges: Vec<(usize, usize)> =
+                    p.run_ranges().filter(|(_, props)| props.del.is_some()).map(|(rng, _)| (rng.start, rng.end)).collect();
+                for (start, end) in del_ranges.into_iter().rev() {
+                    let _ = p.delete(start, end);
+                }
+            }
+            Block::Table(t) => {
+                for r in &mut t.rows {
+                    for c in &mut r.cells {
+                        for child in &mut c.blocks {
+                            todo.push(Arc::make_mut(child));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let clean = strip_block_revs(&without_deleted, 0, 0);
     mark_block(&clean, &|c| c.ins = Some(ins), &|_| {})
 }
 
@@ -2630,7 +2723,7 @@ fn mark_inserted_block(b: &Block, ins: u32) -> Block {
 /// compare's insertion on its mark: a `del` the revised document's mark already carried (a pending
 /// deletion by another author) must not survive next to the compare's `ins` — on accept the
 /// deletion branch would resolve the inserted paragraph away (#6899). Run-level revisions of the
-/// source block are left alone.
+/// source block are left alone by `mark_block` itself (`mark_inserted_block` strips them first).
 fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps), mark: &dyn Fn(&mut CharProps)) -> Block {
     let mut out = b.clone();
     let mut todo = vec![&mut out];

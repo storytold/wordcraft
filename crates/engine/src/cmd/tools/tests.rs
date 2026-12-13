@@ -3779,13 +3779,13 @@ fn compare_table_falls_back_to_whole_replacement_when_rows_or_grid_differ() {
     assert_eq!(r["changes"], 1);
     assert_eq!(s.doc.body.iter().filter(|b| b.as_table().is_some()).count(), 2);
 
-    // Cell shading changed with `formatting: true`.
+    // Cell shading changed with `formatting: true`: same-shape table diffs in place.
     let sh_orig = make_test_table(&[&["Keep", "Old"]], 200.0);
     let mut sh_rev = make_test_table(&[&["Keep", "New"]], 200.0);
     sh_rev.rows[0].cells[0].props.shading = Some(wordcraft_doc::Rgb(240, 240, 240));
     let (s, r) = run_pair(sh_orig, sh_rev, "fb-cell-shading", true);
-    assert_eq!(r["changes"], 1);
-    assert_eq!(s.doc.body.iter().filter(|b| b.as_table().is_some()).count(), 2);
+    assert!(r["changes"].as_u64().unwrap() >= 2, "expected shading + text changes, got {r}");
+    assert_eq!(s.doc.body.iter().filter(|b| b.as_table().is_some()).count(), 1);
 }
 
 /// Pre-existing revision indices in the revised document must never leak onto unchanged table
@@ -4508,4 +4508,116 @@ fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
     assert!(runs.iter().any(|(t, ins, _)| *t == "四" && ins.is_some()), "四 must be marked as inserted");
     assert!(runs.iter().any(|(t, ins, del)| t.contains("会议改到周") && ins.is_none() && del.is_none()));
     assert!(runs.iter().any(|(t, ins, del)| t.contains("下午。") && ins.is_none() && del.is_none()));
+}
+
+#[test]
+fn compare_table_with_changed_pictures_and_added_row_falls_back_to_whole_table() {
+    use wordcraft_doc::props::CellPicture;
+
+    let mut orig = make_test_table(&[&["Row 1"], &["Row 2"], &["Row 3"]], 200.0);
+    orig.rows[0].cells[0].props.picture = Some(Box::new(CellPicture { media: "m1".into(), ..Default::default() }));
+
+    let mut rev = make_test_table(&[&["Row 1"], &["Row 2"], &["Row 3"], &["Row 4"]], 200.0);
+    rev.rows[0].cells[0].props.picture = Some(Box::new(CellPicture { media: "m1".into(), ..Default::default() }));
+    rev.rows[3].cells[0].props.picture = Some(Box::new(CellPicture { media: "m4".into(), ..Default::default() }));
+
+    let (out, changes, table_fallbacks, _revs) = compare::diff_tables_for_test(&orig, &rev, 50_000_000, true);
+    assert_eq!(out.len(), 2, "table with changed media and added row must fall back to deleted+inserted tables");
+    assert_eq!(changes, 1);
+    assert_eq!(table_fallbacks, 0);
+}
+
+#[test]
+fn compare_preserves_revised_tracked_deletions_and_omits_them_in_inserted_blocks() {
+    let orig = Document::from_text("Keep Gone");
+
+    let mut rev_same = Paragraph::with_text("Keep Gone", CharProps::default());
+    rev_same.format(5, 9, &|c| c.del = Some(0)).unwrap();
+    let mut rev_ins = Paragraph::with_text("Added Dropped", CharProps::default());
+    rev_ins.format(6, 13, &|c| c.del = Some(0)).unwrap();
+    let mut rev = Document::new();
+    rev.revisions.push(wordcraft_doc::Revision {
+        author: "Alice".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        kind: RevisionKind::Delete,
+        move_name: None,
+        date_utc: None,
+    });
+    rev.body = vec![para_block(rev_same), para_block(rev_ins)];
+
+    let mut s = Session::new(orig);
+    let path = std::env::temp_dir().join(format!("wc-compare-rev-del-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let r = s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(r["changes"].as_u64().unwrap() >= 2);
+
+    let p0 = s.doc.body[0].as_para().unwrap();
+    assert!(p0.run_ranges().any(|(rng, props)| &p0.text[rng] == "Gone" && props.del.is_some()), "revised deletion must remain tracked");
+
+    let p1 = s.doc.body[1].as_para().unwrap();
+    assert!(!p1.plain_text().contains("Dropped"), "inserted paragraph must omit revised tracked-deleted text, got {:?}", p1.plain_text());
+}
+
+#[test]
+fn compare_table_width_change_preserves_pending_marks_in_cells() {
+    let mut orig_p = Paragraph::with_text("Pending", CharProps::default());
+    orig_p.format(0, 7, &|c| c.del = Some(0)).unwrap();
+    let mut orig_tbl = make_test_table(&[&["Pending"]], 200.0);
+    orig_tbl.rows[0].cells[0].blocks = vec![para_block(orig_p.clone())];
+
+    let mut rev_tbl = make_test_table(&[&["Pending"]], 200.0);
+    rev_tbl.grid[0] = 150.0;
+    rev_tbl.rows[0].cells[0].props.width = Some(150.0);
+    rev_tbl.rows[0].cells[0].blocks = vec![para_block(orig_p)];
+
+    let mut orig_doc = Document::new();
+    orig_doc.revisions.push(wordcraft_doc::Revision {
+        author: "Alice".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        kind: RevisionKind::Delete,
+        move_name: None,
+        date_utc: None,
+    });
+    orig_doc.body = vec![Arc::new(Block::Table(orig_tbl))];
+
+    let mut rev_doc = Document::new();
+    rev_doc.revisions = orig_doc.revisions.clone();
+    rev_doc.body = vec![Arc::new(Block::Table(rev_tbl))];
+
+    let mut s = Session::new(orig_doc);
+    let path = std::env::temp_dir().join(format!("wc-compare-tbl-width-marks-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev_doc).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let tbl = s.doc.body[0].as_table().unwrap();
+    assert_eq!(tbl.grid[0], 150.0);
+    let cell_p = tbl.rows[0].cells[0].blocks[0].as_para().unwrap();
+    assert!(cell_p.runs.iter().any(|r| r.props.del == Some(0)), "pending deletion in cell must survive width-only change");
+}
+
+#[test]
+fn compare_table_formatting_only_change_tracks_in_place_without_empty_copy() {
+    let orig = make_test_table(&[&["Header", "Value"]], 200.0);
+    let mut rev = make_test_table(&[&["Header", "Value"]], 200.0);
+    rev.rows[0].cells[0].props.shading = Some(wordcraft_doc::Rgb(240, 240, 240));
+    let mut bold_p = Paragraph::with_text("Header", CharProps { bold: Some(true), ..Default::default() });
+    bold_p.mark.bold = Some(true);
+    rev.rows[0].cells[0].blocks = vec![para_block(bold_p)];
+
+    let mut orig_doc = Document::new();
+    orig_doc.body = vec![Arc::new(Block::Table(orig))];
+    let mut rev_doc = Document::new();
+    rev_doc.body = vec![Arc::new(Block::Table(rev))];
+    let mut s = Session::new(orig_doc);
+    let path = std::env::temp_dir().join(format!("wc-compare-tbl-fmt-inplace-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev_doc).unwrap();
+    let r = s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    assert!(r["changes"].as_u64().unwrap() >= 1);
+    assert_eq!(s.doc.body.iter().filter(|b| b.as_table().is_some()).count(), 1, "formatting-only change must stay in a single table");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.body.iter().filter(|b| b.as_table().is_some()).count(), 1, "Accept All must leave 1 table, no empty copy");
 }
