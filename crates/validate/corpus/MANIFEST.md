@@ -78,3 +78,4 @@ fixture are recorded in EVIDENCE.md.
 | `27-dml-integer-control.docx` | — | valid DML custom-geometry arcTo integer-radius control | 14042 | `3aaf5649a5b1d01563d8c886159c6bb41c1a38f1306438ceb28bea3dfae43320` |
 | `28-dml-fractional.docx` | DML-COORDINATE | fractional wR/hR on a:arcTo in Supported-selected branch | 14047 | `01c785e3b86f9ea7f2a8757cd7df84a5f90af0ad092f65c438a5f71ba6e35d24` |
 | `29-dml-fallback-fractional.docx` | DML-COORDINATE | fractional wR/hR on a:arcTo inside mc:Fallback behind Supported mc:Choice | 14087 | `3185c7ce30f8b5f6887bbf8cc162ce016222e47d4ec5d6bbc89b0cc8f17493df` |
+| `30-chart-external.docx` | CHART-EXTERNAL-DATA | preserved original #7642 campaign fixture (not a generated control): external c:externalData chart | 37759 | `9b8da62fa764e2b885690e3d2226a441ae71d7eb14fe0c742f9c2879686c5d8d` |

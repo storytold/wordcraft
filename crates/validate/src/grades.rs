@@ -380,6 +380,18 @@ pub(crate) const DML_COORDINATE: RuleSpec = RuleSpec { id: "DML-COORDINATE", sev
 /// `CONTENTPART-TYPE`: `w:contentPart` whose target content type is not `text/xml` (MS-OI29500
 /// Part 1 §17.3.3.2 note (a)).
 pub(crate) const CONTENTPART_TYPE: RuleSpec = RuleSpec { id: "CONTENTPART-TYPE", severity: Severity::Error, evidence: Evidence::ByConstruction };
+/// `CHART-EXTERNAL-DATA`: a chart part's `c:externalData` element whose
+/// relationship resolves to `TargetMode="External"` with one of the two
+/// measured package relationship type URIs
+/// (`http://schemas.openxmlformats.org/officeDocument/2006/relationships/package`
+/// or `http://schemas.microsoft.com/office/2011/relationships/package`).
+/// Measured (#7642, 2026-11-28, comments 7242181660 and 7246625419): Windows
+/// Word refused the document (0x800A1401) and Word for the web forced a
+/// read-only "Document corrupted" view without rendering the chart — for the
+/// 2006 URI in both plain and `mc:AlternateContent` forms, and for the 2011
+/// URI in plain form; charts with embedded `c:externalData` opened cleanly on
+/// both consumers.
+pub(crate) const CHART_EXTERNAL_DATA: RuleSpec = RuleSpec { id: "CHART-EXTERNAL-DATA", severity: Severity::Error, evidence: Evidence::Observed };
 /// `BOOKMARK-COUNT`: more than 16,380 bookmarks with `w:uiCompat97to2003` (MS-OI29500 Part 1
 /// §17.13.6 note (b)).
 pub(crate) const BOOKMARK_COUNT: RuleSpec = RuleSpec { id: "BOOKMARK-COUNT", severity: Severity::Warning, evidence: Evidence::MsDocumented };
@@ -405,7 +417,7 @@ pub(crate) const CUSTOMXML_SCHEMA: RuleSpec = RuleSpec { id: "CUSTOMXML-SCHEMA",
 /// `Inferred` until drawing target selection is one predicate over resolved relationship state.
 pub(crate) const MEDIA_MAGIC: RuleSpec = RuleSpec { id: "MEDIA-MAGIC", severity: Severity::Error, evidence: Evidence::Inferred };
 
-/// Every default-graded rule (all 59 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
+/// Every default-graded rule (all 60 non-`XML-DOCTYPE` rules; `XML-DOCTYPE` is 100% cell-graded
 /// through [`DOCTYPE_CELLS`] and [`XML_DOCTYPE_UNMEASURED`] and has no `RuleSpec` at all).
 pub(crate) const RULES: &[&RuleSpec] = &[
     &PKG_NOT_ZIP,
@@ -433,6 +445,7 @@ pub(crate) const RULES: &[&RuleSpec] = &[
     &HEADERSOURCE_PRESENT,
     &DML_COORDINATE,
     &CONTENTPART_TYPE,
+    &CHART_EXTERNAL_DATA,
     &REL_DUP_ID,
     &REL_DANGLING,
     &REL_TYPED,

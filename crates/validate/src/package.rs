@@ -61,6 +61,9 @@ pub(crate) const WEB_SETTINGS_CONTENT_TYPE: &str = "application/vnd.openxmlforma
 pub(crate) const PEOPLE_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.people+xml";
 /// The chart part's content type (ECMA-376 Part 1 §14.2.1).
 pub(crate) const CHART_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+/// Exact ECMA-376 Part 1 §14.2.1 chart relationship type URI for `CHART-EXTERNAL-DATA`'s
+/// incoming-relationship chart-identity fallback.
+pub(crate) const CHART_REL_TYPE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart";
 /// The plain-XML content type a custom XML item and a bibliography part require
 /// (ECMA-376 Part 1 §§15.2.5, 15.2.3).
 pub(crate) const XML_CONTENT_TYPE: &str = "application/xml";
@@ -158,6 +161,8 @@ pub(crate) struct Rel {
     pub role: RelationKind,
     /// Resolved package path for internal targets; `None` for external ones.
     pub target_abs: Option<String>,
+    /// XML-normalized `TargetMode` attribute value as declared, when present.
+    pub target_mode: Option<String>,
     pub external: bool,
 }
 
@@ -779,8 +784,24 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
         {
             continue;
         }
-        if ct.of(&e.name).is_some_and(is_xml_content_type) || l.ends_with(".rels") || role_targets.contains(&l) {
+        if ct.of(&e.name).is_some_and(|c| is_xml_content_type(c) || c.eq_ignore_ascii_case(CHART_CONTENT_TYPE))
+            || l.ends_with(".rels")
+            || role_targets.contains(&l)
+        {
             set.insert(l);
+        }
+    }
+    for rp in rels {
+        for r in relationship_bindings(rp).values() {
+            if r.kind != CHART_REL_TYPE {
+                continue;
+            }
+            if let Some(target) = &r.target_abs {
+                let normalized = target.trim_start_matches('/');
+                if let Some(e) = entries.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(normalized)) {
+                    set.insert(e.name.to_ascii_lowercase());
+                }
+            }
         }
     }
     set
@@ -2258,9 +2279,10 @@ fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
         return None;
     }
     let complete = !id.is_empty() && !kind.is_empty() && !target.is_empty();
-    let external = attr_plain(e, b"TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
+    let target_mode = attr_plain(e, b"TargetMode");
+    let external = target_mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("External"));
     let target_abs = (!external).then(|| resolve(dir, &target));
-    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, external }, complete))
+    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, target_mode, external }, complete))
 }
 
 /// An unqualified OPC attribute; foreign qualified lookalikes never declare OPC metadata.

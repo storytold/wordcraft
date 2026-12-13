@@ -29,4 +29,9 @@
   "28-dml-fractional-mac": "329e1adf651cc5436052c0d279f72c626ef2f4d39745dd5a7a7b3fd6755e5151",
   "29-dml-fallback-fractional-win": "368132daf63d652c0a5069c665d026d498bf1ac9d5abc74117049490908046c8",
   "29-dml-fallback-fractional-mac": "6f69cb27aee74d273b9624a4ca7e23805a1ba031189106348141bfa1c562431b"
+,
+  "30-chart-external-win": "21b4fd7ff3615ddb5f92cf6ac6e33f36cddac6752d6bd7910422c4f890e6aca2",
+  "fn-e3-chart-external-ac-win": "b890642eb3a23b4d19c12e7cc4e3eb7553026d07aa21915486320fdae839429a",
+  "fn-e5-chart-external-ms2011-win": "625aab5df91f682d607956bdb900ece27b8e13a300f75734f46aca34d9198a96",
+  "fn-e2-chart-external-web": "359f725772f2b6c39766a90ababf34344c353360dae3bec4eba7aa9c9cc53857"
 }
