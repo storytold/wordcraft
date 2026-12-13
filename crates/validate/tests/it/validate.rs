@@ -443,13 +443,18 @@ fn xml_doctype_relationships_and_other_xml_parts_distinguish_evidence() {
     let finding = assert_finding(&report, "XML-DOCTYPE", Some(unprobed_part));
     assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
 
-    for (declaration, severity, evidence) in [
-        (r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]>"#, Severity::Warning, Evidence::ByConstruction),
-        (r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]>"#, Severity::Error, Evidence::ByConstruction),
+    for (declaration, verdict, severity, evidence) in [
+        (
+            r#"<!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]>"#,
+            Verdict::Incomplete,
+            Severity::Warning,
+            Evidence::ByConstruction,
+        ),
+        (r#"<!DOCTYPE Relationships [<!ENTITY greeting "hello">]>"#, Verdict::Fail, Severity::Error, Evidence::ByConstruction),
     ] {
         doc.set(part, with_doctype(rels_xml(rel), declaration));
         let report = validate(&doc);
-        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        assert_eq!(report.verdict, verdict, "{report:?}");
         let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
         assert_eq!((finding.severity, finding.evidence), (severity, evidence));
         let finding = assert_finding(&report, "XML-DOCTYPE", Some(unprobed_part));

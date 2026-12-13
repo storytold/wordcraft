@@ -314,6 +314,75 @@ fn check_owned_ids_retained_refs_fire_when_refs_capped() {
     assert_eq!(clean_report.verdict, Verdict::Incomplete, "{clean_report:?}");
 }
 
+/// PR #8303 item 9: per-entry `entry_consumption` must retain at most the IDs admitted into the
+/// pooled `contentPart` and exemption stores (bounded by their combined allowances) while keeping
+/// complete variants, exact entry identities, incomplete status, and pooled positive facts.
+#[test]
+fn cr8303_item9_entry_consumption_respects_pooled_fact_allowances() {
+    const CT_HEADER: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml";
+    const CT_INK: &str = "application/inkml+xml";
+    let mut d = Doc::minimal();
+    d.add_with_override("word/ink0.xml", CT_INK, "<ink/>");
+
+    let make_body = |tag: &str, count: usize| {
+        let mut body = String::new();
+        for i in 0..count {
+            body.push_str(&format!(r#"<w:contentPart r:id="rC{i}"/>"#));
+            body.push_str(&format!(r#"<w14:contentPart r:id="rI{i}"/>"#));
+        }
+        if tag == "document" {
+            format!(r#"<?xml version="1.0"?><w:document {NS} xmlns:w14="{NS_W14}"><w:body><w:p>{body}</w:p></w:body></w:document>"#)
+        } else {
+            format!(r#"<?xml version="1.0"?><w:hdr {NS} xmlns:w14="{NS_W14}"><w:p>{body}</w:p></w:hdr>"#)
+        }
+    };
+    let make_rels = |count: usize| {
+        let mut s = String::new();
+        for i in 0..count {
+            s.push_str(&format!(
+                r#"<Relationship Id="rI{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="ink0.xml"/>"#
+            ));
+        }
+        format!(r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{s}</Relationships>"#)
+    };
+
+    // Owner 1 fits cleanly within facts=4 (2 contentPart + 2 ink exemption = 4 refs).
+    d.set("word/document.xml", make_body("document", 2));
+    d.set("word/_rels/document.xml.rels", make_rels(2));
+    // Owners 2..5 each carry 4 contentPart + 4 ink exemptions, exhausting both pools at owner 2.
+    for h in 1..=4 {
+        d.add_with_override(&format!("word/header{h}.xml"), CT_HEADER, make_body("hdr", 4));
+        d.set(&format!("word/_rels/header{h}.xml.rels"), make_rels(4));
+    }
+
+    let limits = Limits { facts: 4, ..Limits::default() };
+    let pkg = package::load(&d.build(), &mut Acc::with_limits(limits)).unwrap();
+    let mut scan_acc = Acc::with_limits(limits);
+    let xml = check_xml(&pkg, &mut scan_acc);
+
+    let total_retained: usize = xml.entry_consumption.values().map(|obs| obs.prefix().len()).sum();
+    assert!(total_retained <= 2 * limits.facts, "per-entry retention ({total_retained}) exceeded combined pool allowance ({})", 2 * limits.facts);
+
+    let index_of = |name: &str| pkg.entries.iter().position(|e| e.name == name).unwrap();
+    let doc_obs = xml.entry_consumption.get(&index_of("word/document.xml")).expect("document entry_consumption");
+    assert!(doc_obs.is_complete(), "first complete owner must stay Complete");
+    assert_eq!(doc_obs.prefix().len(), 4);
+
+    let doc_facts = xml.parts.get(&PartId::new("word/document.xml")).unwrap();
+    assert_eq!(doc_facts.content.prefix().len(), 2, "pooled contentPart positive facts preserved");
+    assert_eq!(doc_facts.exemptions.prefix().len(), 2, "pooled exemption positive facts preserved");
+
+    let h1_obs = xml.entry_consumption.get(&index_of("word/header1.xml")).expect("header1 entry_consumption");
+    assert!(!h1_obs.is_complete(), "partially capped owner must be Incomplete");
+    assert_eq!(h1_obs.prefix().len(), 4, "partially capped owner keeps admitted slice only");
+
+    for h in 2..=4 {
+        let obs = xml.entry_consumption.get(&index_of(&format!("word/header{h}.xml"))).expect("later owner entry_consumption");
+        assert!(!obs.is_complete(), "header{h} must be Incomplete");
+        assert!(obs.prefix().is_empty(), "header{h} after pool exhaustion must retain 0 IDs, got {}", obs.prefix().len());
+    }
+}
+
 /// CodeRabbit PR#18: failing decompression still charges partially read bytes against total_bytes.
 #[test]
 fn failed_decompression_counts_partial_bytes_against_total_budget() {
@@ -355,4 +424,1440 @@ fn altchunk_exemption_requires_complete_package_discovery() {
     assert!(!malformed(&complete), "{complete:?}");
     let truncated = validate_bytes_limited(&d.build(), Limits { entries: cap, ..Limits::default() });
     assert!(malformed(&truncated), "{truncated:?}");
+}
+
+/// Build a deflated ZIP with a collapsed duplicate `word/_rels/document.xml.rels`: the first
+/// record carries both `aFChunk` (`a`) and `customXml` (`b`) targeting the embedded-DOCX bytes in
+/// `word/chunk.xml`, while the trailing duplicate record carries only `aFChunk` (`a`). With
+/// `pad_dirs` distinct empty directories between them, the raw directory holds `7 + pad_dirs + 1`
+/// records that collapse to `7 + pad_dirs` reader entries.
+fn altchunk_collapsed_rels_zip(pad_dirs: usize) -> Vec<u8> {
+    use std::io::Write;
+    use zip::CompressionMethod;
+    use zip::write::SimpleFileOptions;
+
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let ct = common::content_types_xml(&[], &[("/word/item.xml", "text/xml")]);
+    let doc = common::document_xml(r#"<w:altChunk r:id="a"/><w:p/>"#);
+    let doc_rels_first = common::rels_xml(&format!(
+        r#"<Relationship Id="a" Type="{REL_NS}/aFChunk" Target="chunk.xml"/><Relationship Id="b" Type="{REL_NS}/customXml" Target="chunk.xml"/>"#
+    ));
+    let doc_rels_second = common::rels_xml(&format!(r#"<Relationship Id="a" Type="{REL_NS}/aFChunk" Target="chunk.xml"/>"#));
+    let chunk_rels = common::rels_xml(&format!(r#"<Relationship Id="c" Type="{REL_NS}/customXml" Target="item.xml"/>"#));
+    let embedded_docx = Doc::minimal().build();
+
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let write_file = |w: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>, name: &str, bytes: &[u8]| {
+        w.start_file(name, opts).unwrap();
+        w.write_all(bytes).unwrap();
+    };
+    write_file(&mut w, "[Content_Types].xml", &ct);
+    write_file(&mut w, "_rels/.rels", &common::package_rels_xml());
+    write_file(&mut w, "word/document.xml", &doc);
+    write_file(&mut w, "word/_rels/document.xml.rels", &doc_rels_first);
+    write_file(&mut w, "word/chunk.xml", &embedded_docx);
+    write_file(&mut w, "word/_rels/chunk.xml.rels", &chunk_rels);
+    write_file(&mut w, "word/item.xml", b"<x/>");
+    for i in 0..pad_dirs {
+        w.add_directory(format!("pad/d{i:05}/"), opts).unwrap();
+    }
+    write_file(&mut w, "word/_rels/document.xml.xels", &doc_rels_second);
+    let raw = w.finish().unwrap().into_inner();
+    common::replace_all(&raw, b"word/_rels/document.xml.xels", b"word/_rels/document.xml.rels")
+}
+
+/// PR #8303 delta fix: when a duplicate `.rels` record collapses across the default 20,000-entry
+/// raw-directory boundary, `discovery_complete` stays true while `role_targets_complete` becomes
+/// false. `classified_xml_parts` must not apply the altChunk embedded-package exclusion while
+/// role-target discovery is incomplete, so `word/chunk.xml` stays XML-classified and reports
+/// `XML-MALFORMED` Error instead of being silently dropped.
+#[test]
+fn cr8303_altchunk_exclusion_requires_complete_role_targets_at_default_limits() {
+    let report = validate_bytes(&altchunk_collapsed_rels_zip(19_993));
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+    assert!(
+        report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.severity == Severity::Error && f.part.as_deref() == Some("word/chunk.xml")),
+        "expected XML-MALFORMED Error on word/chunk.xml: {report:?}"
+    );
+}
+
+/// PR #8303 delta fix (compact entry-limit variant): the identical collapsed-duplicate archive
+/// without padding directories validated under `Limits { entries: 7 }` must likewise keep
+/// `word/chunk.xml` XML-classified and report `XML-MALFORMED` Error.
+#[test]
+fn cr8303_altchunk_exclusion_requires_complete_role_targets_under_custom_entry_limit() {
+    let report = validate_bytes_limited(&altchunk_collapsed_rels_zip(0), Limits { entries: 7, ..Limits::default() });
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+    assert!(
+        report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.severity == Severity::Error && f.part.as_deref() == Some("word/chunk.xml")),
+        "expected XML-MALFORMED Error on word/chunk.xml: {report:?}"
+    );
+}
+
+/// PR #8303 CR fix item 1: a settings part skipped by the per-part byte limit has
+/// `content_unavailable = true` and `decode_error = None`. `check_xml` must mark
+/// `compat_unreadable` from content availability so `xml.compat` resolves to `Compat::Unreadable`
+/// (not `Compat::Off`), while preserving `Compat::On` precedence when another readable settings
+/// part sets `w:uiCompat97to2003`, and keeping readable flag-free settings as `Compat::Off`.
+#[test]
+fn cr8303_cr1_byte_skipped_settings_part_marks_compat_unreadable() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    // The cap must sit above the largest [Content_Types].xml fixture (measured: 560 bytes with one
+    // settings Override, 692 with two) so the manifest is read, and below the oversized settings body
+    // (measured: 957 bytes) so that body alone is byte-skipped.
+    let limits = Limits { part_bytes: 800, ..Limits::default() };
+    let oversized_settings = format!(r#"<?xml version="1.0"?><w:settings {NS}><!-- {} --></w:settings>"#, "x".repeat(600));
+    let assert_manifest_read = |raw: &[u8], max_manifest: usize, label: &str| {
+        let wide = package::load(raw, &mut Acc::with_limits(Limits::default())).unwrap();
+        let manifest_len = wide.entries.iter().find(|e| e.name == "[Content_Types].xml").and_then(|e| e.bytes.as_ref()).map(Vec::len).unwrap();
+        assert!(manifest_len <= max_manifest, "{label}: manifest fixture is {manifest_len} bytes, over the {max_manifest} cap");
+        let capped = package::load(raw, &mut Acc::with_limits(limits)).unwrap();
+        let manifest = capped.entries.iter().find(|e| e.name == "[Content_Types].xml").unwrap();
+        assert!(!manifest.content_unavailable && manifest.bytes.is_some(), "{label}: manifest must be read under the cap");
+        assert!(!capped.content_types.incomplete, "{label}: content types must not be incomplete from a byte-skipped manifest");
+        assert_eq!(
+            capped.content_types.of("word/settings.xml"),
+            Some(common::CT_SETTINGS),
+            "{label}: settings Override must be read from the manifest"
+        );
+    };
+    let small_off_settings = format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#);
+    let small_on_settings = format!(r#"<?xml version="1.0"?><w:settings {NS}><w:compat><w:uiCompat97to2003/></w:compat></w:settings>"#);
+
+    // 1. Oversized settings part skipped by byte limit -> Compat::Unreadable.
+    let mut d_skipped = Doc::minimal();
+    d_skipped.add_with_override("word/settings.xml", common::CT_SETTINGS, oversized_settings.clone());
+    d_skipped.set_doc_rels(&format!(r#"<Relationship Id="rS" Type="{REL_NS}/settings" Target="settings.xml"/>"#));
+    let raw_skipped = d_skipped.build();
+    assert_manifest_read(&raw_skipped, 800, "skipped");
+    let mut load_acc = Acc::with_limits(limits);
+    let pkg_skipped = package::load(&raw_skipped, &mut load_acc).unwrap();
+    let entry = pkg_skipped.entries.iter().find(|e| e.name == "word/settings.xml").unwrap();
+    assert!(entry.content_unavailable && entry.decode_error.is_none(), "expected byte-skipped settings entry");
+    let xml_skipped = check_xml(&pkg_skipped, &mut Acc::with_limits(limits));
+    assert!(matches!(xml_skipped.compat, Compat::Unreadable), "byte-skipped settings must yield Compat::Unreadable");
+    let report_skipped = validate_bytes_limited(&raw_skipped, limits);
+    assert_eq!(report_skipped.verdict, Verdict::Incomplete, "{report_skipped:?}");
+    assert!(
+        report_skipped.coverage_notes.iter().any(|n| n.contains("a settings part could not be read")),
+        "expected unreadable-settings compat note: {:?}",
+        report_skipped.coverage_notes
+    );
+
+    // 2. Oversized settings part + readable On settings part -> Compat::On precedence preserved.
+    let mut d_on = Doc::minimal();
+    d_on.add_with_override("word/settings.xml", common::CT_SETTINGS, oversized_settings);
+    d_on.add_with_override("word/settings2.xml", common::CT_SETTINGS, small_on_settings);
+    d_on.set_doc_rels(&format!(
+        r#"<Relationship Id="rS1" Type="{REL_NS}/settings" Target="settings.xml"/><Relationship Id="rS2" Type="{REL_NS}/settings" Target="settings2.xml"/>"#
+    ));
+    let raw_on = d_on.build();
+    assert_manifest_read(&raw_on, 800, "on");
+    let pkg_on = package::load(&raw_on, &mut Acc::with_limits(limits)).unwrap();
+    let xml_on = check_xml(&pkg_on, &mut Acc::with_limits(limits));
+    assert!(matches!(xml_on.compat, Compat::On), "readable On settings must still take precedence over unreadable settings");
+
+    // 3. Readable settings part without flag -> Compat::Off (distinct from Unreadable).
+    let mut d_off = Doc::minimal();
+    d_off.add_with_override("word/settings.xml", common::CT_SETTINGS, small_off_settings);
+    d_off.set_doc_rels(&format!(r#"<Relationship Id="rS" Type="{REL_NS}/settings" Target="settings.xml"/>"#));
+    let raw_off = d_off.build();
+    assert_manifest_read(&raw_off, 800, "off");
+    let pkg_off = package::load(&raw_off, &mut Acc::with_limits(limits)).unwrap();
+    let xml_off = check_xml(&pkg_off, &mut Acc::with_limits(limits));
+    assert!(matches!(xml_off.compat, Compat::Off), "readable settings without flag must stay Compat::Off");
+    let report_off = validate_bytes_limited(&raw_off, limits);
+    assert!(
+        !report_off.coverage_notes.iter().any(|n| n.contains("a settings part could not be read")),
+        "readable flag-free settings must not emit unreadable compat note: {:?}",
+        report_off.coverage_notes
+    );
+}
+
+/// PR #8303 CR fix item 2: skipped `w:contentPart` candidate loss (pooled or per-part) must be
+/// tracked separately from general owner consumption incompleteness and applied only to `.rels`
+/// bodies where skipped `text/xml` candidates can qualify. A sibling `.rels` body targeting
+/// `image/png` must preserve its `CT-MISMATCH` finding in every XML/rels body order while the
+/// affected `text/xml` pairing remains withheld.
+#[test]
+fn cr8303_cr2_skipped_candidate_loss_preserves_png_ct_mismatch_in_both_orders() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let ct = common::content_types_xml(
+        &[("png", "image/png")],
+        &[("/word/header1.xml", common::CT_HEADER), ("/word/text0.xml", "text/xml"), ("/word/text1.xml", "text/xml")],
+    );
+    let skipped = |ids: &[&str]| -> String {
+        let refs: String = ids.iter().map(|id| format!(r#"<w:contentPart r:id="{id}"/>"#)).collect();
+        format!(
+            r#"<mc:AlternateContent><mc:Choice Requires="w99"><w:p><w:r>{refs}</w:r></w:p></mc:Choice><mc:Fallback><w:p/></mc:Fallback></mc:AlternateContent>"#
+        )
+    };
+    let header_xml = format!(r#"<?xml version="1.0"?><w:hdr {NS}>{}</w:hdr>"#, skipped(&["rS0", "rS1"])).into_bytes();
+    let header_rels = common::rels_xml(&format!(
+        r#"<Relationship Id="rS0" Type="{REL_NS}/customXml" Target="text0.xml"/><Relationship Id="rS1" Type="{REL_NS}/customXml" Target="text1.xml"/>"#
+    ));
+    let doc_xml = common::document_xml(&skipped(&["rC"]));
+    let text_rels = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{REL_NS}/customXml" Target="text1.xml"/>"#));
+    let png_rels = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{REL_NS}/customXml" Target="media/pic.png"/>"#));
+    let limits = Limits { facts: 2, ..Limits::default() };
+
+    for header_first in [true, false] {
+        for text_rels_first in [true, false] {
+            let mut entries = vec![
+                ("[Content_Types].xml".to_string(), ct.clone()),
+                ("_rels/.rels".to_string(), common::package_rels_xml()),
+                ("word/text0.xml".to_string(), b"<root/>".to_vec()),
+                ("word/text1.xml".to_string(), b"<root/>".to_vec()),
+                ("word/media/pic.png".to_string(), b"\x89PNG\r\n\x1a\n".to_vec()),
+                ("word/_rels/header1.xml.rels".to_string(), header_rels.clone()),
+            ];
+            let owners = [("word/header1.xml".to_string(), header_xml.clone()), ("word/document.xml".to_string(), doc_xml.clone())];
+            if header_first {
+                entries.extend(owners);
+            } else {
+                entries.extend(owners.into_iter().rev());
+            }
+            let doc_rels_pair =
+                [("word/_rels/document.xml.rels".to_string(), text_rels.clone()), ("WORD/_RELS/DOCUMENT.XML.RELS".to_string(), png_rels.clone())];
+            if text_rels_first {
+                entries.extend(doc_rels_pair);
+            } else {
+                entries.extend(doc_rels_pair.into_iter().rev());
+            }
+
+            let report = validate_bytes_limited(&Doc { entries }.build(), limits);
+            let ct_mismatches: Vec<_> = report.findings.iter().filter(|f| f.rule == "CT-MISMATCH").collect();
+            assert!(
+                ct_mismatches.iter().any(|f| f.part.as_deref() == Some("word/media/pic.png")),
+                "header_first={header_first} text_rels_first={text_rels_first}: PNG CT-MISMATCH must be preserved: {report:?}"
+            );
+            assert!(
+                !ct_mismatches.iter().any(|f| f.part.as_deref() == Some("word/text1.xml")),
+                "header_first={header_first} text_rels_first={text_rels_first}: affected text/xml pairing must remain withheld/exempt: {report:?}"
+            );
+        }
+    }
+}
+
+thread_local! {
+    static CONTENT_CONSUMPTION_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ENTRY_BY_NAME_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CONFLICT_TYPE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NAME_INDEX_VARIANT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn record_content_consumption_eval() {
+    CONTENT_CONSUMPTION_EVALS.with(|c| c.set(c.get() + 1));
+}
+
+pub(super) fn record_entry_by_name_call() {
+    ENTRY_BY_NAME_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+pub(super) fn record_conflict_type_visit() {
+    CONFLICT_TYPE_VISITS.with(|c| c.set(c.get() + 1));
+}
+
+pub(super) fn record_name_index_variant_visit() {
+    NAME_INDEX_VARIANT_VISITS.with(|c| c.set(c.get() + 1));
+}
+
+/// PR #8303 CR fix item 3 (PERF): `check_typed_content` must defer and cache `content_consumption`
+/// per `.rels` body on the first internal `customXml` relationship reaching the pairing check, so
+/// empty, non-`customXml`, and external-only `.rels` bodies perform zero consumption work.
+#[test]
+fn cr8303_cr3_content_consumption_deferred_and_cached_per_rels_body() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut d = Doc::minimal();
+    d.add_with_override("word/styles.xml", CT_STYLES, format!(r#"<w:styles {NS}/>"#));
+    for i in 0..20 {
+        d.set(&format!("word/_rels/empty{i}.xml.rels"), common::rels_xml(""));
+    }
+    for i in 0..10 {
+        d.set(
+            &format!("word/_rels/styles{i}.xml.rels"),
+            common::rels_xml(&format!(r#"<Relationship Id="rS" Type="{REL_NS}/styles" Target="styles.xml"/>"#)),
+        );
+    }
+    for i in 0..5 {
+        d.set(
+            &format!("word/_rels/ext{i}.xml.rels"),
+            common::rels_xml(&format!(
+                r#"<Relationship Id="rE" Type="{REL_NS}/customXml" Target="https://example.invalid/{i}" TargetMode="External"/>"#
+            )),
+        );
+    }
+    // 1. No internal customXml relationships anywhere -> 0 content_consumption evaluations.
+    let pkg_none = package::load(&d.build(), &mut Acc::default()).unwrap();
+    let xml_none = check_xml(&pkg_none, &mut Acc::default());
+    CONTENT_CONSUMPTION_EVALS.with(|c| c.set(0));
+    check_typed_content(&pkg_none, &xml_none, &mut Acc::default());
+    let evals_none = CONTENT_CONSUMPTION_EVALS.with(std::cell::Cell::get);
+    assert_eq!(evals_none, 0, "empty/non-customXml/external-only rels bodies must do 0 consumption work, got {evals_none}");
+
+    // 2. Add one `.rels` body with 4 internal customXml relationships reaching the pairing check -> exactly 1 cached evaluation.
+    d.add_with_override("word/item.xml", "text/xml", "<root/>");
+    d.set_doc_rels(&format!(
+        r#"<Relationship Id="r1" Type="{REL_NS}/customXml" Target="item.xml"/>
+           <Relationship Id="r2" Type="{REL_NS}/customXml" Target="item.xml"/>
+           <Relationship Id="r3" Type="{REL_NS}/customXml" Target="item.xml"/>
+           <Relationship Id="r4" Type="{REL_NS}/customXml" Target="item.xml"/>"#
+    ));
+    let pkg_one = package::load(&d.build(), &mut Acc::default()).unwrap();
+    let xml_one = check_xml(&pkg_one, &mut Acc::default());
+    CONTENT_CONSUMPTION_EVALS.with(|c| c.set(0));
+    check_typed_content(&pkg_one, &xml_one, &mut Acc::default());
+    let evals_one = CONTENT_CONSUMPTION_EVALS.with(std::cell::Cell::get);
+    assert_eq!(evals_one, 1, "one rels body with 4 internal customXml links must evaluate consumption once, got {evals_one}");
+}
+
+/// PR #8303 CR fix item 5: a settings `<Override>` overwritten by a later `application/xml`
+/// `<Override>` for the same part must remain visible to settings discovery checks under entry
+/// truncation while preserving the effective `of()` map for other callers.
+#[test]
+fn cr8303_cr5_overwritten_settings_override_visible_to_discovery() {
+    let ct = common::content_types_xml(
+        &[("bin", "application/octet-stream")],
+        &[("/word/settings.xml", common::CT_SETTINGS), ("/word/settings.xml", "application/xml")],
+    );
+    let settings = format!(r#"<?xml version="1.0"?><w:settings {NS}><w:compat><w:uiCompat97to2003/></w:compat></w:settings>"#).into_bytes();
+    let entries = vec![
+        ("[Content_Types].xml".to_string(), ct),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+        ("pad/p1.bin".to_string(), vec![0u8; 4]),
+        ("pad/p2.bin".to_string(), vec![0u8; 4]),
+        ("word/settings.xml".to_string(), settings),
+    ];
+    let raw = Doc { entries }.build();
+    let limits = Limits { entries: 6, ..Limits::default() };
+    let pkg = package::load(&raw, &mut Acc::with_limits(limits)).unwrap();
+    assert!(!pkg.content_types.incomplete, "[Content_Types].xml must parse completely");
+    assert_eq!(pkg.content_types.of("word/settings.xml"), Some("application/xml"), "effective map must retain last Override");
+    assert!(
+        package::settings_discovery_incomplete(&pkg),
+        "overwritten settings Override whose body lies in entry suffix must mark settings discovery incomplete"
+    );
+    let report = validate_bytes_limited(&raw, limits);
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("settings part discovery was incomplete")),
+        "expected settings-discovery-incomplete note: {:?}",
+        report.coverage_notes
+    );
+}
+
+/// PR #8303 CR fix item 8: when only unrelated padding lies past the entry body cap and the
+/// archive has NO main `.rels` sidecar at all, settings discovery must not falsely report
+/// incomplete when settings was fully read; it must still report incomplete when the main sidecar
+/// lies in the suffix or a loaded main sidecar is incomplete, while preserving the separate
+/// archive truncation note.
+#[test]
+fn cr8303_cr8_missing_main_rels_under_padding_truncation_is_not_discovery_incomplete() {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/settings.xml", common::CT_SETTINGS)]);
+    let settings = format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes();
+
+    // 1. Archive has NO word/_rels/document.xml.rels anywhere; only padding past entry cap.
+    let no_main_rels_raw = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/settings.xml".to_string(), settings.clone()),
+            ("pad/p1.bin".to_string(), vec![0u8; 4]),
+            ("pad/p2.bin".to_string(), vec![0u8; 4]),
+            ("pad/trailing.bin".to_string(), vec![0u8; 4]),
+        ],
+    }
+    .build();
+    let limits = Limits { entries: 6, ..Limits::default() };
+    let pkg = package::load(&no_main_rels_raw, &mut Acc::with_limits(limits)).unwrap();
+    assert!(!pkg.content_types.incomplete, "[Content_Types].xml must parse completely");
+    assert!(
+        !package::settings_discovery_incomplete(&pkg),
+        "absent main .rels with only padding in suffix must not mark settings discovery incomplete"
+    );
+    let report = validate_bytes_limited(&no_main_rels_raw, limits);
+    assert!(
+        !report.coverage_notes.iter().any(|n| n.contains("settings part discovery was incomplete")),
+        "must not emit false settings-discovery-incomplete note: {:?}",
+        report.coverage_notes
+    );
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("only the first 6 were examined")),
+        "must preserve separate entry truncation note: {:?}",
+        report.coverage_notes
+    );
+
+    // 2. Control: main sidecar actually lies in the suffix -> discovery incomplete.
+    let suffix_main_rels_raw = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/settings.xml".to_string(), settings.clone()),
+            ("pad/p1.bin".to_string(), vec![0u8; 4]),
+            ("pad/p2.bin".to_string(), vec![0u8; 4]),
+            ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+        ],
+    }
+    .build();
+    let pkg_suffix = package::load(&suffix_main_rels_raw, &mut Acc::with_limits(limits)).unwrap();
+    assert!(package::settings_discovery_incomplete(&pkg_suffix), "main sidecar in entry suffix must mark settings discovery incomplete");
+
+    // 3. Control: loaded main sidecar is incomplete -> discovery incomplete.
+    let incomplete_main_rels_raw = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/settings.xml".to_string(), settings),
+            ("pad/p1.bin".to_string(), vec![0u8; 4]),
+            ("word/_rels/document.xml.rels".to_string(), common::rels_xml(r#"<u:Relationship Id="r1" Type="urn:x" Target="x.xml"/>"#)),
+            ("pad/trailing.bin".to_string(), vec![0u8; 4]),
+        ],
+    }
+    .build();
+    let pkg_inc = package::load(&incomplete_main_rels_raw, &mut Acc::with_limits(limits)).unwrap();
+    assert!(
+        package::settings_discovery_incomplete(&pkg_inc),
+        "loaded incomplete main sidecar under truncation must mark settings discovery incomplete"
+    );
+}
+
+/// PR #8303 CR fix item 9: DTD-defaulted External settings relationships must be treated like
+/// explicit `TargetMode="External"` in both `settings_discovery_incomplete` target predicates
+/// (body truncation and unexamined duplicate loss), while explicit `TargetMode="Internal"` still
+/// participates.
+#[test]
+fn cr8303_cr9_dtd_defaulted_external_settings_rel_excluded_from_discovery_loss() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/header1.xml", common::CT_HEADER)]);
+    let hdr = format!(r#"<?xml version="1.0"?><w:hdr {NS}/>"#).into_bytes();
+    let dtd_rels = |mode: &str| {
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rS" Type="{REL_NS}/settings" Target="missing_settings.xml"{mode}/></Relationships>"#
+        )
+        .into_bytes()
+    };
+
+    // Part A: body-truncation predicate (line ~781).
+    for (label, mode, expect_incomplete) in [
+        ("dtd-defaulted-external", "", false),
+        ("explicit-external", r#" TargetMode="External""#, false),
+        ("explicit-internal-override", r#" TargetMode="Internal""#, true),
+    ] {
+        let raw = Doc {
+            entries: vec![
+                ("[Content_Types].xml".to_string(), ct.clone()),
+                ("_rels/.rels".to_string(), common::package_rels_xml()),
+                ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+                ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+                ("word/header1.xml".to_string(), hdr.clone()),
+                ("word/_rels/header1.xml.rels".to_string(), dtd_rels(mode)),
+                ("pad/trailing.bin".to_string(), vec![0u8; 4]),
+                // The settings target exists in the unexamined suffix (a name absent from the reader's
+                // complete inventory is missing, not omitted, and is not discovery loss).
+                ("word/missing_settings.xml".to_string(), format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes()),
+            ],
+        }
+        .build();
+        let pkg = package::load(&raw, &mut Acc::with_limits(Limits { entries: 6, ..Limits::default() })).unwrap();
+        assert_eq!(package::settings_discovery_incomplete(&pkg), expect_incomplete, "body_loss {label}: unexpected settings_discovery_incomplete");
+    }
+
+    // Part B: unexamined-duplicate predicate (line ~798).
+    for (label, mode, expect_incomplete) in [
+        ("dtd-defaulted-external", "", false),
+        ("explicit-external", r#" TargetMode="External""#, false),
+        ("explicit-internal-override", r#" TargetMode="Internal""#, true),
+    ] {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let write = |w: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>, name: &str, data: &[u8]| {
+            w.start_file(name, opts).unwrap();
+            w.write_all(data).unwrap();
+        };
+        write(&mut w, "[Content_Types].xml", &ct);
+        write(&mut w, "_rels/.rels", &common::package_rels_xml());
+        write(&mut w, "word/document.xml", &common::document_xml("<w:p/>"));
+        write(&mut w, "word/_rels/document.xml.rels", &common::rels_xml(""));
+        write(&mut w, "word/header1.xml", &hdr);
+        write(&mut w, "word/_rels/header1.xml.rels", &dtd_rels(mode));
+        write(&mut w, "word/missing_settings.xml", b"<x/>");
+        write(&mut w, "word/missing_settings.xmk", b"<y/>");
+        let raw = common::replace_all(&w.finish().unwrap().into_inner(), b"word/missing_settings.xmk", b"word/missing_settings.xml");
+        let pkg = package::load(&raw, &mut Acc::with_limits(Limits { entries: 7, ..Limits::default() })).unwrap();
+        assert!(pkg.unexamined_reader_dups && !pkg.entries_truncated, "{label}: expected dup_loss setup");
+        assert_eq!(package::settings_discovery_incomplete(&pkg), expect_incomplete, "dup_loss {label}: unexpected settings_discovery_incomplete");
+    }
+}
+
+/// PR #8303 CR fix item 10 (PERF): `settings_discovery_incomplete` must query the canonical
+/// `name_index` (testing loaded body indices in O(1)) instead of repeating `entry_by_name` linear
+/// scans per settings relationship and settings Override, while preserving loaded-vs-unexamined
+/// semantics.
+#[test]
+fn cr8303_cr10_settings_discovery_uses_name_index_without_linear_scans() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut overrides: Vec<(String, &str)> = Vec::new();
+    let mut rel_children = String::new();
+    let mut entries =
+        vec![("_rels/.rels".to_string(), common::package_rels_xml()), ("word/document.xml".to_string(), common::document_xml("<w:p/>"))];
+    for i in 0..25 {
+        let name = format!("word/settings{i}.xml");
+        overrides.push((format!("/{name}"), common::CT_SETTINGS));
+        rel_children.push_str(&format!(r#"<Relationship Id="rS{i}" Type="{REL_NS}/settings" Target="settings{i}.xml"/>"#));
+        entries.push((name, format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes()));
+    }
+    let ov_refs: Vec<(&str, &str)> = overrides.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    entries.insert(0, ("[Content_Types].xml".to_string(), common::content_types_xml(&[("bin", "application/octet-stream")], &ov_refs)));
+    entries.push(("word/_rels/document.xml.rels".to_string(), common::rels_xml(&rel_children)));
+    let loaded_count = entries.len();
+    entries.push(("pad/trailing.bin".to_string(), vec![0u8; 4]));
+
+    let raw_loaded = Doc { entries: entries.clone() }.build();
+    let pkg_loaded = package::load(&raw_loaded, &mut Acc::with_limits(Limits { entries: loaded_count, ..Limits::default() })).unwrap();
+    ENTRY_BY_NAME_CALLS.with(|c| c.set(0));
+    assert!(!package::settings_discovery_incomplete(&pkg_loaded), "all settings targets loaded -> discovery complete");
+    assert_eq!(ENTRY_BY_NAME_CALLS.with(std::cell::Cell::get), 0, "settings_discovery_incomplete must not invoke entry_by_name linear scans");
+
+    // Unexamined distinction: truncate one settings part into the suffix -> discovery incomplete, still 0 linear scans.
+    let pkg_unexamined = package::load(&raw_loaded, &mut Acc::with_limits(Limits { entries: loaded_count - 2, ..Limits::default() })).unwrap();
+    ENTRY_BY_NAME_CALLS.with(|c| c.set(0));
+    assert!(package::settings_discovery_incomplete(&pkg_unexamined), "settings target in suffix -> discovery incomplete");
+    assert_eq!(
+        ENTRY_BY_NAME_CALLS.with(std::cell::Cell::get),
+        0,
+        "settings_discovery_incomplete must not invoke entry_by_name linear scans even when unexamined"
+    );
+
+    // Relationship-target evidence alone: the main `.rels` sidecar stays before the cap and the suffix
+    // settings target has no settings content-type Override, so neither the suffix content-type check
+    // nor a hidden sidecar can answer; only the settings relationship's target lookup can.
+    let target_only = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), common::content_types_xml(&[("bin", "application/octet-stream")], &[])),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            (
+                "word/_rels/document.xml.rels".to_string(),
+                common::rels_xml(&format!(r#"<Relationship Id="rS" Type="{REL_NS}/settings" Target="settings_suffix.xml"/>"#)),
+            ),
+            ("word/settings_suffix.xml".to_string(), format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes()),
+        ],
+    }
+    .build();
+    let pkg_target = package::load(&target_only, &mut Acc::with_limits(Limits { entries: 4, ..Limits::default() })).unwrap();
+    assert!(pkg_target.entries_truncated, "fixture must truncate the entry list");
+    assert!(pkg_target.content_types.overrides_for(common::CT_SETTINGS).next().is_none(), "no settings Override may supply evidence");
+    assert!(
+        pkg_target.indexed_parts("word/_rels/document.xml.rels").iter().all(|p| p.entry_index.is_some()),
+        "main sidecar must stay before the cap"
+    );
+    ENTRY_BY_NAME_CALLS.with(|c| c.set(0));
+    assert!(package::settings_discovery_incomplete(&pkg_target), "suffix settings relationship target alone -> discovery incomplete");
+    assert_eq!(ENTRY_BY_NAME_CALLS.with(std::cell::Cell::get), 0, "relationship-target lookup must not invoke entry_by_name linear scans");
+}
+
+/// PR #8303 CR fix item 6 (MAJOR): DOCTYPE grading for the main document part must use the
+/// retained `observed_main` rather than ordinary `pkg.main` (which becomes `Unknown` when
+/// unrelated padding lies past the entry body cap), while preserving the Warning downgrade when
+/// competing or incomplete roots prevent `observed_main`.
+#[test]
+fn cr8303_cr6_doctype_on_proven_main_keeps_error_under_padding_truncation() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
+    let main_with_doctype =
+        format!(r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY greeting "hello">]><w:document {NS}><w:body><w:p/></w:body></w:document>"#)
+            .into_bytes();
+
+    // 1. Complete, unambiguous _rels/.rels + unrelated padding past entry cap -> observed_main proven -> Error.
+    let truncated_raw = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), main_with_doctype.clone()),
+            ("pad/p1.bin".to_string(), vec![0u8; 4]),
+            ("pad/p2.bin".to_string(), vec![0u8; 4]),
+            ("pad/trailing.bin".to_string(), vec![0u8; 4]),
+        ],
+    }
+    .build();
+    let limits = Limits { entries: 5, ..Limits::default() };
+    let pkg = package::load(&truncated_raw, &mut Acc::with_limits(limits)).unwrap();
+    assert!(matches!(pkg.main, Resolution::Unknown(_)), "ordinary pkg.main must be Unknown under truncation");
+    assert_eq!(pkg.observed_main.as_deref(), Some("word/document.xml"), "observed_main must retain proven main");
+    let report = validate_bytes_limited(&truncated_raw, limits);
+    let f = report
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml"))
+        .expect("expected XML-DOCTYPE on word/document.xml");
+    assert_eq!(
+        (f.severity, f.evidence),
+        (Severity::Error, Evidence::ByConstruction),
+        "internal-entity DOCTYPE on proven observed_main must retain Error grade under padding truncation: {report:?}"
+    );
+
+    // 2. Control: competing roots prevent observed_main -> downgrade to Warning.
+    let competing_rels = common::rels_xml(&format!(
+        r#"<Relationship Id="r1" Type="{REL_NS}/officeDocument" Target="word/document.xml"/><Relationship Id="r2" Type="{REL_NS}/officeDocument" Target="word/other.xml"/>"#
+    ));
+    let competing_raw = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), competing_rels),
+            ("word/document.xml".to_string(), main_with_doctype.clone()),
+            ("word/other.xml".to_string(), common::document_xml("<w:p/>")),
+        ],
+    }
+    .build();
+    let report_competing = validate_bytes(&competing_raw);
+    let f_competing = report_competing
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml"))
+        .expect("expected XML-DOCTYPE on competing main");
+    assert_eq!(
+        (f_competing.severity, f_competing.evidence),
+        (Severity::Warning, Evidence::ByConstruction),
+        "competing roots preventing observed_main must keep Warning downgrade: {report_competing:?}"
+    );
+
+    // 3. Control: incomplete _rels/.rels prevents observed_main -> downgrade to Warning.
+    let incomplete_rels = common::rels_xml(&format!(
+        r#"<Relationship Id="r1" Type="{REL_NS}/officeDocument" Target="word/document.xml"/><u:Relationship Id="rU" Type="{REL_NS}/officeDocument" Target="word/other.xml"/>"#
+    ));
+    let incomplete_raw = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct),
+            ("_rels/.rels".to_string(), incomplete_rels),
+            ("word/document.xml".to_string(), main_with_doctype),
+        ],
+    }
+    .build();
+    let report_incomplete = validate_bytes(&incomplete_raw);
+    let f_incomplete = report_incomplete
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml"))
+        .expect("expected XML-DOCTYPE on main with incomplete root rels");
+    assert_eq!(
+        (f_incomplete.severity, f_incomplete.evidence),
+        (Severity::Warning, Evidence::ByConstruction),
+        "incomplete root rels preventing observed_main must keep Warning downgrade: {report_incomplete:?}"
+    );
+}
+
+/// PR #8303 CR fix item 11 (MAJOR): an XML event/depth budget stop after a complete
+/// DTD-defaulted External `<Relationship>` must preserve the retained relationship's proven
+/// external mode (keeping later-edge loss separate), and when a retained relationship's mode is
+/// itself unresolved, `check_rels` must not treat it as an established Internal link and emit
+/// `REL-DANGLING` (while explicit `TargetMode="Internal"` still reports `REL-DANGLING`).
+#[test]
+fn cr8303_cr11_event_budget_stop_preserves_dtd_defaulted_external_mode() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let ct = common::content_types_xml(&[], &[]);
+
+    // 1. Event budget stop after a complete DTD-defaulted External relationship.
+    let fillers: String = (0..30).map(|i| format!(r#"<pad n="{i}"/>"#)).collect();
+    let budget_rels = format!(
+        r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rExt" Type="{REL_NS}/hyperlink" Target="not_in_archive.html"/>{fillers}</Relationships>"#
+    )
+    .into_bytes();
+    let budget_raw = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), budget_rels),
+        ],
+    }
+    .build();
+    let event_limits = Limits { events: 20, ..Limits::default() };
+    let pkg = package::load(&budget_raw, &mut Acc::with_limits(event_limits)).unwrap();
+    let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels").unwrap();
+    assert!(rp.truncated && rp.edges_incomplete && rp.incomplete, "later-edge loss must remain recorded");
+    let r_ext = rp.rels.iter().find(|r| r.id.as_str() == "rExt").expect("rExt must be retained");
+    assert!(
+        r_ext.dtd_defaulted_external && r_ext.is_effective_external(),
+        "event budget stop after complete DTD-defaulted External rel must preserve proven external mode"
+    );
+    let report = validate_bytes_limited(&budget_raw, event_limits);
+    assert!(
+        !report.findings.iter().any(|f| f.rule == "REL-DANGLING"),
+        "proven DTD-defaulted External rel before event budget stop must not emit REL-DANGLING: {report:?}"
+    );
+
+    // 2. Depth budget stop after a complete DTD-defaulted External relationship.
+    let deep_rels = format!(
+        r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rExt" Type="{REL_NS}/hyperlink" Target="not_in_archive.html"/><a><b><c><d><e/></d></c></b></a></Relationships>"#
+    )
+    .into_bytes();
+    let deep_raw = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), deep_rels),
+        ],
+    }
+    .build();
+    let depth_limits = Limits { depth: 4, ..Limits::default() };
+    let pkg_deep = package::load(&deep_raw, &mut Acc::with_limits(depth_limits)).unwrap();
+    let rp_deep = pkg_deep.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels").unwrap();
+    assert!(rp_deep.truncated && rp_deep.edges_incomplete, "depth stop must record later-edge loss");
+    assert!(rp_deep.rels[0].is_effective_external(), "depth stop after complete rel must preserve proven external mode");
+    let report_deep = validate_bytes_limited(&deep_raw, depth_limits);
+    assert!(
+        !report_deep.findings.iter().any(|f| f.rule == "REL-DANGLING"),
+        "proven DTD-defaulted External rel before depth budget stop must not emit REL-DANGLING: {report_deep:?}"
+    );
+
+    // 3. Mode uncertainty (later structural/DTD edge risk or unmodeled ATTLIST):
+    //    omitted-TargetMode rel must not be treated as established Internal (no REL-DANGLING),
+    //    while an explicit TargetMode="Internal" rel still reports REL-DANGLING.
+    let uncertain_cases = [
+        (
+            "structural-loss-after-defaulted-rel",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rExt" Type="{REL_NS}/hyperlink" Target="not_in_archive.html"/><Relationship Id="rInt" Type="{REL_NS}/hyperlink" Target="also_missing.xml" TargetMode="Internal"/><u:Relationship Id="rU" Type="urn:x" Target="x.xml"/></Relationships>"#
+            ),
+        ),
+        (
+            "unmodeled-attlist-subset",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External"><!ATTLIST Relationship Foo CDATA "Bar">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rExt" Type="{REL_NS}/hyperlink" Target="not_in_archive.html"/><Relationship Id="rInt" Type="{REL_NS}/hyperlink" Target="also_missing.xml" TargetMode="Internal"/></Relationships>"#
+            ),
+        ),
+    ];
+    for (label, rels_xml) in uncertain_cases {
+        let raw = Doc {
+            entries: vec![
+                ("[Content_Types].xml".to_string(), ct.clone()),
+                ("_rels/.rels".to_string(), common::package_rels_xml()),
+                ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+                ("word/_rels/document.xml.rels".to_string(), rels_xml.into_bytes()),
+            ],
+        }
+        .build();
+        let report = validate_bytes(&raw);
+        let dangling: Vec<_> = report.findings.iter().filter(|f| f.rule == "REL-DANGLING").collect();
+        assert!(!dangling.iter().any(|f| f.message.contains("rExt")), "{label}: unresolved-mode rel rExt must not emit REL-DANGLING: {dangling:?}");
+        assert!(
+            dangling.iter().any(|f| f.message.contains("rInt")),
+            "{label}: explicit Internal rel rInt must still emit REL-DANGLING: {dangling:?}"
+        );
+    }
+}
+
+/// PR #8303 CR fix round 2, Major 1 (item 11): general DTD declaration or edge loss must not
+/// mark an omitted `TargetMode` unresolved when bounded DOCTYPE analysis proves no `External`
+/// `TargetMode` default applies (no applicable ATTLIST, `#IMPLIED`, or literal `'Internal'`),
+/// while unsupported subsets that could supply `External` stay conservatively unresolved.
+#[test]
+fn cr8303_cr2_r11_doctype_without_external_default_retains_rel_dangling() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let build_single_link = |doctype: &str, mode_attr: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/_rels/document.xml.rels",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE {doctype}><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="only" Type="{REL_NS}/hyperlink" Target="missing.xml"{mode_attr}/></Relationships>"#
+            )
+            .into_bytes(),
+        );
+        d.build()
+    };
+
+    // Reviewer's four single-link controls: OPC default is Internal / Expat delivers Internal.
+    for (label, doctype) in [
+        ("element-decl-only", "Relationships [<!ELEMENT Relationships ANY>]"),
+        ("unrelated-attlist", "Relationships [<!ATTLIST Relationships value CDATA 'hello'>]"),
+        ("targetmode-implied", "Relationships [<!ATTLIST Relationship TargetMode CDATA #IMPLIED>]"),
+        ("targetmode-internal-default", "Relationships [<!ATTLIST Relationship TargetMode CDATA 'Internal'>]"),
+    ] {
+        let report = validate_bytes(&build_single_link(doctype, ""));
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: established internal dangling link must yield Fail: {report:?}");
+        let dangling = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "REL-DANGLING")
+            .unwrap_or_else(|| panic!("{label}: expected REL-DANGLING Error, got {report:?}"));
+        assert_eq!(dangling.severity, Severity::Error, "{label}: REL-DANGLING must be Error: {dangling:?}");
+    }
+
+    // Genuine uncertainty controls: unsupported subsets that could supply External keep omitted mode
+    // unresolved (no REL-DANGLING), while explicit TargetMode="Internal" still emits REL-DANGLING.
+    for (label, doctype) in [
+        ("external-subset-system", r#"Relationships SYSTEM "ext.dtd""#),
+        ("parameter-entity", "Relationships [%pe;]"),
+        ("mixed-element-and-external-default", r#"Relationships [<!ELEMENT Relationships ANY><!ATTLIST Relationship TargetMode CDATA "External">]"#),
+        ("prefixed-relationship-external-default", r#"Relationships [<!ATTLIST r:Relationship TargetMode CDATA "External">]"#),
+        ("entity-ref-in-targetmode-default", r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "Ext&#x65;rnal">]"#),
+    ] {
+        let omitted = validate_bytes(&build_single_link(doctype, ""));
+        assert!(
+            !omitted.findings.iter().any(|f| f.rule == "REL-DANGLING"),
+            "{label}: uncertain DTD must keep omitted TargetMode unresolved (no REL-DANGLING): {omitted:?}"
+        );
+        let explicit = validate_bytes(&build_single_link(doctype, r#" TargetMode="Internal""#));
+        assert!(
+            explicit.findings.iter().any(|f| f.rule == "REL-DANGLING" && f.severity == Severity::Error),
+            "{label}: explicit TargetMode=\"Internal\" must still emit REL-DANGLING Error: {explicit:?}"
+        );
+    }
+}
+
+/// PR #8303 CR fix round 3, Major (item 11): malformed internal-subset declarations that Expat
+/// rejects must never establish an omitted `TargetMode` as `Internal` (so `REL-DANGLING` is
+/// withheld and the report stays `Incomplete` with `XML-DOCTYPE` Warning), while explicit
+/// `TargetMode="Internal"` still reports `REL-DANGLING`.
+#[test]
+fn cr8303_cr3_r11_malformed_doctype_keeps_omitted_targetmode_unresolved() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let build_single_link = |subset: &str, mode_attr: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/_rels/document.xml.rels",
+            format!(
+                r#"<!DOCTYPE Relationships [{subset}]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="only" Type="{REL_NS}/hyperlink" Target="missing.xml"{mode_attr}/></Relationships>"#
+            )
+            .into_bytes(),
+        );
+        d.build()
+    };
+
+    let mut failures = Vec::new();
+    for (label, subset) in [
+        ("unknown-element-model", "<!ELEMENT Relationships GARBAGE>"),
+        ("missing-choice-alternative", "<!ELEMENT Relationships (Relationship|)>"),
+        ("empty-enum-member", "<!ATTLIST Relationship TargetMode (Internal||External) 'Internal'>"),
+        ("unterminated-default-ref", "<!ATTLIST Relationships a CDATA '&broken'>"),
+        ("empty-pi-target", "<!ELEMENT Relationships ANY><??>"),
+        ("comment-trailing-hyphen", "<!-- illegal ---><!ELEMENT Relationships ANY>"),
+        ("pe-ref-in-internal-entity", "<!ENTITY foo '%pe;'><!ELEMENT Relationships ANY>"),
+    ] {
+        let omitted = validate_bytes(&build_single_link(subset, ""));
+        let has_dangling = omitted.findings.iter().any(|f| f.rule == "REL-DANGLING");
+        let has_doctype_warn = omitted.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.severity == Severity::Warning);
+        if omitted.verdict != Verdict::Incomplete || has_dangling || !has_doctype_warn {
+            failures.push(format!(
+                "{label}: expected Incomplete without REL-DANGLING and with XML-DOCTYPE Warning; got verdict={:?}, rel_dangling={has_dangling}, doctype_warn={has_doctype_warn}",
+                omitted.verdict
+            ));
+        }
+
+        let explicit = validate_bytes(&build_single_link(subset, r#" TargetMode="Internal""#));
+        assert_eq!(explicit.verdict, Verdict::Fail, "{label}: explicit Internal control must yield Fail: {explicit:?}");
+        assert!(
+            explicit.findings.iter().any(|f| f.rule == "REL-DANGLING" && f.severity == Severity::Error),
+            "{label}: explicit Internal control must emit REL-DANGLING Error: {explicit:?}"
+        );
+    }
+    assert!(failures.is_empty(), "malformed DTD cases failed:\n{}", failures.join("\n"));
+}
+
+/// PR #8303 CR fix round 4: value-bearing namespace/qualified ATTLIST defaults and invalid
+/// predefined entity redeclarations must withhold the omitted-`TargetMode` proof (`Incomplete`
+/// with `XML-DOCTYPE` Warning and no `REL-DANGLING`), while inline-namespace controls, valid
+/// canonical predefined entity redeclarations, and explicit `TargetMode="Internal"` on established
+/// OPC elements remain unaffected.
+#[test]
+fn cr8303_cr4_r11_namespace_defaults_and_predefined_entities() {
+    const OPC_REL_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    let build_rels_doc = |rels_xml: String| {
+        let mut d = Doc::minimal();
+        d.set("word/_rels/document.xml.rels", rels_xml.into_bytes());
+        d.build()
+    };
+    let build_default_link = |subset: &str, child_extra: &str| {
+        build_rels_doc(format!(
+            r#"<!DOCTYPE Relationships [{subset}]><Relationships xmlns="{OPC_REL_NS}"><Relationship Id="only" Type="{REL_NS}/hyperlink" Target="missing.xml"{child_extra}/></Relationships>"#
+        ))
+    };
+    let build_prefixed_link = |subset: &str, child_extra: &str| {
+        build_rels_doc(format!(
+            r#"<!DOCTYPE p:Relationships [{subset}]><p:Relationships xmlns:p="{OPC_REL_NS}"><p:Relationship Id="only" Type="{REL_NS}/hyperlink" Target="missing.xml"{child_extra}/></p:Relationships>"#
+        ))
+    };
+
+    let mut failures = Vec::new();
+    let mut check_withheld = |label: &str, raw: &[u8]| {
+        let report = validate_bytes(raw);
+        let has_dangling = report.findings.iter().any(|f| f.rule == "REL-DANGLING");
+        let has_doctype_warn = report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.severity == Severity::Warning);
+        if report.verdict != Verdict::Incomplete || has_dangling || !has_doctype_warn {
+            failures.push(format!(
+                "{label}: expected Incomplete without REL-DANGLING and with XML-DOCTYPE Warning; got verdict={:?}, rel_dangling={has_dangling}, doctype_warn={has_doctype_warn}",
+                report.verdict
+            ));
+        }
+    };
+
+    // 1. DTD-supplied namespace rebindings (element identity altered by DTD default).
+    for (label, subset) in [
+        ("dtd-xmlns-urn", "<!ATTLIST Relationship xmlns CDATA 'urn:q'>"),
+        ("dtd-xmlns-empty", "<!ATTLIST Relationship xmlns CDATA ''>"),
+        ("dtd-xmlns-fixed", "<!ATTLIST Relationship xmlns CDATA #FIXED 'urn:q'>"),
+        ("dtd-root-xmlns-rebind", "<!ATTLIST Relationships xmlns CDATA 'urn:q'>"),
+    ] {
+        check_withheld(label, &build_default_link(subset, ""));
+    }
+    check_withheld("dtd-prefixed-xmlns-rebind", &build_prefixed_link("<!ATTLIST p:Relationship xmlns:p CDATA 'urn:alt'>", ""));
+
+    // 2. Malformed namespace/qualified ATTLIST rows and invalid predefined entity redeclarations.
+    for (label, subset) in [
+        ("reserved-prefix-xml", "<!ATTLIST Relationship xmlns:xml CDATA 'urn:q'>"),
+        ("reserved-prefix-xmlns", "<!ATTLIST Relationship xmlns:xmlns CDATA 'urn:q'>"),
+        ("undeclare-named-prefix", "<!ATTLIST Relationship xmlns:p CDATA ''>"),
+        ("unbound-prefix-attr", "<!ATTLIST Relationship x:meta CDATA 'ok'>"),
+        ("duplicate-expanded-attr", "<!ATTLIST Relationship xmlns:a CDATA 'urn:a' xmlns:b CDATA 'urn:a' a:v CDATA 'a' b:v CDATA 'b'>"),
+        ("bad-predefined-amp", "<!ENTITY amp '&#38;'><!ELEMENT Relationships ANY>"),
+        ("bad-predefined-lt", "<!ENTITY lt '&#60;'><!ELEMENT Relationships ANY>"),
+        ("bad-predefined-gt", "<!ENTITY gt '&#65;'><!ELEMENT Relationships ANY>"),
+        ("bad-predefined-apos", "<!ENTITY apos 'x'><!ELEMENT Relationships ANY>"),
+    ] {
+        check_withheld(label, &build_default_link(subset, ""));
+
+        // Explicit TargetMode="Internal" remains checkable on established OPC elements.
+        let explicit = validate_bytes(&build_default_link(subset, r#" TargetMode="Internal""#));
+        assert_eq!(explicit.verdict, Verdict::Fail, "{label}: explicit Internal control must yield Fail: {explicit:?}");
+        assert!(
+            explicit.findings.iter().any(|f| f.rule == "REL-DANGLING" && f.severity == Severity::Error),
+            "{label}: explicit Internal control must emit REL-DANGLING Error: {explicit:?}"
+        );
+    }
+
+    assert!(failures.is_empty(), "namespace default / predefined entity cases failed:\n{}", failures.join("\n"));
+
+    // 3. Inline-namespace controls: child written in foreign namespace is not an OPC link.
+    let inline_with_dtd = validate_bytes(&build_default_link("<!ATTLIST Relationship xmlns CDATA 'urn:q'>", r#" xmlns="urn:q""#));
+    assert_eq!(inline_with_dtd.verdict, Verdict::Incomplete, "inline foreign ns with DTD must stay Incomplete: {inline_with_dtd:?}");
+    assert!(!inline_with_dtd.findings.iter().any(|f| f.rule == "REL-DANGLING"), "inline foreign ns must not emit REL-DANGLING: {inline_with_dtd:?}");
+    assert!(
+        inline_with_dtd.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.severity == Severity::Warning),
+        "inline foreign ns with DTD must still emit XML-DOCTYPE Warning: {inline_with_dtd:?}"
+    );
+
+    for (label, xml) in [
+        (
+            "inline-urn-no-doctype",
+            format!(
+                r#"<Relationships xmlns="{OPC_REL_NS}"><Relationship Id="only" xmlns="urn:q" Type="{REL_NS}/hyperlink" Target="missing.xml"/></Relationships>"#
+            ),
+        ),
+        (
+            "inline-empty-no-doctype",
+            format!(
+                r#"<Relationships xmlns="{OPC_REL_NS}"><Relationship Id="only" xmlns="" Type="{REL_NS}/hyperlink" Target="missing.xml"/></Relationships>"#
+            ),
+        ),
+        (
+            "inline-prefixed-no-doctype",
+            format!(
+                r#"<p:Relationships xmlns:p="{OPC_REL_NS}"><p:Relationship Id="only" xmlns:p="urn:alt" Type="{REL_NS}/hyperlink" Target="missing.xml"/></p:Relationships>"#
+            ),
+        ),
+    ] {
+        let report = validate_bytes(&build_rels_doc(xml));
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: inline foreign ns without DOCTYPE must Pass: {report:?}");
+        assert!(report.findings.is_empty(), "{label}: inline foreign ns without DOCTYPE must emit no findings: {report:?}");
+    }
+
+    // 4. Reviewer-verified good predefined entity redeclarations retain established Internal REL-DANGLING.
+    for (label, subset) in [
+        ("good-predefined-amp", "<!ENTITY amp '&#38;#38;'><!ELEMENT Relationships ANY>"),
+        ("good-predefined-lt", "<!ENTITY lt '&#38;#60;'><!ELEMENT Relationships ANY>"),
+        ("good-predefined-quot", "<!ENTITY quot '&#34;'><!ELEMENT Relationships ANY>"),
+    ] {
+        let report = validate_bytes(&build_default_link(subset, ""));
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: valid predefined entity redeclaration must yield Fail: {report:?}");
+        assert!(
+            report.findings.iter().any(|f| f.rule == "REL-DANGLING" && f.severity == Severity::Error),
+            "{label}: valid predefined entity redeclaration must emit REL-DANGLING Error: {report:?}"
+        );
+        assert!(
+            report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.severity == Severity::Warning),
+            "{label}: valid predefined entity redeclaration must emit XML-DOCTYPE Warning: {report:?}"
+        );
+    }
+}
+
+/// PR #8303 CR fix round 5 (item 11): `quick_xml` delivers the same DOCTYPE payload for
+/// malformed openers (`<!doctype `, `<!DoCtYpE `, `<!DOCTYPERelationships`, `<!doctypeRelationships`)
+/// as for a well-formed uppercase `<!DOCTYPE` + XML whitespace opener. Package-level loading must
+/// verify the original opener at the DOCTYPE event's source offset before using either default-mode
+/// proof (External DTD-default or Internal-absence), keeping omitted modes unresolved while
+/// preserving explicit `TargetMode="Internal"` checks and well-formed uppercase opener controls.
+#[test]
+fn cr8303_cr5_r11_malformed_doctype_opener_retains_mode_uncertainty() {
+    const OPC_REL_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    let build_doc = |prolog: &str, opener: &str, subset: &str, mode_attr: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/_rels/document.xml.rels",
+            format!(
+                r#"{prolog}{opener}Relationships [{subset}]><Relationships xmlns="{OPC_REL_NS}"><Relationship Id="only" Type="{REL_NS}/hyperlink" Target="missing.xml"{mode_attr}/></Relationships>"#
+            )
+            .into_bytes(),
+        );
+        d.build()
+    };
+
+    let prologs = [
+        ("byte0", ""),
+        ("xml-decl", r#"<?xml version="1.0"?>"#),
+        ("comment", "<!-- prolog comment -->\n"),
+        ("decl-and-comment", "<?xml version=\"1.0\"?>\r\n<!-- prolog comment -->\r\n"),
+    ];
+    let malformed_openers =
+        [("lower-space", "<!doctype "), ("mixed-space", "<!DoCtYpE "), ("upper-nospace", "<!DOCTYPE"), ("lower-nospace", "<!doctype")];
+    let internal_subsets =
+        [("element-any", "<!ELEMENT Relationships ANY>"), ("attlist-internal", "<!ATTLIST Relationship TargetMode CDATA 'Internal'>")];
+
+    let mut failures = Vec::new();
+
+    // 1. Malformed openers with Internal-absence subsets: omitted mode must stay unresolved
+    //    (Incomplete, no REL-DANGLING), while explicit TargetMode="Internal" remains checkable.
+    for (open_label, opener) in malformed_openers {
+        for (prolog_label, prolog) in prologs {
+            for (sub_label, subset) in internal_subsets {
+                let raw_omitted = build_doc(prolog, opener, subset, "");
+                let report = validate_bytes(&raw_omitted);
+                let has_dangling = report.findings.iter().any(|f| f.rule == "REL-DANGLING");
+                if report.verdict != Verdict::Incomplete || has_dangling {
+                    failures.push(format!(
+                        "internal/{open_label}/{prolog_label}/{sub_label}: expected Incomplete without REL-DANGLING; got verdict={:?}, rel_dangling={has_dangling}, findings={:?}",
+                        report.verdict, report.findings
+                    ));
+                }
+
+                let pkg = package::load(&raw_omitted, &mut Acc::default()).unwrap();
+                let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels").unwrap();
+                let rel = rp.rels.first().expect("retained link");
+                if !rel.mode_unresolved || rel.is_effective_external() {
+                    failures.push(format!(
+                        "internal-pkg/{open_label}/{prolog_label}/{sub_label}: expected mode_unresolved=true and !external; got mode_unresolved={}, dtd_defaulted_external={}",
+                        rel.mode_unresolved, rel.dtd_defaulted_external
+                    ));
+                }
+            }
+
+            // Explicit Internal on a malformed-opener body stays checkable as before.
+            let raw_explicit = build_doc(prolog, opener, "<!ELEMENT Relationships ANY>", r#" TargetMode="Internal""#);
+            let explicit = validate_bytes(&raw_explicit);
+            assert_eq!(explicit.verdict, Verdict::Fail, "explicit/{open_label}/{prolog_label}: expected Fail, got {explicit:?}");
+            assert!(
+                explicit.findings.iter().any(|f| f.rule == "REL-DANGLING" && f.severity == Severity::Error),
+                "explicit/{open_label}/{prolog_label}: expected REL-DANGLING Error, got {explicit:?}"
+            );
+
+            // 2. Malformed openers with External DTD-default subset must NOT use the External proof.
+            let raw_ext = build_doc(prolog, opener, "<!ATTLIST Relationship TargetMode CDATA 'External'>", "");
+            let pkg_ext = package::load(&raw_ext, &mut Acc::default()).unwrap();
+            let rp_ext = pkg_ext.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels").unwrap();
+            let rel_ext = rp_ext.rels.first().expect("retained link");
+            if rel_ext.dtd_defaulted_external || !rel_ext.mode_unresolved || !rp_ext.edges_incomplete {
+                failures.push(format!(
+                    "external-pkg/{open_label}/{prolog_label}: malformed opener must not establish External default; got dtd_defaulted_external={}, mode_unresolved={}, edges_incomplete={}",
+                    rel_ext.dtd_defaulted_external, rel_ext.mode_unresolved, rp_ext.edges_incomplete
+                ));
+            }
+            let report_ext = validate_bytes(&raw_ext);
+            assert_eq!(report_ext.verdict, Verdict::Incomplete, "external/{open_label}/{prolog_label}: expected Incomplete, got {report_ext:?}");
+            assert!(
+                !report_ext.findings.iter().any(|f| f.rule == "REL-DANGLING"),
+                "external/{open_label}/{prolog_label}: expected no REL-DANGLING, got {report_ext:?}"
+            );
+        }
+    }
+
+    assert!(failures.is_empty(), "malformed DOCTYPE opener cases failed:\n{}", failures.join("\n"));
+
+    // 3. Controls: well-formed uppercase `<!DOCTYPE` openers with space/tab/LF/CR/CRLF preserve
+    //    both the genuine Internal REL-DANGLING and the valid External DTD-default proof, with
+    //    and without preceding prolog content.
+    let valid_openers = [("space", "<!DOCTYPE "), ("tab", "<!DOCTYPE\t"), ("lf", "<!DOCTYPE\n"), ("cr", "<!DOCTYPE\r"), ("crlf", "<!DOCTYPE\r\n")];
+    for (open_label, opener) in valid_openers {
+        for (prolog_label, prolog) in [prologs[0], prologs[3]] {
+            for (sub_label, subset) in internal_subsets {
+                let report = validate_bytes(&build_doc(prolog, opener, subset, ""));
+                assert_eq!(report.verdict, Verdict::Fail, "valid-internal/{open_label}/{prolog_label}/{sub_label}: expected Fail, got {report:?}");
+                assert!(
+                    report.findings.iter().any(|f| f.rule == "REL-DANGLING" && f.severity == Severity::Error),
+                    "valid-internal/{open_label}/{prolog_label}/{sub_label}: expected REL-DANGLING Error, got {report:?}"
+                );
+                assert!(
+                    report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.severity == Severity::Warning),
+                    "valid-internal/{open_label}/{prolog_label}/{sub_label}: expected XML-DOCTYPE Warning, got {report:?}"
+                );
+            }
+
+            let raw_ext = build_doc(prolog, opener, "<!ATTLIST Relationship TargetMode CDATA 'External'>", "");
+            let pkg_ext = package::load(&raw_ext, &mut Acc::default()).unwrap();
+            let rp_ext = pkg_ext.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels").unwrap();
+            let rel_ext = rp_ext.rels.first().expect("retained link");
+            assert!(
+                rel_ext.dtd_defaulted_external && !rel_ext.mode_unresolved && !rp_ext.edges_incomplete,
+                "valid-external/{open_label}/{prolog_label}: expected proven External default; got dtd_defaulted_external={}, mode_unresolved={}, edges_incomplete={}",
+                rel_ext.dtd_defaulted_external,
+                rel_ext.mode_unresolved,
+                rp_ext.edges_incomplete
+            );
+            let report_ext = validate_bytes(&raw_ext);
+            assert_eq!(
+                report_ext.verdict,
+                Verdict::Incomplete,
+                "valid-external/{open_label}/{prolog_label}: expected Incomplete, got {report_ext:?}"
+            );
+            assert!(
+                !report_ext.findings.iter().any(|f| f.rule == "REL-DANGLING"),
+                "valid-external/{open_label}/{prolog_label}: expected no REL-DANGLING, got {report_ext:?}"
+            );
+            assert!(
+                report_ext.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.severity == Severity::Warning),
+                "valid-external/{open_label}/{prolog_label}: expected XML-DOCTYPE Warning, got {report_ext:?}"
+            );
+        }
+    }
+}
+
+/// PR #8303 CR fix round 2, Major 2 (item 4 PERF): repeated relationships targeting a part with
+/// many conflicting Override content types must reuse precomputed per-target summaries (special-type
+/// membership flags and deterministic per-tier mismatch representatives) rather than copying or
+/// scanning the entire conflict set per relationship (O(rels + conflicts), not O(rels * conflicts)).
+#[test]
+fn cr8303_cr2_r4_conflict_content_types_do_not_scale_quadratically() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const N: usize = 64;
+
+    // 1. Non-exempt conflicts: N distinct application/x-i Overrides on word/item.xml,
+    //    and N distinct internal customXml relationships targeting word/item.xml.
+    let mut ov_owned: Vec<(String, String)> = Vec::with_capacity(N);
+    let mut rel_children = String::new();
+    for i in 0..N {
+        ov_owned.push(("/word/item.xml".to_string(), format!("application/x-{i:04}")));
+        rel_children.push_str(&format!(r#"<Relationship Id="r{i}" Type="{REL_NS}/customXml" Target="item.xml"/>"#));
+    }
+    let ov_refs: Vec<(&str, &str)> = ov_owned.iter().map(|(p, ct)| (p.as_str(), ct.as_str())).collect();
+    let raw_mismatch = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), common::content_types_xml(&[], &ov_refs)),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), common::rels_xml(&rel_children)),
+            ("word/item.xml".to_string(), b"<root/>".to_vec()),
+        ],
+    }
+    .build();
+    let pkg = package::load(&raw_mismatch, &mut Acc::default()).unwrap();
+    CONFLICT_TYPE_VISITS.with(|c| c.set(0));
+    let xml = check_xml(&pkg, &mut Acc::default());
+    let xml_visits = CONFLICT_TYPE_VISITS.with(std::cell::Cell::get);
+    assert_eq!(xml_visits, 0, "check_xml must not linearly scan conflicting Override sets, got {xml_visits}");
+
+    CONFLICT_TYPE_VISITS.with(|c| c.set(0));
+    CONTENT_CONSUMPTION_EVALS.with(|c| c.set(0));
+    let mut ct_acc = Acc::default();
+    check_typed_content(&pkg, &xml, &mut ct_acc);
+    let mismatch_visits = CONFLICT_TYPE_VISITS.with(std::cell::Cell::get);
+    let evals = CONTENT_CONSUMPTION_EVALS.with(std::cell::Cell::get);
+    let report = ct_acc.finish();
+    let mismatches: Vec<_> = report.findings.iter().filter(|f| f.rule == "CT-MISMATCH").collect();
+    assert_eq!(mismatches.len(), N, "expected {N} CT-MISMATCH findings, got {}", mismatches.len());
+    assert!(
+        mismatches.iter().all(|f| f.message.contains("application/x-0000")),
+        "deterministic smallest conflicting type must be reported for every relationship"
+    );
+    assert_eq!(evals, 1, "owner consumption must be evaluated once per body");
+    assert!(
+        mismatch_visits <= N,
+        "non-exempt conflict candidate visits must scale linearly with relationships (<= {N}), not N*N; got {mismatch_visits}"
+    );
+
+    // 2. All-exempt conflicts (including text/xml + application/inkml+xml + N application/x-i):
+    //    every relationship is directly consumed by w:contentPart, so all tiers are checked and
+    //    exempt. Visits must remain bounded by 3 * N (at most one representative per tier), not N * (N + 2).
+    let mut ov_exempt = ov_owned;
+    ov_exempt.push(("/word/item.xml".to_string(), "text/xml".to_string()));
+    ov_exempt.push(("/word/item.xml".to_string(), "application/inkml+xml".to_string()));
+    let ov_exempt_refs: Vec<(&str, &str)> = ov_exempt.iter().map(|(p, ct)| (p.as_str(), ct.as_str())).collect();
+    let direct_refs: String = (0..N).map(|i| format!(r#"<w:contentPart r:id="r{i}"/>"#)).collect();
+    let raw_exempt = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), common::content_types_xml(&[], &ov_exempt_refs)),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml(&format!("<w:p><w:r>{direct_refs}</w:r></w:p>"))),
+            ("word/_rels/document.xml.rels".to_string(), common::rels_xml(&rel_children)),
+            ("word/item.xml".to_string(), b"<root/>".to_vec()),
+        ],
+    }
+    .build();
+    let pkg_ex = package::load(&raw_exempt, &mut Acc::default()).unwrap();
+    CONFLICT_TYPE_VISITS.with(|c| c.set(0));
+    let xml_ex = check_xml(&pkg_ex, &mut Acc::default());
+    let xml_ex_visits = CONFLICT_TYPE_VISITS.with(std::cell::Cell::get);
+    assert_eq!(xml_ex_visits, 0, "skipped/native qualification must use precomputed special-type flags, got {xml_ex_visits}");
+
+    CONFLICT_TYPE_VISITS.with(|c| c.set(0));
+    let mut ex_acc = Acc::default();
+    check_typed_content(&pkg_ex, &xml_ex, &mut ex_acc);
+    let exempt_visits = CONFLICT_TYPE_VISITS.with(std::cell::Cell::get);
+    let ex_report = ex_acc.finish();
+    assert!(
+        !ex_report.findings.iter().any(|f| f.rule == "CT-MISMATCH"),
+        "all directly-consumed customXml rels must be exempt across all conflicting types: {ex_report:?}"
+    );
+    assert!(exempt_visits <= 3 * N, "all-exempt conflict candidate visits must stay bounded by 3*N (<= {}), not N*(N+2); got {exempt_visits}", 3 * N);
+}
+
+/// PR #8303 CR fix round 2, Minor 1 (item 10 PERF): `has_unexamined_body` must check one folded
+/// key in O(1) via `build_name_index`'s prefix-then-suffix order rather than scanning every
+/// case-variant spelling per settings link. Exercises both an all-loaded collision and a
+/// boundary-straddling collision with the main `.rels` sidecar loaded.
+#[test]
+fn cr8303_cr2_r10_has_unexamined_body_does_not_rescan_case_variant_bucket() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const N: usize = 64;
+    let variant_name = |mask: usize| -> String {
+        let base = b"abcdefghijk";
+        let mut s = String::from("word/");
+        for (bit, &ch) in base.iter().enumerate() {
+            let c = if (mask >> bit) & 1 == 1 { ch.to_ascii_uppercase() } else { ch };
+            s.push(char::from(c));
+        }
+        s.push_str(".xml");
+        s
+    };
+
+    let rel_children: String = (0..N).map(|i| format!(r#"<Relationship Id="rS{i}" Type="{REL_NS}/settings" Target="abcdefghijk.xml"/>"#)).collect();
+    let settings_body = format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes();
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
+
+    // 1. All-loaded collision: N loaded ASCII case variants + main sidecar loaded + padding suffix.
+    let mut entries_loaded = vec![
+        ("[Content_Types].xml".to_string(), ct.clone()),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), common::rels_xml(&rel_children)),
+    ];
+    for i in 0..N {
+        entries_loaded.push((variant_name(i), settings_body.clone()));
+    }
+    let loaded_limit = entries_loaded.len();
+    entries_loaded.push(("pad/trailing.bin".to_string(), vec![0u8; 4]));
+
+    let raw_loaded = Doc { entries: entries_loaded }.build();
+    let pkg_loaded = package::load(&raw_loaded, &mut Acc::with_limits(Limits { entries: loaded_limit, ..Limits::default() })).unwrap();
+    let loaded_bucket = pkg_loaded.indexed_parts("word/abcdefghijk.xml");
+    assert_eq!(loaded_bucket.len(), N);
+    assert!(loaded_bucket.iter().all(|p| p.entry_index.is_some()), "all variants must be loaded");
+
+    ENTRY_BY_NAME_CALLS.with(|c| c.set(0));
+    NAME_INDEX_VARIANT_VISITS.with(|c| c.set(0));
+    assert!(!package::settings_discovery_incomplete(&pkg_loaded), "all-loaded case-variant settings targets must report complete discovery");
+    assert_eq!(ENTRY_BY_NAME_CALLS.with(std::cell::Cell::get), 0, "must not call entry_by_name");
+    let loaded_visits = NAME_INDEX_VARIANT_VISITS.with(std::cell::Cell::get);
+    assert!(loaded_visits <= N, "all-loaded collision must inspect at most 1 variant per settings link ({N}), not N*N; got {loaded_visits}");
+
+    // 2. Straddling collision with main sidecar LOADED: N-1 loaded variants + main sidecar before
+    //    entry limit, and 1 competing case-variant spelling past the entry limit.
+    let mut entries_straddle = vec![
+        ("[Content_Types].xml".to_string(), ct),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), common::rels_xml(&rel_children)),
+    ];
+    for i in 0..(N - 1) {
+        entries_straddle.push((variant_name(i), settings_body.clone()));
+    }
+    let straddle_limit = entries_straddle.len();
+    entries_straddle.push((variant_name(N - 1), settings_body));
+
+    let raw_straddle = Doc { entries: entries_straddle }.build();
+    let pkg_straddle = package::load(&raw_straddle, &mut Acc::with_limits(Limits { entries: straddle_limit, ..Limits::default() })).unwrap();
+    let straddle_bucket = pkg_straddle.indexed_parts("word/abcdefghijk.xml");
+    assert_eq!(straddle_bucket.len(), N);
+    assert!(
+        straddle_bucket[..N - 1].iter().all(|p| p.entry_index.is_some()) && straddle_bucket[N - 1].entry_index.is_none(),
+        "build_name_index must preserve prefix-then-suffix order within a folded key"
+    );
+
+    ENTRY_BY_NAME_CALLS.with(|c| c.set(0));
+    NAME_INDEX_VARIANT_VISITS.with(|c| c.set(0));
+    assert!(
+        package::settings_discovery_incomplete(&pkg_straddle),
+        "straddling case-variant collision with loaded main sidecar must report incomplete discovery"
+    );
+    assert_eq!(ENTRY_BY_NAME_CALLS.with(std::cell::Cell::get), 0, "must not call entry_by_name");
+    let straddle_visits = NAME_INDEX_VARIANT_VISITS.with(std::cell::Cell::get);
+    assert_eq!(
+        straddle_visits, 1,
+        "straddling collision must detect suffix variant in O(1) on first link (1 visit, proving main sidecar did not short-circuit); got {straddle_visits}"
+    );
+}
+
+/// PR #8303 CR fix round 2, Low 1 (item 2): when the XML scan completes and only skipped `text/xml`
+/// exemption IDs are lost under the fact budget while a PNG `customXml` mismatch in the same body
+/// is retained, the coverage notes must scope to the affected `text/xml` exemption evidence rather
+/// than claiming the owner was not fully examined as XML or that its `customXml` pairing was not
+/// checked at all.
+#[test]
+fn cr8303_cr2_r2_skipped_exemption_loss_note_is_scoped_to_affected_tier() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let ct = common::content_types_xml(&[("png", "image/png")], &[("/word/text0.xml", "text/xml"), ("/word/text1.xml", "text/xml")]);
+    let doc_xml = common::document_xml(
+        r#"<mc:AlternateContent><mc:Choice Requires="w99"><w:p><w:r><w:contentPart r:id="rT0"/><w:contentPart r:id="rT1"/></w:r></w:p></mc:Choice><mc:Fallback><w:p/></mc:Fallback></mc:AlternateContent>"#,
+    );
+    let doc_rels = common::rels_xml(&format!(
+        r#"<Relationship Id="rT0" Type="{REL_NS}/customXml" Target="text0.xml"/>
+           <Relationship Id="rT1" Type="{REL_NS}/customXml" Target="text1.xml"/>
+           <Relationship Id="rPng" Type="{REL_NS}/customXml" Target="media/pic.png"/>"#
+    ));
+    let raw = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), doc_xml),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels),
+            ("word/text0.xml".to_string(), b"<root/>".to_vec()),
+            ("word/text1.xml".to_string(), b"<root/>".to_vec()),
+            ("word/media/pic.png".to_string(), b"\x89PNG\r\n\x1a\n".to_vec()),
+        ],
+    }
+    .build();
+
+    let report = validate_bytes_limited(&raw, Limits { facts: 1, ..Limits::default() });
+    let ct_mismatches: Vec<_> = report.findings.iter().filter(|f| f.rule == "CT-MISMATCH").collect();
+    assert!(
+        ct_mismatches.iter().any(|f| f.part.as_deref() == Some("word/media/pic.png")),
+        "PNG CT-MISMATCH must be retained in the same body: {report:?}"
+    );
+    assert!(
+        !ct_mismatches.iter().any(|f| matches!(f.part.as_deref(), Some("word/text0.xml" | "word/text1.xml"))),
+        "affected text/xml pairings must stay withheld/exempt: {report:?}"
+    );
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("contentPart pairing") && n.contains("text/xml")),
+        "expected coverage note scoped to text/xml contentPart pairing exemptions: {:?}",
+        report.coverage_notes
+    );
+    assert!(
+        !report.coverage_notes.iter().any(|n| n.contains("its customXml pairing was not checked")),
+        "coverage note must not claim the owner's entire customXml pairing was not checked: {:?}",
+        report.coverage_notes
+    );
+    assert!(
+        !report.coverage_notes.iter().any(|n| n.contains("was not fully examined as XML")),
+        "coverage note must not claim a completed XML scan was not fully examined as XML: {:?}",
+        report.coverage_notes
+    );
+}
+
+const CR6_REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const CR6_OPC_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+fn cr6_rels(prolog: &str, root_attrs: &str, children: &str) -> Vec<u8> {
+    format!(r#"<?xml version="1.0"?>{prolog}<Relationships xmlns="{CR6_OPC_NS}"{root_attrs}>{children}</Relationships>"#).into_bytes()
+}
+
+/// PR #8303 CR fix round 6, item D: a settings Override naming a part that exists nowhere (not in
+/// the loaded prefix, not in the reader's suffix name inventory) is missing, not omitted, so unrelated
+/// padding past the entry cap must not report discovery incomplete. A real suffix body still does,
+/// even when its Override is superseded.
+#[test]
+fn cr8303_cr6_d_nonexistent_settings_target_is_not_discovery_loss() {
+    let build = |overrides: &[(&str, &str)], suffix_settings: bool| {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), common::content_types_xml(&[("bin", "application/octet-stream")], overrides)),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+        ];
+        // Loaded filler keeps the manifest's declaration count within the entry cap.
+        entries.extend((0..4).map(|i| (format!("word/a{i}.bin"), vec![0u8; 4])));
+        entries.push(("pad/p1.bin".to_string(), vec![0u8; 4]));
+        entries.push(("pad/p2.bin".to_string(), vec![0u8; 4]));
+        if suffix_settings {
+            entries.push(("word/settings.xml".to_string(), format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes()));
+        }
+        Doc { entries }.build()
+    };
+    let load = |raw: &[u8]| package::load(raw, &mut Acc::with_limits(Limits { entries: 8, ..Limits::default() })).unwrap();
+
+    let missing = load(&build(&[("/word/settings_gone.xml", common::CT_SETTINGS)], false));
+    assert!(missing.entries_truncated);
+    assert!(!package::settings_discovery_incomplete(&missing), "nonexistent Override target + padding is not discovery loss");
+
+    // The settings Override is NOT the effective (last) one, so `settings_in_entry_suffix` cannot decide; the
+    // inventory-backed `has_unexamined_body` lookup over the empty index bucket is the only evidence.
+    let present = load(&build(&[("/word/settings.xml", common::CT_SETTINGS), ("/word/settings.xml", "application/xml")], true));
+    assert!(package::settings_discovery_incomplete(&present), "suffix body behind a superseded settings Override is discovery loss");
+    let gone = load(&build(&[("/word/settings_gone.xml", common::CT_SETTINGS), ("/word/settings_gone.xml", "application/xml")], false));
+    assert!(!package::settings_discovery_incomplete(&gone), "the same shape without a suffix body is not discovery loss");
+}
+
+/// PR #8303 CR fix round 6, item E: a loaded sidecar of a REACHED part may point (through a suffix
+/// sidecar the entry cap hid) at a loaded settings body, so discovery is incomplete; unrelated
+/// padding past the cap stays complete.
+#[test]
+fn cr8303_cr6_e_reached_part_sidecar_beyond_cap_is_discovery_loss() {
+    let header_rels = common::rels_xml(&format!(r#"<Relationship Id="rS" Type="{CR6_REL_NS}/settings" Target="settings.xml"/>"#));
+    // `loaded`: the header sidecar sits inside the cap but is itself incomplete (control).
+    let build = |hidden_sidecar: bool, loaded_incomplete: bool| {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), common::content_types_xml(&[], &[("/word/header1.xml", common::CT_HEADER)])),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            (
+                "word/_rels/document.xml.rels".to_string(),
+                common::rels_xml(&format!(r#"<Relationship Id="rH" Type="{CR6_REL_NS}/header" Target="header1.xml"/>"#)),
+            ),
+            ("word/header1.xml".to_string(), format!(r#"<?xml version="1.0"?><w:hdr {NS}/>"#).into_bytes()),
+            ("word/settings.xml".to_string(), format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes()),
+        ];
+        if loaded_incomplete {
+            entries.push(("word/_rels/header1.xml.rels".to_string(), cr6_rels("<!DOCTYPE Relationships [<!ELEMENT Relationships ANY>]>", "", "")));
+            entries.push(("pad/extra.bin".to_string(), vec![0u8; 4]));
+        }
+        entries.push(if hidden_sidecar {
+            ("word/_rels/header1.xml.rels".to_string(), header_rels.clone())
+        } else {
+            ("pad/unrelated.bin".to_string(), vec![0u8; 4])
+        });
+        Doc { entries }.build()
+    };
+    let load = |raw: &[u8]| package::load(raw, &mut Acc::with_limits(Limits { entries: 6, ..Limits::default() })).unwrap();
+
+    let hidden = load(&build(true, false));
+    assert!(hidden.entries_truncated);
+    assert!(package::settings_discovery_incomplete(&hidden), "sidecar of a reached header beyond the cap is discovery loss");
+    let report = validate_bytes_limited(&build(true, false), Limits { entries: 6, ..Limits::default() });
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("settings part discovery was incomplete")),
+        "expected the discovery-specific coverage note: {:?}",
+        report.coverage_notes
+    );
+    let hidden_limits = Limits { entries: 6, ..Limits::default() };
+    let compat = |pkg: &Package| check_xml(pkg, &mut Acc::with_limits(hidden_limits)).compat;
+    assert!(matches!(compat(&hidden), Compat::DiscoveryIncomplete), "hidden sidecar must resolve to Compat::DiscoveryIncomplete");
+
+    let padding = load(&build(false, false));
+    assert!(padding.entries_truncated);
+    assert!(!package::settings_discovery_incomplete(&padding), "unrelated padding beyond the cap stays complete");
+
+    // Control: a loaded header sidecar that is itself incomplete also withholds settings discovery.
+    let loaded = package::load(&build(false, true), &mut Acc::with_limits(Limits { entries: 7, ..Limits::default() })).unwrap();
+    assert!(loaded.entries_truncated && loaded.rels.iter().any(|r| r.name == "word/_rels/header1.xml.rels" && r.incomplete));
+    assert!(package::settings_discovery_incomplete(&loaded), "loaded incomplete sidecar of a reached part is discovery loss");
+    assert!(matches!(check_xml(&loaded, &mut Acc::with_limits(hidden_limits)).compat, Compat::DiscoveryIncomplete));
+    assert!(matches!(compat(&padding), Compat::Off), "unrelated padding resolves to Compat::Off");
 }
