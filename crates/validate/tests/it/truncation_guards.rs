@@ -3917,3 +3917,84 @@ fn cr8303_fix2_header_refs_withheld_for_dtd_defaulted_external_links() {
         }
     }
 }
+
+/// PR #8303 CR fix item 4: conflicting Override types for a `customXml` target must each be
+/// evaluated with their own consumption exemption (independent of Override declaration order).
+/// Exempt types (`application/inkml+xml` via native `w14:contentPart`, `text/xml` via skipped
+/// `w:contentPart`) must never draw `CT-MISMATCH` in either order, non-exempt mismatches
+/// (`image/png`) must still be reported in every order, and `CT-DUP-OVERRIDE` is preserved.
+#[test]
+fn cr8303_cr4_ct_conflict_applies_consumption_exemption_per_type_in_both_orders() {
+    const NS_W14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
+    let native_doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document {NS} xmlns:w14="{NS_W14}"><w:body><w:p><w14:contentPart r:id="rC"/></w:p></w:body></w:document>"#
+    )
+    .into_bytes();
+    let skipped_doc = common::document_xml(
+        r#"<mc:AlternateContent><mc:Choice Requires="w99"><w:p><w:r><w:contentPart r:id="rC"/></w:r></w:p></mc:Choice><mc:Fallback><w:p/></mc:Fallback></mc:AlternateContent>"#,
+    );
+    let doc_rels = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="ink1.xml"/>"#));
+    let ink_bytes = br#"<ink xmlns="http://www.w3.org/2003/InkML"/>"#.to_vec();
+
+    // Case 1: {application/xml, exempt_ct} in both orders -> NO CT-MISMATCH, YES CT-DUP-OVERRIDE.
+    for (label, doc, exempt_ct) in
+        [("native-inkml", &native_doc, "application/inkml+xml"), ("skipped-text-xml", &skipped_doc, "text/xml")]
+    {
+        for reversed in [false, true] {
+            let overrides: &[(&str, &str)] = if reversed {
+                &[("/word/ink1.xml", exempt_ct), ("/word/ink1.xml", "application/xml")]
+            } else {
+                &[("/word/ink1.xml", "application/xml"), ("/word/ink1.xml", exempt_ct)]
+            };
+            let report = validate_bytes(&stored_zip(&[
+                ("[Content_Types].xml".to_string(), common::content_types_xml(&[], overrides)),
+                ("_rels/.rels".to_string(), common::package_rels_xml()),
+                ("word/document.xml".to_string(), doc.clone()),
+                ("word/_rels/document.xml.rels".to_string(), doc_rels.clone()),
+                ("word/ink1.xml".to_string(), ink_bytes.clone()),
+            ]));
+            assert!(
+                report.findings.iter().any(|f| f.rule == "CT-DUP-OVERRIDE"),
+                "{label} reversed={reversed}: CT-DUP-OVERRIDE must be preserved: {:?}",
+                report.findings
+            );
+            assert!(
+                !report.findings.iter().any(|f| f.rule == "CT-MISMATCH"),
+                "{label} reversed={reversed}: exempt conflicting override must not emit CT-MISMATCH: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    // Case 2: {exempt_ct, image/png} and {application/xml, exempt_ct, image/png} -> YES CT-MISMATCH for image/png, YES CT-DUP-OVERRIDE.
+    for (label, doc, exempt_ct) in
+        [("native-inkml", &native_doc, "application/inkml+xml"), ("skipped-text-xml", &skipped_doc, "text/xml")]
+    {
+        let orderings: Vec<Vec<(&str, &str)>> = vec![
+            vec![("/word/ink1.xml", exempt_ct), ("/word/ink1.xml", "image/png")],
+            vec![("/word/ink1.xml", "image/png"), ("/word/ink1.xml", exempt_ct)],
+            vec![("/word/ink1.xml", "application/xml"), ("/word/ink1.xml", "image/png"), ("/word/ink1.xml", exempt_ct)],
+            vec![("/word/ink1.xml", "image/png"), ("/word/ink1.xml", exempt_ct), ("/word/ink1.xml", "application/xml")],
+        ];
+        for (idx, overrides) in orderings.iter().enumerate() {
+            let report = validate_bytes(&stored_zip(&[
+                ("[Content_Types].xml".to_string(), common::content_types_xml(&[], overrides)),
+                ("_rels/.rels".to_string(), common::package_rels_xml()),
+                ("word/document.xml".to_string(), doc.clone()),
+                ("word/_rels/document.xml.rels".to_string(), doc_rels.clone()),
+                ("word/ink1.xml".to_string(), ink_bytes.clone()),
+            ]));
+            assert!(
+                report.findings.iter().any(|f| f.rule == "CT-DUP-OVERRIDE"),
+                "{label} order={idx}: CT-DUP-OVERRIDE must be preserved: {:?}",
+                report.findings
+            );
+            assert!(
+                report.findings.iter().any(|f| f.rule == "CT-MISMATCH" && f.message.contains("image/png")),
+                "{label} order={idx}: non-exempt image/png override must emit CT-MISMATCH: {:?}",
+                report.findings
+            );
+        }
+    }
+}
