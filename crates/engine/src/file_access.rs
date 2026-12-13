@@ -525,7 +525,7 @@ mod tests {
     }
 
     /// If a symlink is swapped in between `symlink_metadata` and `canonicalize`, `resolve_entry`
-    /// ignores any canonical path that leaves the entry's folder or changes its name (#9292, #9397).
+    /// ignores any canonical path that leaves the entry's folder or, off Unix, changes its name (#9292, #9397, #9368).
     #[test]
     fn canonicalize_leaving_the_folder_is_not_accepted_by_resolve_entry() {
         let (base, roots) = folders("canonicalize-race");
@@ -544,11 +544,16 @@ mod tests {
         assert!(!super::inside(&resolved, &canon_out));
         assert!(roots.check(&outside_str, Access::Write).is_err());
 
-        // Same folder and same file identity, different name: `accept_canonical_entry` rejects it on the name check.
+        // Same folder and same file identity, different name: Unix skips the name check and accepts the
+        // hardlink (#9368); elsewhere `accept_canonical_entry` rejects it on the name check.
         let different_name = canon_outside.join("Other.txt");
         std::fs::hard_link(&outside_file, &different_name).unwrap();
-        let resolved_other = super::resolve_entry_with(&outside_str, |_| Ok(different_name)).unwrap();
-        assert_eq!(resolved_other, canon_outside.join("Doc.txt"));
+        let resolved_other = super::resolve_entry_with(&outside_str, |_| Ok(different_name.clone())).unwrap();
+        if cfg!(unix) {
+            assert_eq!(resolved_other, different_name);
+        } else {
+            assert_eq!(resolved_other, canon_outside.join("Doc.txt"));
+        }
 
         // Same folder, same file identity: `resolve_entry` accepts the canonical path.
         let same_entry = canon_outside.join("Doc.txt");
