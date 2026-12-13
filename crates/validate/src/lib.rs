@@ -417,8 +417,9 @@ fn classify_doctype_entry(
     if is_main_document(entry_name, entry_content_type) {
         return Some(DoctypeRole::MainDocument);
     }
-    // Windows Word refuses a settings part with a DOCTYPE however its content type is cased (#7736 K3/K4).
-    if entry_content_type.is_some_and(|ct| ct.eq_ignore_ascii_case(package::SETTINGS_CONTENT_TYPE)) {
+    // Windows Word refuses a settings part with a DOCTYPE however its content type is cased (#7736 K3/K4);
+    // manifest normalization lowercases `type/subtype` once at parse time (#8182).
+    if entry_content_type == Some(package::SETTINGS_CONTENT_TYPE) {
         return Some(DoctypeRole::Settings);
     }
     let ct_role = content_type_doctype_role(entry_content_type);
@@ -487,7 +488,7 @@ fn content_type_doctype_role(content_type: Option<&str>) -> Option<DoctypeRole> 
         Some(package::FONT_TABLE_CONTENT_TYPE) => Some(DoctypeRole::FontTable),
         Some(package::THEME_CONTENT_TYPE) => Some(DoctypeRole::Theme),
         Some(package::NUMBERING_CONTENT_TYPE) => Some(DoctypeRole::Numbering),
-        Some("application/vnd.ms-word.stylesWithEffects+xml") => Some(DoctypeRole::StylesWithEffects),
+        Some("application/vnd.ms-word.styleswitheffects+xml") => Some(DoctypeRole::StylesWithEffects),
         Some(package::HEADER_CONTENT_TYPE) => Some(DoctypeRole::Header),
         Some(package::FOOTER_CONTENT_TYPE) => Some(DoctypeRole::Footer),
         Some(package::FOOTNOTES_CONTENT_TYPE) => Some(DoctypeRole::Footnotes),
@@ -499,7 +500,7 @@ fn content_type_doctype_role(content_type: Option<&str>) -> Option<DoctypeRole> 
         Some(package::COMMENTS_IDS_CONTENT_TYPE) => Some(DoctypeRole::CommentsIds),
         Some(package::PEOPLE_CONTENT_TYPE) => Some(DoctypeRole::People),
         Some("application/vnd.openxmlformats-package.core-properties+xml") => Some(DoctypeRole::CoreProperties),
-        Some("application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml") => Some(DoctypeRole::DiagramData),
+        Some("application/vnd.openxmlformats-officedocument.drawingml.diagramdata+xml") => Some(DoctypeRole::DiagramData),
         Some("application/vnd.ms-office.classificationlabels+xml") => Some(DoctypeRole::LabelInfo),
         Some("application/vnd.ms-office.webextension+xml") => Some(DoctypeRole::WebExtension),
         _ => None,

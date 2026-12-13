@@ -16,10 +16,10 @@ use crate::scan::ParseGuard;
 pub(crate) const MAIN_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
 /// The template main-document content type (ECMA-376 Part 1 §11.3.10).
 pub(crate) const TEMPLATE_MAIN_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml";
-/// The macro-enabled main-document content type (`.docm`).
-pub(crate) const MACRO_MAIN_CONTENT_TYPE: &str = "application/vnd.ms-word.document.macroEnabled.main+xml";
-/// The macro-enabled template main-document content type (`.dotm`).
-pub(crate) const MACRO_TEMPLATE_MAIN_CONTENT_TYPE: &str = "application/vnd.ms-word.template.macroEnabled.main+xml";
+/// The macro-enabled main-document content type (`.docm`), lowercased to match manifest identity normalization.
+pub(crate) const MACRO_MAIN_CONTENT_TYPE: &str = "application/vnd.ms-word.document.macroenabled.main+xml";
+/// The macro-enabled template main-document content type (`.dotm`), lowercased to match manifest identity normalization.
+pub(crate) const MACRO_TEMPLATE_MAIN_CONTENT_TYPE: &str = "application/vnd.ms-word.template.macroenabled.main+xml";
 /// Every content type a package's main document part may carry: document, template, and their
 /// macro-enabled variants. They are spellings of one main type, not different kinds of part.
 pub(crate) const MAIN_CONTENT_TYPES: &[&str] =
@@ -35,10 +35,10 @@ pub(crate) const HEADER_CONTENT_TYPE: &str = "application/vnd.openxmlformats-off
 pub(crate) const FOOTER_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml";
 /// The comments part's content type.
 pub(crate) const COMMENTS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml";
-/// The commentsExtended part's content type.
-pub(crate) const COMMENTS_EXTENDED_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml";
-/// The commentsIds part's content type.
-pub(crate) const COMMENTS_IDS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsIds+xml";
+/// The commentsExtended part's content type (lowercased for normalized matching).
+pub(crate) const COMMENTS_EXTENDED_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsextended+xml";
+/// The commentsIds part's content type (lowercased for normalized matching).
+pub(crate) const COMMENTS_IDS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsids+xml";
 /// The footnotes part's content type.
 pub(crate) const FOOTNOTES_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml";
 /// The endnotes part's content type.
@@ -49,14 +49,14 @@ pub(crate) const NUMBERING_CONTENT_TYPE: &str = "application/vnd.openxmlformats-
 pub(crate) const STYLES_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml";
 /// The settings part's content type.
 pub(crate) const SETTINGS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml";
-/// The font table part's content type.
-pub(crate) const FONT_TABLE_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml";
+/// The font table part's content type (lowercased for normalized matching).
+pub(crate) const FONT_TABLE_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.fonttable+xml";
 /// The theme part's content type.
 pub(crate) const THEME_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.theme+xml";
 /// The glossary document part's content type.
 pub(crate) const GLOSSARY_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.glossary+xml";
-/// The web-settings part's content type (ECMA-376 Part 1 §11.3.13).
-pub(crate) const WEB_SETTINGS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.webSettings+xml";
+/// The web-settings part's content type (ECMA-376 Part 1 §11.3.13; lowercased for normalized matching).
+pub(crate) const WEB_SETTINGS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.websettings+xml";
 /// The people part's content type (MS-DOCX; absent from ECMA-376 Part 1).
 pub(crate) const PEOPLE_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.people+xml";
 /// The chart part's content type (ECMA-376 Part 1 §14.2.1).
@@ -64,8 +64,8 @@ pub(crate) const CHART_CONTENT_TYPE: &str = "application/vnd.openxmlformats-offi
 /// The plain-XML content type a custom XML item and a bibliography part require
 /// (ECMA-376 Part 1 §§15.2.5, 15.2.3).
 pub(crate) const XML_CONTENT_TYPE: &str = "application/xml";
-/// A custom-XML item-properties part's content type.
-pub(crate) const CUSTOM_XML_PROPS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.customXmlProperties+xml";
+/// A custom-XML item-properties part's content type (lowercased for normalized matching).
+pub(crate) const CUSTOM_XML_PROPS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.customxmlproperties+xml";
 /// The custom document-properties part's content type (docProps/custom.xml).
 pub(crate) const CUSTOM_PROPERTIES_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.custom-properties+xml";
 
@@ -87,6 +87,8 @@ pub(crate) struct Entry {
 }
 
 /// `[Content_Types].xml`: Override by part name, else Default by extension (both case-insensitive).
+/// Recorded content-type values have their `type/subtype` essence lowercased once at parse time
+/// while preserving any `;...` parameter text verbatim.
 /// Duplicate declarations are recorded too, for `CT-DUP-DEFAULT`/`CT-DUP-OVERRIDE`.
 #[derive(Default)]
 pub(crate) struct ContentTypes {
@@ -679,11 +681,12 @@ fn decode_entry(e: &mut Entry) {
     e.decode_error = decode_error;
 }
 
-/// Whether a content type denotes XML text: a `+xml` suffix, `text/xml` or `application/xml`. The
-/// relationships type (`application/vnd.openxmlformats-package.relationships+xml`) matches by
-/// suffix.
+/// Whether a content type denotes XML text: a `+xml` suffix, `text/xml` or `application/xml` on
+/// the normalized `type/subtype` essence (even when parameters follow `;`). The relationships
+/// type (`application/vnd.openxmlformats-package.relationships+xml`) matches by suffix.
 pub(crate) fn is_xml_content_type(ct: &str) -> bool {
-    ct.ends_with("+xml") || ct == "text/xml" || ct == "application/xml"
+    let essence = ct.split(';').next().unwrap_or(ct).trim_end_matches(|c: char| c.is_ascii_whitespace());
+    essence.ends_with("+xml") || essence == "text/xml" || essence == "application/xml"
 }
 
 /// Whether a part is XML text (a part the XML pass decodes and parses).
@@ -2182,10 +2185,24 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     let key = attr_plain(e, b"PartName").or_else(|| attr_plain(e, b"Extension"));
     let Some(key) = key else { return };
     let Some(value) = attr_plain(e, b"ContentType") else { return };
+    let value = lowercase_media_essence(&value);
     let key = key.trim_start_matches('/').to_ascii_lowercase();
     let (map, dups) = if l == b"Override" { (&mut ct.overrides, &mut ct.dup_overrides) } else { (&mut ct.defaults, &mut ct.dup_defaults) };
     if map.insert(key.clone(), value).is_some() {
         dups.insert(key);
+    }
+}
+
+/// Lowercase the `type/subtype` essence of a content type while preserving any `;...` parameter text verbatim.
+fn lowercase_media_essence(raw: &str) -> String {
+    match raw.find(';') {
+        Some(semi) => {
+            let mut out = String::with_capacity(raw.len());
+            out.push_str(&raw[..semi].to_ascii_lowercase());
+            out.push_str(&raw[semi..]);
+            out
+        }
+        None => raw.to_ascii_lowercase(),
     }
 }
 
