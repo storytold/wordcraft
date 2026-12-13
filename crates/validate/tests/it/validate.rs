@@ -2227,6 +2227,27 @@ fn fld_end_after_alternate_content_with_complete_fields_is_still_unbalanced() {
     assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
 }
 
+/// An end in a later mc:AlternateContent closes the begin an earlier block left open, so the begin cannot also
+/// excuse a stray field end after both blocks.
+#[test]
+fn fld_end_in_later_alternate_content_closes_earlier_begin_so_stray_end_is_unbalanced() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"begin\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"begin\"/></mc:Fallback>",
+        "</mc:AlternateContent></w:r></w:p>",
+        "<w:p><w:r><mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"end\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"end\"/></mc:Fallback>",
+        "</mc:AlternateContent></w:r></w:p>",
+        "<w:p><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+}
+
 /// An mc:AlternateContent that holds no field cannot hide a begin: a stray field end after it is still unbalanced.
 #[test]
 fn fld_end_after_alternate_content_without_field_is_still_unbalanced() {

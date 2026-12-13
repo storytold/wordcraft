@@ -1545,7 +1545,7 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
     if is_alt {
         state.alt_depth += 1;
         state.alt_seq += 1;
-        let fld_in = state.alt_stack.last().filter(|outer| outer.branch != 0).map_or(0, |outer| outer.fld_open);
+        let fld_in = state.alt_stack.last().filter(|outer| outer.branch != 0).map_or(state.fld_alt_begins, |outer| outer.fld_open);
         state.alt_stack.push(AltCtx {
             seq: state.alt_seq,
             branch: 0,
@@ -2832,8 +2832,9 @@ struct AltCtx {
     /// `w:fldChar` begins (or ones of unreadable type) open in the current branch: those it inherits from
     /// `fld_in`, plus its own, minus the ends that close one.
     fld_open: u32,
-    /// The open count this block starts with: the enclosing branch's `fld_open` when nested inside one, else 0.
-    /// Every branch starts from it, and a block with no branch leaves it unchanged.
+    /// The open count this block starts with: the enclosing branch's `fld_open` when nested inside one, else
+    /// `State::fld_alt_begins` (a top-level block stores its result back there). Every branch starts from it, and
+    /// a block with no branch leaves it unchanged.
     fld_in: u32,
     /// The largest `fld_open` any closed branch of this block left (`None` before the first closes): only one
     /// branch is ever used, so this is the open count the block leaves, handed outward when the block closes. It
@@ -3432,13 +3433,25 @@ fn note_skipped_fld_char(state: &mut State, id: &ElemId, attrs: &[Attribute], re
     let Some(attr) = select_fld_char_type(attrs, res) else {
         return;
     };
-    let ctx = state.alt_stack.last_mut().filter(|ctx| ctx.branch != 0);
-    match (crate::xml::attr_value_legacy(attr).as_deref(), ctx) {
-        (Some("separate"), _) => {}
-        (Some("end"), Some(ctx)) => ctx.fld_open = ctx.fld_open.saturating_sub(1),
-        (Some("end"), None) => {}
-        (_, Some(ctx)) => ctx.fld_open = ctx.fld_open.saturating_add(1),
-        (_, None) => state.fld_alt_begins = state.fld_alt_begins.saturating_add(1),
+    let kind = crate::xml::attr_value_legacy(attr);
+    let Some(ctx) = state.alt_stack.last_mut() else {
+        // No block at all: count the begin toward `State::fld_alt_begins` at once.
+        if !matches!(kind.as_deref(), Some("separate" | "end")) {
+            state.fld_alt_begins = state.fld_alt_begins.saturating_add(1);
+        }
+        return;
+    };
+    let in_branch = ctx.branch != 0;
+    match (kind.as_deref(), in_branch) {
+        (Some("separate"), _) | (Some("end"), false) => {}
+        (Some("end"), true) => ctx.fld_open = ctx.fld_open.saturating_sub(1),
+        (_, true) => ctx.fld_open = ctx.fld_open.saturating_add(1),
+        // A begin in a block but outside its branches is open in every outcome: count it in the block's result,
+        // which replaces `fld_alt_begins` when the block closes.
+        (_, false) => {
+            ctx.fld_in = ctx.fld_in.saturating_add(1);
+            ctx.fld_max_open = ctx.fld_max_open.map(|max| max.saturating_add(1));
+        }
     }
 }
 
@@ -3466,8 +3479,9 @@ fn close_fld_branch(state: &mut State, prev: Option<(u32, bool, bool)>) {
 }
 
 /// Hand the open count a closed `mc:AlternateContent` block leaves outward: to the enclosing block's branch when
-/// the block is nested inside another skipped branch (replacing its count, which the block started from and may
-/// have lowered), otherwise to `State::fld_alt_begins`, where each may excuse one later depth-0 end.
+/// the block is nested inside another skipped branch, otherwise to `State::fld_alt_begins`, where each may excuse
+/// one later depth-0 end. Either way the count replaces the one the block started from (and may have lowered), so
+/// an end in a later top-level block closes a begin an earlier block left.
 fn hand_out_fld_begins(state: &mut State, open: u32) {
     observation_contract! {
         rules: "-";
@@ -3480,7 +3494,7 @@ fn hand_out_fld_begins(state: &mut State, open: u32) {
 
     match state.alt_stack.last_mut().filter(|outer| outer.branch != 0) {
         Some(outer) => outer.fld_open = open,
-        None => state.fld_alt_begins = state.fld_alt_begins.saturating_add(open),
+        None => state.fld_alt_begins = open,
     }
 }
 
