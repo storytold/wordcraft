@@ -1800,10 +1800,14 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
         package_loss: "independent";
     }
 
-    acc.ran("CONTENTPART-TYPE");
+    let mut completion = JoinCompletion::vacuous();
     for (owner, ids) in content_parts {
+        if ids.is_empty() {
+            continue;
+        }
         let rels_name = package::rels_part_name(owner);
         if package::is_case_collided(pkg, &rels_name) {
+            completion.skipped = true;
             continue;
         }
         let Some(rp) = pkg.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case(&rels_name)) else { continue };
@@ -1816,6 +1820,7 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
             let Resolution::One(rel) = by_id.resolve(id.as_str()) else { continue };
             let Some(target) = &rel.target_abs else { continue };
             let Some(ct) = pkg.content_types.of(target) else { continue };
+            completion.active = true;
             if !ct.eq_ignore_ascii_case("text/xml") {
                 acc.add(
                     &CONTENTPART_TYPE,
@@ -1824,6 +1829,9 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
                 );
             }
         }
+    }
+    if completion.ran() {
+        acc.ran("CONTENTPART-TYPE");
     }
 }
 
@@ -1983,9 +1991,11 @@ fn check_rels(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             }
         }
     }
-    acc.ran("REL-TYPED");
-    check_typed_targets(pkg, acc);
-    check_typed_image_refs(pkg, &refs, acc);
+    let typed_targets = check_typed_targets(pkg, acc);
+    let typed_images = check_typed_image_refs(pkg, &refs, acc);
+    if typed_targets.merge(typed_images).ran() {
+        acc.ran("REL-TYPED");
+    }
     if check_part_refs(pkg, xml, acc).ran() {
         acc.ran("REL-REF-MISSING");
     }
@@ -2067,7 +2077,7 @@ fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletio
 /// an image part; anything else is `REL-TYPED` at the referencing part. The check keeps the element
 /// identity, so it applies to every owner (including a header's own image references, resolved
 /// against the header's `.rels`).
-fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &mut Acc) {
+fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &mut Acc) -> JoinCompletion {
     observation_contract! {
         rules: "REL-TYPED";
         collections: "field.content_types*2,field.incomplete*1,field.rels*1,lookup.content_unavailable*1,type.HashSet*2,type.Vec*1";
@@ -2077,9 +2087,14 @@ fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &
         package_loss: "REL-TYPED";
     }
 
+    let mut completion = JoinCompletion::vacuous();
     for (part, values) in refs {
+        if !values.iter().any(|r| r.image) {
+            continue;
+        }
         let rels_name = rels_part_name(part);
         if package::is_case_collided(pkg, &rels_name) {
+            completion.skipped = true;
             continue;
         }
         let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&rels_name)) else { continue };
@@ -2093,6 +2108,7 @@ fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &
             }
             let Resolution::One(rel) = by_id.resolve(r.value.as_str()) else { continue };
             if rel.role.kind() != Some("image") {
+                completion.active = true;
                 acc.add_proven(
                     &REL_TYPED,
                     Some(part.clone()),
@@ -2113,35 +2129,42 @@ fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &
                     Resolution::Ambiguous(_) => true,
                 }) {
                     let ct = pkg.content_types.of(target);
-                    if (!pkg.content_types.incomplete || ct.is_some()) && !ct.is_some_and(|c| c.starts_with("image/")) {
-                        let msg = format!(
-                            "an image element in {part} references relationship {}, whose target {target} has content type {}",
-                            r.value,
-                            ct.unwrap_or("(none)")
-                        );
-                        if ct.is_some() {
-                            acc.add_proven(&REL_TYPED, Some(part.clone()), msg);
-                        } else {
-                            acc.add(&REL_TYPED, Some(part.clone()), msg);
+                    if !pkg.content_types.incomplete || ct.is_some() {
+                        completion.active = true;
+                        if !ct.is_some_and(|c| c.starts_with("image/")) {
+                            let msg = format!(
+                                "an image element in {part} references relationship {}, whose target {target} has content type {}",
+                                r.value,
+                                ct.unwrap_or("(none)")
+                            );
+                            if ct.is_some() {
+                                acc.add_proven(&REL_TYPED, Some(part.clone()), msg);
+                            } else {
+                                acc.add(&REL_TYPED, Some(part.clone()), msg);
+                            }
                         }
                     }
                 }
-            } else if r.attr != "link" && !(r.vml && r.attr == "id") {
-                // `a:blip`'s `r:embed` names an embedded image and must resolve to a part inside
-                // the package; only `r:link` may legitimately point at an external resource (H4).
-                // A VML `v:imagedata` carries its image in `r:id`, which is how a linked picture
-                // names its external image relationship, so it may be external too (#10686).
-                acc.add_proven(
-                    &REL_TYPED,
-                    Some(part.clone()),
-                    format!(
-                        "an image element in {part} references relationship {} with r:{}, which is an external relationship with no internal image target",
-                        r.value, r.attr
-                    ),
-                );
+            } else {
+                completion.active = true;
+                if r.attr != "link" && !(r.vml && r.attr == "id") {
+                    // `a:blip`'s `r:embed` names an embedded image and must resolve to a part inside
+                    // the package; only `r:link` may legitimately point at an external resource (H4).
+                    // A VML `v:imagedata` carries its image in `r:id`, which is how a linked picture
+                    // names its external image relationship, so it may be external too (#10686).
+                    acc.add_proven(
+                        &REL_TYPED,
+                        Some(part.clone()),
+                        format!(
+                            "an image element in {part} references relationship {} with r:{}, which is an external relationship with no internal image target",
+                            r.value, r.attr
+                        ),
+                    );
+                }
             }
         }
     }
+    completion
 }
 
 /// Collect the set of relationship IDs declared in `part`'s `.rels` file.
@@ -2163,7 +2186,7 @@ fn part_rel_ids(pkg: &Package, part: &str) -> HashSet<RelId> {
 }
 
 /// Verify that typed relationships in the main document part target parts with matching content types.
-fn check_typed_targets(pkg: &Package, acc: &mut Acc) {
+fn check_typed_targets(pkg: &Package, acc: &mut Acc) -> JoinCompletion {
     observation_contract! {
         rules: "REL-TYPED";
         collections: "field.content_types*2,field.incomplete*1,field.rels*2,lookup.content_unavailable*1";
@@ -2173,6 +2196,7 @@ fn check_typed_targets(pkg: &Package, acc: &mut Acc) {
         package_loss: "REL-TYPED";
     }
 
+    let mut completion = JoinCompletion::vacuous();
     // Every conclusion here compares a target's declared content type; when the manifest's content
     // could not be read, a target's type is UNKNOWN, not absent, so no type conclusion is
     // established. (The run is already INCOMPLETE from loading the manifest.)
@@ -2182,22 +2206,26 @@ fn check_typed_targets(pkg: &Package, acc: &mut Acc) {
         Resolution::Unknown(_) => true,
         Resolution::Ambiguous(_) => true,
     } {
-        return;
+        return completion;
     }
-    let Resolution::One(main) = &pkg.main else { return };
+    let Resolution::One(main) = &pkg.main else { return completion };
     let want = rels_part_name(main);
     if package::is_case_collided(pkg, &want) {
-        return;
+        completion.skipped = true;
+        return completion;
     }
     let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want)) else {
         acc.note(format!("the main part {main} has no relationships part; typed targets were not checked"));
-        return;
+        return completion;
     };
     for r in &rp.rels {
         let Some(target) = &r.target_abs else { continue };
         let ct = pkg.content_types.of(target);
         if ct.is_none() && pkg.content_types.incomplete {
             continue;
+        }
+        if matches!(r.role.kind(), Some("header" | "footer" | "image")) {
+            completion.active = true;
         }
         let (matched, message) = match r.role.kind() {
             Some("header") if ct != Some(package::HEADER_CONTENT_TYPE) => (true, header_footer_message("header", &r.id, target, ct)),
@@ -2215,6 +2243,7 @@ fn check_typed_targets(pkg: &Package, acc: &mut Acc) {
             }
         }
     }
+    completion
 }
 
 /// Format an error message for mismatched header or footer relationship targets.

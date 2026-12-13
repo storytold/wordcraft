@@ -1900,3 +1900,119 @@ fn cr5_4903320477_unrelated_data_collision_preserves_unused_media_magic_warning(
         );
     }
 }
+
+/// CR 4903320472: `CONTENTPART-TYPE` must not be credited in `checks_run` when the collision guard
+/// skips the only owner before any type comparison, and must retain credit when an independent
+/// owner completes a comparison.
+#[test]
+fn cr5_4903320472_contentpart_type_omits_credit_when_sole_owner_skips() {
+    let cp_rel = r#"<Relationship Id="rCp" Type="http://example.com/contentPartTarget" Target="data/item.xml"/>"#;
+    let cp_markup = r#"<w:p><w:sdt><w:sdtContent><w:r><w:contentPart r:id="rCp"/></w:r></w:sdtContent></w:sdt></w:p>"#;
+
+    // 1. Sole contentPart owner skips due to collided `word/_rels/document.xml.rels`.
+    {
+        let mut base = Doc::minimal();
+        base.remove("word/_rels/document.xml.rels");
+        base.set_document(cp_markup);
+        base.add_with_override("word/data/item.xml", "application/xml", b"<root/>".to_vec());
+        let reports =
+            validate_cd_permutations(&base, &[("word/_rels/document.xml.rels", rels_xml(cp_rel)), ("word/_rels/Document.xml.rels", rels_xml(""))]);
+        assert_all_permutations_invariant(&reports, "CR 4903320472 sole contentPart owner skipped");
+        assert!(
+            !reports[0].checks_run.contains(&"CONTENTPART-TYPE"),
+            "CONTENTPART-TYPE must not be in checks_run when sole owner skipped: {:?}",
+            reports[0].checks_run
+        );
+    }
+
+    // 2. Independent owner (`word/header1.xml`) completes a comparison alongside the skipped owner.
+    {
+        let mut base = Doc::minimal();
+        base.remove("word/_rels/document.xml.rels");
+        base.set_document(cp_markup);
+        base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/data/item.xml", "text/xml"), ("/word/header1.xml", CT_HEADER)]));
+        base.set("word/data/item.xml", "<root/>");
+        base.set("word/header1.xml", format!(r#"<w:hdr {NS}>{cp_markup}</w:hdr>"#));
+        base.set("word/_rels/header1.xml.rels", rels_xml(cp_rel));
+        let reports =
+            validate_cd_permutations(&base, &[("word/_rels/document.xml.rels", rels_xml(cp_rel)), ("word/_rels/Document.xml.rels", rels_xml(""))]);
+        assert_all_permutations_invariant(&reports, "CR 4903320472 independent contentPart owner completes");
+        assert!(
+            reports[0].checks_run.contains(&"CONTENTPART-TYPE"),
+            "CONTENTPART-TYPE must remain in checks_run when an independent owner completes a comparison: {:?}",
+            reports[0].checks_run
+        );
+    }
+}
+
+/// CR 4903320475: `REL-TYPED` must not be credited in `checks_run` when both typed-target and
+/// image-reference comparisons skip due to collided `.rels` twins, and must retain credit when an
+/// independent source completes either path.
+#[test]
+fn cr5_4903320475_rel_typed_omits_credit_when_both_paths_skip() {
+    let a_ns = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    let blip_doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document {NS} xmlns:a="{a_ns}"><w:body><w:p><w:r><w:drawing><a:blip r:embed="rImg"/></w:drawing></w:r></w:p></w:body></w:document>"#
+    );
+    let img_rel = rel("rImg", "image", "media/pic.png");
+    let png_bytes = b"\x89PNG\r\n\x1a\npng body".to_vec();
+
+    // 1. Both typed-target and image-reference paths skip due to collided `document.xml.rels`.
+    {
+        let mut base = Doc::minimal();
+        base.remove("word/_rels/document.xml.rels");
+        base.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
+        base.set("word/media/pic.png", png_bytes.clone());
+        base.set("word/document.xml", blip_doc.clone());
+        let reports =
+            validate_cd_permutations(&base, &[("word/_rels/document.xml.rels", rels_xml(&img_rel)), ("word/_rels/Document.xml.rels", rels_xml(""))]);
+        assert_all_permutations_invariant(&reports, "CR 4903320475 both REL-TYPED paths skipped");
+        assert!(
+            !reports[0].checks_run.contains(&"REL-TYPED"),
+            "REL-TYPED must not be in checks_run when both paths skipped: {:?}",
+            reports[0].checks_run
+        );
+    }
+
+    // 2. Independent image-reference source (`word/header1.xml`) completes while `document.xml.rels` skips.
+    {
+        let mut base = Doc::minimal();
+        base.remove("word/_rels/document.xml.rels");
+        base.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[("/word/header1.xml", CT_HEADER)]));
+        base.set("word/media/pic.png", png_bytes.clone());
+        base.set("word/document.xml", blip_doc.clone());
+        base.set(
+            "word/header1.xml",
+            format!(r#"<w:hdr {NS} xmlns:a="{a_ns}"><w:p><w:r><w:drawing><a:blip r:embed="rImg"/></w:drawing></w:r></w:p></w:hdr>"#),
+        );
+        base.set("word/_rels/header1.xml.rels", rels_xml(&img_rel));
+        let reports =
+            validate_cd_permutations(&base, &[("word/_rels/document.xml.rels", rels_xml(&img_rel)), ("word/_rels/Document.xml.rels", rels_xml(""))]);
+        assert_all_permutations_invariant(&reports, "CR 4903320475 independent image-ref source completes");
+        assert!(
+            reports[0].checks_run.contains(&"REL-TYPED"),
+            "REL-TYPED must stay in checks_run when an independent image-ref source completes: {:?}",
+            reports[0].checks_run
+        );
+    }
+
+    // 3. Independent typed-target source (`word/_rels/document.xml.rels`) completes while `header1.xml.rels` skips.
+    {
+        let mut base = Doc::minimal();
+        base.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[("/word/header1.xml", CT_HEADER)]));
+        base.set("word/media/pic.png", png_bytes);
+        base.set_doc_rels(&img_rel);
+        base.set(
+            "word/header1.xml",
+            format!(r#"<w:hdr {NS} xmlns:a="{a_ns}"><w:p><w:r><w:drawing><a:blip r:embed="rImg"/></w:drawing></w:r></w:p></w:hdr>"#),
+        );
+        let reports =
+            validate_cd_permutations(&base, &[("word/_rels/header1.xml.rels", rels_xml(&img_rel)), ("word/_rels/Header1.xml.rels", rels_xml(""))]);
+        assert_all_permutations_invariant(&reports, "CR 4903320475 independent typed-target source completes");
+        assert!(
+            reports[0].checks_run.contains(&"REL-TYPED"),
+            "REL-TYPED must stay in checks_run when main typed-target check completes: {:?}",
+            reports[0].checks_run
+        );
+    }
+}
