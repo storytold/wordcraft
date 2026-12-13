@@ -4545,7 +4545,7 @@ fn finish_media_checks(mut state: MediaPassState<'_>, acc: &mut Acc) {
             Ok(())
         };
         match deferred.walk.resume(&mut reserve) {
-            Ok(tiff_admission::OwnedAdmission::Admitted(_, _, _)) => {
+            Ok(tiff_admission::OwnedAdmission::Admitted) => {
                 // A paused walk already hit a defect or traversal bound and cannot admit.
             }
             Ok(tiff_admission::OwnedAdmission::MalformedOrCyclic(bound)) => {
@@ -4667,7 +4667,7 @@ fn check_media(pkg: &Package, xml: &XmlScan, source_bytes: Option<&[u8]>, acc: &
             acc.set_incomplete();
             continue;
         }
-        assess_mismatched_media_payload(e, kind, &mut scratch_payload, &mut state, acc);
+        assess_mismatched_media_payload(e, kind, &scratch_payload, &mut state, acc);
     }
     drop(scratch_payload);
     drop(entry_reader);
@@ -4675,18 +4675,12 @@ fn check_media(pkg: &Package, xml: &XmlScan, source_bytes: Option<&[u8]>, acc: &
     Ok(())
 }
 
-/// Assess one referenced mismatched media payload from a reused scratch buffer, moving ownership
-/// out only when a paused TIFF walk needs deferred continuation.
-fn assess_mismatched_media_payload<'a>(
-    e: &'a package::Entry,
-    kind: &'static str,
-    payload: &mut Vec<u8>,
-    state: &mut MediaPassState<'a>,
-    acc: &mut Acc,
-) {
+/// Assess one referenced mismatched media payload from a reused scratch buffer. Paused TIFF walks
+/// copy only their live slice so `scratch_payload`'s capacity stays owned by the loop.
+fn assess_mismatched_media_payload<'a>(e: &'a package::Entry, kind: &'static str, payload: &[u8], state: &mut MediaPassState<'a>, acc: &mut Acc) {
     observation_contract! {
         rules: "MEDIA-MAGIC";
-        collections: "field.deferred_tiffs*1,field.media_warnings*2,field.tiff_decode_limited*1,field.tiff_directory_bound*1,field.tiff_directory_incomplete*1,type.Vec*1";
+        collections: "field.deferred_tiffs*1,field.media_warnings*2,field.tiff_decode_limited*1,field.tiff_directory_bound*1,field.tiff_directory_incomplete*1";
         scope: "single referenced mismatched media payload assessed from a reused buffer and released before loading the next candidate";
         loss: "unsupported alternate encoding or decode budget";
         fallback: "retain Error grade unless proven usable alternate; lost assessments mark the run incomplete without grading";
@@ -4710,12 +4704,7 @@ fn assess_mismatched_media_payload<'a>(
             false
         }
         Some(format) => {
-            let input = if format == Format::Tiff {
-                std::borrow::Cow::Owned(std::mem::take(payload))
-            } else {
-                std::borrow::Cow::Borrowed(payload.as_slice())
-            };
-            match decode_alternate_image_step(format, input, acc.limits.part_bytes, &mut state.decode_bytes, true) {
+            match decode_alternate_image_step(format, payload, acc.limits.part_bytes, &mut state.decode_bytes, true) {
                 Ok(AlternateStep::Done(AlternateAssessment::Usable)) => true,
                 Ok(AlternateStep::Done(AlternateAssessment::Unusable)) => false,
                 Ok(AlternateStep::WebpProbeFailed(error)) => {
@@ -4851,7 +4840,7 @@ enum AlternateStep {
 /// Verify the raster with a bounded decoder and charge the assessment even on failure.
 #[cfg(test)]
 fn decode_alternate_image(format: Format, bytes: &[u8], per_part: u64, remaining: &mut u64) -> Result<AlternateAssessment, CodecError> {
-    match decode_alternate_image_step(format, std::borrow::Cow::Borrowed(bytes), per_part, remaining, false)? {
+    match decode_alternate_image_step(format, bytes, per_part, remaining, false)? {
         AlternateStep::Done(assessment) => Ok(assessment),
         AlternateStep::WebpProbeFailed(error) => Err(error),
         AlternateStep::DeferredTiff(_) => Ok(AlternateAssessment::Unassessed),
@@ -4864,14 +4853,14 @@ fn decode_alternate_image(format: Format, bytes: &[u8], per_part: u64, remaining
 /// assessments of neighbouring parts before spending shared decode budget on continuation work.
 fn decode_alternate_image_step(
     format: Format,
-    bytes: std::borrow::Cow<'_, [u8]>,
+    bytes: &[u8],
     per_part: u64,
     remaining: &mut u64,
     defer_tiff_continuation: bool,
 ) -> Result<AlternateStep, CodecError> {
     observation_contract! {
         rules: "-";
-        collections: "type.Vec*2";
+        collections: "type.Vec*1";
         scope: "the admitted TIFF directory graph's main chain, within the part byte and metadata limits";
         loss: "directory walk incomplete, or the alternate image decode budget";
         fallback: "leave the image unassessed";
@@ -4891,28 +4880,26 @@ fn decode_alternate_image_step(
     };
     // Reserve before inspecting headers. Keep the debit on any early return.
     let mut main_chain = Vec::new();
-    let owned_tiff_buf: Vec<u8>;
     let bytes: &[u8] = if format == Format::Tiff {
         reserve(8192)?;
         if defer_tiff_continuation {
-            match tiff_admission::start_owned(bytes.into_owned(), &mut reserve)? {
-                tiff_admission::OwnedAdmissionStep::Done(tiff_admission::OwnedAdmission::Admitted(buf, end, chain)) => {
+            match tiff_admission::start(bytes, &mut reserve)? {
+                tiff_admission::AdmissionStep::Done(tiff_admission::Admission::Admitted(payload, chain)) => {
                     main_chain = chain;
-                    owned_tiff_buf = buf;
-                    owned_tiff_buf.get(..end).unwrap_or(&owned_tiff_buf)
+                    payload
                 }
-                tiff_admission::OwnedAdmissionStep::Done(tiff_admission::OwnedAdmission::MalformedOrCyclic(bound)) => {
+                tiff_admission::AdmissionStep::Done(tiff_admission::Admission::MalformedOrCyclic(bound)) => {
                     return Ok(AlternateStep::Done(AlternateAssessment::IncompleteTiffDirectory(bound)));
                 }
-                tiff_admission::OwnedAdmissionStep::Done(tiff_admission::OwnedAdmission::Limited(reason)) => {
+                tiff_admission::AdmissionStep::Done(tiff_admission::Admission::Limited(reason)) => {
                     return Err(CodecError::LimitExceeded(reason));
                 }
-                tiff_admission::OwnedAdmissionStep::Paused(walk) => {
+                tiff_admission::AdmissionStep::Paused(walk) => {
                     return Ok(AlternateStep::DeferredTiff(DeferredTiff { walk, part_remaining: per_part.saturating_sub(preflight) }));
                 }
             }
         } else {
-            match tiff_admission::payload(&bytes, reserve)? {
+            match tiff_admission::payload(bytes, reserve)? {
                 tiff_admission::Admission::Admitted(payload, chain) => {
                     main_chain = chain;
                     payload
@@ -4931,7 +4918,7 @@ fn decode_alternate_image_step(
             Format::Png | Format::Gif | Format::Bmp | Format::WebP => 2,
             _ => return Ok(AlternateStep::Done(AlternateAssessment::Unassessed)),
         };
-        let payload = media_boundary::coded_image(format, &bytes);
+        let payload = media_boundary::coded_image(format, bytes);
         reserve((payload.len() as u64).saturating_mul(factor).max(8192))?;
         payload
     };
@@ -11649,14 +11636,15 @@ mod budget_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// M3 regression: multiple referenced mismatched media (unrecognized, corrupt JPEG, and a
-    /// paused/deferred TIFF walk) stream in order through one open reader, preserving exact
-    /// finding and deferred-TIFF note order across `validate_path` and `validate_bytes`.
+    /// M3 regression: multiple referenced mismatched media with non-alphabetical names, a usable
+    /// alternate Warning, and multiple deferred TIFF outcomes (`Limited`, `MalformedOrCyclic` with
+    /// and without a branch bound) stream through one open reader, preserving exact finding grades,
+    /// deferred continuation priority, and full coverage-note sequence across path and bytes.
     #[test]
     fn streaming_mismatched_media_preserves_order_and_deferred_tiff() {
         let dir = std::env::temp_dir().join(format!("wc-validate-m3-8122-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let tiff_paused = {
+        let tiff_malformed_paused = {
             // Classic LE TIFF: root D0 at 8 with SubIFD=[D1, D2], D1 truncated/malformed, D2 valid -> pauses on D1!
             let d0_off = 8u32;
             let d1_off = d0_off + 2 + 2 * 12 + 4; // 38
@@ -11687,33 +11675,146 @@ mod budget_tests {
             b.extend(d2_off.to_le_bytes());
             b
         };
+        let build_entry_bound_paused_tiff = |second_malformed: bool| {
+            // D0 at 8: SubIFD=[D1, D2]. D1 declares 8,193 entries (> default max_entries=8,192),
+            // pausing with BranchBound("TIFF directory entry bound") and D2 still queued.
+            let d0_off = 8u32;
+            let d1_entries = 8_193u32;
+            let d1_off = d0_off + 2 + 2 * 12 + 4; // 38
+            let d2_off = d1_off + 2 + d1_entries * 12 + 4;
+            let d2_len = if second_malformed { 10u32 } else { 2 + 12 + 4 };
+            let sub_arr_off = d2_off + d2_len;
+            let mut b = b"II*\0\x08\0\0\0".to_vec();
+            b.extend(2u16.to_le_bytes());
+            b.extend(330u16.to_le_bytes());
+            b.extend(4u16.to_le_bytes());
+            b.extend(2u32.to_le_bytes());
+            b.extend(sub_arr_off.to_le_bytes());
+            b.extend(40001u16.to_le_bytes());
+            b.extend(4u16.to_le_bytes());
+            b.extend(1u32.to_le_bytes());
+            b.extend(0u32.to_le_bytes());
+            b.extend(0u32.to_le_bytes());
+            assert_eq!(b.len() as u32, d1_off);
+            b.extend((d1_entries as u16).to_le_bytes());
+            for tag_idx in 0..d1_entries {
+                b.extend(((1000 + tag_idx) as u16).to_le_bytes());
+                b.extend(4u16.to_le_bytes());
+                b.extend(1u32.to_le_bytes());
+                b.extend(0u32.to_le_bytes());
+            }
+            b.extend(0u32.to_le_bytes());
+            assert_eq!(b.len() as u32, d2_off);
+            if second_malformed {
+                b.extend(5u16.to_le_bytes());
+                b.extend([0u8; 8]);
+            } else {
+                b.extend(1u16.to_le_bytes());
+                b.extend(40002u16.to_le_bytes());
+                b.extend(4u16.to_le_bytes());
+                b.extend(1u32.to_le_bytes());
+                b.extend(0u32.to_le_bytes());
+                b.extend(0u32.to_le_bytes());
+            }
+            assert_eq!(b.len() as u32, sub_arr_off);
+            b.extend(d1_off.to_le_bytes());
+            b.extend(d2_off.to_le_bytes());
+            b
+        };
+        // Minimal valid 1x1 24-bit BMP stored under a `.png` name -> usable alternate -> Warning.
+        let valid_bmp_1x1 = {
+            let mut b = Vec::with_capacity(58);
+            b.extend_from_slice(b"BM");
+            b.extend_from_slice(&58u32.to_le_bytes()); // file size
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&54u32.to_le_bytes()); // pixel offset
+            b.extend_from_slice(&40u32.to_le_bytes()); // DIB header size
+            b.extend_from_slice(&1i32.to_le_bytes()); // width
+            b.extend_from_slice(&1i32.to_le_bytes()); // height
+            b.extend_from_slice(&1u16.to_le_bytes()); // planes
+            b.extend_from_slice(&24u16.to_le_bytes()); // bpp
+            b.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+            b.extend_from_slice(&4u32.to_le_bytes()); // image size
+            b.extend_from_slice(&2835i32.to_le_bytes());
+            b.extend_from_slice(&2835i32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&[0u8; 4]); // 1 RGB pixel + 1 pad byte
+            b
+        };
         let ct_m3 = format!(
             r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
             package::MAIN_CONTENT_TYPE
         )
         .into_bytes();
         let doc_m3 = format!(
-            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId1"/></w:drawing><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId2"/></w:drawing><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId3"/></w:drawing></w:r></w:p></w:body></w:document>"#
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId1"/></w:drawing><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId2"/></w:drawing><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId3"/></w:drawing><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId4"/></w:drawing><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId5"/></w:drawing><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId6"/></w:drawing></w:r></w:p></w:body></w:document>"#
         )
         .into_bytes();
-        let rels_m3 = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/m1.png"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/m2.png"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/m3.png"/></Relationships>"#.as_bytes().to_vec();
+        let rels_m3 = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/z_unrec.png"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/w_usable.png"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/d_tiff_malformed.png"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/b_tiff_bound_malformed.png"/><Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/a_tiff_limited.png"/><Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/c_bad_jpeg.png"/></Relationships>"#.as_bytes().to_vec();
+        // Deliberately non-alphabetical ZIP order to pin immediate vs deferred-priority vs warning order.
         let m3_zip = tiny_zip(&[
             ("[Content_Types].xml", ct_m3),
             ("_rels/.rels", package_rels()),
             ("word/_rels/document.xml.rels", rels_m3),
             ("word/document.xml", doc_m3),
-            ("word/media/m1.png", b"????unrecognized-payload-1".to_vec()),
-            ("word/media/m2.png", tiff_paused),
-            ("word/media/m3.png", b"\xFF\xD8\xFF\xE0bad-jpeg-payload-3".to_vec()),
+            ("word/media/z_unrec.png", b"????unrecognized-payload".to_vec()),
+            ("word/media/w_usable.png", valid_bmp_1x1),
+            ("word/media/d_tiff_malformed.png", tiff_malformed_paused),
+            ("word/media/b_tiff_bound_malformed.png", build_entry_bound_paused_tiff(true)),
+            ("word/media/a_tiff_limited.png", build_entry_bound_paused_tiff(false)),
+            ("word/media/c_bad_jpeg.png", b"\xFF\xD8\xFF\xE0bad-jpeg-payload".to_vec()),
         ]);
         let r7 = assert_path_matches_bytes(&dir, "streaming-mismatched-media-and-tiff", &m3_zip, Limits::default());
         assert_eq!(r7.verdict, Verdict::Fail, "{r7:?}");
-        let magic_parts: Vec<&str> = r7.findings.iter().filter(|f| f.rule == "MEDIA-MAGIC").filter_map(|f| f.part.as_deref()).collect();
-        assert_eq!(magic_parts, vec!["word/media/m1.png", "word/media/m2.png", "word/media/m3.png"]);
-        assert!(
-            r7.coverage_notes.iter().any(|n| n.contains("TIFF directory assessment stopped at word/media/m2.png")),
-            "expected deferred TIFF walk to resume and report malformed directory: {:?}",
-            r7.coverage_notes
+        let magic_findings: Vec<(&str, Severity, &str)> =
+            r7.findings.iter().filter(|f| f.rule == "MEDIA-MAGIC").map(|f| (f.rule, f.severity, f.part.as_deref().unwrap_or(""))).collect();
+        assert_eq!(
+            magic_findings,
+            vec![
+                // `Acc::finish` sorts findings canonically by part; `a_tiff_limited` stays ungraded.
+                ("MEDIA-MAGIC", Severity::Error, "word/media/b_tiff_bound_malformed.png"),
+                ("MEDIA-MAGIC", Severity::Error, "word/media/c_bad_jpeg.png"),
+                ("MEDIA-MAGIC", Severity::Error, "word/media/d_tiff_malformed.png"),
+                ("MEDIA-MAGIC", Severity::Warning, "word/media/w_usable.png"),
+                ("MEDIA-MAGIC", Severity::Error, "word/media/z_unrec.png"),
+            ]
+        );
+        assert_eq!(
+            r7.coverage_notes,
+            vec![
+                "MEDIA-MAGIC: alternate image assessment stopped at word/media/a_tiff_limited.png at a validator bound (TIFF directory entry bound); the pixels there were not assessed, so the signature mismatch was not graded",
+                "MEDIA-MAGIC: TIFF directory assessment stopped at word/media/b_tiff_bound_malformed.png because its directories are malformed or cyclic; affected signature mismatches kept their Error grade",
+                "MEDIA-MAGIC: TIFF directory assessment stopped at word/media/d_tiff_malformed.png because its directories are malformed or cyclic; affected signature mismatches kept their Error grade",
+                "MEDIA-MAGIC: TIFF directory traversal at word/media/b_tiff_bound_malformed.png also reached a validator bound (TIFF directory entry bound); unexplored branches were not examined",
+            ]
+        );
+
+        // Pin Error-before-Warning priority: with `findings_per_rule: 4`, all 4 Errors (including
+        // the two deferred TIFF Errors) must be retained and the earlier Warning (`w_usable.png`)
+        // dropped by the rule cap, matching `validate_bytes` identically.
+        let r7_cap =
+            assert_path_matches_bytes(&dir, "streaming-mismatched-media-cap4", &m3_zip, Limits { findings_per_rule: 4, ..Limits::default() });
+        let cap_findings: Vec<(&str, Severity, &str)> =
+            r7_cap.findings.iter().filter(|f| f.rule == "MEDIA-MAGIC").map(|f| (f.rule, f.severity, f.part.as_deref().unwrap_or(""))).collect();
+        assert_eq!(
+            cap_findings,
+            vec![
+                ("MEDIA-MAGIC", Severity::Error, "word/media/b_tiff_bound_malformed.png"),
+                ("MEDIA-MAGIC", Severity::Error, "word/media/c_bad_jpeg.png"),
+                ("MEDIA-MAGIC", Severity::Error, "word/media/d_tiff_malformed.png"),
+                ("MEDIA-MAGIC", Severity::Error, "word/media/z_unrec.png"),
+            ]
+        );
+        assert_eq!(
+            r7_cap.coverage_notes,
+            vec![
+                "MEDIA-MAGIC: alternate image assessment stopped at word/media/a_tiff_limited.png at a validator bound (TIFF directory entry bound); the pixels there were not assessed, so the signature mismatch was not graded",
+                "MEDIA-MAGIC: TIFF directory assessment stopped at word/media/b_tiff_bound_malformed.png because its directories are malformed or cyclic; affected signature mismatches kept their Error grade",
+                "MEDIA-MAGIC: TIFF directory assessment stopped at word/media/d_tiff_malformed.png because its directories are malformed or cyclic; affected signature mismatches kept their Error grade",
+                "MEDIA-MAGIC: TIFF directory traversal at word/media/b_tiff_bound_malformed.png also reached a validator bound (TIFF directory entry bound); unexplored branches were not examined",
+                "more than 4 MEDIA-MAGIC findings were found; further ones were not recorded",
+            ]
         );
 
         let _ = std::fs::remove_dir_all(&dir);
