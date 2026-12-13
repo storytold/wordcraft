@@ -558,6 +558,44 @@ impl Paragraph {
         self.touch();
     }
 
+    /// Append `text` with pre-segmented `(byte_len, CharProps)` runs, normalizing once.
+    ///
+    /// Drops any `U+FFFC` object markers just like [`Self::insert_text`].
+    pub fn append_text_runs<I>(&mut self, text: &str, runs: I)
+    where
+        I: IntoIterator<Item = (usize, CharProps)>,
+    {
+        if text.is_empty() {
+            return;
+        }
+        if !text.contains(OBJ) {
+            self.text.push_str(text);
+            for (len, props) in runs {
+                if len > 0 {
+                    self.runs.push(Run { len, props });
+                }
+            }
+            self.normalize();
+            self.touch();
+            return;
+        }
+        let mut off = 0usize;
+        for (len, props) in runs {
+            let end = off.saturating_add(len).min(text.len());
+            if let Some(slice) = text.get(off..end) {
+                let clean: std::borrow::Cow<str> =
+                    if slice.contains(OBJ) { slice.chars().filter(|c| *c != OBJ).collect::<String>().into() } else { slice.into() };
+                if !clean.is_empty() {
+                    self.text.push_str(&clean);
+                    self.runs.push(Run { len: clean.len(), props });
+                }
+            }
+            off = end;
+        }
+        self.normalize();
+        self.touch();
+    }
+
     /// Previous caret stop before `off` (0 at start): a grapheme boundary that doesn't split a
     /// complex-script syllable ([`crate::cluster`]).
     pub fn prev_boundary(&self, off: usize) -> usize {
