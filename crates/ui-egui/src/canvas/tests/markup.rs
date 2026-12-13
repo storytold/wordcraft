@@ -1305,6 +1305,13 @@ fn assert_ordinary_resolved_comment_is_read_only(h: &mut H) {
     h.state_mut().run("view.commentsPane", json!({"value": false})).unwrap();
 }
 
+/// Undo as the session does it, without the Undo command's draft write (#8254), so a draft stays
+/// pending across it; the comment-draft bookkeeping that follows the command still runs.
+fn undo_keeping_the_draft(h: &mut H) {
+    assert!(h.state_mut().session.undo());
+    crate::panes::after_comment_command(h.state_mut(), "edit.undo", true);
+}
+
 /// With the Comments pane open, only the card holding the kept draft carries the recovery note; its Reopen
 /// button restores the draft editor, and Undo returns the draft to waiting.
 fn reopen_kept_draft_from_the_pane(h: &mut H, id: u32, unrelated: u32, draft: &str) {
@@ -1334,13 +1341,37 @@ fn reopen_kept_draft_from_the_pane(h: &mut H, id: u32, unrelated: u32, draft: &s
     assert!(!pane_comment_field(h, draft).accesskit_node().is_disabled(), "Reopen restores the original draft editor");
     assert!(!pane_comment_field(h, "Unrelated").accesskit_node().is_disabled());
     assert_eq!(comment_text(h.state(), unrelated), "Unrelated");
-    h.state_mut().run("edit.undo", json!({})).unwrap();
+    undo_keeping_the_draft(h);
     assert!(h.state().session.doc.comments[&id].resolved, "Undo still returns the draft to its waiting state");
     h.state_mut().run("view.commentsPane", json!({"value": false})).unwrap();
 }
 
+/// #8254: the Undo command writes a reopened comment's pending draft first, so the draft is its
+/// own step: Undo takes it back before the Reopen, and Redo brings the text back.
+#[test]
+fn undo_writes_a_reopened_comments_draft_before_taking_back_reopen() {
+    let (mut h, id) = comment_harness();
+    h.state_mut().run("review.resolveComment", json!({"id": id, "value": true})).unwrap();
+    h.state_mut().run("review.resolveComment", json!({"id": id, "value": false})).unwrap();
+    steps(&mut h, 3);
+    click_balloon(&mut h, id);
+    type_in(&mut h, "Draft to keep ");
+    let draft = draft_text(h.state()).expect("the balloon has an uncommitted draft");
+    assert_eq!(comment_text(h.state(), id), "Original");
+
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(!h.state().session.doc.comments[&id].resolved, "the first Undo takes back the draft's step, not Reopen");
+    assert_eq!(comment_text(h.state(), id), "Original");
+    h.state_mut().run("edit.redo", json!({})).unwrap();
+    assert_eq!(comment_text(h.state(), id), draft, "Redo brings the text back");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(h.state().session.doc.comments[&id].resolved, "the next Undo takes back Reopen");
+}
+
 /// Undoing Reopen locks the comment again without leaving its draft in an editable field
-/// or writing the draft into the resolved comment.
+/// or writing the draft into the resolved comment. The Undo command writes a pending draft first
+/// (#8254), so this takes the step back through the session to keep a draft pending across it.
 #[test]
 fn undoing_comment_reopen_keeps_the_draft_for_the_next_reopen() {
     let (mut h, id) = comment_harness();
@@ -1356,7 +1387,7 @@ fn undoing_comment_reopen_keeps_the_draft_for_the_next_reopen() {
     assert!(draft.contains("Draft to keep"));
     assert_eq!(comment_text(h.state(), id), "Original");
 
-    h.state_mut().run("edit.undo", json!({})).unwrap();
+    undo_keeping_the_draft(&mut h);
     assert!(h.state().session.doc.comments[&id].resolved, "Undo takes back Reopen");
     assert!(h.state().session.can_redo());
     steps(&mut h, 3);
@@ -1375,7 +1406,7 @@ fn undoing_comment_reopen_keeps_the_draft_for_the_next_reopen() {
     h.state_mut().run("edit.redo", json!({})).unwrap();
     assert!(!h.state().session.doc.comments[&id].resolved, "Redo reopens the same comment");
     assert_eq!(draft_text(h.state()).as_deref(), Some(draft.as_str()));
-    h.state_mut().run("edit.undo", json!({})).unwrap();
+    undo_keeping_the_draft(&mut h);
     steps(&mut h, 3);
 
     let path = std::env::temp_dir().join(format!("wordcraft-9446-draft-{}.docx", std::process::id()));
@@ -1409,6 +1440,7 @@ fn undoing_comment_reopen_keeps_the_draft_for_the_next_reopen() {
 }
 
 /// Bringing back a lower-ID reply through Undo must not move another reply's draft onto it.
+/// The session undoes the steps here: the Undo command would write the pending draft first (#8254).
 #[test]
 fn saving_a_reply_draft_after_undo_keeps_its_original_reply() {
     use egui::accesskit::Role;
@@ -1440,13 +1472,13 @@ fn saving_a_reply_draft_after_undo_keeps_its_original_reply() {
     assert!(draft.contains("Edited"));
     assert_eq!(comment_text(h.state(), c), "Reply C");
 
-    h.state_mut().run("edit.undo", json!({})).unwrap();
+    undo_keeping_the_draft(&mut h);
     assert!(h.state().session.doc.comments[&c].resolved);
     steps(&mut h, 3);
     leave_field(&mut h);
     assert_eq!(draft_text(h.state()).as_deref(), Some(draft.as_str()));
-    h.state_mut().run("edit.undo", json!({})).unwrap();
-    h.state_mut().run("edit.undo", json!({})).unwrap();
+    undo_keeping_the_draft(&mut h);
+    undo_keeping_the_draft(&mut h);
     assert_eq!(comment_text(h.state(), b), "Reply B");
     assert_eq!(comment_text(h.state(), c), "Reply C");
     let ordinal = h.state().canvas.comments.editing.as_ref().unwrap().1;

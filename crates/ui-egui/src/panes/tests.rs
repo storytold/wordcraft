@@ -802,6 +802,47 @@ fn new_comment_focuses_its_field_and_saves_with_save_button() {
     assert!(h.query_by_label("Resolve").is_some(), "Resolve appears once the comment is saved");
 }
 
+/// #8254: Undo writes a comment's unsaved draft first, so the text is its own step: Undo takes it
+/// back, and Redo restores the comment with its text instead of an empty one.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn undo_keeps_an_unsaved_comment_draft_as_its_own_step() {
+    let mut app =
+        crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Alpha paragraph one.")), crate::Services::default());
+    app.session.view.comments_pane = true;
+    app.run("select.text", serde_json::json!({"text": "Alpha"})).unwrap();
+    let id = app.run("review.newComment", serde_json::json!({})).unwrap()["id"].as_u64().unwrap() as u32;
+    let mut h = pane_harness(app);
+    h.run_steps(3);
+    h.event(egui::Event::Text("Review note".into()));
+    h.run_steps(2);
+    let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
+    h.event(egui::Event::PointerMoved(page));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: page, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        crate::test_harness::frame(&mut h);
+    }
+    crate::test_harness::frames(&mut h, 3);
+    let text = |h: &egui_kittest::Harness<'static, crate::WordApp>| {
+        let doc = &h.state().session.doc;
+        doc.comments.get(&id).map(|c| doc.plain_text(wordcraft_doc::StoryRef::Part(c.part)))
+    };
+    assert_eq!(text(&h), Some(String::new()), "leaving the field only keeps a draft");
+
+    h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(text(&h), Some(String::new()), "the first Undo takes back the text step, not the comment");
+    h.state_mut().run("edit.redo", serde_json::json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(text(&h).as_deref(), Some("Review note"), "Redo restores the typed text");
+    h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
+    h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
+    assert_eq!(text(&h), None, "a second Undo removes the comment");
+    h.state_mut().run("edit.redo", serde_json::json!({})).unwrap();
+    h.state_mut().run("edit.redo", serde_json::json!({})).unwrap();
+    assert_eq!(text(&h).as_deref(), Some("Review note"), "Redo brings the comment back with its text");
+}
+
 /// #8254: cancelling a brand-new empty comment discards the draft and removes the empty comment.
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
