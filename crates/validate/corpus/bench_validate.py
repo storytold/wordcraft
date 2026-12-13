@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Run per-class single-file benchmarks for wordcraft-validate (#8122).
 
-Measures three classes in isolated subprocesses so peak RSS (ru_maxrss) is
+Measures four classes in isolated subprocesses so peak RSS (ru_maxrss) is
 uncontaminated across classes:
-  1. fixtures    - committed crates/validate/corpus/calibration/*.docx
-  2. midsize     - stress corpus generated via gen_stress.py --all
-  3. large-media - generated ~150 MB media-heavy .docx via gen_large_media.py
+  1. fixtures               - committed crates/validate/corpus/calibration/*.docx
+  2. midsize                - stress corpus generated via gen_stress.py --all
+  3. large-media            - generated ~150 MB media-heavy .docx via gen_large_media.py
+  4. large-media-mismatched - same ~150 MB media-heavy .docx with all 30 media payloads'
+                              first 4 bytes replaced by '????' (valid CRCs)
 
 Each class reports per-class medians: wall time (ms), throughput (MB/s),
 and peak RSS (MiB), plus per-file breakdown.
@@ -74,6 +76,9 @@ def run_bench_with_rss(bench_bin: str, files: list, warmup: int, iters: int, mod
     }
 
 
+BENCH_CLASSES = ("fixtures", "midsize", "large-media", "large-media-mismatched")
+
+
 def format_markdown(results: dict, meta: dict) -> str:
     lines = [
         f"# wordcraft-validate Single-File Benchmark ({meta['label']})",
@@ -87,7 +92,7 @@ def format_markdown(results: dict, meta: dict) -> str:
         "| Class | Files | Total Size | Median Wall (ms) | Median Throughput (MB/s) | Aggregate (MB/s) | Peak RSS (MiB) |",
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
-    for cls in ("fixtures", "midsize", "large-media"):
+    for cls in BENCH_CLASSES:
         r = results[cls]
         rss_s = f"{r['peak_rss_mib']:.2f}" if r["peak_rss_mib"] is not None else "n/a"
         lines.append(
@@ -96,7 +101,7 @@ def format_markdown(results: dict, meta: dict) -> str:
             f"{r['aggregate_throughput_mb_s']:.2f} | {rss_s} |"
         )
     lines.append("")
-    for cls in ("fixtures", "midsize", "large-media"):
+    for cls in BENCH_CLASSES:
         r = results[cls]
         lines.append(f"## Class: `{cls}` (Peak RSS: {r['peak_rss_mib']:.2f} MiB)")
         lines.append("")
@@ -109,6 +114,37 @@ def format_markdown(results: dict, meta: dict) -> str:
             )
         lines.append("")
     return "\n".join(lines)
+
+
+def ensure_large_media_file(root: str, path: str, target_mb: float, mismatch_magic: bool) -> None:
+    meta_path = path + ".meta.json"
+    want = {"target_mb": float(target_mb), "parts": 30, "seed": 8122, "mismatch_magic": bool(mismatch_magic)}
+    if os.path.isfile(path) and os.path.isfile(meta_path):
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                have = json.load(f)
+            if (
+                all(have.get(k) == v for k, v in want.items())
+                and have.get("file_bytes") == os.path.getsize(path)
+            ):
+                return
+        except (OSError, ValueError):
+            pass
+    cmd = [
+        sys.executable,
+        os.path.join(root, "crates/validate/corpus/gen_large_media.py"),
+        "--out",
+        path,
+        "--target-mb",
+        str(target_mb),
+    ]
+    if mismatch_magic:
+        cmd.append("--mismatch-magic")
+    subprocess.run(cmd, check=True)
+    record = dict(want)
+    record["file_bytes"] = os.path.getsize(path)
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(record, f, indent=2, sort_keys=True)
 
 
 def main(argv=None) -> int:
@@ -141,34 +177,28 @@ def main(argv=None) -> int:
 
     try:
         midsize_dir = os.path.join(workdir, "midsize")
-        large_path = os.path.join(workdir, "large-media-150mb.docx")
+        mb_tag = f"{args.large_mb:g}mb"
+        large_path = os.path.join(workdir, f"large-media-{mb_tag}.docx")
+        mismatched_path = os.path.join(workdir, f"large-media-mismatched-{mb_tag}.docx")
 
         if not (os.path.isdir(midsize_dir) and len(glob.glob(os.path.join(midsize_dir, "*.docx"))) == 10):
             subprocess.run(
                 [sys.executable, os.path.join(root, "crates/validate/corpus/gen_stress.py"), "--all", "--outdir", midsize_dir],
                 check=True,
             )
-        if not os.path.isfile(large_path):
-            subprocess.run(
-                [
-                    sys.executable,
-                    os.path.join(root, "crates/validate/corpus/gen_large_media.py"),
-                    "--out",
-                    large_path,
-                    "--target-mb",
-                    str(args.large_mb),
-                ],
-                check=True,
-            )
+        ensure_large_media_file(root, large_path, args.large_mb, mismatch_magic=False)
+        ensure_large_media_file(root, mismatched_path, args.large_mb, mismatch_magic=True)
 
         fixtures_files = sorted(glob.glob(os.path.join(root, "crates/validate/corpus/calibration/*.docx")))
         midsize_files = sorted(glob.glob(os.path.join(midsize_dir, "*.docx")))
         large_files = [large_path]
+        mismatched_files = [mismatched_path]
 
         results = {
             "fixtures": run_bench_with_rss(bench_bin, fixtures_files, warmup=3, iters=args.fixtures_iters, mode=args.mode),
             "midsize": run_bench_with_rss(bench_bin, midsize_files, warmup=1, iters=args.midsize_iters, mode=args.mode),
             "large-media": run_bench_with_rss(bench_bin, large_files, warmup=1, iters=args.large_iters, mode=args.mode),
+            "large-media-mismatched": run_bench_with_rss(bench_bin, mismatched_files, warmup=1, iters=args.large_iters, mode=args.mode),
         }
 
         commit = subprocess.check_output(["git", "rev-parse", "--short=12", "HEAD"], cwd=root, text=True).strip()
