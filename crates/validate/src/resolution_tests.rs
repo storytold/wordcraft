@@ -1289,6 +1289,55 @@ fn cr8303_cr2_r11_doctype_without_external_default_retains_rel_dangling() {
     }
 }
 
+/// PR #8303 CR fix round 3, Major (item 11): malformed internal-subset declarations that Expat
+/// rejects must never establish an omitted `TargetMode` as `Internal` (so `REL-DANGLING` is
+/// withheld and the report stays `Incomplete` with `XML-DOCTYPE` Warning), while explicit
+/// `TargetMode="Internal"` still reports `REL-DANGLING`.
+#[test]
+fn cr8303_cr3_r11_malformed_doctype_keeps_omitted_targetmode_unresolved() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let build_single_link = |subset: &str, mode_attr: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/_rels/document.xml.rels",
+            format!(
+                r#"<!DOCTYPE Relationships [{subset}]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="only" Type="{REL_NS}/hyperlink" Target="missing.xml"{mode_attr}/></Relationships>"#
+            )
+            .into_bytes(),
+        );
+        d.build()
+    };
+
+    let mut failures = Vec::new();
+    for (label, subset) in [
+        ("unknown-element-model", "<!ELEMENT Relationships GARBAGE>"),
+        ("missing-choice-alternative", "<!ELEMENT Relationships (Relationship|)>"),
+        ("empty-enum-member", "<!ATTLIST Relationship TargetMode (Internal||External) 'Internal'>"),
+        ("unterminated-default-ref", "<!ATTLIST Relationships a CDATA '&broken'>"),
+        ("empty-pi-target", "<!ELEMENT Relationships ANY><??>"),
+        ("comment-trailing-hyphen", "<!-- illegal ---><!ELEMENT Relationships ANY>"),
+        ("pe-ref-in-internal-entity", "<!ENTITY foo '%pe;'><!ELEMENT Relationships ANY>"),
+    ] {
+        let omitted = validate_bytes(&build_single_link(subset, ""));
+        let has_dangling = omitted.findings.iter().any(|f| f.rule == "REL-DANGLING");
+        let has_doctype_warn = omitted.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.severity == Severity::Warning);
+        if omitted.verdict != Verdict::Incomplete || has_dangling || !has_doctype_warn {
+            failures.push(format!(
+                "{label}: expected Incomplete without REL-DANGLING and with XML-DOCTYPE Warning; got verdict={:?}, rel_dangling={has_dangling}, doctype_warn={has_doctype_warn}",
+                omitted.verdict
+            ));
+        }
+
+        let explicit = validate_bytes(&build_single_link(subset, r#" TargetMode="Internal""#));
+        assert_eq!(explicit.verdict, Verdict::Fail, "{label}: explicit Internal control must yield Fail: {explicit:?}");
+        assert!(
+            explicit.findings.iter().any(|f| f.rule == "REL-DANGLING" && f.severity == Severity::Error),
+            "{label}: explicit Internal control must emit REL-DANGLING Error: {explicit:?}"
+        );
+    }
+    assert!(failures.is_empty(), "malformed DTD cases failed:\n{}", failures.join("\n"));
+}
+
 /// PR #8303 CR fix round 2, Major 2 (item 4 PERF): repeated relationships targeting a part with
 /// many conflicting Override content types must reuse precomputed per-target summaries (special-type
 /// membership flags and deterministic per-tier mismatch representatives) rather than copying or

@@ -5437,6 +5437,8 @@ fn strip_xml_space(s: &str) -> Option<&str> {
     (trimmed.len() < s.len()).then_some(trimmed)
 }
 
+const MAX_DOCTYPE_CONTENT_MODEL_DEPTH: usize = 32;
+
 /// Whether a DOCTYPE payload is a bounded, purely internal subset (or subset-free DOCTYPE with no
 /// external identifier) whose declarations prove that no `TargetMode` default other than absent
 /// (OPC default: Internal) or literal `"Internal"` can be supplied for any `Relationship` (or
@@ -5448,10 +5450,13 @@ fn strip_xml_space(s: &str) -> Option<&str> {
 /// unresolved.
 pub(crate) fn doctype_forbids_external_targetmode_default(raw: &[u8], cap: usize) -> bool {
     let Ok(decl) = std::str::from_utf8(raw) else { return false };
+    if !decl.chars().all(craft_xml::is_xml_char) {
+        return false;
+    }
     let decl = decl.trim_matches(xml_space);
     let root_end = decl.find(|ch| xml_space(ch) || ch == '[').unwrap_or(decl.len());
     let root_name = &decl[..root_end];
-    if !craft_xml::is_name(root_name) {
+    if !is_xml_qname(root_name) {
         return false;
     }
     let tail = decl[root_end..].trim_start_matches(xml_space);
@@ -5490,15 +5495,54 @@ pub(crate) fn doctype_forbids_external_targetmode_default(raw: &[u8], cap: usize
     }
 }
 
-fn split_xml_name(s: &str) -> Option<(&str, &str)> {
-    let end = s.find(|ch: char| xml_space(ch) || matches!(ch, '>' | '[' | ']' | '(' | ')' | '<' | '"' | '\'' | '%')).unwrap_or(s.len());
+fn is_xml_qname(s: &str) -> bool {
+    match s.split_once(':') {
+        Some((prefix, local)) => is_xml_ncname(prefix) && is_xml_ncname(local),
+        None => is_xml_ncname(s),
+    }
+}
+
+fn is_xml_nmtoken(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|ch| ch == ':' || is_ncname_char(ch))
+}
+
+fn split_xml_qname(s: &str, stop: impl Fn(char) -> bool) -> Option<(&str, &str)> {
+    let end = s.find(stop).unwrap_or(s.len());
     let name = &s[..end];
-    craft_xml::is_name(name).then_some((name, &s[end..]))
+    is_xml_qname(name).then_some((name, &s[end..]))
+}
+
+fn valid_xml_char_ref(num: &str) -> bool {
+    let (digits, radix) = match num.strip_prefix('x') {
+        Some(hex) => (hex, 16),
+        None => (num, 10),
+    };
+    !digits.is_empty()
+        && !digits.starts_with(['+', '-'])
+        && u32::from_str_radix(digits, radix).ok().and_then(char::from_u32).is_some_and(craft_xml::is_xml_char)
+}
+
+/// Whether every `&...` in a quoted DTD literal is a verified predefined XML entity or valid XML
+/// 1.0 numeric character reference; unterminated `&`, invalid character references, and unverified
+/// general entity references return `false`.
+fn valid_verified_dtd_refs(mut s: &str) -> bool {
+    while let Some(amp) = s.find('&') {
+        let Some((body, rest)) = s[amp + 1..].split_once(';') else {
+            return false;
+        };
+        let ok = if let Some(num) = body.strip_prefix('#') { valid_xml_char_ref(num) } else { matches!(body, "lt" | "gt" | "amp" | "apos" | "quot") };
+        if !ok {
+            return false;
+        }
+        s = rest;
+    }
+    true
 }
 
 fn skip_doctype_comment(rest: &str) -> Option<&str> {
     let end = rest.find("-->")?;
-    if rest[..end].contains("--") {
+    let body = &rest[..end];
+    if body.find("--").is_some() || body.ends_with('-') {
         return None;
     }
     rest.get(end + 3..)
@@ -5506,49 +5550,116 @@ fn skip_doctype_comment(rest: &str) -> Option<&str> {
 
 fn skip_doctype_pi(rest: &str) -> Option<&str> {
     let end = rest.find("?>")?;
+    let content = &rest[..end];
+    let target_end = content.find(xml_space).unwrap_or(content.len());
+    let target = &content[..target_end];
+    if !is_xml_ncname(target) || target.eq_ignore_ascii_case("xml") {
+        return None;
+    }
     rest.get(end + 2..)
+}
+
+fn valid_mixed_content_model(spec: &str) -> bool {
+    let Some(rest) = spec.strip_prefix('(') else { return false };
+    let Some(rest) = rest.trim_start_matches(xml_space).strip_prefix("#PCDATA") else { return false };
+    let mut cur = rest.trim_start_matches(xml_space);
+    if let Some(after_close) = cur.strip_prefix(')') {
+        return matches!(after_close, "" | "*");
+    }
+    loop {
+        let Some(after_bar) = cur.strip_prefix('|') else { return false };
+        let Some((_, after_name)) = split_xml_qname(after_bar.trim_start_matches(xml_space), |ch| xml_space(ch) || matches!(ch, '|' | ')')) else {
+            return false;
+        };
+        cur = after_name.trim_start_matches(xml_space);
+        if let Some(after_close) = cur.strip_prefix(')') {
+            return after_close == "*";
+        }
+    }
+}
+
+fn consume_content_particle(s: &str, depth: usize) -> Option<&str> {
+    let rest = if s.starts_with('(') {
+        consume_content_group(s, depth)?
+    } else {
+        split_xml_qname(s, |ch| xml_space(ch) || matches!(ch, '(' | ')' | ',' | '|' | '?' | '*' | '+'))?.1
+    };
+    Some(rest.strip_prefix(['?', '*', '+']).unwrap_or(rest))
+}
+
+fn consume_content_group(s: &str, depth: usize) -> Option<&str> {
+    if depth >= MAX_DOCTYPE_CONTENT_MODEL_DEPTH {
+        return None;
+    }
+    let mut cur = consume_content_particle(s.strip_prefix('(')?.trim_start_matches(xml_space), depth + 1)?;
+    let mut sep: Option<u8> = None;
+    loop {
+        cur = cur.trim_start_matches(xml_space);
+        if let Some(after_close) = cur.strip_prefix(')') {
+            return Some(after_close);
+        }
+        let (next_sep, after_sep) = if let Some(rest) = cur.strip_prefix(',') { (b',', rest) } else { (b'|', cur.strip_prefix('|')?) };
+        if sep.is_some_and(|prev| prev != next_sep) {
+            return None;
+        }
+        sep = Some(next_sep);
+        cur = consume_content_particle(after_sep.trim_start_matches(xml_space), depth + 1)?;
+    }
+}
+
+fn valid_element_contentspec(spec: &str) -> bool {
+    if matches!(spec, "EMPTY" | "ANY") {
+        return true;
+    }
+    if let Some(inner) = spec.strip_prefix('(') {
+        if inner.trim_start_matches(xml_space).starts_with("#PCDATA") {
+            return valid_mixed_content_model(spec);
+        }
+        return consume_content_group(spec, 0).is_some_and(|rest| rest.strip_prefix(['?', '*', '+']).unwrap_or(rest).is_empty());
+    }
+    false
 }
 
 fn skip_doctype_element_decl(rest: &str) -> Option<&str> {
     let rest = strip_xml_space(rest)?;
-    let (_, rest) = split_xml_name(rest)?;
+    let (_, rest) = split_xml_qname(rest, xml_space)?;
     let rest = strip_xml_space(rest)?;
     let end = rest.find('>')?;
     let spec = rest[..end].trim_end_matches(xml_space);
-    if spec.is_empty() || spec.as_bytes().iter().any(|b| matches!(b, b'%' | b'<' | b'"' | b'\'')) {
-        return None;
-    }
-    rest.get(end + 1..)
+    valid_element_contentspec(spec).then(|| &rest[end + 1..])
 }
 
 fn skip_doctype_internal_entity_decl(rest: &str) -> Option<&str> {
     let rest = strip_xml_space(rest)?;
-    let end = find_decl_end(rest.as_bytes(), 0)?;
-    let (name, _) = internal_general_entity(&rest[..end])?;
-    craft_xml::is_name(name).then(|| &rest[end + 1..])
+    let name_end = rest.find(xml_space)?;
+    let name = &rest[..name_end];
+    if !is_xml_ncname(name) {
+        return None;
+    }
+    let rest = strip_xml_space(&rest[name_end..])?;
+    let (value, rest) = split_quoted_literal(rest)?;
+    if value.find('%').is_some() || !valid_verified_dtd_refs(value) {
+        return None;
+    }
+    rest.trim_start_matches(xml_space).strip_prefix('>')
+}
+
+fn consume_pipe_group(s: &str, valid_member: impl Fn(&str) -> bool) -> Option<&str> {
+    let after_open = s.strip_prefix('(')?;
+    let close = after_open.find(')')?;
+    let body = &after_open[..close];
+    body.split('|').all(|member| valid_member(member.trim_matches(xml_space))).then(|| &after_open[close + 1..])
 }
 
 fn consume_doctype_att_type(s: &str) -> Option<&str> {
-    if let Some(after_open) = s.strip_prefix('(') {
-        let close = after_open.find(')')?;
-        let body = after_open[..close].trim_matches(xml_space);
-        if body.is_empty() || body.as_bytes().iter().any(|b| matches!(b, b'%' | b'<' | b'>' | b'"' | b'\'')) {
-            return None;
-        }
-        return after_open.get(close + 1..);
+    if s.starts_with('(') {
+        return consume_pipe_group(s, is_xml_nmtoken);
     }
     let end = s.find(xml_space)?;
     let tok = &s[..end];
     let rest = &s[end..];
     if tok == "NOTATION" {
-        let rest = strip_xml_space(rest)?;
-        let after_open = rest.strip_prefix('(')?;
-        let close = after_open.find(')')?;
-        let body = after_open[..close].trim_matches(xml_space);
-        if body.is_empty() || body.as_bytes().iter().any(|b| matches!(b, b'%' | b'<' | b'>' | b'"' | b'\'')) {
-            return None;
-        }
-        return after_open.get(close + 1..);
+        return consume_pipe_group(strip_xml_space(rest)?, is_xml_ncname);
     }
     matches!(tok, "CDATA" | "ID" | "IDREF" | "IDREFS" | "ENTITY" | "ENTITIES" | "NMTOKEN" | "NMTOKENS").then_some(rest)
 }
@@ -5559,12 +5670,12 @@ fn consume_doctype_default_decl(s: &str) -> Option<(Option<&str>, &str)> {
     }
     let lit = if let Some(after_fixed) = s.strip_prefix("#FIXED") { strip_xml_space(after_fixed)? } else { s };
     let (val, rest) = split_quoted_literal(lit)?;
-    val.as_bytes().iter().all(|&b| b != b'<').then_some((Some(val), rest))
+    (val.find('<').is_none() && valid_verified_dtd_refs(val)).then_some((Some(val), rest))
 }
 
 fn skip_doctype_attlist_forbidding_external_targetmode<'a>(rest: &'a str, steps: &mut usize, cap: usize) -> Option<&'a str> {
     let rest = strip_xml_space(rest)?;
-    let (elem_name, mut cur) = split_xml_name(rest)?;
+    let (elem_name, mut cur) = split_xml_qname(rest, |ch| xml_space(ch) || ch == '>')?;
     let applies_to_relationship = elem_name == "Relationship" || elem_name.ends_with(":Relationship");
     loop {
         let after_ws = cur.trim_start_matches(xml_space);
@@ -5575,7 +5686,7 @@ fn skip_doctype_attlist_forbidding_external_targetmode<'a>(rest: &'a str, steps:
             return None;
         }
         *steps += 1;
-        let (attr_name, after_attr) = split_xml_name(after_ws)?;
+        let (attr_name, after_attr) = split_xml_qname(after_ws, xml_space)?;
         let after_attr = strip_xml_space(after_attr)?;
         let after_type = consume_doctype_att_type(after_attr)?;
         let after_type = strip_xml_space(after_type)?;
@@ -7318,6 +7429,77 @@ mod tests {
         }
         assert!(!doctype_forbids_external_targetmode_default(&[0xFF, 0xFE], 16));
         assert!(!doctype_forbids_external_targetmode_default(b"Relationships [<!ELEMENT Relationships ANY>]", 0));
+    }
+
+    #[test]
+    fn doctype_forbids_external_targetmode_default_rejects_malformed_declarations() {
+        // Valid grammar controls beyond the four round-2 controls.
+        for accepted in [
+            "Relationships [<!ELEMENT Relationships EMPTY>]",
+            "Relationships [<!ELEMENT Relationships (#PCDATA)>]",
+            "Relationships [<!ELEMENT Relationships (#PCDATA)*>]",
+            "Relationships [<!ELEMENT Relationships (#PCDATA | Relationship)*>]",
+            "Relationships [<!ELEMENT Relationships (a, (b | c+)?)*>]",
+            "Relationships [<!ATTLIST Relationships a (123 | -a.b) '123' b NOTATION (gif | png) #IMPLIED c CDATA 'a&#x20;&amp;b'>]",
+            r#"Relationships [<!----><?pi?><!ENTITY x "a &amp; &#x20; b">]"#,
+        ] {
+            assert!(doctype_forbids_external_targetmode_default(accepted.as_bytes(), 16), "expected accepted: {accepted}");
+        }
+
+        // All seven malformed cases from PR #8303 CR review round 2 plus grammar boundary cases.
+        for rejected in [
+            // Seven reviewer-reported malformed internal subsets:
+            "Relationships [<!ELEMENT Relationships GARBAGE>]",
+            "Relationships [<!ELEMENT Relationships (Relationship|)>]",
+            "Relationships [<!ATTLIST Relationship TargetMode (Internal||External) 'Internal'>]",
+            "Relationships [<!ATTLIST Relationships a CDATA '&broken'>]",
+            "Relationships [<!ELEMENT Relationships ANY><??>]",
+            "Relationships [<!-- illegal ---><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY foo '%pe;'><!ELEMENT Relationships ANY>]",
+            // Additional element content-model malformations:
+            "Relationships [<!ELEMENT Relationships ANY extra>]",
+            "Relationships [<!ELEMENT Relationships ()>]",
+            "Relationships [<!ELEMENT Relationships (a, b | c)>]",
+            "Relationships [<!ELEMENT Relationships (a)**>]",
+            "Relationships [<!ELEMENT Relationships (a *)>]",
+            "Relationships [<!ELEMENT Relationships (a) *>]",
+            "Relationships [<!ELEMENT Relationships (#PCDATA | Relationship)>]",
+            "Relationships [<!ELEMENT Relationships (#PCDATA)+>]",
+            "Relationships [<!ELEMENT Relationships ((#PCDATA))>]",
+            // Additional ATTLIST / reference malformations:
+            "Relationships [<!ATTLIST Relationship TargetMode () 'Internal'>]",
+            "Relationships [<!ATTLIST Relationship TargetMode (Internal|) 'Internal'>]",
+            "Relationships [<!ATTLIST Relationship TargetMode (Internal External) 'Internal'>]",
+            "Relationships [<!ATTLIST Relationships a NOTATION (123) #IMPLIED>]",
+            "Relationships [<!ATTLIST Relationships a NOTATION (a:b) #IMPLIED>]",
+            "Relationships [<!ATTLIST Relationships a CDATA '&undef;'>]",
+            "Relationships [<!ATTLIST Relationships a CDATA '&#0;'>]",
+            "Relationships [<!ATTLIST Relationships a CDATA '&#xD800;'>]",
+            "Relationships [<!ATTLIST Relationships a CDATA '&#X20;'>]",
+            "Relationships [<!ATTLIST Relationships a (x|y)'x'>]",
+            // Additional comment, PI, entity, QName, and XML Char malformations:
+            "Relationships [<!-- a -- b -->]",
+            "Relationships [<!-- a--->]",
+            "Relationships [<? pi?>]",
+            "Relationships [<?xml version='1.0'?>]",
+            "Relationships [<?a:b data?>]",
+            "Relationships [<?pi+data?>]",
+            "Relationships [<!ENTITY foo '100%'>]",
+            "Relationships [<!ENTITY foo '&broken'>]",
+            "Relationships [<!ENTITY foo '&undef;'>]",
+            "Relationships [<!ENTITY foo '&#0;'>]",
+            "Relationships [<!ENTITY a:b 'val'>]",
+            "Relationships [<!ENTITY foo 'val' extra>]",
+            "a:b:c [<!ELEMENT Relationships ANY>]",
+            "Relationships [<!ELEMENT a:b:c ANY>]",
+            "Relationships [<!-- \x00 -->]",
+        ] {
+            assert!(!doctype_forbids_external_targetmode_default(rejected.as_bytes(), 16), "expected rejected: {rejected}");
+        }
+
+        // Deeply nested element content groups beyond the bounded depth stay conservative.
+        let deep = format!("Relationships [<!ELEMENT Relationships {}a{}>]", "(".repeat(40), ")".repeat(40));
+        assert!(!doctype_forbids_external_targetmode_default(deep.as_bytes(), 16));
     }
 
     #[test]
