@@ -2142,8 +2142,8 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     p.section = match (&a.section, &b.section) {
         (Some(sa), Some(sb)) if !ctx.plain_revised => {
             let mut sec = (**sb).clone();
-            sec.headers = sa.headers.clone();
-            sec.footers = sa.footers.clone();
+            sec.headers = sa.headers;
+            sec.footers = sa.footers;
             sec.fmt_change = merge_fmt_change(doc, ctx, strip_section(sa), &strip_section(sb), sa.fmt_change.as_deref());
             Some(Box::new(sec))
         }
