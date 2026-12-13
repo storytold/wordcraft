@@ -3628,6 +3628,59 @@ fn compare_inheriting_style_parent_change_resolves_before_diffing() {
 }
 
 #[test]
+fn compare_inheriting_style_clears_unmapped_numbering_when_retained_parent_is_missing() {
+    let mut original = Document::from_text("Item");
+    let orig_unrelated = Arc::make_mut(&mut original.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    Arc::make_mut(&mut original.styles).styles.push(wordcraft_doc::Style {
+        id: "Child".into(),
+        name: "Child".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        ..Default::default()
+    });
+
+    let mut revised = Document::from_text("Item");
+    let rev_list = Arc::make_mut(&mut revised.numbering).add_list(wordcraft_doc::numbering::ListKind::Bullet);
+    assert_eq!(orig_unrelated, rev_list, "test requires colliding numeric list IDs across documents");
+    {
+        let styles = Arc::make_mut(&mut revised.styles);
+        styles.styles.push(wordcraft_doc::Style {
+            id: "Base".into(),
+            name: "Base".into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: rev_list, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+        styles.styles.push(wordcraft_doc::Style {
+            id: "Child".into(),
+            name: "Child".into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            based_on: Some("Base".into()),
+            para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: rev_list, level: 1 }), ..Default::default() },
+            numbering_from_base: true,
+            ..Default::default()
+        });
+    }
+
+    let pid = std::process::id();
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-parentless-orig-{pid}.json"));
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-parentless-rev-{pid}.json"));
+    std::fs::write(&orig_path, serde_json::to_vec(&original).unwrap()).unwrap();
+    std::fs::write(&rev_path, serde_json::to_vec(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    let r = s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy()})).unwrap();
+    assert_eq!(r["changes"], 0);
+    let child = s.doc.styles.get("Child").expect("Child style retained");
+    assert!(child.based_on.is_none());
+    assert!(child.para.numbering.is_none(), "must clear unmapped inherited numbering when retained parent is missing");
+    assert!(!child.numbering_from_base);
+    assert!(child.para_change.is_none());
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}
+
+#[test]
 fn compare_reserves_deep_header_numbering_ids_past_table_depth_limit() {
     let mut original = Document::from_text("Body");
     let list1 = Arc::make_mut(&mut original.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);

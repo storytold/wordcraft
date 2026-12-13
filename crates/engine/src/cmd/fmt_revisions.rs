@@ -511,8 +511,7 @@ pub(crate) fn recompute_inherited_numbering(sheet: &mut StyleSheet) -> Vec<Strin
     let mut changed = Vec::new();
     for i in inheriting {
         let Some(level) = sheet.styles.get(i).and_then(|s| s.para.numbering).map(|n| n.level) else { continue };
-        let Some(base_idx) = parent.get(i).copied().flatten() else { continue };
-        let mut cur = Some(base_idx);
+        let mut cur = parent.get(i).copied().flatten();
         let mut visited = [usize::MAX; MAX_CHAIN];
         let mut seen = 0usize;
         let mut found_num = None;
@@ -536,6 +535,9 @@ pub(crate) fn recompute_inherited_numbering(sheet: &mut StyleSheet) -> Vec<Strin
             && st.para.numbering != next
         {
             st.para.numbering = next;
+            if next.is_none() {
+                st.numbering_from_base = false;
+            }
             changed.push(st.id.clone());
         }
     }
