@@ -6026,30 +6026,36 @@ pub(crate) struct CommentEx {
     pub parent_unresolved: bool,
 }
 
-/// Tracks DOCTYPE entity declarations for an auxiliary parser so an unexamined general reference
-/// in element content marks [`ParseGuard::unresolved`] instead of silently dropping delivered
-/// definitions.
+/// Tracks DOCTYPE entity classifications for an auxiliary parser so an unexamined general reference
+/// in element content marks [`ParseGuard::unexamined_entity`] instead of silently dropping
+/// delivered definitions, classifying each declaration once rather than rescanning per reference.
 #[derive(Default)]
 struct AuxEntities {
-    complete: Option<CompleteSet<String>>,
-    decls: BTreeMap<String, String>,
+    /// Cached per-entity classification (`Plain` vs `Unchecked`), computed once when the DOCTYPE
+    /// subset is parsed. Any entity absent from this map (unresolvable subset or undeclared) is
+    /// treated as unexamined.
+    status: HashMap<String, EntityValueStatus>,
 }
 
 impl AuxEntities {
-    /// Record entity declarations from an internal DOCTYPE subset using [`parse_doctype_entities`].
+    /// Classify entity declarations from an internal DOCTYPE subset once using [`parse_doctype_entities`].
     fn on_doctype(&mut self, raw: &[u8], cap: usize) {
         observation_contract! {
             rules: "-";
-            collections: "access.into_complete_set*1,field.decls*1,parser.parse_doctype_entities*1";
+            collections: "field.status*3,parser.parse_doctype_entities*1";
             scope: "source-local bounded extraction; no implicit document owner";
             loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
             fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
             package_loss: "independent";
         }
 
-        let (declared, decl_texts) = parse_doctype_entities(raw, cap);
-        self.complete = declared.into_complete_set();
-        self.decls = decl_texts;
+        let (_declared, decl_texts) = parse_doctype_entities(raw, cap);
+        self.status.clear();
+        self.status.reserve(decl_texts.len());
+        for (name, val) in decl_texts {
+            let kind = if val.find(['<', '&']).is_some() { EntityValueStatus::Unchecked } else { EntityValueStatus::Plain };
+            self.status.insert(name, kind);
+        }
     }
 
     /// Whether a general reference in element content is unexamined (markup/nested-reference
@@ -6058,28 +6064,23 @@ impl AuxEntities {
     fn ref_unexamined(&self, content: &[u8]) -> bool {
         observation_contract! {
             rules: "-";
-            collections: "access.missing*1,field.decls*1,field.first*1";
+            collections: "field.first*1,field.status*2";
             scope: "source-local bounded extraction; no implicit document owner";
             loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unexamined entity replacement text; unresolvable DOCTYPE subset";
             fallback: "treat any content general reference that is not a character reference, predefined entity, or plain-text internal entity as unexamined so watched definition sets withhold absence";
             package_loss: "independent";
         }
 
-        if content.first() == Some(&b'#') {
+        if content.first() == Some(&b'#') || matches!(content, b"lt" | b"gt" | b"amp" | b"apos" | b"quot") {
             return false;
         }
-        let body = String::from_utf8_lossy(content);
-        if matches!(body.as_ref(), "lt" | "gt" | "amp" | "apos" | "quot") {
-            return false;
+        if self.status.is_empty() {
+            return true;
         }
-        let name = body.into_owned();
-        if let Some(val) = self.decls.get(&name) {
-            return val.find(['<', '&']).is_some();
-        }
-        let Some(declared) = &self.complete else {
+        let Ok(name) = std::str::from_utf8(content) else {
             return true;
         };
-        declared.missing(&name)
+        !matches!(self.status.get(name), Some(EntityValueStatus::Plain))
     }
 }
 

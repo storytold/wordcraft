@@ -12113,4 +12113,40 @@ mod entity_spelling_8183_tests {
         assert!(!cids_sib_links.iter().any(|f| f.message.contains("00000001")), "{rep_cids_sib:?}");
         assert_eq!(rep_cids_sib.verdict, Verdict::Incomplete, "{rep_cids_sib:?}");
     }
+
+    #[test]
+    fn r3_m4_aux_entities_repeated_plain_refs_and_classifications() {
+        let plain_val = "a".repeat(4096);
+        let refs = "&p;".repeat(4096);
+        let ext_xml = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY p "{plain_val}">]><e:commentsEx xmlns:e="{NS_W15}">{refs}&amp;&lt;&gt;&apos;&quot;&#32;&#x20;<e:commentEx e:paraId="00000001"/></e:commentsEx>"#
+        );
+        let mut g_ext = scan::ParseGuard::new(20_000, 64).watching(&[(NS_W15, "commentEx")]);
+        let ext = scan::parse_comments_extended(&ext_xml, 100, &mut g_ext).expect("valid XML");
+        assert!(!g_ext.exhausted());
+        assert!(!g_ext.unresolved(), "plain-text entity, predefined entities and char refs must stay resolved");
+        assert_eq!(ext.entries.len(), 1);
+
+        let cids_xml = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ENTITY p "{plain_val}">]><c:commentsIds xmlns:c="{NS_W16CID}">{refs}&amp;&lt;&gt;&apos;&quot;&#32;&#x20;<c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+        let mut g_cids = scan::ParseGuard::new(20_000, 64).watching(&[(NS_W16CID, "commentId")]);
+        let (ids, capped) = scan::parse_comments_ids(&cids_xml, 100, &mut g_cids).expect("valid XML");
+        assert!(!g_cids.exhausted());
+        assert!(!g_cids.unresolved(), "plain-text entity, predefined entities and char refs must stay resolved");
+        assert!(!capped);
+        assert_eq!(ids.len(), 1);
+
+        // Nested reference, markup replacement, and undeclared entities must still mark unresolved.
+        for (label, doctype, body) in [
+            ("markup", r#"<!DOCTYPE e:commentsEx [<!ENTITY m "<e:commentEx/>">]>"#, "&m;"),
+            ("nested", r#"<!DOCTYPE e:commentsEx [<!ENTITY a "x"><!ENTITY b "&a;">]>"#, "&b;"),
+            ("undeclared", r#"<!DOCTYPE e:commentsEx [<!ENTITY a "x">]>"#, "&undef;"),
+        ] {
+            let xml = format!(r#"<?xml version="1.0"?>{doctype}<e:commentsEx xmlns:e="{NS_W15}">{body}</e:commentsEx>"#);
+            let mut g = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            assert!(scan::parse_comments_extended(&xml, 100, &mut g).is_some());
+            assert!(g.unresolved(), "{label} must mark parse_comments_extended unresolved");
+        }
+    }
 }
