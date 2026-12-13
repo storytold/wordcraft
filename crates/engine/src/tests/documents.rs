@@ -409,7 +409,7 @@ fn a_window_view_put_back_follows_the_spelling_setting() {
     assert!(s.view.proofing);
 }
 
-fn save_and_reopen_header_fixture(session: &mut Session, name: &str) -> Document {
+fn save_and_reopen_header_fixture(session: &mut Session, name: &str) -> wordcraft_doc::Document {
     let dir = temp_dir(name);
     let path = dir.join("document.docx");
     assert_eq!(run(session, "file.save", json!({"path": path.to_string_lossy()}))["saved"], true);
@@ -480,7 +480,7 @@ fn original_temporary_header_restored_by_undo_is_still_cleaned_up() {
 fn explicit_blank_first_page_override_does_not_inherit_the_earlier_header_after_save() {
     use wordcraft_doc::{Paragraph, PartKind, SectionProps, para_block};
 
-    let mut doc = Document::new();
+    let mut doc = wordcraft_doc::Document::new();
     let inherited = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Earlier header", Default::default()))]);
     let own = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Own header", Default::default()))]);
     let mut earlier = SectionProps { title_page: true, ..Default::default() };
