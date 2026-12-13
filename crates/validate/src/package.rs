@@ -1995,8 +1995,8 @@ impl ContentTypesWalk {
         let local = e.local_name();
         self.unknown_namespace |= references_unexpanded_entity(e.attributes_raw());
         let recognized = matches!(&ns, ResolveResult::Bound(uri) if uri.as_ref() == CT_NS);
-        self.unknown_namespace |=
-            matches!(&ns, ResolveResult::Unknown(_)) && (self.depth == 0 || (self.depth == 1 && matches!(local.as_ref(), b"Override" | b"Default")));
+        self.unknown_namespace |= matches!(&ns, ResolveResult::Unknown(_))
+            && (self.depth == 0 || (self.depth == 1 && matches!(local.as_ref(), b"Relationship" | b"Override" | b"Default")));
         if self.depth == 0 {
             self.valid_root = recognized && local.as_ref() == b"Types";
         } else if self.depth == 1 && self.valid_root && recognized && matches!(local.as_ref(), b"Default" | b"Override") {

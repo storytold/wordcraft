@@ -10015,6 +10015,65 @@ mod budget_tests {
             .unwrap_or_else(|| panic!("following valid Override missing XML-DOCTYPE: {bad_xmlns:?}"));
         assert_eq!(header_dt.severity, Severity::Error);
     }
+
+    /// #8182 Astra delta-2 D2-1: an unresolved `<u:Relationship/>` directly under `<Types>` must
+    /// mark `[Content_Types].xml` incomplete (recording the coverage note and suppressing
+    /// `CT-UNDECLARED` absence checks), while a namespace-bound `<Relationship/>` under `<Types>`
+    /// must never be recorded or counted against the declaration cap.
+    #[test]
+    fn unresolved_relationship_under_types_marks_manifest_incomplete() {
+        let unresolved_zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types_with_raw_entry("<u:Relationship/>")),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+            ("word/data.bin", b"payload".to_vec()),
+        ]);
+
+        let report = validate_bytes(&unresolved_zip);
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("[Content_Types].xml") && n.contains("not fully examined")),
+            "manifest-incomplete coverage note must be recorded: {report:?}"
+        );
+        assert!(
+            !report.findings.iter().any(|f| f.rule == "CT-UNDECLARED" && f.part.as_deref() == Some("word/data.bin")),
+            "CT-UNDECLARED must be suppressed when manifest is incomplete: {report:?}"
+        );
+        assert!(
+            report.findings.iter().any(|f| f.rule == "XML-UNDECLARED-PREFIX" && f.part.as_deref() == Some("[Content_Types].xml")),
+            "XML-UNDECLARED-PREFIX still reports the unbound prefix independently: {report:?}"
+        );
+
+        let mut acc = Acc::default();
+        let pkg = package::load(&unresolved_zip, &mut acc).expect("minimal package loads");
+        assert!(pkg.content_types.incomplete, "unresolved <u:Relationship/> under <Types> must mark manifest incomplete");
+
+        // A namespace-bound <Relationship/> under <Types> is neither recorded nor counted toward
+        // the declaration cap: 5 ZIP entries, 5 real declarations (4 Defaults + 1 Override, with
+        // <Relationship/> placed before the 5th) must stay complete at entries=5 and still report
+        // CT-UNDECLARED for word/data.bin.
+        let bound_zip = tiny_zip(&[
+            (
+                "[Content_Types].xml",
+                content_types_with_raw_entry(
+                    r#"<Default Extension="png" ContentType="image/png"/><Relationship PartName="/word/data.bin" ContentType="application/octet-stream"/><Default Extension="jpg" ContentType="image/jpeg"/>"#,
+                ),
+            ),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+            ("word/data.bin", b"payload".to_vec()),
+        ]);
+        let bound_report = validate_bytes_limited(&bound_zip, Limits { entries: 5, ..Limits::default() });
+        assert!(
+            !bound_report.coverage_notes.iter().any(|n| n.contains("[Content_Types].xml")),
+            "bound <Relationship/> must not count toward declaration cap or mark manifest incomplete: {bound_report:?}"
+        );
+        assert!(
+            bound_report.findings.iter().any(|f| f.rule == "CT-UNDECLARED" && f.part.as_deref() == Some("word/data.bin")),
+            "bound <Relationship/> must not record a content-type declaration for word/data.bin: {bound_report:?}"
+        );
+    }
 }
 
 #[cfg(test)]
