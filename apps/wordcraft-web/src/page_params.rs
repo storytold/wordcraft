@@ -41,11 +41,9 @@ mod tests {
 
     #[test]
     fn hosted_status_distinguishes_pending_restore_from_completion_and_failure() {
-        for (state, settled, name) in [
-            (FontStoreStatus::Pending, false, "pending"),
-            (FontStoreStatus::Complete, true, "complete"),
-            (FontStoreStatus::Failed, true, "failed"),
-        ] {
+        for (state, settled, name) in
+            [(FontStoreStatus::Pending, false, "pending"), (FontStoreStatus::Complete, true, "complete"), (FontStoreStatus::Failed, true, "failed")]
+        {
             let expected = Some(json!({"ok": true, "result": {"settled": settled, "status": name}}));
             assert_eq!(font_store_reply("font.storeStatus", Some(state)), expected);
             // A host that asks after completion sees the same result as the first caller.
