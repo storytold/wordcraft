@@ -122,3 +122,16 @@ fn paragraph_style_text_direction_is_preserved_and_direct_value_overrides_it() {
     let styles_xml = String::from_utf8(z.read("word/styles.xml", 16 << 20).unwrap().unwrap()).unwrap();
     assert!(styles_xml.contains(r#"<w:textDirection w:val="tbRl"/>"#), "style value survives: {styles_xml}");
 }
+
+/// #9942: the shared model reads `tbLrV` (left-to-right vertical, as traditional Mongolian stacks
+/// its lines) as its own direction. Until WordCraft lays that out, a file with one still opens,
+/// and the section and cell turn as the vertical direction WordCraft has.
+#[test]
+fn left_to_right_vertical_text_still_opens() {
+    let body = r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/><w:textDirection w:val="tbLrV"/></w:tcPr><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>Body</w:t></w:r></w:p><w:sectPr><w:textDirection w:val="tbLrV"/></w:sectPr>"#;
+    let d = wordcraft_docx::read(&docx(body)).expect("a left-to-right vertical section and cell open");
+    let cell = d.body[0].as_table().expect("table").rows[0].cells[0].props.text_direction;
+    let section = d.sections().last().map(|(_, s)| s.text_direction);
+    assert!(cell.is_turned(), "the cell stays vertical: {cell:?}");
+    assert!(section.is_some_and(TextDirection::is_turned), "the section stays vertical: {section:?}");
+}
