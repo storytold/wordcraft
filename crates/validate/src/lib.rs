@@ -642,7 +642,7 @@ fn check_filename_main_type(pkg: &Package, acc: &mut Acc) {
     if pkg.content_types.incomplete {
         return;
     }
-    let Some(content_type) = pkg.content_types.of(main) else {
+    let Some(content_type) = pkg.content_types.of_valid(main) else {
         return;
     };
     acc.ran("CT-FILENAME-MAIN-TYPE");

@@ -2,7 +2,7 @@
 //! cannot certify a standalone package.
 use crate::common::*;
 use crate::round20::raw_zip::{self, Record};
-use wordcraft_validate::{Report, Verdict, validate_bytes};
+use wordcraft_validate::{Report, Verdict, validate_bytes, validate_path};
 
 const NOTE: &str = "could not resolve a candidate boundary";
 
@@ -866,6 +866,42 @@ fn a_content_type_declaration_without_its_key_does_not_certify_a_second_archive(
     let alone_default = validate_bytes(&archive_with_content_types(&default_keyed_by_part_name));
     let plain = validate_bytes(&Doc::minimal().build());
     assert_eq!(alone_default.verdict, plain.verdict, "{alone_default:?}");
+}
+
+fn validate_as_docx(bytes: &[u8], tag: &str) -> Report {
+    let path = std::env::temp_dir().join(format!("wordcraft-validate-cr7924-{}-{tag}.docx", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let result = validate_path(&path);
+    let _ = std::fs::remove_file(&path);
+    result.unwrap()
+}
+
+#[test]
+fn filename_main_type_requires_a_valid_main_type_declaration() {
+    let valid = valid_content_types();
+    let valid_template = valid.replace(CT_MAIN, CT_TEMPLATE_MAIN);
+    assert_ne!(valid_template, valid);
+    let extension_keyed_template =
+        valid_template.replace(r#"<Override PartName="/word/document.xml""#, r#"<Override Extension="/word/document.xml""#);
+    assert_ne!(extension_keyed_template, valid_template);
+
+    let malformed_bytes = archive_with_content_types(&extension_keyed_template);
+    let valid_bytes = archive_with_content_types(&valid_template);
+
+    // An Extension-keyed Override is malformed and must not grade CT-FILENAME-MAIN-TYPE.
+    let malformed_report = validate_as_docx(&malformed_bytes, "extension-keyed-template");
+    assert!(!malformed_report.findings.iter().any(|f| f.rule == "CT-FILENAME-MAIN-TYPE"), "{malformed_report:?}");
+    assert!(!malformed_report.checks_run.contains(&"CT-FILENAME-MAIN-TYPE"), "{malformed_report:?}");
+    assert_eq!(malformed_report.verdict, Verdict::Pass, "{malformed_report:?}");
+
+    // A valid PartName-keyed template Override presented as .docx still fires CT-FILENAME-MAIN-TYPE.
+    let valid_report = validate_as_docx(&valid_bytes, "valid-template");
+    assert!(valid_report.findings.iter().any(|f| f.rule == "CT-FILENAME-MAIN-TYPE"), "{valid_report:?}");
+    assert_eq!(valid_report.verdict, Verdict::Fail, "{valid_report:?}");
+
+    // Single-archive lenient reading via validate_bytes still passes for the malformed manifest.
+    let alone = validate_bytes(&malformed_bytes);
+    assert_eq!(alone.verdict, Verdict::Pass, "{alone:?}");
 }
 
 /// A one-member stored archive (`x` holding `y`) whose records declare absolute

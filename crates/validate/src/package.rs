@@ -104,6 +104,10 @@ pub(crate) struct ContentTypes {
     pub dup_defaults: BTreeSet<String>,
     /// Part names with more than one Override entry (lowercased, leading `/` stripped).
     pub dup_overrides: BTreeSet<String>,
+    /// Override keys (lowercased, leading `/` stripped) whose surviving declaration was malformed.
+    malformed_override_keys: BTreeSet<String>,
+    /// Default keys (lowercased) whose surviving declaration was malformed.
+    malformed_default_keys: BTreeSet<String>,
 }
 
 impl ContentTypes {
@@ -127,6 +131,36 @@ impl ContentTypes {
             return None;
         }
         let ext = part.rsplit_once('.').map(|(_, e)| e)?;
+        self.defaults.get(ext).map(String::as_str)
+    }
+
+    /// The effective content type of `part` from a valid declaration (an `Override` keyed by
+    /// `PartName`, or a `Default` keyed by `Extension` without `PartName`).
+    pub fn of_valid(&self, part: &str) -> Option<&str> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.defaults*1,field.incomplete*1,field.malformed_default_keys*1,field.malformed_override_keys*1,field.overrides*1";
+            scope: "source-local bounded extraction; no implicit document owner";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+            package_loss: "independent";
+        }
+
+        let part = part.trim_start_matches('/').to_ascii_lowercase();
+        if let Some(t) = self.overrides.get(&part) {
+            if self.malformed_override_keys.contains(&part) {
+                return None;
+            }
+            return Some(t);
+        }
+        // An unexamined Override can supersede any recorded Default.
+        if self.incomplete {
+            return None;
+        }
+        let ext = part.rsplit_once('.').map(|(_, e)| e)?;
+        if self.malformed_default_keys.contains(ext) {
+            return None;
+        }
         self.defaults.get(ext).map(String::as_str)
     }
 }
@@ -2999,7 +3033,7 @@ fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
 fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     observation_contract! {
         rules: "-";
-        collections: "field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.overrides*1";
+        collections: "field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.malformed_default_keys*1,field.malformed_override_keys*1,field.overrides*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -3014,15 +3048,25 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     let key = attr_plain(e, b"PartName").or_else(|| attr_plain(e, b"Extension"));
     // A declaration keyed by the other element's attribute stores the wrong key: a `Default` carrying `PartName` is read by
     // `PartName` above, so it is flagged for the certification path only.
-    ct.malformed_declaration |= if l == b"Override" {
+    let malformed = if l == b"Override" {
         attr_plain(e, b"PartName").is_none()
     } else {
         attr_plain(e, b"Extension").is_none() || attr_plain(e, b"PartName").is_some()
     };
+    ct.malformed_declaration |= malformed;
     let Some(key) = key else { return };
     let Some(value) = attr_plain(e, b"ContentType") else { return };
     let key = key.trim_start_matches('/').to_ascii_lowercase();
-    let (map, dups) = if l == b"Override" { (&mut ct.overrides, &mut ct.dup_overrides) } else { (&mut ct.defaults, &mut ct.dup_defaults) };
+    let (map, dups, malformed_keys) = if l == b"Override" {
+        (&mut ct.overrides, &mut ct.dup_overrides, &mut ct.malformed_override_keys)
+    } else {
+        (&mut ct.defaults, &mut ct.dup_defaults, &mut ct.malformed_default_keys)
+    };
+    if malformed {
+        malformed_keys.insert(key.clone());
+    } else {
+        malformed_keys.remove(&key);
+    }
     if map.insert(key.clone(), value).is_some() {
         dups.insert(key);
     }
