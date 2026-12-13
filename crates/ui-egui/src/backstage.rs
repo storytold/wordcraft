@@ -3,6 +3,7 @@
 mod home;
 mod new_page;
 mod pages;
+mod recent;
 mod thumbs;
 
 use std::cell::{Cell, RefCell};
@@ -97,6 +98,8 @@ pub(crate) struct PersonalListing {
 /// template listing and the New page's search text.
 #[derive(Default)]
 pub(crate) struct BackstageState {
+    /// File details for the recent rows, refreshed off the UI thread.
+    recent: recent::Details,
     /// Why the last attempt to open a recent document failed.
     pub(crate) open_error: Option<String>,
     /// The Save As page's write-failure message ([`WordApp::fail_save_as`]): this page skips the

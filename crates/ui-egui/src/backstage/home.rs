@@ -3,25 +3,13 @@
 
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Props as _, Show as _, clicked};
-use craft::ui::shell::{RecentFile, RecentList, RecentSort, RecentView, StartAction, StartLayout, StartScreen, Template};
+use craft::ui::shell::{RecentList, RecentSort, RecentView, StartAction, StartLayout, StartScreen, Template};
 use craft::ui::style::DataColor;
 use egui::{Color32, Ui};
 use serde_json::json;
 
 use super::{HOME_TEMPLATES, TEMPLATES, TemplateThumbs, error_line, heading, label, open_recent, thumbs};
 use crate::WordApp;
-
-/// The recent documents as the framework lists them: the app's paths, each named by its file name.
-fn recent_files(app: &WordApp) -> Vec<RecentFile> {
-    app.ui
-        .recent
-        .iter()
-        .map(|path| {
-            let name = std::path::Path::new(path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
-            RecentFile::new(path.as_str(), name)
-        })
-        .collect()
-}
 
 /// A template card for each of `list` (display label, `file.new` id), named in the interface language.
 pub(super) fn template_cards(list: &[(&str, &str)]) -> Vec<Template> {
@@ -75,7 +63,7 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
     if let Some(error) = app.backstage_state.open_error.clone() {
         error_line(ui, &error);
     }
-    let recent = recent_files(app);
+    let recent = super::recent::files(ui, app);
     let cards = template_cards(&TEMPLATES[..HOME_TEMPLATES.min(TEMPLATES.len())]);
     let store = thumbs::store(&ctx);
     let region = app.session.region();
@@ -123,7 +111,7 @@ pub(super) fn open(ui: &mut Ui, app: &mut WordApp) {
     if let Some(error) = app.backstage_state.open_error.clone() {
         error_line(ui, &error);
     }
-    let recent = recent_files(app);
+    let recent = super::recent::files(ui, app);
     let out = RecentList::new(&recent).max_recent(app.ui.recent_shown()).empty(label("Documents you open will show up here.")).show(ui);
     run_actions(app, out.actions);
 }
