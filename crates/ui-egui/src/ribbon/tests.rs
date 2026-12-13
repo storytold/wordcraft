@@ -74,7 +74,7 @@ fn click_row(h: &mut Harness, name: &str) {
 #[test]
 fn references_ribbon_names_the_generated_list_update() {
     let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
-    let h = tab_harness(app, "References");
+    let mut h = tab_harness(app, "References");
     assert!(
         h.query_all(By::new().role(egui::accesskit::Role::Button).label("Update Generated Lists")).next().is_some(),
         "the Captions ribbon exposes the all-generated-lists command with an accurate label"
