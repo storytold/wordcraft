@@ -5189,6 +5189,8 @@ fn docx_style_change_replaced_by_second_author_clears_on_accept() {
     run(&mut s, "review.trackChanges", json!({"value": true}));
     s.author = "Author B".into();
     run(&mut s, "styles.modify", json!({"style": "Heading1", "chr": {"bold": true}}));
+    let rev = s.doc.styles.get("Heading1").unwrap().chr_change.as_ref().expect("chr_change after modify").rev;
+    assert_eq!(s.doc.revisions[rev as usize].author, "Author B");
     s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
     run(&mut s, "review.nextChange", json!({}));
     run(&mut s, "review.accept", json!({}));

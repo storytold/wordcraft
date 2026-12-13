@@ -3613,6 +3613,9 @@ fn compare_style_definition_changes() {
     assert!(rej_h1.chr_change.is_none());
     assert_eq!(rej_h1.para.space_after, Some(6.0));
     assert!(rej_h1.para.fmt_change.is_none());
+    assert!(rej_h1.chr.fmt_change.is_none());
+    assert!(rej_h1.para_change.is_none());
+    assert!(rej_h1.para_change.is_none());
 
     // Accepting all changes keeps the revised properties and drops the revision.
     let mut accepted_s = Session::new(s.doc.clone());
@@ -3622,6 +3625,10 @@ fn compare_style_definition_changes() {
     assert!(acc_h1.chr.fmt_change.is_none());
     assert_eq!(acc_h1.para.space_after, Some(18.0));
     assert!(acc_h1.para.fmt_change.is_none());
+    assert!(acc_h1.chr_change.is_none());
+    assert!(acc_h1.para_change.is_none());
+    assert!(acc_h1.chr_change.is_none());
+    assert!(acc_h1.para_change.is_none());
 
     // With formatting: false, style differences are ignored.
     let mut no_fmt_s = Session::new(Document::new());
@@ -3641,6 +3648,8 @@ fn compare_style_definition_changes() {
     assert!(no_fmt_h1.chr.fmt_change.is_none());
     assert_eq!(no_fmt_h1.para.space_after, Some(6.0));
     assert!(no_fmt_h1.para.fmt_change.is_none());
+    assert!(no_fmt_h1.chr_change.is_none());
+    assert!(no_fmt_h1.para_change.is_none());
 
     let _ = std::fs::remove_file(orig_path);
     let _ = std::fs::remove_file(rev_path);
@@ -4060,9 +4069,10 @@ fn compare_word_diff_preserves_run_formatting_and_records_para_list_change() {
     let mut revised = Document::new();
     let num2 = Arc::make_mut(&mut revised.numbering).add_list(wordcraft_doc::numbering::ListKind::Bullet);
     revised.body = vec![Arc::new(wordcraft_doc::Block::Para(wordcraft_doc::Paragraph {
-        text: "Old dog.".into(),
+        text: "Old big cat.".into(),
         runs: vec![
             wordcraft_doc::Run { len: 4, props: wordcraft_doc::props::CharProps { bold: Some(true), ..Default::default() } },
+            wordcraft_doc::Run { len: 4, props: Default::default() },
             wordcraft_doc::Run { len: 4, props: wordcraft_doc::props::CharProps { italic: Some(true), ..Default::default() } },
         ],
         props: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: num2, level: 0 }), ..Default::default() },
@@ -4075,6 +4085,10 @@ fn compare_word_diff_preserves_run_formatting_and_records_para_list_change() {
     s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy()})).unwrap();
     let p = s.doc.body[0].as_para().expect("diffed paragraph");
     assert!(p.runs.iter().all(|r| r.props.fmt_change.is_none()), "word_diff must not record bogus offset-mismatched run fmt_change");
+    assert!(
+        p.runs.iter().filter(|r| r.props.italic == Some(true)).all(|r| r.props.fmt_change.is_none()),
+        "the unchanged italic suffix has no run-format revision"
+    );
     assert!(p.props.fmt_change.is_some(), "paragraph property difference recorded");
 
     s.run("review.rejectAll", &json!({})).unwrap();
@@ -4468,14 +4482,26 @@ fn recompute_inherited_numbering_preserves_level_when_base_has_no_list() {
         numbering_from_base: true,
         ..Default::default()
     });
+    sheet.default_para.numbering = Some(wordcraft_doc::props::NumRef { num: 4, level: 0 });
     crate::cmd::fmt_revisions::recompute_inherited_numbering(&mut sheet);
     let child = sheet.get("Child").expect("Child");
-    assert_eq!(child.para.numbering, Some(wordcraft_doc::props::NumRef { num: 0, level: 2 }));
+    // No `num: 0` marker: that would cancel the document default (and be written as numId 0).
+    assert_eq!(child.para.numbering, None, "an unresolved inherited list names no list of its own");
+    assert_eq!(child.pending_numbering_level, Some(2), "the level is kept for a later base list");
+    let in_child = wordcraft_doc::props::ParaProps { style: Some("Child".into()), ..Default::default() };
+    assert_eq!(sheet.resolve_para(&in_child).numbering, sheet.default_para.numbering, "document-default numbering still applies");
 
     sheet.get_mut("Base").expect("Base").para.numbering = Some(wordcraft_doc::props::NumRef { num: 7, level: 0 });
     crate::cmd::fmt_revisions::recompute_inherited_numbering(&mut sheet);
     let child = sheet.get("Child").expect("Child after base list defined");
     assert_eq!(child.para.numbering, Some(wordcraft_doc::props::NumRef { num: 7, level: 2 }));
+    assert_eq!(child.pending_numbering_level, None);
+
+    // A base that explicitly cancels numbering (`num: 0`) still cancels it in the child.
+    sheet.get_mut("Base").expect("Base").para.numbering = Some(wordcraft_doc::props::NumRef { num: 0, level: 0 });
+    crate::cmd::fmt_revisions::recompute_inherited_numbering(&mut sheet);
+    let child = sheet.get("Child").expect("Child after base cancels");
+    assert_eq!(child.para.numbering, Some(wordcraft_doc::props::NumRef { num: 0, level: 2 }));
 }
 
 #[test]
@@ -4508,6 +4534,124 @@ fn recorder_styles_tracks_and_restores_numbering_provenance() {
     s.run("review.rejectAll", &json!({})).unwrap();
     let child = s.doc.styles.get("Child").expect("Child after rejectAll");
     assert!(child.numbering_from_base);
+}
+
+/// Run `review.compare` of `original` against `revised` in a new session.
+fn compare_docs(tag: &str, original: &Document, revised: &Document) -> Session {
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-{tag}-orig-{}.json", std::process::id()));
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-{tag}-rev-{}.json", std::process::id()));
+    std::fs::write(&orig_path, serde_json::to_vec(original).unwrap()).unwrap();
+    std::fs::write(&rev_path, serde_json::to_vec(revised).unwrap()).unwrap();
+    let mut s = Session::new(Document::new());
+    let res = s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy(), "author": "Reviewer"}));
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+    res.unwrap();
+    s
+}
+
+#[test]
+fn compare_style_only_list_import_keeps_default_para_list_id_free() {
+    // No list in either body: only the style import allocates a list.
+    let mut original = Document::from_text("Body");
+    Arc::make_mut(&mut original.styles).default_para.numbering = Some(wordcraft_doc::props::NumRef { num: 1, level: 0 });
+    let mut revised = Document::from_text("Body");
+    let rev_style_num = Arc::make_mut(&mut revised.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    Arc::make_mut(&mut revised.styles).styles.push(wordcraft_doc::Style {
+        id: "StyleOnlyList".into(),
+        name: "StyleOnlyList".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps {
+            numbering: Some(wordcraft_doc::props::NumRef { num: rev_style_num, level: 0 }),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let s = compare_docs("style-only", &original, &revised);
+    let default_id = s.doc.styles.default_para.numbering.expect("default_para numbering").num;
+    let style_num = s.doc.styles.get("StyleOnlyList").and_then(|st| st.para.numbering).expect("StyleOnlyList numbering").num;
+    assert_ne!(style_num, default_id, "the imported list must not take the id the document default names");
+    assert!(s.doc.numbering.num(style_num).is_some(), "the imported list exists");
+    assert!(s.doc.numbering.num(default_id).is_none(), "no list was created under the document default's id");
+}
+
+#[test]
+fn compare_body_list_does_not_take_a_list_shared_with_styles() {
+    let mut original = Document::from_text("Body");
+    let shared = Arc::make_mut(&mut original.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    let mut revised = Document::from_text("Body");
+    revised.numbering = original.numbering.clone();
+    // A second revised list with the same definition as the shared one, used only by the body.
+    let twin = {
+        let numbering = Arc::make_mut(&mut revised.numbering);
+        let mut n = numbering.nums.iter().find(|n| n.id == shared).cloned().expect("shared list");
+        n.id = numbering.nums.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+        numbering.nums.push(n.clone());
+        n.id
+    };
+    if let Some(Block::Para(p)) = revised.body.first_mut().map(Arc::make_mut) {
+        p.props.numbering = Some(wordcraft_doc::props::NumRef { num: twin, level: 0 });
+    }
+    Arc::make_mut(&mut revised.styles).styles.push(wordcraft_doc::Style {
+        id: "SharedList".into(),
+        name: "SharedList".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: shared, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    let s = compare_docs("shared-list", &original, &revised);
+    let body_num = s.doc.body.iter().find_map(|b| b.as_para().and_then(|p| p.props.numbering)).expect("body numbering").num;
+    let style_num = s.doc.styles.get("SharedList").and_then(|st| st.para.numbering).expect("SharedList numbering").num;
+    assert_ne!(body_num, style_num, "two revised lists keep counting apart");
+    assert!(s.doc.numbering.num(body_num).is_some() && s.doc.numbering.num(style_num).is_some());
+}
+
+#[test]
+fn compare_style_inherited_list_normalized_before_diff_keeps_num_change() {
+    let mut original = Document::from_text("Body");
+    original.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "OriginalAuthor", "2026-11-01T00:00:00Z"));
+    let list = Arc::make_mut(&mut original.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    let base = |num| wordcraft_doc::Style {
+        id: "Base".into(),
+        name: "Base".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num, level: 0 }), ..Default::default() },
+        ..Default::default()
+    };
+    let child = |num, num_change| wordcraft_doc::Style {
+        id: "Child".into(),
+        name: "Child".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        based_on: Some("Base".into()),
+        para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num, level: 1 }), num_change, ..Default::default() },
+        numbering_from_base: true,
+        ..Default::default()
+    };
+    let pending = Some(Box::new(wordcraft_doc::props::NumChange { rev: 0, original: "1.".into() }));
+    Arc::make_mut(&mut original.styles).styles.push(base(list));
+    Arc::make_mut(&mut original.styles).styles.push(child(list, pending));
+
+    // The revised document names the same list by another id; its body maps it to the original's.
+    let mut revised = Document::from_text("Body");
+    revised.numbering = original.numbering.clone();
+    let other_id = {
+        let numbering = Arc::make_mut(&mut revised.numbering);
+        let n = numbering.nums.iter_mut().find(|n| n.id == list).expect("list");
+        n.id = list + 4;
+        n.id
+    };
+    if let Some(Block::Para(p)) = revised.body.first_mut().map(Arc::make_mut) {
+        p.props.numbering = Some(wordcraft_doc::props::NumRef { num: other_id, level: 0 });
+    }
+    Arc::make_mut(&mut revised.styles).styles.push(base(other_id));
+    Arc::make_mut(&mut revised.styles).styles.push(child(other_id, None));
+
+    let s = compare_docs("inherited-norm", &original, &revised);
+    let base_num = s.doc.styles.get("Base").and_then(|st| st.para.numbering).expect("Base numbering");
+    let child_st = s.doc.styles.get("Child").expect("Child");
+    assert_eq!(child_st.para.numbering, Some(wordcraft_doc::props::NumRef { num: base_num.num, level: 1 }), "child follows its base");
+    assert!(child_st.para_change.is_none() && child_st.para.fmt_change.is_none(), "an unchanged effective list records no change");
+    assert!(child_st.para.num_change.is_some(), "the pending numbering change is kept");
 }
 
 #[test]
@@ -4625,7 +4769,7 @@ fn compare_style_reuses_body_adopted_list_preserves_num_change_parent_default_pa
     let shared_st = s.doc.styles.get("SharedBodyAndStyle").expect("SharedBodyAndStyle");
     assert_eq!(shared_st.para.numbering.map(|n| n.num), Some(body_num), "style must reuse body-adopted list id");
     let style_only_num = s.doc.styles.get("StyleOnlyList").expect("StyleOnlyList").para.numbering.expect("StyleOnlyList numbering").num;
-    assert_ne!(style_only_num, 1, "default_para.numbering=1 must be reserved even when numbering table was empty");
+    assert_ne!(style_only_num, body_num, "a style-only list gets a list of its own, apart from the body's");
 
     let spacing_st = s.doc.styles.get("SpacingAndNumChange").expect("SpacingAndNumChange");
     assert_eq!(spacing_st.based_on.as_deref(), Some("Base"), "original parent must be retained");

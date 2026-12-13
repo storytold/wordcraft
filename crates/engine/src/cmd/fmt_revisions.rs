@@ -510,8 +510,12 @@ pub fn resolve_styles(sheet: &mut StyleSheet, accept: bool) {
 /// Recompute paragraph list numbering for styles that inherit numbering from a based-on style,
 /// returning the ids of styles whose numbering changed. Runs in `O(S * depth + n log n)` time.
 pub(crate) fn recompute_inherited_numbering(sheet: &mut StyleSheet) -> Vec<String> {
-    let mut inheriting: Vec<usize> =
-        (0..sheet.styles.len()).filter(|&i| sheet.styles[i].numbering_from_base && sheet.styles[i].para.numbering.is_some()).collect();
+    let mut inheriting: Vec<usize> = (0..sheet.styles.len())
+        .filter(|&i| {
+            let st = &sheet.styles[i];
+            st.numbering_from_base && (st.para.numbering.is_some() || st.pending_numbering_level.is_some())
+        })
+        .collect();
     if inheriting.is_empty() {
         return Vec::new();
     }
@@ -544,7 +548,7 @@ pub(crate) fn recompute_inherited_numbering(sheet: &mut StyleSheet) -> Vec<Strin
 
     let mut changed = Vec::new();
     for i in inheriting {
-        let Some(level) = sheet.styles.get(i).and_then(|s| s.para.numbering).map(|n| n.level) else { continue };
+        let Some(level) = sheet.styles.get(i).and_then(|s| s.para.numbering.map(|n| n.level).or(s.pending_numbering_level)) else { continue };
         let Some(base_idx) = parent.get(i).copied().flatten() else { continue };
         let mut cur = Some(base_idx);
         let mut visited = [usize::MAX; MAX_CHAIN];
@@ -565,12 +569,19 @@ pub(crate) fn recompute_inherited_numbering(sheet: &mut StyleSheet) -> Vec<Strin
             }
             cur = parent.get(idx).copied().flatten();
         }
-        let next = Some(NumRef { num: found_num.unwrap_or(0), level });
+        // No base names a list: the style has none of its own (the document default applies, and
+        // `num: 0` would cancel it), and keeps the level for a list a base gains later. A base's
+        // explicit `num: 0` is still inherited, cancelling the list.
+        let next = found_num.map(|num| NumRef { num, level });
+        let pending = found_num.is_none().then_some(level);
         if let Some(st) = sheet.styles.get_mut(i)
-            && st.para.numbering != next
+            && (st.para.numbering != next || st.pending_numbering_level != pending)
         {
-            st.para.numbering = next;
-            changed.push(st.id.clone());
+            st.pending_numbering_level = pending;
+            if st.para.numbering != next {
+                st.para.numbering = next;
+                changed.push(st.id.clone());
+            }
         }
     }
     changed

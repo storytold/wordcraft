@@ -121,7 +121,9 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     };
     // Its paragraphs name the revised document's lists: they name the result's (the original's
     // where the definitions match), so a copied paragraph keeps its list and its number (#6900).
-    let (body_num_map, body_abs_map) = s.doc.adopt_lists_mapped(&revised.numbering, &mut new);
+    // Lists already shared with the original keep their destination, and no other revised list
+    // may take it (styles that name them are remapped through `maps` too).
+    let (body_num_map, body_abs_map) = s.doc.adopt_lists_mapped(&revised.numbering, &mut new, &maps.num);
     for (src_id, dst_id) in body_num_map {
         if dst_id != 0 {
             maps.num.entry(src_id).or_insert(dst_id);
@@ -221,9 +223,12 @@ fn sync_style_definitions(
         // The author's existing changes must stay recognizable while the loop appends new ones.
         let revisions_before = s.doc.revisions.clone();
         let mut result_styles = (*s.doc.styles).clone();
+        // Matched styles by index, with the original definition. They are diffed once the merged
+        // sheet is complete, so inherited lists compare against their final base.
+        let mut matched: BTreeMap<usize, wordcraft_doc::Style> = BTreeMap::new();
         for new_st in &revised.styles.styles {
-            if let Some(target) = result_styles.styles.iter_mut().find(|st| st.id == new_st.id) {
-                let old_st = target.clone();
+            if let Some(idx) = result_styles.styles.iter().position(|st| st.id == new_st.id) {
+                let old_st = matched.entry(idx).or_insert_with(|| result_styles.styles[idx].clone()).clone();
                 let mut updated = new_st.clone();
                 updated.based_on = old_st.based_on.clone();
                 strip_style_revisions(&mut updated);
@@ -234,19 +239,22 @@ fn sync_style_definitions(
                 if needs_remapping {
                     remap_style_numbering(&mut s.doc, &revised.numbering, &mut updated.para.numbering, maps);
                 }
-                let fmt_differs = (updated.kind != wordcraft_doc::StyleKind::Character
-                    && (old_st.para.formatting() != updated.para.formatting() || old_st.numbering_from_base != updated.numbering_from_base))
-                    || (updated.kind != wordcraft_doc::StyleKind::Numbering && old_st.chr.formatting() != updated.chr.formatting());
-                let _ = crate::cmd::fmt_revisions::compare_style(&old_st, &mut updated, &revisions_before, &mut s.doc.revisions, author, date);
-                if fmt_differs {
-                    changes += 1;
-                }
-                *target = updated;
+                result_styles.styles[idx] = updated;
             } else {
                 result_styles.styles.push(clone_revised_style_for_merge(&mut s.doc, &revised.numbering, new_st, maps));
             }
         }
         crate::cmd::fmt_revisions::recompute_inherited_numbering(&mut result_styles);
+        for (idx, old_st) in matched {
+            let updated = &mut result_styles.styles[idx];
+            let fmt_differs = (updated.kind != wordcraft_doc::StyleKind::Character
+                && (old_st.para.formatting() != updated.para.formatting() || old_st.numbering_from_base != updated.numbering_from_base))
+                || (updated.kind != wordcraft_doc::StyleKind::Numbering && old_st.chr.formatting() != updated.chr.formatting());
+            let _ = crate::cmd::fmt_revisions::compare_style(&old_st, updated, &revisions_before, &mut s.doc.revisions, author, date);
+            if fmt_differs {
+                changes += 1;
+            }
+        }
         s.doc.styles = Arc::new(result_styles);
     } else {
         let mut result_styles = (*s.doc.styles).clone();

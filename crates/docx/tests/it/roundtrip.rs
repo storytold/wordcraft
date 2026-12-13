@@ -276,6 +276,7 @@ fn styles_and_lists_round_trip() {
         default: false,
         numbering_from_base: false,
         old_numbering_from_base: false,
+        pending_numbering_level: None,
         table: None,
         para_change: None,
         chr_change: None,

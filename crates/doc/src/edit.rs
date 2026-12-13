@@ -1831,12 +1831,18 @@ impl Document {
     /// lacks, names none (`0`), as it showed no numbers there. Every paragraph is changed, in
     /// tables too, and the old numbering of a tracked paragraph change with it.
     pub fn adopt_lists(&mut self, src: &crate::numbering::Numbering, blocks: &mut [Arc<Block>]) {
-        let _ = self.adopt_lists_mapped(src, blocks);
+        let _ = self.adopt_lists_mapped(src, blocks, &BTreeMap::new());
     }
 
     /// Same as [`Document::adopt_lists`], returning `(num_map, abs_map)` from `src` IDs to the
-    /// adopted/reused IDs in `self.numbering`.
-    pub fn adopt_lists_mapped(&mut self, src: &crate::numbering::Numbering, blocks: &mut [Arc<Block>]) -> (BTreeMap<u32, u32>, BTreeMap<u32, u32>) {
+    /// adopted/reused IDs in `self.numbering`. `reserved` maps `src` lists already assigned a list
+    /// here: such a list keeps its destination, and no other list of `src` takes one of them.
+    pub fn adopt_lists_mapped(
+        &mut self,
+        src: &crate::numbering::Numbering,
+        blocks: &mut [Arc<Block>],
+        reserved: &BTreeMap<u32, u32>,
+    ) -> (BTreeMap<u32, u32>, BTreeMap<u32, u32>) {
         let mut used = std::collections::BTreeSet::new();
         for b in blocks.iter() {
             each_para(b, 0, &mut |p| {
@@ -1855,7 +1861,12 @@ impl Document {
         let mut abs_map: BTreeMap<u32, u32> = BTreeMap::new();
         // A list here is taken by one list of `src` at most, so two lists there keep counting
         // apart here. Those of the same id go first, so a list both have keeps its own.
-        let mut taken = std::collections::BTreeSet::new();
+        let mut taken: std::collections::BTreeSet<u32> = reserved.values().copied().filter(|d| *d != 0).collect();
+        for &id in &used {
+            if let Some(&dst) = reserved.get(&id).filter(|d| **d != 0) {
+                map.insert(id, dst);
+            }
+        }
         for same_id in [true, false] {
             for &id in &used {
                 if map.contains_key(&id) {
