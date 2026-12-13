@@ -292,10 +292,19 @@ pub(crate) fn record_para_props(s: &mut Session, story: StoryRef, path: &Path, b
 }
 
 /// Compare Documents: record how paragraph `new` (the revised version, same text) is formatted
-/// differently from `old` as tracked formatting changes by `author`.
-pub(crate) fn compare_formatting(old: &Paragraph, new: &mut Paragraph, revisions: &mut Vec<Revision>, author: &str, date: &str) {
-    let mut r = Recorder { author: author.to_string(), date: date.to_string(), before: &[], revisions, rid: None };
+/// differently from `old` as tracked formatting changes by `author`, reusing `rid` across calls
+/// so the revision table is scanned at most once per compare.
+pub(crate) fn compare_formatting(
+    old: &Paragraph,
+    new: &mut Paragraph,
+    revisions: &mut Vec<Revision>,
+    author: &str,
+    date: &str,
+    rid: &mut Option<u32>,
+) {
+    let mut r = Recorder { author: author.to_string(), date: date.to_string(), before: &[], revisions, rid: *rid };
     r.para(old, new);
+    *rid = r.rid;
 }
 
 /// The properties a change sets, as the Style Inspector lists them: `[{"prop", "value"}]` in
