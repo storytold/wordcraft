@@ -285,8 +285,23 @@ fn table_of_figures_for_each_caption_label() {
     s.run("text.insert", &json!({"text": "Second formula"})).unwrap();
     s.run("select.text", &json!({"text": "Second formula"})).unwrap();
     s.run("references.caption", &json!({"label": "Equation", "text": "Second formula"})).unwrap();
+    // The caption command leaves a caret. Select an earlier, unique source caption so list
+    // rebuilding happens after the selection's paragraph and cannot shift its body position.
+    s.run("select.text", &json!({"text": "Kiln"})).unwrap();
+    assert_eq!(s.selected_text(), "Kiln");
     let instrs: Vec<String> = fields(&s).into_iter().map(|(i, _)| i).filter(|i| i.starts_with("TOC")).collect();
     assert_eq!(instrs, [r#"TOC \c "Table""#, r#"TOC \c "Photo_Plate""#, r#"TOC \c "Figure""#, r#"TOC \c "Equation""#]);
+    let stale = [
+        ("Table 1: Press\t1", TabLeader::Hyphen),
+        ("Photo Plate 1: Rock\t1", TabLeader::Dot),
+        ("Figure 1: Kiln\t1", TabLeader::Dot),
+        ("Figure 2: Tablet\t1", TabLeader::Dot),
+        ("Equation 1: Formula\t1", TabLeader::Dot),
+    ];
+    let stale: Vec<(String, Option<TabLeader>)> = stale.iter().map(|(t, l)| (t.to_string(), Some(*l))).collect();
+    assert_eq!(list_entries(&s), stale, "the newly added equation is absent before an explicit update");
+    // Update Generated Lists rebuilds each caption list with its own label and keeps the leader.
+    s.run("references.updateFigures", &json!({})).unwrap();
     let want = [
         ("Table 1: Press\t1", TabLeader::Hyphen),
         ("Photo Plate 1: Rock\t1", TabLeader::Dot),
@@ -297,11 +312,7 @@ fn table_of_figures_for_each_caption_label() {
     ];
     let want: Vec<(String, Option<TabLeader>)> = want.iter().map(|(t, l)| (t.to_string(), Some(*l))).collect();
     assert_eq!(list_entries(&s), want);
-    assert_eq!(s.selected_text(), "Second formula", "the update leaves the user's selected caption in place");
-    // Update Generated Lists rebuilds each caption list with its own label and keeps the leader.
-    s.run("references.updateFigures", &json!({})).unwrap();
-    assert_eq!(list_entries(&s), want);
-    assert_eq!(s.selected_text(), "Second formula", "updating lists preserves the selection");
+    assert_eq!(s.selected_text(), "Kiln", "updating lists preserves the earlier source selection");
     // A table of figures is not the table of contents.
     assert!(s.run("references.updateToc", &json!({})).is_ok());
     assert_eq!(list_entries(&s), want);
