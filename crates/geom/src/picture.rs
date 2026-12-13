@@ -405,14 +405,62 @@ pub fn background_size(bytes: &[u8]) -> Option<(u32, u32)> {
 /// How many leading bytes [`is_svg`] reads.
 const SVG_SNIFF_BYTES: usize = 1024;
 
-/// Whether `bytes` are an SVG document: after an optional BOM and whitespace, the root `<svg`, or an
-/// XML declaration followed by `<svg`. Read as bytes, so a multi-byte character cut by the bounded
-/// read doesn't hide the root marker.
+/// Whether `bytes` are an SVG document: after an optional BOM and permitted XML prolog content
+/// (whitespace, XML declaration / processing instructions, comments, DOCTYPE), the first element
+/// is `<svg`. Byte-based so a multi-byte character cut by the bounded read stays safe.
 fn is_svg(bytes: &[u8]) -> bool {
     let head = &bytes[..bytes.len().min(SVG_SNIFF_BYTES)];
-    let head = head.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(head).trim_ascii_start();
-    let lower = head.to_ascii_lowercase();
-    lower.starts_with(b"<svg") || (lower.starts_with(b"<?xml") && lower.windows(4).any(|w| w == b"<svg"))
+    let mut rest = head.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(head);
+    loop {
+        rest = rest.trim_ascii_start();
+        if let Some(after) = rest.strip_prefix(b"<!--") {
+            let Some(end) = after.windows(3).position(|w| w == b"-->") else { return false };
+            rest = &after[end + 3..];
+        } else if let Some(after) = rest.strip_prefix(b"<?") {
+            let Some(end) = after.windows(2).position(|w| w == b"?>") else { return false };
+            rest = &after[end + 2..];
+        } else if rest.len() >= 9 && rest[..9].eq_ignore_ascii_case(b"<!doctype") && rest.get(9).is_some_and(u8::is_ascii_whitespace) {
+            let Some(after) = skip_doctype(&rest[9..]) else { return false };
+            rest = after;
+        } else {
+            break;
+        }
+    }
+    rest.len() >= 4
+        && rest[..4].eq_ignore_ascii_case(b"<svg")
+        && bytes.get(head.len() - rest.len() + 4).is_some_and(|&b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+}
+
+fn skip_doctype(mut bytes: &[u8]) -> Option<&[u8]> {
+    let (mut in_subset, mut quote) = (false, None);
+    while let Some((&b, tail)) = bytes.split_first() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            bytes = tail;
+        } else if in_subset && bytes.starts_with(b"<!--") {
+            let after = &bytes[4..];
+            bytes = &after[after.windows(3).position(|w| w == b"-->")? + 3..];
+        } else if in_subset && bytes.starts_with(b"<?") {
+            let after = &bytes[2..];
+            bytes = &after[after.windows(2).position(|w| w == b"?>")? + 2..];
+        } else if matches!(b, b'"' | b'\'') {
+            quote = Some(b);
+            bytes = tail;
+        } else if in_subset {
+            in_subset = b != b']';
+            bytes = tail;
+        } else if b == b'[' {
+            in_subset = true;
+            bytes = tail;
+        } else if b == b'>' {
+            return Some(tail);
+        } else {
+            bytes = tail;
+        }
+    }
+    None
 }
 
 /// Whether `bytes` are a picture format that WordCraft recognizes but does not draw: one the shared
@@ -558,8 +606,13 @@ mod tests {
         split.extend_from_slice("é".as_bytes());
         split.extend_from_slice(b"</svg>");
         assert!(unsupported(&split));
-        // Other XML is not SVG.
+        // Leading comments, PIs, and DOCTYPE declarations before `<svg` are still SVG.
+        assert!(unsupported(b"<!-- logo --><svg xmlns=\"http://www.w3.org/2000/svg\"/>"));
+        assert!(unsupported(b"\xef\xbb\xbf<?xml version=\"1.0\"?><!-- c --><?pi x?><!DOCTYPE svg [<!ENTITY a \"]>\">]><svg/>"));
+        // Other XML, even with `<svg` in a comment or non-root element, is not SVG.
         assert_eq!(check_for_drawing(b"<?xml version=\"1.0\"?><html/>", 100), Err(DrawFailure::Corrupt));
+        assert_eq!(check_for_drawing(b"<?xml version=\"1.0\"?><!-- <svg/> --><html/>", 100), Err(DrawFailure::Corrupt));
+        assert_eq!(check_for_drawing(b"<svgx/>", 100), Err(DrawFailure::Corrupt));
     }
 
     #[test]
