@@ -1375,11 +1375,7 @@ fn cr8303_cr2_r4_conflict_content_types_do_not_scale_quadratically() {
         !ex_report.findings.iter().any(|f| f.rule == "CT-MISMATCH"),
         "all directly-consumed customXml rels must be exempt across all conflicting types: {ex_report:?}"
     );
-    assert!(
-        exempt_visits <= 3 * N,
-        "all-exempt conflict candidate visits must stay bounded by 3*N (<= {}), not N*(N+2); got {exempt_visits}",
-        3 * N
-    );
+    assert!(exempt_visits <= 3 * N, "all-exempt conflict candidate visits must stay bounded by 3*N (<= {}), not N*(N+2); got {exempt_visits}", 3 * N);
 }
 
 /// PR #8303 CR fix round 2, Minor 1 (item 10 PERF): `has_unexamined_body` must check one folded
@@ -1401,9 +1397,7 @@ fn cr8303_cr2_r10_has_unexamined_body_does_not_rescan_case_variant_bucket() {
         s
     };
 
-    let rel_children: String = (0..N)
-        .map(|i| format!(r#"<Relationship Id="rS{i}" Type="{REL_NS}/settings" Target="abcdefghijk.xml"/>"#))
-        .collect();
+    let rel_children: String = (0..N).map(|i| format!(r#"<Relationship Id="rS{i}" Type="{REL_NS}/settings" Target="abcdefghijk.xml"/>"#)).collect();
     let settings_body = format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes();
     let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
 
@@ -1431,10 +1425,7 @@ fn cr8303_cr2_r10_has_unexamined_body_does_not_rescan_case_variant_bucket() {
     assert!(!package::settings_discovery_incomplete(&pkg_loaded), "all-loaded case-variant settings targets must report complete discovery");
     assert_eq!(ENTRY_BY_NAME_CALLS.with(std::cell::Cell::get), 0, "must not call entry_by_name");
     let loaded_visits = NAME_INDEX_VARIANT_VISITS.with(std::cell::Cell::get);
-    assert_eq!(
-        loaded_visits, N,
-        "all-loaded collision must inspect at most 1 variant per settings link ({N}), not N*N; got {loaded_visits}"
-    );
+    assert_eq!(loaded_visits, N, "all-loaded collision must inspect at most 1 variant per settings link ({N}), not N*N; got {loaded_visits}");
 
     // 2. Straddling collision with main sidecar LOADED: N-1 loaded variants + main sidecar before
     //    entry limit, and 1 competing case-variant spelling past the entry limit.

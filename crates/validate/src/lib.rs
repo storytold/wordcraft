@@ -2719,7 +2719,8 @@ fn variant_consumption<'a>(
                 if skipped.is_empty() {
                     None
                 } else {
-                    let set: HashSet<&'a RelId> = skipped.iter().filter(|id| binding_targets_content_type(pkg, bindings, id.as_str(), "text/xml")).collect();
+                    let set: HashSet<&'a RelId> =
+                        skipped.iter().filter(|id| binding_targets_content_type(pkg, bindings, id.as_str(), "text/xml")).collect();
                     Observed::complete(set).into_complete_set()
                 }
             }
@@ -2874,8 +2875,7 @@ fn custom_xml_type_exempt(
     ct: &str,
     rel_id: &RelId,
     first_with_id: bool,
-    rp_name: &str,
-    rp_key: &str,
+    rp_names: (&str, &str),
     skipped_consumption: &mut HashSet<String>,
     acc: &mut Acc,
 ) -> bool {
@@ -2887,6 +2887,8 @@ fn custom_xml_type_exempt(
         fallback: "withhold CT-MISMATCH for this candidate type and mark Incomplete";
         package_loss: "independent";
     }
+
+    let (rp_name, rp_key) = rp_names;
 
     let tier = ExemptionTier::for_content_type(ct);
     let all_owners_examined_as_xml = matches!(consumption.direct, OwnerSetConsumption::Evaluated(_, false));
@@ -2996,7 +2998,7 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                     let bindings = bindings.get_or_insert_with(|| package::relationship_bindings(rp));
                     let first_with_id = bindings.is_first(r);
                     let consumption = consumption.get_or_insert_with(|| content_consumption(pkg, xml, rp, bindings));
-                    if custom_xml_type_exempt(consumption, ct, &r.id, first_with_id, &rp.name, &rp_key, &mut skipped_consumption, acc) {
+                    if custom_xml_type_exempt(consumption, ct, &r.id, first_with_id, (&rp.name, &rp_key), &mut skipped_consumption, acc) {
                         continue;
                     }
                 }
