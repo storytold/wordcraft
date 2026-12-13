@@ -400,6 +400,26 @@ fn tab_at_the_start_of_a_bullet_item_indents_to_nested_levels() {
 }
 
 #[test]
+fn tab_in_a_single_level_style_bullet_types_a_tab() {
+    // Word's built-in List Bullet defines only level 0; the docx reader fills levels 1 to 8 with
+    // empty text and no indent. Demoting into them would drop the bullet, so Tab types a tab.
+    let mut s = style_inherited_list(wordcraft_doc::numbering::ListKind::Bullet, false);
+    let num = s.doc.styles.resolve_para(&s.doc.para_at(&Pos::body(0, 0)).unwrap().props).numbering.unwrap().num;
+    let abs = s.doc.numbering.num(num).unwrap().abstract_id;
+    let numbering = Arc::make_mut(&mut s.doc.numbering);
+    let a = numbering.abstracts.iter_mut().find(|a| a.id == abs).unwrap();
+    for l in a.levels.iter_mut().skip(1) {
+        *l = wordcraft_doc::numbering::Level { indent: 0.0, hanging: 0.0, text: String::new(), ..Default::default() };
+    }
+    s.sel = crate::Selection::caret(Pos::body(1, 0));
+    typ(&mut s, "\t");
+    let p = s.doc.para_at(&Pos::body(1, 0)).unwrap();
+    assert_eq!(p.text, "\tBeta");
+    assert!(p.props.numbering.is_none());
+    assert_eq!(s.doc.styles.resolve_para(&p.props).numbering.map(|n| n.level), Some(0));
+}
+
+#[test]
 fn tab_inside_a_bullet_item_types_a_tab() {
     // At the end of the item: a tab character, and the item keeps its level.
     let s = typed("* Acme Corp\t2019");

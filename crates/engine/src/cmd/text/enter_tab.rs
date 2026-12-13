@@ -175,8 +175,9 @@ fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
 }
 
 /// In a table: next cell (adds a row at the end). At the start of a list item (including a bullet
-/// whose numbering comes from its paragraph style): demote. With "Set left- and first-indent with
-/// tabs and backspaces" on, at the start of a line of a paragraph with text: indent. Else a tab.
+/// whose numbering comes from its paragraph style, when the next level is a bullet too): demote.
+/// With "Set left- and first-indent with tabs and backspaces" on, at the start of a line of a
+/// paragraph with text: indent. Else a tab.
 pub(super) fn tab(s: &mut Session, _: &Value) -> CmdResult {
     if let Some((tpath, r, c)) = s.sel.focus.path.cell() {
         let story = s.sel.focus.story;
@@ -205,8 +206,7 @@ pub(super) fn tab(s: &mut Session, _: &Value) -> CmdResult {
         && let Some(para) = s.doc.para_at(&f)
         && let Some(n) = s.doc.styles.resolve_para(&para.props).numbering.filter(|n| n.num != 0)
         && (para.props.numbering.is_some()
-            || (!formatting_restricted(s)
-                && s.doc.numbering.level(n.num, n.level).is_some_and(|l| l.format == wordcraft_doc::section::NumFormat::Bullet)))
+            || (!formatting_restricted(s) && is_bullet(s, n.num, n.level) && is_bullet(s, n.num, n.level.saturating_add(1).min(8))))
     {
         crate::cmd::controls::check_edit_at(s, &f)?;
         let para = s.doc.para_mut(f.story, &f.path)?;
@@ -230,6 +230,12 @@ pub(super) fn tab(s: &mut Session, _: &Value) -> CmdResult {
         return crate::cmd::para::indent(s, &Value::Null);
     }
     ins_char(s, '\t')
+}
+
+/// Is `level` of list `num` a bullet? A style list that defines only level 0 (Word's List Bullet)
+/// reads back with empty, unindented levels 1 to 8, so Tab must not demote into them.
+fn is_bullet(s: &Session, num: u32, level: u8) -> bool {
+    s.doc.numbering.level(num, level).is_some_and(|l| l.format == wordcraft_doc::section::NumFormat::Bullet)
 }
 
 fn formatting_restricted(s: &Session) -> bool {
