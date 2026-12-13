@@ -257,8 +257,11 @@ fn restore_pruned_active_hf(s: &mut Session, before: Option<(u32, bool)>) -> boo
     // The header or footer stays open, but the saved section hint may now name a section that
     // does not display it — its own section was removed and a non-displaying section shifted
     // into its index — so rebind the hint to the first section that displays it.
-    if s.hf_section.is_some() && !hint_displays {
-        s.hf_section = first_displaying;
+    if s.hf_section.is_some()
+        && !hint_displays
+        && let Some(sec) = first_displaying
+    {
+        s.hf_section = Some(sec);
     }
     false
 }
