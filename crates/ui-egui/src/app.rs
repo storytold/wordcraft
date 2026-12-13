@@ -494,7 +494,9 @@ impl WordApp {
                 craft::ui::runtime::overlay::family(ctx, *menu)
                     .iter()
                     .filter_map(|id| craft::ui::runtime::overlay::entry(ctx, *id))
-                    .any(|entry| entry.anchor.is_some_and(|rect| rect.contains(at)))
+                    .any(|entry| {
+                        entry.rect.contains(at) || entry.anchor.is_some_and(|rect| rect.contains(at))
+                    })
             })
     }
 

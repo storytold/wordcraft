@@ -305,9 +305,18 @@ pub struct CanvasState {
     /// the document, then released while a new document press starts, must stay rejected
     /// (#10132 cross-frame finding 4897954041).
     pub(crate) secondary_press_release_base: Option<(Pos2, f64)>,
-    /// Frame time at which `secondary_press_release_base` was captured; repeated layout passes
-    /// in one frame must not rotate the base again.
-    pub(crate) secondary_press_base_time: Option<f64>,
+    /// Frame sequence at which `secondary_press_release_base` was captured; repeated layout
+    /// passes in one frame must not rotate the base again. A monotonic sequence is used instead
+    /// of the wall-clock time because browsers can report the same `performance.now()` for two
+    /// consecutive frames, which would keep a stale press as the release base (#10132 review,
+    /// finding 4901369386).
+    pub(crate) secondary_press_base_seq: Option<u64>,
+    /// Monotonic frame counter, advanced once per `track_secondary_press` call (one per frame).
+    pub(crate) secondary_press_seq: u64,
+    /// Whether a secondary press is still held (not yet released or cancelled). While pending,
+    /// its age must not expire: a long hold can still reposition the menu (#10132 review,
+    /// finding 4901369388).
+    pub(crate) secondary_press_pending: bool,
 }
 
 type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
@@ -540,7 +549,9 @@ impl Default for CanvasState {
             context_menu_touch: None,
             secondary_press_origin: None,
             secondary_press_release_base: None,
-            secondary_press_base_time: None,
+            secondary_press_base_seq: None,
+            secondary_press_seq: 0,
+            secondary_press_pending: false,
         }
     }
 }
@@ -821,24 +832,46 @@ fn paper_color(app: &WordApp) -> Color32 {
 /// menu-row release overwrites the origin before the fallback reads it, and the menu moves
 /// (#10132 cross-frame finding 4897954041).
 fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
-    let (press, time) = ctx.input(|i| {
+    let (press, release, _time) = ctx.input(|i| {
         let time = i.time;
-        let press = i.events.iter().rev().find_map(|event| match event {
-            egui::Event::PointerButton {
+        let mut press = None;
+        let mut release = false;
+        for event in &i.events {
+            if let egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Secondary,
-                pressed: true,
+                pressed,
                 ..
-            } => Some((*pos, time)),
-            _ => None,
-        });
-        (press, time)
+            } = event
+            {
+                if *pressed {
+                    press = Some((*pos, time));
+                } else {
+                    release = true;
+                }
+            }
+        }
+        (press, release, time)
     });
-    // Capture the frame's starting origin once. A release in this frame is paired against
-    // that value; a press found now becomes the origin for a *later* release.
-    if app.canvas.secondary_press_base_time != Some(time) {
+    // Advance the frame sequence and capture the frame's starting origin once. A release in
+    // this frame is paired against that value; a press found now becomes the origin for a
+    // *later* release. Use a monotonic sequence instead of `time`: browsers can report the same
+    // `performance.now()` for two frames, and a wall-clock compare would keep a stale base
+    // (#10132 finding 4901369386). The sequence advances once per call (one call per frame), so
+    // repeated layout passes in one pass never rotate the base twice.
+    app.canvas.secondary_press_seq = app.canvas.secondary_press_seq.wrapping_add(1);
+    let seq = app.canvas.secondary_press_seq;
+    if app.canvas.secondary_press_base_seq != Some(seq) {
         app.canvas.secondary_press_release_base = app.canvas.secondary_press_origin;
-        app.canvas.secondary_press_base_time = Some(time);
+        app.canvas.secondary_press_base_seq = Some(seq);
+    }
+    // Track whether the button is still held so a long hold does not expire its press. A release
+    // consumes the pending press; cancellation is a release event too (#10132 finding 4901369388).
+    if press.is_some() {
+        app.canvas.secondary_press_pending = true;
+    }
+    if release {
+        app.canvas.secondary_press_pending = false;
     }
     if let Some(press) = press {
         app.canvas.secondary_press_origin = Some(press);
@@ -854,7 +887,11 @@ fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
 /// used only when it is recent (`SECONDARY_PRESS_MAX_AGE`).
 const SECONDARY_PRESS_MAX_AGE: f64 = 2.0;
 
-fn secondary_release_at(ctx: &egui::Context, stored_press: Option<(Pos2, f64)>) -> Option<(Pos2, Pos2)> {
+fn secondary_release_at(
+    ctx: &egui::Context,
+    stored_press: Option<(Pos2, f64)>,
+    press_pending: bool,
+) -> Option<(Pos2, Pos2)> {
     ctx.input(|i| {
         // Pair the release with a press that came BEFORE it in this event batch. Searching for
         // the last press independently can pair a release with a press that follows it in the
@@ -886,7 +923,12 @@ fn secondary_release_at(ctx: &egui::Context, stored_press: Option<(Pos2, f64)>) 
                 _ => None,
             })
             .or_else(|| {
-                stored_press.and_then(|(p, t)| (time - t <= SECONDARY_PRESS_MAX_AGE).then_some(p))
+                // A press that is still being held must not expire: releasing after a long hold
+                // should still reposition the menu. Only an already-released (stale) press is
+                // subject to the age limit (#10132 finding 4901369388).
+                stored_press.and_then(|(p, t)| {
+                    (press_pending || time - t <= SECONDARY_PRESS_MAX_AGE).then_some(p)
+                })
             })?;
         Some((release, press))
     })
@@ -933,7 +975,11 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
         if !app.canvas.context_menu_open || app.modal_open() {
             return None;
         }
-        let (at, press) = secondary_release_at(ui.ctx(), app.canvas.secondary_press_release_base)?;
+        let (at, press) = secondary_release_at(
+            ui.ctx(),
+            app.canvas.secondary_press_release_base,
+            app.canvas.secondary_press_pending,
+        )?;
         if !out.response.rect.contains(at) || app.row_menu_body_contains(ui.ctx(), at) {
             return None;
         }
@@ -1262,7 +1308,11 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         if !app.canvas.context_menu_open || app.modal_open() {
             return None;
         }
-        let (at, press) = secondary_release_at(ui.ctx(), app.canvas.secondary_press_release_base)?;
+        let (at, press) = secondary_release_at(
+            ui.ctx(),
+            app.canvas.secondary_press_release_base,
+            app.canvas.secondary_press_pending,
+        )?;
         if !out.canvas.response.rect.contains(at) || app.row_menu_body_contains(ui.ctx(), at) {
             return None;
         }

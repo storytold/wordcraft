@@ -53,12 +53,12 @@ pub(crate) fn issue_heading(issue: &serde_json::Value) -> String {
 /// opened or moved the menu so an earlier outside release cannot close it (#10132 review).
 fn touch_index(ctx: &egui::Context) -> Option<usize> {
     ctx.input(|i| {
+        // The release that opened the menu may be primary (equation options strip) or
+        // secondary (canvas right-click / fallback). Record either so post-paint dismissal
+        // cannot treat the opening release itself as a later outside click (#10132 review,
+        // finding 4901369395).
         i.events.iter().enumerate().rev().find_map(|(idx, event)| match event {
-            egui::Event::PointerButton {
-                button: egui::PointerButton::Secondary,
-                pressed: false,
-                ..
-            } => Some(idx),
+            egui::Event::PointerButton { pressed: false, .. } => Some(idx),
             _ => None,
         })
     })
@@ -289,7 +289,9 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
     if craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("shape.fill")).enabled {
         item(app, ui, "Format Shape…", "view.formatShapePane", json!({"value": true}));
     }
-    if app.session.sel.focus.path.cell().is_some() {
+    // Read Mode is read-only: a right-click on a cell may move the caret there for Copy/Lookup,
+    // but must not expose table edits such as Delete Table (#10132 review, finding 4901369393).
+    if app.session.sel.focus.path.cell().is_some() && !app.session.view.read_mode {
         // The table's items follow what is selected, as in Word (2019, Windows).
         let pick = table_pick(&app.session);
         rule(ui);

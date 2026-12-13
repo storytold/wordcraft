@@ -440,7 +440,15 @@ pub(crate) fn select_secondary_text(app: &mut WordApp, layout: &DocLayout, pages
     if secondary_click_in_selection(app, layout, page, point) {
         return;
     }
-    if let Some(pos) = layout.hit(page, x, y, app.session.sel.focus.story) {
+    // In Read Mode the focus story may belong to a header/footer the user is not clicking.
+    // Resolve the story from the content under the pointer so an ordinary body right-click
+    // targets the clicked text (#10132 review, finding 4901369398).
+    let story = if app.session.view.read_mode {
+        layout.story_at(page, x, y).unwrap_or(app.session.sel.focus.story)
+    } else {
+        app.session.sel.focus.story
+    };
+    if let Some(pos) = layout.hit(page, x, y, story) {
         app.session.set_selection(wordcraft_engine::Selection::caret(pos));
         app.session.set_page_hint(page);
     }

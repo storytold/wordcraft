@@ -4336,7 +4336,7 @@ fn a_secondary_release_pairs_with_the_press_before_it_in_the_same_frame() {
     // it), not the later `doc_press`. The order matters: `doc_press` is after the release, so it
     // cannot be that release's origin even though it is the last press in the batch.
     ctx.input_mut(|i| i.events = vec![btn(menu_press, true), btn(release, false), btn(doc_press, true)]);
-    let paired = super::secondary_release_at(&ctx, None);
+    let paired = super::secondary_release_at(&ctx, None, false);
     assert_eq!(paired, Some((release, menu_press)), "the release pairs with its preceding press, not a later one");
 }
 
@@ -4375,7 +4375,7 @@ fn a_cross_frame_release_keeps_the_previous_frames_press_as_its_origin() {
         "the frame-2 release belongs to the frame-1 menu press");
     assert_eq!(app.canvas.secondary_press_origin, Some((doc_press, 2.0)),
         "the new press becomes the origin for a later release");
-    let paired = super::secondary_release_at(&ctx, app.canvas.secondary_press_release_base);
+    let paired = super::secondary_release_at(&ctx, app.canvas.secondary_press_release_base, false);
     assert_eq!(paired, Some((release, menu_press)),
         "the fallback pairs the release with the preserved previous-frame press");
 
@@ -4390,9 +4390,63 @@ fn a_cross_frame_release_keeps_the_previous_frames_press_as_its_origin() {
     super::track_secondary_press(&mut app, &ctx);
     assert_eq!(app.canvas.secondary_press_release_base, Some((doc_press, 2.0)),
         "the frame-3 release belongs to the frame-2 document press");
-    let paired = super::secondary_release_at(&ctx, app.canvas.secondary_press_release_base);
+    let paired = super::secondary_release_at(&ctx, app.canvas.secondary_press_release_base, false);
     assert_eq!(paired, Some((doc_release, doc_press)),
         "the later document press is retained for its own release");
+}
+
+/// Two consecutive frames can report the same `performance.now()` on the web. The release base
+/// must still rotate on frame identity, not on the wall-clock value (#10132 finding 4901369386).
+#[test]
+fn a_same_timestamp_web_frame_still_rotates_the_release_base() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("alpha beta")), Default::default());
+    let menu_press = egui::pos2(10.0, 10.0);
+    let doc_press = egui::pos2(200.0, 200.0);
+    let release = egui::pos2(200.0, 210.0);
+    let btn = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+    };
+    let ctx = egui::Context::default();
+
+    // Frame 1 at time t: a press on a menu row becomes the origin.
+    ctx.input_mut(|i| { i.time = 5.0; i.events = vec![btn(menu_press, true)]; });
+    super::track_secondary_press(&mut app, &ctx);
+    assert_eq!(app.canvas.secondary_press_origin, Some((menu_press, 5.0)));
+
+    // Frame 2 at the SAME time t: a release plus a fresh document press. The base must rotate to
+    // the frame-1 press even though the time did not change.
+    ctx.input_mut(|i| { i.time = 5.0; i.events = vec![btn(release, false), btn(doc_press, true)]; });
+    super::track_secondary_press(&mut app, &ctx);
+    assert_eq!(app.canvas.secondary_press_release_base, Some((menu_press, 5.0)),
+        "equal timestamps must not keep a stale release base");
+    let paired = super::secondary_release_at(&ctx, app.canvas.secondary_press_release_base, app.canvas.secondary_press_pending);
+    assert_eq!(paired, Some((release, menu_press)));
+}
+
+/// A secondary press held longer than `SECONDARY_PRESS_MAX_AGE` must not expire while the button
+/// is still down; its release can still reposition the menu (#10132 finding 4901369388).
+#[test]
+fn a_held_secondary_press_does_not_expire() {
+    let ctx = egui::Context::default();
+    let press = egui::pos2(120.0, 130.0);
+    let release = egui::pos2(140.0, 150.0);
+    let btn = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+    };
+    // A press stored 3 seconds ago, still pending, released now: the fallback pairs it.
+    ctx.input_mut(|i| { i.time = 10.0; i.events = vec![btn(release, false)]; });
+    let stored = Some((press, 7.0)); // 3.0s old > 2.0s MAX_AGE
+    assert_eq!(
+        super::secondary_release_at(&ctx, stored, true),
+        Some((release, press)),
+        "a held (pending) press must not expire"
+    );
+    // The same stale press, already released (not pending), is rejected by the age limit.
+    assert_eq!(
+        super::secondary_release_at(&ctx, stored, false),
+        None,
+        "a stale, no-longer-pending press is still rejected"
+    );
 }
 
 /// the menu and changed the selection under it (#10132 review).
@@ -4592,19 +4646,33 @@ fn read_mode_right_click_selects_the_clicked_text() {
     steps(&mut h, 6);
     // Pick two rendered text positions and click their exact screen points. Asserting each
     // clicked `Pos` (not just "moved") is what makes this a regression test: it fails if the ask
-    // merely nudges the old caret forward (#10132 review). The points come from `layout.caret`
-    // of known text, not from `reading_pages`' hit testing; the placed page is used only to map
-    // page points to screen.
+    // merely nudges the old caret forward (#10132 review). Derive the page rect from painted
+    // geometry (viewport + page width) rather than `reading_pages`, which production also uses
+    // to map clicks back — sharing it could cancel out a wrong origin (#10132 finding 4901369404).
+    use craft::pages::ui::reading::{ReadingView, reading_viewport};
     let zoom = h.state().session.view.read_zoom.clamp(0.75, 1.5);
     let columns = h.state().canvas.shown.rect;
+    let gap = 12.0_f32;
+    let scale = ReadingView::screen_scale(zoom);
     let layout = h.state_mut().session.layout();
-    let pages = super::reading::reading_pages(&layout, columns, zoom, 12.0, 0, false);
+    let page_w = layout.pages.first().map_or(72.0, |p| p.w) as f32 * scale;
+    let viewport = reading_viewport(columns, page_w, gap, scale);
+    // Independent page-0 rect: the same viewport math, recomputed here rather than read from the
+    // production placement list.
+    let page_rect = egui::Rect::from_min_size(
+        egui::pos2(viewport.left() + gap, viewport.top() + gap),
+        egui::vec2(page_w, viewport.height() - gap),
+    );
     let first_word = Pos::body(0, 6); // "beta"
     let second_word = Pos::body(0, 18); // "delta"
     let click_at = |pos: &Pos| {
         let c = layout.caret(pos).expect("clicked text has a caret");
-        let placed = pages.iter().find(|p| p.page == c.page).expect("clicked text is on a placed page");
-        placed.to_screen(wordcraft_geom::Point::new(f64::from(c.x), f64::from(c.top + c.height * 0.5)))
+        let at = egui::pos2(
+            page_rect.left() + (f64::from(c.x) * f64::from(scale)) as f32,
+            page_rect.top() + (f64::from(c.top + c.height * 0.5) * f64::from(scale)) as f32,
+        );
+        assert!(page_rect.contains(at), "derived click point must lie on the painted page");
+        at
     };
     let inside = click_at(&first_word);
     let outside = click_at(&second_word);
@@ -4742,7 +4810,7 @@ fn a_right_click_outside_the_selected_cells_moves_the_selection() {
     let mut h = table_window();
     // Put text in column 1, then select column 0. The column selection's endpoints span column 1's
     // text, so the ordinary selection-rect check would otherwise keep the cells on a click there.
-    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![0, 0, 0, 1]), 0)));
+    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![0, 0, 1, 0]), 0)));
     h.state_mut().run("text.insert", json!({"text": "Neighbor"})).unwrap();
     steps(&mut h, 3);
     h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(Pos::new(wordcraft_doc::StoryRef::Body, wordcraft_doc::Path(vec![0, 0, 0, 0]), 0)));
@@ -4772,7 +4840,7 @@ fn a_right_click_outside_the_selected_cells_moves_the_selection() {
     assert!(h.state().session.cell_range().is_none(), "the cells outside the clicked text were dropped");
     assert_eq!(
         h.state().session.sel.focus.path,
-        wordcraft_doc::Path(vec![0, 0, 0, 1]),
+        wordcraft_doc::Path(vec![0, 0, 1, 0]),
         "the caret must move into the clicked neighboring cell"
     );
 }
