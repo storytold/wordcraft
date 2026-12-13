@@ -3150,6 +3150,9 @@ fn modify_style_rejects_unsupported_tab() {
     assert!(try_tab(&mut h, id, json!(1)).is_err(), "a character style has no Paragraph tab");
     assert_eq!(fields_of(h.state(), "modifyStyle")["tab"], json!(0), "the Font tab stays selected");
     assert!(try_tab(&mut h, id, json!(0)).is_ok());
+    for (field, val) in [("align", json!("center")), ("left", json!(12.0)), ("right", json!(12.0)), ("first", json!(12.0)), ("line", json!(1.5))] {
+        assert!(h.state_mut().dialog_host.set_json_field(&ctx, id, field, val).is_err(), "character style must reject paragraph field {field}");
+    }
 }
 
 /// #5833: a style aligned `distribute` shows the translated `Distributed` label rather than raw `"distribute"`.
