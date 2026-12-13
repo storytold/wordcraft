@@ -1033,6 +1033,26 @@ fn backstage_template_cards_aspect_and_zoom() {
 }
 
 #[test]
+fn home_sections_align_with_the_first_template_even_when_cards_wrap() {
+    use egui::accesskit::Role;
+
+    for width in [680.0, 1440.0] {
+        let mut app = new_app();
+        app.run("ui.backstage", json!({"value": true, "page": "home"})).unwrap();
+        let h = harness(app, egui::vec2(width, 960.0));
+        let card = h.get_by_label("Blank document").rect().min.x;
+        let greeting = h.query_all_by_label_contains("Good ").next().expect("time-of-day greeting").rect().min.x;
+        let recent = h.get_by_role_and_label(Role::Label, "Recent").rect().min.x;
+        // The link's accessible bounds start inside its panel's control padding.
+        let inset = craft::ui::runtime::env::Env::of_root(&h.ctx).tokens.space.pad.control;
+        let panel = h.get_by_label("More templates →").rect().min.x - inset;
+        for (part, x) in [("greeting", greeting), ("templates link panel", panel), ("Recent", recent)] {
+            assert!((x - card).abs() <= h.ctx.pixels_per_point().recip(), "{width}: {part} at {x}, first template at {card}");
+        }
+    }
+}
+
+#[test]
 fn recent_columns_stay_above_long_file_names_in_both_file_pages() {
     use egui::accesskit::Role;
 

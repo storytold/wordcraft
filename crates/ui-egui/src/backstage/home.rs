@@ -69,6 +69,18 @@ fn run_actions(app: &mut WordApp, actions: Vec<StartAction>) {
 
 /// Home: a greeting, Blank plus a short row of templates with a link to New, then Recent.
 pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
+    use craft::ui::buttons::Link;
+
+    use super::{Pad, Row, Stack, SurfaceKind, TypeRole};
+
+    // The fixed-zoom template grid leaves one inline gap before the first card.
+    fn aligned(ui: &mut Ui, mut body: impl FnMut(&mut Ui)) {
+        let _ = Row::new().fill_width().gap(Gap::None).show(ui, |ui, _| {
+            ui.add_space(Env::of(ui).tokens.space.gap.inline);
+            body(ui);
+        });
+    }
+
     let ctx = ui.ctx().clone();
     let hour = wordcraft_engine::cmd::local_now().3.0;
     let greeting = if hour < 12 {
@@ -93,16 +105,29 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
         // The File rail beside the page has New and Open; production's Home had no second pair.
         .offers_new(false)
         .offers_open(false)
-        .title(label(greeting))
+        .section(StartPlace::BeforeRecent, |ui, _| {
+            aligned(ui, |ui| {
+                let _ = Text::new(label(greeting)).role(TypeRole::PageTitle).show(ui);
+            });
+        })
         .templates(&cards)
-        .more_templates(label("More templates →"))
         // Greeting's built-in list uses landscape thumbnails. Give both File pages the same
         // portrait list, keeping it inside the greeting's scroll area.
         .max_recent(0)
         .section(StartPlace::AfterSections, |ui, _| {
-            if app.ui.recent_shown() > 0 {
-                actions.extend(recent_list(ui, app));
-            }
+            aligned(ui, |ui| {
+                let _ = Stack::new().fill_width().gap(Gap::Section).show(ui, |ui, _| {
+                    // A link's text contrast is defined on a panel.
+                    let panel = Stack::new().id_salt("more-templates-panel").surface(SurfaceKind::Panel).pad(Pad::Control);
+                    let more = panel.show(ui, |ui, _| clicked(&Link::new(label("More templates →")).id_salt("more-templates").show(ui)));
+                    if more.inner == Some(true) {
+                        actions.push(StartAction::MoreTemplates);
+                    }
+                    if app.ui.recent_shown() > 0 {
+                        actions.extend(recent_list(ui, app));
+                    }
+                });
+            });
         })
         .picture_aspect(wide, high)
         .card_zoom(1.0)
