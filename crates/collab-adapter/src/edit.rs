@@ -136,10 +136,13 @@ pub enum Edit {
     /// blocks inside them (the order of [`crate::ids::row_paths`]).
     InsertRow { table: BlockId, index: usize, row: Row, ids: Vec<BlockId> },
     /// Restore a removed row and the vertical-merge flags the removal repaired in the row that
-    /// followed it. `merges` names `(cell, previous)` for each cell of the row now at `index + 1`
-    /// whose flag `Table::delete_row` changed; only those flags are written, so an acknowledged
-    /// edit in any surviving cell is never overwritten. The inverse is [`Edit::RemoveRow`].
-    RestoreRow { table: BlockId, index: usize, row: Row, ids: Vec<BlockId>, merges: Vec<(usize, VMerge)> },
+    /// followed it. `merges` names `(cell, expected, previous)` for each repaired cell: the cell's
+    /// stable id, the flag it holds after the removal, and the flag to put back. Only those flags
+    /// are written, and only after the cell is still the expected neighbour with the expected
+    /// flag, so an acknowledged edit in a surviving cell is never overwritten and a cell another
+    /// peer inserted in its place is never mistaken for the original. The inverse is
+    /// [`Edit::RemoveRow`].
+    RestoreRow { table: BlockId, index: usize, row: Row, ids: Vec<BlockId>, merges: Vec<(BlockId, VMerge, VMerge)> },
     /// Remove the table's row `index` with its content. A removal that repairs a vertical merge
     /// answers a [`Edit::RestoreRow`] rather than the whole previous table, so the undo restores
     /// the removed row and the changed flags without touching a surviving cell's content.
@@ -202,6 +205,11 @@ pub enum Edit {
     /// root first, and the root's markers at `anchors`. Its own inverse is
     /// [`Edit::RemoveCommentThread`] for the same root.
     InsertCommentThread { root: u32, entries: Vec<CommentEntry>, anchors: Vec<CommentAnchor> },
+    /// Put a removed comment back through the insertion edit it carried as its inverse. This is
+    /// the explicit restore path: unlike a fresh [`Edit::InsertComment`], it may bring back an id
+    /// the room retired and a range whose markers already exist (even a pair an imported document
+    /// split across stories). The relay accepts it only for the entry it recorded on removal.
+    RestoreComment { edit: Box<Edit> },
     /// Set a comment's resolved flag. The inverse is the same edit with the previous value.
     SetCommentResolved { id: u32, resolved: bool },
     /// Insert `text` at `at` as a tracked insertion: the new run carries the revision `revision`
@@ -252,6 +260,7 @@ impl Edit {
             Edit::InsertComment { anchors, .. } | Edit::RemoveComment { anchors, .. } => anchors.first().map(|anchor| anchor.block),
             Edit::RemoveCommentThread { anchors, .. } | Edit::InsertCommentThread { anchors, .. } => anchors.first().map(|anchor| anchor.block),
             Edit::InsertReply { .. } => None,
+            Edit::RestoreComment { edit } => edit.text_block(),
             _ => None,
         }
     }
@@ -284,6 +293,7 @@ impl Edit {
                 scopes
             }
             Edit::InsertReply { .. } => Vec::new(),
+            Edit::RestoreComment { edit } => edit.scopes(),
             Edit::SetCommentResolved { .. } => Vec::new(),
             Edit::ApplyList { blocks, .. } => blocks.iter().map(|block| Scope::Paragraph(*block)).collect(),
             Edit::RestoreList { refs, .. } => refs.iter().map(|(block, _)| Scope::Paragraph(*block)).collect(),
@@ -319,6 +329,7 @@ impl Edit {
                 | Edit::InsertReply { .. }
                 | Edit::RemoveCommentThread { .. }
                 | Edit::InsertCommentThread { .. }
+                | Edit::RestoreComment { .. }
         )
     }
 
@@ -338,13 +349,14 @@ impl Edit {
         }
     }
 
-    /// The comment and part ids a creation edit brings into circulation, as `(comment, part)`.
-    /// The relay records them for the room's whole life: a removed id is never handed out again,
-    /// even to a peer that submitted before it replayed the removal.
-    pub fn minted_comment_ids(&self) -> Vec<(u32, u32)> {
+    /// The comment entries a creation edit brings into circulation. The relay records their ids
+    /// and parts for the room's whole life: a fresh creation never takes one again, while a
+    /// [`Edit::RestoreComment`] may only bring back the entry the room retired.
+    pub fn minted_comment_ids(&self) -> Vec<(u32, Comment)> {
         match self {
-            Edit::InsertComment { id, comment, .. } | Edit::InsertReply { id, comment, .. } => vec![(*id, comment.part)],
-            Edit::InsertCommentThread { entries, .. } => entries.iter().map(|entry| (entry.id, entry.comment.part)).collect(),
+            Edit::InsertComment { id, comment, .. } | Edit::InsertReply { id, comment, .. } => vec![(*id, comment.as_ref().clone())],
+            Edit::InsertCommentThread { entries, .. } => entries.iter().map(|entry| (entry.id, entry.comment.clone())).collect(),
+            Edit::RestoreComment { edit } => edit.minted_comment_ids(),
             _ => Vec::new(),
         }
     }
@@ -443,11 +455,19 @@ pub fn apply(doc: &mut Document, ids: &mut IdMap, edit: &Edit) -> Result<Effect,
             },
         ),
         Edit::ReplaceTable { table, content, ids: minted } => replace_table(doc, ids, *table, content.as_ref(), minted),
-        Edit::InsertComment { id, comment, blocks, ids: minted, anchors } => insert_comment(doc, ids, *id, comment, blocks, minted, anchors),
+        Edit::InsertComment { id, comment, blocks, ids: minted, anchors } => insert_comment(doc, ids, *id, comment, blocks, minted, anchors, false),
         Edit::RemoveComment { id, anchors } => remove_comment(doc, ids, *id, anchors),
         Edit::InsertReply { id, comment, blocks, ids: minted } => insert_reply(doc, ids, *id, comment, blocks, minted),
         Edit::RemoveCommentThread { id, anchors } => remove_comment_thread(doc, ids, *id, anchors),
         Edit::InsertCommentThread { root, entries, anchors } => insert_comment_thread(doc, ids, *root, entries, anchors),
+        Edit::RestoreComment { edit } => match edit.as_ref() {
+            Edit::InsertComment { id, comment, blocks, ids: minted, anchors } => {
+                insert_comment(doc, ids, *id, comment, blocks, minted, anchors, true)
+            }
+            Edit::InsertReply { id, comment, blocks, ids: minted } => insert_reply(doc, ids, *id, comment, blocks, minted),
+            Edit::InsertCommentThread { root, entries, anchors } => insert_comment_thread(doc, ids, *root, entries, anchors),
+            _ => Err(EditError::Unsupported),
+        },
         Edit::SetCommentResolved { id, resolved } => set_comment_resolved(doc, *id, *resolved),
         Edit::TrackInsert { block, at, text, revision } => track_insert(doc, ids, *block, *at, text, revision),
         Edit::TrackDelete { block, from, to, revision } => track_delete(doc, ids, *block, *from, *to, revision),
@@ -757,6 +777,7 @@ fn insert_block(
     minted: &[BlockId],
 ) -> Result<Effect, EditError> {
     let (container, index) = insertion_point(ids, story, after)?;
+    refuse_insertion_before_terminal_table(doc, story, &container)?;
     let paths = block_node_paths(block);
     if paths.len() != minted.len() {
         return Err(EditError::Mismatch);
@@ -774,6 +795,21 @@ fn insert_block(
     }
     let id = *minted.first().ok_or(EditError::Mismatch)?;
     Ok(Effect { inverse: Edit::RemoveBlock { block: id }, touched: minted.to_vec() })
+}
+
+/// Refuse an insertion into a block list that ends with a table. The inverse removal would be
+/// refused (see `remove_block`), because the primitive would append a blank paragraph without an
+/// id when the table is left last, so the forward edit must not leave an un-undoable block behind.
+fn refuse_insertion_before_terminal_table(doc: &Document, story: StoryRef, container: &[u32]) -> Result<(), EditError> {
+    // `Document::container` reads the parent of the path it is given; a probe path one level below
+    // the container addresses the list itself, including an empty cell or the body.
+    let mut probe = container.to_vec();
+    probe.push(0);
+    let blocks = doc.container(story, &Path(probe)).ok_or(EditError::Unsupported)?;
+    if blocks.last().is_some_and(|block| matches!(block.as_ref(), Block::Table(_))) {
+        return Err(EditError::Unsupported);
+    }
+    Ok(())
 }
 
 /// Where an insertion anchored at `after` goes: the container's path and the index in it.
@@ -806,6 +842,7 @@ fn insert_paragraph(
     text: &str,
 ) -> Result<Effect, EditError> {
     let (container, index) = insertion_point(ids, story, after)?;
+    refuse_insertion_before_terminal_table(doc, story, &container)?;
     if ids.path(id).is_some() {
         return Err(EditError::Unsupported);
     }
@@ -902,19 +939,25 @@ fn remove_row(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usize)
     // The repair may turn a cell in the row that now starts at `index` from `Continue` into
     // `Restart`. Record only those flags: the inverse restores the removed row and those flags,
     // not the whole table, so an acknowledged edit in a surviving cell is never overwritten.
-    let merges: Vec<(usize, VMerge)> = after
-        .rows
-        .get(index)
-        .zip(before.rows.get(index + 1))
-        .map(|(now, was)| {
-            now.cells
-                .iter()
-                .zip(was.cells.iter())
-                .enumerate()
-                .filter_map(|(cell, (now, was))| (now.props.vmerge != was.props.vmerge).then_some((cell, was.props.vmerge)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let merges: Vec<(BlockId, VMerge, VMerge)> = {
+        let mut out = Vec::new();
+        if let (Some(now), Some(was)) = (after.rows.get(index), before.rows.get(index + 1)) {
+            let row_index = u32::try_from(index).map_err(|_| EditError::BadOffset)?;
+            for (cell, (now, was)) in now.cells.iter().zip(was.cells.iter()).enumerate() {
+                if now.props.vmerge == was.props.vmerge {
+                    continue;
+                }
+                // The id is read at the cell's pre-removal path; `ids.remove_in` moves it to
+                // `index` just below, and the restore resolves the same id either way.
+                let mut cell_path = path.clone();
+                cell_path.push(row_index.saturating_add(1));
+                cell_path.push(u32::try_from(cell).map_err(|_| EditError::BadOffset)?);
+                let id = ids.id_for_story(story, &cell_path).ok_or(EditError::Unsupported)?;
+                out.push((id, now.props.vmerge, was.props.vmerge));
+            }
+        }
+        out
+    };
     *doc.table_mut(story, &Path(path.clone())).map_err(|_| EditError::Unsupported)? = after;
     ids.remove_in(story, &path, u32::try_from(index).map_err(|_| EditError::BadOffset)?);
     let row = before.rows[index].clone();
@@ -933,18 +976,42 @@ fn restore_row(
     index: usize,
     row: &Row,
     minted: &[BlockId],
-    merges: &[(usize, VMerge)],
+    merges: &[(BlockId, VMerge, VMerge)],
 ) -> Result<Effect, EditError> {
     let (story, path) = resolve(ids, table)?;
-    // Every cell the repair names must exist in the row the restore will place at `index + 1`;
-    // check before the table changes so a refusal leaves it exactly as it was.
+    // Every repaired cell must still be the expected neighbour at the expected flag; check before
+    // the table changes so a refusal leaves it (and the id map) exactly as it was. A cell another
+    // peer inserted in its place has a different id and fails the check.
+    let mut targets: Vec<(usize, VMerge)> = Vec::with_capacity(merges.len());
     {
         let current = table_at(doc, story, &path)?;
         if index > current.rows.len() {
             return Err(EditError::BadOffset);
         }
-        if merges.iter().any(|(cell, _)| current.rows.get(index).and_then(|row| row.cells.get(*cell)).is_none()) {
+        if current.rows.len() >= MAX_ROWS {
             return Err(EditError::Unsupported);
+        }
+        if Path(path.clone()).depth().saturating_add(row_table_height(row)) > MAX_TABLE_DEPTH {
+            return Err(EditError::Unsupported);
+        }
+        let row_index = u32::try_from(index).map_err(|_| EditError::BadOffset)?;
+        for (cell_id, expected, previous) in merges {
+            let (cell_story, cell_path) = resolve(ids, *cell_id)?;
+            let expected_prefix = {
+                let mut cell_path = path.clone();
+                cell_path.push(row_index);
+                cell_path
+            };
+            let Some((cell, prefix)) = cell_path.split_last() else { return Err(EditError::Unsupported) };
+            if cell_story != story || prefix != expected_prefix.as_slice() {
+                return Err(EditError::Unsupported);
+            }
+            let cell = usize::try_from(*cell).map_err(|_| EditError::Unsupported)?;
+            let now = current.rows.get(index).and_then(|row| row.cells.get(cell)).ok_or(EditError::Unsupported)?;
+            if now.props.vmerge != *expected {
+                return Err(EditError::Unsupported);
+            }
+            targets.push((cell, *previous));
         }
     }
     let paths = row_paths(row);
@@ -961,11 +1028,11 @@ fn restore_row(
         node.extend(relative);
         ids.put_in(story, node, *id);
     }
-    if !merges.is_empty() {
+    if !targets.is_empty() {
         let table_now = doc.table_mut(story, &Path(path)).map_err(|_| EditError::Unsupported)?;
         let following = table_now.rows.get_mut(index + 1).ok_or(EditError::Unsupported)?;
-        for (cell, vmerge) in merges {
-            following.cells.get_mut(*cell).ok_or(EditError::Unsupported)?.props.vmerge = *vmerge;
+        for (cell, previous) in targets {
+            following.cells.get_mut(cell).ok_or(EditError::Unsupported)?.props.vmerge = previous;
         }
     }
     Ok(Effect { inverse: Edit::RemoveRow { table, index }, touched: Vec::new() })
@@ -1944,18 +2011,29 @@ fn validate_markers(doc: &Document, ids: &IdMap, anchors: &[CommentAnchor]) -> R
     }
     let start = anchors.iter().find(|anchor| !anchor.end).ok_or(EditError::Mismatch)?;
     let end = anchors.iter().find(|anchor| anchor.end).ok_or(EditError::Mismatch)?;
-    // Both endpoints must belong to the same story: a comment marked from a body paragraph into a
-    // footnote would validate by story rank, but the quote reader scans one story and would run
-    // past the end marker. Within that story the comparison is document order, not the byte offset
-    // alone: a comment may start late in one paragraph and end early in the next.
+    // Within one story the comparison is document order, not the byte offset alone: a comment may
+    // start late in one paragraph and end early in the next. A pair split across stories is
+    // accepted here because a removal must be able to take out a comment an imported document
+    // already holds; creating such a pair is refused by [`validate_creation_markers`].
     let (start_story, start_path) = resolve(ids, start.block)?;
     let (end_story, end_path) = resolve(ids, end.block)?;
-    if start_story != end_story {
-        return Err(EditError::BadOffset);
+    if start_story == end_story {
+        let start_key = (start_path, start.at);
+        let end_key = (end_path, end.at);
+        if start_key > end_key {
+            return Err(EditError::BadOffset);
+        }
     }
-    let start_key = (start_path, start.at);
-    let end_key = (end_path, end.at);
-    if start_key > end_key {
+    Ok(())
+}
+
+/// The markers of a comment being created must stay inside one story: the quote reader scans a
+/// single story, so a range from the body into a footnote would run past its end marker.
+fn validate_creation_markers(doc: &Document, ids: &IdMap, anchors: &[CommentAnchor]) -> Result<(), EditError> {
+    validate_markers(doc, ids, anchors)?;
+    let start = anchors.iter().find(|anchor| !anchor.end).ok_or(EditError::Mismatch)?;
+    let end = anchors.iter().find(|anchor| anchor.end).ok_or(EditError::Mismatch)?;
+    if resolve(ids, start.block)?.0 != resolve(ids, end.block)?.0 {
         return Err(EditError::BadOffset);
     }
     Ok(())
@@ -1984,6 +2062,7 @@ fn insert_markers(doc: &mut Document, ids: &IdMap, id: u32, anchors: &[CommentAn
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_comment(
     doc: &mut Document,
     ids: &mut IdMap,
@@ -1992,12 +2071,19 @@ fn insert_comment(
     blocks: &Blocks,
     minted: &[BlockId],
     anchors: &[CommentAnchor],
+    restore: bool,
 ) -> Result<Effect, EditError> {
     if comment.part == 0 || doc.comments.contains_key(&id) || doc.parts.contains_key(&comment.part) || blocks.is_empty() {
         return Err(EditError::Unsupported);
     }
     validate_comment_story(ids, blocks, minted)?;
-    validate_markers(doc, ids, anchors)?;
+    // A restore puts back a range an imported document or an earlier removal already carried,
+    // including a pair split across stories; a fresh creation must stay inside one story.
+    if restore {
+        validate_markers(doc, ids, anchors)?;
+    } else {
+        validate_creation_markers(doc, ids, anchors)?;
+    }
     insert_comment_story(doc, ids, id, comment, blocks, minted);
     insert_markers(doc, ids, id, anchors)?;
     // The anchors the edit carried describe the frame before this comment's markers went in, which
@@ -2061,7 +2147,10 @@ fn remove_comment_thread(doc: &mut Document, ids: &mut IdMap, id: u32, anchors: 
     // The root's markers come out the same way a single comment's do.
     delete_markers_at(doc, &positions)?;
     entries.reverse();
-    Ok(Effect { inverse: Edit::InsertCommentThread { root: id, entries, anchors: anchors.to_vec() }, touched: Vec::new() })
+    Ok(Effect {
+        inverse: Edit::RestoreComment { edit: Box::new(Edit::InsertCommentThread { root: id, entries, anchors: anchors.to_vec() }) },
+        touched: Vec::new(),
+    })
 }
 
 /// Restore a comment thread removed by [`Edit::RemoveCommentThread`]: every entry with its text
@@ -2172,7 +2261,9 @@ fn remove_comment(doc: &mut Document, ids: &mut IdMap, id: u32, anchors: &[Comme
         doc.comments.remove(&id);
         ids.forget_subtree_in(StoryRef::Part(comment.part), &[]);
         return Ok(Effect {
-            inverse: Edit::InsertReply { id, comment: Box::new(comment), blocks: Box::new(blocks), ids: part_ids },
+            inverse: Edit::RestoreComment {
+                edit: Box::new(Edit::InsertReply { id, comment: Box::new(comment), blocks: Box::new(blocks), ids: part_ids }),
+            },
             touched: Vec::new(),
         });
     }
@@ -2183,7 +2274,15 @@ fn remove_comment(doc: &mut Document, ids: &mut IdMap, id: u32, anchors: &[Comme
     // The comment story's nodes are gone with it; a restoration registers the same ids again.
     ids.forget_subtree_in(StoryRef::Part(comment.part), &[]);
     Ok(Effect {
-        inverse: Edit::InsertComment { id, comment: Box::new(comment), blocks: Box::new(blocks), ids: part_ids, anchors: anchors.to_vec() },
+        inverse: Edit::RestoreComment {
+            edit: Box::new(Edit::InsertComment {
+                id,
+                comment: Box::new(comment),
+                blocks: Box::new(blocks),
+                ids: part_ids,
+                anchors: anchors.to_vec(),
+            }),
+        },
         touched: Vec::new(),
     })
 }
@@ -2463,6 +2562,21 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_row_that_would_nest_tables_past_the_limit_is_refused() {
+        let mut doc = table_only(2, 1);
+        let mut ids = IdMap::bind(&doc, 1);
+        let table = ids.id_at(0).expect("the table id");
+        let mut host = Table::new(1, 1, 200.0);
+        host.rows[0].cells[0].blocks = vec![std::sync::Arc::new(Block::Table(nested_table(MAX_TABLE_DEPTH + 1)))];
+        let refused = host.rows.remove(0);
+        assert_eq!(
+            apply(&mut doc, &mut ids, &Edit::RestoreRow { table, index: 1, row: refused, ids: Vec::new(), merges: Vec::new() }),
+            Err(EditError::Unsupported)
+        );
+        assert_eq!(doc.table(StoryRef::Body, &Path::top(0)).expect("the table").rows.len(), 2, "nothing was inserted");
+    }
+
+    #[test]
     fn an_inserted_row_cannot_take_an_id_that_is_live() {
         let mut doc = table_only(2, 2);
         let mut ids = IdMap::bind(&doc, 1);
@@ -2527,8 +2641,11 @@ mod tests {
         assert_eq!(after.rows.len(), 2);
         assert_eq!(after.rows[0].cells[0].props.vmerge, wordcraft_doc::props::VMerge::Restart, "the merge starts in the new first row");
         assert!(
-            matches!(&effect.inverse, Edit::RestoreRow { merges, .. } if merges.as_slice() == [(0, wordcraft_doc::props::VMerge::Continue)]),
-            "the inverse carries the removed row and only the repaired flag"
+            matches!(&effect.inverse, Edit::RestoreRow { merges, .. }
+                if merges.len() == 1
+                    && merges[0].1 == wordcraft_doc::props::VMerge::Restart
+                    && merges[0].2 == wordcraft_doc::props::VMerge::Continue),
+            "the inverse carries the repaired cell id, its current flag and the previous one"
         );
         apply(&mut doc, &mut ids, &effect.inverse).expect("the inverse lands");
         let restored = doc.table(StoryRef::Body, &Path::top(0)).expect("the table");
@@ -2597,6 +2714,25 @@ mod tests {
     }
 
     #[test]
+    fn inserting_into_a_container_that_ends_with_a_table_is_refused() {
+        // The inverse of any insertion here would be refused by the guard above, so the forward
+        // insertion is refused before it changes the container instead of leaving an un-undoable
+        // block behind.
+        let mut doc = table_with_text(1, 1, &["A"]);
+        {
+            let table = doc.table_mut(StoryRef::Body, &Path::top(0)).expect("the table");
+            table.rows[0].cells[0].blocks.push(Arc::new(Block::Table(Table::new(1, 1, 100.0))));
+        }
+        let mut ids = IdMap::bind(&doc, 1);
+        let first = ids.id_for(&[0, 0, 0, 0]).expect("cell A's paragraph");
+        let minted = ids.allocate().expect("room for the paragraph");
+        let edit = Edit::InsertParagraph { story: StoryRef::Body, after: Some(first), id: minted, text: "second".into() };
+        assert_eq!(apply(&mut doc, &mut ids, &edit), Err(EditError::Unsupported));
+        assert_eq!(doc.table(StoryRef::Body, &Path::top(0)).expect("the table").rows[0].cells[0].blocks.len(), 2, "nothing was inserted");
+        assert_eq!(ids.path(minted), None, "the minted id was not registered");
+    }
+
+    #[test]
     fn resolving_a_tracked_deletion_that_would_orphan_a_control_marker_is_refused() {
         let mut doc = document(&["abc"]);
         let mut ids = IdMap::bind(&doc, 1);
@@ -2644,9 +2780,10 @@ mod tests {
         // The old story rank let a body start and a footnote end through. The quote reader scans one
         // story, so a range that leaves it must be refused before anything is inserted.
         let across = vec![CommentAnchor { block: first, at: 5, end: false }, CommentAnchor { block: note, at: 1, end: true }];
-        assert_eq!(validate_markers(&doc, &ids, &across), Err(EditError::BadOffset), "a range cannot span stories");
+        assert_eq!(validate_creation_markers(&doc, &ids, &across), Err(EditError::BadOffset), "a new range cannot span stories");
+        validate_markers(&doc, &ids, &across).expect("removal still accepts an imported pair split across stories");
         let within = vec![CommentAnchor { block: note, at: 1, end: false }, CommentAnchor { block: note, at: 3, end: true }];
-        validate_markers(&doc, &ids, &within).expect("a range inside one story still validates");
+        validate_creation_markers(&doc, &ids, &within).expect("a range inside one story still validates");
     }
 
     #[test]
@@ -3287,10 +3424,11 @@ mod review_round_tests {
         apply(&mut doc, &mut ids, &Edit::InsertReply { id: 1, comment: Box::new(reply), blocks: Box::new(reply_blocks), ids: reply_ids })
             .expect("the reply lands");
         let removed = apply(&mut doc, &mut ids, &Edit::RemoveCommentThread { id: 0, anchors }).expect("the thread is removed");
-        let Edit::InsertCommentThread { root, mut entries, anchors } = removed.inverse else { panic!("the inverse is a thread restore") };
+        let Edit::RestoreComment { edit } = removed.inverse else { panic!("the inverse is a thread restore") };
+        let Edit::InsertCommentThread { root, mut entries, anchors } = *edit else { panic!("the restore carries a thread insertion") };
         assert_eq!(entries.len(), 2);
         entries[1].comment.part = entries[0].comment.part;
-        let damaged = Edit::InsertCommentThread { root, entries, anchors };
+        let damaged = Edit::RestoreComment { edit: Box::new(Edit::InsertCommentThread { root, entries, anchors }) };
         assert_eq!(apply(&mut doc, &mut ids, &damaged), Err(EditError::Mismatch));
         assert!(doc.comments.is_empty(), "nothing of the bad thread landed");
     }

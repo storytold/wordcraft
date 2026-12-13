@@ -105,9 +105,10 @@ pub struct ContractSession {
     next_token: RefCell<u64>,
     clock_ms: RefCell<u64>,
     texts: TextStore,
-    /// Journal entries [`ContractSession::sync_texts`] could not decode, once per version: a
-    /// reconnect replays the whole journal, and the same entry must not be reported again.
-    text_errors: RefCell<BTreeMap<u64, String>>,
+    /// Journal entries [`ContractSession::sync_texts`] could not decode, once per journal and
+    /// version: a reconnect replays the whole journal, and the same entry must not be reported
+    /// again, while a replacement relay starts a journal of its own.
+    text_errors: RefCell<BTreeMap<(String, u64), String>>,
 }
 
 impl ContractSession {
@@ -206,11 +207,12 @@ impl ContractSession {
     /// cannot hide an acknowledged text operation from every later sync.
     pub fn sync_texts(&self) -> Result<Vec<crate::seam::CrdtDelivery>, SessionError> {
         let deliveries = self.with_session(|inner| inner.sync_crdt()).map_err(map_refusal)?;
+        // The journal identity, not the document, names the entry: a reconnect to the same room
+        // replays the same positions, while a replacement relay starts its own journal.
+        let journal = self.with_session(|inner| inner.journal_id()).unwrap_or_else(|| self.relay.as_str().to_owned());
         for delivery in &deliveries {
             if let Err(error) = self.texts.ingest(&delivery.update) {
-                // The relay's journal position identifies the entry: a reconnect replays it with
-                // the same version, so recording by version reports each skipped entry once.
-                self.text_errors.borrow_mut().entry(delivery.version).or_insert_with(|| error.to_string());
+                self.text_errors.borrow_mut().entry((journal.clone(), delivery.version)).or_insert_with(|| error.to_string());
             }
         }
         Ok(deliveries)
@@ -218,9 +220,10 @@ impl ContractSession {
 
     /// The journal entries [`ContractSession::sync_texts`] could not decode, oldest first: the
     /// version and why. They are skipped rather than retried, and no later entry is withheld
-    /// because of them. A reconnect replays the whole journal, but each entry is reported once.
+    /// because of them. A reconnect to the same journal replays the whole of it, but each entry is
+    /// reported once.
     pub fn text_errors(&self) -> Vec<(u64, String)> {
-        self.text_errors.borrow().iter().map(|(version, error)| (*version, error.clone())).collect()
+        self.text_errors.borrow().iter().map(|((_, version), error)| (*version, error.clone())).collect()
     }
 
     fn queue(&self, edit: Edit, scope: &LiveScope) -> Body {
@@ -404,7 +407,7 @@ mod tests {
     use super::{ContractSession, adapter_role, live_role};
     use crate::edit::Edit;
     use crate::relay::MockRelay;
-    use crate::seam::Role;
+    use crate::seam::{Role, Session as _};
     use crate::session::DocSession;
     use craft_live::{
         Body, DocumentId, ElementId, Join, JoinRequest, ReplicaId, Role as LiveRole, Scope as LiveScope, Session as LiveSession, SessionError,
@@ -593,5 +596,30 @@ mod tests {
         let replay = bob.sync_texts().expect("the reconnect replays the whole journal");
         assert!(!replay.is_empty(), "the reconnect did replay the entry");
         assert_eq!(bob.text_errors().len(), 1, "the same journal entry is not reported a second time");
+    }
+
+    #[test]
+    fn a_replacement_journal_reports_its_own_entry_at_the_same_version() {
+        let base = document("hello");
+        let first = MockRelay::new(base.clone());
+        let bob = ContractSession::new(
+            DocSession::attach("bob", Role::Editor, base.clone(), Box::new(first.connect("bob"))).expect("the replica joins"),
+            "doc",
+        );
+        let text = TextId::new("body:0");
+        bob.create_text(&text);
+        bob.with_session(|session| session.submit_crdt(vec![7, 0, 0, 0])).expect("the first journal holds an incompatible entry");
+        bob.sync_texts().expect("the first journal is taken");
+        assert_eq!(bob.text_errors().len(), 1, "the first journal's entry is reported");
+
+        // A replacement relay starts a journal of its own at version 1.
+        let second = MockRelay::new(base.clone());
+        let mut writer = second.connect("ann");
+        writer.join(Role::Editor, None).expect("the writer joins the replacement");
+        writer.submit_crdt(vec![9, 0, 0, 0]).expect("the replacement journal holds its own entry");
+        bob.with_session(|session| session.reconnect(Box::new(second.connect("bob"))).expect("the replica rejoins the replacement"));
+        let delivered = bob.sync_texts().expect("the replacement journal is taken");
+        assert!(!delivered.is_empty(), "the replacement journal was replayed");
+        assert_eq!(bob.text_errors().len(), 2, "the replacement journal's own version 1 is reported too");
     }
 }

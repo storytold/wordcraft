@@ -317,4 +317,11 @@ pub trait Session {
     /// Which cabinet session holds the document, and whether it is this handle's. `None` before
     /// any writer has joined.
     fn lease(&self) -> Option<Lease>;
+
+    /// A stable identity of the journal this handle is bound to, when the backend can name one.
+    /// Two rooms on the same document are different journals, so a wrapper scopes its per-entry
+    /// records by this instead of assuming a reconnect reaches the same journal.
+    fn journal_id(&self) -> Option<String> {
+        None
+    }
 }

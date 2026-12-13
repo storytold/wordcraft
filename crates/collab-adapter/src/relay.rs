@@ -24,10 +24,10 @@
 //! edit counter, and [`Join::crdt_replay`] hands a joiner the whole journal. The bytes are never
 //! decoded here — the merge belongs to the shared layer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use wordcraft_doc::Document;
+use wordcraft_doc::{Comment, Document};
 
 use crate::edit::{Edit, EditError, Scope, apply, replacement_scopes};
 use crate::ids::{BlockId, IdMap};
@@ -285,7 +285,16 @@ impl Session for MockClient {
 
     fn lease(&self) -> Option<Lease> {
         let room = lock(&self.room).ok()?;
-        room.lease.as_ref().map(|(session, _)| Lease { session: session.clone(), held: room.sessions.get(&self.peer) == Some(session) })
+        room.lease.as_ref().map(|(session, _)| Lease {
+            session: session.clone(),
+            // A handle rebound by a takeover still carries the peer name but no longer speaks for
+            // it; it must not report the replacement's lease as its own.
+            held: room.is_current_handle(&self.peer, &self.session) && room.sessions.get(&self.peer) == Some(session),
+        })
+    }
+
+    fn journal_id(&self) -> Option<String> {
+        lock(&self.room).ok().map(|room| room.journal_name.clone())
     }
 }
 
@@ -361,6 +370,9 @@ impl MockCabinet {
 
 #[derive(Debug)]
 struct Room {
+    /// A name for this room's journals that no other room in the process repeats. Two relays on
+    /// the same document still keep different journals; a reconnecting handle keeps this name.
+    journal_name: String,
     doc: Document,
     ids: IdMap,
     head: u64,
@@ -384,6 +396,9 @@ struct Room {
     /// id's history and must not mint it again.
     comment_ids: BTreeMap<u32, u64>,
     part_ids: BTreeMap<u32, u64>,
+    /// The entry each removed comment id carried when it was taken out. A restore may bring back
+    /// only the exact entry recorded here; a fresh creation may not take the id at all.
+    retired: BTreeMap<u32, Comment>,
     /// The session that holds the document's lease, and when it was last seen (the room's clock).
     lease: Option<(String, u64)>,
     /// Seconds of silence after which another cabinet session may take the lease.
@@ -401,11 +416,14 @@ impl Room {
         // must not be handed out again either.
         let comment_ids = doc.comments.keys().map(|id| (*id, 0)).collect();
         let part_ids = doc.parts.keys().map(|id| (*id, 0)).collect();
+        static NEXT_JOURNAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Room {
+            journal_name: format!("journal-{}", NEXT_JOURNAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
             doc,
             ids,
             comment_ids,
             part_ids,
+            retired: BTreeMap::new(),
             head: 0,
             journal: Vec::new(),
             crdt_head: 0,
@@ -505,18 +523,23 @@ impl Room {
         self.roles.iter().map(|(id, role)| Peer { id: id.clone(), role: *role, at: self.presence.get(id).cloned().flatten() }).collect()
     }
 
-    /// The comment and part ids a removal takes out of circulation, as `(comment, part)`, read from
-    /// the room's document before the edit lands. A thread takes its root and every reply.
-    fn removed_comment_ids(&self, edit: &Edit) -> Vec<(u32, u32)> {
+    /// The comment entries a removal retires, read from the room's document before the edit
+    /// lands. A single removal names one entry; a thread names its root and every reply, each
+    /// visited once even if a malformed document makes the parent links cyclic.
+    fn removed_comments(&self, edit: &Edit) -> Vec<(u32, Comment)> {
         let mut out = Vec::new();
         let mut frontier = match edit {
             Edit::RemoveComment { id, .. } => vec![*id],
             Edit::RemoveCommentThread { id, .. } => vec![*id],
             _ => return out,
         };
+        let mut seen = BTreeSet::new();
         while let Some(id) = frontier.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
             let Some(comment) = self.doc.comments.get(&id) else { continue };
-            out.push((id, comment.part));
+            out.push((id, comment.clone()));
             frontier.extend(self.doc.comments.iter().filter(|(_, other)| other.parent == Some(id)).map(|(child, _)| *child));
         }
         out
@@ -571,22 +594,29 @@ impl Room {
                 return Err(Refusal::new(RefusalCode::Stale, format!("{scope:?} changed after version {base}")));
             }
         }
-        // A comment or part id may not be minted over history the author has not replayed: a peer
-        // whose base predates the last use of an id (a creation it never saw, or a removal it has
-        // not taken) is refused, rather than minting another comment's identity. A restore built
-        // at or after the removal has seen it and is allowed (the per-user undo of a removal).
-        let minted_comment_ids = edit.minted_comment_ids();
-        for (comment, part) in &minted_comment_ids {
-            let behind_comment = self.comment_ids.get(comment).is_some_and(|used| *used > base);
-            let behind_part = self.part_ids.get(part).is_some_and(|used| *used > base);
-            if behind_comment || behind_part {
+        // A fresh creation never takes an id or part the room has already sequenced, even one the
+        // live document no longer holds; a restore may bring back only the exact entry the room
+        // retired on removal. This is decided on the edit, not on the author's base, so a peer
+        // that has not replayed the removal cannot mint another comment's identity either.
+        let minted_comments = edit.minted_comment_ids();
+        let restore = matches!(edit, Edit::RestoreComment { .. });
+        for (comment_id, comment) in &minted_comments {
+            let part = comment.part;
+            if restore {
+                if !self.retired.get(comment_id).is_some_and(|retired| retired == comment) {
+                    return Err(Refusal::new(
+                        RefusalCode::BadRequest,
+                        format!("comment {comment_id} is not a retired entry this restore may bring back"),
+                    ));
+                }
+            } else if self.comment_ids.contains_key(comment_id) || self.part_ids.contains_key(&part) {
                 return Err(Refusal::new(
                     RefusalCode::BadRequest,
-                    format!("the comment id {comment} or part {part} was used after version {base}; sync before minting a new one"),
+                    format!("comment {comment_id} or part {part} was already used and cannot be handed out again"),
                 ));
             }
         }
-        let removed_comment_ids = self.removed_comment_ids(&edit);
+        let retired = self.removed_comments(&edit);
         match apply(&mut self.doc, &mut self.ids, &edit) {
             Ok(_) => {
                 self.head = self.head.saturating_add(1);
@@ -594,9 +624,14 @@ impl Room {
                 for scope in scopes {
                     self.locks.insert(scope, version);
                 }
-                for (comment, part) in minted_comment_ids.into_iter().chain(removed_comment_ids) {
-                    self.comment_ids.insert(comment, version);
-                    self.part_ids.insert(part, version);
+                for (comment_id, comment) in minted_comments {
+                    self.comment_ids.insert(comment_id, version);
+                    self.part_ids.insert(comment.part, version);
+                }
+                for (comment_id, comment) in retired {
+                    self.comment_ids.insert(comment_id, version);
+                    self.part_ids.insert(comment.part, version);
+                    self.retired.insert(comment_id, comment);
                 }
                 self.journal.push(Delivery { version, author: peer.to_owned(), edit });
                 Ok(Accepted { version })
@@ -982,7 +1017,48 @@ mod review_round_tests {
         second.join(Role::Owner, None).expect("the replacement owner takes the lease");
         let refused = first.submit(Edit::InsertText { block: one, at: 0, text: "A".into() }, 0).expect_err("the old handle was rebound");
         assert_eq!(refused.code, RefusalCode::Lease);
+        assert!(!first.lease().expect("the lease is named").held, "the old handle no longer holds the document");
+        assert!(second.lease().expect("the lease is named").held, "the replacement holds it");
         second.submit(Edit::InsertText { block: one, at: 0, text: "B".into() }, 0).expect("the replacement writes");
+    }
+
+    #[test]
+    fn a_retired_comment_comes_back_only_through_a_restore() {
+        let base = document(&["hello"]);
+        let seed = IdMap::bind(&base, 0);
+        let block = seed.id_at(0).expect("the paragraph");
+        let mut mint = IdMap::bind(&base, 1);
+        let node = mint.allocate_many(1).expect("room for the comment paragraph").remove(0);
+        let relay = MockRelay::new(base);
+        let mut alice = relay.connect("alice");
+        alice.join(Role::Owner, None).expect("alice joins");
+
+        let comment = Comment { part: 1, author: "alice".into(), initials: "A".into(), date: "2026-12-13T00:00:00Z".into(), ..Comment::default() };
+        let blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("why?", CharProps::default()))];
+        let anchors = vec![crate::edit::CommentAnchor { block, at: 0, end: false }, crate::edit::CommentAnchor { block, at: 5, end: true }];
+        let insert = Edit::InsertComment {
+            id: 0,
+            comment: Box::new(comment.clone()),
+            blocks: Box::new(blocks.clone()),
+            ids: vec![node],
+            anchors: anchors.clone(),
+        };
+        alice.submit(insert.clone(), 0).expect("alice comments");
+        alice.submit(Edit::RemoveComment { id: 0, anchors: anchors.clone() }, 1).expect("alice removes it");
+
+        // A fresh creation at the newest base still cannot take the retired id.
+        let fresh = Edit::InsertComment {
+            id: 0,
+            comment: Box::new(Comment { author: "bob".into(), ..comment.clone() }),
+            blocks: Box::new(blocks.clone()),
+            ids: vec![mint.allocate_many(1).expect("room").remove(0)],
+            anchors: anchors.clone(),
+        };
+        assert_eq!(alice.submit(fresh, 2).expect_err("the id is retired").code, RefusalCode::BadRequest);
+
+        // The exact retired entry comes back through the explicit restore path.
+        alice.submit(Edit::RestoreComment { edit: Box::new(insert) }, 2).expect("the inverse restores the exact retired comment");
+        assert!(relay.document().expect("the relay document").comments.contains_key(&0));
     }
 
     #[test]

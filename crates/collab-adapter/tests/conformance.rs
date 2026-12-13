@@ -461,6 +461,7 @@ fn restoring_a_repaired_row_keeps_a_peer_edit_in_the_surviving_cell() {
         })
         .collect();
     let surviving = seed.id_for(&[0, 1, 0, 0]).expect("the surviving row's paragraph");
+    let repaired_cell = seed.id_for(&[0, 1, 0]).expect("the surviving row's cell");
 
     let relay = MockRelay::new(base.clone());
     let mut alice = attach(&relay, "alice", Role::Owner, &base);
@@ -472,8 +473,13 @@ fn restoring_a_repaired_row_keeps_a_peer_edit_in_the_surviving_cell() {
     alice.sync().expect("alice takes bob's acknowledged text");
 
     // The inverse the removal produced: the row back, and only the repaired flag, not the table.
-    let restore =
-        Edit::RestoreRow { table: table_id, index: 0, row: removed, ids: removed_ids, merges: vec![(0, wordcraft_doc::props::VMerge::Continue)] };
+    let restore = Edit::RestoreRow {
+        table: table_id,
+        index: 0,
+        row: removed,
+        ids: removed_ids,
+        merges: vec![(repaired_cell, wordcraft_doc::props::VMerge::Restart, wordcraft_doc::props::VMerge::Continue)],
+    };
     alice.submit(restore).expect("the undo built after bob's edit lands");
     bob.sync().expect("bob takes the undo");
 
@@ -482,7 +488,9 @@ fn restoring_a_repaired_row_keeps_a_peer_edit_in_the_surviving_cell() {
     assert_eq!(restored.rows[0].cells[0].props.vmerge, wordcraft_doc::props::VMerge::Restart);
     assert_eq!(restored.rows[1].cells[0].props.vmerge, wordcraft_doc::props::VMerge::Continue);
     assert_eq!(alice.text(), bob.text());
-    assert_eq!(body_text(&relay.document().expect("the relay document")), body_text(&alice.doc));
+    let room = relay.document().expect("the relay document");
+    let room_table = room.table(StoryRef::Body, &Path(vec![0])).cloned();
+    assert_eq!(room_table.as_ref(), bob.doc.table(StoryRef::Body, &Path(vec![0])), "the relay's table matches bob's verified cells and merge flags");
 }
 
 /// The ids the nodes of `table` (at `table_path`) already have, in document order.

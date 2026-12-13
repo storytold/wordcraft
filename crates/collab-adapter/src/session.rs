@@ -586,6 +586,12 @@ impl DocSession {
         self.transport.lease()
     }
 
+    /// The journal this replica's transport is bound to, when the backend can name one. Two relays
+    /// on the same document are different journals.
+    pub fn journal_id(&self) -> Option<String> {
+        self.transport.journal_id()
+    }
+
     fn apply(&mut self, deliveries: &[Delivery]) -> Result<(), Refusal> {
         for delivery in deliveries {
             if delivery.version <= self.version {
