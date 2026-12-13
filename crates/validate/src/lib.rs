@@ -9647,6 +9647,137 @@ mod budget_tests {
         assert_eq!(strict_report.verdict, Verdict::Incomplete, "{strict_report:?}");
         assert!(strict_report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")), "{strict_report:?}");
     }
+
+    /// Issue #10756 (site 5): raw central-directory truncation and duplicated owner `.rels` parts must
+    /// prevent `glossary_part` from certifying `Resolution::One` or `Resolution::Absent`.
+    #[test]
+    fn issue_10756_site5_glossary_selection_directory_truncated() {
+        let gloss_xml = format!(r#"<?xml version="1.0"?><w:glossaryDocument xmlns:w="{NS_W}"><w:docParts/></w:glossaryDocument>"#).into_bytes();
+        let rel_g1 = rels(&format!(r#"<Relationship Id="rG" Type="{NS_R}/glossaryDocument" Target="g1.xml"/>"#));
+        let rel_g2 = rels(&format!(r#"<Relationship Id="rG" Type="{NS_R}/glossaryDocument" Target="g2.xml"/>"#));
+
+        // 5a: Relationships-based selection with `directory_truncated = true` (conflicting owner `.rels`
+        // twins targeting `g1.xml` vs `g2.xml` past the raw directory cap), in both orders.
+        let ct_g1_g2 = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/g1.xml" ContentType="{}"/><Override PartName="/word/g2.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::GLOSSARY_CONTENT_TYPE,
+            package::GLOSSARY_CONTENT_TYPE
+        )
+        .into_bytes();
+        for swap in [false, true] {
+            let (first, second) = if swap { (&rel_g2, &rel_g1) } else { (&rel_g1, &rel_g2) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", ct_g1_g2.clone()),
+                    ("_rels/.rels", package_rels()),
+                    ("word/document.xml", document()),
+                    ("word/g1.xml", gloss_xml.clone()),
+                    ("word/g2.xml", gloss_xml.clone()),
+                    ("word/_rels/document.xml.rels", first.clone()),
+                    ("word/_rels/xocument.xml.rels", second.clone()),
+                ]),
+                b"word/_rels/xocument.xml.rels",
+                b"word/_rels/document.xml.rels",
+            );
+            let limits = Limits { entries: 6, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "5a swap={swap}");
+            assert!(!matches!(pkg.glossary, Resolution::One(_)), "5a swap={swap}: glossary={:?}", pkg.glossary);
+            let direct = package::glossary_part(&pkg.entries, &pkg.content_types, &pkg.rels, Some("word/document.xml"), false);
+            assert!(matches!(direct, Resolution::Unknown(_)), "5a direct swap={swap}: glossary={direct:?}");
+            let report = validate_bytes_limited(&zip, limits);
+            assert_eq!(report.verdict, Verdict::Incomplete, "5a swap={swap}: {report:?}");
+        }
+
+        // 5b: Content-type fallback selection with `directory_truncated = true`, in both orders.
+        let ct_gloss = content_types_with_override("word/glossary.xml", package::GLOSSARY_CONTENT_TYPE);
+        let gloss_alt =
+            format!(r#"<?xml version="1.0"?><w:glossaryDocument xmlns:w="{NS_W}"><w:docParts><w:docPart/></w:docParts></w:glossaryDocument>"#)
+                .into_bytes();
+        for swap in [false, true] {
+            let (first, second) = if swap { (&gloss_alt, &gloss_xml) } else { (&gloss_xml, &gloss_alt) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", ct_gloss.clone()),
+                    ("_rels/.rels", package_rels()),
+                    ("word/document.xml", document()),
+                    ("word/glossary.xml", first.clone()),
+                    ("word/xlossary.xml", second.clone()),
+                ]),
+                b"word/xlossary.xml",
+                b"word/glossary.xml",
+            );
+            let limits = Limits { entries: 4, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "5b swap={swap}");
+            assert!(matches!(pkg.glossary, Resolution::Unknown(_)), "5b swap={swap}: glossary={:?}", pkg.glossary);
+            let report = validate_bytes_limited(&zip, limits);
+            assert!(report.coverage_notes.iter().any(|n| n.contains("unknown glossaryDocument selection")), "5b swap={swap}: {report:?}");
+            assert_eq!(report.verdict, Verdict::Incomplete, "5b swap={swap}: {report:?}");
+        }
+
+        // 5c: Duplicate `RelsPart` among `rels` (case-colliding `word/_rels/document.xml.rels` and
+        // `WORD/_RELS/document.xml.rels`) under complete directory discovery, in both orders.
+        for swap in [false, true] {
+            let (first, second) = if swap { (&rel_g2, &rel_g1) } else { (&rel_g1, &rel_g2) };
+            let zip = tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/g1.xml", gloss_xml.clone()),
+                ("word/g2.xml", gloss_xml.clone()),
+                ("word/_rels/document.xml.rels", first.clone()),
+                ("WORD/_RELS/document.xml.rels", second.clone()),
+            ]);
+            let mut acc = Acc::with_limits(Limits::default());
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(!pkg.directory_truncated && !pkg.entries_truncated, "5c swap={swap}");
+            assert!(matches!(pkg.glossary, Resolution::Unknown(_)), "5c swap={swap}: glossary={:?}", pkg.glossary);
+        }
+
+        // 5d: Absent path under `directory_truncated = true` yields Unknown rather than Absent.
+        let absent_trunc = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/pad.xml", b"<pad/>".to_vec()),
+                ("word/xad.xml", b"<pad/>".to_vec()),
+            ]),
+            b"word/xad.xml",
+            b"word/pad.xml",
+        );
+        let mut acc = Acc::with_limits(Limits { entries: 4, ..Limits::default() });
+        let pkg = package::load(&absent_trunc, &mut acc).unwrap();
+        assert!(pkg.directory_truncated && !pkg.entries_truncated);
+        assert!(matches!(pkg.glossary, Resolution::Unknown(_)), "5d: glossary={:?}", pkg.glossary);
+
+        // Complete-discovery controls: relationship One, fallback One, and Absent remain unchanged.
+        let rel_control = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/g1.xml", gloss_xml.clone()),
+            ("word/_rels/document.xml.rels", rel_g1),
+        ]);
+        let pkg = package::load(&rel_control, &mut Acc::with_limits(Limits::default())).unwrap();
+        assert_eq!(pkg.glossary, Resolution::One("word/g1.xml".to_string()));
+
+        let fallback_control = tiny_zip(&[
+            ("[Content_Types].xml", ct_gloss),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/glossary.xml", gloss_xml),
+        ]);
+        let pkg = package::load(&fallback_control, &mut Acc::with_limits(Limits::default())).unwrap();
+        assert_eq!(pkg.glossary, Resolution::One("word/glossary.xml".to_string()));
+
+        let pkg = package::load(&absent_trunc, &mut Acc::with_limits(Limits::default())).unwrap();
+        assert_eq!(pkg.glossary, Resolution::Absent);
+    }
     /// Finding 1: event and depth limits leave declaration lookups unknown, just like entry caps.
     #[test]
     fn fredapps_1_xml_budget_declaration_completeness() {

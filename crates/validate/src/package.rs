@@ -511,7 +511,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let glossary = if main_ambiguous {
         Resolution::Unknown("package main is ambiguous")
     } else {
-        glossary_part(&entries, &content_types, &rels, main_name, !entries_truncated && !unknown_unreadable)
+        glossary_part(&entries, &content_types, &rels, main_name, !entries_truncated && !unknown_unreadable && !directory_truncated)
     };
     let glossary_ambiguous = matches!(glossary, Resolution::Ambiguous(_));
     if let Resolution::Ambiguous(reason) = &glossary {
@@ -587,7 +587,13 @@ fn competing_targets(rp: Option<&RelsPart>, matches: impl Fn(&str) -> bool) -> b
 
 /// Select the main document's official glossary target, else the unique glossary-content-typed
 /// part. Multiple fallback candidates are unknown selection, never a ZIP-order tie-break.
-fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: Option<&str>, entries_complete: bool) -> Resolution<String> {
+pub(crate) fn glossary_part(
+    entries: &[Entry],
+    ct: &ContentTypes,
+    rels: &[RelsPart],
+    main: Option<&str>,
+    entries_complete: bool,
+) -> Resolution<String> {
     observation_contract! {
         rules: "-";
         collections: "field.incomplete*3,field.rels*1";
@@ -599,11 +605,13 @@ fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: 
 
     if let Some(main) = main {
         let want = rels_part_name(main);
-        let rp = rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want));
+        let mut matching_rels = rels.iter().filter(|r| r.name.eq_ignore_ascii_case(&want));
+        let rp = matching_rels.next();
+        let duplicate_rels = matching_rels.next().is_some();
         if competing_targets(rp, |kind| relationship_kind(kind) == Some("glossaryDocument")) {
             return Resolution::Ambiguous("distinct official targets compete");
         }
-        if rp.is_some_and(|r| r.incomplete) {
+        if duplicate_rels || rp.is_some_and(|r| r.incomplete) {
             return Resolution::Unknown("glossaryDocument relationships were not fully examined");
         }
         if let Some(rp) = rp
@@ -611,6 +619,9 @@ fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: 
             && let Some(t) = &r.target_abs
             && let Some(name) = canonical(entries, t)
         {
+            if !entries_complete {
+                return Resolution::Unknown("glossaryDocument relationships were not fully examined");
+            }
             return Resolution::One(name);
         }
     }
@@ -628,6 +639,9 @@ fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: 
     };
     if candidates.next().is_some() {
         return Resolution::Ambiguous("multiple glossary-content-typed fallback candidates compete");
+    }
+    if !entries_complete {
+        return Resolution::Unknown("glossaryDocument candidates were not fully examined");
     }
     Resolution::One(first.name.clone())
 }
