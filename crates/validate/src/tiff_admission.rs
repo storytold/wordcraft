@@ -272,7 +272,7 @@ impl<'a> PausedWalk<'a> {
     fn finish_phase2(self) -> Admission<'a> {
         observation_contract! {
             rules: "-";
-            collections: "field.bytes*2,field.chain_next*2,field.children_of*1,field.parsed*1,type.HashMap*2,type.Vec*1";
+            collections: "field.chain_next*2,field.children_of*1,field.parsed*1,type.HashMap*2,type.Vec*1";
             scope: "the examined TIFF directory subgraph and its main chain";
             loss: "directory cycle, malformed directory or metadata budget";
             fallback: "leave the image unassessed";
@@ -347,7 +347,7 @@ impl DirectoryWalk<'_> {
     fn offset(&self, at: usize) -> Option<u64> {
         observation_contract! {
             rules: "-";
-            collections: "field.bytes*2";
+            collections: "-";
             scope: "one classic TIFF or BigTIFF offset field";
             loss: "offset bytes outside the payload";
             fallback: "return no offset";
@@ -364,7 +364,7 @@ impl DirectoryWalk<'_> {
     ) -> Result<DirOutcome<(BTreeMap<u16, EntrySpan>, u64)>, CodecError> {
         observation_contract! {
             rules: "-";
-            collections: "field.bytes*2,field.declared*5,field.entries*3,field.examined_dirs*2,field.failed_dirs*8,field.parsed*2,field.value_spans*1,type.BTreeMap*2";
+            collections: "field.declared*5,field.entries*3,field.examined_dirs*2,field.failed_dirs*8,field.parsed*2,field.value_spans*1,type.BTreeMap*2";
             scope: "TIFF directory table and physical value spans, bounded before directory or decoder allocations";
             loss: "malformed directory, incomplete value or pointer, directory cycle, work/byte budget";
             fallback: "do not assess pixels from an incomplete preflight";
@@ -537,7 +537,7 @@ impl DirectoryWalk<'_> {
     fn uint(&self, span: EntrySpan, index: u64) -> Option<u64> {
         observation_contract! {
             rules: "-";
-            collections: "field.bytes*1";
+            collections: "-";
             scope: "one checked unsigned value from a TIFF tag span";
             loss: "unreadable value or incompatible TIFF field type";
             fallback: "return no value";
