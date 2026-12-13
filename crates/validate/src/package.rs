@@ -156,6 +156,7 @@ impl<'a> From<&'a Vec<u8>> for ArchiveSource<'a> {
 }
 
 const STREAM_BUF_BYTES: usize = 64 * 1024;
+const SCRATCH_BUF_BYTES: usize = 256 * 1024;
 
 /// Buffered seekable archive reader backing both `zip::ZipArchive` and bounded raw-directory reads.
 enum ArchiveReader<'a> {
@@ -928,7 +929,7 @@ pub(crate) fn load<'a>(source: impl Into<ArchiveSource<'a>>, acc: &mut Acc) -> O
     // Set when an entry that failed to open could not be named at all. Its identity is unknown, so
     // nothing can be concluded about what is absent from the package while it is set.
     let mut unknown_unreadable = false;
-    let mut scratch = vec![0u8; STREAM_BUF_BYTES];
+    let mut scratch = vec![0u8; SCRATCH_BUF_BYTES];
     for i in 0..limit {
         // The identity is read before opening: `by_index` holds a mutable borrow of the archive for
         // the whole match, so the name must be cloned first. Both come from the same table, keyed by

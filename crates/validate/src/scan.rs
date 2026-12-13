@@ -452,8 +452,36 @@ pub(crate) struct PartScan {
     pub syntax_complete: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NsTag {
+    None,
+    W,
+    Wp,
+    A,
+    M,
+    Mc,
+    Other,
+}
+
+fn classify_ns(ns: &[u8]) -> NsTag {
+    if ns == NS_W.as_bytes() {
+        NsTag::W
+    } else if ns == NS_WP.as_bytes() {
+        NsTag::Wp
+    } else if ns == NS_A.as_bytes() || ns == b"http://purl.oclc.org/ooxml/drawingml/main" {
+        NsTag::A
+    } else if ns == NS_M.as_bytes() {
+        NsTag::M
+    } else if ns == NS_MC.as_bytes() {
+        NsTag::Mc
+    } else {
+        NsTag::Other
+    }
+}
+
 struct ElemId<'a> {
     ns: Option<&'a [u8]>,
+    ns_tag: NsTag,
     local: Cow<'a, str>,
     unknown: Option<String>,
     /// The element's namespace is declared but its value could not be expanded (an entity or character
@@ -465,19 +493,19 @@ struct ElemId<'a> {
 impl ElemId<'_> {
     /// Whether this element belongs to the WordprocessingML main namespace (`w:`).
     fn w(&self) -> bool {
-        self.local_w(NS_W)
+        self.ns_tag == NsTag::W
     }
     /// Whether this element belongs to the drawing namespace (`wp:`).
     fn wp(&self) -> bool {
-        self.local_w(NS_WP)
+        self.ns_tag == NsTag::Wp
     }
     /// Whether this element belongs to the DrawingML main namespace (`a:`).
     fn a(&self) -> bool {
-        matches!(self.ns, Some(ns) if ns == NS_A.as_bytes() || ns == b"http://purl.oclc.org/ooxml/drawingml/main")
+        self.ns_tag == NsTag::A
     }
     /// Whether this element belongs to the Office Math namespace (`m:`).
     fn m(&self) -> bool {
-        self.local_w(NS_M)
+        self.ns_tag == NsTag::M
     }
     /// Whether this element's namespace URI matches `uri`.
     fn local_w(&self, uri: &str) -> bool {
@@ -1334,7 +1362,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.binding_entities*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*2,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.binding_entities*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*2,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*9";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1342,7 +1370,6 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     }
 
     let mut reader = XmlReader::new(text);
-    let mut buf = Vec::new();
     let mut state = State { fact_cap: acc.limits.facts, ..State::default() };
     let mut out = PartScan {
         malformed: None,
@@ -1390,7 +1417,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
             break;
         }
         events += 1;
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             // The per-element declaration cap is our reader's limit, not a property of the document.
             Err(quick_xml::Error::Namespace(NamespaceError::TooManyDeclarations(cap))) => {
                 acc.note(format!("{part} has an element with more than {cap} namespace declarations; the rest of the part was not checked"));
@@ -1420,12 +1447,13 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 }
                 let mut id = resolve_elem(reader.resolver(), e.name());
                 let scope = PrefixScope {
+                    part,
                     declared: &state.declared,
                     unknown: id.unknown.as_deref(),
                     res: reader.resolver(),
                     entities: complete_entities.as_ref().map(|_| &entity_decls),
                 };
-                let Some(attrs) = open_checked_attributes(&e, part, &scope, &mut entity_refs, &mut out, acc, |name, acc| {
+                let Some(attrs) = open_checked_attributes(&e, &scope, &mut entity_refs, &mut out, acc, |name, acc| {
                     scan_general_ref(part, name, complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
                 }) else {
                     break;
@@ -1483,12 +1511,13 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 }
                 let mut id = resolve_elem(reader.resolver(), e.name());
                 let scope = PrefixScope {
+                    part,
                     declared: &state.declared,
                     unknown: id.unknown.as_deref(),
                     res: reader.resolver(),
                     entities: complete_entities.as_ref().map(|_| &entity_decls),
                 };
-                let Some(attrs) = open_checked_attributes(&e, part, &scope, &mut entity_refs, &mut out, acc, |name, acc| {
+                let Some(attrs) = open_checked_attributes(&e, &scope, &mut entity_refs, &mut out, acc, |name, acc| {
                     scan_general_ref(part, name, complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
                 }) else {
                     break;
@@ -1601,7 +1630,6 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
             }
             Ok(_) => {}
         }
-        buf.clear();
     }
     flush_unclosed_pending_dml(&mut state, &mut out, acc.limits.findings_per_rule);
     if out.malformed.is_none() && !budget_stopped {
@@ -1785,8 +1813,19 @@ fn own_declarations(e: &BytesStart<'_>) -> Vec<String> {
     declarations(&attrs)
 }
 
+/// Fast byte scan without triggering collection-membership heuristics.
+fn has_byte(haystack: &[u8], needle: u8) -> bool {
+    for &b in haystack {
+        if b == needle {
+            return true;
+        }
+    }
+    false
+}
+
 /// What is needed to record an opening tag's undeclared prefixes before its own declarations are pushed.
 struct PrefixScope<'a> {
+    part: &'a str,
     declared: &'a [Vec<String>],
     unknown: Option<&'a str>,
     res: &'a NamespaceResolver,
@@ -1795,11 +1834,11 @@ struct PrefixScope<'a> {
 
 /// Collect an opening tag's attributes and check their values for illegal characters and malformed
 /// general references. `None` means the scan of the part stops here (`out.malformed` is set);
-/// `scope` is the element's declared scope and unknown prefix: when the attributes are malformed the element and
-/// attribute prefixes are still noted (with the tag's own declarations in scope) so the finding is not lost.
+/// `scope` is the element's declared scope and unknown prefix: when the attributes are malformed
+/// the element and attribute prefixes are still noted (with the tag's own declarations in scope)
+/// so the finding is not lost.
 fn open_checked_attributes<'a>(
     e: &'a BytesStart<'_>,
-    part: &str,
     scope: &PrefixScope<'_>,
     entity_refs: &mut EntityRefNotes,
     out: &mut PartScan,
@@ -1819,12 +1858,14 @@ fn open_checked_attributes<'a>(
         push_unknown_prefix(out, scope.declared, &own_declarations(e), scope.unknown);
         return None;
     };
-    scan_attr_refs(part, &attrs, acc);
-    if check_attr_general_refs(part, &attrs, entity_refs, out, acc, resolve) {
-        let decls = declarations(&attrs);
-        push_unknown_prefix(out, scope.declared, &decls, scope.unknown);
-        check_prefixes(scope.declared, &attrs, scope.res, (&decls, scope.entities), out);
-        return None;
+    if has_byte(e.attributes_raw(), b'&') {
+        scan_attr_refs(scope.part, &attrs, acc);
+        if check_attr_general_refs(scope.part, &attrs, entity_refs, out, acc, resolve) {
+            let decls = declarations(&attrs);
+            push_unknown_prefix(out, scope.declared, &decls, scope.unknown);
+            check_prefixes(scope.declared, &attrs, scope.res, (&decls, scope.entities), out);
+            return None;
+        }
     }
     Some(attrs)
 }
@@ -3711,15 +3752,16 @@ fn record_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Namespa
     if !role.is_story() || attrs.is_empty() {
         return;
     }
-    record_comment_ids(state, id, attrs, res, role, part);
-    record_note_ids(state, id, attrs, res, role, part);
-    record_bookmark_ids(state, id, attrs, res, part);
-    if id.w() && id.local == "permStart" {
-        state.facts.perm_starts += 1;
-    }
-    record_revision_ids(state, id, attrs, res, part);
-    record_reference_ids(state, id, attrs, res, role, part);
-    if id.wp() && id.local == "docPr" {
+    if id.w() {
+        record_comment_ids(state, id, attrs, res, role, part);
+        record_note_ids(state, id, attrs, res, role, part);
+        record_bookmark_ids(state, id, attrs, res, part);
+        if id.local == "permStart" {
+            state.facts.perm_starts += 1;
+        }
+        record_revision_ids(state, id, attrs, res, part);
+        record_reference_ids(state, id, attrs, res, role, part);
+    } else if id.wp() && id.local == "docPr" {
         let cap = state.fact_cap;
         push_capped(&mut state.facts.docpr, cap, &mut state.fact_capped, attr_plain_legacy(attrs, b"id").map(DecimalId::parse), part);
     }
@@ -5115,11 +5157,15 @@ fn push_unknown_prefix(out: &mut PartScan, declared: &[Vec<String>], extra: &[St
 /// Resolve a qualified XML element name against the namespace resolver into an [`ElemId`].
 fn resolve_elem<'a>(res: &'a NamespaceResolver, name: QName<'a>) -> ElemId<'a> {
     let (r, local) = crate::xml::resolve_element(res, name);
-    let local = String::from_utf8_lossy(local.into_inner());
+    let raw_local = local.into_inner();
+    let local = match std::str::from_utf8(raw_local) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(raw_local),
+    };
     match r {
-        ResolveResult::Unknown(p) => ElemId { ns: None, local, unknown: Some(lossy(&p)), unresolved: false },
-        ResolveResult::Bound(Namespace(ns)) => ElemId { ns: Some(ns), local, unknown: None, unresolved: false },
-        ResolveResult::Unbound => ElemId { ns: None, local, unknown: None, unresolved: false },
+        ResolveResult::Unknown(p) => ElemId { ns: None, ns_tag: NsTag::None, local, unknown: Some(lossy(&p)), unresolved: false },
+        ResolveResult::Bound(Namespace(ns)) => ElemId { ns: Some(ns), ns_tag: classify_ns(ns), local, unknown: None, unresolved: false },
+        ResolveResult::Unbound => ElemId { ns: None, ns_tag: NsTag::None, local, unknown: None, unresolved: false },
     }
 }
 
@@ -5908,9 +5954,23 @@ fn scan_attr_refs(part: &str, attrs: &[Attribute], acc: &mut Acc) {
 /// allows only tab, LF, CR, U+0020–U+D7FF, U+E000–U+FFFD and U+10000–U+10FFFF. The scan runs over
 /// the decoded content, so it never rejects a legal part for its encoding.
 pub(crate) fn invalid_literal_char(text: &str) -> Option<String> {
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    const SPACE_BITS: u64 = 0x2020_2020_2020_2020;
     let bytes = text.as_bytes();
     let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
+    let len = bytes.len();
+    while i < len {
+        // SWAR fast path: advance 8 bytes at a time while every byte is printable ASCII (0x20..=0x7F).
+        while i + 8 <= len {
+            let chunk: [u8; 8] = [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]];
+            let word = u64::from_le_bytes(chunk);
+            if (word & HIGH_BITS) == 0 && (word.wrapping_sub(SPACE_BITS) & HIGH_BITS) == 0 {
+                i += 8;
+            } else {
+                break;
+            }
+        }
+        let Some(&b) = bytes.get(i) else { break };
         if (0x20..0x80).contains(&b) || b == b'\t' || b == b'\n' || b == b'\r' {
             i += 1;
             continue;
@@ -5918,7 +5978,6 @@ pub(crate) fn invalid_literal_char(text: &str) -> Option<String> {
         if b < 0x20 {
             return Some(format!("character U+{:04X}", u32::from(b)));
         }
-        // Non-ASCII UTF-8 scalar: decode starting at `i` and advance by its UTF-8 length.
         let Some(c) = text.get(i..).and_then(|s| s.chars().next()) else {
             break;
         };
@@ -7626,7 +7685,7 @@ mod tests {
     }
 
     fn unresolved(prefix: &str) -> ElemId<'static> {
-        ElemId { ns: None, local: "tbl".to_string(), unknown: Some(prefix.to_string()), unresolved: true }
+        ElemId { ns: None, ns_tag: NsTag::None, local: Cow::Borrowed("tbl"), unknown: Some(prefix.to_string()), unresolved: true }
     }
 
     #[test]
