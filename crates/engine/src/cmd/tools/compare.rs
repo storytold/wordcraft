@@ -1440,13 +1440,7 @@ fn strip_row_props(r: &wordcraft_doc::props::RowProps) -> wordcraft_doc::props::
 
 /// Strip revision bookkeeping and structural merge fields from cell properties.
 fn strip_cell_props(c: &wordcraft_doc::props::CellProps) -> wordcraft_doc::props::CellProps {
-    wordcraft_doc::props::CellProps {
-        fmt_change: None,
-        merge_change: None,
-        span: 0,
-        vmerge: wordcraft_doc::props::VMerge::None,
-        ..c.clone()
-    }
+    wordcraft_doc::props::CellProps { fmt_change: None, merge_change: None, span: 0, vmerge: wordcraft_doc::props::VMerge::None, ..c.clone() }
 }
 
 /// Build a formatting [`wordcraft_doc::props::PropChange`] when formatting tracking is active and
