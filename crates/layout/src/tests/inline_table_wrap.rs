@@ -227,16 +227,23 @@ fn inline_table_uses_each_columns_own_position_on_the_same_page() {
     assert_eq!(l.pages.len(), 1);
     let page = &l.pages[0];
     let cells = cells(&l, 0);
-    let left = cells[0].1;
-    let right = cells.last().unwrap().1;
     let column_boundary = page.body.x + page.body.w / 2.0;
-    assert_eq!(cells.len(), 18);
-    assert!(left.x >= drawing(&l).right() + GAP - EPS && left.right() < column_boundary);
-    assert!(right.x > column_boundary && right.right() <= page.body.right() + EPS);
-    assert!(right.y < left.y);
+    assert!(cells.iter().map(|(row, _)| *row).eq(0..18), "each row appears once, in order");
+    let transition = cells.iter().position(|(_, rect)| rect.x > column_boundary).expect("table continues in the right column");
+    let (left, right) = cells.split_at(transition);
+    let last_left = left.last().expect("rows beside the drawing in the left column").1;
+    let first_right = right.first().expect("first row in the right column").1;
+    let last_right = right.last().expect("last row in the right column").1;
+    let drawing_right = drawing(&l).right() + GAP;
+    let right_x = page.body.x + doc.last_section.column_boxes()[1].0;
+    assert!(left.iter().all(|(_, rect)| rect.x >= drawing_right - EPS && rect.right() < column_boundary));
+    assert!(right.iter().all(|(_, rect)| (rect.x - right_x).abs() < EPS && rect.right() <= page.body.right() + EPS));
+    // The first row after the transition starts at the column top. Later rows can be lower
+    // than the start of the table in the left column.
+    assert!((first_right.y - page.body.y).abs() < EPS && first_right.y < last_left.bottom());
     let (page, x, y) = paragraph(&l, 2);
     assert_eq!(page, 0);
-    assert!(x > column_boundary && y >= right.bottom() - EPS);
+    assert!(x > column_boundary && y >= last_right.bottom() - EPS);
 }
 
 #[test]
