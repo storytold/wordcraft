@@ -1590,7 +1590,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                         &mut out.content_part_exemptions_capped,
                     );
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
-                    note_suppressed_comment_def(&mut state, was_comment_alt, &id);
+                    note_suppressed_comment_def(&mut state, was_comment_alt, &id, &attrs, reader.resolver());
                 }
                 let frame = Frame {
                     alt: is_alt,
@@ -1650,7 +1650,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                         &mut out.content_part_exemptions_capped,
                     );
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
-                    note_suppressed_comment_def(&mut state, was_comment_alt, &id);
+                    note_suppressed_comment_def(&mut state, was_comment_alt, &id, &attrs, reader.resolver());
                 }
                 if is_alt {
                     exit_alt(&mut state, part, &mut out, acc);
@@ -1820,14 +1820,31 @@ fn enter_comment_alt(state: &mut State, id: &ElemId) -> bool {
     is_comment_alt
 }
 
-/// Record whether an element inside a comment-suppressing `AlternateContent` subtree could be a
-/// watched comment-extension definition (`w15:commentEx` or `w16cid:commentId`).
-fn note_suppressed_comment_def(state: &mut State, in_comment_alt: bool, id: &ElemId) {
+/// Whether an element carries a possible key attribute for `(uri, local)`: either bound to `uri`
+/// (readable or entity-obscured) or bearing an unresolved prefix.
+fn has_possible_key(attrs: &[Attribute], res: &NamespaceResolver, uri: &str, local: &[u8]) -> bool {
+    attrs.iter().any(|a| {
+        a.key.as_namespace_binding().is_none()
+            && a.key.local_name().as_ref() == local
+            && match res.resolve_attribute(a.key).0 {
+                ResolveResult::Bound(Namespace(ns)) => ns == uri.as_bytes(),
+                ResolveResult::Unknown(_) => true,
+                ResolveResult::Unbound => false,
+            }
+    })
+}
+
+/// Record whether an element inside a comment-suppressing `AlternateContent` subtree could supply
+/// a watched comment-extension definition (`w15:commentEx/@w15:paraId` or
+/// `w16cid:commentId/@w16cid:paraId`).
+fn note_suppressed_comment_def(state: &mut State, in_comment_alt: bool, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver) {
     if !in_comment_alt {
         return;
     }
-    state.skipped_alt_comment_ex |= id.local == "commentEx" && (id.local_w(NS_W15) || id.unresolved);
-    state.skipped_alt_comment_ids |= id.local == "commentId" && (id.local_w(NS_W16CID) || id.unresolved);
+    state.skipped_alt_comment_ex |=
+        id.local == "commentEx" && (id.local_w(NS_W15) || id.unresolved) && has_possible_key(attrs, res, NS_W15, b"paraId");
+    state.skipped_alt_comment_ids |=
+        id.local == "commentId" && (id.local_w(NS_W16CID) || id.unresolved) && has_possible_key(attrs, res, NS_W16CID, b"paraId");
 }
 
 /// Entity-reference note flags for one part's scan, plus whether the relationships walk reads the
@@ -6524,7 +6541,7 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
         rules: "COMMENTEX-LINK";
         collections: "field.decls*2,parser.parse_comments_extended*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unresolved namespace or unreadable paraId key attribute; unreadable paraIdParent reference attribute; skipped mc:AlternateContent subtree with possible commentEx or unexamined entity; unexamined entity replacement text; unresolvable DOCTYPE subset";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unresolved namespace or unreadable paraId key attribute; unreadable paraIdParent reference attribute; skipped mc:AlternateContent subtree (resolved MC or declared MC-possible unresolved namespace) with possible commentEx paraId key or unexamined entity; unexamined entity replacement text; unresolvable DOCTYPE subset";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set; unreadable paraIdParent withholds only that parent-reference edge while keeping the commentEx definition set usable";
         package_loss: "independent";
     }
@@ -6547,7 +6564,10 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Skip(id)) => {
                     if id.local == "commentEx" && (id.local_w(NS_W15) || id.unresolved) {
-                        guard.skipped_alt = true;
+                        let attrs = attrs_of(&e)?;
+                        if has_possible_key(&attrs, reader.resolver(), NS_W15, b"paraId") {
+                            guard.skipped_alt = true;
+                        }
                     }
                 }
                 Some(AuxOpen::Process(id, attrs)) => {
@@ -6559,7 +6579,10 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Skip(id)) => {
                     if id.local == "commentEx" && (id.local_w(NS_W15) || id.unresolved) {
-                        guard.skipped_alt = true;
+                        let attrs = attrs_of(&e)?;
+                        if has_possible_key(&attrs, reader.resolver(), NS_W15, b"paraId") {
+                            guard.skipped_alt = true;
+                        }
                     }
                 }
                 Some(AuxOpen::Process(id, attrs)) => {
@@ -6626,7 +6649,7 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
         rules: "COMMENTEX-LINK";
         collections: "field.decls*2,parser.parse_comments_ids*1,type.Vec*3";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unresolved namespace or unreadable key attribute; skipped mc:AlternateContent subtree with possible commentId or unexamined entity; unexamined entity replacement text; unresolvable DOCTYPE subset";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unresolved namespace or unreadable key attribute; skipped mc:AlternateContent subtree (resolved MC or declared MC-possible unresolved namespace) with possible commentId paraId key or unexamined entity; unexamined entity replacement text; unresolvable DOCTYPE subset";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
@@ -6650,7 +6673,10 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Skip(id)) => {
                     if id.local == "commentId" && (id.local_w(NS_W16CID) || id.unresolved) {
-                        guard.skipped_alt = true;
+                        let attrs = attrs_of(&e)?;
+                        if has_possible_key(&attrs, reader.resolver(), NS_W16CID, b"paraId") {
+                            guard.skipped_alt = true;
+                        }
                     }
                 }
                 Some(AuxOpen::Process(id, attrs)) => {
@@ -6662,7 +6688,10 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Skip(id)) => {
                     if id.local == "commentId" && (id.local_w(NS_W16CID) || id.unresolved) {
-                        guard.skipped_alt = true;
+                        let attrs = attrs_of(&e)?;
+                        if has_possible_key(&attrs, reader.resolver(), NS_W16CID, b"paraId") {
+                            guard.skipped_alt = true;
+                        }
                     }
                 }
                 Some(AuxOpen::Process(id, attrs)) => {
