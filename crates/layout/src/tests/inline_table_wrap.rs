@@ -2,7 +2,7 @@
 use super::lay;
 use crate::{Arc, Block, DocLayout, Document, Path, Placed, Rect, StoryRef};
 use wordcraft_doc::para::{Anchor, Float, InlineObject, LINE_BREAK, ShapeKind, Wrap, WrapText};
-use wordcraft_doc::props::{Align, Border, Borders, HeightRule, LineSpacing, Rgb, TableFloat, VMerge};
+use wordcraft_doc::props::{Align, Border, BorderStyle, Borders, HeightRule, LineSpacing, Rgb, TableFloat, VMerge};
 use wordcraft_doc::wrap::WrapPolygon;
 use wordcraft_doc::{Paragraph, PartKind, Table, para_block};
 
@@ -606,6 +606,43 @@ fn inline_table_fits_the_painted_outer_borders_on_either_side_of_a_drawing() {
                 (Wrap::Square, false) => assert!((left - picture.right()).abs() < EPS && right <= page.body.right() + EPS),
                 (_, true) => assert!((cell.right() - page.body.right()).abs() < EPS, "ordinary end alignment"),
                 (_, false) => assert!((left - page.body.x).abs() < EPS, "ordinary start alignment"),
+            }
+        }
+    }
+}
+
+#[test]
+fn inline_table_clears_horizontal_wave_caps_beside_a_drawing() {
+    for drawing_on_right in [false, true] {
+        for horizontal_on_top in [false, true] {
+            for (style, cap) in [(BorderStyle::Wave, 1.6), (BorderStyle::Single, 0.0), (BorderStyle::Dashed, 0.0), (BorderStyle::Double, 0.0)] {
+                let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
+                let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { panic!("expected cover paragraph") };
+                let InlineObject::Image { float, .. } = &mut p.objects[0] else { panic!("expected cover picture") };
+                float.dist = 0.0;
+                float.x = if drawing_on_right { 336.0 } else { 0.0 };
+                let table = table(&mut doc, 150.0, 1);
+                let border = Some(Border { style, ..Border::single(4.0) });
+                let (top, bottom) = if horizontal_on_top { (border, None) } else { (None, border) };
+                table.props.borders = Some(Borders { top, bottom, ..Borders::default() });
+                table.props.align = drawing_on_right.then_some(Align::Right);
+
+                let layout = lay(&doc);
+                assert_eq!(layout.pages.len(), 1);
+                let picture = drawing(&layout);
+                let (left, right, y) = layout.pages[0]
+                    .items
+                    .iter()
+                    .find_map(|item| match item {
+                        Placed::Rule { x0, y0, x1, y1, border } if y0 == y1 && x0 != x1 && border.style == style => {
+                            Some((x0.min(*x1), x0.max(*x1), *y0))
+                        }
+                        _ => None,
+                    })
+                    .expect("the table paints its horizontal rule");
+                assert!((picture.y..picture.bottom()).contains(&y), "the table stays beside the picture");
+                let gap = if drawing_on_right { picture.x - (right + cap) } else { (left - cap) - picture.right() };
+                assert!(gap.abs() < EPS, "{style:?} top={horizontal_on_top} drawing_right={drawing_on_right}: painted gap {gap}");
             }
         }
     }

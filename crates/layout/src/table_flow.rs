@@ -225,10 +225,9 @@ fn painted_content_span(item: &Placed) -> Option<(f32, f32)> {
         Placed::Cell { .. } | Placed::Object { .. } => None,
         Placed::Rule { x0, y0, x1, y1, border } => {
             let (dx, dy) = (x1 - x0, y1 - y0);
-            // Rules have butt caps, so only the perpendicular stroke reaches past an endpoint.
             let length = dx.hypot(dy);
             (length > 0.0 && border.is_visible()).then(|| {
-                let outset = dx.abs() / length * table::border_outset(Some(*border));
+                let outset = table::border_axis_outset(border, dx.abs() / length);
                 (y0.min(*y1) - outset, y0.max(*y1) + outset)
             })
         }
