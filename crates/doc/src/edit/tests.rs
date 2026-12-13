@@ -47,6 +47,34 @@ fn collapsed_cell_range_uses_the_direct_single_paragraph_path() {
 }
 
 #[test]
+fn collapsed_range_respects_the_paragraph_walk_depth_limit() {
+    // A paragraph inside 17 nested tables passes MAX_TABLE_DEPTH but exceeds PARA_WALK_DEPTH.
+    // The collapsed fast path must not make it targetable when the general walk omits it
+    // (#10127 current-head review).
+    let mut d = doc(&["x"]);
+    let mut current = Table::new(1, 1, 100.0);
+    current.rows[0].cells[0].blocks.push(crate::para_block(crate::Paragraph::new()));
+    for _ in 0..17 {
+        let mut outer = Table::new(1, 1, 100.0);
+        outer.rows[0].cells[0].blocks.push(Arc::new(Block::Table(current)));
+        current = outer;
+    }
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(current)).unwrap();
+    // Each cell starts with a default paragraph at block 0, so the nested table is block 1.
+    // Outer [0,0,0] + 16 x [1,0,0] + innermost paragraph [0] = 52 components, 17 table levels.
+    let mut components = vec![0, 0, 0];
+    for _ in 0..16 {
+        components.extend_from_slice(&[1, 0, 0]);
+    }
+    components.push(0);
+    let deep = Path(components);
+    let paths = d.para_paths(StoryRef::Body);
+    assert!(!paths.contains(&deep), "a walk past depth 16 must omit this paragraph");
+    let pos = Pos { story: StoryRef::Body, path: deep, off: 0 };
+    assert!(d.paths_between(&pos, &pos).is_empty(), "the depth limit must win over the shortcut");
+}
+
+#[test]
 fn split_and_join() {
     let mut d = doc(&["Hello world"]);
     let p = d.split_paragraph(&Pos::body(0, 5)).unwrap();

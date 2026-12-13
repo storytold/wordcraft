@@ -344,6 +344,14 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
     // references (#10127 full-review finding 4901852850).
     used.insert("Caption".to_string());
     used.insert("TOCHeading".to_string());
+    // `insert.coverPage` assigns these exact ids without restoring their definitions. A custom,
+    // unused Title/Subtitle would otherwise be deleted and the inserted cover page would fall
+    // back to Normal formatting (#10127 current-head review).
+    used.insert("Title".to_string());
+    used.insert("Subtitle".to_string());
+    // `insert.signatureLine` assigns this exact id, so keep a custom definition with no signature
+    // yet (#10127 current-head review).
+    used.insert("NoSpacing".to_string());
     // TOC generation installs `TOC{level}` (levels 1..=9) for every heading level it sees, but
     // reuse a document's own non-default definition when present. Cleanup removing a custom TOC1
     // makes the first generated TOC fall back to the built-in style instead of the document's
@@ -2035,6 +2043,27 @@ mod tests {
         assert!(s.doc.styles.get("Header").is_some(), "insert.header assigns this exact id without restoring the definition");
         assert!(s.doc.styles.get("Footer").is_some(), "insert.footer assigns this exact id without restoring the definition");
         assert!(s.doc.styles.get("CustomHF").is_none(), "unrelated custom styles stay eligible");
+    }
+
+    #[test]
+    fn cleanup_keeps_cover_and_signature_style_definitions_for_later_inserts() {
+        // insert.coverPage / insert.signatureLine assign these exact ids without restoring their
+        // definitions. A native document can carry custom, unused copies; cleanup would delete
+        // them and the first later insert would fall back to Normal formatting (#10127 review).
+        let mut s = session();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("CustomCover", "Custom Cover", StyleKind::Paragraph));
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        for id in ["Title", "Subtitle", "NoSpacing"] {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            if let Some(st) = styles.styles.iter_mut().find(|st| st.id == id) {
+                st.builtin = false;
+            }
+        }
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        for id in ["Title", "Subtitle", "NoSpacing"] {
+            assert!(s.doc.styles.get(id).is_some(), "insert assigns `{id}` without restoring the definition");
+        }
+        assert!(s.doc.styles.get("CustomCover").is_none(), "unrelated custom styles stay eligible");
     }
 
     #[test]

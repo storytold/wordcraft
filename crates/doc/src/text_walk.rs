@@ -114,7 +114,12 @@ pub(crate) fn walk_between(bl: &Blocks, prefix: &mut Vec<u32>, out: &mut Vec<Pat
     // to locate that single path, making a whole-table clear quadratic. Index directly when the
     // two ends match and the path resolves to one paragraph; fall back to the general walk for
     // every other range or when any index is stale (#10127 review).
-    if prefix.is_empty() && a == b && para_at_path(bl, a).is_some() {
+    // The shortcut must apply the same nesting limit as the recursive walk: each table level adds
+    // one depth step and three path components. Without this, a collapsed range resolves a
+    // paragraph that `para_paths`/the general walk omit, so formatting targets depend only on
+    // whether the range spans one paragraph (#10127 current-head review).
+    let within_walk_depth = a.len().saturating_sub(1) / 3 <= PARA_WALK_DEPTH;
+    if prefix.is_empty() && within_walk_depth && a == b && para_at_path(bl, a).is_some() {
         out.push(Path(a.to_vec()));
         return;
     }
