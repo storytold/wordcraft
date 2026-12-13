@@ -3525,3 +3525,161 @@ fn positional_paragraph_pair_without_shared_body_content_does_not_suppress_new_s
     run_case("shared-ctrl-word", "Shared intro old", "Shared intro new", "Shared Header", "Shared Header", "word");
     run_case("shared-ctrl-char", "Shared intro old", "Shared intro new", "Shared Header", "Shared Header", "character");
 }
+
+/// Builds a paragraph whose visible text is a range field's result: FieldStart, result text,
+/// FieldEnd. The FieldEnd marker is payload-free and contributes no plain text.
+// Two distinct range fields: the instructions differ, so the FieldStart keys differ and the
+// payload-free FieldEnd is the only object the two paragraphs can spuriously share.
+const RANGE_FIELD_INSTR_OLD: &str = "TOC \\o \"1-3\" \\h \\z \\u";
+const RANGE_FIELD_INSTR_NEW: &str = "TOC \\o \"1-2\" \\h \\z \\u";
+
+fn field_result_para(text: &str, instr: &str) -> Paragraph {
+    let mut p = Paragraph::new();
+    p.insert_object(
+        0,
+        wordcraft_doc::para::InlineObject::FieldStart { instr: instr.to_string(), locked: false, dirty: false },
+        &CharProps::default(),
+    )
+    .unwrap();
+    p.insert_text(3, text, &CharProps::default()).unwrap();
+    let end = 3 + text.len();
+    p.insert_object(end, wordcraft_doc::para::InlineObject::FieldEnd, &CharProps::default()).unwrap();
+    p
+}
+
+/// CR review 6321089164, threads 4905221385 + 4905221388 (+ the review's nitpick positive
+/// control): the original is two sections — a first paragraph carrying an inline break with
+/// "Header A", then a final section "Drop" with "Header B". The revised document keeps only the
+/// first section's paragraph (single section, "Header A"). If the surviving paragraph pair is
+/// recorded as shared body evidence, the first section wins the match and Accept All keeps
+/// "Header A"; if the evidence is dropped, the final-section tie-break matches the deleted tail
+/// and Accept All wrongly keeps "Header B".
+fn deleted_tail_survivor_case(tag: &str, orig_first: Paragraph, rev_text: &str, level: &str) {
+    let tmp = TempTestDir::new("wc-cmp-6321089164-tail");
+
+    let mut base = Document::new();
+    let h_a = add_hf(&mut base, false, "Header A");
+    let h_b = add_hf(&mut base, false, "Header B");
+    let mut p_old = orig_first;
+    p_old.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_a), ..Default::default() }, ..Default::default() }));
+    base.body = vec![Arc::new(Block::Para(p_old)), text_para("Drop")];
+    base.last_section.headers.default = Some(h_b);
+    let base_text = base.plain_text(wordcraft_doc::StoryRef::Body);
+
+    // Plain-text revised input: no headers or section properties on the revised side, so the
+    // section match can only be decided by shared body evidence (header signatures are excluded
+    // from scoring for plain revised input).
+    let mut s = Session::new(base);
+    s.run("review.compare", &json!({"text": rev_text, "level": level, "showIn": "new"})).unwrap();
+    let compared = s.doc.clone();
+    assert_no_dangling_or_orphaned_hf(&compared, &format!("{tag}-mem"));
+
+    let acc = resolve_and_roundtrip(&tmp, &format!("{tag}-acc"), compared.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc, &format!("{tag}-acc"));
+    assert_eq!(acc.sections().len(), 1, "{tag}: one section after Accept All");
+    assert_eq!(acc.plain_text(wordcraft_doc::StoryRef::Body), rev_text, "{tag}: body after Accept All");
+    assert_part_live(&acc, acc.last_section.headers.default.expect("surviving header"), "Header A", &format!("{tag}-acc"));
+
+    let rej = resolve_and_roundtrip(&tmp, &format!("{tag}-rej"), compared, false);
+    assert_no_dangling_or_orphaned_hf(&rej, &format!("{tag}-rej"));
+    assert_eq!(rej.sections().len(), 2, "{tag}: two sections after Reject All");
+    assert_eq!(rej.plain_text(wordcraft_doc::StoryRef::Body), base_text, "{tag}: body after Reject All");
+    assert_part_live(&rej, rej.sections()[0].1.headers.default.expect("first header"), "Header A", &format!("{tag}-rej"));
+    assert_part_live(&rej, rej.last_section.headers.default.expect("last header"), "Header B", &format!("{tag}-rej"));
+}
+
+#[test]
+fn punctuation_only_edit_keeps_shared_body_evidence_for_section_match() {
+    // 4905221388: `Introduction` -> `Introduction.` must still count as shared body.
+    for level in ["word", "character"] {
+        deleted_tail_survivor_case(&format!("punct-{level}"), Paragraph::with_text("Introduction", CharProps::default()), "Introduction.", level);
+    }
+    // Nitpick positive control: genuinely shared body text (no punctuation twist, headers on the
+    // two original sections differ) must select the first section on shared-body evidence alone.
+    deleted_tail_survivor_case("shared-ctrl", Paragraph::with_text("Shared intro", CharProps::default()), "Shared intro extended", "word");
+}
+
+#[test]
+fn exact_symbol_text_match_with_object_edit_keeps_shared_body_evidence() {
+    // 4905221385: original `§` paragraph carries an inline image; the revised `§` paragraph is
+    // plain. The visible-text keys are exactly equal and nonempty, so the pair must be recorded
+    // as a body match even though the objects differ and `§` has no alphanumeric word.
+    let mut base = Document::new();
+    let media = base.add_media(vec![0x89, b'P', b'N', b'G', 7, 7, 7, 7], "png");
+    let mut p_old = Paragraph::with_text("§", CharProps::default());
+    p_old
+        .insert_object(
+            2,
+            wordcraft_doc::para::InlineObject::Image {
+                media,
+                w: 100.0,
+                h: 50.0,
+                alt: "logo".into(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+    deleted_tail_survivor_case("sect-image", p_old, "§", "word");
+}
+
+/// CR review 6321089164, thread 4905221391 (Major): a shared payload-free `FieldEnd` marker must
+/// not count as shared body evidence. Mirrors the positional-pair harness: comparing
+/// `[field("Old") (inline break, Old Header), Keep End]` against
+/// `[field("New"), empty break (New Header), Keep End]` must adopt `New Header` on the inserted
+/// break so Accept All keeps `New Header` and Reject All restores `Old Header`.
+#[test]
+fn shared_field_end_alone_does_not_count_as_shared_body_content() {
+    let run_case = |tag: &str, orig_text: &str, rev_text: &str, level: &str| {
+        let tmp = TempTestDir::new("wc-cmp-6321089164-fieldend");
+
+        let mut base = Document::new();
+        let h_old = add_hf(&mut base, false, "Old Header");
+        let h_end = add_hf(&mut base, false, "End Header");
+        let mut p_old = field_result_para(orig_text, RANGE_FIELD_INSTR_OLD);
+        p_old.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_old), ..Default::default() }, ..Default::default() }));
+        base.body = vec![Arc::new(Block::Para(p_old)), text_para("Keep End")];
+        base.last_section.headers.default = Some(h_end);
+
+        let mut rev = Document::new();
+        let rh_new = add_hf(&mut rev, false, "New Header");
+        let rh_end = add_hf(&mut rev, false, "End Header");
+        rev.body = vec![
+            Arc::new(Block::Para(field_result_para(rev_text, RANGE_FIELD_INSTR_NEW))),
+            break_para(SectionProps { headers: HeaderSet { default: Some(rh_new), ..Default::default() }, ..Default::default() }),
+            text_para("Keep End"),
+        ];
+        rev.last_section.headers.default = Some(rh_end);
+        let rev_text_full = rev.plain_text(wordcraft_doc::StoryRef::Body);
+        let base_text_full = base.plain_text(wordcraft_doc::StoryRef::Body);
+
+        let rev_path = tmp.path(&format!("{tag}-rev.docx"));
+        crate::io::save_path(&rev_path, &rev).unwrap();
+        let mut s = Session::new(base);
+        s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "level": level, "showIn": "new"})).unwrap();
+        let compared = s.doc.clone();
+        assert_no_dangling_or_orphaned_hf(&compared, &format!("{tag}-mem"));
+
+        let acc = resolve_and_roundtrip(&tmp, &format!("{tag}-acc"), compared.clone(), true);
+        assert_no_dangling_or_orphaned_hf(&acc, &format!("{tag}-acc"));
+        assert_eq!(acc.sections().len(), 2, "{tag}: 2 sections after Accept All");
+        assert_eq!(acc.plain_text(wordcraft_doc::StoryRef::Body), rev_text_full, "{tag}: body after Accept All");
+        assert_part_live(&acc, acc.sections()[0].1.headers.default.expect("adopted header"), "New Header", &format!("{tag}-acc"));
+        assert_part_live(&acc, acc.last_section.headers.default.expect("end header"), "End Header", &format!("{tag}-acc"));
+
+        let rej = resolve_and_roundtrip(&tmp, &format!("{tag}-rej"), compared, false);
+        assert_no_dangling_or_orphaned_hf(&rej, &format!("{tag}-rej"));
+        assert_eq!(rej.sections().len(), 2, "{tag}: 2 sections after Reject All");
+        assert_eq!(rej.plain_text(wordcraft_doc::StoryRef::Body), base_text_full, "{tag}: body after Reject All");
+        assert_part_live(&rej, rej.sections()[0].1.headers.default.expect("restored header"), "Old Header", &format!("{tag}-rej"));
+        assert_part_live(&rej, rej.last_section.headers.default.expect("end header"), "End Header", &format!("{tag}-rej"));
+    };
+
+    run_case("field-word", "Old", "New", "word");
+    run_case("field-char", "Old", "New", "character");
+    // Punctuation variants: trimmed-word comparison (4905221388) must not make these share either.
+    run_case("field-punct-word", "Old.", "New.", "word");
+}

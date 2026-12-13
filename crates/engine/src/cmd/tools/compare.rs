@@ -552,8 +552,15 @@ fn diff_blocks(
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
                         let p = word_diff(doc, pa, pb, ctx);
+                        // An Op::Same pair has equal visible-text keys by construction: a
+                        // nonempty key is exact visible-text evidence even when the objects
+                        // differ and the text has no alphanumeric word (e.g. a section-sign
+                        // paragraph). The shared-body evidence check below still gates
+                        // object-only pairs, whose visible-text key is empty.
+                        let exact_text_match = !ctx.opts.key(&pa.plain_text()).is_empty() && pa.plain_text().chars().any(|c| !c.is_whitespace());
                         if let Some(trace) = body_trace.as_deref_mut()
                             && ((pa.section.is_some() && pb.section.is_some())
+                                || exact_text_match
                                 || paragraphs_share_body_content(&doc.parts, ctx.opts, pa, pb, ctx.budget))
                         {
                             trace.block_matches.push((i, j));
@@ -4162,10 +4169,12 @@ fn para_exceeds_char_limit(p: &Paragraph, limit: usize) -> bool {
 /// Whether two changed paragraphs genuinely share body content for section-identity tracing,
 /// independent of word vs. character diff granularity (`opts.characters`).
 ///
-/// Requires at least one shared whitespace-delimited word containing an alphanumeric character
-/// (respecting `opts.case`) or a matching non-text inline object, so coincidental punctuation or
-/// single-character suffix matches (such as `"Old."` vs. `"New."` in character mode) never count
-/// as shared section body. The non-text object scan is charged against `budget`.
+/// Requires at least one shared whitespace-delimited word, compared with surrounding punctuation
+/// stripped and respecting `opts.case`, or a matching non-text inline object, so coincidental
+/// punctuation or single-character suffix matches (such as `"Old."` vs. `"New."` in character
+/// mode) never count as shared section body, while a punctuation-only edit to a shared word
+/// (`"Introduction"` -> `"Introduction."`) still does. The non-text object scan is charged
+/// against `budget`.
 fn paragraphs_share_body_content(
     parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
     opts: &CompareOptions,
@@ -4174,7 +4183,11 @@ fn paragraphs_share_body_content(
     budget: &mut u64,
 ) -> bool {
     let norm_word = |w: &str| -> Option<String> {
-        if !w.chars().any(char::is_alphanumeric) {
+        // Compare words with surrounding punctuation stripped, so a punctuation-only edit
+        // (`Introduction` -> `Introduction.`) still shares the word; a token with no
+        // alphanumeric character (e.g. a section sign or `.`) never counts.
+        let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+        if w.is_empty() {
             return None;
         }
         Some(if opts.case { w.to_string() } else { w.to_lowercase() })
@@ -4185,8 +4198,11 @@ fn paragraphs_share_body_content(
     if !a_words.is_empty() && b_plain.split_whitespace().filter_map(norm_word).any(|w| a_words.contains(&w)) {
         return true;
     }
-    let a_obj_count = a.objects.iter().filter(|o| o.plain_text().is_empty()).count();
-    let b_obj_count = b.objects.iter().filter(|o| o.plain_text().is_empty()).count();
+    // Structural field-end markers are payload-free and identical across unrelated fields, so
+    // they are not body evidence; content-bearing objects (images, shapes, ...) still are.
+    let is_evidence_obj = |o: &InlineObject| o.plain_text().is_empty() && !matches!(o, InlineObject::FieldEnd);
+    let a_obj_count = a.objects.iter().filter(|o| is_evidence_obj(o)).count();
+    let b_obj_count = b.objects.iter().filter(|o| is_evidence_obj(o)).count();
     if a_obj_count == 0 || b_obj_count == 0 {
         return false;
     }
@@ -4195,8 +4211,8 @@ fn paragraphs_share_body_content(
         return false;
     }
     *budget = budget.saturating_sub(pairs);
-    let a_objs: Vec<Key> = a.objects.iter().filter(|o| o.plain_text().is_empty()).map(|o| obj_key(parts, o)).collect();
-    b.objects.iter().filter(|o| o.plain_text().is_empty()).any(|o| a_objs.contains(&obj_key(parts, o)))
+    let a_objs: Vec<Key> = a.objects.iter().filter(|o| is_evidence_obj(o)).map(|o| obj_key(parts, o)).collect();
+    b.objects.iter().filter(|o| is_evidence_obj(o)).any(|o| a_objs.contains(&obj_key(parts, o)))
 }
 
 /// Returns `true` if paragraph `p` contains any CJK character.
