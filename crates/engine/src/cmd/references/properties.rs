@@ -61,7 +61,10 @@ pub const IF_UNKNOWN_OP: &str = "Error! Unknown op code for conditional.";
 /// result. So does a code that doesn't read as an `IF` (fewer than three expressions, more than
 /// two texts, or a word where the operator should be): a field nested in a code read from
 /// DOCX is flattened into its result, which shifts the words when it is empty or has several.
-pub(super) fn if_result(instr: &str) -> Option<String> {
+///
+/// An unquoted word that names a bookmark stands for its text in the two expressions, not in the
+/// result texts; `named` says what each is.
+pub(super) fn if_result(instr: &str, named: impl Fn(&str) -> IfName) -> Option<String> {
     let words = if_words(instr);
     if words.iter().any(|(w, quoted)| !quoted && w.contains(['{', '}'])) {
         return None;
@@ -70,30 +73,119 @@ pub(super) fn if_result(instr: &str) -> Option<String> {
     // result or one of several words shifts the words below: a code that doesn't read as three
     // expressions and at most two texts, or whose operator is no operator, keeps its result.
     let [left, op, right, rest @ ..] = words.as_slice() else { return None };
-    let is_op = |w: &str| matches!(w, "=" | "<>" | "<" | ">" | "<=" | ">=");
-    // An unknown operator is Word's error only when the first expression holds the symbol
-    // (`IF 1=1 …`); a lone symbol there is the operator of a code whose first expression was empty.
-    if rest.len() > 2 || (!is_op(&op.0) && (left.1 || is_op(&left.0) || !left.0.contains(['=', '<', '>']))) {
+    if rest.len() > 2 {
         return None;
     }
-    let ord = match (if_number(left), if_number(right)) {
-        (Some(a), Some(b)) => a.partial_cmp(&b),
-        _ => None,
-    };
-    use std::cmp::Ordering::{Equal, Greater, Less};
-    let pattern = right.0.contains(['*', '?']);
-    let equal = || ord.map_or_else(|| if pattern { wildcard_match(&left.0, &right.0) } else { left.0 == right.0 }, |o| o == Equal);
-    let order = || ord.unwrap_or_else(|| word_order(&left.0, &right.0));
+    if !matches!(op.0.as_str(), "=" | "<>" | "<" | ">" | "<=" | ">=") {
+        // An unknown operator is Word's error when the first expression is a number holding the
+        // symbol (`IF 1=1 …`). Word reads a word holding it (`IF a=b …`) in other ways.
+        let tight = !left.1 && left.0.starts_with(|c: char| c.is_ascii_digit()) && left.0.contains(['=', '<', '>']);
+        return tight.then(|| IF_UNKNOWN_OP.to_string());
+    }
+    let (left, right) = (if_operand(left, &named)?, if_operand(right, &named)?);
+    use std::cmp::Ordering::{Greater, Less};
     let holds = match op.0.as_str() {
-        "=" => equal(),
-        "<>" => !equal(),
-        "<" => order() == Less,
-        ">" => order() == Greater,
-        "<=" => order() != Greater,
-        ">=" => order() != Less,
-        _ => return Some(IF_UNKNOWN_OP.to_string()),
+        "=" => if_equal(&left, &right)?,
+        "<>" => !if_equal(&left, &right)?,
+        "<" => if_order(&left, &right)? == Less,
+        ">" => if_order(&left, &right)? == Greater,
+        "<=" => if_order(&left, &right)? != Greater,
+        _ => if_order(&left, &right)? != Less,
     };
     Some(rest.get(if holds { 0 } else { 1 }).map(|w| w.0.clone()).unwrap_or_default())
+}
+
+/// What an unquoted word of an `IF` expression names.
+pub(super) enum IfName {
+    /// Nothing: it is text or a number.
+    Word,
+    /// A bookmark, or a `SET` value, with this text.
+    Text(String),
+    /// A bookmark whose text isn't read here (it ends in another paragraph).
+    Unread,
+}
+
+/// The text of the bookmark `name` that starts at `start` as an `IF` compares it, blanks included.
+pub(super) fn if_bookmark(doc: &wordcraft_doc::Document, name: &str, start: &Pos) -> IfName {
+    if !bookmark_ends_in_its_paragraph(doc, name, start) {
+        return IfName::Unread;
+    }
+    bookmark_raw_text_at(doc, name, start).map_or(IfName::Unread, IfName::Text)
+}
+
+/// Where the text of an `IF` expression comes from.
+#[derive(Clone, Copy, PartialEq)]
+enum IfKind {
+    Quoted,
+    Word,
+    Bookmark,
+}
+
+struct IfOperand {
+    text: String,
+    kind: IfKind,
+}
+
+fn if_operand((text, quoted): &(String, bool), named: impl Fn(&str) -> IfName) -> Option<IfOperand> {
+    let (text, kind) = match if *quoted { IfName::Word } else { named(text) } {
+        IfName::Unread => return None,
+        IfName::Text(t) => (t, IfKind::Bookmark),
+        IfName::Word => (text.clone(), if *quoted { IfKind::Quoted } else { IfKind::Word }),
+    };
+    Some(IfOperand { text, kind })
+}
+
+impl IfOperand {
+    /// A plain number: digits, with well-formed thousands groups and a decimal point allowed.
+    fn number(&self) -> Option<f64> {
+        let t = self.text.trim();
+        let (whole, frac) = t.split_once('.').unwrap_or((t, ""));
+        let digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
+        let grouped = whole.split(',').enumerate().all(|(i, g)| digits(g) && (i == 0 || g.len() == 3));
+        if !grouped || !digits(frac) || whole.starts_with(',') {
+            return None;
+        }
+        t.replace(',', "").parse::<f64>().ok().filter(|n| n.is_finite())
+    }
+
+    /// Text Word may read a number out of in ways not followed here: `2+3` is 5, `50%` 0.5, `5km`
+    /// 5, and a bookmark's `item 5` 5 and `3 4` 7. A word of the code starting with a letter
+    /// (`Plan2`) is only text.
+    fn maybe_number(&self) -> bool {
+        self.text.contains(char::is_numeric) && self.number().is_none() && !(self.kind == IfKind::Word && self.text.starts_with(char::is_alphabetic))
+    }
+}
+
+/// How Word compares two `IF` expressions that aren't a pattern: as numbers or as text. Measured
+/// in Word for Windows: a quoted text is text, except beside a number written in the code before
+/// it (`5 = "5.0"` holds, `"5" = 5.0` and a bookmark's `5` = `"5.0"` don't); anything else is a
+/// number where both are. `None` where Word may read a number this doesn't.
+fn if_as_numbers(left: &IfOperand, right: &IfOperand) -> Option<Option<std::cmp::Ordering>> {
+    if left.kind == IfKind::Quoted || (left.kind == IfKind::Bookmark && right.kind == IfKind::Quoted) {
+        return Some(None);
+    }
+    match (left.number(), right.number()) {
+        (Some(a), Some(b)) => Some(a.partial_cmp(&b)),
+        _ if left.text != right.text && (left.maybe_number() || (right.kind != IfKind::Quoted && right.maybe_number())) => None,
+        _ => Some(None),
+    }
+}
+
+/// Are the two expressions equal, a `*` or `?` of the code in the second matching as a pattern?
+fn if_equal(left: &IfOperand, right: &IfOperand) -> Option<bool> {
+    if right.kind != IfKind::Bookmark && right.text.contains(['*', '?']) {
+        // Unquoted after a number (`25 = 2*`) it isn't Word's pattern.
+        let unsure = right.kind == IfKind::Word && left.kind != IfKind::Quoted && (left.number().is_some() || left.maybe_number());
+        return (!unsure).then(|| wildcard_match(&left.text, &right.text));
+    }
+    Some(match if_as_numbers(left, right)? {
+        Some(o) => o.is_eq(),
+        None => case_order(&left.text, &right.text).is_some_and(std::cmp::Ordering::is_eq),
+    })
+}
+
+fn if_order(left: &IfOperand, right: &IfOperand) -> Option<std::cmp::Ordering> {
+    if_as_numbers(left, right)?.or_else(|| word_order(&left.text, &right.text))
 }
 
 /// The words of an `IF` code after its name and before its first switch: each a quoted text (the
@@ -134,21 +226,21 @@ fn if_words(instr: &str) -> Vec<(String, bool)> {
     out
 }
 
-/// An unquoted `IF` expression as a number (thousands separators allowed).
-fn if_number((text, quoted): &(String, bool)) -> Option<f64> {
-    if *quoted {
-        return None;
-    }
-    text.replace(',', "").parse::<f64>().ok().filter(|n| n.is_finite())
+/// Word's order of two texts that differ in case alone, `None` for others: the first letter of
+/// different case decides, lowercase before titlecase (`ǅ`) before uppercase. Letters Unicode
+/// holds twice (`K` and the Kelvin sign) are equal, as in Word.
+fn case_order(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let case = |c: char| if c.is_uppercase() { 2u8 } else { u8::from(!c.is_lowercase() && !c.to_lowercase().eq([c])) };
+    (a == b || a.to_lowercase() == b.to_lowercase()).then(|| a.chars().map(case).cmp(b.chars().map(case)))
 }
 
-/// Word's text order: letters compared regardless of case first, then lowercase before uppercase.
-fn word_order(a: &str, b: &str) -> std::cmp::Ordering {
-    a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| {
-        a.chars()
-            .zip(b.chars())
-            .find(|(x, y)| x != y)
-            .map_or(std::cmp::Ordering::Equal, |(x, _)| if x.is_lowercase() { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater })
+/// Word's text order: letters compared regardless of case first, then by [`case_order`]. `None`
+/// for different texts outside ASCII: Word sorts those by the rules of their language (`é` before
+/// `f`, the Thai `เก` before `ขา`), not by code point.
+fn word_order(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    case_order(a, b).or_else(|| {
+        let (a, b) = (a.to_lowercase(), b.to_lowercase());
+        (a.is_ascii() && b.is_ascii()).then(|| a.cmp(&b))
     })
 }
 
@@ -241,11 +333,16 @@ pub(super) fn bookmark_ends_in_its_paragraph(doc: &wordcraft_doc::Document, name
 /// [`bookmark_text`] for the bookmark `name` that starts at `start`, for a caller that has
 /// looked the document's bookmarks up once.
 pub(super) fn bookmark_text_at(doc: &wordcraft_doc::Document, name: &str, start: &Pos) -> Option<String> {
+    bookmark_raw_text_at(doc, name, start).map(|t| t.trim().to_string())
+}
+
+/// [`bookmark_text_at`] with the blanks at its ends.
+fn bookmark_raw_text_at(doc: &wordcraft_doc::Document, name: &str, start: &Pos) -> Option<String> {
     let para = doc.para(start.story, &start.path)?;
     let end = para
         .object_offsets()
         .into_iter()
         .find(|o| *o > start.off && matches!(para.object_at(*o), Some(InlineObject::BookmarkEnd { name: n }) if n == name))
         .unwrap_or(para.len());
-    Some(doc.copy_range(start, &Pos { off: end, ..start.clone() }).plain_text().trim().to_string())
+    Some(doc.copy_range(start, &Pos { off: end, ..start.clone() }).plain_text())
 }
