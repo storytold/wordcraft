@@ -466,8 +466,12 @@ pub(crate) struct PartScan {
     /// An unexamined general entity reference occurred in element content (so its unexpanded
     /// replacement text may deliver elements).
     pub unexamined_content: bool,
-    /// An `mc:AlternateContent` (or unresolved-namespace `AlternateContent`) subtree was skipped.
-    pub skipped_alt_content: bool,
+    /// A skipped `mc:AlternateContent` (or unresolved-namespace `AlternateContent`) subtree
+    /// contained a possible `w15:commentEx` definition or an unexamined content entity reference.
+    pub skipped_alt_comment_ex: bool,
+    /// A skipped `mc:AlternateContent` (or unresolved-namespace `AlternateContent`) subtree
+    /// contained a possible `w16cid:commentId` definition or an unexamined content entity reference.
+    pub skipped_alt_comment_ids: bool,
     /// All XML events and story facts were examined; absence joins may use this part.
     pub facts_complete: bool,
     /// XML events completed independently of individual fact/reference allocation caps.
@@ -582,7 +586,8 @@ impl ParseGuard {
         self.unexamined_entity
     }
 
-    /// Whether an `mc:AlternateContent` subtree was skipped during parsing.
+    /// Whether a skipped `mc:AlternateContent` subtree contained a possible watched definition or
+    /// unexamined content entity reference.
     pub(crate) fn has_skipped_alt(&self) -> bool {
         self.skipped_alt
     }
@@ -862,6 +867,10 @@ struct State {
     alt_depth: usize,
     /// One coverage note per part that contains `mc:AlternateContent`.
     alt_noted: bool,
+    /// A suppressed `AlternateContent` subtree contained a possible `w15:commentEx` or unexamined content entity.
+    skipped_alt_comment_ex: bool,
+    /// A suppressed `AlternateContent` subtree contained a possible `w16cid:commentId` or unexamined content entity.
+    skipped_alt_comment_ids: bool,
     /// Total deferred measured fractional `DML-COORDINATE` findings currently buffered across open
     /// leading-`mc:Fallback` frames in `alt_stack`, capped at `findings_per_rule + 1`.
     pending_dml_total: usize,
@@ -1188,7 +1197,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         dml_coordinate_warnings: Vec::new(),
         xml_parsed_complete: false,
         unexamined_content: false,
-        skipped_alt_content: false,
+        skipped_alt_comment_ex: false,
+        skipped_alt_comment_ids: false,
         facts_complete: false,
         syntax_complete: false,
     };
@@ -1285,6 +1295,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                         &mut out.content_part_exemptions_capped,
                     );
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
+                    note_suppressed_comment_def(&mut state, &id);
                 }
                 let frame = Frame {
                     alt: is_alt,
@@ -1341,6 +1352,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                         &mut out.content_part_exemptions_capped,
                     );
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
+                    note_suppressed_comment_def(&mut state, &id);
                 }
                 if is_alt {
                     exit_alt(&mut state, part, &mut out, acc);
@@ -1429,7 +1441,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     let scan_complete = xml_parsed_complete && !state.fact_capped && !state.refs_capped && !skipped_content && !unexamined_replacement;
     out.xml_parsed_complete = xml_parsed_complete;
     out.unexamined_content = unexamined_content;
-    out.skipped_alt_content = skipped_content;
+    out.skipped_alt_comment_ex = state.skipped_alt_comment_ex;
+    out.skipped_alt_comment_ids = state.skipped_alt_comment_ids;
     out.facts_complete = scan_complete;
     out.syntax_complete = xml_parsed_complete && !unexamined_replacement;
     invalidate_scan_facts(&mut state.facts, xml_parsed_complete, unexamined_content, out.syntax_complete, skipped_content, role.conflicting());
@@ -1494,6 +1507,13 @@ fn invalidate_scan_facts(
     }
 }
 
+/// Record whether an element inside a suppressed `mc:AlternateContent` subtree could be a
+/// watched comment-extension definition (`w15:commentEx` or `w16cid:commentId`).
+fn note_suppressed_comment_def(state: &mut State, id: &ElemId) {
+    state.skipped_alt_comment_ex |= id.local == "commentEx" && (id.local_w(NS_W15) || id.unresolved);
+    state.skipped_alt_comment_ids |= id.local == "commentId" && (id.local_w(NS_W16CID) || id.unresolved);
+}
+
 /// Entity-reference note flags for one part's scan, plus whether the relationships walk reads the
 /// part's entity expansion for coverage.
 struct EntityRefNotes {
@@ -1547,6 +1567,10 @@ fn handle_general_ref_event(
                 entity_refs.unresolved_subset = true;
             }
             entity_refs.unresolved_subset_content = true;
+            if state.alt_depth > 0 {
+                state.skipped_alt_comment_ex = true;
+                state.skipped_alt_comment_ids = true;
+            }
             state.fld_state_unknown = true;
             mark_alt_selection_unresolved_for_entity(state);
             mark_tc_unchecked_entity(state);
@@ -1559,6 +1583,10 @@ fn handle_general_ref_event(
                 entity_refs.unchecked_replacement = true;
             }
             entity_refs.unchecked_replacement_content = true;
+            if state.alt_depth > 0 {
+                state.skipped_alt_comment_ex = true;
+                state.skipped_alt_comment_ids = true;
+            }
             state.fld_state_unknown = true;
             mark_alt_selection_unresolved_for_entity(state);
             mark_tc_unchecked_entity(state);
@@ -5349,8 +5377,9 @@ pub(crate) struct NumberingDefs {
 
 /// Whether an open tag in an auxiliary parser should be processed or skipped (H3).
 enum AuxOpen<'a> {
-    /// The element lies inside a skipped `mc:AlternateContent` subtree.
-    Skip,
+    /// The element lies inside a skipped `mc:AlternateContent` subtree (carries its resolved
+    /// identity so callers that scope skipped-definition loss can inspect it without collecting).
+    Skip(ElemId<'a>),
     /// The element crosses the depth limit: stop parsing and do not process it (J1).
     Stop,
     /// The element's resolved identity and attributes.
@@ -5373,7 +5402,7 @@ fn aux_open<'a>(
     }
     let id = resolve_elem(res, e.name());
     if alt.open(&id, empty) {
-        return Some(AuxOpen::Skip);
+        return Some(AuxOpen::Skip(id));
     }
     let watched_local = guard.watch.iter().any(|&(_, local)| local == id.local);
     guard.unresolved |= id.unknown.is_some() && watched_local;
@@ -5423,7 +5452,7 @@ pub(crate) fn parse_numbering(text: &str, cap: usize, guard: &mut ParseGuard) ->
                 match aux_open(guard, &mut alt, reader.resolver(), &e, false) {
                     None => return None,
                     Some(AuxOpen::Stop) => break,
-                    Some(AuxOpen::Skip) => {}
+                    Some(AuxOpen::Skip(_)) => {}
                     Some(AuxOpen::Process(id, attrs)) => {
                         opened_num = numbering_open(&mut defs, &mut in_num, &id, &attrs, reader.resolver(), false, cap);
                     }
@@ -5433,7 +5462,7 @@ pub(crate) fn parse_numbering(text: &str, cap: usize, guard: &mut ParseGuard) ->
             Ok(Event::Empty(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, true) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
-                Some(AuxOpen::Skip) => {}
+                Some(AuxOpen::Skip(_)) => {}
                 Some(AuxOpen::Process(id, attrs)) => {
                     numbering_open(&mut defs, &mut in_num, &id, &attrs, reader.resolver(), true, cap);
                 }
@@ -5545,7 +5574,7 @@ pub(crate) fn parse_style_num_ids(text: &str, cap: usize, guard: &mut ParseGuard
             Ok(Event::Start(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, false) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
-                Some(AuxOpen::Skip) => {}
+                Some(AuxOpen::Skip(_)) => {}
                 Some(AuxOpen::Process(id, attrs)) => {
                     push_style_num_id(&mut out, &mut capped, &id, &attrs, reader.resolver(), cap);
                 }
@@ -5553,7 +5582,7 @@ pub(crate) fn parse_style_num_ids(text: &str, cap: usize, guard: &mut ParseGuard
             Ok(Event::Empty(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, true) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
-                Some(AuxOpen::Skip) => {}
+                Some(AuxOpen::Skip(_)) => {}
                 Some(AuxOpen::Process(id, attrs)) => {
                     push_style_num_id(&mut out, &mut capped, &id, &attrs, reader.resolver(), cap);
                 }
@@ -5619,7 +5648,7 @@ pub(crate) fn parse_style_ids(text: &str, cap: usize, guard: &mut ParseGuard) ->
             Ok(Event::Start(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, false) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
-                Some(AuxOpen::Skip) => {}
+                Some(AuxOpen::Skip(_)) => {}
                 Some(AuxOpen::Process(id, attrs)) => {
                     push_style_id(&mut defs, &mut capped, &id, &attrs, reader.resolver(), cap);
                 }
@@ -5627,7 +5656,7 @@ pub(crate) fn parse_style_ids(text: &str, cap: usize, guard: &mut ParseGuard) ->
             Ok(Event::Empty(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, true) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
-                Some(AuxOpen::Skip) => {}
+                Some(AuxOpen::Skip(_)) => {}
                 Some(AuxOpen::Process(id, attrs)) => {
                     push_style_id(&mut defs, &mut capped, &id, &attrs, reader.resolver(), cap);
                 }
@@ -5709,7 +5738,7 @@ pub(crate) fn parse_style_defs(text: &str, cap: usize, guard: &mut ParseGuard) -
                 match aux_open(guard, &mut alt, reader.resolver(), &e, false) {
                     None => return None,
                     Some(AuxOpen::Stop) => break,
-                    Some(AuxOpen::Skip) => {}
+                    Some(AuxOpen::Skip(_)) => {}
                     Some(AuxOpen::Process(id, attrs)) => {
                         if id.w() && id.local == "style" && depth == 2 {
                             total += 1;
@@ -5737,7 +5766,7 @@ pub(crate) fn parse_style_defs(text: &str, cap: usize, guard: &mut ParseGuard) -
                 match outcome {
                     None => return None,
                     Some(AuxOpen::Stop) => break,
-                    Some(AuxOpen::Skip) => {}
+                    Some(AuxOpen::Skip(_)) => {}
                     Some(AuxOpen::Process(id, attrs)) => {
                         if id.w() && id.local == "style" && depth + 1 == 2 {
                             total += 1;
@@ -5871,14 +5900,14 @@ fn parse_part_names(text: &str, cap: usize, guard: &mut ParseGuard, ns: &str, el
                 match aux_open(guard, &mut alt, reader.resolver(), &e, false) {
                     None => return None,
                     Some(AuxOpen::Stop) => break,
-                    Some(AuxOpen::Skip) => {}
+                    Some(AuxOpen::Skip(_)) => {}
                     Some(AuxOpen::Process(id, attrs)) => handle(&id, &attrs, reader.resolver(), &mut names, &mut capped),
                 }
             }
             Ok(Event::Empty(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, true) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
-                Some(AuxOpen::Skip) => {}
+                Some(AuxOpen::Skip(_)) => {}
                 Some(AuxOpen::Process(id, attrs)) => handle(&id, &attrs, reader.resolver(), &mut names, &mut capped),
             },
             Ok(Event::End(e)) => {
@@ -5942,7 +5971,7 @@ pub(crate) fn parse_attached_schemas(text: &str, cap: usize, guard: &mut ParseGu
             Ok(Event::Start(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, false) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
-                Some(AuxOpen::Skip) => {}
+                Some(AuxOpen::Skip(_)) => {}
                 Some(AuxOpen::Process(id, attrs)) => {
                     push_attached_schema(&mut out, &mut capped, &id, &attrs, reader.resolver(), cap);
                 }
@@ -5950,7 +5979,7 @@ pub(crate) fn parse_attached_schemas(text: &str, cap: usize, guard: &mut ParseGu
             Ok(Event::Empty(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, true) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
-                Some(AuxOpen::Skip) => {}
+                Some(AuxOpen::Skip(_)) => {}
                 Some(AuxOpen::Process(id, attrs)) => {
                     push_attached_schema(&mut out, &mut capped, &id, &attrs, reader.resolver(), cap);
                 }
@@ -6014,14 +6043,14 @@ pub(crate) fn parse_custom_xml_schemas(text: &str, cap: usize, guard: &mut Parse
             Err(_) => return (Vec::new(), false),
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, false) {
-                None | Some(AuxOpen::Skip) => {}
+                None | Some(AuxOpen::Skip(_)) => {}
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Process(id, attrs)) => {
                     push_custom_xml_schema(&mut out, &mut capped, &id, &attrs, reader.resolver(), cap);
                 }
             },
             Ok(Event::Empty(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, true) {
-                None | Some(AuxOpen::Skip) => {}
+                None | Some(AuxOpen::Skip(_)) => {}
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Process(id, attrs)) => {
                     push_custom_xml_schema(&mut out, &mut capped, &id, &attrs, reader.resolver(), cap);
@@ -6139,7 +6168,7 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
         rules: "COMMENTEX-LINK";
         collections: "parser.parse_comments_extended*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unresolved namespace or unreadable key attribute; skipped mc:AlternateContent subtree; unexamined entity replacement text; unresolvable DOCTYPE subset";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unresolved namespace or unreadable key attribute; skipped mc:AlternateContent subtree with possible commentEx or unexamined entity; unexamined entity replacement text; unresolvable DOCTYPE subset";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
@@ -6159,8 +6188,10 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
             Ok(Event::Start(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, false) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
-                Some(AuxOpen::Skip) => {
-                    guard.skipped_alt = true;
+                Some(AuxOpen::Skip(id)) => {
+                    if id.local == "commentEx" && (id.local_w(NS_W15) || id.unknown.is_some()) {
+                        guard.skipped_alt = true;
+                    }
                 }
                 Some(AuxOpen::Process(id, attrs)) => {
                     push_comment_ex(&mut out, &id, &attrs, reader.resolver(), cap);
@@ -6169,8 +6200,10 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
             Ok(Event::Empty(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, true) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
-                Some(AuxOpen::Skip) => {
-                    guard.skipped_alt = true;
+                Some(AuxOpen::Skip(id)) => {
+                    if id.local == "commentEx" && (id.local_w(NS_W15) || id.unknown.is_some()) {
+                        guard.skipped_alt = true;
+                    }
                 }
                 Some(AuxOpen::Process(id, attrs)) => {
                     push_comment_ex(&mut out, &id, &attrs, reader.resolver(), cap);
@@ -6181,8 +6214,14 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
                 guard.leave();
             }
             Ok(Event::DocType(e)) => entities.on_doctype(e.as_ref(), cap),
-            Ok(Event::GeneralRef(e)) if alt.depth == 0 && !guard.unexamined_entity && entities.ref_unexamined(e.as_ref()) => {
-                guard.unexamined_entity = true;
+            Ok(Event::GeneralRef(e)) => {
+                if alt.depth == 0 {
+                    if !guard.unexamined_entity && entities.ref_unexamined(e.as_ref()) {
+                        guard.unexamined_entity = true;
+                    }
+                } else if !guard.skipped_alt && entities.ref_unexamined(e.as_ref()) {
+                    guard.skipped_alt = true;
+                }
             }
             _ => {}
         }
@@ -6229,7 +6268,7 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
         rules: "COMMENTEX-LINK";
         collections: "parser.parse_comments_ids*1,type.Vec*3";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unresolved namespace or unreadable key attribute; skipped mc:AlternateContent subtree; unexamined entity replacement text; unresolvable DOCTYPE subset";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unresolved namespace or unreadable key attribute; skipped mc:AlternateContent subtree with possible commentId or unexamined entity; unexamined entity replacement text; unresolvable DOCTYPE subset";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
@@ -6250,8 +6289,10 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
             Ok(Event::Start(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, false) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
-                Some(AuxOpen::Skip) => {
-                    guard.skipped_alt = true;
+                Some(AuxOpen::Skip(id)) => {
+                    if id.local == "commentId" && (id.local_w(NS_W16CID) || id.unknown.is_some()) {
+                        guard.skipped_alt = true;
+                    }
                 }
                 Some(AuxOpen::Process(id, attrs)) => {
                     push_comment_id(&mut out, &mut capped, &mut guard.unresolved, &id, &attrs, reader.resolver(), cap);
@@ -6260,8 +6301,10 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
             Ok(Event::Empty(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, true) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
-                Some(AuxOpen::Skip) => {
-                    guard.skipped_alt = true;
+                Some(AuxOpen::Skip(id)) => {
+                    if id.local == "commentId" && (id.local_w(NS_W16CID) || id.unknown.is_some()) {
+                        guard.skipped_alt = true;
+                    }
                 }
                 Some(AuxOpen::Process(id, attrs)) => {
                     push_comment_id(&mut out, &mut capped, &mut guard.unresolved, &id, &attrs, reader.resolver(), cap);
@@ -6272,8 +6315,14 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
                 guard.leave();
             }
             Ok(Event::DocType(e)) => entities.on_doctype(e.as_ref(), cap),
-            Ok(Event::GeneralRef(e)) if alt.depth == 0 && !guard.unexamined_entity && entities.ref_unexamined(e.as_ref()) => {
-                guard.unexamined_entity = true;
+            Ok(Event::GeneralRef(e)) => {
+                if alt.depth == 0 {
+                    if !guard.unexamined_entity && entities.ref_unexamined(e.as_ref()) {
+                        guard.unexamined_entity = true;
+                    }
+                } else if !guard.skipped_alt && entities.ref_unexamined(e.as_ref()) {
+                    guard.skipped_alt = true;
+                }
             }
             _ => {}
         }

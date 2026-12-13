@@ -827,7 +827,8 @@ struct PartScanStatus {
     syntax_complete: bool,
     xml_parsed_complete: bool,
     unexamined_content: bool,
-    skipped_alt_content: bool,
+    skipped_alt_comment_ex: bool,
+    skipped_alt_comment_ids: bool,
     note_role_known: bool,
     references_complete: bool,
     drawing_refs_complete: bool,
@@ -839,7 +840,8 @@ struct PartFacts {
     syntax: Completeness,
     xml_parsed_complete: bool,
     unexamined_content: bool,
-    skipped_alt_content: bool,
+    skipped_alt_comment_ex: bool,
+    skipped_alt_comment_ids: bool,
     references: Observed<Vec<RefFact>>,
     drawing_refs_complete: bool,
     content: Observed<Vec<RelId>>,
@@ -867,7 +869,8 @@ impl PartFacts {
             syntax,
             xml_parsed_complete: status.xml_parsed_complete,
             unexamined_content: status.unexamined_content,
-            skipped_alt_content: status.skipped_alt_content,
+            skipped_alt_comment_ex: status.skipped_alt_comment_ex,
+            skipped_alt_comment_ids: status.skipped_alt_comment_ids,
             facts,
             references: Observed::with_status(
                 Vec::new(),
@@ -1044,18 +1047,33 @@ fn xml_part_unexamined_content(xml: &XmlScan, entry: &package::Entry) -> bool {
 }
 
 /// Whether the main XML scan skipped an `mc:AlternateContent` (or unresolved-namespace
-/// `AlternateContent`) subtree in this part.
-fn xml_part_skipped_alt(xml: &XmlScan, entry: &package::Entry) -> bool {
+/// `AlternateContent`) subtree containing a possible `w15:commentEx` or unexamined content entity.
+fn xml_part_skipped_alt_ex(xml: &XmlScan, entry: &package::Entry) -> bool {
     observation_contract! {
         rules: "-";
         collections: "field.parts*1";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; skipped mc:AlternateContent subtree";
-        fallback: "mark extracted definition sets incomplete while retaining readable siblings for directional checks";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; skipped mc:AlternateContent subtree with possible commentEx or unexamined entity";
+        fallback: "mark extracted commentEx definition sets incomplete while retaining readable siblings for directional checks";
         package_loss: "independent";
     }
 
-    xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.skipped_alt_content)
+    xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.skipped_alt_comment_ex)
+}
+
+/// Whether the main XML scan skipped an `mc:AlternateContent` (or unresolved-namespace
+/// `AlternateContent`) subtree containing a possible `w16cid:commentId` or unexamined content entity.
+fn xml_part_skipped_alt_ids(xml: &XmlScan, entry: &package::Entry) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.parts*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; skipped mc:AlternateContent subtree with possible commentId or unexamined entity";
+        fallback: "mark extracted commentsIds definition sets incomplete while retaining readable siblings for directional checks";
+        package_loss: "independent";
+    }
+
+    xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.skipped_alt_comment_ids)
 }
 
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
@@ -1182,7 +1200,8 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
                     syntax_complete: scanned.syntax_complete,
                     xml_parsed_complete: scanned.xml_parsed_complete,
                     unexamined_content: scanned.unexamined_content,
-                    skipped_alt_content: scanned.skipped_alt_content,
+                    skipped_alt_comment_ex: scanned.skipped_alt_comment_ex,
+                    skipped_alt_comment_ids: scanned.skipped_alt_comment_ids,
                     note_role_known: !role.conflicting(),
                     references_complete,
                     drawing_refs_complete,
@@ -3673,7 +3692,7 @@ fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         rules: "COMMENTEX-LINK";
         collections: "parser.parse_comments_extended*1";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unresolved namespace or unreadable key attribute; skipped mc:AlternateContent subtree; unexamined entity replacement text; unresolvable DOCTYPE subset";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unresolved namespace or unreadable key attribute; skipped mc:AlternateContent subtree with possible commentEx or unexamined entity; unexamined entity replacement text; unresolvable DOCTYPE subset";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
@@ -3701,7 +3720,7 @@ fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
     };
     let identity_unresolved = guard.has_unresolved_identity() || ext.unresolved;
     let unexamined_entity = guard.has_unexamined_entity() || xml_part_unexamined_content(xml, entry);
-    let skipped_alt = guard.has_skipped_alt() || xml_part_skipped_alt(xml, entry);
+    let skipped_alt = guard.has_skipped_alt() || xml_part_skipped_alt_ex(xml, entry);
     if identity_unresolved {
         acc.note(format!(
             "{name} has a commentEx element whose namespace or identifier is not resolved; commentEx definition absence was not checked"
@@ -3737,7 +3756,7 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         rules: "COMMENTEX-LINK";
         collections: "parser.parse_comments_ids*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unresolved namespace or unreadable key attribute; skipped mc:AlternateContent subtree; unexamined entity replacement text; unresolvable DOCTYPE subset";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unresolved namespace or unreadable key attribute; skipped mc:AlternateContent subtree with possible commentId or unexamined entity; unexamined entity replacement text; unresolvable DOCTYPE subset";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
@@ -3759,7 +3778,7 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
     let (ids, capped) = parsed?;
     let identity_unresolved = guard.has_unresolved_identity();
     let unexamined_entity = guard.has_unexamined_entity() || xml_part_unexamined_content(xml, entry);
-    let skipped_alt = guard.has_skipped_alt() || xml_part_skipped_alt(xml, entry);
+    let skipped_alt = guard.has_skipped_alt() || xml_part_skipped_alt_ids(xml, entry);
     if identity_unresolved {
         acc.note(format!(
             "{name} has a commentId element whose namespace or identifier is not resolved; commentsIds definition absence was not checked"
@@ -12502,6 +12521,79 @@ mod entity_spelling_8183_tests {
             "nested moveToRangeStart/@w:name must not emit STRUCT-MOVE-UNPAIRED: {mv_nested:?}"
         );
         assert_eq!(mv_nested.verdict, Verdict::Incomplete, "{mv_nested:?}");
+    }
+
+    #[test]
+    fn r4_n4_irrelevant_alternate_content_preserves_warnings_and_pass() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+
+        for (label, fallback_body) in [("foreign", "<u:other/>"), ("empty", "")] {
+            let irrelevant_alt =
+                format!(r#"<mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback>{fallback_body}</mc:Fallback></mc:AlternateContent>"#);
+
+            // 1. Ex part: unrelated wrapper beside readable Ex 3 + para 1 + CID 1 -> all 3 warnings retained, verdict matches no-wrapper (Pass).
+            let ext_no_alt = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000003"/></e:commentsEx>"#);
+            let ext_with_alt = format!(
+                r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:u">{irrelevant_alt}<e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+            );
+            let base_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_no_alt, Some(&cids_only_1)));
+            let alt_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_with_alt, Some(&cids_only_1)));
+            let base_links: Vec<_> = base_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            let alt_links: Vec<_> = alt_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(base_links.len(), 3, "{label}: {base_rep:?}");
+            assert_eq!(alt_links.len(), 3, "irrelevant wrapper ({label}) in Ex must retain all 3 warnings (incl. CID 1 missing Ex): {alt_rep:?}");
+            assert_eq!(alt_rep.verdict, base_rep.verdict, "irrelevant wrapper ({label}) verdict must match no-wrapper: {alt_rep:?}");
+
+            // 2. IDs part: unrelated wrapper beside readable CID 4 + Ex 1 -> both warnings retained, verdict Pass.
+            let cids_with_alt = format!(
+                r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{NS_MC}" xmlns:u="urn:u">{irrelevant_alt}<c:commentId c:paraId="00000004" c:durableId="00000004"/></c:commentsIds>"#
+            );
+            let ids_alt_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_with_alt)));
+            let ids_alt_links: Vec<_> = ids_alt_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(ids_alt_links.len(), 2, "irrelevant wrapper ({label}) in IDs must retain both warnings: {ids_alt_rep:?}");
+            assert_eq!(ids_alt_rep.verdict, Verdict::Pass, "{label}: {ids_alt_rep:?}");
+
+            // 3. Dangling parent 99 beside unrelated wrapper -> parent warning retained, verdict Pass.
+            let ext_parent_alt = format!(
+                r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:u">{irrelevant_alt}<e:commentEx e:paraId="00000001" e:paraIdParent="00000099"/></e:commentsEx>"#
+            );
+            let parent_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_parent_alt, Some(&cids_only_1)));
+            assert!(
+                parent_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent 00000099")),
+                "irrelevant wrapper ({label}) must not hide dangling parent 99: {parent_rep:?}"
+            );
+            assert_eq!(parent_rep.verdict, Verdict::Pass, "{label}: {parent_rep:?}");
+
+            // 4. Fully matched sets + unrelated wrapper -> zero warnings and Verdict::Pass (both directions).
+            let ext_matched_alt = format!(
+                r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:u">{irrelevant_alt}<e:commentEx e:paraId="00000001"/></e:commentsEx>"#
+            );
+            let matched_ext_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_matched_alt, Some(&cids_only_1)));
+            assert!(matched_ext_rep.findings.is_empty(), "{label}: {matched_ext_rep:?}");
+            assert_eq!(matched_ext_rep.verdict, Verdict::Pass, "matched sets + irrelevant wrapper ({label}) in Ex must Pass: {matched_ext_rep:?}");
+
+            let cids_matched_alt = format!(
+                r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{NS_MC}" xmlns:u="urn:u">{irrelevant_alt}<c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+            );
+            let matched_cids_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_matched_alt)));
+            assert!(matched_cids_rep.findings.is_empty(), "{label}: {matched_cids_rep:?}");
+            assert_eq!(matched_cids_rep.verdict, Verdict::Pass, "matched sets + irrelevant wrapper ({label}) in IDs must Pass: {matched_cids_rep:?}");
+
+            // Direct aux parsers must also stay resolved when skipped subtree has no possible definitions.
+            let mut g_ext = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            assert!(scan::parse_comments_extended(&ext_matched_alt, 100, &mut g_ext).is_some());
+            assert!(!g_ext.unresolved(), "direct parse_comments_extended must stay resolved for irrelevant wrapper ({label})");
+
+            let mut g_cids = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+            assert!(scan::parse_comments_ids(&cids_matched_alt, 100, &mut g_cids).is_some());
+            assert!(!g_cids.unresolved(), "direct parse_comments_ids must stay resolved for irrelevant wrapper ({label})");
+        }
     }
 
     #[test]
