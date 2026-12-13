@@ -743,63 +743,102 @@ fn decode_mc_char_ref(num: &str) -> Option<char> {
     char::from_u32(code).filter(|&ch| craft_xml::is_xml_char(ch))
 }
 
-/// Incrementally match an XML 1.0 attribute value fragment against `NS_MC` starting at `matched`,
-/// expanding predefined XML entities, numeric character references, and declared internal general
-/// entities (from `decls`) within fixed recursion and work bounds.
-fn match_mc_slice(raw: &str, decls: &BTreeMap<String, String>, depth: usize, matched: &mut usize, work: &mut usize) -> McMatch {
+/// Maximum entity-nesting depth for bounded namespace-URI matching.
+const URI_MATCH_MAX_DEPTH: usize = 8;
+/// Maximum raw input bytes inspected across all recursion levels during one bounded URI match.
+const URI_MATCH_MAX_BYTES: usize = 512;
+
+/// Decode a single non-ASCII UTF-8 XML 1.0 `Char` starting at `bytes[i]` within `rem` remaining
+/// budget bytes, without scanning past `i + rem`.
+fn decode_bounded_utf8(bytes: &[u8], i: usize, rem: usize) -> Option<&[u8]> {
+    let first = *bytes.get(i)?;
+    let len = match first {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return None,
+    };
+    if len > rem {
+        return None;
+    }
+    let seq = bytes.get(i..i + len)?;
+    let s = std::str::from_utf8(seq).ok()?;
+    s.chars().next().filter(|&ch| craft_xml::is_xml_char(ch))?;
+    Some(seq)
+}
+
+/// Incrementally match a raw XML 1.0 attribute value fragment against `target` starting at
+/// `matched`, expanding predefined XML entities, numeric character references, and declared
+/// internal general entities (from `decls`) within fixed recursion and real byte-work bounds.
+fn match_uri_slice(raw: &[u8], target: &[u8], decls: &BTreeMap<String, String>, depth: usize, matched: &mut usize, work: &mut usize) -> McMatch {
     observation_contract! {
         rules: "COMMENTEX-LINK";
         collections: "type.BTreeMap*1";
         scope: "one namespace-declaration attribute value and the internal general entity declarations of a single part";
-        loss: "undeclared or unmodelled entity reference; entity nesting depth (>8) or work bound (>512 bytes); malformed reference or UTF-8";
-        fallback: "return Uncertain so the caller conservatively treats the binding as potentially MC; return Foreign only when normalized bytes provably diverge from NS_MC";
+        loss: "undeclared or unmodelled entity reference; entity nesting depth (>8) or real byte budget (>512 bytes across expansion); malformed reference or UTF-8";
+        fallback: "return Uncertain so the caller conservatively treats the binding as potentially matching the target URI; return Foreign only when normalized bytes provably diverge from target";
         package_loss: "independent";
     }
 
-    const MAX_DEPTH: usize = 8;
-    const MAX_WORK: usize = 512;
-    if depth > MAX_DEPTH {
+    if depth > URI_MATCH_MAX_DEPTH {
         return McMatch::Uncertain;
     }
-    let mc = NS_MC.as_bytes();
     let feed = |bytes: &[u8], matched: &mut usize| -> bool {
         for &b in bytes {
-            if mc.get(*matched) != Some(&b) {
+            if target.get(*matched) != Some(&b) {
                 return false;
             }
             *matched += 1;
         }
         true
     };
-    let bytes = raw.as_bytes();
     let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        *work = work.saturating_add(1);
-        if *work > MAX_WORK {
+    while let Some(&b) = raw.get(i) {
+        let rem = URI_MATCH_MAX_BYTES.saturating_sub(*work);
+        if rem == 0 {
             return McMatch::Uncertain;
         }
         match b {
-            b'<' => return McMatch::Uncertain,
+            b'<' => {
+                *work = work.saturating_add(1);
+                return McMatch::Uncertain;
+            }
             b'\t' | b'\n' => {
+                *work = work.saturating_add(1);
                 if !feed(b" ", matched) {
                     return McMatch::Foreign;
                 }
                 i += 1;
             }
             b'\r' => {
+                let step = if raw.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+                if step > rem {
+                    *work = URI_MATCH_MAX_BYTES;
+                    return McMatch::Uncertain;
+                }
+                *work = work.saturating_add(step);
                 if !feed(b" ", matched) {
                     return McMatch::Foreign;
                 }
-                i += if bytes.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+                i += step;
             }
             b'&' => {
-                let Some(after) = raw.get(i + 1..) else {
+                // Bound the `;` search strictly to the remaining byte budget BEFORE decoding or lookup.
+                let search_end = raw.len().min(i.saturating_add(rem));
+                let Some(after) = raw.get(i + 1..search_end) else {
+                    *work = work.saturating_add(1);
                     return McMatch::Uncertain;
                 };
-                let Some(rel_semi) = after.find(';') else {
+                let Some(rel_semi) = after.iter().position(|&c| c == b';') else {
+                    *work = work.saturating_add(1 + after.len());
                     return McMatch::Uncertain;
                 };
-                let Some(pat) = after.get(..rel_semi) else {
+                let token_len = 1 + rel_semi + 1;
+                *work = work.saturating_add(token_len);
+                let Some(pat_bytes) = after.get(..rel_semi) else {
+                    return McMatch::Uncertain;
+                };
+                let Ok(pat) = std::str::from_utf8(pat_bytes) else {
                     return McMatch::Uncertain;
                 };
                 if let Some(num) = pat.strip_prefix('#') {
@@ -833,19 +872,35 @@ fn match_mc_slice(raw: &str, decls: &BTreeMap<String, String>, depth: usize, mat
                         let Some(replacement) = decls.get(pat) else {
                             return McMatch::Uncertain;
                         };
-                        match match_mc_slice(replacement, decls, depth + 1, matched, work) {
+                        match match_uri_slice(replacement.as_bytes(), target, decls, depth + 1, matched, work) {
                             McMatch::Continue => {}
                             other => return other,
                         }
                     }
                 }
-                i += 1 + rel_semi + 1;
+                i += token_len;
             }
-            _ => {
+            0x00..=0x1F => {
+                *work = work.saturating_add(1);
+                return McMatch::Uncertain;
+            }
+            0x20..=0x7F => {
+                *work = work.saturating_add(1);
                 if !feed(&[b], matched) {
                     return McMatch::Foreign;
                 }
                 i += 1;
+            }
+            _ => {
+                let Some(seq) = decode_bounded_utf8(raw, i, rem) else {
+                    *work = URI_MATCH_MAX_BYTES.min(work.saturating_add(rem));
+                    return McMatch::Uncertain;
+                };
+                *work = work.saturating_add(seq.len());
+                if !feed(seq, matched) {
+                    return McMatch::Foreign;
+                }
+                i += seq.len();
             }
         }
     }
@@ -853,60 +908,85 @@ fn match_mc_slice(raw: &str, decls: &BTreeMap<String, String>, depth: usize, mat
 }
 
 /// Whether a raw `xmlns` / `xmlns:*` attribute value that could not be bound operatively could
-/// still expand to `NS_MC`. Returns `false` only when the value is provably foreign (its literal
-/// prefix or bounded internal-entity expansion diverges from `NS_MC`, or finishes shorter than
-/// `NS_MC`).
-fn binding_could_be_mc(raw: &[u8], decls: &BTreeMap<String, String>) -> bool {
+/// still expand to `target`. Returns `false` only when the value is provably foreign (its literal
+/// prefix or bounded internal-entity expansion diverges from `target`, or finishes shorter than
+/// `target`).
+fn binding_could_be_uri(raw: &[u8], target: &[u8], decls: &BTreeMap<String, String>) -> bool {
     observation_contract! {
         rules: "COMMENTEX-LINK";
         collections: "type.BTreeMap*1";
         scope: "one namespace-declaration attribute value and the internal general entity declarations of a single part";
-        loss: "undeclared or unmodelled entity reference; entity nesting depth (>8) or work bound (>512 bytes); malformed reference or UTF-8";
-        fallback: "return true (conservatively potentially MC) on uncertainty; return false only when normalized bytes provably diverge from NS_MC or finish shorter than NS_MC";
+        loss: "undeclared or unmodelled entity reference; entity nesting depth (>8) or real byte budget (>512 bytes across expansion); malformed reference or UTF-8";
+        fallback: "return true (conservatively potentially matching target) on uncertainty; return false only when normalized bytes provably diverge from target or finish shorter than target";
         package_loss: "independent";
     }
 
-    let Ok(text) = std::str::from_utf8(raw) else {
-        return true;
-    };
     let mut matched = 0usize;
     let mut work = 0usize;
-    match match_mc_slice(text, decls, 0, &mut matched, &mut work) {
+    match match_uri_slice(raw, target, decls, 0, &mut matched, &mut work) {
         McMatch::Foreign => false,
         McMatch::Uncertain => true,
-        McMatch::Continue => matched == NS_MC.len(),
+        McMatch::Continue => matched == target.len(),
     }
 }
 
-/// Classification of one declared namespace binding recorded in [`McNsScope`].
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NsEntryKind {
+/// Whether `pfx` currently has an operative non-empty binding in `res`.
+fn prefix_is_bound(res: &NamespaceResolver, pfx: &[u8]) -> bool {
+    observation_contract! {
+        rules: "COMMENTEX-LINK";
+        collections: "type.Vec*1";
+        scope: "one declared namespace prefix against the current namespace resolver";
+        loss: "XML event/depth budget";
+        fallback: "return true only when the prefix currently has a resolved non-empty binding in res";
+        package_loss: "independent";
+    }
+
+    if pfx.len() <= 62 {
+        let mut buf = [0u8; 64];
+        buf[..pfx.len()].copy_from_slice(pfx);
+        buf[pfx.len()] = b':';
+        buf[pfx.len() + 1] = b'x';
+        matches!(res.resolve_attribute(QName(&buf[..pfx.len() + 2])).0, ResolveResult::Bound(_))
+    } else {
+        let mut buf = Vec::with_capacity(pfx.len() + 2);
+        buf.extend_from_slice(pfx);
+        buf.extend_from_slice(b":x");
+        matches!(res.resolve_attribute(QName(&buf)).0, ResolveResult::Bound(_))
+    }
+}
+
+/// Stored declaration state for one namespace binding recorded in [`McNsScope`].
+enum NsBinding {
     /// Operative binding or empty reset (never unresolved).
     ResolvedOrReset,
-    /// Declared with an unreadable value that provably cannot equal `NS_MC`.
-    UnresolvedForeign,
-    /// Declared with an unreadable, duplicate, or malformed value that could equal `NS_MC`.
-    UnresolvedMcPossible,
+    /// Duplicate binding: conservatively treated as potentially matching any target URI.
+    UnresolvedOpaque,
+    /// Non-operative binding storing up to `URI_MATCH_MAX_BYTES + 1` raw bytes and a lazy cache
+    /// for bounded `NS_MC` classification (evaluated only on query, never during scope push).
+    UnresolvedRaw(Vec<u8>, Option<bool>),
 }
 
 /// Tracks declared namespace bindings that may resolve to `NS_MC` when an element's namespace is
 /// unresolved (`id.unknown.is_some()`), distinguishing declared MC-possible bindings from both
-/// provably foreign bindings (P3) and undeclared or reset prefixes (P4).
+/// provably foreign bindings (P3) and undeclared or reset prefixes (P4). Lookups are O(1) by
+/// prefix and classification runs lazily with per-binding caching.
 #[derive(Default)]
 struct McNsScope {
     depth: usize,
-    /// `(depth, prefix, kind)` where `""` denotes the default namespace (`xmlns`).
-    entries: Vec<(usize, String, NsEntryKind)>,
+    /// Active bindings per prefix (`""` denotes the default namespace `xmlns`).
+    bindings: HashMap<String, Vec<NsBinding>>,
+    /// Undo log `(depth, prefix)` recording entries pushed at each element depth.
+    undo: Vec<(usize, String)>,
 }
 
 impl McNsScope {
-    fn push<'a>(&mut self, attrs: impl Iterator<Item = Attribute<'a>>, decls: &BTreeMap<String, String>) {
+    fn push<'a>(&mut self, attrs: impl Iterator<Item = Attribute<'a>>, res: &NamespaceResolver) {
         observation_contract! {
             rules: "COMMENTEX-LINK";
-            collections: "field.entries*5,type.BTreeMap*1,type.HashSet*2";
-            scope: "namespace declarations on one open element and the part's internal general entity declarations";
-            loss: "source unavailable or malformed; XML event/depth budget; undeclared or unmodelled entity; expansion bound";
-            fallback: "mark duplicate, malformed, or uncertain namespace declarations as potentially MC; mark provably foreign or empty-reset bindings as non-MC; leave undeclared prefixes absent";
+            collections: "field.bindings*3,field.undo*2,type.HashSet*2";
+            scope: "namespace declarations on one open element against the current namespace resolver";
+            loss: "source unavailable or malformed; XML event/depth budget; raw binding prefix truncated past 512-byte matcher budget";
+            fallback: "record duplicate bindings as opaque and non-operative bindings as bounded raw slices for lazy classification; shadow active unresolved prefixes on operative rebinding or reset; leave undeclared prefixes absent";
             package_loss: "independent";
         }
 
@@ -918,53 +998,67 @@ impl McNsScope {
             };
             let key_bytes = a.key.into_inner();
             let duplicate = !seen.get_or_insert_with(HashSet::new).insert(key_bytes);
+            let operative = match binding {
+                PrefixDeclaration::Default => !duplicate && !matches!(crate::xml::resolve_element(res, QName(b"x")).0, ResolveResult::Unknown(_)),
+                PrefixDeclaration::Named(p) => !duplicate && (a.value.is_empty() || prefix_is_bound(res, p)),
+            };
+            if operative {
+                if !self.bindings.is_empty() {
+                    let prefix = match binding {
+                        PrefixDeclaration::Default => String::new(),
+                        PrefixDeclaration::Named(p) => lossy(p),
+                    };
+                    if let Some(stack) = self.bindings.get_mut(&prefix) {
+                        stack.push(NsBinding::ResolvedOrReset);
+                        self.undo.push((self.depth, prefix));
+                    }
+                }
+                continue;
+            }
             let prefix = match binding {
                 PrefixDeclaration::Default => String::new(),
                 PrefixDeclaration::Named(p) => lossy(p),
             };
-            if duplicate {
-                self.entries.push((self.depth, prefix, NsEntryKind::UnresolvedMcPossible));
-                continue;
-            }
-            match crate::xml::attr_value(&a) {
-                Some(val) if val.is_operative() => {
-                    if !self.entries.is_empty() {
-                        self.entries.push((self.depth, prefix, NsEntryKind::ResolvedOrReset));
-                    }
-                }
-                Some(_) => {
-                    let kind = if binding_could_be_mc(&a.value, decls) { NsEntryKind::UnresolvedMcPossible } else { NsEntryKind::UnresolvedForeign };
-                    self.entries.push((self.depth, prefix, kind));
-                }
-                None => {
-                    self.entries.push((self.depth, prefix, NsEntryKind::UnresolvedMcPossible));
-                }
-            }
+            let entry = if duplicate {
+                NsBinding::UnresolvedOpaque
+            } else {
+                let cap = a.value.len().min(URI_MATCH_MAX_BYTES + 1);
+                NsBinding::UnresolvedRaw(a.value[..cap].to_vec(), None)
+            };
+            self.bindings.entry(prefix.clone()).or_default().push(entry);
+            self.undo.push((self.depth, prefix));
         }
     }
 
     fn pop(&mut self) {
         observation_contract! {
             rules: "COMMENTEX-LINK";
-            collections: "field.entries*2";
+            collections: "field.bindings*2,field.undo*2";
             scope: "namespace declarations exiting one element scope";
             loss: "XML event/depth budget";
             fallback: "pop all entries belonging to the closing element depth";
             package_loss: "independent";
         }
 
-        while self.entries.last().is_some_and(|(d, _, _)| *d == self.depth) {
-            self.entries.pop();
+        while self.undo.last().is_some_and(|(d, _)| *d == self.depth) {
+            if let Some((_, pfx)) = self.undo.pop()
+                && let Some(stack) = self.bindings.get_mut(&pfx)
+            {
+                stack.pop();
+                if stack.is_empty() {
+                    self.bindings.remove(&pfx);
+                }
+            }
         }
         self.depth = self.depth.saturating_sub(1);
     }
 
-    fn is_alternate_content(&self, id: &ElemId) -> bool {
+    fn is_alternate_content(&mut self, id: &ElemId, decls: &BTreeMap<String, String>) -> bool {
         observation_contract! {
             rules: "COMMENTEX-LINK";
-            collections: "field.entries*1";
+            collections: "field.bindings*1,type.BTreeMap*1";
             scope: "one open element identity against in-scope namespace declarations";
-            loss: "undeclared or unmodelled entity; expansion bound";
+            loss: "undeclared or unmodelled entity; expansion depth or 512-byte work bound";
             fallback: "treat resolved NS_MC and declared MC-possible bindings as AlternateContent; treat provably foreign bindings, resets, and undeclared prefixes as ordinary elements";
             package_loss: "independent";
         }
@@ -978,13 +1072,20 @@ impl McNsScope {
         let Some(pfx) = id.unknown.as_deref() else {
             return false;
         };
-        self.entries.iter().rev().find(|(_, p, _)| p == pfx).is_some_and(|(_, _, kind)| *kind == NsEntryKind::UnresolvedMcPossible)
+        let Some(entry) = self.bindings.get_mut(pfx).and_then(|stack| stack.last_mut()) else {
+            return false;
+        };
+        match entry {
+            NsBinding::ResolvedOrReset => false,
+            NsBinding::UnresolvedOpaque => true,
+            NsBinding::UnresolvedRaw(raw, cached) => *cached.get_or_insert_with(|| binding_could_be_uri(raw, NS_MC.as_bytes(), decls)),
+        }
     }
 
     fn is_declared_unresolved(&self, id: &ElemId) -> bool {
         observation_contract! {
             rules: "COMMENTEX-LINK";
-            collections: "field.entries*1";
+            collections: "field.bindings*1";
             scope: "one open element identity against in-scope namespace declarations";
             loss: "undeclared or unmodelled entity; expansion bound";
             fallback: "return true only when the nearest declaration of an unknown prefix (or default namespace) is unresolved, excluding undeclared and empty-reset prefixes";
@@ -994,11 +1095,10 @@ impl McNsScope {
         let Some(pfx) = id.unknown.as_deref() else {
             return false;
         };
-        self.entries
-            .iter()
-            .rev()
-            .find(|(_, p, _)| p == pfx)
-            .is_some_and(|(_, _, kind)| matches!(kind, NsEntryKind::UnresolvedForeign | NsEntryKind::UnresolvedMcPossible))
+        self.bindings
+            .get(pfx)
+            .and_then(|stack| stack.last())
+            .is_some_and(|entry| matches!(entry, NsBinding::UnresolvedOpaque | NsBinding::UnresolvedRaw(_, _)))
     }
 }
 
@@ -1564,11 +1664,11 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 let was_comment_alt = state.comment_alt_depth > 0;
                 let decls = declarations(&attrs);
                 state.declared.push(decls);
-                state.mc_scope.push(attrs.iter().cloned(), &entity_decls);
+                state.mc_scope.push(attrs.iter().cloned(), reader.resolver());
                 note_unresolved_element(&mut state, &mut id, &[]);
                 record_root_profile(&mut state, is_root, &id);
                 let is_alt = enter_alt(&mut state, &id, part, acc);
-                let is_comment_alt = enter_comment_alt(&mut state, &id);
+                let is_comment_alt = enter_comment_alt(&mut state, &id, &entity_decls);
                 let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver(), &[]);
                 push_unknown_prefix(&mut out, &state.declared, &[], id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
@@ -1626,7 +1726,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 let was_suppressed = state.alt_depth > 0;
                 let was_comment_alt = state.comment_alt_depth > 0;
                 let decls = declarations(&attrs);
-                state.mc_scope.push(attrs.iter().cloned(), &entity_decls);
+                state.mc_scope.push(attrs.iter().cloned(), reader.resolver());
                 note_unresolved_element(&mut state, &mut id, &decls);
                 record_root_profile(&mut state, is_root, &id);
                 let is_alt = enter_alt(&mut state, &id, part, acc);
@@ -1812,8 +1912,17 @@ fn invalidate_scan_facts(
 
 /// Track whether an open element enters a comment-definition-suppressing `AlternateContent`
 /// subtree (resolved `NS_MC` or declared MC-possible binding, matching the comment aux parsers).
-fn enter_comment_alt(state: &mut State, id: &ElemId) -> bool {
-    let is_comment_alt = state.mc_scope.is_alternate_content(id);
+fn enter_comment_alt(state: &mut State, id: &ElemId, decls: &BTreeMap<String, String>) -> bool {
+    observation_contract! {
+        rules: "COMMENTEX-LINK";
+        collections: "type.BTreeMap*1";
+        scope: "one open element identity against in-scope namespace declarations and internal general entities";
+        loss: "undeclared or unmodelled entity; expansion depth or 512-byte work bound";
+        fallback: "increment comment_alt_depth only for resolved NS_MC or declared MC-possible AlternateContent";
+        package_loss: "independent";
+    }
+
+    let is_comment_alt = state.mc_scope.is_alternate_content(id, decls);
     if is_comment_alt {
         state.comment_alt_depth += 1;
     }
@@ -5760,9 +5869,9 @@ fn aux_open_with<'a>(
     let mut id = resolve_elem(res, e.name());
     let is_alt = match mc.as_mut() {
         Some((scope, decls)) => {
-            scope.push(e.attributes().with_checks(false).flatten(), decls);
+            scope.push(e.attributes().with_checks(false).flatten(), res);
             id.unresolved = scope.is_declared_unresolved(&id);
-            let res = scope.is_alternate_content(&id);
+            let res = scope.is_alternate_content(&id, decls);
             if empty {
                 scope.pop();
             }
@@ -7351,5 +7460,61 @@ mod tests {
                 "valid NCName alias {good_prefix:?} with canonical \"end\" must close begin: {canonical:?}"
             );
         }
+    }
+
+    #[test]
+    fn r6_r5_3_mc_matcher_enforces_real_byte_budget() {
+        // Direct counter-based regression test matching Astra delta-5 R5-3:
+        // `&a;` referencing a decimal char ref for 'h' (104) padded with leading zeros + `ttp`.
+        // Total input bytes: 22 (fits <= 512), 522 (> 512), 1,036 (> 512).
+        let short_val = format!("&#{}104;ttp", "0".repeat(10)); // 19 bytes + 3 (`&a;`) = 22 bytes
+        let mut short_decls = BTreeMap::new();
+        short_decls.insert("a".to_string(), short_val);
+        let mut matched = 0usize;
+        let mut work = 0usize;
+        let res = match_uri_slice(b"&a;", NS_MC.as_bytes(), &short_decls, 0, &mut matched, &mut work);
+        assert!(res == McMatch::Continue, "22-byte padded input must continue matching");
+        assert_eq!(matched, 4, "22-byte padded input must match \"http\"");
+        assert_eq!(work, 22, "work must count actual consumed bytes (22), not loop iterations");
+
+        for (zeros, total_bytes) in [(510usize, 522usize), (1024usize, 1036usize)] {
+            let val = format!("&#{}104;ttp", "0".repeat(zeros));
+            assert_eq!(3 + val.len(), total_bytes);
+            let mut decls = BTreeMap::new();
+            decls.insert("a".to_string(), val);
+            let mut matched = 0usize;
+            let mut work = 0usize;
+            let res = match_uri_slice(b"&a;", NS_MC.as_bytes(), &decls, 0, &mut matched, &mut work);
+            assert!(res == McMatch::Uncertain, "{total_bytes}-byte padded input must return Uncertain on byte budget exhaustion");
+            assert_eq!(matched, 0, "{total_bytes}-byte over-budget token must not be decoded");
+            assert!(work <= 512, "{total_bytes}-byte budget work must stay <= 512, got {work}");
+        }
+
+        // Ordinary short bindings still classify accurately.
+        let mut decls = BTreeMap::new();
+        decls.insert("a".to_string(), "urn:vendor".to_string());
+        decls.insert("yr".to_string(), "2006".to_string());
+        assert!(!binding_could_be_uri(b"&a;", NS_MC.as_bytes(), &decls), "short foreign entity must classify Foreign");
+        assert!(
+            binding_could_be_uri(b"http://schemas.openxmlformats.org/markup-compatibility/&yr;", NS_MC.as_bytes(), &decls),
+            "short exact MC entity must classify possible"
+        );
+
+        // Over-budget entity name (>512 bytes before `;`) returns Uncertain without scanning past 512 bytes.
+        let long_name = format!("&{};", "a".repeat(600));
+        let mut matched = 0usize;
+        let mut work = 0usize;
+        assert!(match_uri_slice(long_name.as_bytes(), NS_MC.as_bytes(), &decls, 0, &mut matched, &mut work) == McMatch::Uncertain);
+        assert!(work <= URI_MATCH_MAX_BYTES, "over-budget name must stop within 512 bytes, got {work}");
+
+        // Foreign prefix with trailing bytes beyond 512 (including invalid UTF-8) stops at byte 0
+        // without running an upfront whole-slice UTF-8 pass.
+        let mut huge_foreign = b"urn:vendor:".to_vec();
+        huge_foreign.resize(2048, b'x');
+        huge_foreign.push(0xFF);
+        let mut matched = 0usize;
+        let mut work = 0usize;
+        assert!(match_uri_slice(&huge_foreign, NS_MC.as_bytes(), &decls, 0, &mut matched, &mut work) == McMatch::Foreign);
+        assert_eq!(work, 1, "diverging byte 0 must stop immediately after 1 byte");
     }
 }

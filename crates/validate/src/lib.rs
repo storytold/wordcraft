@@ -13088,4 +13088,44 @@ mod entity_spelling_8183_tests {
             assert_eq!(rep.verdict, Verdict::Incomplete, "Ex control ({label}) must be Incomplete: {rep:?}");
         }
     }
+
+    #[test]
+    fn r6_r5_3_over_budget_padded_binding_returns_uncertain() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+
+        // Short padded numeric ref (22 bytes total: `&a;` + `&#000000000000117;rn` = `'u'rn`, foreign):
+        // fits well within the 512-byte budget, so it proves Foreign and retains all 3 warnings
+        // (verdict is Incomplete because the entity replacement text contains `&`).
+        let short_repl = format!("&#{}117;rn:vendor", "0".repeat(12));
+        let short_ext = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY a "{short_repl}"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="&a;"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+        );
+        let short_rep = doc_check(&commentex_package_with_comments(&comments_1, &short_ext, Some(&cids_only_1)));
+        assert_eq!(
+            short_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+            3,
+            "R5-3 short padded foreign binding must classify Foreign: {short_rep:?}"
+        );
+        assert_eq!(short_rep.verdict, Verdict::Incomplete, "R5-3 short padded foreign binding verdict: {short_rep:?}");
+
+        // Over-512-byte padded numeric ref (~522 and ~1,036 bytes total): must exhaust the real byte
+        // budget BEFORE decoding and fall back to Uncertain (suppressing conservatively + Incomplete).
+        for zeros in [512usize, 1026usize] {
+            let padded_repl = format!("&#{z}117;rn:vendor", z = "0".repeat(zeros));
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY a "{padded_repl}"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="&a;"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1)));
+            assert!(
+                !rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+                "R5-3 over-budget padded binding ({zeros} zeros) must fall back to Uncertain/suppressed: {rep:?}"
+            );
+            assert_eq!(rep.verdict, Verdict::Incomplete, "R5-3 over-budget padded binding ({zeros} zeros) verdict: {rep:?}");
+        }
+    }
 }
