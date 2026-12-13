@@ -225,7 +225,8 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
         } else {
             view.transform = pane.shown.transform;
         }
-        Row::new().show(ui, |ui, _| {
+        // The bar wraps to a second line when the pane is too narrow for it, so its zoom field is never cut off (#5396).
+        Row::new().wrap(true).show(ui, |ui, _| {
             // Production's sheet count between a back and a forward chevron, each named for the sheet it goes to.
             let previous = IconButton::new(IconId::new("chevronLeft"))
                 .label(tl!("Previous sheet"))

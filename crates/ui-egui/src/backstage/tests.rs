@@ -1094,3 +1094,94 @@ fn print_settings_buttons_stay_clear_of_the_bar_and_the_preview() {
         assert!(button.min.x >= column.min.x && button.max.x <= column.max.x - 4.0, "{name} leaves the bar's lane: {button:?} {column:?}");
     }
 }
+
+/// A right-to-left test language: only its code makes it right to left, so its catalog needs no Arabic text.
+fn right_to_left() -> crate::i18n::Lang {
+    crate::i18n::fixture_lang("ar", "\tHome\tHome\n")
+}
+
+/// A document whose paragraphs carry the proofing tags `tags`, so Options > Language > Your languages lists one row each.
+fn multilingual_doc(tags: &[&str]) -> wordcraft_doc::Document {
+    let text = vec!["Hello"; tags.len()].join("\n");
+    let mut doc = wordcraft_doc::Document::from_text(&text);
+    for (i, tag) in tags.iter().enumerate() {
+        let mut s = wordcraft_engine::Session::new(doc);
+        s.run("caret.set", &json!({"pos": {"block": i, "off": 0}})).unwrap();
+        s.run("select.paragraph", &json!({})).unwrap();
+        s.run("review.language", &json!({"lang": tag})).unwrap();
+        doc = s.doc;
+    }
+    doc
+}
+
+/// The File page `page` (Options on `pane`) of `doc` in the smallest window, 760 x 480, drawn left to right or right to left.
+fn narrow_page(doc: wordcraft_doc::Document, page: &str, pane: &str, rtl: bool) -> egui_kittest::Harness<'static, WordApp> {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(doc), Services::default());
+    a.run("ui.backstage", json!({"value": true, "page": page, "pane": pane})).unwrap();
+    let ar = right_to_left();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(760.0, 480.0)).build_ui_state(
+        move |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            if rtl {
+                crate::i18n::apply_language(ar);
+                ctx.global_style_mut(|s| s.right_to_left = true);
+                craft::ui::runtime::env::with_env(ui, |o| o.direction = Some(craft::i18n::Direction::Rtl), |ui| app.ui(ui));
+                ctx.global_style_mut(|s| s.right_to_left = false);
+                crate::i18n::apply_language(crate::i18n::Lang::EN);
+            } else {
+                app.ui(ui);
+            }
+        },
+        a,
+    );
+    h.run_steps(8);
+    h
+}
+
+/// Turns the wheel over the page by `(dx, dy)` points, with the pointer at `at`.
+fn wheel_at(h: &mut egui_kittest::Harness<'static, WordApp>, at: egui::Pos2, dx: f32, dy: f32) {
+    h.event(egui::Event::PointerMoved(at));
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(dx, dy),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: egui::MouseWheelSource::Unknown,
+    });
+    h.run_steps(6);
+}
+
+/// Turns the wheel over the middle of the page by `(dx, dy)` points.
+fn wheel_page(h: &mut egui_kittest::Harness<'static, WordApp>, dx: f32, dy: f32) {
+    wheel_at(h, egui::pos2(400.0, 300.0), dx, dy);
+}
+
+/// The rects of every control and text the page shows (the ones with room: what a scroll area clips away has none).
+fn shown_rects(h: &egui_kittest::Harness<'static, WordApp>) -> Vec<(String, egui::Rect)> {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT;
+    [Role::Button, Role::CheckBox, Role::Label, Role::TextInput, Role::ComboBox, Role::SpinButton, Role::Slider]
+        .into_iter()
+        .flat_map(|role| h.query_all_by_role(role).collect::<Vec<_>>())
+        .filter_map(|node| {
+            let rect = node.rect();
+            let name = node.accesskit_node().label().or_else(|| node.accesskit_node().value()).unwrap_or_default();
+            (rect.width() > 0.0 && rect.height() > 0.0 && rect.max.x < 5000.0).then_some((name, rect))
+        })
+        .collect()
+}
+
+/// #5396: Print in the smallest window shows the preview's zoom field and every other control inside the window,
+/// drawn left to right or right to left: nothing of the page lies beyond its edge where no scroll reaches it.
+#[test]
+fn print_has_no_control_outside_the_smallest_window() {
+    for rtl in [false, true] {
+        let h = narrow_page(wordcraft_doc::Document::from_text("Some text"), "print", "", rtl);
+        let rects = shown_rects(&h);
+        let (lo, hi) = rects.iter().fold((f32::MAX, f32::MIN), |(lo, hi), (_, r)| (lo.min(r.left()), hi.max(r.right())));
+        assert!(lo >= 7.5 && hi <= 752.5, "rtl={rtl}: every control is inside the window: x {lo}..{hi}");
+        let zoom = rects.iter().find(|(name, _)| name.contains(',') || name.ends_with('%'));
+        assert!(zoom.is_some(), "rtl={rtl}: the preview's zoom field is on the page: {rects:?}");
+    }
+}
