@@ -191,7 +191,8 @@ fn find_text_boxes_in_object(object: &InlineObject, bg: Backdrop, skip_id: Optio
         }
         if let InlineObject::Group { children, canvas, .. } = obj {
             let member_bg = match canvas {
-                Some(c) => shape_background(c.fill.as_ref(), ShapeKind::Rectangle, false, false, backdrop, None),
+                Some(c) if children.len() <= 1 => shape_background(c.fill.as_ref(), ShapeKind::Rectangle, false, false, backdrop, None),
+                Some(_) => None,
                 None => backdrop,
             };
             pending.extend(children.iter().rev().map(|child| (&child.obj, member_bg)));
@@ -272,13 +273,15 @@ fn resolve_doc_text_box(
     page: Option<Rgb>,
     visiting: &mut HashSet<u32>,
     cache: &mut HashMap<u32, Option<Rgb>>,
+    budget: &mut usize,
 ) -> (Option<Option<Rgb>>, bool) {
     if let Some(&cached) = cache.get(&id) {
         return (Some(cached), false);
     }
-    if !visiting.insert(id) {
+    if *budget == 0 || visiting.len() >= MAX_DEPTH || !visiting.insert(id) {
         return (Some(None), true);
     }
+    *budget -= 1;
     let chain = doc.text_box_chain(id);
     let ids: Vec<u32> = match &chain {
         Some(c) => {
@@ -296,7 +299,7 @@ fn resolve_doc_text_box(
         }
         let bg = match p.kind {
             PartKind::TextBox => {
-                let (parent_res, cycled) = resolve_doc_text_box(doc, *pid, page, visiting, cache);
+                let (parent_res, cycled) = resolve_doc_text_box(doc, *pid, page, visiting, cache, budget);
                 hit_cycle |= cycled;
                 let parent_bg = parent_res.flatten();
                 Backdrop { inline: parent_bg, float: if parent_bg == page { page } else { None } }
@@ -346,7 +349,8 @@ fn story_background(doc: &Document, story: StoryRef) -> Option<Rgb> {
     }
     let mut visiting = HashSet::new();
     let mut cache = HashMap::new();
-    resolve_doc_text_box(doc, id, page, &mut visiting, &mut cache).0.unwrap_or(page)
+    let mut budget = 64;
+    resolve_doc_text_box(doc, id, page, &mut visiting, &mut cache, &mut budget).0.unwrap_or(page)
 }
 
 /// Effective background enclosing `path` in `story` (cell/table shading walking outward, else story).
@@ -670,11 +674,38 @@ pub(super) fn normalize_table_cells(doc: &mut Document, story: StoryRef, tp: &Pa
             let Some(cell) = row.cells.get_mut(ci) else { break };
             let (cell_bg, cell_chr) = &cell_info[r_idx][c_idx];
             for cb in &mut cell.blocks {
-                if let Block::Para(p) = Arc::make_mut(cb) {
-                    let p_shading = styles.resolve_para_in(&p.props, t_para.as_ref()).shading;
-                    let para_bg = p_shading.or(*cell_bg);
-                    let pstyle = p.props.style.clone();
-                    normalize_para(&styles, p, pstyle.as_deref(), cell_chr.as_ref(), para_bg, story_auto);
+                normalize_cell_block(&styles, cb, t_para.as_ref(), cell_chr.as_ref(), *cell_bg, story_auto, 0);
+            }
+        }
+    }
+}
+
+fn normalize_cell_block(
+    styles: &wordcraft_doc::StyleSheet,
+    block: &mut Arc<Block>,
+    t_para: Option<&ParaProps>,
+    cell_chr: Option<&CharProps>,
+    cell_bg: Option<Rgb>,
+    story_auto: Option<Rgb>,
+    depth: usize,
+) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    match Arc::make_mut(block) {
+        Block::Para(p) => {
+            let p_shading = styles.resolve_para_in(&p.props, t_para).shading;
+            let para_bg = p_shading.or(cell_bg);
+            let pstyle = p.props.style.clone();
+            normalize_para(styles, p, pstyle.as_deref(), cell_chr, para_bg, story_auto);
+        }
+        Block::Table(t) => {
+            for row in &mut t.rows {
+                for cell in &mut row.cells {
+                    let nested_bg = if cell.props.picture.is_some() { None } else { cell.props.shading.or(cell_bg) };
+                    for cb in &mut cell.blocks {
+                        normalize_cell_block(styles, cb, None, None, nested_bg, story_auto, depth + 1);
+                    }
                 }
             }
         }

@@ -133,14 +133,18 @@ pub(crate) fn tick_paste_wait(app: &mut WordApp, ctx: &egui::Context) {
     }
 }
 
-fn mod_shift_v_pressed_this_frame(ctx: &egui::Context) -> bool {
+/// Whether a Mod+Shift+V key press event arrived in `ctx` this frame.
+pub(crate) fn mod_shift_v_key_pressed(ctx: &egui::Context) -> bool {
     let mac = craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac;
-    let chord_pressed = ctx.input(|i| {
+    ctx.input(|i| {
         i.events.iter().any(|ev| {
             matches!(ev, egui::Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.command && modifiers.shift && !modifiers.alt && (!mac || !modifiers.ctrl))
         })
-    });
-    if !chord_pressed {
+    })
+}
+
+fn mod_shift_v_pressed_this_frame(ctx: &egui::Context) -> bool {
+    if !mod_shift_v_key_pressed(ctx) {
         return false;
     }
     craft::keymap::Chord::parse("Mod+Shift+V").ok().is_some_and(|chord| {
@@ -599,7 +603,7 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
             }
         }
         EditorInput::Cancel => cancel(app, ctx),
-        EditorInput::Edit(cmd) => edit_command(app, ctx, *cmd),
+        EditorInput::Edit(cmd) => edit_command(app, ctx, *cmd, pass.pasted.as_deref()),
         _ => {}
     }
 }
@@ -616,7 +620,11 @@ fn move_input(app: &mut WordApp, mv: NavMove, m: MoveMods) {
     }
 }
 
-fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand) {
+/// `pasted` is the text of the platform's paste event (`ToolPass::pasted`). It goes to `fill` under the
+/// internal `pasteEventText` key, only so `fill` can tell a clipboard changed since the event (X11
+/// external-tool paste) from the one it captured (#6940); it is not explicit paste content, so pictures
+/// and rich formats on a matching clipboard still win over the text.
+fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand, pasted: Option<&str>) {
     match cmd {
         // The chord runs only what the greyed button would (`command_enabled`): with nothing selected, and for Cut
         // also where protection or Markdown Source greys the button, it does nothing, silently, rather than put
@@ -634,7 +642,8 @@ fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand) {
             }
         }
         EditCommand::Paste => {
-            let _ = app.run("edit.paste", json!({}));
+            let params = pasted.filter(|t| !t.is_empty()).map_or_else(|| json!({}), |t| json!({crate::system_clipboard::PASTE_EVENT_TEXT: t}));
+            let _ = app.run("edit.paste", params);
         }
         EditCommand::SelectAll => {
             let _ = app.run("select.all", json!({}));
@@ -828,7 +837,7 @@ mod tests {
         assert!(app.session.sel.is_collapsed());
         let ctx = egui::Context::default();
         for cmd in [EditCommand::Copy, EditCommand::Cut] {
-            edit_command(&mut app, &ctx, cmd);
+            edit_command(&mut app, &ctx, cmd, None);
             assert!(app.status.is_none(), "{cmd:?}: nothing selected, nothing said");
             assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Kilns fire clay", "{cmd:?}: the text is untouched");
         }
