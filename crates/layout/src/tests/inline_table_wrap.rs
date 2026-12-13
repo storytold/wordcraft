@@ -399,7 +399,7 @@ fn inline_table_closes_and_reopens_merged_cell_shading_around_a_drawing_gap() {
     assert!(fills.iter().all(|rect| rect.bottom() <= picture.y + EPS || rect.y >= picture.bottom() - EPS));
 }
 
-fn merged_table_between_drawings(wrap: Wrap, later_height: f32, line_count: usize, repeat_header: bool) -> Document {
+fn merged_table_between_drawings(wrap: Wrap, later_height: f32, line_count: usize, repeat_header: bool, restart: usize) -> Document {
     let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
     let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { panic!("expected cover paragraph") };
     let InlineObject::Image { float, .. } = &mut p.objects[0] else { panic!("expected left cover picture") };
@@ -419,13 +419,13 @@ fn merged_table_between_drawings(wrap: Wrap, later_height: f32, line_count: usiz
         row.props.height = Some(20.0);
         row.props.height_rule = HeightRule::Exact;
         row.cells[0].props.vmerge = match i {
-            2 => VMerge::Restart,
-            3..=9 => VMerge::Continue,
+            i if i == restart => VMerge::Restart,
+            i if i > restart && i <= 9 => VMerge::Continue,
             _ => VMerge::None,
         };
     }
     let label = (0..line_count).map(|i| format!("Line {i}")).collect::<Vec<_>>().join(&LINE_BREAK.to_string());
-    table.rows[2].cells[0].blocks = vec![para_block(text(&label))];
+    table.rows[restart].cells[0].blocks = vec![para_block(text(&label))];
     doc
 }
 
@@ -439,9 +439,9 @@ fn right_cover_drawing(items: &[Placed]) -> Rect {
         .expect("right cover picture")
 }
 
-fn merged_label_lines(items: &[Placed]) -> impl Iterator<Item = (std::ops::Range<usize>, (f32, f32))> + '_ {
-    items.iter().filter_map(|item| match item {
-        Placed::Lines { path, l0, l1, .. } if path.0 == [1, 2, 0, 0] => Some((*l0..*l1, item.vertical_span())),
+fn merged_label_lines(items: &[Placed], restart: u32) -> impl Iterator<Item = (std::ops::Range<usize>, (f32, f32))> + '_ {
+    items.iter().filter_map(move |item| match item {
+        Placed::Lines { path, l0, l1, .. } if path.0 == [1, restart, 0, 0] => Some((*l0..*l1, item.vertical_span())),
         _ => None,
     })
 }
@@ -450,7 +450,7 @@ fn merged_label_lines(items: &[Placed]) -> impl Iterator<Item = (std::ops::Range
 fn inline_table_defers_a_merged_restart_whose_text_would_cross_a_drawing_gap() {
     for (blocks_flow, line_count) in [(true, 8), (true, 2), (false, 8)] {
         let wrap = if blocks_flow { Wrap::Square } else { Wrap::BehindText };
-        let doc = merged_table_between_drawings(wrap, 100.0, line_count, false);
+        let doc = merged_table_between_drawings(wrap, 100.0, line_count, false, 2);
         let layout = lay(&doc);
         assert_eq!(layout.pages.len(), 1);
         let items = &layout.pages[0].items;
@@ -458,9 +458,9 @@ fn inline_table_defers_a_merged_restart_whose_text_would_cross_a_drawing_gap() {
         let rows = cells(&layout, 0);
         assert!(rows.iter().map(|(row, _)| *row).eq(0..11));
         assert!(rows[1].1.bottom() <= later.y + EPS, "leading rows stay above the drawing");
-        assert!(merged_label_lines(items).flat_map(|(lines, _)| lines).eq(0..line_count), "every merged line appears once, in order");
+        assert!(merged_label_lines(items, 2).flat_map(|(lines, _)| lines).eq(0..line_count), "every merged line appears once, in order");
         if blocks_flow {
-            assert!(merged_label_lines(items).all(|(_, (top, bottom))| bottom <= later.y + EPS || top >= later.bottom() - EPS));
+            assert!(merged_label_lines(items, 2).all(|(_, (top, bottom))| bottom <= later.y + EPS || top >= later.bottom() - EPS));
             assert!(rows.last().unwrap().1.y >= later.bottom() - EPS);
         }
         if blocks_flow && line_count == 8 {
@@ -475,7 +475,7 @@ fn inline_table_defers_a_merged_restart_whose_text_would_cross_a_drawing_gap() {
 fn inline_table_carries_merged_text_to_the_next_page_when_the_last_drawing_leaves_only_room_for_the_row() {
     const LINE_COUNT: usize = 10;
     for repeat_header in [false, true] {
-        let doc = merged_table_between_drawings(Wrap::Square, 507.0, LINE_COUNT, repeat_header);
+        let doc = merged_table_between_drawings(Wrap::Square, 507.0, LINE_COUNT, repeat_header, 2);
         let layout = lay(&doc);
         assert_eq!(layout.pages.len(), 2);
         let first = &layout.pages[0];
@@ -488,13 +488,47 @@ fn inline_table_carries_merged_text_to_the_next_page_when_the_last_drawing_leave
         assert!(leading[1].1.bottom() <= later.y + EPS);
         let room = first.body.bottom() - later.bottom();
         assert!((20.0..40.0).contains(&room), "the restart row box would fit below the last drawing");
-        assert_eq!(merged_label_lines(&first.items).count(), 0);
+        assert_eq!(merged_label_lines(&first.items, 2).count(), 0);
         assert!(resumed.iter().map(|(row, _)| *row).eq(repeat_header.then_some(0).into_iter().chain(2..11)));
-        assert!(merged_label_lines(&second.items).flat_map(|(lines, _)| lines).eq(0..LINE_COUNT));
-        assert!(merged_label_lines(&second.items).all(|(_, (top, bottom))| top >= second.body.y - EPS && bottom <= second.body.bottom() + EPS));
+        assert!(merged_label_lines(&second.items, 2).flat_map(|(lines, _)| lines).eq(0..LINE_COUNT));
+        assert!(merged_label_lines(&second.items, 2).all(|(_, (top, bottom))| top >= second.body.y - EPS && bottom <= second.body.bottom() + EPS));
         let (page, _, y) = paragraph(&layout, 2);
         assert_eq!(page, 1);
         assert!(y >= resumed.last().unwrap().1.bottom() - EPS);
+    }
+}
+
+#[test]
+fn inline_table_keeps_its_header_with_the_first_body_rows_merged_text() {
+    const LINE_COUNT: usize = 10;
+    let current = wordcraft_doc::COMPAT_MODE_CURRENT;
+    for (mode, drawing_height, landing_page) in [(current, 100.0, 0), (current, 507.0, 1), (14, 507.0, 1)] {
+        let mut doc = merged_table_between_drawings(Wrap::Square, drawing_height, LINE_COUNT, true, 1);
+        doc.settings.compat_mode = Some(mode);
+        let layout = lay(&doc);
+        assert_eq!(layout.pages.len(), landing_page + 1);
+        let first = &layout.pages[0];
+        let later = right_cover_drawing(&first.items);
+        let landing = &layout.pages[landing_page];
+        let rows = cells(&layout, landing_page);
+        assert!(rows.iter().map(|(row, _)| *row).eq(0..11), "header and all body rows in the landing fragment");
+        let header = rows[0].1;
+        assert!((header.bottom() - rows[1].1.y).abs() < EPS, "the header stays with the first body row");
+        if landing_page == 0 {
+            assert!(header.y >= later.bottom() - EPS, "the header moves through the gap with the body");
+        } else {
+            let earlier = cells(&layout, 0);
+            if mode == current {
+                assert!(earlier.is_empty(), "current mode leaves no header on its own");
+            } else {
+                assert!(earlier.iter().map(|(row, _)| *row).eq([0]), "legacy mode can leave its header on the earlier page");
+            }
+            assert_eq!(merged_label_lines(&first.items, 1).count(), 0);
+        }
+        assert!(merged_label_lines(&landing.items, 1).flat_map(|(lines, _)| lines).eq(0..LINE_COUNT));
+        assert!(
+            merged_label_lines(&landing.items, 1).all(|(_, (top, bottom))| top >= header.bottom() - EPS && bottom <= landing.body.bottom() + EPS)
+        );
     }
 }
 

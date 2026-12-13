@@ -440,6 +440,14 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let short_of_min = |ri: usize, room: f32| {
         t.rows.get(ri).is_some_and(|r| r.props.height_rule == HeightRule::AtLeast && r.props.height.is_some_and(|h| h > room + 0.01))
     };
+    let merge_height = |ri| {
+        let following = table::merge_rows_after(t, ri);
+        (following > 0).then(|| tl.rows.iter().skip(ri).take(following + 1).map(|row| row.height).sum::<f32>())
+    };
+    let align_merge = |ctx: &mut Ctx, ri, height: Option<f32>, room: f32| {
+        let room = room.max(0.0);
+        height.filter(|&height| height > room + 0.01).and_then(|_| table::layout_table_row_in(ctx, t, &[block as u32], width, ri, room))
+    };
     // Like Word, repeated header rows don't stay alone at the bottom of a page: when the first row
     // after them can't start under them there, the table starts on the next page. Before Word
     // 2013 layout (compatibility mode 15) they do (measured in modes 12 and 14).
@@ -451,7 +459,15 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     {
         let room = pb.bottom.min(fragment_bottom) - pb.y - repeated_height;
         let splittable = !t.rows.get(first).is_some_and(|r| r.props.cant_split);
-        if row.height + row.edge > room + 0.01 && (short_of_min(first, room) || !(splittable && split_keeping_nested(ctx.doc, row, room).is_some())) {
+        // The body row's merge can need more room than its row box. Use the same
+        // alignment and the same drawing boundary as the row placement below.
+        let merge_overflows = fragment_bottom < pb.bottom && {
+            let aligned = align_merge(ctx, first, merge_height(first), room);
+            merged_text_bottom(aligned.as_ref().unwrap_or(row), false) > room + 0.01
+        };
+        let row_cannot_start =
+            row.height + row.edge > room + 0.01 && (short_of_min(first, room) || !(splittable && split_keeping_nested(ctx.doc, row, room).is_some()));
+        if merge_overflows || row_cannot_start {
             let height = bound(remaining) - repeated_height;
             if let Some(start) = resume_here(ctx, pb, (fragment_bottom, x), (first, row), height, repeated_height) {
                 pb.y = start.top;
@@ -481,8 +497,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         // The row laid out again for where it lands, when a merge starting in it runs past the
         // end of that page (its text is drawn with this row, so it can't be aligned below it).
         let mut aligned: Option<table::RowLayout> = None;
-        let merge_rows = table::merge_rows_after(t, ri);
-        let merge_h: f32 = tl.rows.iter().skip(ri).take(merge_rows + 1).map(|r| r.height).sum();
+        let merge_h = merge_height(ri);
         // On a new page holding only the repeated header rows.
         let mut fresh = false;
         // Nothing but this table's header rows above it on a page it started at the top of.
@@ -491,9 +506,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         for _ in 0..1000 {
             let bottom = pb.bottom.min(fragment_bottom);
             let obstructed = bottom < pb.bottom;
-            if rest.is_none() && merge_rows > 0 {
-                let room = (bottom - pb.y).max(0.0);
-                aligned = (merge_h > room + 0.01).then(|| table::layout_table_row_in(ctx, t, &[block as u32], width, ri, room)).flatten();
+            if rest.is_none() {
+                aligned = align_merge(ctx, ri, merge_h, bottom - pb.y);
             }
             let cur = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
             // Move the restart row with its text if the row box alone fits above the drawing.
