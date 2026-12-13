@@ -4170,3 +4170,58 @@ fn text_cursor_by_shell_uses_painted_ibeam_only_on_native_windows() {
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Linux).runtime(Runtime::Native)), Cursor::System(BehaviorCursorIcon::Text));
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Web)), Cursor::System(BehaviorCursorIcon::Text));
 }
+
+/// #1455 (web): a browser can deliver a quick click, or a short drag, in one frame after a slow
+/// frame. With the Format Painter armed, the press and the release arriving together still paint
+/// the target and use the painter up. (Press and release in separate frames are covered by
+/// `format_painter_single_click_formats_the_target_word_and_finishes` and
+/// `format_painter_double_click_drag_and_copy_paste_preserve_target_scope`.)
+#[test]
+fn format_painter_click_or_drag_delivered_in_one_frame_paints_the_target() {
+    use egui::{Event, PointerButton};
+    for drag in [false, true] {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("text.insert", json!({"text": "ORIGEM formatada e DESTINO comum"})).unwrap();
+        a.run("view.commentsPane", json!({"value": false})).unwrap();
+        a.run("select.text", json!({"text": "ORIGEM"})).unwrap();
+        a.run("format.bold", json!({})).unwrap();
+        a.run("edit.formatPainter", json!({})).unwrap();
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        for _ in 0..6 {
+            h.app_frame();
+        }
+        let start = "ORIGEM formatada e ".len();
+        let c0 = h.state_mut().session.layout().caret(&Pos::body(0, start + 1)).expect("caret");
+        let at = page_to_screen(h.state_mut(), c0.page, c0.x, c0.top + c0.height / 2.0).expect("on screen");
+        let c1 = h.state_mut().session.layout().caret(&Pos::body(0, start + 6)).expect("caret");
+        let end = page_to_screen(h.state_mut(), c1.page, c1.x, c1.top + c1.height / 2.0).expect("on screen");
+        let (from, to) =
+            if drag { (page_to_screen(h.state_mut(), c0.page, c0.x - 8.0, c0.top + c0.height / 2.0).expect("on screen"), end) } else { (at, at) };
+        h.event(Event::PointerMoved(from));
+        h.app_frame();
+        // Press, (move,) release: all delivered in a single raw-input frame.
+        {
+            let events = &mut h.input_mut().events;
+            events.push(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+            if drag {
+                events.push(Event::PointerMoved(to));
+            }
+            events.push(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+        }
+        for _ in 0..4 {
+            h.app_frame();
+        }
+        let s = &h.state().session;
+        let para = s.doc.para_at(&Pos::body(0, 0)).expect("paragraph");
+        assert_eq!(para.props_of_char(start + 2).bold, Some(true), "drag={drag}: the target is painted");
+        assert_ne!(para.props_of_char(start - 2).bold, Some(true), "drag={drag}: text before the target is not painted");
+        assert!(s.painter.is_none(), "drag={drag}: the painter is used up");
+    }
+}
