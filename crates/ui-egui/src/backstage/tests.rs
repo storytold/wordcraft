@@ -56,6 +56,24 @@ fn every_side_menu_item_has_a_drawn_icon() {
     }
 }
 
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn clicking_a_recent_row_opens_its_document_from_home_and_open() {
+    let dir = personal_dir("recent-click");
+    let path = dir.join("Meeting notes.txt");
+    std::fs::write(&path, "Next meeting on Friday").unwrap();
+    for page in ["home", "open"] {
+        let mut app = new_app();
+        app.ui.recent = vec![path.to_string_lossy().into_owned()];
+        let mut h = file_page(app, page);
+        recent_row(&h, "Meeting notes.txt").expect("recent row").click();
+        h.run_steps(4);
+        assert!(!h.state().ui.backstage, "{page}: clicking a recent row closes File");
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Next meeting on Friday");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// #2938: opening a deleted file from Recent keeps File open and the page shows the error instead
 /// of closing it on a greyed-out window.
 #[test]

@@ -2,7 +2,8 @@
 //! page's Browse buttons over the same recent list.
 
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props as _, Show as _, clicked};
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, clicked};
+use craft::ui::runtime::env::ThemeScope;
 use craft::ui::shell::{RecentList, RecentSort, RecentView, StartAction, StartLayout, StartPlace, StartScreen, Template};
 use craft::ui::style::DataColor;
 use egui::{Color32, Ui};
@@ -124,6 +125,16 @@ pub(super) fn open(ui: &mut Ui, app: &mut WordApp) {
 }
 
 fn recent_list(ui: &mut Ui, app: &mut WordApp) -> Vec<StartAction> {
+    // Give the document names and page pictures more room without changing the rest of File.
+    super::Stack::new()
+        .fill_width()
+        .theme(ThemeScope::new().density(craft::theme::Size::Comfortable))
+        .show(ui, |ui, _| recent_rows(ui, app))
+        .inner
+        .unwrap_or_default()
+}
+
+fn recent_rows(ui: &mut Ui, app: &mut WordApp) -> Vec<StartAction> {
     let (recent, source) = super::recent::files(ui, app);
     let store = thumbs::store(ui.ctx());
     let (wide, high) = thumbs::page_aspect(&app.session.region());
