@@ -263,8 +263,8 @@ fn list_entries(s: &Session) -> Vec<(String, Option<TabLeader>)> {
 /// and a list of tables; each keeps its own label and leader when updated.
 #[test]
 fn table_of_figures_for_each_caption_label() {
-    let mut s = Session::new(wordcraft_doc::Document::from_text("Kiln\nPress\nRock\nTablet\n"));
-    for (text, label) in [("Kiln", "Figure"), ("Press", "Table"), ("Rock", "Photo Plate"), ("Tablet", "Figure")] {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Kiln\nPress\nRock\nTablet\nFormula\n"));
+    for (text, label) in [("Kiln", "Figure"), ("Press", "Table"), ("Rock", "Photo Plate"), ("Tablet", "Figure"), ("Formula", "Equation")] {
         s.run("select.text", &json!({"text": text})).unwrap();
         s.run("references.caption", &json!({"label": label, "text": text})).unwrap();
     }
@@ -277,19 +277,31 @@ fn table_of_figures_for_each_caption_label() {
     s.run("caret.docEnd", &json!({})).unwrap();
     s.run("text.newParagraph", &json!({})).unwrap();
     s.run("references.tableOfFigures", &json!({})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Equation"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "Second formula"})).unwrap();
+    s.run("select.text", &json!({"text": "Second formula"})).unwrap();
+    s.run("references.caption", &json!({"label": "Equation", "text": "Second formula"})).unwrap();
     let instrs: Vec<String> = fields(&s).into_iter().map(|(i, _)| i).filter(|i| i.starts_with("TOC")).collect();
-    assert_eq!(instrs, [r#"TOC \c "Table""#, r#"TOC \c "Photo_Plate""#, r#"TOC \c "Figure""#]);
+    assert_eq!(instrs, [r#"TOC \c "Table""#, r#"TOC \c "Photo_Plate""#, r#"TOC \c "Figure""#, r#"TOC \c "Equation""#]);
     let want = [
         ("Table 1: Press\t1", TabLeader::Hyphen),
         ("Photo Plate 1: Rock\t1", TabLeader::Dot),
         ("Figure 1: Kiln\t1", TabLeader::Dot),
         ("Figure 2: Tablet\t1", TabLeader::Dot),
+        ("Equation 1: Formula\t1", TabLeader::Dot),
+        ("Equation 2: Second formula\t1", TabLeader::Dot),
     ];
     let want: Vec<(String, Option<TabLeader>)> = want.iter().map(|(t, l)| (t.to_string(), Some(*l))).collect();
     assert_eq!(list_entries(&s), want);
-    // Update Table rebuilds each list with its own label and keeps the leader.
+    assert_eq!(s.selected_text(), "Second formula", "the update leaves the user's selected caption in place");
+    // Update Generated Lists rebuilds each caption list with its own label and keeps the leader.
     s.run("references.updateFigures", &json!({})).unwrap();
     assert_eq!(list_entries(&s), want);
+    assert_eq!(s.selected_text(), "Second formula", "updating lists preserves the selection");
     // A table of figures is not the table of contents.
     assert!(s.run("references.updateToc", &json!({})).is_ok());
     assert_eq!(list_entries(&s), want);

@@ -70,6 +70,24 @@ fn click_row(h: &mut Harness, name: &str) {
     crate::test_harness::frames(h, 3);
 }
 
+/// #10814: the caption group's one update command rebuilds generated caption lists beyond figures.
+#[test]
+fn references_ribbon_names_the_generated_list_update() {
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    let h = tab_harness(app, "References");
+    assert!(
+        h.query_all(By::new().role(egui::accesskit::Role::Button).label("Update Generated Lists")).next().is_some(),
+        "the Captions ribbon exposes the all-generated-lists command with an accurate label"
+    );
+    let hint = h
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Update Generated Lists")
+        .accesskit_node()
+        .description()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    assert_eq!(hint, "Update all generated lists, including caption lists for figures, tables, and equations");
+}
+
 /// The names of the checked rows and buttons now shown.
 fn checked(h: &Harness) -> Vec<String> {
     h.query_all(By::new().predicate(|n| n.toggled() == Some(egui::accesskit::Toggled::True))).filter_map(|n| n.accesskit_node().label()).collect()
