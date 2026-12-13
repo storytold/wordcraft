@@ -147,6 +147,7 @@ impl WordApp {
             // A close operation walks every window's documents, so it outlives a window swap.
             closing: _,
             session: _,
+            recent_details: _,
             services: _,
             host: _,
             settings: _,

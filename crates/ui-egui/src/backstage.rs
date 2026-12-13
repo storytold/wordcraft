@@ -3,7 +3,10 @@
 mod home;
 mod new_page;
 mod pages;
+mod recent;
 mod thumbs;
+
+pub(crate) use recent::Details as RecentDetails;
 
 use std::cell::Cell;
 

@@ -105,6 +105,7 @@ impl WordApp {
             host: std::sync::Arc::new(craft::host::Host::builder(super::APP).i18n(i18n::catalogs()).lang(craft::i18n::Lang::EN).build()),
             settings: None,
             settings_notices: Default::default(),
+            recent_details: Default::default(),
             command_catalog: None,
             command_catalog_mac: cfg!(target_os = "macos"),
             command_catalog_lang: "",

@@ -49,6 +49,24 @@ fn every_side_menu_item_has_a_drawn_icon() {
     }
 }
 
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn clicking_a_recent_row_opens_its_document_from_home_and_open() {
+    let dir = personal_dir("recent-click");
+    let path = dir.join("Meeting notes.txt");
+    std::fs::write(&path, "Next meeting on Friday").unwrap();
+    for page in ["home", "open"] {
+        let mut app = new_app();
+        app.ui.recent = vec![path.to_string_lossy().into_owned()];
+        let mut h = file_page(app, page);
+        recent_row(&h, "Meeting notes.txt").expect("recent row").click();
+        h.run_steps(4);
+        assert!(!h.state().ui.backstage, "{page}: clicking a recent row closes File");
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Next meeting on Friday");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// #2938: opening a deleted file from Recent keeps File open and the page shows the error instead
 /// of closing it on a greyed-out window.
 #[test]
@@ -1037,6 +1055,69 @@ fn backstage_template_cards_aspect_and_zoom() {
     let card = h.get_by_label("Blank document").rect();
     assert!(card.height() > card.width(), "Home template card is portrait: {card:?}");
     assert!(card.width() < 300.0, "card zoom keeps cards narrow instead of filling row: {card:?}");
+}
+
+#[test]
+fn home_sections_align_with_the_first_template_even_when_cards_wrap() {
+    use egui::accesskit::Role;
+
+    for width in [680.0, 1440.0] {
+        let mut app = new_app();
+        app.run("ui.backstage", json!({"value": true, "page": "home"})).unwrap();
+        let h = harness(app, egui::vec2(width, 960.0));
+        let card = h.get_by_label("Blank document").rect().min.x;
+        let greeting = h.query_all_by_label_contains("Good ").next().expect("time-of-day greeting").rect().min.x;
+        let recent = h.get_by_role_and_label(Role::Label, "Recent").rect().min.x;
+        // The link's accessible bounds start inside its panel's control padding.
+        let inset = craft::ui::runtime::env::Env::of_root(&h.ctx).tokens.space.pad.control;
+        let panel = h.get_by_label("More templates →").rect().min.x - inset;
+        for (part, x) in [("greeting", greeting), ("templates link panel", panel), ("Recent", recent)] {
+            assert!((x - card).abs() <= h.ctx.pixels_per_point().recip(), "{width}: {part} at {x}, first template at {card}");
+        }
+    }
+}
+
+#[test]
+fn recent_columns_stay_above_long_file_names_in_both_file_pages() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT as _;
+
+    let name = format!("{}notes.docx", "Quarterly planning ".repeat(12));
+    for (page, width) in [("home", 1440.0), ("open", 600.0)] {
+        let mut app = new_app();
+        app.ui.recent = vec![format!("reports/{name}")];
+        app.run("ui.backstage", json!({"value": true, "page": page})).unwrap();
+        let mut h = harness(app, egui::vec2(width, 960.0));
+        let first = h.get_by_role_and_label(Role::ColumnHeader, "Name").rect();
+        let last = h.get_by_role_and_label(Role::ColumnHeader, "Last Modified").rect();
+        let row = recent_row(&h, &name).expect("the full name stays accessible when clipped").rect();
+        assert!(h.query_by_label("DOCX").is_none(), "{page}: the file icon must not repeat the extension to screen readers");
+        assert!(first.width() > 0.0 && last.width() > 0.0 && first.max.x <= last.min.x, "{page}: {first:?}, {last:?}");
+        assert!(last.max.x <= width && last.max.y <= row.min.y, "{page}: {last:?}, {row:?}");
+        for title in ["Name", "Last Modified"] {
+            let header = h.get_by_role_and_label(Role::ColumnHeader, title);
+            assert!(!header.accesskit_node().data().supports_action(egui::accesskit::Action::Click));
+            assert!(!header.accesskit_node().data().supports_action(egui::accesskit::Action::Focus));
+            h.event(egui::Event::PointerMoved(header.rect().center()));
+            h.run_steps(2);
+            assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "{page}: {title}");
+        }
+    }
+}
+
+#[test]
+fn deleting_from_recent_after_moving_down_removes_the_focused_row() {
+    let mut app = new_app();
+    app.ui.recent = vec!["reports/first.docx".into(), "reports/second.docx".into()];
+    let mut h = file_page(app, "open");
+    recent_row(&h, "first.docx").unwrap().focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(2);
+    h.key_press(egui::Key::Delete);
+    h.run_steps(4);
+    assert_eq!(h.state().ui.recent, ["reports/first.docx"]);
+    assert!(h.state().ui.backstage, "moving the lead must not open a file");
 }
 
 /// File › Open presents the recent list without thumbnail letterboxing (#7372).
