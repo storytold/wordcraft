@@ -403,7 +403,7 @@ fn page_of(s: &mut Session, formats: &[NumFormat], pos: &Pos) -> (usize, String)
 
 /// Shift `s.sel` when a top-level body block is inserted (`delta = 1`) or removed (`delta = -1`)
 /// at `at`, so carets in paragraphs below keep their block path across list rebuilds.
-fn shift_sel_body_block(s: &mut Session, at: usize, delta: isize) {
+pub(in crate::cmd) fn shift_sel_body_block(s: &mut Session, at: usize, delta: isize) {
     let shift = |p: &mut Pos| {
         if p.story == StoryRef::Body
             && let Some(top) = p.path.0.first_mut()

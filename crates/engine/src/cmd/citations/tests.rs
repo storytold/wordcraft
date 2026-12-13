@@ -1262,6 +1262,26 @@ fn update_figures_preserves_caret_inside_wrapped_list() {
 }
 
 #[test]
+fn update_index_preserves_caret_below_wrapped_index() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Idx\nOld 1\nOld 2\nOld 3\nBelow the index\nKilns are hot."));
+    s.run("select.text", &json!({"text": "Kilns"})).unwrap();
+    s.run("references.markEntry", &json!({})).unwrap();
+    let props = wordcraft_doc::CharProps::default();
+    s.doc.para_mut(StoryRef::Body, &Path::top(3)).unwrap().insert_object(5, InlineObject::FieldEnd, &props).unwrap();
+    s.doc
+        .para_mut(StoryRef::Body, &Path::top(0))
+        .unwrap()
+        .insert_object(0, InlineObject::FieldStart { instr: r#"INDEX \h "A""#.into(), locked: false, dirty: false }, &props)
+        .unwrap();
+
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(4), off: 6 });
+    s.run("references.updateFields", &json!({})).unwrap();
+    let idx = *s.sel.focus.path.0.first().unwrap() as usize;
+    assert_eq!(s.doc.body[idx].as_para().unwrap().plain_text(), "Below the index");
+    assert_eq!(s.sel.focus.off, 6);
+}
+
+#[test]
 fn update_fields_updates_toc_and_tof_in_both_orders() {
     use crate::cmd::references::{page_at, page_formats};
 
