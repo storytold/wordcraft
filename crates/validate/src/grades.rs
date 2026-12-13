@@ -826,7 +826,7 @@ pub(crate) struct Acc {
     coverage: Vec<String>,
     checks: Vec<&'static str>,
     dml_coordinate_checked: bool,
-    /// Whether the full reachability incomplete-source list has already been noted.
+    /// Whether the reachability incomplete-source list summary has already been noted.
     reachability_sources_noted: bool,
     /// Document-wide count of measured `DML-COORDINATE` Error findings seen across all XML parts.
     dml_coordinate_errors: usize,
@@ -897,12 +897,12 @@ impl Acc {
         self.dml_coordinate_errors
     }
 
-    /// Whether the full reachability incomplete-source list has already been noted.
+    /// Whether the reachability incomplete-source list summary has already been noted.
     pub(crate) fn reachability_sources_noted(&self) -> bool {
         self.reachability_sources_noted
     }
 
-    /// Record that the full reachability incomplete-source list has been noted.
+    /// Record that the reachability incomplete-source list summary has been noted.
     pub(crate) fn mark_reachability_sources_noted(&mut self) {
         self.reachability_sources_noted = true;
     }

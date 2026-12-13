@@ -1719,7 +1719,7 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, acc: &mut Acc) {
         collections: "field.reachable*1,field.rels*1,type.Vec*1";
         scope: "package-wide relationship inventory: the unused grade of any malformed part reads every relationships part's inventory completeness, including declarations dropped from any of them; no implicit document owner";
         loss: "source unavailable or malformed; dropped relationship declarations; XML event/depth budget; category allocation cap";
-        fallback: "while any inventory is incomplete, retain the unused Warning and mark the run incomplete, with a coverage note naming the part and, the first time, the incomplete sources; later parts reference the earlier note; no negative membership from an incomplete set";
+        fallback: "while any inventory is incomplete, retain the unused Warning and mark the run incomplete, with a coverage note naming the part and, the first time, the incomplete sources (up to 50 named, the rest counted); later parts reference the earlier note; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
@@ -1761,7 +1761,7 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, acc: &mut Acc) {
                 acc.mark_reachability_sources_noted();
             } else {
                 acc.note(format!(
-                    "reachability of {name} is not established: the relationship inventory is incomplete (the incomplete sources are named in an earlier coverage note); the unused grade rests on incomplete evidence"
+                    "reachability of {name} is not established: the relationship inventory is incomplete (the incomplete sources are summarized in an earlier coverage note); the unused grade rests on incomplete evidence"
                 ));
             }
         }
@@ -8755,6 +8755,9 @@ mod budget_tests {
         let malformed_warnings: Vec<_> = report.findings.iter().filter(|f| f.rule == "XML-MALFORMED" && f.severity == Severity::Warning).collect();
         assert_eq!(malformed_warnings.len(), 120, "findings: {:?}", report.findings);
 
+        let reachability_notes: Vec<_> = report.coverage_notes.iter().filter(|n| n.contains("reachability of")).collect();
+        assert_eq!(reachability_notes.len(), 120, "expected one reachability note per unused malformed part: {:?}", report.coverage_notes);
+
         let full_list_notes: Vec<_> =
             report.coverage_notes.iter().filter(|n| n.contains("did not yield a complete relationship inventory")).collect();
         assert_eq!(full_list_notes.len(), 1, "expected exactly one full-list reachability note: {:?}", report.coverage_notes);
@@ -8789,6 +8792,8 @@ mod budget_tests {
         let note = full_list_notes[0];
         assert!(note.contains("(and 10 more)"), "expected truncation suffix in note: {note}");
         assert!(note.contains("word/_rels/s00.rels"), "expected first incomplete source in note: {note}");
+        assert!(note.contains("word/_rels/s49.rels"), "expected 50th incomplete source in note: {note}");
+        assert!(!note.contains("word/_rels/s50.rels"), "expected 51st incomplete source to be omitted: {note}");
         assert!(!note.contains("word/_rels/s59.rels"), "expected trailing incomplete source to be omitted: {note}");
     }
 
