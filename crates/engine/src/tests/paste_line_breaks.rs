@@ -164,3 +164,11 @@ fn a_gap_in_the_plain_text_has_at_most_its_line_feeds_as_breaks() {
         "<em class=\"b\">one</em><br><em class=\"b\">two</em><em class=\"b\">three</em>"
     );
 }
+
+#[test]
+fn a_break_between_elements_leaves_no_space_at_the_edge_of_a_line() {
+    // Spaces beside the tags go with the break; one inside an element stays, as in the page's source.
+    for html in ["foo <a class=\"b\">bar</a>", "<em class=\"b\">foo</em> <em class=\"b\">bar</em>"] {
+        assert_eq!(pasted("edit.paste", "foo\nbar", html), "foo\nbar", "{html}");
+    }
+}

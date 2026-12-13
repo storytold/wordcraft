@@ -13,9 +13,11 @@ const INLINE: [&str; 32] = [
     "a", "abbr", "acronym", "b", "bdi", "bdo", "big", "cite", "code", "data", "del", "dfn", "em", "font", "i", "ins", "kbd", "label", "mark", "q",
     "s", "samp", "small", "span", "strike", "strong", "sub", "sup", "time", "tt", "u", "var",
 ];
-/// Bytes of plain text searched in vain before the rest of the HTML is left as it is, so a
-/// hostile pair of payloads can't take quadratic time.
+/// Bytes of plain text searched or compared in vain before the rest of the HTML is left as it is,
+/// so a hostile pair of payloads can't take quadratic time.
 const MAX_MISSED: usize = 256 << 20;
+/// What matching a piece of text costs besides its bytes, in the same unit as `MAX_MISSED`.
+const PIECE_COST: usize = 32;
 
 /// `html` with a `<br>` for each line feed in its text that is a line break in `text`, the plain
 /// text of the same copy.
@@ -35,7 +37,7 @@ pub fn keep_text_breaks<'a>(html: &'a str, text: &str) -> Cow<'a, str> {
     // are then found in their own place.
     for run in runs(html) {
         let Some(rest) = text.words.get(from..).filter(|_| missed < MAX_MISSED) else { break };
-        let Some(starts) = locate(rest, &run, &mut missed) else {
+        let Some(starts) = locate(rest, &run, &mut missed, MAX_MISSED) else {
             missed = missed.saturating_add(rest.len());
             continue;
         };
@@ -66,7 +68,13 @@ pub fn keep_text_breaks<'a>(html: &'a str, text: &str) -> Cow<'a, str> {
             // The next piece of text starts one character later than the last one ended: a space.
             after.zip(before).is_some_and(|(a, b)| *a > b + run.base(k + 1) - run.base(*k)) && after.is_some_and(|a| text.feeds_at(a - 1) > 0)
         });
-        mine.extend(spaced.map(|(_, at)| *at..*at).chain(glued.map(|(_, (_, at))| *at..*at)));
+        // The spaces beside the tags go with the break: they would stay at the edge of a line.
+        let edge = |at: usize| {
+            let before = html.get(..at).unwrap_or_default().trim_end_matches([' ', '\t']).len();
+            let after = html.get(at..).unwrap_or_default().trim_start_matches([' ', '\t']);
+            before..html.len() - after.len()
+        };
+        mine.extend(spaced.map(|(_, at)| edge(*at)).chain(glued.map(|(_, (_, at))| edge(*at))));
         mine.sort_by_key(|r| r.start);
         breaks.extend(mine);
         // The space after the run's last word also starts the next run.
@@ -108,13 +116,15 @@ impl Words {
 
 /// Where the pieces of `run` start in `rest`, the plain text's words, or `None` if they aren't
 /// there. A piece follows the one before it as it is (the tag is in the middle of a word) or after
-/// a space: there the plain text may have a line break. `work` counts what failed to match.
-fn locate(rest: &str, run: &Words, work: &mut usize) -> Option<Vec<usize>> {
+/// a space: there the plain text may have a line break. `work` counts the bytes compared in vain
+/// (every candidate's, matched pieces too, and each piece costs `PIECE_COST` more), and the search stops
+/// once it reaches `limit`.
+fn locate(rest: &str, run: &Words, work: &mut usize, limit: usize) -> Option<Vec<usize>> {
     let mut pieces = run.pieces();
     let first = pieces.next()?;
     let others: Vec<&str> = pieces.collect();
     let mut from = 0;
-    while *work < MAX_MISSED {
+    while *work < limit {
         let start = from + rest.get(from..)?.find(first)?;
         let mut starts = vec![start];
         let mut end = start + first.len();
@@ -133,7 +143,7 @@ fn locate(rest: &str, run: &Words, work: &mut usize) -> Option<Vec<usize>> {
         if starts.len() == others.len() + 1 {
             return Some(starts);
         }
-        *work = work.saturating_add(cost.max(1));
+        *work = work.saturating_add(end - start + cost + starts.len() * PIECE_COST);
         from = start + 1;
     }
     None
@@ -275,4 +285,24 @@ fn runs(html: &str) -> impl Iterator<Item = Words> {
         }
         (!run.is_empty()).then(|| run.end())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_on_many_glued_pieces_that_never_match_is_bounded_by_the_limit() {
+        // Every candidate matches all the pieces before failing at the end: quadratic unless charged.
+        let n = 4000;
+        let html = format!("<p>{}b</p>", "a<i>".repeat(n));
+        let text = Words::of_text(&format!("{}\nz", " a".repeat(n)));
+        let run = runs(&html).next().unwrap();
+        assert_eq!(run.glued.len(), n);
+        let limit = 1 << 20;
+        let mut work = 0;
+        assert!(locate(&text.words, &run, &mut work, limit).is_none());
+        // It stopped after the candidate that reached the limit, which costs at most the run and its pieces.
+        assert!(work >= limit && work < limit + run.words.len() + (n + 1) * PIECE_COST, "{work}");
+    }
 }
