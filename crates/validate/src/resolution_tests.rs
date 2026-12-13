@@ -336,3 +336,23 @@ fn failed_decompression_counts_partial_bytes_against_total_budget() {
     assert!(report.coverage_notes.iter().any(|n| n.contains("could not be decompressed")), "expected bad entry decompression note: {report:?}");
     assert!(report.coverage_notes.iter().any(|n| n.contains("total limit")), "expected total budget enforcement after partial read: {report:?}");
 }
+
+/// PR #10695 review: an embedded altChunk package is excluded from XML classification only when
+/// package-level discovery is complete. A truncated archive keeps it XML-classified (a zip in an
+/// XML-typed part is reported as malformed), while the complete archive keeps the exemption.
+#[test]
+fn altchunk_exemption_requires_complete_package_discovery() {
+    let rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut d = Doc::minimal();
+    d.set("word/document.xml", common::document_xml(&format!(r#"<w:altChunk xmlns:r="{rel_ns}" r:id="rChunk"/><w:p/>"#)));
+    d.set_doc_rels(&format!(r#"<Relationship Id="rChunk" Type="{rel_ns}/aFChunk" Target="afchunk.bin"/>"#));
+    d.add_with_override("word/afchunk.bin", "application/xml", Doc::minimal().build());
+    d.set("zz/trailing.bin", b"unexamined".to_vec());
+    let cap = d.entries.len() - 1;
+    assert_eq!(d.entries.last().map(|(n, _)| n.as_str()), Some("zz/trailing.bin"));
+    let malformed = |r: &Report| r.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/afchunk.bin"));
+    let complete = validate_bytes(&d.build());
+    assert!(!malformed(&complete), "{complete:?}");
+    let truncated = validate_bytes_limited(&d.build(), Limits { entries: cap, ..Limits::default() });
+    assert!(malformed(&truncated), "{truncated:?}");
+}
