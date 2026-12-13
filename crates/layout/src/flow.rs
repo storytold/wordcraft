@@ -1382,6 +1382,9 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
         counters.section_break(&ctx.doc.numbering);
     }
     match ctx.doc.body.get(block + 1).map(|b| &**b) {
+        // An empty paragraph closing the section before a new page stays at the bottom of a full
+        // page (`stays_at_bottom`): it needs no room (#3934, measured in Word).
+        Some(Block::Para(p)) if new_page && p.section.is_some() && p.text.is_empty() => 0.0,
         Some(Block::Para(p)) => {
             // Keep list indents and label metrics without consuming the document counters.
             let rp = ctx.doc.styles.resolve_para(&p.props);

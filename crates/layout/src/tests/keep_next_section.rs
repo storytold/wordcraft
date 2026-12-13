@@ -116,3 +116,25 @@ fn keep_with_next_before_a_continuous_section_still_keeps_with_its_next_line() {
     assert_eq!(page_of(&plain, 9), Some(0));
     assert_eq!(page_of(&kept, 9), Some(1));
 }
+
+/// A kept heading on the last line of a page, then the empty kept paragraph closing the section
+/// (#3934, measured in Word for a next-page break): that paragraph stays at the bottom of a full
+/// page anyway, so the heading has room and stays with it. Two pages, none empty. A closing
+/// paragraph with text still takes the heading over with it.
+#[test]
+fn a_kept_heading_stays_before_an_empty_closing_paragraph() {
+    crate::test_fonts();
+    for start in NEXT_BREAKS {
+        for empty in [true, false] {
+            let mut d = build(9, true, start, true, empty);
+            d.body.insert(9, wordcraft_doc::para_block(exact("Heading", 20.0, true)));
+            let l = lay(&d);
+            let page = if empty { 0 } else { 1 };
+            assert_eq!(page_of(&l, 9), Some(page), "{start:?}, empty {empty}: the heading");
+            assert_eq!(page_of(&l, 10), Some(page), "{start:?}, empty {empty}: the closing paragraph");
+            if start == SectionStart::NextPage && empty {
+                assert_eq!(l.pages.len(), 2);
+            }
+        }
+    }
+}
