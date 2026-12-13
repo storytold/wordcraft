@@ -3886,3 +3886,102 @@ fn compare_ruby_coalesced_ordinary_ops_preserve_per_span_formatting() {
     assert_eq!(ps.props_of_char(5).bold, Some(true));
     assert_eq!(ps.props_of_char(6).italic, Some(true));
 }
+
+/// #8137: SameTextEmit must align corresponding normalized text and whitespace characters across
+/// UTF-8 byte-width changes (both core case folding like `\u{212A}` <-> `k` or `\u{0130}` <->
+/// `i\u{0307}` and whitespace width changes like `\u{2003}` <-> ` `) in both directions without
+/// inventing a formatting revision or dropping unchanged formatting on Reject All.
+#[test]
+fn compare_ruby_same_utf8_width_change_preserves_formatting_both_directions() {
+    let plain = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..CharProps::default() };
+    let italic = CharProps { italic: Some(true), ..CharProps::default() };
+    let ruby = ruby_with_text("A", "read", false);
+
+    let build_runs_before_ruby = |segs: &[(&str, &CharProps)], suffix: &str| -> Paragraph {
+        let mut p = Paragraph::new();
+        for &(text, props) in segs {
+            let at = p.len();
+            p.insert_text(at, text, props).unwrap();
+        }
+        let at = p.len();
+        p.insert_object(at, ruby.clone(), &plain).unwrap();
+        let at = p.len();
+        p.insert_text(at, suffix, &plain).unwrap();
+        p
+    };
+
+    let resolve_para = |doc: &Document, cmd: &str| -> Paragraph {
+        let mut s = Session::new(doc.clone());
+        s.run(cmd, &json!({})).unwrap();
+        assert_all_revision_indices_valid(&s.doc);
+        s.doc.body[0].as_para().unwrap().clone()
+    };
+
+    // 1. Core UTF-8 width change before bold `x`: `\u{212A}x  ` <-> `kx  ` in both directions.
+    for (tag, orig_first, rev_first) in [("ruby-same-kelvin-to-k-bold-x", "\u{212A}", "k"), ("ruby-same-k-to-kelvin-bold-x", "k", "\u{212A}")] {
+        let (_, doc) = compare_ruby_docs(
+            tag,
+            build_runs_before_ruby(&[(orig_first, &plain), ("x", &bold), ("  ", &plain)], " old"),
+            build_runs_before_ruby(&[(rev_first, &plain), ("x", &bold), ("  ", &plain)], " new"),
+            json!({"whiteSpace": false, "caseChanges": false, "formatting": true}),
+        );
+        let x_off = rev_first.len();
+        let p = doc.body[0].as_para().unwrap();
+        assert_eq!(p.props_of_char(x_off).bold, Some(true), "{tag}: x must stay bold");
+        assert!(p.props_of_char(x_off).fmt_change.is_none(), "{tag}: unchanged bold x must not record spurious fmt_change");
+        let acc = resolve_para(&doc, "review.acceptAll");
+        assert_eq!(acc.props_of_char(x_off).bold, Some(true), "{tag}: Accept All must keep x bold");
+        let rej = resolve_para(&doc, "review.rejectAll");
+        assert_eq!(rej.props_of_char(x_off).bold, Some(true), "{tag}: Reject All must keep x bold");
+    }
+
+    // 2. Whitespace UTF-8 width change before bold space: `same\u{2003} ` <-> `same  ` in both directions.
+    for (tag, orig_ws, rev_ws) in [("ruby-same-emspace-to-ascii-bold-ws", "\u{2003}", " "), ("ruby-same-ascii-to-emspace-bold-ws", " ", "\u{2003}")] {
+        let (_, doc) = compare_ruby_docs(
+            tag,
+            build_runs_before_ruby(&[("same", &plain), (orig_ws, &plain), (" ", &bold)], " old"),
+            build_runs_before_ruby(&[("same", &plain), (rev_ws, &plain), (" ", &bold)], " new"),
+            json!({"whiteSpace": false, "caseChanges": false, "formatting": true}),
+        );
+        let sp_off = "same".len() + rev_ws.len();
+        let p = doc.body[0].as_para().unwrap();
+        assert_eq!(p.props_of_char(sp_off).bold, Some(true), "{tag}: bold space must stay bold");
+        assert!(p.props_of_char(sp_off).fmt_change.is_none(), "{tag}: unchanged bold space must not record spurious fmt_change");
+        let acc = resolve_para(&doc, "review.acceptAll");
+        assert_eq!(acc.props_of_char(sp_off).bold, Some(true), "{tag}: Accept All must keep bold space");
+        let rej = resolve_para(&doc, "review.rejectAll");
+        assert_eq!(rej.props_of_char(sp_off).bold, Some(true), "{tag}: Reject All must keep bold space");
+    }
+
+    // 3. Real formatting change after UTF-8 width change (bold -> italic) restores original bold on Reject All.
+    let (_, doc_fc) = compare_ruby_docs(
+        "ruby-same-kelvin-to-k-bold-to-italic-x",
+        build_runs_before_ruby(&[("\u{212A}", &plain), ("x", &bold), ("  ", &plain)], " old"),
+        build_runs_before_ruby(&[("k", &plain), ("x", &italic), ("  ", &plain)], " new"),
+        json!({"whiteSpace": false, "caseChanges": false, "formatting": true}),
+    );
+    let p_fc = doc_fc.body[0].as_para().unwrap();
+    assert!(p_fc.props_of_char(1).fmt_change.is_some(), "bold -> italic on x after Kelvin sign must record fmt_change");
+    assert_eq!(resolve_para(&doc_fc, "review.acceptAll").props_of_char(1).italic, Some(true));
+    assert_eq!(resolve_para(&doc_fc, "review.rejectAll").props_of_char(1).bold, Some(true));
+
+    // 4. 1-to-many lowercase expansion (`\u{0130}` <-> `i\u{0307}`) before bold `x` in both directions.
+    for (tag, orig_first, rev_first) in
+        [("ruby-same-dotted-i-to-decomposed-bold-x", "\u{0130}", "i\u{0307}"), ("ruby-same-decomposed-to-dotted-i-bold-x", "i\u{0307}", "\u{0130}")]
+    {
+        let (_, doc) = compare_ruby_docs(
+            tag,
+            build_runs_before_ruby(&[(orig_first, &plain), ("x", &bold), ("  ", &plain)], " old"),
+            build_runs_before_ruby(&[(rev_first, &plain), ("x", &bold), ("  ", &plain)], " new"),
+            json!({"whiteSpace": false, "caseChanges": false, "formatting": true}),
+        );
+        let x_off = rev_first.len();
+        let p = doc.body[0].as_para().unwrap();
+        assert!(p.text.starts_with(&format!("{rev_first}x  ")), "{tag}: must not duplicate multi-char case-folded text");
+        assert_eq!(p.props_of_char(x_off).bold, Some(true), "{tag}: x must stay bold");
+        assert!(p.props_of_char(x_off).fmt_change.is_none(), "{tag}: unchanged bold x must not record fmt_change");
+        assert_eq!(resolve_para(&doc, "review.acceptAll").props_of_char(x_off).bold, Some(true));
+        assert_eq!(resolve_para(&doc, "review.rejectAll").props_of_char(x_off).bold, Some(true));
+    }
+}

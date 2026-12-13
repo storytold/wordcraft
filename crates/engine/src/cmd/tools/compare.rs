@@ -3069,10 +3069,103 @@ fn emit_text_slice(
     }
 }
 
-struct SideTokSlice<'a> {
-    text: &'a str,
-    spans: &'a [TokSpan],
-    region: std::ops::Range<usize>,
+/// Walks the normalized character positions of a text slice, yielding the starting byte offset
+/// in the source token for each normalized character (expanding 1-to-many lowercase mappings).
+struct NormCharPosIter<'a> {
+    chars: std::str::CharIndices<'a>,
+    case_sensitive: bool,
+    cur_lower: Option<(usize, std::char::ToLowercase)>,
+    base_offset: usize,
+}
+
+impl<'a> NormCharPosIter<'a> {
+    fn new(slice: &'a str, base_offset: usize, case_sensitive: bool) -> Self {
+        Self { chars: slice.char_indices(), case_sensitive, cur_lower: None, base_offset }
+    }
+}
+
+impl Iterator for NormCharPosIter<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((src, lower)) = &mut self.cur_lower {
+                if lower.next().is_some() {
+                    return Some(*src);
+                }
+                self.cur_lower = None;
+            }
+            let (rel, ch) = self.chars.next()?;
+            let src = self.base_offset + rel;
+            if self.case_sensitive {
+                return Some(src);
+            }
+            self.cur_lower = Some((src, ch.to_lowercase()));
+        }
+    }
+}
+
+fn next_ws_chunk(s: &str, pos: usize, end: usize, ws: bool) -> std::ops::Range<usize> {
+    let slice = s.get(pos..end).unwrap_or("");
+    let len = slice.char_indices().find(|&(_, c)| c.is_whitespace() != ws).map_or(slice.len(), |(i, _)| i);
+    pos..pos + len
+}
+
+/// Buffers contiguous revised-token characters that share the same `(ia, ib)` source span pair
+/// so each maximal constant-style slice emits in one O(1) run append.
+struct SpanEmitter<'t> {
+    text_a: &'t str,
+    text_b: &'t str,
+    a_spans: &'t [TokSpan],
+    b_spans: &'t [TokSpan],
+    ia: usize,
+    ib: usize,
+    pending: Option<(usize, usize, std::ops::Range<usize>)>,
+    appended: bool,
+}
+
+impl<'t> SpanEmitter<'t> {
+    fn new(text_a: &'t str, text_b: &'t str, a_spans: &'t [TokSpan], b_spans: &'t [TokSpan]) -> Self {
+        Self { text_a, text_b, a_spans, b_spans, ia: 0, ib: 0, pending: None, appended: false }
+    }
+
+    fn flush(&mut self, out: &mut SameTextEmit<'_, '_, '_, '_>) {
+        if let Some((ia, ib, range)) = self.pending.take()
+            && let Some(seg) = self.text_b.get(range)
+        {
+            let old_props = strip_run_props(out.a_props, self.a_spans[ia].src);
+            let props = if out.ctx.plain_revised {
+                old_props
+            } else {
+                let mut p_b = strip_run_props(out.b_props, self.b_spans[ib].src);
+                p_b.fmt_change = fmt_prop_change(out.doc, out.ctx, old_props.formatting(), &p_b.formatting());
+                p_b
+            };
+            self.appended |= append_text_run(out.p, seg, &props);
+        }
+    }
+
+    fn push(&mut self, out: &mut SameTextEmit<'_, '_, '_, '_>, a_pos: usize, b_range: std::ops::Range<usize>) {
+        if b_range.is_empty() {
+            return;
+        }
+        while self.ia + 1 < self.a_spans.len() && self.a_spans[self.ia].text.end <= a_pos {
+            self.ia += 1;
+        }
+        while self.ib + 1 < self.b_spans.len() && self.b_spans[self.ib].text.end <= b_range.start {
+            self.ib += 1;
+        }
+        if let Some((ia, ib, ref mut range)) = self.pending
+            && ia == self.ia
+            && ib == self.ib
+            && range.end == b_range.start
+        {
+            range.end = b_range.end;
+            return;
+        }
+        self.flush(out);
+        self.pending = Some((self.ia, self.ib, b_range));
+    }
 }
 
 struct SameTextEmit<'a, 'c, 'p, 'q> {
@@ -3084,52 +3177,47 @@ struct SameTextEmit<'a, 'c, 'p, 'q> {
 }
 
 impl SameTextEmit<'_, '_, '_, '_> {
-    fn emit_region(&mut self, a: SideTokSlice<'_>, b: SideTokSlice<'_>) -> bool {
-        if b.region.is_empty() {
-            return false;
-        }
-        let mut ia = 0usize;
-        let mut ib = 0usize;
-        let mut b_pos = b.region.start;
-        let mut appended = false;
-        while b_pos < b.region.end {
-            while ib + 1 < b.spans.len() && b.spans[ib].text.end <= b_pos {
-                ib += 1;
-            }
-            let b_rel = b_pos - b.region.start;
-            let a_raw = a.region.start.saturating_add(b_rel);
-            let a_in_region = a_raw < a.region.end;
-            let a_pos = if a_in_region { a_raw } else { a.region.end.saturating_sub(1).min(a.text.len().saturating_sub(1)) };
-            while ia + 1 < a.spans.len() && a.spans[ia].text.end <= a_pos {
-                ia += 1;
-            }
-            let mut next = b.spans[ib].text.end.min(b.region.end);
-            if next <= b_pos {
-                next = b.region.end;
-            }
-            if a_in_region {
-                let a_span_end = a.spans[ia].text.end.min(a.region.end);
-                if a_span_end > a_raw {
-                    let a_mapped_end = b.region.start.saturating_add(a_span_end - a.region.start);
-                    if a_mapped_end > b_pos && a_mapped_end < next && b.text.is_char_boundary(a_mapped_end) {
-                        next = a_mapped_end;
+    fn align_norm_text(&mut self, em: &mut SpanEmitter<'_>, a_range: std::ops::Range<usize>, b_range: std::ops::Range<usize>, fallback_a: usize) {
+        let case_sensitive = self.ctx.opts.case;
+        let slice_a = em.text_a.get(a_range.clone()).unwrap_or("");
+        let slice_b = em.text_b.get(b_range.clone()).unwrap_or("");
+        let mut a_norm = NormCharPosIter::new(slice_a, a_range.start, case_sensitive);
+        let mut last_a = fallback_a;
+        for (rel_b, ch_b) in slice_b.char_indices() {
+            let b_start = b_range.start + rel_b;
+            let b_end = b_start + ch_b.len_utf8();
+            let a_pos = if case_sensitive {
+                if let Some(pos) = a_norm.next() {
+                    last_a = pos;
+                }
+                last_a
+            } else {
+                let mut first_a = None;
+                for _ in ch_b.to_lowercase() {
+                    if let Some(pos) = a_norm.next() {
+                        last_a = pos;
+                        first_a.get_or_insert(pos);
                     }
                 }
-            }
-            if let Some(seg) = b.text.get(b_pos..next) {
-                let old_props = strip_run_props(self.a_props, a.spans[ia].src);
-                let props = if self.ctx.plain_revised {
-                    old_props
-                } else {
-                    let mut p_b = strip_run_props(self.b_props, b.spans[ib].src);
-                    p_b.fmt_change = fmt_prop_change(self.doc, self.ctx, old_props.formatting(), &p_b.formatting());
-                    p_b
-                };
-                appended |= append_text_run(self.p, seg, &props);
-            }
-            b_pos = next;
+                first_a.unwrap_or(last_a)
+            };
+            em.push(self, a_pos, b_start..b_end);
         }
-        appended
+    }
+
+    fn align_ws(&mut self, em: &mut SpanEmitter<'_>, a_range: std::ops::Range<usize>, b_range: std::ops::Range<usize>, fallback_a: usize) {
+        let slice_a = em.text_a.get(a_range.clone()).unwrap_or("");
+        let slice_b = em.text_b.get(b_range.clone()).unwrap_or("");
+        let mut a_chars = slice_a.char_indices();
+        let mut last_a = fallback_a;
+        for (rel_b, ch_b) in slice_b.char_indices() {
+            let b_start = b_range.start + rel_b;
+            let b_end = b_start + ch_b.len_utf8();
+            if let Some((rel_a, _)) = a_chars.next() {
+                last_a = a_range.start + rel_a;
+            }
+            em.push(self, last_a, b_start..b_end);
+        }
     }
 
     fn emit_same_text(&mut self, tok_a: &Tok<'_>, tok_b: &Tok<'_>) {
@@ -3140,17 +3228,40 @@ impl SameTextEmit<'_, '_, '_, '_> {
         let single_b = [TokSpan { text: 0..text_b.len(), src: range_b.start }];
         let a_spans = if spans_a.is_empty() { &single_a[..] } else { spans_a.as_slice() };
         let b_spans = if spans_b.is_empty() { &single_b[..] } else { spans_b.as_slice() };
-        let core_a = text_a.trim_end_matches(char::is_whitespace).len();
-        let core_b = text_b.trim_end_matches(char::is_whitespace).len();
-        let mut appended = self.emit_region(
-            SideTokSlice { text: text_a, spans: a_spans, region: 0..core_a },
-            SideTokSlice { text: text_b, spans: b_spans, region: 0..core_b },
-        );
-        appended |= self.emit_region(
-            SideTokSlice { text: text_a, spans: a_spans, region: core_a..text_a.len() },
-            SideTokSlice { text: text_b, spans: b_spans, region: core_b..text_b.len() },
-        );
-        if appended {
+        let mut em = SpanEmitter::new(text_a, text_b, a_spans, b_spans);
+        if self.ctx.opts.white_space {
+            self.align_norm_text(&mut em, 0..text_a.len(), 0..text_b.len(), 0);
+        } else {
+            let lead_a = next_ws_chunk(text_a, 0, text_a.len(), true);
+            let lead_b = next_ws_chunk(text_b, 0, text_b.len(), true);
+            self.align_ws(&mut em, lead_a.clone(), lead_b.clone(), 0);
+
+            let core_a_end = text_a.trim_end_matches(char::is_whitespace).len().max(lead_a.end);
+            let core_b_end = text_b.trim_end_matches(char::is_whitespace).len().max(lead_b.end);
+            let mut pos_a = lead_a.end;
+            let mut pos_b = lead_b.end;
+            let mut in_ws = false;
+            while pos_b < core_b_end {
+                let chunk_a = next_ws_chunk(text_a, pos_a, core_a_end, in_ws);
+                let chunk_b = next_ws_chunk(text_b, pos_b, core_b_end, in_ws);
+                let fallback_a = if chunk_a.is_empty() { core_a_end.saturating_sub(1).min(text_a.len().saturating_sub(1)) } else { chunk_a.start };
+                if in_ws {
+                    self.align_ws(&mut em, chunk_a.clone(), chunk_b.clone(), fallback_a);
+                } else {
+                    self.align_norm_text(&mut em, chunk_a.clone(), chunk_b.clone(), fallback_a);
+                }
+                pos_a = chunk_a.end;
+                pos_b = chunk_b.end;
+                in_ws = !in_ws;
+            }
+
+            if core_b_end < text_b.len() {
+                let fallback_a = core_a_end.saturating_sub(1).min(text_a.len().saturating_sub(1));
+                self.align_ws(&mut em, core_a_end..text_a.len(), core_b_end..text_b.len(), fallback_a);
+            }
+        }
+        em.flush(self);
+        if em.appended {
             self.p.touch();
         }
     }
