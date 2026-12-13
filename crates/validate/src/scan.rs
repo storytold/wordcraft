@@ -3237,9 +3237,9 @@ fn collect_range_id(set: &mut BTreeSet<DecimalId>, cap: usize, capped: &mut bool
 fn record_comment_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, role: PartRole, part: &str) {
     observation_contract! {
         rules: "-";
-        collections: "field.comment_defs*1,field.comment_para_ids*1,field.comment_range_end_ids*1,field.comment_range_start_ids*1,field.comment_refs*1";
+        collections: "access.invalidate*1,field.comment_defs*1,field.comment_para_ids*2,field.comment_range_end_ids*1,field.comment_range_start_ids*1,field.comment_refs*1";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unreadable w14:paraId attribute";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
@@ -3286,6 +3286,9 @@ fn record_comment_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: 
             }
         }
         "p" if id.w() && role.is_comments() => {
+            if attr_unknown(attrs, res, NS_W14, b"paraId") {
+                state.facts.comment_para_ids.invalidate("w14:paraId attribute unreadable");
+            }
             push_capped(
                 &mut state.facts.comment_para_ids,
                 cap,

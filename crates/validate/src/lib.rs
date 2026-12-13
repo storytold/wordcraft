@@ -11699,4 +11699,64 @@ mod entity_spelling_8183_tests {
         let full_comments = validate_bytes(&bytes_comments);
         assert!(!full_comments.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{full_comments:?}");
     }
+
+    #[test]
+    fn r2_finding4_comments_para_id_entity_value_and_binding_withhold_link() {
+        let literal_ext = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let literal_cids = format!(
+            r#"<?xml version="1.0"?><w16cid:commentsIds xmlns:w16cid="{NS_W16CID}"><w16cid:commentId w16cid:paraId="00000001" w16cid:durableId="00000001"/><w16cid:commentId w16cid:paraId="00000002" w16cid:durableId="00000002"/></w16cid:commentsIds>"#
+        );
+
+        // Shape 4a: entity-spelled attribute value w14:paraId="&x;".
+        let value_spelled = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:comments [<!ENTITY x "00000001">]><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="&x;"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+        );
+        let bytes_val = commentex_package_with_comments(&value_spelled, &literal_ext, Some(&literal_cids));
+        let rep_val = doc_check(&bytes_val);
+        assert!(
+            !rep_val.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+            "entity-spelled w14:paraId value must not manufacture COMMENTEX-LINK: {rep_val:?}"
+        );
+        assert_eq!(rep_val.verdict, Verdict::Incomplete, "{rep_val:?}");
+        let full_val = validate_bytes(&bytes_val);
+        assert!(!full_val.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{full_val:?}");
+
+        // Shape 4b: entity-spelled root W14 namespace binding.
+        let binding_spelled = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:comments [<!ENTITY yr "2010">]><w:comments xmlns:w="{NS_W}" xmlns:w14="http://schemas.microsoft.com/office/word/&yr;/wordml"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+        );
+        let bytes_bind = commentex_package_with_comments(&binding_spelled, &literal_ext, Some(&literal_cids));
+        let rep_bind = doc_check(&bytes_bind);
+        assert!(
+            !rep_bind.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+            "entity-spelled W14 binding in comments.xml must not manufacture COMMENTEX-LINK: {rep_bind:?}"
+        );
+        assert_eq!(rep_bind.verdict, Verdict::Incomplete, "{rep_bind:?}");
+        let full_bind = validate_bytes(&bytes_bind);
+        assert!(!full_bind.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{full_bind:?}");
+
+        // Independent check preserved: dangling paraIdParent in commentsExtended.xml still reports even when comments.xml paraId is unreadable.
+        let dangling_ext = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000099"/></w15:commentsEx>"#
+        );
+        let rep_indep = doc_check(&commentex_package_with_comments(&value_spelled, &dangling_ext, Some(&literal_cids)));
+        assert!(
+            rep_indep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent 00000099")),
+            "independent dangling parent check must still run: {rep_indep:?}"
+        );
+        assert_eq!(rep_indep.verdict, Verdict::Incomplete, "{rep_indep:?}");
+
+        // Negative control: unrelated entity-spelled attribute on w:p must NOT hide a genuinely missing paragraph.
+        let unrelated_attr = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:comments [<!ENTITY x "00000001">]><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w:rsidR="&x;" w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let rep_neg = doc_check(&commentex_package_with_comments(&unrelated_attr, &literal_ext, Some(&literal_cids)));
+        assert!(
+            rep_neg.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("00000002") && f.message.contains("comments.xml")),
+            "unrelated entity-spelled attr on w:p must not hide genuinely missing paragraph: {rep_neg:?}"
+        );
+        assert_ne!(rep_neg.verdict, Verdict::Incomplete, "{rep_neg:?}");
+    }
 }
