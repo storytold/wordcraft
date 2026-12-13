@@ -747,6 +747,8 @@ struct Frame {
     suppressed: bool,
 }
 
+type OpenBindings = HashMap<u64, Vec<(Rc<[u8]>, usize)>>;
+
 /// A namespace binding's raw value with its fingerprint, computed once when the
 /// binding is declared.
 #[derive(Clone)]
@@ -844,6 +846,9 @@ struct State {
     /// Seeds the binding fingerprints of this part's scan, so they cannot be
     /// precomputed offline.
     hash_state: std::collections::hash_map::RandomState,
+    /// The canonical allocation of each raw value declared in a currently open
+    /// scope, by fingerprint, with the number of open declarations sharing it.
+    open_bindings: OpenBindings,
     /// The pairing families (`FAMILY_*`) an element of unresolved namespace could belong to, by its local name: a
     /// counterpart of that family may hide in it, so that family's completion reports cannot run (`ElemId::unresolved`).
     unresolved_families: u8,
@@ -1186,7 +1191,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.ns_values*2,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1285,7 +1290,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 state.unresolved_alt_content |= in_unresolved_alt(&state);
                 let decls = declarations(&attrs);
                 state.declared.push(decls);
-                state.ns_values.push(raw_declarations(&attrs, &state.hash_state));
+                push_ns_scope(&mut state, &attrs);
                 note_unresolved_element(&mut state, &mut id, &[]);
                 record_root_profile(&mut state, is_root, &id);
                 let is_alt = enter_alt(&mut state, &id, part, acc);
@@ -1377,7 +1382,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
             }
             Ok(Event::End(_)) => {
                 state.declared.pop();
-                state.ns_values.pop();
+                pop_ns_scope(&mut state);
                 if let Some(f) = state.frames.pop() {
                     if f.alt {
                         exit_alt(&mut state, part, &mut out, acc);
@@ -1979,7 +1984,7 @@ fn mark_block_content(state: &mut State, id: &ElemId, attrs: &[Attribute], own_o
         };
         f.tc_has_block = true;
         f.tc_unresolved_candidate = true;
-        match cell_binding_key(&state.ns_values, &state.hash_state, id, attrs, own_on_stack) {
+        match cell_binding_key(&state.ns_values, &state.open_bindings, &state.hash_state, id, attrs, own_on_stack) {
             Some(key) => f.tc_binding_ends.record(key, end),
             None => f.tc_end = f.tc_end.with_unresolved_block(end),
         }
@@ -1997,12 +2002,15 @@ fn mark_block_content(state: &mut State, id: &ElemId, attrs: &[Attribute], own_o
 
 /// The binding key for an unresolved element's cell-ending candidate: the raw
 /// namespace value in effect for its prefix. An element that does not redeclare
-/// the prefix, or redeclares it with the raw value its ancestors carry, shares
-/// the inherited key (and its allocation); a divergent own redeclaration is a
-/// candidate of its own, keyed by that value. A prefix declared nowhere keys by
-/// its own name. Only an element without an unresolved prefix has no key.
+/// the prefix, or redeclares it with a raw value an open scope already carries,
+/// shares that scope's key (and its allocation); a divergent own redeclaration
+/// is a candidate of its own, keyed by that value. A prefix declared nowhere
+/// keys by its own name. Only an element without an unresolved prefix has no
+/// key. A start tag's own declarations are already on the binding stack; an
+/// empty tag's are read from its attributes, and never retained.
 fn cell_binding_key(
     ns_values: &[Vec<(String, BindingKey)>],
+    open_bindings: &OpenBindings,
     hash_state: &std::collections::hash_map::RandomState,
     id: &ElemId<'_>,
     attrs: &[Attribute<'_>],
@@ -2010,7 +2018,7 @@ fn cell_binding_key(
 ) -> Option<BindingKey> {
     observation_contract! {
         rules: "-";
-        collections: "field.ns_values*1,type.Vec*1";
+        collections: "type.Vec*1";
         scope: "one unresolved element and the namespace declarations in scope for it";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2018,70 +2026,120 @@ fn cell_binding_key(
     }
 
     let prefix = id.unknown.as_deref()?;
-    let fresh = |bytes: &[u8]| BindingKey { value: Rc::from(bytes), fingerprint: std::hash::BuildHasher::hash_one(hash_state, bytes) };
+    let ancestor = ns_values.iter().rev().find_map(|scope| scope.iter().find(|(p, _)| p == prefix).map(|(_, v)| v));
     // The declared prefix of an attribute: a bare `xmlns` declares the
     // default namespace, whose prefix is the empty name an unresolved
     // default-namespace element carries.
-    let own = attrs
-        .iter()
-        .filter_map(|a| {
-            let key = a.key.as_ref();
-            if key == b"xmlns" { Some((&b""[..], &a.value)) } else { key.strip_prefix(b"xmlns:").filter(|p| !p.is_empty()).map(|p| (p, &a.value)) }
-        })
-        .find(|(p, _)| *p == prefix.as_bytes())
-        .map(|(_, v)| v);
-    let scopes = if own_on_stack { &ns_values[..ns_values.len().saturating_sub(1)] } else { ns_values };
-    let ancestor = scopes.iter().rev().find_map(|scope| scope.iter().find(|(p, _)| p == prefix).map(|(_, v)| v));
+    let own = if own_on_stack {
+        None
+    } else {
+        attrs
+            .iter()
+            .filter_map(|a| {
+                let key = a.key.as_ref();
+                if key == b"xmlns" {
+                    Some((&b""[..], &a.value))
+                } else {
+                    key.strip_prefix(b"xmlns:").filter(|p| !p.is_empty()).map(|p| (p, &a.value))
+                }
+            })
+            .find(|(p, _)| *p == prefix.as_bytes())
+            .map(|(_, v)| v)
+    };
     Some(match (own, ancestor) {
         (Some(value), Some(inherited)) if value[..] == inherited.value[..] => inherited.clone(),
-        (Some(value), _) => fresh(&value[..]),
+        (Some(value), _) => open_or_fresh_binding(open_bindings, hash_state, &value[..]),
         (None, Some(inherited)) => inherited.clone(),
-        (None, None) => fresh(prefix.as_bytes()),
+        (None, None) => open_or_fresh_binding(open_bindings, hash_state, prefix.as_bytes()),
     })
 }
 
-/// One declared raw value with its fingerprint.
-fn declared_binding(value: &[u8], hash_state: &std::collections::hash_map::RandomState) -> BindingKey {
+/// The key of a raw value that no scope will retain: an open scope's canonical
+/// allocation when one carries the same bytes (no refcount taken), else a new one.
+fn open_or_fresh_binding(open_bindings: &OpenBindings, hash_state: &std::collections::hash_map::RandomState, bytes: &[u8]) -> BindingKey {
     observation_contract! {
         rules: "-";
         collections: "-";
-        scope: "one namespace declaration";
+        scope: "one namespace value";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    BindingKey { value: Rc::from(value), fingerprint: std::hash::BuildHasher::hash_one(hash_state, value) }
+    let fingerprint = std::hash::BuildHasher::hash_one(hash_state, bytes);
+    let open = open_bindings.get(&fingerprint).and_then(|bucket| bucket.iter().find(|(k, _)| k[..] == *bytes));
+    BindingKey { value: open.map_or_else(|| Rc::from(bytes), |(k, _)| Rc::clone(k)), fingerprint }
 }
 
-/// The raw `xmlns:prefix` declarations of one element, for the binding stack:
-/// unlike `declarations`, the values are retained verbatim. A bare `xmlns`
-/// (the default namespace) is retained under the empty prefix, so two
-/// different unresolved defaults key differently, as two prefixes do.
-fn raw_declarations(attrs: &[Attribute], hash_state: &std::collections::hash_map::RandomState) -> Vec<(String, BindingKey)> {
+/// Open one element's declaration scope: each raw value shares the canonical
+/// allocation of an equal value declared in any open scope (or becomes it).
+fn push_ns_scope(state: &mut State, attrs: &[Attribute]) {
     observation_contract! {
         rules: "-";
-        collections: "type.Vec*1";
+        collections: "field.ns_values*1,type.Vec*1";
         scope: "one element's namespace declarations";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    attrs
-        .iter()
-        .filter_map(|a| {
-            let key = a.key.as_ref();
-            if key == b"xmlns" {
-                return Some((lossy(b""), declared_binding(&a.value, hash_state)));
+    let mut scope = Vec::new();
+    for a in attrs {
+        let key = a.key.as_ref();
+        let prefix = if key == b"xmlns" {
+            lossy(b"")
+        } else {
+            match key.strip_prefix(b"xmlns:") {
+                Some(p) if !p.is_empty() => lossy(p),
+                _ => continue,
             }
-            let p = key.strip_prefix(b"xmlns:")?;
-            if p.is_empty() {
-                return None;
+        };
+        let fingerprint = std::hash::BuildHasher::hash_one(&state.hash_state, &a.value[..]);
+        let bucket = state.open_bindings.entry(fingerprint).or_default();
+        let value = if let Some((k, open)) = bucket.iter_mut().find(|(k, _)| k[..] == a.value[..]) {
+            *open += 1;
+            Rc::clone(k)
+        } else {
+            let k: Rc<[u8]> = Rc::from(&a.value[..]);
+            bucket.push((Rc::clone(&k), 1));
+            k
+        };
+        scope.push((prefix, BindingKey { value, fingerprint }));
+    }
+    state.ns_values.push(scope);
+}
+
+/// Close the innermost declaration scope, releasing its canonical allocations.
+fn pop_ns_scope(state: &mut State) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.ns_values*1,type.HashMap*1";
+        scope: "one element's namespace declarations";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let Some(scope) = state.ns_values.pop() else {
+        return;
+    };
+    for (_, key) in scope {
+        let Some(bucket) = state.open_bindings.get_mut(&key.fingerprint) else {
+            continue;
+        };
+        if let Some(i) = bucket.iter().position(|(k, _)| Rc::ptr_eq(k, &key.value)) {
+            bucket[i].1 -= 1;
+            if bucket[i].1 == 0 {
+                bucket.swap_remove(i);
             }
-            Some((lossy(p), declared_binding(&a.value, hash_state)))
-        })
-        .collect()
+        }
+        if bucket.is_empty() {
+            state.open_bindings.remove(&key.fingerprint);
+        }
+    }
+    if state.open_bindings.is_empty() && state.open_bindings.capacity() > 64 {
+        state.open_bindings = HashMap::new();
+    }
 }
 
 /// Whether the wrapper frame at `idx` (a `w:sdtContent` or `w:customXml`) sits
@@ -6988,17 +7046,59 @@ mod tests {
         );
     }
 
+    fn attr<'a>(key: &'a str, value: &'a str) -> Attribute<'a> {
+        Attribute { key: QName(key.as_bytes()), value: Cow::Borrowed(value.as_bytes()) }
+    }
+
+    fn unresolved(prefix: &str) -> ElemId<'static> {
+        ElemId { ns: None, local: "tbl".to_string(), unknown: Some(prefix.to_string()), unresolved: true }
+    }
+
     #[test]
     fn cell_binding_key_shares_inherited_rc_allocation() {
-        let hash_state = std::collections::hash_map::RandomState::new();
-        let shared = declared_binding(b"urn:shared", &hash_state);
-        let ns_values = vec![vec![("u".to_string(), shared.clone())]];
-        let id = ElemId { ns: None, local: "tbl".to_string(), unknown: Some("u".to_string()), unresolved: true };
-        let k1 = cell_binding_key(&ns_values, &hash_state, &id, &[], false).expect("inherited binding key");
-        let k2 = cell_binding_key(&ns_values, &hash_state, &id, &[], false).expect("inherited binding key");
+        let mut state = State::default();
+        push_ns_scope(&mut state, &[attr("xmlns:u", "urn:shared")]);
+        let id = unresolved("u");
+        let k1 = cell_binding_key(&state.ns_values, &state.open_bindings, &state.hash_state, &id, &[], true).expect("inherited binding key");
+        let k2 = cell_binding_key(&state.ns_values, &state.open_bindings, &state.hash_state, &id, &[], false).expect("inherited binding key");
         assert!(Rc::ptr_eq(&k1.value, &k2.value));
-        assert!(Rc::ptr_eq(&k1.value, &shared.value));
+        assert!(Rc::ptr_eq(&k1.value, &state.ns_values[0][0].1.value));
         assert_eq!(k1.fingerprint, k2.fingerprint);
+    }
+
+    #[test]
+    fn equal_raw_values_in_open_scopes_share_one_allocation() {
+        let mut state = State::default();
+        // Same tag, two prefixes.
+        push_ns_scope(&mut state, &[attr("xmlns:u", "urn:big"), attr("xmlns:v", "urn:big")]);
+        // A nested scope declares another prefix, and a distinct value.
+        push_ns_scope(&mut state, &[attr("xmlns:x", "urn:big"), attr("xmlns:y", "urn:other")]);
+        let value = |state: &State, scope: usize, i: usize| Rc::clone(&state.ns_values[scope][i].1.value);
+        assert!(Rc::ptr_eq(&value(&state, 0, 0), &value(&state, 0, 1)));
+        assert!(Rc::ptr_eq(&value(&state, 0, 0), &value(&state, 1, 0)));
+        assert!(!Rc::ptr_eq(&value(&state, 0, 0), &value(&state, 1, 1)));
+
+        // An empty tag's equal local alias reuses the open allocation; a different value does not.
+        let local =
+            cell_binding_key(&state.ns_values, &state.open_bindings, &state.hash_state, &unresolved("z"), &[attr("xmlns:z", "urn:big")], false)
+                .expect("key");
+        assert!(Rc::ptr_eq(&local.value, &value(&state, 0, 0)));
+        assert_eq!(local.fingerprint, state.ns_values[0][0].1.fingerprint);
+        let other =
+            cell_binding_key(&state.ns_values, &state.open_bindings, &state.hash_state, &unresolved("z"), &[attr("xmlns:z", "urn:new")], false)
+                .expect("key");
+        assert!(!Rc::ptr_eq(&other.value, &value(&state, 0, 0)));
+        // Neither retains anything once dropped.
+        let held = Rc::strong_count(&local.value);
+        drop(local);
+        drop(other);
+        assert_eq!(Rc::strong_count(&value(&state, 0, 0)), held);
+
+        // Popping the nested scope keeps what the outer scope still declares.
+        pop_ns_scope(&mut state);
+        assert_eq!(state.open_bindings.len(), 1);
+        pop_ns_scope(&mut state);
+        assert!(state.open_bindings.is_empty());
     }
 
     #[test]
