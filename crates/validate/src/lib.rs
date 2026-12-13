@@ -11398,6 +11398,104 @@ mod budget_tests {
             assert!(report.findings.iter().any(|f| f.rule == "REL-TYPED"), "paired Default ({label}) must still produce REL-TYPED: {report:?}");
         }
     }
+
+    #[test]
+    fn validate_path_streaming_matches_validate_bytes_across_edge_cases() {
+        let dir = std::env::temp_dir().join(format!("wc-validate-stream-8122-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let assert_same = |label: &str, data: &[u8], limits: Limits| {
+            let p = dir.join(format!("{label}.docx"));
+            std::fs::write(&p, data).unwrap();
+            let by_bytes = validate_bytes_limited(data, limits);
+            let by_path = validate_path_limited(&p, limits).unwrap();
+            let _ = std::fs::remove_file(&p);
+            assert_eq!(
+                serde_json::to_string(&by_path).unwrap(),
+                serde_json::to_string(&by_bytes).unwrap(),
+                "validate_path diverged from validate_bytes on {label}"
+            );
+        };
+
+        // 1. Valid media + mismatched media (exercises on-demand disk read for alternate assessment).
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/weird.dat" ContentType="application/xml"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        );
+        let doc = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId2"/></w:drawing></w:r></w:p></w:body></w:document>"#
+        );
+        let doc_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/ok.png"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/bad.png"/></Relationships>"#;
+        let media_and_h5 = tiny_zip(&[
+            ("[Content_Types].xml", ct.into_bytes()),
+            ("_rels/.rels", package_rels()),
+            ("word/_rels/document.xml.rels", doc_rels.as_bytes().to_vec()),
+            ("word/document.xml", doc.into_bytes()),
+            ("word/media/ok.png", b"\x89PNG\r\n\x1a\nrest".to_vec()),
+            ("word/media/bad.png", b"\xFF\xD8\xFF\xE0not-a-valid-jpeg".to_vec()),
+            // H5: unconventional filename classified as XML via content type, malformed XML.
+            ("word/weird.dat", b"<broken>".to_vec()),
+        ]);
+        assert_same("media-and-h5", &media_and_h5, Limits::default());
+
+        // 2. Over-cap per-part and total budgets enforced while streaming from disk.
+        let mut big_payload = b"\x89PNG".to_vec();
+        big_payload.resize(1024, b'x');
+        let over_cap = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/media/big.png", big_payload),
+        ]);
+        assert_same("over-part-cap", &over_cap, Limits { part_bytes: 512, ..Limits::default() });
+        assert_same("over-total-cap", &over_cap, Limits { total_bytes: 900, ..Limits::default() });
+
+        // 3. Corrupt CRC on stored media entry from disk.
+        let mut corrupt_media = over_cap.clone();
+        if let Some(pos) = corrupt_media.windows(8).position(|w| w == b"xxxxxxxx") {
+            corrupt_media[pos] = b'Z';
+        }
+        assert_same("corrupt-media-crc", &corrupt_media, Limits::default());
+
+        // 4. Non-zip payload from disk.
+        assert_same("not-zip", b"not a zip archive at all", Limits::default());
+
+        // 5. Encrypted CFB payload from disk.
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut cf = cfb::CompoundFile::create(&mut cursor).unwrap();
+            cf.create_stream("EncryptedPackage").unwrap();
+        }
+        assert_same("encrypted-cfb", &cursor.into_inner(), Limits::default());
+
+        // 6. Trailing nested ZIP (exercises disputed-footer competing_footers_unreachable on File).
+        let inner = tiny_zip(&[("a.txt", b"hello".to_vec())]);
+        let outer = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/nested.bin", inner),
+        ]);
+        assert_same("trailing-nested-zip", &outer, Limits::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swar_invalid_literal_char_catches_every_offset_and_unicode_boundary() {
+        for pad in 0..=16 {
+            let prefix = "A".repeat(pad);
+            assert!(scan::invalid_literal_char(&format!("{prefix}\t\n\r hello é 日本語 😀")).is_none());
+            for bad in [0x00u8, 0x01, 0x08, 0x0B, 0x0C, 0x0E, 0x1F] {
+                let s = format!("{prefix}{}tail12345678", char::from(bad));
+                let got = scan::invalid_literal_char(&s);
+                assert_eq!(got.as_deref(), Some(format!("character U+{bad:04X}").as_str()), "pad={pad} bad={bad:#x}");
+            }
+            for bad_cp in ['\u{FFFE}', '\u{FFFF}'] {
+                let s = format!("{prefix}{bad_cp}tail12345678");
+                assert_eq!(scan::invalid_literal_char(&s).as_deref(), Some(format!("character U+{:04X}", bad_cp as u32).as_str()), "pad={pad}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
