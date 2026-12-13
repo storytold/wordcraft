@@ -181,9 +181,10 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     }))
 }
 
-/// Builds the comparison output paragraph for an unchanged block pair in `O(runs_a + runs_b)` time,
-/// preserving the original's tracked revision metadata and recording formatting differences when
-/// formatting comparison is enabled.
+/// Builds the comparison output paragraph for an unchanged block pair. The run sweep is
+/// `O(runs_a + runs_b)`; when `pa.text != pb.text`, byte-offset mapping adds `O(a.len() + b.len())`
+/// work. Preserves the original's tracked revision metadata and records formatting differences
+/// when formatting comparison is enabled.
 fn build_same_para(doc: &mut Document, pa: &Paragraph, pb: &Paragraph, ctx: &DiffCtx<'_>) -> (Paragraph, bool) {
     let track_fmt = ctx.opts.formatting && !ctx.plain_revised;
     if pa.text == pb.text && !track_fmt {
@@ -278,20 +279,29 @@ fn build_same_para(doc: &mut Document, pa: &Paragraph, pb: &Paragraph, ctx: &Dif
     } else {
         p.mark.fmt_change = pa.mark.fmt_change.clone();
     }
+    p.props.num_change = pa.props.num_change.clone();
     if pa.props.formatting() != pb.props.formatting() {
         p.props.fmt_change = merge_fmt_change(doc, ctx, pa.props.formatting(), &pb.props.formatting(), pa.props.fmt_change.as_deref());
         new_fmt = true;
     } else {
         p.props.fmt_change = pa.props.fmt_change.clone();
     }
-    if let (Some(sa), Some(sb)) = (&pa.section, &mut p.section) {
-        let (old_sec, new_sec) = (strip_section(sa), strip_section(sb));
-        if old_sec != new_sec {
-            sb.fmt_change = merge_fmt_change(doc, ctx, old_sec, &new_sec, sa.fmt_change.as_deref());
-            new_fmt = true;
-        } else {
-            sb.fmt_change = sa.fmt_change.clone();
+    match (&pa.section, &mut p.section) {
+        (Some(sa), Some(sb)) => {
+            let (old_sec, new_sec) = (strip_section(sa), strip_section(sb));
+            if old_sec != new_sec {
+                sb.fmt_change = merge_fmt_change(doc, ctx, old_sec, &new_sec, sa.fmt_change.as_deref());
+                new_fmt = true;
+            } else {
+                sb.fmt_change = sa.fmt_change.clone();
+            }
         }
+        (None, Some(sb)) => {
+            sb.fmt_change = None;
+            sb.headers = Default::default();
+            sb.footers = Default::default();
+        }
+        _ => {}
     }
     (p, new_fmt)
 }
@@ -2208,22 +2218,72 @@ fn key_with_offsets(s: &str, opts: &CompareOptions) -> (String, Vec<usize>) {
     (key, offsets)
 }
 
-/// Maps byte offsets from `a` to `b` when their plain text matches under `opts.key`.
+/// Maps byte offsets from `a` to `b` in linear time (`O(a.len() + b.len())`) when their plain
+/// text matches under `opts.key`, preserving shared trailing whitespace and snapping fallback
+/// offsets to valid UTF-8 character boundaries in `b`.
 fn map_byte_offsets(a: &str, b: &str, opts: &CompareOptions) -> Vec<usize> {
     if a == b {
         return (0..=a.len()).collect();
     }
+    let snap_b = |mut pos: usize| -> usize {
+        pos = pos.min(b.len());
+        while pos < b.len() && !b.is_char_boundary(pos) {
+            pos += 1;
+        }
+        pos
+    };
     let (key_a, offsets_a) = key_with_offsets(a, opts);
     let (key_b, offsets_b) = key_with_offsets(b, opts);
     if key_a != key_b || offsets_a.is_empty() || offsets_b.is_empty() {
-        return (0..=a.len()).map(|off| if a.is_empty() { 0 } else { ((off as u64 * b.len() as u64) / a.len() as u64) as usize }).collect();
+        // Align inline object markers (`\u{FFFC}`) when both sides have the same object sequence,
+        // and snap all intermediate offsets to valid UTF-8 boundaries in `b`.
+        let objs_a: Vec<usize> = a.match_indices('\u{FFFC}').map(|(i, _)| i).collect();
+        let objs_b: Vec<usize> = b.match_indices('\u{FFFC}').map(|(i, _)| i).collect();
+        if !objs_a.is_empty() && objs_a.len() == objs_b.len() {
+            let mut seg_a = Vec::with_capacity(objs_a.len() * 2 + 2);
+            let mut seg_b = Vec::with_capacity(objs_b.len() * 2 + 2);
+            seg_a.push(0);
+            seg_b.push(0);
+            for (&oa, &ob) in objs_a.iter().zip(&objs_b) {
+                seg_a.push(oa);
+                seg_a.push(oa + '\u{FFFC}'.len_utf8());
+                seg_b.push(ob);
+                seg_b.push(ob + '\u{FFFC}'.len_utf8());
+            }
+            seg_a.push(a.len());
+            seg_b.push(b.len());
+            let mut out = Vec::with_capacity(a.len() + 1);
+            let mut s = 0usize;
+            for byte_a in 0..=a.len() {
+                while s + 1 < seg_a.len() && seg_a[s + 1] <= byte_a {
+                    s += 1;
+                }
+                let (sa0, sa1) = (seg_a[s], seg_a.get(s + 1).copied().unwrap_or(a.len()));
+                let (sb0, sb1) = (seg_b[s], seg_b.get(s + 1).copied().unwrap_or(b.len()));
+                let mapped = if sa1 == sa0 { sb0 } else { sb0 + (((byte_a - sa0) as u64 * (sb1 - sb0) as u64) / (sa1 - sa0) as u64) as usize };
+                out.push(snap_b(mapped));
+            }
+            return out;
+        }
+        return (0..=a.len()).map(|off| if a.is_empty() { 0 } else { snap_b(((off as u64 * b.len() as u64) / a.len() as u64) as usize) }).collect();
     }
-    (0..=a.len())
-        .map(|byte_a| {
-            let k = offsets_a.partition_point(|&off| off < byte_a);
-            offsets_b.get(k).copied().unwrap_or(b.len()).min(b.len())
-        })
-        .collect()
+    let a_trim = a.trim_end().len();
+    let b_trim = b.trim_end().len();
+    let shared_trail = a_trim < a.len() && b_trim < b.len();
+    let mut out = Vec::with_capacity(a.len() + 1);
+    let mut k = 0usize;
+    for byte_a in 0..=a.len() {
+        if shared_trail && byte_a >= a_trim {
+            let trail_off = (byte_a - a_trim).min(b.len() - b_trim);
+            out.push(snap_b(b_trim + trail_off));
+            continue;
+        }
+        while k + 1 < offsets_a.len() && offsets_a[k] < byte_a {
+            k += 1;
+        }
+        out.push(offsets_b.get(k).copied().unwrap_or(b.len()).min(b.len()));
+    }
+    out
 }
 
 fn advance_run<'a>(runs: &[(usize, &'a CharProps)], idx: &mut usize, acc: &mut usize, byte_idx: usize, base: &'a CharProps) -> &'a CharProps {
@@ -2336,6 +2396,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     let mut p = Paragraph::new();
     if track_fmt {
         p.props = b.props.formatting();
+        p.props.num_change = a.props.num_change.clone();
         p.props.fmt_change = merge_fmt_change(doc, ctx, a.props.formatting(), &b.props.formatting(), a.props.fmt_change.as_deref());
     } else {
         p.props = a.props.clone();
@@ -2357,12 +2418,21 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             Some(Box::new(sec))
         }
         (Some(sa), Some(_)) => Some(sa.clone()),
-        (None, Some(sb)) if track_fmt => Some(sb.clone()),
+        (None, Some(sb)) if track_fmt => {
+            let mut sec = (**sb).clone();
+            sec.fmt_change = None;
+            sec.headers = Default::default();
+            sec.footers = Default::default();
+            Some(Box::new(sec))
+        }
         (Some(sa), None) if !track_fmt => Some(sa.clone()),
         _ => None,
     };
     let fallback = a.runs.first().map(|r| r.props.clone()).unwrap_or_else(|| a.mark.clone());
-    let fallback_b = b.runs.first().map(|r| r.props.formatting()).unwrap_or_else(|| b.mark.formatting());
+    let fallback_b = {
+        let c = b.runs.first().map(|r| r.props.clone()).unwrap_or_else(|| b.mark.clone());
+        CharProps { ins: None, del: None, fmt_change: None, ..c }
+    };
     let (mut i, mut j) = (0, 0);
     for op in ops {
         match op {
@@ -2387,7 +2457,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                             off_a += len;
                             if off_a < text_a.len() {
                                 let b_split = map_a_to_b.get(off_a).copied().unwrap_or(text_b.len());
-                                if b_split < text_b.len() {
+                                if b_split < text_b.len() && text_b.is_char_boundary(b_split) {
                                     splits.push(b_split);
                                 }
                             }
@@ -2406,10 +2476,15 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                             let props = if ctx.plain_revised {
                                 old_props
                             } else {
-                                let p_b = advance_run(&runs_b, &mut idx_b, &mut acc_b, b0, &fallback_b).formatting();
+                                let raw_b = advance_run(&runs_b, &mut idx_b, &mut acc_b, b0, &fallback_b);
+                                let p_b = CharProps { ins: None, del: None, fmt_change: None, ..raw_b.clone() };
                                 same_token_props(doc, &old_props, &p_b, ctx)
                             };
-                            let _ = p.insert_text(p.len(), slice, &props);
+                            p.text.push_str(slice);
+                            match p.runs.last_mut() {
+                                Some(last) if last.props == props => last.len += slice.len(),
+                                _ => p.runs.push(wordcraft_doc::para::Run { len: slice.len(), props }),
+                            }
                         }
                         i += 1;
                         j += 1;
@@ -2428,6 +2503,27 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 j += 1;
             }
             Op::Del => {
+                if let Some(Tok::Text(text_a, range_a)) = ta.get(i) {
+                    let runs_a = a_props.runs_in(range_a);
+                    if runs_a.len() > 1 {
+                        let mut off = 0;
+                        for (len, raw) in runs_a {
+                            let slice = text_a.get(off..off + len).unwrap_or("");
+                            off += len;
+                            if !slice.is_empty() {
+                                let mut props = raw.clone();
+                                props.del.get_or_insert(ctx.del);
+                                p.text.push_str(slice);
+                                match p.runs.last_mut() {
+                                    Some(last) if last.props == props => last.len += slice.len(),
+                                    _ => p.runs.push(wordcraft_doc::para::Run { len: slice.len(), props }),
+                                }
+                            }
+                        }
+                        i += 1;
+                        continue;
+                    }
+                }
                 let mut props = output_raw_props(&mut a_props, ta.get(i), &fallback);
                 props.del.get_or_insert(ctx.del);
                 put(&mut p, ta.get(i), &props);
