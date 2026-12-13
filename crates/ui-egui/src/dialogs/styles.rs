@@ -70,11 +70,11 @@ enum Request {
 /// Manage Styles on the dialog stack.
 pub(crate) struct ManageStylesDialog {
     id: DialogId,
-    alphabetical: bool,
+    pub(super) alphabetical: bool,
     /// The selected style's id.
     selected: String,
     /// The `styles.manage` list in the dialog's order, refreshed by `prepare`.
-    styles: Vec<Value>,
+    pub(super) styles: Vec<Value>,
     /// The preview image and the key it was made for.
     preview: Option<(PreviewKey, ColorImage)>,
     /// How many preview images were made: the picture's key, so a new image is a new texture.
@@ -92,6 +92,21 @@ fn text_of(v: &Value, k: &str) -> String {
 
 fn flag(v: &Value, k: &str, default: bool) -> bool {
     v.get(k).and_then(Value::as_bool).unwrap_or(default)
+}
+
+/// The name the list shows for a `styles.manage` entry: built-in styles in the interface
+/// language, as in the Styles pane. The entry's `name` stays the one commands take.
+fn shown_name(st: &Value) -> String {
+    let name = text_of(st, "name");
+    if flag(st, "builtIn", false) { crate::i18n::builtin_style_name(&name) } else { name }
+}
+
+/// Orders the engine's list by the names shown: alphabetically, or by recommended priority and then name.
+fn sort_by_shown_name(styles: &mut [Value], alphabetical: bool) {
+    styles.sort_by_cached_key(|st| {
+        let priority = if alphabetical { 0 } else { st.get("priority").and_then(Value::as_i64).unwrap_or(99) };
+        (priority, shown_name(st).to_lowercase())
+    });
 }
 
 /// Opens Manage Styles with `params["style"]` (or the caret's current style when omitted, falling back to the first style) selected; `None` for another name.
@@ -160,7 +175,7 @@ impl ManageStylesDialog {
                 Some("table") => "#",
                 _ => "¶",
             };
-            let row = ListRow::new(label(text_of(st, "name"))).lead_text(label(glyph), label("¶a"));
+            let row = ListRow::new(label(shown_name(st))).lead_text(label(glyph), label("¶a"));
             if flag(st, "hidden", false) { row.cell_muted(NAME) } else { row }
         });
         for event in out.events {
@@ -243,7 +258,8 @@ impl StackDialog for ManageStylesDialog {
 fn prepare(app: &mut WordApp, id: DialogId) {
     let Some(alphabetical) = app.dialog_host.get_by_id::<ManageStylesDialog>(id).map(|d| d.alphabetical) else { return };
     let list = wordcraft_engine::cmd::para::manage_list(&app.session, alphabetical);
-    let styles = list.as_array().cloned().unwrap_or_default();
+    let mut styles = list.as_array().cloned().unwrap_or_default();
+    sort_by_shown_name(&mut styles, alphabetical);
     if let Some(d) = app.dialog_host.get_mut_by_id::<ManageStylesDialog>(id) {
         if !styles.iter().any(|x| text_of(x, "id") == d.selected) {
             d.selected = styles.first().map(|x| text_of(x, "id")).unwrap_or_default();
@@ -348,7 +364,8 @@ fn describe(st: &Value) -> String {
         parts.push(crate::i18n::fmt(tl!("Space after: {pt} pt"), &[("pt", &pt(x))]));
     }
     if let Some(b) = st.get("basedOn").and_then(Value::as_str) {
-        parts.push(crate::i18n::fmt(tl!("Based on: {style}"), &[("style", b)]));
+        let base = if flag(st, "basedOnBuiltIn", false) { crate::i18n::builtin_style_name(b) } else { b.to_string() };
+        parts.push(crate::i18n::fmt(tl!("Based on: {style}"), &[("style", &base)]));
     }
     parts.join(", ")
 }
