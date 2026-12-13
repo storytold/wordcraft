@@ -108,7 +108,9 @@ fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter
                 }
                 let text = p.shown_text();
                 if depth == 0 {
-                    line.push_str(&text.replace('\n', "\r\n").replace(['\u{000C}', '\u{000E}'], ""));
+                    // A manual line break is written as the vertical tab `import` reads as one: a
+                    // line end here would come back as a paragraph break (#9188).
+                    line.push_str(&text.replace('\n', "\u{000B}").replace(['\u{000C}', '\u{000E}'], ""));
                 } else {
                     line.push_str(&text.replace('\u{000C}', ""));
                 }
@@ -146,7 +148,7 @@ fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter
     }
 }
 
-/// UTF-8 text, CRLF line ends.
+/// UTF-8 text, CRLF between paragraphs, a vertical tab for a manual line break.
 pub fn export(doc: &Document) -> Vec<u8> {
     let Ok(shared) = wordcraft_docx::to_shared_model(doc) else {
         return Vec::new();
@@ -208,6 +210,17 @@ mod tests {
         assert_eq!(reopened.body[0].as_para().map(|p| p.text.as_str()), Some(first.as_str()));
         assert_eq!(reopened.body[1].as_para().map(|p| p.text.as_str()), Some("C"));
         Ok(())
+    }
+
+    /// #9188: a manual line break written as a line end came back as a paragraph break, so
+    /// opening a .txt with a vertical tab and saving it split the paragraph in two.
+    #[test]
+    fn a_manual_line_break_survives_a_plain_text_save_and_reopen() {
+        let doc = import(b"A\x0BB\nC");
+        let reopened = import(&export(&doc));
+        let texts = |d: &Document| d.body.iter().filter_map(|b| b.as_para().map(|p| p.text.clone())).collect::<Vec<_>>();
+        assert_eq!(texts(&reopened), texts(&doc));
+        assert_eq!(texts(&reopened), [format!("A{LINE_BREAK}B"), "C".to_string()]);
     }
 
     #[test]

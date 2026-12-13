@@ -221,9 +221,10 @@ fn system_region() -> wordcraft_engine::Region {
 }
 
 /// The body text for `text`: the plain-text export, so list items keep their bullet or number label.
+/// A manual line break prints as a line end, not as the vertical tab a saved file holds.
 fn listed_text(doc: &wordcraft_doc::Document) -> Result<String, String> {
     let bytes = wordcraft_engine::io::save_bytes("out.txt", doc)?;
-    Ok(String::from_utf8_lossy(&bytes).replace("\r\n", "\n"))
+    Ok(String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\u{000B}', "\n"))
 }
 
 /// `--author NAME`: the author recorded on tracked changes and comments (`file.setAuthor`).
