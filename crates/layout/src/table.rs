@@ -3,7 +3,7 @@
 //! moves whole rows or splits them between lines (`split_row`).
 
 use wordcraft_doc::numbering::Counters;
-use wordcraft_doc::props::{Align, Border, Borders, HeightRule, Rgb, TextDirection, VAlign, VMerge};
+use wordcraft_doc::props::{Align, Border, BorderStyle, Borders, HeightRule, Rgb, TextDirection, VAlign, VMerge};
 use wordcraft_doc::styles::{PartSet, TablePart, TableStyleProps};
 use wordcraft_doc::{Block, Blocks, Paragraph, Row, StoryRef, Table};
 use wordcraft_geom::Rect;
@@ -78,6 +78,8 @@ pub struct TableLayout {
     /// Table x offset within the column.
     pub x: f32,
     pub width: f32,
+    /// Left and right limits of the painted grid, relative to its x.
+    pub(crate) border_bounds: (f32, f32),
     pub rows: Vec<RowLayout>,
 }
 
@@ -1060,6 +1062,19 @@ fn cont_height(cont: &[Vec<usize>], heights: &[f32], ri: usize, g: usize, rh: f3
     total
 }
 
+/// Horizontal reach of a centred vertical rule, including the outer strokes of compound styles.
+fn border_outset(border: Option<Border>) -> f32 {
+    border.filter(Border::is_visible).map_or(0.0, |b| {
+        let width = crate::display::rule_width(&b);
+        match b.style {
+            BorderStyle::Double => 1.2 * width,
+            BorderStyle::Triple => 2.1 * width,
+            BorderStyle::Wave => (width * 1.2).max(0.8) / 2.0 + width * 0.4,
+            _ => width / 2.0,
+        }
+    })
+}
+
 /// Place the laid-out cells of every row: vertical alignment, turned text, borders and the cell
 /// rectangles, clipped where the row's exact height or a fixed table's column is too small for
 /// the cell's text.
@@ -1084,6 +1099,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
         .collect();
     // Second pass: place cells with their row height, fills and borders.
     let mut out = Vec::with_capacity(rows.len());
+    let mut border_bounds = (0.0f32, total);
     let mut merge_fill: std::collections::HashMap<usize, Rgb> = std::collections::HashMap::new();
     let mut merge_picture: std::collections::HashMap<usize, &wordcraft_doc::props::CellPicture> = std::collections::HashMap::new();
     for (ri, cells) in rows.into_iter().enumerate() {
@@ -1186,6 +1202,8 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             // close the way Word draws them instead of leaving a notch at thick borders.
             let half = |o: Option<Border>| o.filter(Border::is_visible).map_or(0.0, |e| crate::display::rule_width(&e) / 2.0);
             let (hx0, hx1) = (x0 - half(b.left), x1 + half(b.right));
+            border_bounds.0 = border_bounds.0.min(x0 - border_outset(b.left));
+            border_bounds.1 = border_bounds.1.max(x1 + border_outset(b.right));
             let top_vis = c.vmerge != VMerge::Continue;
             if top_vis && let Some(e) = b.top.filter(Border::is_visible) {
                 items.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
@@ -1254,7 +1272,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             merge,
         });
     }
-    TableLayout { x, width: total, rows: out }
+    TableLayout { x, width: total, border_bounds, rows: out }
 }
 
 /// Split a row at `cut` (points below the row's top) so the part above fits on this page.

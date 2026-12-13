@@ -2,7 +2,7 @@
 use super::lay;
 use crate::{Arc, Block, DocLayout, Document, Path, Placed, Rect, StoryRef};
 use wordcraft_doc::para::{Anchor, Float, InlineObject, LINE_BREAK, ShapeKind, Wrap, WrapText};
-use wordcraft_doc::props::{HeightRule, LineSpacing, Rgb, TableFloat, VMerge};
+use wordcraft_doc::props::{Align, Border, Borders, HeightRule, LineSpacing, Rgb, TableFloat, VMerge};
 use wordcraft_doc::wrap::WrapPolygon;
 use wordcraft_doc::{Paragraph, PartKind, Table, para_block};
 
@@ -390,4 +390,123 @@ fn inline_table_closes_and_reopens_merged_cell_shading_around_a_drawing_gap() {
     assert!(fills.iter().any(|rect| rect.bottom() <= picture.y + EPS && rect.h > EPS));
     assert!(fills.iter().any(|rect| rect.y >= picture.bottom() - EPS && rect.h > EPS));
     assert!(fills.iter().all(|rect| rect.bottom() <= picture.y + EPS || rect.y >= picture.bottom() - EPS));
+}
+
+#[test]
+fn inline_table_defers_a_merged_restart_whose_text_would_cross_a_drawing_gap() {
+    for (blocks_flow, line_count) in [(true, 8), (true, 2), (false, 8)] {
+        let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
+        let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { panic!("expected cover paragraph") };
+        let InlineObject::Image { float, .. } = &mut p.objects[0] else { panic!("expected left cover picture") };
+        float.dist = 0.0;
+        let mut later = p.objects[0].clone();
+        let InlineObject::Image { float, w, h, .. } = &mut later else { panic!("expected later cover picture") };
+        *w = 336.0;
+        *h = 100.0;
+        float.x = 204.0;
+        float.y = 114.0;
+        float.wrap = if blocks_flow { Wrap::Square } else { Wrap::BehindText };
+        p.insert_object(0, later, &Default::default()).unwrap();
+
+        let table = table(&mut doc, 150.0, 11);
+        for (i, row) in table.rows.iter_mut().enumerate() {
+            row.props.height = Some(20.0);
+            row.props.height_rule = HeightRule::Exact;
+            row.cells[0].props.vmerge = match i {
+                2 => VMerge::Restart,
+                3..=9 => VMerge::Continue,
+                _ => VMerge::None,
+            };
+        }
+        let label = (0..line_count).map(|i| format!("Line {i}")).collect::<Vec<_>>().join(&LINE_BREAK.to_string());
+        table.rows[2].cells[0].blocks = vec![para_block(text(&label))];
+
+        let layout = lay(&doc);
+        assert_eq!(layout.pages.len(), 1);
+        let items = &layout.pages[0].items;
+        let later = items
+            .iter()
+            .find_map(|item| match item {
+                Placed::Image { rect, .. } if rect.x > 200.0 => Some(*rect),
+                _ => None,
+            })
+            .expect("right cover picture");
+        let rows = cells(&layout, 0);
+        assert!(rows.iter().map(|(row, _)| *row).eq(0..11));
+        assert!(rows[1].1.bottom() <= later.y + EPS, "leading rows stay above the drawing");
+        let pieces: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                Placed::Lines { path, l0, l1, .. } if path.0 == [1, 2, 0, 0] => Some((*l0..*l1, item.vertical_span())),
+                _ => None,
+            })
+            .collect();
+        assert!(pieces.iter().flat_map(|(lines, _)| lines.clone()).eq(0..line_count), "every merged line appears once, in order");
+        if blocks_flow {
+            assert!(pieces.iter().all(|(_, (top, bottom))| *bottom <= later.y + EPS || *top >= later.bottom() - EPS));
+            assert!(rows.last().unwrap().1.y >= later.bottom() - EPS);
+        }
+        if blocks_flow && line_count == 8 {
+            assert!(rows[2].1.y >= later.bottom() - EPS, "the restart row moves with its text");
+        } else {
+            assert!(rows[2].1.y < later.y, "short or unobstructed merge text keeps its start");
+        }
+    }
+}
+
+#[test]
+fn inline_table_fits_the_painted_outer_borders_on_either_side_of_a_drawing() {
+    let borders = Borders { left: Some(Border::single(6.0)), right: Some(Border::single(8.0)), ..Borders::default() };
+    for drawing_on_right in [false, true] {
+        for wrap in [Wrap::Square, Wrap::BehindText] {
+            let mut doc = cover(wrap, WrapText::BothSides, false);
+            let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { panic!("expected cover paragraph") };
+            let InlineObject::Image { float, .. } = &mut p.objects[0] else { panic!("expected cover picture") };
+            float.dist = 0.0;
+            float.x = if drawing_on_right { 336.0 } else { 0.0 };
+            let table = table(&mut doc, 150.0, 1);
+            table.props.borders = Some(borders);
+            table.props.align = drawing_on_right.then_some(Align::Right);
+            let layout = lay(&doc);
+            assert_eq!(layout.pages.len(), 1);
+            let page = &layout.pages[0];
+            let picture = drawing(&layout);
+            let cell = cells(&layout, 0)[0].1;
+            assert!(cell.y < picture.bottom());
+            let stroke_edge = |width: f32, side: f32| {
+                page.items
+                    .iter()
+                    .find_map(|item| match item {
+                        Placed::Rule { x0, x1, border, .. } if x0 == x1 && border.width == width => Some(*x0 + side * width / 2.0),
+                        _ => None,
+                    })
+                    .expect("painted vertical table border")
+            };
+            let left = stroke_edge(6.0, -1.0);
+            let right = stroke_edge(8.0, 1.0);
+            match (wrap, drawing_on_right) {
+                (Wrap::Square, true) => assert!((right - picture.x).abs() < EPS && left >= page.body.x - EPS),
+                (Wrap::Square, false) => assert!((left - picture.right()).abs() < EPS && right <= page.body.right() + EPS),
+                (_, true) => assert!((cell.right() - page.body.right()).abs() < EPS, "ordinary end alignment"),
+                (_, false) => assert!((left - page.body.x).abs() < EPS, "ordinary start alignment"),
+            }
+        }
+    }
+}
+
+#[test]
+fn inline_table_clears_a_drawing_when_only_its_unpainted_grid_fits_beside_it() {
+    let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
+    let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { panic!("expected cover paragraph") };
+    let InlineObject::Image { float, h, .. } = &mut p.objects[0] else { panic!("expected cover picture") };
+    float.dist = 0.0;
+    *h = 240.0;
+    let table = table(&mut doc, 336.0, 1);
+    table.props.borders = Some(Borders { left: Some(Border::single(6.0)), right: Some(Border::single(8.0)), ..Borders::default() });
+    let layout = lay(&doc);
+    assert_eq!(layout.pages.len(), 1);
+    let picture = drawing(&layout);
+    let cell = cells(&layout, 0)[0].1;
+    assert!((picture.right() + cell.w - layout.pages[0].body.right()).abs() < EPS, "the bare grid fits the side span");
+    assert!(cell.y >= picture.bottom() - EPS, "the painted grid moves below the drawing");
 }

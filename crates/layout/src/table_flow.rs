@@ -112,7 +112,7 @@ fn start_need_from_layout(
     let (mut lo, mut hi) = (0.0f32, laid.height + laid.edge);
     for _ in 0..12 {
         let mid = (lo + hi) / 2.0;
-        if row_can_start(doc, row, laid, mid, f32::MAX) {
+        if row_can_start(doc, row, laid, mid, f32::MAX, false) {
             hi = mid;
         } else {
             lo = mid;
@@ -200,7 +200,31 @@ fn split_keeping_nested(doc: &wordcraft_doc::Document, row: &table::RowLayout, r
     table::split_row_keeping_cells(row, nested_keep_cut(doc, row, room))
 }
 
-fn row_can_start(doc: &wordcraft_doc::Document, row: &wordcraft_doc::Row, laid: &table::RowLayout, room: f32, page_height: f32) -> bool {
+/// The restart row paints the text of a vertical merge, even below the row's own box.
+fn merged_text_bottom(row: &table::RowLayout, unaligned: bool) -> f32 {
+    row.cells
+        .iter()
+        .filter_map(|cell| {
+            let items = row.items.get(cell.items.clone())?;
+            let Placed::Cell { rect, covered: false, .. } = items.last()? else { return None };
+            let dy = if unaligned { cell.align.as_ref().map_or(0.0, |align| align.dy) } else { 0.0 };
+            (rect.h > row.height + 0.01).then_some((items, dy))
+        })
+        .flat_map(|(items, dy)| items.iter().filter(|item| matches!(item, Placed::Lines { .. })).map(move |item| item.vertical_span().1 - dy))
+        .fold(0.0, f32::max)
+}
+
+fn row_can_start(
+    doc: &wordcraft_doc::Document,
+    row: &wordcraft_doc::Row,
+    laid: &table::RowLayout,
+    room: f32,
+    page_height: f32,
+    drawing_cut: bool,
+) -> bool {
+    if drawing_cut && merged_text_bottom(laid, true) > room + 0.01 {
+        return false;
+    }
     // Whole, the row needs the border below it too, as `place_table` places it.
     if laid.height + laid.edge <= room + 0.01 {
         return true;
@@ -275,9 +299,13 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             *group = (end, row.height + height);
         }
     }
-    let repeated_height: f32 = header_rows.iter().filter_map(|i| tl.rows.get(*i)).map(|r| r.height).sum();
+    let (repeated_height, header_text_bottom) = tl
+        .rows
+        .iter()
+        .take(header_rows.len())
+        .fold((0.0f32, 0.0f32), |(y, bottom), row| (y + row.height, bottom.max(y + merged_text_bottom(row, false))));
     let doc = ctx.doc;
-    let kept_next_cannot_start = |ri: usize, room: f32, page_height: f32| {
+    let kept_next_cannot_start = |ri: usize, room: f32, page_height: f32, drawing_cut: bool| {
         if ri.checked_sub(1).and_then(|prev| kept.get(prev)).is_some_and(|&(end, _)| end >= ri) {
             return false;
         }
@@ -286,7 +314,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 return false;
             }
             let (Some(next), Some(laid)) = (t.rows.get(end), tl.rows.get(end)) else { return false };
-            height <= page_height + 0.01 && !row_can_start(doc, next, laid, room - height, page_height)
+            height <= page_height + 0.01 && !row_can_start(doc, next, laid, room - height, page_height, drawing_cut)
         })
     };
     let resume_here =
@@ -295,9 +323,11 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 return None;
             }
             let top = boundary.max(pb.y);
-            let start = fit_inline_fragment(ctx, pb, &tl, remaining + headers, headers + row.height + row.edge, (top, Some(x)))?;
+            // Search past any further band too short to hold the merged restart's text.
+            let first = headers + (row.height + row.edge).max(merged_text_bottom(row, true));
+            let start = fit_inline_fragment(ctx, pb, &tl, (remaining + headers).max(first), first, (top, Some(x)))?;
             let room = pb.bottom.min(start.bottom) - start.top - headers;
-            row_can_start(ctx.doc, t.rows.get(ri)?, row, room, pb.bottom - pb.top - headers).then_some(start)
+            row_can_start(ctx.doc, t.rows.get(ri)?, row, room, pb.bottom - pb.top - headers, start.bottom < pb.bottom).then_some(start)
         };
     let advance_fragment = |ctx: &mut Ctx, pb: &mut PageBuilder, (ri, row): (usize, &table::RowLayout), remaining: f32, headers: f32| {
         // A drawing can leave too little room even after a column advance. Allow the remaining
@@ -306,10 +336,16 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         loop {
             pb.advance(block, body_top);
             let top = pb.y;
-            let (x, bottom) = if inline { inline_fragment(ctx, pb, &tl, remaining + headers, headers + row.height + row.edge) } else { None }
+            let header_bottom = if headers > 0.0 { header_text_bottom } else { 0.0 };
+            let first = (headers + (row.height + row.edge).max(merged_text_bottom(row, true))).max(header_bottom);
+            let (x, bottom) = if inline { inline_fragment(ctx, pb, &tl, (remaining + headers).max(first), first) } else { None }
                 .unwrap_or_else(|| (pb.col_x() + tl.x, f32::INFINITY));
             let room = pb.bottom.min(bottom) - pb.y - headers;
-            if advances_left == 0 || pb.y <= top || t.rows.get(ri).is_some_and(|r| row_can_start(ctx.doc, r, row, room, pb.bottom - top - headers)) {
+            let drawing_cut = bottom < pb.bottom;
+            if advances_left == 0
+                || (!drawing_cut && pb.y <= top)
+                || t.rows.get(ri).is_some_and(|r| row_can_start(ctx.doc, r, row, room, pb.bottom - top - headers, drawing_cut))
+            {
                 return (x, bottom);
             }
             advances_left -= 1;
@@ -456,15 +492,18 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 aligned = (merge_h > room + 0.01).then(|| table::layout_table_row_in(ctx, t, &[block as u32], width, ri, room)).flatten();
             }
             let cur = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
+            // Move the restart row with its text if the row box alone fits above the drawing.
+            // The merge's text belongs to this row, so trimming its painted area would lose it.
+            let defer_merge = obstructed && pb.y + merged_text_bottom(cur, false) > bottom + 0.01;
             // A fitting kept row follows the next row when that row cannot start below it.
             // Move only the prefix's start; an oversized follower cannot separate its kept rows.
             let defer_kept = pb.y + cur.height <= bottom + 0.01
                 && !pb.web
                 && (obstructed || (!pb.at_top() && !fresh))
                 && rest.is_none()
-                && kept_next_cannot_start(ri, bottom - pb.y, pb.bottom - body_top - repeated_height);
+                && kept_next_cannot_start(ri, bottom - pb.y, pb.bottom - body_top - repeated_height, obstructed);
             // A row another row follows needs room for the border below it too (measured in Word).
-            if pb.y + cur.height + cur.edge <= bottom + 0.01 && !defer_kept {
+            if pb.y + cur.height + cur.edge <= bottom + 0.01 && !(defer_kept || defer_merge) {
                 break;
             }
             // An at-least row with less room than its minimum moves on whole, unless nothing
@@ -476,7 +515,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let moves_on = first_part && short_of_min(ri, room);
             // A row that fits the room but for the border below it is still placed whole.
             let too_tall_to_keep = splits_when_too_tall && !first_part && cur.height > room + 0.01;
-            let split = match ((splittable || too_tall_to_keep) && !moves_on && !defer_kept, first_part) {
+            let split = match ((splittable || too_tall_to_keep) && !(moves_on || defer_kept || defer_merge), first_part) {
                 (false, _) => None,
                 (true, true) => split_keeping_nested(ctx.doc, cur, room),
                 // On a fresh page, a nested row taller than the room splits rather than overflowing.
@@ -499,7 +538,13 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             // Keep the table's x in this column. Close and reopen merges around the gap without
             // repeating the header unless the table actually moves to another region.
             if let Some(start) = resume_here(ctx, pb, (fragment_bottom, x), (ri, next), height, 0.0)
-                && (rest.is_some() || !kept_next_cannot_start(ri, pb.bottom.min(start.bottom) - start.top, pb.bottom - body_top - repeated_height))
+                && (rest.is_some()
+                    || !kept_next_cannot_start(
+                        ri,
+                        pb.bottom.min(start.bottom) - start.top,
+                        pb.bottom - body_top - repeated_height,
+                        start.bottom < pb.bottom,
+                    ))
             {
                 close_merges(pb);
                 pb.y = start.top;
@@ -675,7 +720,9 @@ fn fit_inline_fragment(
     let preferred = fixed_x.unwrap_or(left + table.x);
     // The ordinary position can have a legacy outdent or extend past the column. A new position
     // selected to fit beside the drawing must fit inside the column itself.
-    let bounds = (left.min(preferred), right.max(preferred + table.width));
+    let (paint_left, paint_right) = table.border_bounds;
+    let (preferred_left, preferred_right) = (preferred + paint_left, preferred + paint_right);
+    let bounds = (left.min(preferred_left), right.max(preferred_right));
     let bottom = pb.bottom;
     let height_at = |y: f32| remaining.min((bottom - y).max(first)).max(0.01);
     let reaches_column = |r: &Rect| r.right() > bounds.0 && r.x < bounds.1;
@@ -697,7 +744,7 @@ fn fit_inline_fragment(
         }
         let height = height_at(y);
         let fixed_blocks = |height: f32| {
-            fixed.clone().any(|(r, top_bottom, ..)| hits(r, y, height) && (*top_bottom || (r.right() > preferred && r.x < preferred + table.width)))
+            fixed.clone().any(|(r, top_bottom, ..)| hits(r, y, height) && (*top_bottom || (r.right() > preferred_left && r.x < preferred_right)))
         };
         // Fixed head and foot areas cut rectangular holes in a side span. Preserve the
         // drawing's own contour and wrap side for the areas from the body.
@@ -712,7 +759,7 @@ fn fit_inline_fragment(
                 return None;
             }
             let spans = block_spans(&exclusions, height, bounds).ok()?;
-            if spans.iter().any(|&(a, b)| a <= preferred && preferred + table.width <= b) {
+            if spans.iter().any(|&(a, b)| a <= preferred_left && preferred_right <= b) {
                 return Some(preferred);
             }
             if fixed_x.is_some() {
@@ -721,8 +768,8 @@ fn fit_inline_fragment(
             spans
                 .into_iter()
                 .filter_map(|(a, b)| {
-                    let lo = a.max(left);
-                    let hi = b.min(right) - table.width;
+                    let lo = a.max(left) - paint_left;
+                    let hi = b.min(right) - paint_right;
                     (lo <= hi).then(|| preferred.clamp(lo, hi))
                 })
                 .min_by(|a, b| (a - preferred).abs().total_cmp(&(b - preferred).abs()))
