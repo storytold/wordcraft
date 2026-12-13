@@ -1585,3 +1585,67 @@ fn cr5_4903320492_unrelated_unreadable_entry_note_is_order_independent_in_collid
         control.coverage_notes
     );
 }
+
+/// CR 4903320486: when `[Content_Types].xml` itself case-collides, competing readable manifests
+/// must be parsed under a bound and unanimous content-type evidence retained so parts both twins
+/// classify as XML still run XML checks (`XML-MALFORMED`), while disagreement or an unreadable
+/// twin leaves type classification and manifest-dependent absence unestablished.
+#[test]
+fn cr5_4903320486_colliding_content_types_retains_unanimous_type_evidence() {
+    // 1. Unanimous Override declaring `word/custom.dat` as `application/xml` (and Default variant).
+    for ct_pair in [
+        (content_types_xml(&[], &[("/word/custom.dat", "application/xml")]), content_types_xml(&[], &[("/word/custom.dat", "application/xml")])),
+        (content_types_xml(&[("dat", "application/xml")], &[]), content_types_xml(&[("dat", "application/xml")], &[])),
+        (content_types_xml(&[], &[("/word/custom.dat", "application/xml")]), content_types_xml(&[("dat", "application/xml")], &[])),
+    ] {
+        let mut base = Doc::minimal();
+        base.remove("[Content_Types].xml");
+        base.set("word/custom.dat", "<broken>");
+        base.set("word/undeclared.bin", "raw");
+        let reports = validate_cd_permutations(&base, &[("[Content_Types].xml", ct_pair.0), ("[content_types].xml", ct_pair.1)]);
+        assert_all_permutations_invariant(&reports, "CR 4903320486 unanimous colliding manifests");
+        assert!(
+            reports[0].findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/custom.dat")),
+            "unanimous application/xml declaration must classify word/custom.dat as XML and report XML-MALFORMED: {:?}",
+            reports[0].findings
+        );
+        assert!(
+            !reports[0].findings.iter().any(|f| f.rule == "CT-UNDECLARED"),
+            "colliding manifests must not establish CT-UNDECLARED absence: {:?}",
+            reports[0].findings
+        );
+    }
+
+    // 2. Disagreeing manifests must not classify `word/custom.dat` as XML or emit `CT-UNDECLARED`.
+    {
+        let mut base = Doc::minimal();
+        base.remove("[Content_Types].xml");
+        base.set("word/custom.dat", "<broken>");
+        let xml_ct = content_types_xml(&[], &[("/word/custom.dat", "application/xml")]);
+        let bin_ct = content_types_xml(&[], &[("/word/custom.dat", "application/octet-stream")]);
+        let reports = validate_cd_permutations(&base, &[("[Content_Types].xml", xml_ct), ("[content_types].xml", bin_ct)]);
+        assert_all_permutations_invariant(&reports, "CR 4903320486 disagreeing colliding manifests");
+        assert!(
+            !reports[0].findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/custom.dat")),
+            "disagreeing manifests must not classify word/custom.dat as XML: {:?}",
+            reports[0].findings
+        );
+        assert!(!reports[0].findings.iter().any(|f| f.rule == "CT-UNDECLARED"), "{:?}", reports[0].findings);
+    }
+
+    // 3. One unreadable manifest twin leaves type evidence unestablished.
+    {
+        let mut base = Doc::minimal();
+        base.remove("[Content_Types].xml");
+        base.set("word/custom.dat", "<broken>");
+        let xml_ct = content_types_xml(&[], &[("/word/custom.dat", "application/xml")]);
+        let unreadable = vec![0xFF];
+        let reports = validate_cd_permutations(&base, &[("[Content_Types].xml", xml_ct), ("[content_types].xml", unreadable)]);
+        assert_all_permutations_invariant(&reports, "CR 4903320486 unreadable colliding manifest twin");
+        assert!(
+            !reports[0].findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/custom.dat")),
+            "unreadable manifest twin must prevent inferring word/custom.dat type: {:?}",
+            reports[0].findings
+        );
+    }
+}

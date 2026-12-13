@@ -324,7 +324,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.Vec*6";
+        collections: "field.bytes*1,field.entries*7,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.Vec*6";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -482,6 +482,10 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let discovery_complete = !entries_truncated && !unknown_unreadable && !package_rels_unavailable && !package_rels.is_some_and(|rp| rp.incomplete);
     let package_rels_collided = has_case_collision(&case_collided_names, "_rels/.rels");
     let discovery_complete = discovery_complete && !package_rels_collided;
+    let entries_complete = !entries_truncated && !unknown_unreadable;
+    if ct_collided {
+        load_collided_content_types(&entries, &diagnostic_entry_order, &mut content_types, entries_complete, limits.entries, &mut ct_guard, acc);
+    }
     let xml_parts = classified_xml_parts(&entries, &content_types, &rels, discovery_complete);
     for e in entries.iter_mut().filter(|e| !e.is_dir) {
         if e.decoded.is_some() || e.decode_error.is_some() || e.bytes.is_none() {
@@ -519,7 +523,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let glossary = if main_ambiguous {
         Resolution::Unknown("package main is ambiguous")
     } else {
-        glossary_part(&entries, &content_types, &rels, &case_collided_names, main_name, !entries_truncated && !unknown_unreadable)
+        glossary_part(&entries, &content_types, &rels, &case_collided_names, main_name, entries_complete)
     };
     let glossary_ambiguous = matches!(glossary, Resolution::Ambiguous(_));
     if let Resolution::Ambiguous(reason) = &glossary {
@@ -2482,6 +2486,80 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
         (true, false) => Resolution::One(EntryPointProfile::Transitional),
         (false, true) => Resolution::One(EntryPointProfile::Strict),
         (false, false) => Resolution::discovered(None, complete),
+    }
+}
+
+/// Parse all competing `[Content_Types].xml` records in deterministic diagnostic order under the
+/// shared parse guard and declaration budget, retaining into `content_types.overrides` only
+/// effective content types that every competing manifest unanimously agrees on. When any twin is
+/// unavailable or incomplete, or entry discovery is incomplete, no agreement is established.
+/// `content_types.incomplete` always remains `true` so manifest-dependent absence stays unestablished.
+fn load_collided_content_types(
+    entries: &[Entry],
+    diagnostic_entry_order: &[usize],
+    content_types: &mut ContentTypes,
+    entries_complete: bool,
+    cap: usize,
+    guard: &mut ParseGuard,
+    acc: &mut Acc,
+) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.defaults*1,field.incomplete*1,field.overrides*4,parser.parse_content_types*1,type.Vec*2";
+        scope: "unanimous content-type evidence across bounded competing manifests";
+        loss: "unavailable, malformed, or budgeted manifest twin; truncated or incomplete entry discovery";
+        fallback: "retain only unanimous effective types; leave content_types.incomplete true so manifest-dependent absence stays unestablished";
+        package_loss: "independent";
+    }
+
+    if !entries_complete {
+        return;
+    }
+    let mut parsed: Vec<ContentTypes> = Vec::new();
+    let mut remaining_cap = cap;
+    let iter_len = if diagnostic_entry_order.is_empty() { entries.len() } else { diagnostic_entry_order.len() };
+    for pos in 0..iter_len {
+        let idx = diagnostic_entry_order.get(pos).copied().unwrap_or(pos);
+        let e = &entries[idx];
+        if e.is_dir || !e.name.eq_ignore_ascii_case("[Content_Types].xml") {
+            continue;
+        }
+        if e.content_unavailable {
+            return;
+        }
+        let Some(text) = &e.decoded else {
+            return;
+        };
+        let mut twin = ContentTypes::default();
+        let capped = parse_content_types(text, &mut twin, remaining_cap, guard);
+        if guard.exhausted() {
+            acc.note(format!("[Content_Types].xml exceeded the XML {} budget; later declarations were not recorded", guard.budget()));
+            acc.set_incomplete();
+            return;
+        }
+        if capped || twin.incomplete {
+            return;
+        }
+        remaining_cap = remaining_cap.saturating_sub(twin.overrides.len().saturating_add(twin.defaults.len()));
+        parsed.push(twin);
+    }
+    if parsed.len() < 2 {
+        return;
+    }
+    let Some((first, rest)) = parsed.split_first() else {
+        return;
+    };
+    for (part, ct) in &first.overrides {
+        if rest.iter().all(|m| m.of(part) == Some(ct.as_str())) {
+            content_types.overrides.insert(part.clone(), ct.clone());
+        }
+    }
+    for e in entries.iter().filter(|e| !e.is_dir && !e.name.eq_ignore_ascii_case("[Content_Types].xml")) {
+        if let Some(ct) = first.of(&e.name)
+            && rest.iter().all(|m| m.of(&e.name) == Some(ct))
+        {
+            content_types.overrides.insert(e.name.to_ascii_lowercase(), ct.to_string());
+        }
     }
 }
 
