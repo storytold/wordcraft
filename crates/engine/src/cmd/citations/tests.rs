@@ -263,8 +263,8 @@ fn list_entries(s: &Session) -> Vec<(String, Option<TabLeader>)> {
 /// and a list of tables; each keeps its own label and leader when updated.
 #[test]
 fn table_of_figures_for_each_caption_label() {
-    let mut s = Session::new(wordcraft_doc::Document::from_text("Kiln\nPress\nRock\nTablet\nFormula\n"));
-    for (text, label) in [("Kiln", "Figure"), ("Press", "Table"), ("Rock", "Photo Plate"), ("Tablet", "Figure"), ("Formula", "Equation")] {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Kiln\nPress\nRock\nTablet\n"));
+    for (text, label) in [("Kiln", "Figure"), ("Press", "Table"), ("Rock", "Photo Plate"), ("Tablet", "Figure")] {
         s.run("select.text", &json!({"text": text})).unwrap();
         s.run("references.caption", &json!({"label": label, "text": text})).unwrap();
     }
@@ -277,42 +277,19 @@ fn table_of_figures_for_each_caption_label() {
     s.run("caret.docEnd", &json!({})).unwrap();
     s.run("text.newParagraph", &json!({})).unwrap();
     s.run("references.tableOfFigures", &json!({})).unwrap();
-    s.run("caret.docEnd", &json!({})).unwrap();
-    s.run("text.newParagraph", &json!({})).unwrap();
-    s.run("references.tableOfFigures", &json!({"label": "Equation"})).unwrap();
-    s.run("caret.docEnd", &json!({})).unwrap();
-    s.run("text.newParagraph", &json!({})).unwrap();
-    s.run("text.insert", &json!({"text": "Second formula"})).unwrap();
-    s.run("select.text", &json!({"text": "Second formula"})).unwrap();
-    s.run("references.caption", &json!({"label": "Equation", "text": "Second formula"})).unwrap();
-    // The caption command leaves a caret. Select an earlier, unique source caption so list
-    // rebuilding happens after the selection's paragraph and cannot shift its body position.
-    s.run("select.text", &json!({"text": "Kiln"})).unwrap();
-    assert_eq!(s.selected_text(), "Kiln");
     let instrs: Vec<String> = fields(&s).into_iter().map(|(i, _)| i).filter(|i| i.starts_with("TOC")).collect();
-    assert_eq!(instrs, [r#"TOC \c "Table""#, r#"TOC \c "Photo_Plate""#, r#"TOC \c "Figure""#, r#"TOC \c "Equation""#]);
-    let stale = [
-        ("Table 1: Press\t1", TabLeader::Hyphen),
-        ("Photo Plate 1: Rock\t1", TabLeader::Dot),
-        ("Figure 1: Kiln\t1", TabLeader::Dot),
-        ("Figure 2: Tablet\t1", TabLeader::Dot),
-        ("Equation 1: Formula\t1", TabLeader::Dot),
-    ];
-    let stale: Vec<(String, Option<TabLeader>)> = stale.iter().map(|(t, l)| (t.to_string(), Some(*l))).collect();
-    assert_eq!(list_entries(&s), stale, "the newly added equation is absent before an explicit update");
-    // Update Generated Lists rebuilds each caption list with its own label and keeps the leader.
-    s.run("references.updateFigures", &json!({})).unwrap();
+    assert_eq!(instrs, [r#"TOC \c "Table""#, r#"TOC \c "Photo_Plate""#, r#"TOC \c "Figure""#]);
     let want = [
         ("Table 1: Press\t1", TabLeader::Hyphen),
         ("Photo Plate 1: Rock\t1", TabLeader::Dot),
         ("Figure 1: Kiln\t1", TabLeader::Dot),
         ("Figure 2: Tablet\t1", TabLeader::Dot),
-        ("Equation 1: Formula\t1", TabLeader::Dot),
-        ("Equation 2: Second formula\t1", TabLeader::Dot),
     ];
     let want: Vec<(String, Option<TabLeader>)> = want.iter().map(|(t, l)| (t.to_string(), Some(*l))).collect();
     assert_eq!(list_entries(&s), want);
-    assert_eq!(s.selected_text(), "Kiln", "updating lists preserves the earlier source selection");
+    // Update Table rebuilds each list with its own label and keeps the leader.
+    s.run("references.updateFigures", &json!({})).unwrap();
+    assert_eq!(list_entries(&s), want);
     // A table of figures is not the table of contents.
     assert!(s.run("references.updateToc", &json!({})).is_ok());
     assert_eq!(list_entries(&s), want);
@@ -341,6 +318,34 @@ fn table_of_figures_options() {
         assert_eq!(entries.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), [entry], "{params}");
         assert_eq!(entries.first().and_then(|(_, l)| *l).is_some(), entry.contains('\t'), "a tab stop only for a tab");
     }
+}
+
+/// #10814: the References update command refreshes an Equation list after a new caption is added.
+#[test]
+fn update_generated_lists_refreshes_equation_table() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Keep selection\nFormula\n"));
+    s.run("select.text", &json!({"text": "Formula"})).unwrap();
+    s.run("references.caption", &json!({"label": "Equation", "text": "Formula"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Equation"})).unwrap();
+    assert_eq!(list_entries(&s).iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), ["Equation 1: Formula\t1"]);
+
+    // Add a caption after the generated list: it must remain stale until the user updates it.
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "Second formula"})).unwrap();
+    s.run("select.text", &json!({"text": "Second formula"})).unwrap();
+    s.run("references.caption", &json!({"label": "Equation", "text": "Second formula"})).unwrap();
+    assert_eq!(list_entries(&s).iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), ["Equation 1: Formula\t1"]);
+
+    // Use a unique selection before the generated list so rebuilding it does not shift the selection.
+    s.run("select.text", &json!({"text": "Keep selection"})).unwrap();
+    s.run("references.updateFigures", &json!({})).unwrap();
+    assert_eq!(
+        list_entries(&s).iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(),
+        ["Equation 1: Formula\t1", "Equation 2: Second formula\t1"]
+    );
+    assert_eq!(s.selected_text(), "Keep selection");
 }
 
 /// #3013: a table of figures from Word (`TOC \h \z \c "Figure"`, switches in any order) and
