@@ -18,7 +18,13 @@ const SHOWN_MS: f64 = 3000.0;
 pub(crate) struct Announcement {
     text: String,
     serial: u64,
-    at: f64,
+    at: Option<f64>,
+}
+
+/// Queues `text` to be announced through the polite live region on the next draw.
+pub(crate) fn say(app: &mut WordApp, text: String) {
+    let serial = app.announcement.as_ref().map_or(0, |a| a.serial.wrapping_add(1));
+    app.announcement = Some(Announcement { text, serial, at: None });
 }
 
 /// Announces what the shortcut for command `id` did, once it has run; nothing for a command Word
@@ -26,7 +32,7 @@ pub(crate) struct Announcement {
 pub(crate) fn after_shortcut(app: &mut WordApp, id: &str, ctx: &egui::Context) {
     let Some(text) = describe(app, id) else { return };
     let serial = app.announcement.as_ref().map_or(0, |a| a.serial.wrapping_add(1));
-    app.announcement = Some(Announcement { text, serial, at: ctx.input(|i| i.time) * 1000.0 });
+    app.announcement = Some(Announcement { text, serial, at: Some(ctx.input(|i| i.time) * 1000.0) });
 }
 
 /// The words for what command `id` did: the command's name and whether its formatting is now on,
@@ -74,9 +80,11 @@ fn describe(app: &WordApp, id: &str) -> Option<String> {
 }
 
 /// Puts the latest announcement in the tree, as a polite live region, while it is fresh.
-pub(crate) fn expose(app: &WordApp, ctx: &egui::Context) {
-    let Some(a) = &app.announcement else { return };
-    let age = ctx.input(|i| i.time) * 1000.0 - a.at;
+pub(crate) fn expose(app: &mut WordApp, ctx: &egui::Context) {
+    let Some(a) = &mut app.announcement else { return };
+    let now = ctx.input(|i| i.time) * 1000.0;
+    let at = *a.at.get_or_insert(now);
+    let age = now - at;
     if !(0.0..SHOWN_MS).contains(&age) {
         return;
     }
@@ -105,7 +113,7 @@ mod tests {
     #[test]
     fn an_announcement_stays_with_its_window() {
         let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
-        app.announcement = Some(super::Announcement { text: "Bold On".into(), serial: 0, at: 0.0 });
+        app.announcement = Some(super::Announcement { text: "Bold On".into(), serial: 0, at: Some(0.0) });
         let mut other = crate::window_ui::WindowUi::new(app.session.document_id());
         app.swap_window(&mut other);
         assert!(app.announcement.is_none(), "the other window has nothing to say");
@@ -187,8 +195,10 @@ mod tests {
         assert_eq!(heard(&h), None, "a command run another way isn't announced");
         assert_eq!(press(&mut h, Modifiers::COMMAND, Key::Z), None, "Undo isn't announced");
         assert!(press(&mut h, Modifiers::COMMAND, Key::I).is_some());
-        if let Some(a) = &mut h.state_mut().announcement {
-            a.at -= super::SHOWN_MS;
+        if let Some(a) = &mut h.state_mut().announcement
+            && let Some(at) = &mut a.at
+        {
+            *at -= super::SHOWN_MS;
         }
         crate::test_harness::frames(&mut h, 2);
         assert_eq!(heard(&h), None, "gone after three seconds");

@@ -106,7 +106,7 @@ pub(super) fn asian_typography(s: &mut Session, v: &Value) -> CmdResult {
 /// every selected paragraph, then `onPage`'s alignment and indents as seen on the page, each
 /// paragraph's own direction (once `props` is applied) saying which edge is its start.
 pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
-    let props: ParaProps = serde_json::from_value(v.get("props").cloned().unwrap_or(Value::Null)).map_err(|e| CmdError::Params(e.to_string()))?;
+    let props: ParaProps = p::props(v, "props")?.ok_or_else(|| CmdError::Params("`props` is required".into()))?;
     let page = v.get("onPage").cloned().unwrap_or(Value::Null);
     let align = match p::str(&page, "align") {
         None => None,
@@ -144,8 +144,33 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
             para.props.indent_right = Some(x);
         }
         para.touch();
+        // An indent given in points wins over one in characters, the paragraph's own or its
+        // style's, unless `props` gives the characters too: Word's dialog writes
+        // `w:firstLineChars="0"` (and the like) for it. Paragraphs without one stay as they are.
+        let points = |pt: bool, chars: Option<f32>| pt && chars.is_none();
+        let set = [
+            points(props.indent_left.is_some() || start.is_some(), props.indent_left_chars),
+            points(props.indent_right.is_some() || end.is_some(), props.indent_right_chars),
+            points(props.indent_first.is_some(), props.indent_first_chars),
+        ];
+        let Some(para) = s.doc.para(story, &path) else { continue };
+        let chars = s.doc.styles.resolve_para(&para.props).indent_chars;
+        let [l, r, f] = [0, 1, 2].map(|i| set[i] && chars[i] != 0.0);
+        if l || r || f {
+            s.doc.para_mut(story, &path)?.props.cancel_char_indents(l, r, f);
+        }
     }
     sel_result(s)
+}
+
+/// A list item that moves to another level takes that level's indents: a direct indent (a ruler
+/// drag, a pasted block, a Word file's `w:ind`) would otherwise win over them and leave the item
+/// out of line with its level (#4287).
+pub(in crate::cmd) fn drop_direct_indents(p: &mut ParaProps) {
+    p.indent_left = None;
+    p.indent_first = None;
+    p.indent_left_chars = None;
+    p.indent_first_chars = None;
 }
 
 pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
@@ -159,7 +184,13 @@ pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
         };
         let para = s.doc.para_mut(a.story, &path)?;
         match num {
-            Some(n) => para.props.numbering = Some(NumRef { num: n.num, level: n.level.saturating_add(1).min(8) }),
+            Some(n) => {
+                let level = n.level.saturating_add(1).min(8);
+                para.props.numbering = Some(NumRef { num: n.num, level });
+                if level != n.level {
+                    drop_direct_indents(&mut para.props);
+                }
+            }
             None => {
                 para.props.indent_left = Some(((left / tab).floor() + 1.0) * tab);
                 para.props.cancel_char_indents(true, false, false);
@@ -181,7 +212,13 @@ pub fn outdent(s: &mut Session, _: &Value) -> CmdResult {
         };
         let para = s.doc.para_mut(a.story, &path)?;
         match num {
-            Some(n) => para.props.numbering = Some(NumRef { num: n.num, level: n.level.saturating_sub(1) }),
+            Some(n) => {
+                let level = n.level.saturating_sub(1);
+                para.props.numbering = Some(NumRef { num: n.num, level });
+                if level != n.level {
+                    drop_direct_indents(&mut para.props);
+                }
+            }
             None => {
                 para.props.indent_left = Some((((left / tab).ceil() - 1.0) * tab).max(0.0));
                 para.props.cancel_char_indents(true, false, false);

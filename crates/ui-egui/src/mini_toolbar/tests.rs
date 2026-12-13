@@ -50,6 +50,39 @@ fn anchor_skips_rects_scrolled_offscreen_and_clips_partial_ones() {
     assert_eq!(visible_anchor([nan], clip, false), None);
 }
 
+/// #7317: a viewport narrower than the bar still places the mini toolbar inside the canvas and viewport on all four sides.
+#[test]
+fn the_bar_stays_inside_a_narrow_window() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "The quick brown fox"})).unwrap();
+    a.run("select.text", json!({"text": "quick"})).unwrap();
+    let viewport = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(220.0, 480.0));
+    let mut h = crate::test_harness::builder().with_size(viewport.size()).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h);
+    let bold = member(&h, "Bold").expect("mini toolbar Bold inside canvas");
+    // The framework's selection task bar is the group named "Formatting" that holds the bar's Bold.
+    let bar = h
+        .query_all_by_role(Role::Group)
+        .filter(|n| n.accesskit_node().label().as_deref() == Some("Formatting"))
+        .map(|n| n.rect())
+        .find(|r| r.contains_rect(bold))
+        .expect("the selection bar is shown around its Bold");
+    assert!(bar.is_finite() && bar.is_positive(), "bar placed at {bar:?}");
+    for (area, name) in [(canvas(&h), "canvas"), (viewport, "narrow viewport")] {
+        assert!(bar.left() >= area.left(), "bar's left edge stays inside the {name}: {bar:?} vs {area:?}");
+        assert!(bar.top() >= area.top(), "bar's top edge stays inside the {name}: {bar:?} vs {area:?}");
+        assert!(bar.right() <= area.right(), "bar's right edge stays inside the {name}: {bar:?} vs {area:?}");
+        assert!(bar.bottom() <= area.bottom(), "bar's bottom edge stays inside the {name}: {bar:?} vs {area:?}");
+    }
+}
+
 /// The whole window over a document with `pick` selected, run until the bar is up.
 fn bar_over(pick: &str) -> H {
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
@@ -59,7 +92,8 @@ fn bar_over(pick: &str) -> H {
 }
 
 /// `bar_over` for an app whose document and selection are already set up.
-fn bar_over_app(a: WordApp) -> H {
+fn bar_over_app(mut a: WordApp) -> H {
+    a.font_catalog.get_or_insert_with(crate::test_harness::fixed_catalog);
     let mut h = crate::test_harness::builder().with_size(Vec2::new(1440.0, 900.0)).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
@@ -352,16 +386,6 @@ fn hovering_a_bar_member_previews_its_command() {
                 h.get_by_label("20").rect().center()
             }
             Member::Font => {
-                // `FontPicker` scans `Catalog::global()` on a background thread; wait until ready so the
-                // chevron click isn't ignored while the picker is still disabled in a fresh test process.
-                let catalog = craft::font_manager::Catalog::global();
-                catalog.scan_in_background();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while !catalog.is_ready() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                assert!(catalog.is_ready(), "font catalog finished scanning");
-                steps(&mut h);
                 let b = font_box(&h);
                 let c = canvas(&h);
                 // A click on a Plain picker's name only selects it (craft-libs #3103); the chevron opens the list.
@@ -581,8 +605,9 @@ fn escape_in_a_ribbon_list_does_not_open_the_context_menu() {
         .map(|n| n.rect())
         .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
         .expect("the ribbon has a size field");
+    // The list ends on its last whole row and scrolls the rest (craft-libs f2b9450d8), so 28 is no longer in it unscrolled.
     click_at(&mut h, pos2(size.max.x + 8.0, size.center().y));
-    let list_open = |h: &H| h.query_all_by_label("28").next().is_some();
+    let list_open = |h: &H| h.query_all_by_label("24").next().is_some();
     assert!(list_open(&h), "the size list is open");
     press_key(&mut h, egui::Key::Escape, Default::default());
     assert!(!list_open(&h), "Escape closes the size list");
@@ -643,10 +668,10 @@ fn picking_from_a_ribbon_list_over_the_page_keeps_the_bar_away() {
         .expect("the ribbon has a size box");
     click_at(&mut h, pos2(size_box.max.x + 8.0, size_box.center().y));
     assert!(!bar_shown(&h), "opening the ribbon's list puts the bar away");
-    let item = h.get_by_label("28").rect().center();
-    assert!(canvas(&h).contains(item), "the list's 28 should hang over the page for this test");
+    let item = h.get_by_label("24").rect().center();
+    assert!(canvas(&h).contains(item), "the list's 24 should hang over the page for this test");
     click_at(&mut h, item);
-    assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), Some(28.0), "the ribbon's size list applied 28 pt");
+    assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), Some(24.0), "the ribbon's size list applied 24 pt");
     assert!(!visible(h.state()) && !bar_shown(&h), "the bar stays away after a pick from the ribbon's list");
 }
 
@@ -847,4 +872,157 @@ fn the_anchor_spans_every_run_on_the_topmost_line() {
     // Left to right keeps the first rectangle (vertical text stacks whole lines at one y-range).
     let l = visible_anchor(rects, clip, false).unwrap();
     assert!(l.min.x == line1[0].min.x && l.max.x < a.max.x, "LTR anchor is the top run only: {l:?}");
+}
+
+/// Automatic in Font Color and No Color in Text Highlight Color mark the current choice when active.
+#[test]
+fn automatic_and_no_color_mark_the_current_choice() {
+    use egui::accesskit::Toggled;
+
+    let mut h = bar_over("brown fox");
+
+    let arrow = split_arrow(&h, "Font Color");
+    click_at(&mut h, arrow.center());
+    let auto = h.get_by_label("Automatic");
+    assert_eq!(auto.accesskit_node().role(), Role::MenuItemCheckBox);
+    assert_eq!(auto.accesskit_node().toggled(), Some(Toggled::True), "Automatic is checked by default");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h);
+
+    h.state_mut().run("format.color", json!({"color": "FF0000"})).unwrap();
+    steps(&mut h);
+    let arrow = split_arrow(&h, "Font Color");
+    click_at(&mut h, arrow.center());
+    assert_eq!(h.get_by_label("Automatic").accesskit_node().toggled(), Some(Toggled::False), "Automatic is unchecked after a colour pick");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h);
+
+    let arrow = split_arrow(&h, "Text Highlight Color");
+    click_at(&mut h, arrow.center());
+    let no_color = h.get_by_label("No Color");
+    assert_eq!(no_color.accesskit_node().role(), Role::MenuItemCheckBox);
+    assert_eq!(no_color.accesskit_node().toggled(), Some(Toggled::True), "No Color is checked when no highlight is applied");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h);
+
+    h.state_mut().run("format.highlight", json!({"color": "yellow"})).unwrap();
+    steps(&mut h);
+    let arrow = split_arrow(&h, "Text Highlight Color");
+    click_at(&mut h, arrow.center());
+    assert_eq!(h.get_by_label("No Color").accesskit_node().toggled(), Some(Toggled::False), "No Color is unchecked after highlighting");
+    h.key_press(egui::Key::Escape);
+    steps(&mut h);
+
+    // Mixed selection (partly highlighted): No Color must stay unchecked, not collapse null to "none".
+    h.state_mut().run("select.text", json!({"text": "fox"})).unwrap();
+    h.state_mut().run("format.highlight", json!({"color": "none"})).unwrap();
+    h.state_mut().run("select.text", json!({"text": "brown fox"})).unwrap();
+    steps(&mut h);
+    let arrow = split_arrow(&h, "Text Highlight Color");
+    click_at(&mut h, arrow.center());
+    assert_eq!(
+        h.get_by_label("No Color").accesskit_node().toggled(),
+        Some(Toggled::False),
+        "No Color is unchecked when only part of the selection is highlighted"
+    );
+    h.key_press(egui::Key::Escape);
+    steps(&mut h);
+
+    // Mixed selection (two different highlight colours): No Color must stay unchecked.
+    h.state_mut().run("select.text", json!({"text": "fox"})).unwrap();
+    h.state_mut().run("format.highlight", json!({"color": "cyan"})).unwrap();
+    h.state_mut().run("select.text", json!({"text": "brown fox"})).unwrap();
+    steps(&mut h);
+    let arrow = split_arrow(&h, "Text Highlight Color");
+    click_at(&mut h, arrow.center());
+    assert_eq!(
+        h.get_by_label("No Color").accesskit_node().toggled(),
+        Some(Toggled::False),
+        "No Color is unchecked when selection has two highlight colours"
+    );
+}
+
+/// Hovering Automatic in Font Color or No Color in Text Highlight Color on the mini toolbar
+/// previews removing the formatting and clears the preview when the pointer leaves or closes.
+#[test]
+fn automatic_and_no_color_preview_on_hover() {
+    for (button, item_label, swatch_query, setup_cmd, setup_color, preview_cmd, preview_color, swatch_color) in [
+        ("Font Color", "Automatic", "#", "format.color", "FF0000", "format.color", "auto", None),
+        ("Text Highlight Color", "No Color", "Yellow", "format.highlight", "yellow", "format.highlight", "none", Some("yellow")),
+    ] {
+        let mut h = bar_over("brown fox");
+        h.state_mut().run(setup_cmd, json!({"color": setup_color})).unwrap();
+        steps(&mut h);
+        let (doc, sel, rev) = (h.state().session.doc.clone(), h.state().session.sel.clone(), h.state().session.rev());
+
+        let arrow = split_arrow(&h, button);
+        click_at(&mut h, arrow.center());
+        let target = h.get_by_label(item_label).rect().center();
+        hover_at(&mut h, target);
+
+        assert_eq!(
+            h.state().canvas.command_previewed,
+            Some((preview_cmd.to_string(), json!({"color": preview_color}))),
+            "{button} {item_label} hover previews {preview_cmd}({preview_color})"
+        );
+        assert_ne!(crate::canvas::page_doc(h.state()), &doc, "{button} {item_label}: page shows the live preview");
+        assert_eq!((&h.state().session.doc, &h.state().session.sel, h.state().session.rev()), (&doc, &sel, rev));
+
+        // Moving directly from Automatic / No Color to a swatch updates the preview cleanly.
+        let swatch = h.query_all_by_label_contains(swatch_query).next().expect("swatch present");
+        let expected_swatch = swatch_color
+            .map(str::to_string)
+            .unwrap_or_else(|| swatch.accesskit_node().label().unwrap_or_default().trim_start_matches('#').to_string());
+        let swatch_pos = swatch.rect().center();
+        hover_at(&mut h, swatch_pos);
+        assert_eq!(
+            h.state().canvas.command_previewed,
+            Some((preview_cmd.to_string(), json!({"color": expected_swatch}))),
+            "{button} moving to swatch switches preview"
+        );
+
+        // Moving back to Automatic / No Color restores its preview.
+        hover_at(&mut h, target);
+        assert_eq!(
+            h.state().canvas.command_previewed,
+            Some((preview_cmd.to_string(), json!({"color": preview_color}))),
+            "{button} moving back to {item_label} restores preview"
+        );
+
+        hover_at(&mut h, pos2(5.0, 5.0));
+        assert_eq!(h.state().canvas.command_previewed, None, "{button} {item_label}: moving off clears the preview");
+
+        // Closing the menu via Escape while hovering Automatic / No Color also clears the preview.
+        hover_at(&mut h, target);
+        assert_eq!(
+            h.state().canvas.command_previewed,
+            Some((preview_cmd.to_string(), json!({"color": preview_color}))),
+            "{button} {item_label}: hover active before Escape"
+        );
+        h.key_press(egui::Key::Escape);
+        steps(&mut h);
+        assert_eq!(h.state().canvas.command_previewed, None, "{button} {item_label}: Escape clears the preview");
+    }
+}
+
+/// A size typed into the bar's size box applies when Enter is pressed. The box's
+/// text was rebuilt from the selection on every pass, so what was typed was gone by then.
+#[test]
+fn a_size_typed_into_the_bar_size_box_applies_on_enter() {
+    let mut h = bar_over("brown fox");
+    for typed in ["20", "16.5"] {
+        h.state_mut().run("select.text", json!({"text": "brown fox"})).unwrap();
+        steps(&mut h);
+        let selection = h.state().session.sel.clone();
+        let before = format_state(&mut h).get("size").and_then(Value::as_f64);
+        let at = size_box(&h).center();
+        click_at(&mut h, at);
+        press_key(&mut h, egui::Key::A, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
+        h.event(egui::Event::Text(typed.into()));
+        steps(&mut h);
+        assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), before, "typing {typed} alone changes nothing");
+        press_key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), typed.parse::<f64>().ok(), "Enter applies the typed size {typed}");
+        assert_eq!(h.state().session.sel, selection, "the selection stays");
+    }
 }

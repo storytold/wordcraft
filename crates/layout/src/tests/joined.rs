@@ -58,6 +58,7 @@ fn a_joined_first_line_below_the_shared_line_does_not_cut_the_line_above() {
     // "Omega"'s first word does not fit after "Alpha", so its first line goes below; its indent
     // (inside "Alpha"'s text) must not cut "Alpha"'s hit extent.
     let mut d = Document::from_text(&format!("Alpha\n{} tail", "W".repeat(48)));
+    super::in_wrap_test_font(&mut d);
     d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark.hidden = Some(true);
     d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.indent_left = Some(20.0);
     let l = lay(&d);
@@ -87,6 +88,20 @@ fn a_joined_paragraphs_drawings_are_relative_to_the_shared_line() {
     });
     let boxed = boxed.expect("the box's text is laid out");
     assert!(boxed < alpha + 12.0, "the box's text at {boxed} is below the shared line at {alpha}");
+}
+
+#[test]
+fn a_margin_anchored_frame_in_a_cell_joins_after_a_hidden_mark() {
+    let mut d = Document::from_text("Alpha\nOmega");
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark.hidden = Some(true);
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.frame =
+        Some(TextFrame { h_anchor: "page".into(), v_anchor: "margin".into(), ..Default::default() });
+    in_cell(&mut d);
+
+    let l = lay(&d);
+    let alpha = top_of(&l, &Path(vec![0, 0, 0, 0]));
+    let omega = top_of(&l, &Path(vec![0, 0, 0, 1]));
+    assert!((omega - alpha).abs() < 1.0, "framed paragraph should share hidden-mark line: {alpha} vs {omega}");
 }
 
 #[test]

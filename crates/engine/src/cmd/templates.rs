@@ -372,8 +372,12 @@ pub fn copy_styles(doc: &mut Document, src: &Document, ids: &[String]) -> Value 
             d.next = next;
             d.linked = linked;
             d.para.numbering = numbering.filter(|n| n.num != 0 || st.para.numbering.is_some_and(|o| o.num == 0));
+            if d.para.numbering.is_some() {
+                d.numbering_from_base = false;
+            }
         }
     }
+    super::fmt_revisions::recompute_inherited_numbering(Arc::make_mut(&mut doc.styles));
     json!({"added": added, "replaced": replaced, "skipped": skipped})
 }
 
