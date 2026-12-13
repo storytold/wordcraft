@@ -370,6 +370,9 @@ fn resolve_remote_url(src: &str, base: &BaseUrl) -> Option<String> {
     }
     if src.starts_with("//") {
         let scheme = if base.http { "http:" } else { "https:" };
+        if scheme.len() + src.len() > MAX_URL {
+            return None;
+        }
         return Some(format!("{scheme}{src}"));
     }
     // Reject any other explicit scheme (`data:`, `file:`, `javascript:`, ...).
@@ -429,7 +432,7 @@ impl RemoteImages {
     }
 
     /// The picture at `src`. The cache is keyed by the trimmed `src` (the base is fixed for the
-    /// paste), so a repeated reference is answered without resolving it again, even after the
+    /// paste) and by the resolved URL, so a repeated reference is answered without resolving it again, even after the
     /// deadline or the fetch limit; a new reference after either is skipped before resolution.
     fn load(&self, src: &str) -> Option<Arc<Vec<u8>>> {
         let src = src.trim();
@@ -442,9 +445,19 @@ impl RemoteImages {
             return None;
         }
         let url = resolve_remote_url(src, &self.base)?;
+        // Equivalent relative and absolute references share one fetch slot.
+        let by_url = self.cache.borrow().get(&url).cloned();
+        if let Some(cached) = by_url {
+            self.cache.borrow_mut().insert(src.to_string(), cached.clone());
+            let data = cached?;
+            self.charge(data.len())?;
+            return Some(data);
+        }
         self.fetches.set(self.fetches.get() + 1);
         let data = self.fetch(&url).map(Arc::new);
-        self.cache.borrow_mut().insert(src.to_string(), data.clone());
+        let mut cache = self.cache.borrow_mut();
+        cache.insert(url, data.clone());
+        cache.insert(src.to_string(), data.clone());
         data
     }
 
@@ -835,5 +848,22 @@ mod tests {
         assert_eq!(resolve_remote_url("//cdn.example.com/p.png", &huge).as_deref(), Some("http://cdn.example.com/p.png"));
         assert!(resolve_remote_url("https://example.com/p.png", &huge).is_some());
         assert_eq!(resolve_remote_url(&format!("https://example.com/{}", "p".repeat(MAX_URL)), &huge), None);
+
+        // A protocol-relative reference is bounded with its scheme: exactly `MAX_URL` resolves.
+        let https = BaseUrl::parse(None);
+        let fits = format!("//e.com/{}", "p".repeat(MAX_URL - "https://e.com/".len()));
+        assert_eq!(resolve_remote_url(&fits, &https).map(|u| u.len()), Some(MAX_URL));
+        assert_eq!(resolve_remote_url(&format!("{fits}p"), &https), None);
+    }
+
+    #[test]
+    fn equivalent_relative_and_absolute_image_urls_share_one_fetch() {
+        let images = RemoteImages::new(Some("http://example.com/a/post.html"));
+        let pic = Arc::new(vec![1u8, 2, 3]);
+        images.cache.borrow_mut().insert("http://example.com/a/pic.png".into(), Some(pic.clone()));
+        assert_eq!(images.load("pic.png"), Some(pic.clone()));
+        assert_eq!(images.load("/a/pic.png"), Some(pic.clone()));
+        assert_eq!(images.fetches.get(), 0);
+        assert_eq!(images.left.get(), RemoteImages::BUDGET - 6);
     }
 }
