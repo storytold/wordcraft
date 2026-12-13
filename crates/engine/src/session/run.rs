@@ -132,6 +132,10 @@ impl Session {
         let ime_text_join = self.ime_text_join.take();
         let reg = self.registry.clone();
         let Some(spec) = reg.get(id) else { return Err(CmdError::Unknown(id.to_string())) };
+        // A mutating command clears the selected review target before dispatch. Keep the old one
+        // so a refused command (e.g. cleanup rejecting an unknown style) leaves Reject pointed at
+        // the revision the user selected instead of navigating to another one (#10127 review).
+        let review_target_before = self.review_target.clone();
         self.forget_review_target(id, spec.mutates);
         let join = join
             || (equation_join && matches!(id, "equation.type" | "equation.backspace"))
@@ -307,6 +311,7 @@ impl Session {
                 sel_before: &sel_before,
             }),
             Err(e) => {
+                self.review_target = review_target_before;
                 self.ime_edit_outcome = ImeEditOutcome::default();
                 self.pending_ime_application_change = pending_application_change_before;
                 self.autocap = None;

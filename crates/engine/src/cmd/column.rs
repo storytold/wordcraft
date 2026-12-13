@@ -377,8 +377,17 @@ fn per_row(s: &mut Session, run: fn(&mut Session, &Value) -> CmdResult, v: &Valu
         // 4902428239). A table-paragraph selection's corners are the single cell range the
         // inner command mapped, so there the mapped selection is the whole block.
         if let Some(c) = block.as_mut() {
+            // A no-op per-cell command still collapses each row's live selection. Restore the
+            // block's corners from the first and last mapped segments so an unchanged Change Case
+            // over all tables does not look like a one-cell edit (#10127 current-head review).
+            let full_corners = if table_paragraphs {
+                mapped.iter().next().zip(mapped.iter().last())
+                    .map(|((a, _), (_, b))| Selection { anchor: a.clone(), focus: b.clone() })
+            } else { None };
             c.segments = mapped;
-            if table_paragraphs {
+            if let Some(sel) = full_corners {
+                c.sel = sel;
+            } else if table_paragraphs {
                 if let Some(sel) = last_mapped_sel {
                     c.sel = sel;
                 }

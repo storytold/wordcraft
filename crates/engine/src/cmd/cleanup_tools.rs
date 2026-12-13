@@ -69,18 +69,45 @@ fn stories(s: &Session) -> Vec<StoryRef> {
 /// Style ids held in run properties (a content control's `w:sdtPr/w:rPr`, or its inline
 /// `ControlStart`). A style named only there is still used by the saved control.
 fn collect_run_props_style(props: Option<&wordcraft_doc::props::CharProps>, used: &mut BTreeSet<String>) {
-    let Some(props) = props else { return };
-    if let Some(id) = &props.style {
-        used.insert(id.clone());
+    let Some(mut props) = props else { return };
+    // A native document can nest saved revisions (`old.fmtChange.old.style`). Native save writes
+    // every saved style verbatim, so follow the whole chain, not just the first old link
+    // (#10127 current-head review).
+    for _ in 0..64 {
+        if let Some(id) = &props.style {
+            used.insert(id.clone());
+        }
+        let Some(next) = props.fmt_change.as_ref() else { break };
+        props = &next.old;
     }
-    if let Some(Some(id)) = props.fmt_change.as_ref().map(|x| &x.old.style) {
-        used.insert(id.clone());
+}
+
+/// A content control's `w:sdtEndPr/w:rPr/w:rStyle` can name a style that appears nowhere in the
+/// typed run properties. Native save writes that XML verbatim, so cleanup must keep the style it
+/// names (#10127 current-head review).
+fn collect_end_pr_styles(xml: &str, used: &mut BTreeSet<String>) {
+    let mut rest = xml;
+    while let Some(pos) = rest.find("rStyle") {
+        rest = &rest[pos + 6..];
+        let Some(gt) = rest.find('>') else { break };
+        let tag = &rest[..gt];
+        for key in ["w:val=\"", "val=\""] {
+            if let Some(i) = tag.find(key) {
+                let after = &tag[i + key.len()..];
+                if let Some(end) = after.find('\"') {
+                    used.insert(after[..end].to_string());
+                }
+                break;
+            }
+        }
+        rest = &rest[gt + 1..];
     }
 }
 
 fn collect_control_styles(wrap: &wordcraft_doc::control::ControlWrap, used: &mut BTreeSet<String>) {
     for c in &wrap.open {
         collect_run_props_style(c.run_props.as_ref(), used);
+        collect_end_pr_styles(&c.end_pr_xml, used);
     }
 }
 
@@ -94,6 +121,7 @@ fn walk_block(b: &wordcraft_doc::Block, used: &mut BTreeSet<String>, field_names
                     match o {
                         wordcraft_doc::InlineObject::ControlStart { control, .. } => {
                             collect_run_props_style(control.run_props.as_ref(), used);
+                            collect_end_pr_styles(&control.end_pr_xml, used);
                         }
                         // A phonetic guide's ruby text carries its own character style;
                         // deleting it would silently change how the ruby is drawn.
@@ -346,6 +374,15 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
     used.insert("FootnoteReference".to_string());
     used.insert("EndnoteText".to_string());
     used.insert("EndnoteReference".to_string());
+    // Line numbering renders through a character style that no run may name. Layout resolves it
+    // by exact id or display name, so keep the definition layout would actually use, including a
+    // localized one such as `Zeilennummer` (#10127 current-head review).
+    if let Some(id) = s.doc.styles.styles.iter()
+        .find(|st| st.id == "LineNumber" || st.name == "Line Number")
+        .map(|st| st.id.clone())
+    {
+        used.insert(id);
+    }
     // Copy Formatting and the active format painter hold a paragraph/character style that no
     // paragraph may use any more: applying the buffer later would name a deleted definition.
     collect_run_props_style(s.copied_format.as_ref().map(|(c, _)| c), &mut used);
@@ -1924,6 +1961,62 @@ mod tests {
         s.run("format.bold", &json!({"value": true})).unwrap();
         let p = s.doc.para(StoryRef::Body, &cell).unwrap();
         assert!(p.runs.iter().all(|r| r.props.bold == Some(true)), "Bold covers every converted character: {:?}", p.runs);
+    }
+
+    #[test]
+    fn nested_character_revision_style_is_kept() {
+        // A native document can nest saved revisions; native save writes every old style id, so
+        // the whole chain must be collected (#10127 current-head review).
+        let mut s = session();
+        {
+            let styles = Arc::make_mut(&mut s.doc.styles);
+            styles.styles.push(style("DeepFace", "Deep Face", StyleKind::Character));
+            let mut inner = CharProps::default();
+            inner.style = Some("DeepFace".into());
+            let mut outer = CharProps::default();
+            outer.fmt_change = PropChange::boxed(1, inner);
+            styles.default_chr.fmt_change = PropChange::boxed(2, outer);
+        }
+        let used = collect_used_styles(&s);
+        assert!(used.contains("DeepFace"), "nested saved style must survive cleanup: {used:?}");
+    }
+
+    #[test]
+    fn control_end_property_style_is_collected() {
+        let mut used = std::collections::BTreeSet::new();
+        collect_end_pr_styles(
+            "<w:sdtEndPr><w:rPr><w:rStyle w:val=\"EndFace\"/></w:rPr></w:sdtEndPr>",
+            &mut used,
+        );
+        assert!(used.contains("EndFace"), "stored end-property style must be kept: {used:?}");
+    }
+
+    #[test]
+    fn localized_line_number_style_is_kept() {
+        // Layout resolves the line-number style by id or display name. A localized definition with
+        // no run naming it must still survive cleanup (#10127 current-head review).
+        let mut s = session();
+        Arc::make_mut(&mut s.doc.styles).styles
+            .push(style("Zeilennummer", "Line Number", StyleKind::Character));
+        let used = collect_used_styles(&s);
+        assert!(used.contains("Zeilennummer"), "the resolved line-number definition must stay: {used:?}");
+    }
+
+    #[test]
+    fn change_case_noop_keeps_both_table_corners() {
+        let mut s = session();
+        let mut table = Table::new(1, 2, 100.0);
+        table.rows[0].cells[0] = wordcraft_doc::Cell::with_text("a");
+        table.rows[0].cells[1] = wordcraft_doc::Cell::with_text("b");
+        s.doc.body = vec![Arc::new(Block::Table(table))];
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        let before = s.sel.clone();
+        s.run("format.changeCase", &json!({"mode": "lower"})).unwrap();
+        let (a, b) = s.sel.ordered();
+        let (ba, bb) = before.ordered();
+        assert_ne!(ba.path, bb.path, "the fixture must span two cells: {before:?}");
+        assert_eq!(a.path, ba.path, "anchor must stay in the first cell");
+        assert_eq!(b.path, bb.path, "focus must stay in the last cell: {b:?}");
     }
 
     #[test]
