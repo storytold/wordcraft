@@ -234,7 +234,16 @@ impl MathSource {
 impl ThumbSource<u64> for MathSource {
     fn revision(&self, key: &u64, request: &ThumbRequest) -> Revision {
         // The key names the equation; the rest is what draws it differently.
-        Revision::of(&(*key, self.display, self.pt.to_bits(), self.aspect, self.ink.to_array(), request.side, request.pixels_per_point.to_bits()))
+        Revision::of(&(
+            *key,
+            self.display,
+            self.pt.to_bits(),
+            self.aspect,
+            self.ink.to_array(),
+            self.fit,
+            request.side,
+            request.pixels_per_point.to_bits(),
+        ))
     }
 
     fn render(&self, _key: &u64, request: &ThumbRequest) -> ThumbRender {
@@ -288,19 +297,48 @@ pub(crate) fn math_picture<'a>(label: impl Into<Label>, key: u64, thumbnails: &'
 /// [`math_image`], redrawn smaller while the ink reaches within a margin of the picture's edge, so a glyph
 /// wider than the tile in this platform's font is shrunk to fit and narrow ones keep `pt`. Measured, not assumed.
 fn math_image_fitted(nodes: &wordcraft_doc::math::Arg, display: bool, pt: f32, w: f32, h: f32, ppp: f32) -> Option<ColorImage> {
+    const MIN_FIT_PT: f32 = 3.0;
     let mut pt = pt;
     let mut img = math_image(nodes, display, pt, w, h, ppp)?;
-    for _ in 0..4 {
+    for _ in 0..24 {
         let [iw, ih] = img.size;
-        let margin = (iw / 16).max(2);
-        let cols: Vec<usize> = (0..iw).filter(|x| (0..ih).any(|y| img.pixels[y * iw + x].a() > 64)).collect();
-        let (Some(lo), Some(hi)) = (cols.first().copied(), cols.last().copied()) else { break };
-        if lo >= margin && hi + margin < iw {
+        let mx = (iw / 16).max(2);
+        let my = (ih / 16).max(2);
+        let (mut x_lo, mut x_hi) = (iw, 0usize);
+        let (mut y_lo, mut y_hi) = (ih, 0usize);
+        for y in 0..ih {
+            for x in 0..iw {
+                if img.pixels[y * iw + x].a() > 64 {
+                    x_lo = x_lo.min(x);
+                    x_hi = x_hi.max(x);
+                    y_lo = y_lo.min(y);
+                    y_hi = y_hi.max(y);
+                }
+            }
+        }
+        if x_lo > x_hi || y_lo > y_hi {
+            break;
+        }
+        let fit_x = x_lo >= mx && x_hi + mx < iw;
+        let fit_y = y_lo >= my && y_hi + my < ih;
+        if (fit_x && fit_y) || pt <= MIN_FIT_PT {
             break;
         }
         // Clipped ink under-measures, so always step down by at least a tenth.
-        let room = iw.saturating_sub(2 * margin) as f32 / (hi - lo + 1) as f32;
-        pt *= room.min(0.9);
+        let mut scale = 0.9f32;
+        if !fit_x {
+            let room_x = iw.saturating_sub(2 * mx) as f32 / (x_hi - x_lo + 1) as f32;
+            scale = scale.min(room_x);
+        }
+        if !fit_y {
+            let room_y = ih.saturating_sub(2 * my) as f32 / (y_hi - y_lo + 1) as f32;
+            scale = scale.min(room_y);
+        }
+        let next = (pt * scale).max(MIN_FIT_PT);
+        if (next - pt).abs() < 0.01 {
+            break;
+        }
+        pt = next;
         img = math_image(nodes, display, pt, w, h, ppp)?;
     }
     Some(img)
