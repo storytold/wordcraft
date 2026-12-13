@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::xml::{AttrValue, XmlReader};
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::name::{Namespace, NamespaceError, NamespaceResolver, QName, ResolveResult};
+use quick_xml::name::{Namespace, NamespaceError, NamespaceResolver, PrefixDeclaration, QName, ResolveResult};
 
 use crate::observed::{CompleteSet, Completeness, Observed};
 use crate::{Acc, NS_DS, NS_M, NS_MC, NS_R, NS_W, NS_W14, NS_W15, NS_W16CID, NS_WP};
@@ -718,6 +718,290 @@ fn is_alternate_content(id: &ElemId) -> bool {
     id.ns == Some(NS_MC.as_bytes()) && id.local == "AlternateContent"
 }
 
+/// Result of incrementally comparing an attribute value against `NS_MC`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum McMatch {
+    /// Bytes matched `NS_MC` so far; continue checking remaining input.
+    Continue,
+    /// Normalized bytes provably diverged from `NS_MC` (or exceeded its length).
+    Foreign,
+    /// Expansion encountered an undeclared/unmodelled entity, nested `&` char ref, depth/work cap, or syntax error.
+    Uncertain,
+}
+
+/// Decode an XML 1.0 numeric character reference body (`&#...;` with `&#` stripped) for bounded
+/// `NS_MC` binding classification.
+fn decode_mc_char_ref(num: &str) -> Option<char> {
+    let (digits, radix) = match num.strip_prefix('x') {
+        Some(hex) => (hex, 16),
+        None => (num, 10),
+    };
+    if digits.starts_with(['+', '-']) {
+        return None;
+    }
+    let code = u32::from_str_radix(digits, radix).ok()?;
+    char::from_u32(code).filter(|&ch| craft_xml::is_xml_char(ch))
+}
+
+/// Incrementally match an XML 1.0 attribute value fragment against `NS_MC` starting at `matched`,
+/// expanding predefined XML entities, numeric character references, and declared internal general
+/// entities (from `decls`) within fixed recursion and work bounds.
+fn match_mc_slice(raw: &str, decls: &BTreeMap<String, String>, depth: usize, matched: &mut usize, work: &mut usize) -> McMatch {
+    observation_contract! {
+        rules: "COMMENTEX-LINK";
+        collections: "type.BTreeMap*1";
+        scope: "one namespace-declaration attribute value and the internal general entity declarations of a single part";
+        loss: "undeclared or unmodelled entity reference; entity nesting depth (>8) or work bound (>512 bytes); malformed reference or UTF-8";
+        fallback: "return Uncertain so the caller conservatively treats the binding as potentially MC; return Foreign only when normalized bytes provably diverge from NS_MC";
+        package_loss: "independent";
+    }
+
+    const MAX_DEPTH: usize = 8;
+    const MAX_WORK: usize = 512;
+    if depth > MAX_DEPTH {
+        return McMatch::Uncertain;
+    }
+    let mc = NS_MC.as_bytes();
+    let feed = |bytes: &[u8], matched: &mut usize| -> bool {
+        for &b in bytes {
+            if mc.get(*matched) != Some(&b) {
+                return false;
+            }
+            *matched += 1;
+        }
+        true
+    };
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        *work = work.saturating_add(1);
+        if *work > MAX_WORK {
+            return McMatch::Uncertain;
+        }
+        match b {
+            b'<' => return McMatch::Uncertain,
+            b'\t' | b'\n' => {
+                if !feed(b" ", matched) {
+                    return McMatch::Foreign;
+                }
+                i += 1;
+            }
+            b'\r' => {
+                if !feed(b" ", matched) {
+                    return McMatch::Foreign;
+                }
+                i += if bytes.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+            }
+            b'&' => {
+                let Some(after) = raw.get(i + 1..) else {
+                    return McMatch::Uncertain;
+                };
+                let Some(rel_semi) = after.find(';') else {
+                    return McMatch::Uncertain;
+                };
+                let Some(pat) = after.get(..rel_semi) else {
+                    return McMatch::Uncertain;
+                };
+                if let Some(num) = pat.strip_prefix('#') {
+                    let Some(ch) = decode_mc_char_ref(num) else {
+                        return McMatch::Uncertain;
+                    };
+                    if depth > 0 && ch == '&' {
+                        return McMatch::Uncertain;
+                    }
+                    let mut utf8 = [0u8; 4];
+                    if !feed(ch.encode_utf8(&mut utf8).as_bytes(), matched) {
+                        return McMatch::Foreign;
+                    }
+                } else {
+                    let predefined = match pat {
+                        "lt" => Some(b'<'),
+                        "gt" => Some(b'>'),
+                        "amp" => Some(b'&'),
+                        "apos" => Some(b'\''),
+                        "quot" => Some(b'"'),
+                        _ => None,
+                    };
+                    if let Some(lit) = predefined {
+                        if !feed(&[lit], matched) {
+                            return McMatch::Foreign;
+                        }
+                    } else {
+                        if !craft_xml::is_name(pat) {
+                            return McMatch::Uncertain;
+                        }
+                        let Some(replacement) = decls.get(pat) else {
+                            return McMatch::Uncertain;
+                        };
+                        match match_mc_slice(replacement, decls, depth + 1, matched, work) {
+                            McMatch::Continue => {}
+                            other => return other,
+                        }
+                    }
+                }
+                i += 1 + rel_semi + 1;
+            }
+            _ => {
+                if !feed(&[b], matched) {
+                    return McMatch::Foreign;
+                }
+                i += 1;
+            }
+        }
+    }
+    McMatch::Continue
+}
+
+/// Whether a raw `xmlns` / `xmlns:*` attribute value that could not be bound operatively could
+/// still expand to `NS_MC`. Returns `false` only when the value is provably foreign (its literal
+/// prefix or bounded internal-entity expansion diverges from `NS_MC`, or finishes shorter than
+/// `NS_MC`).
+fn binding_could_be_mc(raw: &[u8], decls: &BTreeMap<String, String>) -> bool {
+    observation_contract! {
+        rules: "COMMENTEX-LINK";
+        collections: "type.BTreeMap*1";
+        scope: "one namespace-declaration attribute value and the internal general entity declarations of a single part";
+        loss: "undeclared or unmodelled entity reference; entity nesting depth (>8) or work bound (>512 bytes); malformed reference or UTF-8";
+        fallback: "return true (conservatively potentially MC) on uncertainty; return false only when normalized bytes provably diverge from NS_MC or finish shorter than NS_MC";
+        package_loss: "independent";
+    }
+
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return true;
+    };
+    let mut matched = 0usize;
+    let mut work = 0usize;
+    match match_mc_slice(text, decls, 0, &mut matched, &mut work) {
+        McMatch::Foreign => false,
+        McMatch::Uncertain => true,
+        McMatch::Continue => matched == NS_MC.len(),
+    }
+}
+
+/// Classification of one declared namespace binding recorded in [`McNsScope`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NsEntryKind {
+    /// Operative binding or empty reset (never unresolved).
+    ResolvedOrReset,
+    /// Declared with an unreadable value that provably cannot equal `NS_MC`.
+    UnresolvedForeign,
+    /// Declared with an unreadable, duplicate, or malformed value that could equal `NS_MC`.
+    UnresolvedMcPossible,
+}
+
+/// Tracks declared namespace bindings that may resolve to `NS_MC` when an element's namespace is
+/// unresolved (`id.unknown.is_some()`), distinguishing declared MC-possible bindings from both
+/// provably foreign bindings (P3) and undeclared or reset prefixes (P4).
+#[derive(Default)]
+struct McNsScope {
+    depth: usize,
+    /// `(depth, prefix, kind)` where `""` denotes the default namespace (`xmlns`).
+    entries: Vec<(usize, String, NsEntryKind)>,
+}
+
+impl McNsScope {
+    fn push<'a>(&mut self, attrs: impl Iterator<Item = Attribute<'a>>, decls: &BTreeMap<String, String>) {
+        observation_contract! {
+            rules: "COMMENTEX-LINK";
+            collections: "field.entries*5,type.BTreeMap*1,type.HashSet*2";
+            scope: "namespace declarations on one open element and the part's internal general entity declarations";
+            loss: "source unavailable or malformed; XML event/depth budget; undeclared or unmodelled entity; expansion bound";
+            fallback: "mark duplicate, malformed, or uncertain namespace declarations as potentially MC; mark provably foreign or empty-reset bindings as non-MC; leave undeclared prefixes absent";
+            package_loss: "independent";
+        }
+
+        self.depth += 1;
+        let mut seen: Option<HashSet<&'a [u8]>> = None;
+        for a in attrs {
+            let Some(binding) = a.key.as_namespace_binding() else {
+                continue;
+            };
+            let key_bytes = a.key.into_inner();
+            let duplicate = !seen.get_or_insert_with(HashSet::new).insert(key_bytes);
+            let prefix = match binding {
+                PrefixDeclaration::Default => String::new(),
+                PrefixDeclaration::Named(p) => lossy(p),
+            };
+            if duplicate {
+                self.entries.push((self.depth, prefix, NsEntryKind::UnresolvedMcPossible));
+                continue;
+            }
+            match crate::xml::attr_value(&a) {
+                Some(val) if val.is_operative() => {
+                    if !self.entries.is_empty() {
+                        self.entries.push((self.depth, prefix, NsEntryKind::ResolvedOrReset));
+                    }
+                }
+                Some(_) => {
+                    let kind = if binding_could_be_mc(&a.value, decls) { NsEntryKind::UnresolvedMcPossible } else { NsEntryKind::UnresolvedForeign };
+                    self.entries.push((self.depth, prefix, kind));
+                }
+                None => {
+                    self.entries.push((self.depth, prefix, NsEntryKind::UnresolvedMcPossible));
+                }
+            }
+        }
+    }
+
+    fn pop(&mut self) {
+        observation_contract! {
+            rules: "COMMENTEX-LINK";
+            collections: "field.entries*2";
+            scope: "namespace declarations exiting one element scope";
+            loss: "XML event/depth budget";
+            fallback: "pop all entries belonging to the closing element depth";
+            package_loss: "independent";
+        }
+
+        while self.entries.last().is_some_and(|(d, _, _)| *d == self.depth) {
+            self.entries.pop();
+        }
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn is_alternate_content(&self, id: &ElemId) -> bool {
+        observation_contract! {
+            rules: "COMMENTEX-LINK";
+            collections: "field.entries*1";
+            scope: "one open element identity against in-scope namespace declarations";
+            loss: "undeclared or unmodelled entity; expansion bound";
+            fallback: "treat resolved NS_MC and declared MC-possible bindings as AlternateContent; treat provably foreign bindings, resets, and undeclared prefixes as ordinary elements";
+            package_loss: "independent";
+        }
+
+        if id.local != "AlternateContent" {
+            return false;
+        }
+        if id.ns == Some(NS_MC.as_bytes()) {
+            return true;
+        }
+        let Some(pfx) = id.unknown.as_deref() else {
+            return false;
+        };
+        self.entries.iter().rev().find(|(_, p, _)| p == pfx).is_some_and(|(_, _, kind)| *kind == NsEntryKind::UnresolvedMcPossible)
+    }
+
+    fn is_declared_unresolved(&self, id: &ElemId) -> bool {
+        observation_contract! {
+            rules: "COMMENTEX-LINK";
+            collections: "field.entries*1";
+            scope: "one open element identity against in-scope namespace declarations";
+            loss: "undeclared or unmodelled entity; expansion bound";
+            fallback: "return true only when the nearest declaration of an unknown prefix (or default namespace) is unresolved, excluding undeclared and empty-reset prefixes";
+            package_loss: "independent";
+        }
+
+        let Some(pfx) = id.unknown.as_deref() else {
+            return false;
+        };
+        self.entries
+            .iter()
+            .rev()
+            .find(|(_, p, _)| p == pfx)
+            .is_some_and(|(_, _, kind)| matches!(kind, NsEntryKind::UnresolvedForeign | NsEntryKind::UnresolvedMcPossible))
+    }
+}
+
 /// The last observed direct block child of a table cell.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TcEnd {
@@ -783,6 +1067,9 @@ struct Frame {
     is_wrapper: bool,
     /// This frame is an `mc:AlternateContent` element.
     alt: bool,
+    /// This frame is a comment-definition-suppressing `AlternateContent` (resolved `NS_MC` or
+    /// declared MC-possible binding, matching `parse_comments_extended` / `parse_comments_ids`).
+    comment_alt: bool,
     /// For an `mc:Choice` / `mc:Fallback` frame that assigned the
     /// enclosing block's current branch: the `(branch, in_selected_branch, in_pending_fallback)`
     /// tuple to restore when this frame closes.
@@ -864,6 +1151,12 @@ struct State {
     alt_branch_seq: u32,
     /// Nonzero while inside an `mc:AlternateContent` subtree.
     alt_depth: usize,
+    /// In-scope namespace declarations tracked for the bounded `AlternateContent` decision used
+    /// by `skipped_alt_comment_ex` and `skipped_alt_comment_ids`.
+    mc_scope: McNsScope,
+    /// Nonzero while inside an `AlternateContent` subtree whose namespace is `NS_MC` or declared
+    /// MC-possible (matching `parse_comments_extended` / `parse_comments_ids`).
+    comment_alt_depth: usize,
     /// One coverage note per part that contains `mc:AlternateContent`.
     alt_noted: bool,
     /// A suppressed `AlternateContent` subtree contained a possible `w15:commentEx` or unexamined content entity.
@@ -1268,11 +1561,14 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 };
                 let was_suppressed = state.alt_depth > 0;
+                let was_comment_alt = state.comment_alt_depth > 0;
                 let decls = declarations(&attrs);
                 state.declared.push(decls);
+                state.mc_scope.push(attrs.iter().cloned(), &entity_decls);
                 note_unresolved_element(&mut state, &mut id, &[]);
                 record_root_profile(&mut state, is_root, &id);
                 let is_alt = enter_alt(&mut state, &id, part, acc);
+                let is_comment_alt = enter_comment_alt(&mut state, &id);
                 let branch_prev = assign_alt_branch(&mut state, &id, &attrs, reader.resolver(), &[]);
                 push_unknown_prefix(&mut out, &state.declared, &[], id.unknown.as_deref());
                 check_prefixes(&state.declared, &attrs, reader.resolver(), (&[], complete_entities.as_ref().map(|_| &entity_decls)), &mut out);
@@ -1294,10 +1590,11 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                         &mut out.content_part_exemptions_capped,
                     );
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
-                    note_suppressed_comment_def(&mut state, &id);
+                    note_suppressed_comment_def(&mut state, was_comment_alt, &id);
                 }
                 let frame = Frame {
                     alt: is_alt,
+                    comment_alt: is_comment_alt,
                     suppressed: was_suppressed,
                     alt_branch_prev: branch_prev,
                     in_custom_geometry: in_custom_geometry(&state, &id),
@@ -1327,7 +1624,9 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 };
                 let was_suppressed = state.alt_depth > 0;
+                let was_comment_alt = state.comment_alt_depth > 0;
                 let decls = declarations(&attrs);
+                state.mc_scope.push(attrs.iter().cloned(), &entity_decls);
                 note_unresolved_element(&mut state, &mut id, &decls);
                 record_root_profile(&mut state, is_root, &id);
                 let is_alt = enter_alt(&mut state, &id, part, acc);
@@ -1351,20 +1650,25 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                         &mut out.content_part_exemptions_capped,
                     );
                     check_para_ids(&mut state, &id, &attrs, reader.resolver(), role, part, acc);
-                    note_suppressed_comment_def(&mut state, &id);
+                    note_suppressed_comment_def(&mut state, was_comment_alt, &id);
                 }
                 if is_alt {
                     exit_alt(&mut state, part, &mut out, acc);
                 }
+                state.mc_scope.pop();
                 // An empty branch element opens and closes at once:
                 // restore the block's previous branch value.
                 restore_branch(&mut state, branch_prev);
             }
             Ok(Event::End(_)) => {
                 state.declared.pop();
+                state.mc_scope.pop();
                 if let Some(f) = state.frames.pop() {
                     if f.alt {
                         exit_alt(&mut state, part, &mut out, acc);
+                    }
+                    if f.comment_alt {
+                        state.comment_alt_depth = state.comment_alt_depth.saturating_sub(1);
                     }
                     // A closing branch element restores the block's
                     // previous branch value (branch membership is
@@ -1506,9 +1810,22 @@ fn invalidate_scan_facts(
     }
 }
 
-/// Record whether an element inside a suppressed `mc:AlternateContent` subtree could be a
+/// Track whether an open element enters a comment-definition-suppressing `AlternateContent`
+/// subtree (resolved `NS_MC` or declared MC-possible binding, matching the comment aux parsers).
+fn enter_comment_alt(state: &mut State, id: &ElemId) -> bool {
+    let is_comment_alt = state.mc_scope.is_alternate_content(id);
+    if is_comment_alt {
+        state.comment_alt_depth += 1;
+    }
+    is_comment_alt
+}
+
+/// Record whether an element inside a comment-suppressing `AlternateContent` subtree could be a
 /// watched comment-extension definition (`w15:commentEx` or `w16cid:commentId`).
-fn note_suppressed_comment_def(state: &mut State, id: &ElemId) {
+fn note_suppressed_comment_def(state: &mut State, in_comment_alt: bool, id: &ElemId) {
+    if !in_comment_alt {
+        return;
+    }
     state.skipped_alt_comment_ex |= id.local == "commentEx" && (id.local_w(NS_W15) || id.unresolved);
     state.skipped_alt_comment_ids |= id.local == "commentId" && (id.local_w(NS_W16CID) || id.unresolved);
 }
@@ -1566,7 +1883,7 @@ fn handle_general_ref_event(
                 entity_refs.unresolved_subset = true;
             }
             entity_refs.unresolved_subset_content = true;
-            if state.alt_depth > 0 {
+            if state.comment_alt_depth > 0 {
                 state.skipped_alt_comment_ex = true;
                 state.skipped_alt_comment_ids = true;
             }
@@ -1582,7 +1899,7 @@ fn handle_general_ref_event(
                 entity_refs.unchecked_replacement = true;
             }
             entity_refs.unchecked_replacement_content = true;
-            if state.alt_depth > 0 {
+            if state.comment_alt_depth > 0 {
                 state.skipped_alt_comment_ex = true;
                 state.skipped_alt_comment_ids = true;
             }
@@ -1917,6 +2234,7 @@ fn frame_for(id: &ElemId) -> Frame {
         is_del: w && local == "del",
         is_wrapper: w && matches!(local, "ins" | "del" | "moveFrom" | "moveTo"),
         alt: false,
+        comment_alt: false,
         alt_branch_prev: None,
         suppressed: false,
     }
@@ -5396,24 +5714,45 @@ fn aux_open<'a>(
     e: &'a BytesStart<'_>,
     empty: bool,
 ) -> Option<AuxOpen<'a>> {
-    aux_open_with(guard, alt, false, res, e, empty)
+    aux_open_with(guard, alt, None, res, e, empty)
 }
 
-/// Shared implementation for [`aux_open`]; only the comment parsers pass `suppress_unresolved_alt = true`
-/// so bystander parsers keep suppressing resolved `NS_MC` wrappers only.
+/// Shared implementation for [`aux_open`]; when `mc` is `Some((scope, decls))`, uses the bounded
+/// MC-binding decision (resolved `NS_MC` or declared MC-possible unresolved binding, excluding
+/// provably foreign wrappers and undeclared prefixes) instead of resolved `NS_MC` only.
 fn aux_open_with<'a>(
     guard: &mut ParseGuard,
     alt: &mut AltSuppress,
-    suppress_unresolved_alt: bool,
+    mut mc: Option<(&mut McNsScope, &BTreeMap<String, String>)>,
     res: &'a NamespaceResolver,
     e: &'a BytesStart<'_>,
     empty: bool,
 ) -> Option<AuxOpen<'a>> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.BTreeMap*1";
+        scope: "one open element in an auxiliary parser, with optional bounded MC-namespace scope";
+        loss: "source unavailable or malformed; XML event/depth budget; unresolved namespace or unreadable attribute; undeclared/unmodelled entity or expansion bound";
+        fallback: "stop on depth limit, skip on AlternateContent suppression, and propagate unresolved identity or attribute taint to ParseGuard";
+        package_loss: "independent";
+    }
+
     if !empty && !guard.enter() {
         return Some(AuxOpen::Stop);
     }
-    let id = resolve_elem(res, e.name());
-    let is_alt = is_alternate_content(&id) || (suppress_unresolved_alt && id.local == "AlternateContent" && id.unknown.is_some());
+    let mut id = resolve_elem(res, e.name());
+    let is_alt = match mc.as_mut() {
+        Some((scope, decls)) => {
+            scope.push(e.attributes().with_checks(false).flatten(), decls);
+            id.unresolved = scope.is_declared_unresolved(&id);
+            let res = scope.is_alternate_content(&id);
+            if empty {
+                scope.pop();
+            }
+            res
+        }
+        None => is_alternate_content(&id),
+    };
     if alt.open(is_alt, empty) {
         return Some(AuxOpen::Skip(id));
     }
@@ -6126,6 +6465,9 @@ struct AuxEntities {
     /// subset is parsed. Any entity absent from this map (unresolvable subset or undeclared) is
     /// treated as unexamined.
     status: HashMap<String, EntityValueStatus>,
+    /// Retained first internal general entity declarations from the DOCTYPE subset, used by
+    /// bounded `AlternateContent` namespace classification.
+    decls: BTreeMap<String, String>,
 }
 
 impl AuxEntities {
@@ -6133,7 +6475,7 @@ impl AuxEntities {
     fn on_doctype(&mut self, raw: &[u8], cap: usize) {
         observation_contract! {
             rules: "-";
-            collections: "field.status*3,parser.parse_doctype_entities*1";
+            collections: "field.decls*1,field.status*3,parser.parse_doctype_entities*1";
             scope: "source-local bounded extraction; no implicit document owner";
             loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
             fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -6143,10 +6485,11 @@ impl AuxEntities {
         let (_declared, decl_texts) = parse_doctype_entities(raw, cap);
         self.status.clear();
         self.status.reserve(decl_texts.len());
-        for (name, val) in decl_texts {
+        for (name, val) in &decl_texts {
             let kind = if val.find(['<', '&']).is_some() { EntityValueStatus::Unchecked } else { EntityValueStatus::Plain };
-            self.status.insert(name, kind);
+            self.status.insert(name.clone(), kind);
         }
+        self.decls = decl_texts;
     }
 
     /// Whether a general reference in element content is unexamined (markup/nested-reference
@@ -6179,7 +6522,7 @@ impl AuxEntities {
 pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseGuard) -> Option<CommentEx> {
     observation_contract! {
         rules: "COMMENTEX-LINK";
-        collections: "parser.parse_comments_extended*1,type.Vec*1";
+        collections: "field.decls*2,parser.parse_comments_extended*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unresolved namespace or unreadable paraId key attribute; unreadable paraIdParent reference attribute; skipped mc:AlternateContent subtree with possible commentEx or unexamined entity; unexamined entity replacement text; unresolvable DOCTYPE subset";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set; unreadable paraIdParent withholds only that parent-reference edge while keeping the commentEx definition set usable";
@@ -6190,6 +6533,7 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
     let mut buf = Vec::new();
     let mut out = CommentEx::default();
     let mut alt = AltSuppress::new();
+    let mut mc_scope = McNsScope::default();
     let mut entities = AuxEntities::default();
     loop {
         if !guard.tick() {
@@ -6198,11 +6542,11 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
         match reader.read_event_into(&mut buf) {
             Err(_) => return None,
             Ok(Event::Eof) => break,
-            Ok(Event::Start(e)) => match aux_open_with(guard, &mut alt, true, reader.resolver(), &e, false) {
+            Ok(Event::Start(e)) => match aux_open_with(guard, &mut alt, Some((&mut mc_scope, &entities.decls)), reader.resolver(), &e, false) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Skip(id)) => {
-                    if id.local == "commentEx" && (id.local_w(NS_W15) || id.unknown.is_some()) {
+                    if id.local == "commentEx" && (id.local_w(NS_W15) || id.unresolved) {
                         guard.skipped_alt = true;
                     }
                 }
@@ -6210,11 +6554,11 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
                     push_comment_ex(&mut out, &id, &attrs, reader.resolver(), cap);
                 }
             },
-            Ok(Event::Empty(e)) => match aux_open_with(guard, &mut alt, true, reader.resolver(), &e, true) {
+            Ok(Event::Empty(e)) => match aux_open_with(guard, &mut alt, Some((&mut mc_scope, &entities.decls)), reader.resolver(), &e, true) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Skip(id)) => {
-                    if id.local == "commentEx" && (id.local_w(NS_W15) || id.unknown.is_some()) {
+                    if id.local == "commentEx" && (id.local_w(NS_W15) || id.unresolved) {
                         guard.skipped_alt = true;
                     }
                 }
@@ -6224,6 +6568,7 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
             },
             Ok(Event::End(e)) => {
                 alt.close(e.name().local_name().as_ref());
+                mc_scope.pop();
                 guard.leave();
             }
             Ok(Event::DocType(e)) => entities.on_doctype(e.as_ref(), cap),
@@ -6279,7 +6624,7 @@ fn push_comment_ex(out: &mut CommentEx, id: &ElemId, attrs: &[Attribute], res: &
 pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard) -> Option<(Vec<HexId>, bool)> {
     observation_contract! {
         rules: "COMMENTEX-LINK";
-        collections: "parser.parse_comments_ids*1,type.Vec*3";
+        collections: "field.decls*2,parser.parse_comments_ids*1,type.Vec*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unresolved namespace or unreadable key attribute; skipped mc:AlternateContent subtree with possible commentId or unexamined entity; unexamined entity replacement text; unresolvable DOCTYPE subset";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -6291,6 +6636,7 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
     let mut out = Vec::new();
     let mut capped = false;
     let mut alt = AltSuppress::new();
+    let mut mc_scope = McNsScope::default();
     let mut entities = AuxEntities::default();
     loop {
         if !guard.tick() {
@@ -6299,11 +6645,11 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
         match reader.read_event_into(&mut buf) {
             Err(_) => return None,
             Ok(Event::Eof) => break,
-            Ok(Event::Start(e)) => match aux_open_with(guard, &mut alt, true, reader.resolver(), &e, false) {
+            Ok(Event::Start(e)) => match aux_open_with(guard, &mut alt, Some((&mut mc_scope, &entities.decls)), reader.resolver(), &e, false) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Skip(id)) => {
-                    if id.local == "commentId" && (id.local_w(NS_W16CID) || id.unknown.is_some()) {
+                    if id.local == "commentId" && (id.local_w(NS_W16CID) || id.unresolved) {
                         guard.skipped_alt = true;
                     }
                 }
@@ -6311,11 +6657,11 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
                     push_comment_id(&mut out, &mut capped, &mut guard.unresolved, &id, &attrs, reader.resolver(), cap);
                 }
             },
-            Ok(Event::Empty(e)) => match aux_open_with(guard, &mut alt, true, reader.resolver(), &e, true) {
+            Ok(Event::Empty(e)) => match aux_open_with(guard, &mut alt, Some((&mut mc_scope, &entities.decls)), reader.resolver(), &e, true) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Skip(id)) => {
-                    if id.local == "commentId" && (id.local_w(NS_W16CID) || id.unknown.is_some()) {
+                    if id.local == "commentId" && (id.local_w(NS_W16CID) || id.unresolved) {
                         guard.skipped_alt = true;
                     }
                 }
@@ -6325,6 +6671,7 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
             },
             Ok(Event::End(e)) => {
                 alt.close(e.name().local_name().as_ref());
+                mc_scope.pop();
                 guard.leave();
             }
             Ok(Event::DocType(e)) => entities.on_doctype(e.as_ref(), cap),

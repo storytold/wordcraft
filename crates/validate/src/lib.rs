@@ -12885,4 +12885,122 @@ mod entity_spelling_8183_tests {
             assert_eq!(rep.verdict, Verdict::Pass, "settings ({label}): {rep:?}");
         }
     }
+
+    #[test]
+    fn r5_p3_provably_foreign_entity_wrapper_preserves_comment_links() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+
+        // Direction 1 (Ex): provably foreign wrappers must retain all 3 COMMENTEX-LINK warnings
+        // (matching the literal urn:vendor control), and plain-entity cases stay Pass.
+        let ex_cases: &[(&str, &str, &str, Verdict)] = &[
+            ("literal", r#"<!ENTITY a "urn:vendor"><!ENTITY n "&a;">"#, r#"<v:AlternateContent xmlns:v="urn:vendor">"#, Verdict::Pass),
+            ("single-entity-full", r#"<!ENTITY a "urn:vendor"><!ENTITY n "&a;">"#, r#"<v:AlternateContent xmlns:v="&a;">"#, Verdict::Pass),
+            ("prefixed-entity", r#"<!ENTITY a "xyz">"#, r#"<v:AlternateContent xmlns:v="urn:vendor:&a;">"#, Verdict::Pass),
+            ("default-ns-entity", r#"<!ENTITY a "urn:vendor">"#, r#"<AlternateContent xmlns="&a;">"#, Verdict::Pass),
+            ("nested-entity-full", r#"<!ENTITY a "urn:vendor"><!ENTITY n "&a;">"#, r#"<v:AlternateContent xmlns:v="&n;">"#, Verdict::Incomplete),
+        ];
+        for &(label, entities_dtd, open_tag, expected_verdict) in ex_cases {
+            let close_tag = if open_tag.starts_with("<v:") { "</v:AlternateContent>" } else { "</AlternateContent>" };
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [{entities_dtd}<!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}">{open_tag}<e:commentEx e:paraId="00000003"></e:commentEx>{close_tag}</e:commentsEx>"#
+            );
+            let bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let rep = doc_check(&bytes);
+            let links: Vec<_> = rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(links.len(), 3, "Ex provably foreign wrapper ({label}) must retain all 3 warnings: {rep:?}");
+            assert_eq!(rep.verdict, expected_verdict, "Ex provably foreign wrapper ({label}) verdict: {rep:?}");
+            let full = validate_bytes(&bytes);
+            let full_links: Vec<_> = full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(full_links.len(), 3, "Ex validate_bytes ({label}): {full:?}");
+            assert_eq!(full.verdict, expected_verdict, "Ex validate_bytes ({label}) verdict: {full:?}");
+        }
+
+        // Direction 2 (CID): provably foreign wrappers must retain both COMMENTEX-LINK warnings.
+        let cid_cases: &[(&str, &str, &str, Verdict)] = &[
+            ("literal", r#"<!ENTITY a "urn:vendor"><!ENTITY n "&a;">"#, r#"<v:AlternateContent xmlns:v="urn:vendor">"#, Verdict::Pass),
+            ("single-entity-full", r#"<!ENTITY a "urn:vendor"><!ENTITY n "&a;">"#, r#"<v:AlternateContent xmlns:v="&a;">"#, Verdict::Pass),
+            ("prefixed-entity", r#"<!ENTITY a "xyz">"#, r#"<v:AlternateContent xmlns:v="urn:vendor:&a;">"#, Verdict::Pass),
+            ("default-ns-entity", r#"<!ENTITY a "urn:vendor">"#, r#"<AlternateContent xmlns="&a;">"#, Verdict::Pass),
+            ("nested-entity-full", r#"<!ENTITY a "urn:vendor"><!ENTITY n "&a;">"#, r#"<v:AlternateContent xmlns:v="&n;">"#, Verdict::Incomplete),
+        ];
+        for &(label, entities_dtd, open_tag, expected_verdict) in cid_cases {
+            let close_tag = if open_tag.starts_with("<v:") { "</v:AlternateContent>" } else { "</AlternateContent>" };
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [{entities_dtd}<!ELEMENT c:commentsIds ANY>]><c:commentsIds xmlns:c="{NS_W16CID}">{open_tag}<c:commentId c:paraId="00000004" c:durableId="00000004"></c:commentId>{close_tag}</c:commentsIds>"#
+            );
+            let bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let rep = doc_check(&bytes);
+            let links: Vec<_> = rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(links.len(), 2, "CID provably foreign wrapper ({label}) must retain both warnings: {rep:?}");
+            assert_eq!(rep.verdict, expected_verdict, "CID provably foreign wrapper ({label}) verdict: {rep:?}");
+            let full = validate_bytes(&bytes);
+            let full_links: Vec<_> = full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(full_links.len(), 2, "CID validate_bytes ({label}): {full:?}");
+            assert_eq!(full.verdict, expected_verdict, "CID validate_bytes ({label}) verdict: {full:?}");
+        }
+
+        // Control: MC-possible entity bindings (exact MC URI via default namespace, or matching MC prefix
+        // with unknown entity) still suppress conservatively and mark Incomplete.
+        let mc_default_ext = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY a "{NS_MC}"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}" xmlns:u="urn:u"><AlternateContent xmlns="&a;"><Choice Requires="u"><e:commentEx e:paraId="00000003"/></Choice><Fallback><e:commentEx e:paraId="00000001"/></Fallback></AlternateContent></e:commentsEx>"#
+        );
+        let mc_def_rep = doc_check(&commentex_package_with_comments(&comments_1, &mc_default_ext, Some(&cids_only_1)));
+        assert!(!mc_def_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "MC default-ns control: {mc_def_rep:?}");
+        assert_eq!(mc_def_rep.verdict, Verdict::Incomplete, "MC default-ns control: {mc_def_rep:?}");
+
+        let mc_uncertain_ext = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY yr "2006">]><e:commentsEx xmlns:e="{NS_W15}" xmlns:u="urn:u"><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/&yr;"><mc:Choice Requires="u"><e:commentEx e:paraId="00000003"/></mc:Choice><mc:Fallback><e:commentEx e:paraId="00000001"/></mc:Fallback></mc:AlternateContent></e:commentsEx>"#
+        );
+        let mc_unc_rep = doc_check(&commentex_package_with_comments(&comments_1, &mc_uncertain_ext, Some(&cids_only_1)));
+        assert!(!mc_unc_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "MC uncertain-prefix control: {mc_unc_rep:?}");
+        assert_eq!(mc_unc_rep.verdict, Verdict::Incomplete, "MC uncertain-prefix control: {mc_unc_rep:?}");
+    }
+
+    #[test]
+    fn r5_p4_undeclared_prefix_wrapper_does_not_suppress_comment_definitions() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+
+        // Ex with DTD removed and xmlns:v omitted: commentEx inside <v:AlternateContent> is read
+        // (all 3 COMMENTEX-LINK warnings retained) and main scan still reports XML-UNDECLARED-PREFIX.
+        let ext_xml = format!(
+            r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+        );
+        let mut g_ext = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+        let parsed_ext = scan::parse_comments_extended(&ext_xml, 100, &mut g_ext).expect("valid XML");
+        assert_eq!(parsed_ext.entries.len(), 1, "undeclared prefix wrapper must not suppress commentEx");
+        assert!(!g_ext.unresolved(), "undeclared prefix wrapper must not mark Ex guard unresolved");
+
+        let ex_bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+        let ex_full = validate_bytes(&ex_bytes);
+        let ex_links: Vec<_> = ex_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(ex_links.len(), 3, "undeclared prefix wrapper in Ex must keep all 3 links: {ex_full:?}");
+        assert!(ex_full.findings.iter().any(|f| f.rule == "XML-UNDECLARED-PREFIX"), "Ex must still report XML-UNDECLARED-PREFIX: {ex_full:?}");
+
+        // CID analog: commentId inside <v:AlternateContent> is read (both COMMENTEX-LINK warnings retained).
+        let cids_xml = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><v:AlternateContent><c:commentId c:paraId="00000004" c:durableId="00000004"></c:commentId></v:AlternateContent></c:commentsIds>"#
+        );
+        let mut g_cid = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+        let (parsed_ids, _) = scan::parse_comments_ids(&cids_xml, 100, &mut g_cid).expect("valid XML");
+        assert_eq!(parsed_ids.len(), 1, "undeclared prefix wrapper must not suppress commentId");
+        assert!(!g_cid.unresolved(), "undeclared prefix wrapper must not mark CID guard unresolved");
+
+        let cid_bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+        let cid_full = validate_bytes(&cid_bytes);
+        let cid_links: Vec<_> = cid_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(cid_links.len(), 2, "undeclared prefix wrapper in CID must keep both links: {cid_full:?}");
+        assert!(cid_full.findings.iter().any(|f| f.rule == "XML-UNDECLARED-PREFIX"), "CID must still report XML-UNDECLARED-PREFIX: {cid_full:?}");
+    }
 }
