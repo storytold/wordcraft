@@ -253,18 +253,22 @@ impl ContentTypes {
         self.override_types.get(&part).filter(|types| types.len() > 1)
     }
 
-    /// Part names whose Override declares `content_type` (case-insensitive).
+    /// Part names whose Override declares `content_type` (case-insensitive), across all recorded
+    /// Override declarations (including those superseded by a later conflicting Override).
     pub(crate) fn overrides_for<'a>(&'a self, content_type: &'a str) -> impl Iterator<Item = &'a str> + 'a {
         observation_contract! {
             rules: "-";
-            collections: "field.overrides*1";
-            scope: "declared Override part targets for a single content type";
+            collections: "field.override_types*1";
+            scope: "declared Override part targets for a single content type across all recorded Override declarations";
             loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
             fallback: "presence-only iteration over recorded Override targets; never establishes absence";
             package_loss: "independent";
         }
 
-        self.overrides.iter().filter(move |(_, ct)| ct.value.eq_ignore_ascii_case(content_type)).map(|(part, _)| part.as_str())
+        self.override_types
+            .iter()
+            .filter(move |(_, types)| types.iter().any(|ct| ct.eq_ignore_ascii_case(content_type)))
+            .map(|(part, _)| part.as_str())
     }
 }
 
@@ -447,6 +451,8 @@ pub(crate) struct Package {
     pub content_types: ContentTypes,
     pub content_types_present: bool,
     settings_in_entry_suffix: bool,
+    /// Lowercased `.rels` entry names lying past `limits.entries` in the reader's name table.
+    suffix_rels: Option<CompleteSet<String>>,
     pub rels: Vec<RelsPart>,
     /// Case-insensitive index of `rels` by part name, built once at load time.
     rels_index: HashMap<String, RelIndices>,
@@ -912,6 +918,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         content_types,
         content_types_present,
         settings_in_entry_suffix,
+        suffix_rels,
         rels,
         rels_index,
         main,
@@ -1037,6 +1044,27 @@ impl Package {
         self.name_index.get(&key).map_or(&[], Vec::as_slice)
     }
 
+    /// Whether `name` has no loaded entry body in `self.entries`, or has an unexamined suffix variant.
+    fn has_unexamined_body(&self, name: &str) -> bool {
+        let parts = self.indexed_parts(name);
+        parts.is_empty() || parts.iter().any(|part| part.entry_index.is_none())
+    }
+
+    /// Whether any `.rels` entry matching `name` (case-insensitive) lies in the unexamined entry suffix.
+    fn rels_in_entry_suffix(&self, name: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "access.missing*1";
+            scope: "lowercased .rels entry names beyond the entry body budget";
+            loss: "unknown suffix relationships inventory treated as potentially present";
+            fallback: "positive presence indicates an unexamined relationships part in the suffix";
+            package_loss: "independent";
+        }
+
+        let key = name.trim_start_matches('/').to_ascii_lowercase();
+        self.suffix_rels.as_ref().is_none_or(|names| !names.missing(&key))
+    }
+
     /// Whether an unexamined record can contribute a competing body for this part.
     pub(crate) fn has_unexamined_duplicate(&self, name: &str) -> bool {
         observation_contract! {
@@ -1071,7 +1099,7 @@ impl Package {
 pub(crate) fn settings_discovery_incomplete(pkg: &Package) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*4,field.entries*1,field.incomplete*2,field.rels*5,lookup.entry_by_name*4";
+        collections: "field.content_types*4,field.entries*1,field.incomplete*2,field.rels*5";
         scope: "package settings-part discovery sources under archive truncation or unexamined duplicates";
         loss: "entry cap or unexamined reader-collapsed duplicates leaving settings discovery incomplete";
         fallback: "report discovery incompleteness only when a missing discovery source or unexamined duplicate can supply or alter a settings part";
@@ -1083,22 +1111,24 @@ pub(crate) fn settings_discovery_incomplete(pkg: &Package) -> bool {
         Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => pkg.observed_main.as_deref(),
     };
     let body_loss = if pkg.entries_truncated {
+        if pkg.identity_incomplete {
+            return true;
+        }
         pkg.settings_in_entry_suffix
-            || matches!(entry_by_name(pkg, "_rels/.rels"), Resolution::Unknown(_))
+            || pkg.rels_in_entry_suffix("_rels/.rels")
             || observed_or_main.is_some_and(|m| {
                 let want = rels_part_name(m);
-                matches!(entry_by_name(pkg, &want), Resolution::Unknown(_))
-                    || pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case(&want) && rp.incomplete)
+                pkg.rels_in_entry_suffix(&want) || pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case(&want) && rp.incomplete)
             })
             || pkg.rels.iter().any(|rp| {
                 rp.rels.iter().any(|r| {
-                    !r.external
+                    !r.is_effective_external()
                         && r.role.kind() == Some("settings")
-                        && r.target_abs.as_deref().is_some_and(|t| matches!(entry_by_name(pkg, t), Resolution::Unknown(_)))
+                        && r.target_abs.as_deref().is_some_and(|t| pkg.has_unexamined_body(t))
                 })
             })
             || pkg.content_types.incomplete
-            || pkg.content_types.overrides_for(SETTINGS_CONTENT_TYPE).any(|part| matches!(entry_by_name(pkg, part), Resolution::Unknown(_)))
+            || pkg.content_types.overrides_for(SETTINGS_CONTENT_TYPE).any(|part| pkg.has_unexamined_body(part))
     } else {
         false
     };
@@ -1109,7 +1139,9 @@ pub(crate) fn settings_discovery_incomplete(pkg: &Package) -> bool {
             || pkg.rels.iter().any(|rp| {
                 pkg.has_unexamined_duplicate(&rp.name)
                     || rp.rels.iter().any(|r| {
-                        !r.external && r.role.kind() == Some("settings") && r.target_abs.as_deref().is_some_and(|t| pkg.has_unexamined_duplicate(t))
+                        !r.is_effective_external()
+                            && r.role.kind() == Some("settings")
+                            && r.target_abs.as_deref().is_some_and(|t| pkg.has_unexamined_duplicate(t))
                     })
             })
             || pkg
@@ -2490,8 +2522,14 @@ pub(crate) fn entry_by_name<'a>(pkg: &'a Package, name: &str) -> Resolution<&'a 
         package_loss: "independent";
     }
 
-    let key = name.trim_start_matches('/').to_ascii_lowercase();
-    Resolution::discovered(pkg.entry_index.get(&key).and_then(|slot| pkg.entries.get(slot.first)), !pkg.entries_truncated && !pkg.identity_incomplete)
+    #[cfg(test)]
+    crate::resolution_tests::record_entry_by_name_call();
+
+    let n = name.trim_start_matches('/');
+    Resolution::discovered(
+        pkg.entries.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(n)),
+        !pkg.entries_truncated && !pkg.identity_incomplete,
+    )
 }
 
 /// Whether the part at `name` is present in the package but its content could not be read. A

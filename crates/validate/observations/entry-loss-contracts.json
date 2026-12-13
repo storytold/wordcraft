@@ -36,7 +36,8 @@
     "unknown_unreadable"
   ],
   "package.rs::settings_discovery_incomplete": [
-    "pkg . entries_truncated"
+    "pkg . entries_truncated",
+    "pkg . identity_incomplete"
   ],
   "package.rs::canonical_entry": [
     "! pkg . entries_truncated && ! pkg . identity_incomplete"

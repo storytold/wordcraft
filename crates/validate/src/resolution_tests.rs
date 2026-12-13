@@ -749,10 +749,15 @@ fn cr8303_cr2_skipped_candidate_loss_preserves_png_ct_mismatch_in_both_orders() 
 
 thread_local! {
     static CONTENT_CONSUMPTION_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ENTRY_BY_NAME_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn record_content_consumption_eval() {
     CONTENT_CONSUMPTION_EVALS.with(|c| c.set(c.get() + 1));
+}
+
+pub(super) fn record_entry_by_name_call() {
+    ENTRY_BY_NAME_CALLS.with(|c| c.set(c.get() + 1));
 }
 
 /// PR #8303 CR fix item 3 (PERF): `check_typed_content` must defer and cache `content_consumption`
@@ -802,4 +807,244 @@ fn cr8303_cr3_content_consumption_deferred_and_cached_per_rels_body() {
     check_typed_content(&pkg_one, &xml_one, &mut Acc::default());
     let evals_one = CONTENT_CONSUMPTION_EVALS.with(std::cell::Cell::get);
     assert_eq!(evals_one, 1, "one rels body with 4 internal customXml links must evaluate consumption once, got {evals_one}");
+}
+
+/// PR #8303 CR fix item 5: a settings `<Override>` overwritten by a later `application/xml`
+/// `<Override>` for the same part must remain visible to settings discovery checks under entry
+/// truncation while preserving the effective `of()` map for other callers.
+#[test]
+fn cr8303_cr5_overwritten_settings_override_visible_to_discovery() {
+    let ct = common::content_types_xml(
+        &[("bin", "application/octet-stream")],
+        &[("/word/settings.xml", common::CT_SETTINGS), ("/word/settings.xml", "application/xml")],
+    );
+    let settings = format!(r#"<?xml version="1.0"?><w:settings {NS}><w:compat><w:uiCompat97to2003/></w:compat></w:settings>"#).into_bytes();
+    let entries = vec![
+        ("[Content_Types].xml".to_string(), ct),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+        ("pad/p1.bin".to_string(), vec![0u8; 4]),
+        ("pad/p2.bin".to_string(), vec![0u8; 4]),
+        ("word/settings.xml".to_string(), settings),
+    ];
+    let raw = Doc { entries }.build();
+    let limits = Limits { entries: 6, ..Limits::default() };
+    let pkg = package::load(&raw, &mut Acc::with_limits(limits)).unwrap();
+    assert!(!pkg.content_types.incomplete, "[Content_Types].xml must parse completely");
+    assert_eq!(pkg.content_types.of("word/settings.xml"), Some("application/xml"), "effective map must retain last Override");
+    assert!(
+        package::settings_discovery_incomplete(&pkg),
+        "overwritten settings Override whose body lies in entry suffix must mark settings discovery incomplete"
+    );
+    let report = validate_bytes_limited(&raw, limits);
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("settings part discovery was incomplete")),
+        "expected settings-discovery-incomplete note: {:?}",
+        report.coverage_notes
+    );
+}
+
+/// PR #8303 CR fix item 8: when only unrelated padding lies past the entry body cap and the
+/// archive has NO main `.rels` sidecar at all, settings discovery must not falsely report
+/// incomplete when settings was fully read; it must still report incomplete when the main sidecar
+/// lies in the suffix or a loaded main sidecar is incomplete, while preserving the separate
+/// archive truncation note.
+#[test]
+fn cr8303_cr8_missing_main_rels_under_padding_truncation_is_not_discovery_incomplete() {
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/settings.xml", common::CT_SETTINGS)]);
+    let settings = format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes();
+
+    // 1. Archive has NO word/_rels/document.xml.rels anywhere; only padding past entry cap.
+    let no_main_rels_raw = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/settings.xml".to_string(), settings.clone()),
+            ("pad/p1.bin".to_string(), vec![0u8; 4]),
+            ("pad/p2.bin".to_string(), vec![0u8; 4]),
+            ("pad/trailing.bin".to_string(), vec![0u8; 4]),
+        ],
+    }
+    .build();
+    let limits = Limits { entries: 6, ..Limits::default() };
+    let pkg = package::load(&no_main_rels_raw, &mut Acc::with_limits(limits)).unwrap();
+    assert!(!pkg.content_types.incomplete, "[Content_Types].xml must parse completely");
+    assert!(
+        !package::settings_discovery_incomplete(&pkg),
+        "absent main .rels with only padding in suffix must not mark settings discovery incomplete"
+    );
+    let report = validate_bytes_limited(&no_main_rels_raw, limits);
+    assert!(
+        !report.coverage_notes.iter().any(|n| n.contains("settings part discovery was incomplete")),
+        "must not emit false settings-discovery-incomplete note: {:?}",
+        report.coverage_notes
+    );
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("only the first 6 were examined")),
+        "must preserve separate entry truncation note: {:?}",
+        report.coverage_notes
+    );
+
+    // 2. Control: main sidecar actually lies in the suffix -> discovery incomplete.
+    let suffix_main_rels_raw = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/settings.xml".to_string(), settings.clone()),
+            ("pad/p1.bin".to_string(), vec![0u8; 4]),
+            ("pad/p2.bin".to_string(), vec![0u8; 4]),
+            ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+        ],
+    }
+    .build();
+    let pkg_suffix = package::load(&suffix_main_rels_raw, &mut Acc::with_limits(limits)).unwrap();
+    assert!(
+        package::settings_discovery_incomplete(&pkg_suffix),
+        "main sidecar in entry suffix must mark settings discovery incomplete"
+    );
+
+    // 3. Control: loaded main sidecar is incomplete -> discovery incomplete.
+    let incomplete_main_rels_raw = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/settings.xml".to_string(), settings),
+            ("pad/p1.bin".to_string(), vec![0u8; 4]),
+            (
+                "word/_rels/document.xml.rels".to_string(),
+                common::rels_xml(r#"<u:Relationship Id="r1" Type="urn:x" Target="x.xml"/>"#),
+            ),
+            ("pad/trailing.bin".to_string(), vec![0u8; 4]),
+        ],
+    }
+    .build();
+    let pkg_inc = package::load(&incomplete_main_rels_raw, &mut Acc::with_limits(limits)).unwrap();
+    assert!(
+        package::settings_discovery_incomplete(&pkg_inc),
+        "loaded incomplete main sidecar under truncation must mark settings discovery incomplete"
+    );
+}
+
+/// PR #8303 CR fix item 9: DTD-defaulted External settings relationships must be treated like
+/// explicit `TargetMode="External"` in both `settings_discovery_incomplete` target predicates
+/// (body truncation and unexamined duplicate loss), while explicit `TargetMode="Internal"` still
+/// participates.
+#[test]
+fn cr8303_cr9_dtd_defaulted_external_settings_rel_excluded_from_discovery_loss() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[("/word/header1.xml", common::CT_HEADER)]);
+    let hdr = format!(r#"<?xml version="1.0"?><w:hdr {NS}/>"#).into_bytes();
+    let dtd_rels = |mode: &str| {
+        format!(
+            r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rS" Type="{REL_NS}/settings" Target="missing_settings.xml"{mode}/></Relationships>"#
+        )
+        .into_bytes()
+    };
+
+    // Part A: body-truncation predicate (line ~781).
+    for (label, mode, expect_incomplete) in [
+        ("dtd-defaulted-external", "", false),
+        ("explicit-external", r#" TargetMode="External""#, false),
+        ("explicit-internal-override", r#" TargetMode="Internal""#, true),
+    ] {
+        let raw = Doc {
+            entries: vec![
+                ("[Content_Types].xml".to_string(), ct.clone()),
+                ("_rels/.rels".to_string(), common::package_rels_xml()),
+                ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+                ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+                ("word/header1.xml".to_string(), hdr.clone()),
+                ("word/_rels/header1.xml.rels".to_string(), dtd_rels(mode)),
+                ("pad/trailing.bin".to_string(), vec![0u8; 4]),
+            ],
+        }
+        .build();
+        let pkg = package::load(&raw, &mut Acc::with_limits(Limits { entries: 6, ..Limits::default() })).unwrap();
+        assert_eq!(
+            package::settings_discovery_incomplete(&pkg),
+            expect_incomplete,
+            "body_loss {label}: unexpected settings_discovery_incomplete"
+        );
+    }
+
+    // Part B: unexamined-duplicate predicate (line ~798).
+    for (label, mode, expect_incomplete) in [
+        ("dtd-defaulted-external", "", false),
+        ("explicit-external", r#" TargetMode="External""#, false),
+        ("explicit-internal-override", r#" TargetMode="Internal""#, true),
+    ] {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let write = |w: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>, name: &str, data: &[u8]| {
+            w.start_file(name, opts).unwrap();
+            w.write_all(data).unwrap();
+        };
+        write(&mut w, "[Content_Types].xml", &ct);
+        write(&mut w, "_rels/.rels", &common::package_rels_xml());
+        write(&mut w, "word/document.xml", &common::document_xml("<w:p/>"));
+        write(&mut w, "word/_rels/document.xml.rels", &common::rels_xml(""));
+        write(&mut w, "word/header1.xml", &hdr);
+        write(&mut w, "word/_rels/header1.xml.rels", &dtd_rels(mode));
+        write(&mut w, "word/missing_settings.xml", b"<x/>");
+        write(&mut w, "word/missing_settings.xmk", b"<y/>");
+        let raw = common::replace_all(&w.finish().unwrap().into_inner(), b"word/missing_settings.xmk", b"word/missing_settings.xml");
+        let pkg = package::load(&raw, &mut Acc::with_limits(Limits { entries: 7, ..Limits::default() })).unwrap();
+        assert!(pkg.unexamined_reader_dups && !pkg.entries_truncated, "{label}: expected dup_loss setup");
+        assert_eq!(
+            package::settings_discovery_incomplete(&pkg),
+            expect_incomplete,
+            "dup_loss {label}: unexpected settings_discovery_incomplete"
+        );
+    }
+}
+
+/// PR #8303 CR fix item 10 (PERF): `settings_discovery_incomplete` must query the canonical
+/// `name_index` (testing loaded body indices in O(1)) instead of repeating `entry_by_name` linear
+/// scans per settings relationship and settings Override, while preserving loaded-vs-unexamined
+/// semantics.
+#[test]
+fn cr8303_cr10_settings_discovery_uses_name_index_without_linear_scans() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut overrides: Vec<(String, &str)> = Vec::new();
+    let mut rel_children = String::new();
+    let mut entries = vec![
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+    ];
+    for i in 0..25 {
+        let name = format!("word/settings{i}.xml");
+        overrides.push((format!("/{name}"), common::CT_SETTINGS));
+        rel_children.push_str(&format!(r#"<Relationship Id="rS{i}" Type="{REL_NS}/settings" Target="settings{i}.xml"/>"#));
+        entries.push((name, format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes()));
+    }
+    let ov_refs: Vec<(&str, &str)> = overrides.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    entries.insert(0, ("[Content_Types].xml".to_string(), common::content_types_xml(&[("bin", "application/octet-stream")], &ov_refs)));
+    entries.push(("word/_rels/document.xml.rels".to_string(), common::rels_xml(&rel_children)));
+    let loaded_count = entries.len();
+    entries.push(("pad/trailing.bin".to_string(), vec![0u8; 4]));
+
+    let raw_loaded = Doc { entries: entries.clone() }.build();
+    let pkg_loaded = package::load(&raw_loaded, &mut Acc::with_limits(Limits { entries: loaded_count, ..Limits::default() })).unwrap();
+    ENTRY_BY_NAME_CALLS.with(|c| c.set(0));
+    assert!(!package::settings_discovery_incomplete(&pkg_loaded), "all settings targets loaded -> discovery complete");
+    assert_eq!(
+        ENTRY_BY_NAME_CALLS.with(std::cell::Cell::get),
+        0,
+        "settings_discovery_incomplete must not invoke entry_by_name linear scans"
+    );
+
+    // Unexamined distinction: truncate one settings part into the suffix -> discovery incomplete, still 0 linear scans.
+    let pkg_unexamined = package::load(&raw_loaded, &mut Acc::with_limits(Limits { entries: loaded_count - 2, ..Limits::default() })).unwrap();
+    ENTRY_BY_NAME_CALLS.with(|c| c.set(0));
+    assert!(package::settings_discovery_incomplete(&pkg_unexamined), "settings target in suffix -> discovery incomplete");
+    assert_eq!(
+        ENTRY_BY_NAME_CALLS.with(std::cell::Cell::get),
+        0,
+        "settings_discovery_incomplete must not invoke entry_by_name linear scans even when unexamined"
+    );
 }
