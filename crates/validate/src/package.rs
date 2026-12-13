@@ -158,6 +158,8 @@ pub(crate) struct Rel {
     pub role: RelationKind,
     /// Resolved package path for internal targets; `None` for external ones.
     pub target_abs: Option<String>,
+    /// XML-normalized `TargetMode` attribute value as declared, when present.
+    pub target_mode: Option<String>,
     pub external: bool,
 }
 
@@ -2258,9 +2260,10 @@ fn parse_rel(dir: &str, e: &BytesStart) -> Option<(Rel, bool)> {
         return None;
     }
     let complete = !id.is_empty() && !kind.is_empty() && !target.is_empty();
-    let external = attr_plain(e, b"TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
+    let target_mode = attr_plain(e, b"TargetMode");
+    let external = target_mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("External"));
     let target_abs = (!external).then(|| resolve(dir, &target));
-    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, external }, complete))
+    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, target_mode, external }, complete))
 }
 
 /// An unqualified OPC attribute; foreign qualified lookalikes never declare OPC metadata.

@@ -1321,9 +1321,10 @@ const CHART_EXTERNAL_DATA_REL_TYPE_2006: &str = "http://schemas.openxmlformats.o
 const CHART_EXTERNAL_DATA_REL_TYPE_2011: &str = "http://schemas.microsoft.com/office/2011/relationships/package";
 
 /// Whether a relationship matches the measured `CHART-EXTERNAL-DATA` predicate:
-/// `TargetMode="External"` and one of the two exact measured package relationship type URIs.
+/// literal `TargetMode="External"` and one of the two exact measured package relationship type URIs.
 fn is_chart_external_data_rel(rel: &package::Rel) -> bool {
-    rel.external && matches!(rel.kind.as_str(), CHART_EXTERNAL_DATA_REL_TYPE_2006 | CHART_EXTERNAL_DATA_REL_TYPE_2011)
+    rel.target_mode.as_deref() == Some("External")
+        && matches!(rel.kind.as_str(), CHART_EXTERNAL_DATA_REL_TYPE_2006 | CHART_EXTERNAL_DATA_REL_TYPE_2011)
 }
 
 /// Retain first-wins `c:externalData` references matching the measured external-package
@@ -1878,10 +1879,10 @@ fn chart_parts(pkg: &Package) -> HashMap<String, bool> {
 /// An unresolved `c:externalData` relationship id is owned by `REL-REF-MISSING`, not
 /// this rule; this check judges only a resolved relationship matching
 /// [`is_chart_external_data_rel`].
-fn check_chart_external_data(pkg: &Package, chart_external_data: &[(String, Vec<RelId>)], acc: &mut Acc) {
+fn check_chart_external_data(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "CHART-EXTERNAL-DATA";
-        collections: "field.rels*1,type.HashSet*2,type.Vec*1";
+        collections: "field.chart_external_data*1,field.parts*1,field.rels*1,lookup.canonical_entry*1,type.HashSet*2,type.Vec*1";
         scope: "chart-part c:externalData relationship references resolved against each chart part's own .rels";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence; unresolved or unexamined relationships produce no finding here";
@@ -1904,11 +1905,17 @@ fn check_chart_external_data(pkg: &Package, chart_external_data: &[(String, Vec<
             }
             let Resolution::One(rel) = by_id.resolve(id.as_str()) else { continue };
             if is_chart_external_data_rel(rel) {
-                acc.add(
-                    &CHART_EXTERNAL_DATA,
-                    Some(owner.clone()),
-                    format!("c:externalData in {owner} references external package relationship {id} (TargetMode=\"External\")"),
-                );
+                submitted = submitted.saturating_add(1);
+                if submitted <= max_submissions {
+                    acc.add(
+                        &CHART_EXTERNAL_DATA,
+                        Some(owner.clone()),
+                        format!("c:externalData in {owner} references external package relationship {id} (TargetMode=\"External\")"),
+                    );
+                }
+                if submitted >= max_submissions {
+                    break 'owners;
+                }
             }
         }
     }
