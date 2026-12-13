@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, SystemTime};
 
 use craft::i18n::{AgeStyle, DateLength, DateStyle, DateTime, TimeZone};
@@ -42,67 +43,123 @@ fn stamp(path: &Path) -> Option<SystemTime> {
     meta.is_file().then_some(meta.modified().ok()?)
 }
 
+type Reading = (PathBuf, Option<SystemTime>);
+
+/// The paths a worker is reading now, across every scan. A read that never returns (an unreachable mount) keeps
+/// its entry, so later scans skip that path instead of starting another thread that would block on it too.
+static READING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+const MAX_READING: usize = 16;
+
+/// The right to read one path. Dropping it, when the read returns, lets a later scan read the path again.
+struct Claim(PathBuf);
+
+impl Claim {
+    fn new(path: &Path) -> Option<Self> {
+        let mut reading = READING.lock().unwrap_or_else(PoisonError::into_inner);
+        if reading.len() >= MAX_READING || reading.iter().any(|p| p == path) {
+            return None;
+        }
+        reading.push(path.to_owned());
+        Some(Self(path.to_owned()))
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        READING.lock().unwrap_or_else(PoisonError::into_inner).retain(|p| p != &self.0);
+    }
+}
+
+/// The channel the workers of one list answer on. Replacing the list drops the receiver and ends them.
+struct Feed {
+    send: mpsc::Sender<Reading>,
+    results: mpsc::Receiver<Reading>,
+}
+
+impl Feed {
+    fn new() -> Self {
+        let (send, results) = mpsc::channel();
+        Self { send, results }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Details {
     paths: Arc<[String]>,
     stamps: Stamps,
-    pending: Option<mpsc::Receiver<(PathBuf, Option<SystemTime>)>>,
+    feed: Option<Feed>,
     next: f64,
+    /// The viewports of every window. The dates are shared, so a result wakes all of them.
+    viewports: Arc<Mutex<Vec<egui::ViewportId>>>,
+}
+
+fn wake(ctx: &egui::Context, viewports: &Mutex<Vec<egui::ViewportId>>) {
+    let all = viewports.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if all.is_empty() {
+        ctx.request_repaint();
+    }
+    for viewport in all {
+        ctx.request_repaint_of(viewport);
+    }
 }
 
 impl Details {
-    fn refresh(&mut self, ctx: &egui::Context, paths: &[String], agent_linked: bool) -> &Stamps {
+    fn refresh(&mut self, ctx: &egui::Context, paths: &[String], agent_linked: bool, viewports: Vec<egui::ViewportId>) -> &Stamps {
         // Agents can inspect ordinary frames too. The worker inherits no thread-local roots,
         // and a path check followed by a separate stat would race a link replacement.
         if paths.is_empty() || cfg!(target_arch = "wasm32") || agent_linked || file_access::current().is_some() {
             *self = Self::default();
             return &self.stamps;
         }
+        *self.viewports.lock().unwrap_or_else(PoisonError::into_inner) = viewports;
         let now = ctx.input(|i| i.time);
         if self.paths.as_ref() != paths {
             self.paths = paths.into();
-            self.pending = None;
+            self.feed = None;
             self.stamps.retain(|p, _| paths.iter().any(|name| Path::new(name) == p));
             self.next = now;
         }
         const INTERVAL: Duration = Duration::from_secs(10);
-        while let Some(results) = &self.pending {
-            match results.try_recv() {
-                Ok((path, Some(time))) => {
-                    self.stamps.insert(path, time);
-                }
-                Ok((path, None)) => {
-                    self.stamps.remove(&path);
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.pending = None;
-                    self.next = now + INTERVAL.as_secs_f64();
+        let feed = self.feed.get_or_insert_with(Feed::new);
+        while let Ok((path, time)) = feed.results.try_recv() {
+            match time {
+                Some(time) => self.stamps.insert(path, time),
+                None => self.stamps.remove(&path),
+            };
+        }
+        // The next scan is due by the clock, not when the last one is seen to end: a read that hangs
+        // cannot stop the others, and its path stays claimed until it returns.
+        if now >= self.next {
+            self.next = now + INTERVAL.as_secs_f64();
+            const WORKERS: usize = 4;
+            let count = paths.len();
+            let index = Arc::new(AtomicUsize::new(0));
+            for _ in 0..WORKERS.min(count) {
+                let (list, index, send) = (Arc::downgrade(&self.paths), index.clone(), feed.send.clone());
+                let (repaint, viewports) = (ctx.clone(), self.viewports.clone());
+                let worker = std::thread::Builder::new().name("wordcraft-recent".into()).spawn(move || {
+                    loop {
+                        let i = index.fetch_add(1, Ordering::Relaxed);
+                        if i >= count {
+                            return;
+                        }
+                        // Release the list before stat so replacing it cancels the remaining reads.
+                        let Some(path) = list.upgrade().map(|paths| PathBuf::from(&paths[i])) else { return };
+                        let Some(claim) = Claim::new(&path) else { continue };
+                        let time = stamp(&path);
+                        drop(claim);
+                        if send.send((path, time)).is_err() {
+                            return;
+                        }
+                        wake(&repaint, &viewports);
+                    }
+                });
+                if worker.is_err() {
+                    break;
                 }
             }
         }
-        if self.pending.is_none() && now >= self.next {
-            self.next = now + INTERVAL.as_secs_f64();
-            let (send, results) = mpsc::channel();
-            let list = Arc::downgrade(&self.paths);
-            let count = paths.len();
-            let repaint = ctx.clone();
-            let viewport = ctx.viewport_id();
-            let worker = std::thread::Builder::new().name("wordcraft-recent".into()).spawn(move || {
-                for i in 0..count {
-                    // Release the list before stat so replacing it cancels the remaining reads.
-                    let Some(path) = list.upgrade().map(|paths| PathBuf::from(&paths[i])) else { return };
-                    let time = stamp(&path);
-                    if send.send((path, time)).is_err() {
-                        return;
-                    }
-                    repaint.request_repaint_of(viewport);
-                }
-            });
-            self.pending = worker.ok().map(|_| results);
-        }
-        let wait = if self.pending.is_some() { INTERVAL } else { Duration::from_secs_f64(self.next - now) };
-        ctx.request_repaint_after(wait);
+        ctx.request_repaint_after(Duration::from_secs_f64((self.next - now).max(0.0)));
         &self.stamps
     }
 }
@@ -110,7 +167,8 @@ impl Details {
 pub(super) fn files(ui: &Ui, app: &mut crate::WordApp) -> Vec<RecentFile> {
     let paths = &app.ui.recent[..app.ui.recent_shown().min(app.ui.recent.len())];
     let agent_linked = app.agent_roots().is_some();
-    let stamps = app.recent_details.refresh(ui.ctx(), paths, agent_linked);
+    let viewports = app.windows.viewports(ui.ctx());
+    let stamps = app.recent_details.refresh(ui.ctx(), paths, agent_linked, viewports);
     let env = Env::of(ui);
     // Keep the same subsecond precision as the file's timestamp at minute and day boundaries.
     // The web app has no local metadata, and its target does not support SystemTime::now().
@@ -235,12 +293,11 @@ mod tests {
     fn clearing_the_list_discards_even_a_completed_pending_snapshot() {
         let mut details = Details { paths: Arc::from(["old.docx".into()]), ..Default::default() };
         details.stamps.insert("old.docx".into(), SystemTime::UNIX_EPOCH);
-        let (send, results) = mpsc::channel();
-        send.send(("old.docx".into(), Some(SystemTime::UNIX_EPOCH))).unwrap();
-        drop(send);
-        details.pending = Some(results);
-        assert!(details.refresh(&egui::Context::default(), &[], false).is_empty());
-        assert!(details.pending.is_none());
+        let feed = Feed::new();
+        feed.send.send(("old.docx".into(), Some(SystemTime::UNIX_EPOCH))).unwrap();
+        details.feed = Some(feed);
+        assert!(details.refresh(&egui::Context::default(), &[], false, vec![]).is_empty());
+        assert!(details.feed.is_none());
     }
 
     #[test]
@@ -250,8 +307,8 @@ mod tests {
         let path = "report.docx".to_string();
         details.stamps.insert(path.clone().into(), SystemTime::UNIX_EPOCH);
         file_access::confine(Some(&roots), || {
-            assert!(details.refresh(&egui::Context::default(), &[path], false).is_empty());
-            assert!(details.pending.is_none());
+            assert!(details.refresh(&egui::Context::default(), &[path], false, vec![]).is_empty());
+            assert!(details.feed.is_none());
         });
     }
 
@@ -266,8 +323,11 @@ mod tests {
         let details = &mut app.recent_details;
         details.paths = app.ui.recent.clone().into();
         let worker = Arc::downgrade(&details.paths);
-        let (send, results) = mpsc::channel();
-        details.pending = Some(results);
+        let feed = Feed::new();
+        let send = feed.send.clone();
+        details.feed = Some(feed);
+        // No scan is due, so only the results sent below arrive.
+        details.next = 1e9;
         // A second file is still pending when the first date becomes available.
         send.send((path.clone(), Some(SystemTime::UNIX_EPOCH))).unwrap();
         ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -281,7 +341,7 @@ mod tests {
             assert!(file_access::current().is_none() && app.agent_roots().is_some());
             assert!(files(ui, &mut app).iter().all(|f| f.note.is_none()));
             assert!(app.recent_details.paths.is_empty() && app.recent_details.stamps.is_empty());
-            assert!(app.recent_details.pending.is_none());
+            assert!(app.recent_details.feed.is_none());
             assert!(worker.upgrade().is_none(), "an older worker cannot start another read");
             assert!(send.send((path.clone(), None)).is_err(), "nor publish a late result");
         })
