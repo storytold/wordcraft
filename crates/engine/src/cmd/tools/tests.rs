@@ -3587,6 +3587,87 @@ fn compare_revised_only_section_break_strips_foreign_fmt_change() {
     assert!(p.section.as_ref().is_some_and(|sec| sec.fmt_change.is_none()));
 }
 
+/// Compare `orig` against `rev` (saved to a temp docx) and return the session.
+fn compare_docs_for_revision_tests(orig: Document, rev: &Document, tag: &str) -> Session {
+    let mut s = Session::new(orig);
+    let path = std::env::temp_dir().join(format!("wc-compare-{tag}-{}.docx", std::process::id()));
+    crate::io::save_path(&path, rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    s
+}
+
+/// A tracked insertion on the start of a word ("un" of "unhappy") stays on those bytes: with
+/// another edit in the paragraph, Reject All removes "un" but keeps "happy".
+#[test]
+fn compare_revision_on_word_prefix_does_not_spread_to_the_word_insert() {
+    let mut orig = Document::from_text("unhappy world");
+    orig.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Alice", ""));
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(0, 2, &|c| c.ins = Some(0));
+    }
+    let mut rev = Document::from_text("unhappy there");
+    rev.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Alice", ""));
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        let _ = p.format(0, 2, &|c| c.ins = Some(0));
+    }
+    let mut s = compare_docs_for_revision_tests(orig, &rev, "prefix-ins");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "happy world");
+}
+
+/// A tracked deletion on a word prefix stays on those bytes: Accept All keeps the rest.
+#[test]
+fn compare_revision_on_word_prefix_does_not_spread_to_the_word_delete() {
+    let mut orig = Document::from_text("unhappy world");
+    orig.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Alice", ""));
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(0, 2, &|c| c.del = Some(0));
+    }
+    let mut rev = Document::from_text("unhappy there");
+    rev.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Alice", ""));
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        let _ = p.format(0, 2, &|c| c.del = Some(0));
+    }
+    let mut s = compare_docs_for_revision_tests(orig, &rev, "prefix-del");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "happy there");
+}
+
+/// A pending deletion is kept on an unchanged token only where the revised side has the text
+/// deleted too: where it is live, Accept All gives the revised document.
+#[test]
+fn compare_pending_deletion_is_dropped_where_revised_text_is_live() {
+    let mut orig = Document::from_text("keep gone old");
+    orig.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Alice", ""));
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(5, 10, &|c| c.del = Some(0));
+    }
+    let rev = Document::from_text("keep gone new");
+    let mut s = compare_docs_for_revision_tests(orig, &rev, "live-del");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "keep gone new");
+}
+
+/// A section break only in the revised file is tracked as an insertion when the paragraph's text
+/// also changed: Reject All drops it, Accept All keeps it.
+#[test]
+fn compare_revised_only_section_break_is_tracked_and_rejectable() {
+    let orig = Document::from_text("keep old\nnext");
+    let mut rev = Document::from_text("keep new\nnext");
+    rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(wordcraft_doc::section::SectionProps::default()));
+    let s = compare_docs_for_revision_tests(orig.clone(), &rev, "sec-track");
+    assert!(s.doc.body[0].as_para().unwrap().mark.ins.is_some());
+
+    let mut rejected = compare_docs_for_revision_tests(orig.clone(), &rev, "sec-reject");
+    rejected.run("review.rejectAll", &json!({})).unwrap();
+    assert!(rejected.doc.body.iter().all(|b| b.as_para().is_some_and(|p| p.section.is_none())), "Reject All must drop the added section break");
+
+    let mut accepted = compare_docs_for_revision_tests(orig, &rev, "sec-accept");
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    assert!(accepted.doc.body[0].as_para().unwrap().section.is_some(), "Accept All keeps the added section break");
+}
+
 /// Verifies that paired CJK paragraphs diff by character by default when within MAX_CHAR_DIFF.
 #[test]
 fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {

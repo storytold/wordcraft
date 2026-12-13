@@ -1982,12 +1982,13 @@ fn tokens(p: &Paragraph, characters: bool) -> Vec<Tok<'_>> {
 struct SideProps<'a> {
     ranges: Vec<(std::ops::Range<usize>, &'a CharProps)>,
     mark: &'a CharProps,
+    text: &'a str,
     cursor: usize,
 }
 
 impl<'a> SideProps<'a> {
     fn new(p: &'a Paragraph) -> Self {
-        SideProps { ranges: p.run_ranges().collect(), mark: &p.mark, cursor: 0 }
+        SideProps { ranges: p.run_ranges().collect(), mark: &p.mark, text: &p.text, cursor: 0 }
     }
 
     /// The props of the run holding byte `off`: that run's props, or the paragraph mark when
@@ -2023,10 +2024,33 @@ impl<'a> SideProps<'a> {
     }
 
     fn raw_props_of(&mut self, t: &Tok<'_>) -> CharProps {
+        self.raw_props_at(t, 0)
+    }
+
+    /// The raw props of the run holding the byte `rel` bytes into the token.
+    fn raw_props_at(&mut self, t: &Tok<'_>, rel: usize) -> CharProps {
         let off = match t {
-            Tok::Text(_, range) | Tok::Obj(_, range) => range.start,
+            Tok::Text(_, range) | Tok::Obj(_, range) => range.start + rel,
         };
         self.run_props(off).clone()
+    }
+
+    /// [`SideProps::props_of`] for the run holding the byte `rel` bytes into the token.
+    fn props_at(&mut self, t: &Tok<'_>, rel: usize) -> CharProps {
+        let c = self.raw_props_at(t, rel);
+        CharProps { ins: None, del: None, fmt_change: None, ..c }
+    }
+
+    /// Offsets, relative to the token's start, where a new source run starts inside a text token,
+    /// so each run keeps its own revision properties. Empty when the token's text is not the
+    /// source text at its range (an object's flattened text), where the runs cannot be mapped.
+    fn cuts(&self, t: &Tok<'_>) -> Vec<usize> {
+        let Tok::Text(s, r) = t else { return Vec::new() };
+        if self.text.get(r.clone()) != Some(s.as_str()) {
+            return Vec::new();
+        }
+        let from = self.ranges.partition_point(|(rg, _)| rg.start <= r.start);
+        self.ranges[from..].iter().map(|(rg, _)| rg.start).take_while(|&st| st < r.end).map(|st| st - r.start).collect()
     }
 }
 
@@ -2046,13 +2070,15 @@ fn output_raw_props(side: &mut SideProps<'_>, t: Option<&Tok<'_>>, fallback: &Ch
     t.map(|t| side.raw_props_of(t)).unwrap_or_else(|| fallback.clone())
 }
 
-fn same_token_props(doc: &mut Document, props_a: &CharProps, props_b: &CharProps, ctx: &DiffCtx<'_>) -> CharProps {
+fn same_token_props(doc: &mut Document, props_a: &CharProps, props_b: &CharProps, b_del: bool, ctx: &DiffCtx<'_>) -> CharProps {
     if ctx.plain_revised {
         return props_a.clone();
     }
     let mut pr = props_b.clone();
     pr.ins = props_a.ins;
-    pr.del = props_a.del;
+    // A pending deletion stays only where the revised side has the text deleted too; where it
+    // is live there, Accept All must give the revised text.
+    pr.del = props_a.del.filter(|_| b_del);
     pr.fmt_change = merge_fmt_change(doc, ctx, props_a.formatting(), &props_b.formatting(), props_a.fmt_change.as_deref());
     pr
 }
@@ -2072,6 +2098,20 @@ fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
             let _ = p.insert_object(at, (*o).clone(), props);
         }
         None => {}
+    }
+}
+
+/// Add a token at the end of `p`, split at the byte offsets `cuts` (relative to the token's start)
+/// so that each piece gets the props `props_at` gives for its start offset.
+fn put_runs(p: &mut Paragraph, t: Option<&Tok<'_>>, cuts: &[usize], mut props_at: impl FnMut(usize) -> CharProps) {
+    let Some(Tok::Text(text, _)) = t else { return put(p, t, &props_at(0)) };
+    let mut start = 0;
+    for end in cuts.iter().copied().chain([text.len()]) {
+        if end > start && text.is_char_boundary(end) {
+            let at = p.len();
+            let _ = p.insert_text(at, &text[start..end], &props_at(start));
+            start = end;
+        }
     }
 }
 
@@ -2155,6 +2195,9 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             sec.headers = Default::default();
             sec.footers = Default::default();
             sec.fmt_change = None;
+            // The break exists only in the revised file: track it as an insertion, so Reject All
+            // removes it.
+            p.mark.ins.get_or_insert(ctx.ins);
             Some(Box::new(sec))
         }
         (Some(sa), None) if ctx.plain_revised => Some(sa.clone()),
@@ -2166,26 +2209,58 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     for op in ops {
         match op {
             Op::Same => {
-                let old_props = output_raw_props(&mut a_props, ta.get(i), &fallback);
-                let props = if ctx.plain_revised {
-                    old_props
-                } else {
-                    let p_b = output_props(&mut b_props, tb.get(j), &fallback_b);
-                    same_token_props(doc, &old_props, &p_b, ctx)
-                };
-                put(&mut p, tb.get(j), &props);
+                let (tok_a, tok_b) = (ta.get(i), tb.get(j));
+                // Same-key tokens split along both sides' runs when their text is identical.
+                let mut cuts = Vec::new();
+                if let (Some(x), Some(y)) = (tok_a, tok_b)
+                    && matches!((x, y), (Tok::Text(sx, _), Tok::Text(sy, _)) if sx == sy)
+                {
+                    cuts = a_props.cuts(x);
+                    cuts.extend(b_props.cuts(y));
+                    cuts.sort_unstable();
+                    cuts.dedup();
+                }
+                let (a_props, b_props) = (&mut a_props, &mut b_props);
+                put_runs(&mut p, tok_b, &cuts, |rel| {
+                    let old_props = match tok_a {
+                        Some(t) => a_props.raw_props_at(t, rel),
+                        None => output_raw_props(a_props, None, &fallback),
+                    };
+                    if ctx.plain_revised {
+                        return old_props;
+                    }
+                    let (p_b, b_del) = match tok_b {
+                        Some(t) => (b_props.props_at(t, rel), b_props.raw_props_at(t, rel).del.is_some()),
+                        None => (output_props(b_props, None, &fallback_b), false),
+                    };
+                    same_token_props(doc, &old_props, &p_b, b_del, ctx)
+                });
                 i += 1;
                 j += 1;
             }
             Op::Del => {
-                let mut props = output_raw_props(&mut a_props, ta.get(i), &fallback);
-                props.del.get_or_insert(ctx.del);
-                put(&mut p, ta.get(i), &props);
+                let tok = ta.get(i);
+                let cuts = tok.map(|t| a_props.cuts(t)).unwrap_or_default();
+                put_runs(&mut p, tok, &cuts, |rel| {
+                    let mut props = match tok {
+                        Some(t) => a_props.raw_props_at(t, rel),
+                        None => output_raw_props(&mut a_props, None, &fallback),
+                    };
+                    props.del.get_or_insert(ctx.del);
+                    props
+                });
                 i += 1;
             }
             Op::Ins => {
-                let props = output_props(&mut b_props, tb.get(j), &fallback_b);
-                put(&mut p, tb.get(j), &CharProps { ins: Some(ctx.ins), ..props });
+                let tok = tb.get(j);
+                let cuts = tok.map(|t| b_props.cuts(t)).unwrap_or_default();
+                put_runs(&mut p, tok, &cuts, |rel| {
+                    let props = match tok {
+                        Some(t) => b_props.props_at(t, rel),
+                        None => output_props(&mut b_props, None, &fallback_b),
+                    };
+                    CharProps { ins: Some(ctx.ins), ..props }
+                });
                 j += 1;
             }
         }
