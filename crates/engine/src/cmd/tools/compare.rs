@@ -84,6 +84,11 @@ struct DiffCtx<'a> {
     table_fallbacks: &'a mut usize,
     changes: usize,
     plain_revised: bool,
+    /// The document's formatting-revision index for this compare's author/date, resolved once:
+    /// revision entries are only ever appended during a compare, so the index stays valid, and
+    /// re-scanning the table for every formatting change is quadratic when a matching entry
+    /// sits far from the end (e.g. a pre-existing entry followed by many inserted revisions).
+    fmt_rev: Option<u32>,
 }
 
 /// Changed paragraphs longer than this (in characters) are compared word by word even at
@@ -182,6 +187,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
             table_fallbacks: &mut table_fallbacks,
             changes: 0,
             plain_revised,
+            fmt_rev: None,
         };
         let out = diff_blocks(&mut s.doc, &old, &new, &mut ctx, 0);
         if compare_notes {
@@ -1544,11 +1550,11 @@ fn strip_cell_props(c: &wordcraft_doc::props::CellProps) -> wordcraft_doc::props
 
 /// Build a formatting [`wordcraft_doc::props::PropChange`] when formatting tracking is active and
 /// `old` differs from `new`.
-fn fmt_prop_change<T: PartialEq>(doc: &mut Document, ctx: &DiffCtx<'_>, old: T, new: &T) -> Option<Box<wordcraft_doc::props::PropChange<T>>> {
+fn fmt_prop_change<T: PartialEq>(doc: &mut Document, ctx: &mut DiffCtx<'_>, old: T, new: &T) -> Option<Box<wordcraft_doc::props::PropChange<T>>> {
     if !ctx.opts.formatting || ctx.plain_revised || old == *new {
         return None;
     }
-    let fmt_rev = format_revision(doc, ctx.author, ctx.date);
+    let fmt_rev = format_revision(doc, ctx);
     wordcraft_doc::props::PropChange::boxed(fmt_rev, old)
 }
 
@@ -1574,7 +1580,7 @@ fn record_cell_change(
     if ctx.plain_revised || (!ctx.opts.formatting && ca.picture == cb.picture) || old == new {
         return None;
     }
-    let fmt_rev = format_revision(doc, ctx.author, ctx.date);
+    let fmt_rev = format_revision(doc, ctx);
     ctx.changes = ctx.changes.saturating_add(1);
     wordcraft_doc::props::PropChange::boxed(fmt_rev, old)
 }
@@ -1608,13 +1614,21 @@ fn diff_table(
     t
 }
 
-/// Find or create the formatting revision entry for `author` and `date`.
-fn format_revision(doc: &mut Document, author: &str, date: &str) -> u32 {
-    if let Some(i) = doc.revisions.iter().rposition(|r| r.kind == RevisionKind::Format && r.author == author && r.instant() == date) {
-        return u32::try_from(i).unwrap_or(u32::MAX);
+/// Find or create the formatting revision entry for the compare's author and date, caching
+/// the resolved index on `ctx` (see `DiffCtx::fmt_rev`).
+fn format_revision(doc: &mut Document, ctx: &mut DiffCtx<'_>) -> u32 {
+    if let Some(i) = ctx.fmt_rev {
+        return i;
     }
-    doc.revisions.push(crate::cmd::made_revision(RevisionKind::Format, author.to_string(), date.to_string()));
-    u32::try_from(doc.revisions.len().saturating_sub(1)).unwrap_or(u32::MAX)
+    let i = if let Some(i) = doc.revisions.iter().rposition(|r| r.kind == RevisionKind::Format && r.author == ctx.author && r.instant() == ctx.date) {
+        i
+    } else {
+        doc.revisions.push(crate::cmd::made_revision(RevisionKind::Format, ctx.author.to_string(), ctx.date.to_string()));
+        doc.revisions.len().saturating_sub(1)
+    };
+    let v = u32::try_from(i).unwrap_or(u32::MAX);
+    ctx.fmt_rev = Some(v);
+    v
 }
 
 /// Adopt `old_key` from `raw_media` into `doc` on first use, reusing the existing buffer without
@@ -2337,6 +2351,9 @@ fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, op
 /// marker's placeholder) maps to the marker's own range, which is the nearest formatting the
 /// object has.
 ///
+/// `track_spans` records per-source-run spans inside each token; it is decided for the paragraph
+/// pair (either side needing spans enables both), while `ruby_boundary` stays per-paragraph.
+///
 /// When `ruby_boundary` is true (i.e. `whiteSpace=false` on a paragraph containing a Ruby object),
 /// whitespace runs immediately touching Ruby objects are normalized directly during tokenization:
 /// - Leading whitespace (including tabs / Unicode spaces) right after a Ruby object accumulates
@@ -2345,7 +2362,7 @@ fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, op
 ///   when flattened objects precede it).
 /// - Contiguous whitespace tokens right before a Ruby object are absorbed into a preceding
 ///   whitespace-terminated word token (or coalesced into one whitespace token when standalone).
-fn tokens(p: &Paragraph, characters: bool, ruby_boundary: bool) -> Vec<Tok<'_>> {
+fn tokens(p: &Paragraph, characters: bool, ruby_boundary: bool, track_spans: bool) -> Vec<Tok<'_>> {
     struct State<'a> {
         v: Vec<Tok<'a>>,
         cur: String,
@@ -2416,7 +2433,7 @@ fn tokens(p: &Paragraph, characters: bool, ruby_boundary: bool) -> Vec<Tok<'_>> 
         cur_span_text_start: 0,
         cur_span_src: 0,
         characters,
-        track_spans: ruby_boundary,
+        track_spans,
         after_ruby: false,
     };
     let mut objects = p.objects.iter();
@@ -3296,7 +3313,11 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     };
     let plain_revised = ctx.plain_revised;
     let (ruby_a, ruby_b) = (has_ruby_ws_boundary(a, ctx.opts), has_ruby_ws_boundary(b, ctx.opts));
-    let (ta, tb) = (tokens(a, chars, ruby_a), tokens(b, chars, ruby_b));
+    // Span tracking is a pair-level decision: `Same` emission pairs spans from both sides, so
+    // if either paragraph needs them the other must collect them too, even though Ruby
+    // whitespace handling itself stays side-specific (`ruby_a` / `ruby_b` above).
+    let track_spans = ruby_a || ruby_b;
+    let (ta, tb) = (tokens(a, chars, ruby_a, track_spans), tokens(b, chars, ruby_b, track_spans));
     let (bounds_a, bounds_b) =
         (if ruby_a { token_ruby_boundaries(&ta) } else { Vec::new() }, if ruby_b { token_ruby_boundaries(&tb) } else { Vec::new() });
     let (mut a_props, mut b_props) = (SideProps::new(a), SideProps::new(b));

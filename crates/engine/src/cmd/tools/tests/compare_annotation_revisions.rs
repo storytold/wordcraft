@@ -3985,3 +3985,43 @@ fn compare_ruby_same_utf8_width_change_preserves_formatting_both_directions() {
         assert_eq!(resolve_para(&doc, "review.rejectAll").props_of_char(x_off).bold, Some(true));
     }
 }
+
+/// #8137: a Ruby guide present on only one side must not make the other side's mixed-run
+/// tokens look homogeneous: span tracking is enabled per paragraph, so when either side
+/// tracks spans the other side must collect them too, or `Same` emission reads the
+/// untracked side's first-run properties for the whole token and invents a formatting
+/// revision on unchanged text.
+#[test]
+fn compare_ruby_guide_on_one_side_only_preserves_same_token_formatting() {
+    let plain = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..CharProps::default() };
+    let ruby = ruby_with_text("A", "read", false);
+
+    let build = |guide: bool, suffix: &str| -> Paragraph {
+        let mut p = Paragraph::with_text("a", plain.clone());
+        let at = p.len();
+        p.insert_text(at, "x", &bold).unwrap();
+        let at = p.len();
+        p.insert_text(at, suffix, &plain).unwrap();
+        if guide {
+            let at = p.len();
+            p.insert_object(at, ruby.clone(), &plain).unwrap();
+        }
+        p
+    };
+    let resolve_para = |doc: &Document, cmd: &str| -> Paragraph {
+        let mut s = Session::new(doc.clone());
+        s.run(cmd, &json!({})).unwrap();
+        assert_all_revision_indices_valid(&s.doc);
+        s.doc.body[0].as_para().unwrap().clone()
+    };
+
+    for (tag, orig_guide, rev_guide) in [("ruby-guide-original-only", true, false), ("ruby-guide-revised-only", false, true)] {
+        let (_, doc) = compare_ruby_docs(tag, build(orig_guide, " old"), build(rev_guide, " new"), json!({"whiteSpace": false, "formatting": true}));
+        let p = doc.body[0].as_para().unwrap();
+        assert_eq!(p.props_of_char(1).bold, Some(true), "{tag}: unchanged x must stay bold before review resolution");
+        assert!(p.props_of_char(1).fmt_change.is_none(), "{tag}: unchanged x must not record a formatting revision");
+        assert_eq!(resolve_para(&doc, "review.acceptAll").props_of_char(1).bold, Some(true), "{tag}: Accept All must keep x bold");
+        assert_eq!(resolve_para(&doc, "review.rejectAll").props_of_char(1).bold, Some(true), "{tag}: Reject All must keep x bold");
+    }
+}
