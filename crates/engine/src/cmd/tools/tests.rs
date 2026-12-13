@@ -3693,7 +3693,11 @@ fn compare_style_numbering_remapped() {
 /// reference instead of binding to this document's unrelated list with that ID.
 #[test]
 fn compare_style_drops_numbering_missing_from_the_revised_document() {
-    let original = Document::from_text("Original text");
+    // The original document has its own, unrelated list with the ID the revised style references.
+    let mut original = Document::from_text("Original text");
+    let numbering = Arc::make_mut(&mut original.numbering);
+    let nid = numbering.add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    numbering.nums.iter_mut().find(|n| n.id == nid).expect("list added").id = 9999;
     let orig_path = std::env::temp_dir().join(format!("wc-compare-orphan-num-orig-{}.docx", std::process::id()));
     std::fs::write(&orig_path, wordcraft_docx::write(&original).unwrap()).unwrap();
 
@@ -3722,6 +3726,7 @@ fn compare_style_drops_numbering_missing_from_the_revised_document() {
 
     let st = s.doc.styles.get("OrphanList").expect("OrphanList style imported");
     assert_eq!(st.para.numbering, None, "a list missing from the revised document is not kept");
+    assert!(s.doc.numbering.num(9999).is_some(), "the original document's list 9999 is kept");
 
     let _ = std::fs::remove_file(orig_path);
     let _ = std::fs::remove_file(rev_path);
@@ -3731,7 +3736,16 @@ fn compare_style_drops_numbering_missing_from_the_revised_document() {
 /// numbering reference, rather than reusing an unrelated abstract with that ID or dangling.
 #[test]
 fn compare_style_drops_numbering_with_missing_abstract() {
-    let original = Document::from_text("Original text");
+    // The original document has its own, unrelated list 9999 over abstract 8888, the IDs the
+    // revised style's list uses.
+    let mut original = Document::from_text("Original text");
+    let numbering = Arc::make_mut(&mut original.numbering);
+    let nid = numbering.add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    let num = numbering.nums.iter_mut().find(|n| n.id == nid).expect("list added");
+    let aid = num.abstract_id;
+    num.id = 9999;
+    num.abstract_id = 8888;
+    numbering.abstracts.iter_mut().find(|a| a.id == aid).expect("abstract added").id = 8888;
     let orig_path = std::env::temp_dir().join(format!("wc-compare-orphan-abs-orig-{}.docx", std::process::id()));
     std::fs::write(&orig_path, wordcraft_docx::write(&original).unwrap()).unwrap();
 
@@ -3766,6 +3780,7 @@ fn compare_style_drops_numbering_with_missing_abstract() {
 
     let st = s.doc.styles.get("OrphanAbstract").expect("OrphanAbstract style imported");
     assert_eq!(st.para.numbering, None, "an instance without its abstract list is not kept");
+    assert_eq!(s.doc.numbering.num(9999).map(|n| n.abstract_id), Some(8888), "the original document's list 9999 is kept");
 
     let _ = std::fs::remove_file(orig_path);
     let _ = std::fs::remove_file(rev_path);
@@ -4018,6 +4033,48 @@ fn compare_style_records_old_numbering_provenance() {
     assert!(changed);
     assert_eq!(new.para_change.as_deref().expect("change kept").old.numbering, Some(wordcraft_doc::props::NumRef { num: 5, level: 0 }));
     assert!(!new.old_numbering_from_base, "the earlier change's old side was explicit");
+}
+
+/// #5841: the original style's pending numbering change survives a compare whose revised style
+/// keeps the same numbering but differs in other paragraph formatting.
+#[test]
+fn compare_style_keeps_num_change_when_only_other_para_formatting_differs() {
+    let numbering = Some(wordcraft_doc::props::NumRef { num: 7, level: 0 });
+    let old = wordcraft_doc::Style {
+        id: "List".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps {
+            numbering,
+            space_after: Some(6.0),
+            num_change: Some(Box::new(wordcraft_doc::props::NumChange { rev: 0, original: "1.".into() })),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut new = wordcraft_doc::Style {
+        id: "List".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps { numbering, space_after: Some(12.0), ..Default::default() },
+        ..Default::default()
+    };
+    let mut revisions = Vec::new();
+    assert!(crate::cmd::fmt_revisions::compare_style(&old, &mut new, &[], &mut revisions, "Reviewer", "2026-01-01T00:00:00Z"));
+    assert!(new.para_change.is_some(), "the spacing change is recorded");
+    assert_eq!(new.para.num_change, old.para.num_change, "the pending numbering marker is kept");
+
+    let mut renumbered = wordcraft_doc::Style {
+        id: "List".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps {
+            numbering: Some(wordcraft_doc::props::NumRef { num: 8, level: 0 }),
+            space_after: Some(12.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut revisions = Vec::new();
+    assert!(crate::cmd::fmt_revisions::compare_style(&old, &mut renumbered, &[], &mut revisions, "Reviewer", "2026-01-01T00:00:00Z"));
+    assert!(renumbered.para.num_change.is_none(), "a numbering change drops the stale marker");
 }
 
 /// #5841: comparing against plain text input skips style synchronization to keep customized styles intact.

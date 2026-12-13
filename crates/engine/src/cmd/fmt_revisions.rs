@@ -350,7 +350,10 @@ pub(crate) fn compare_style(
             new.para.fmt_change = None;
             changed = true;
         }
-        if same_para && new.para.num_change.is_none() && old.para.num_change.is_some() {
+        // The original's pending numbering change still applies while the numbering itself is
+        // unchanged, even when other paragraph formatting (e.g. spacing) differs.
+        let same_numbering = old.para.numbering == new.para.numbering && old.numbering_from_base == new.numbering_from_base;
+        if same_numbering && new.para.num_change.is_none() && old.para.num_change.is_some() {
             new.para.num_change = old.para.num_change.clone();
         }
     }
