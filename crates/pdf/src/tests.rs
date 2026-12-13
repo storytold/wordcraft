@@ -10,6 +10,72 @@ use crate::*;
 use wordcraft_layout::LayoutOptions;
 use wordcraft_layout::display::DisplayOptions;
 
+/// A note follows its mark even when the layout paints the endnote first, two adjacent
+/// marks look alike, or a note has more than one paragraph (#7472).
+#[test]
+fn tagged_notes_follow_their_own_reference_marks() {
+    use hayro_syntax::object::{Dict, Name, Object};
+    use wordcraft_doc::{PartKind, para::NoteKind};
+
+    fn roles(obj: Object<'_>, out: &mut Vec<String>) {
+        match obj {
+            Object::Array(array) => array.iter::<Object>().for_each(|kid| roles(kid, out)),
+            Object::Dict(dict) => {
+                let role = dict.get::<Name>(b"S");
+                if let Some(role) = &role {
+                    out.push(String::from_utf8_lossy(role.as_ref()).into_owned());
+                }
+                if let Some(kids) = dict.get::<Object>(b"K") {
+                    roles(kids, out);
+                }
+                if role.is_some() {
+                    out.push("/".into());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut doc = Document::new();
+    let mut paragraph = Paragraph::with_text("Sources", CharProps::default());
+    for (kind, part, mark, count) in [
+        (NoteKind::Footnote, PartKind::Footnote, "", 1),
+        (NoteKind::Endnote, PartKind::Endnote, "**", 2),
+        (NoteKind::Footnote, PartKind::Footnote, "**", 3),
+    ] {
+        let id = doc.try_add_part(part, Vec::new()).unwrap();
+        let reference = InlineObject::NoteRef { id, kind, custom: mark.into() };
+        paragraph.insert_object(paragraph.len(), reference.clone(), &Default::default()).unwrap();
+        let mut first = Paragraph::with_text(" First paragraph", Default::default());
+        if count == 2 {
+            // DOCX stores the custom marker as text inside the note. With the same
+            // character properties this would be painted in one run with its body.
+            first.insert_text(0, mark, &Default::default()).unwrap();
+        } else {
+            first.insert_object(0, reference, &Default::default()).unwrap();
+        }
+        let mut blocks = vec![para_block(first)];
+        blocks.extend((1..count).map(|_| para_block(Paragraph::with_text("Continuation", Default::default()))));
+        doc.set_story(StoryRef::Part(id), blocks).unwrap();
+    }
+    let mut table = Table::new(1, 1, 300.0);
+    table.rows[0].cells[0].props.text_direction = wordcraft_doc::props::TextDirection::Down;
+    table.rows[0].cells[0].blocks = vec![para_block(paragraph.clone())];
+    let marks =
+        concat!("P Reference Lbl / / Note Lbl / P / / ", "Reference Lbl / / Note Lbl / P / P / / ", "Reference Lbl / / Note Lbl / P / P / P / / /");
+    for (block, expected) in
+        [(para_block(paragraph), format!("Document {marks} /")), (Arc::new(Block::Table(table)), format!("Document Table TR TD {marks} / / / /"))]
+    {
+        doc.body = vec![block];
+        let pdf = hayro_syntax::Pdf::new(export(&doc, &PdfOptions::default()).unwrap()).unwrap();
+        let catalog = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+        let tree = catalog.get::<Dict>(b"StructTreeRoot").unwrap();
+        let mut actual = Vec::new();
+        roles(tree.get::<Object>(b"K").unwrap(), &mut actual);
+        assert_eq!(actual.join(" "), expected);
+    }
+}
+
 /// Verify preset lines and connectors emit the requested PDF line-cap operator.
 #[test]
 fn shape_line_caps_reach_pdf_content() {

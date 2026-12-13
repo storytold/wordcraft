@@ -33,6 +33,13 @@ pub(crate) use page::rule_width;
 pub use page::{CHANGE_BAR, ItemDisplay, MOVE_COLOR, object_display, page_display, page_layers, revision_color};
 pub use paint::{Paint, Stroke, paint_for};
 
+/// One reference mark in its source paragraph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoteMark {
+    pub part: u32,
+    pub cluster: usize,
+}
+
 #[derive(Clone, Debug)]
 pub enum Draw {
     Glyphs {
@@ -47,6 +54,9 @@ pub enum Draw {
         /// The text these glyphs show (for PDF text extraction), and the hyperlink.
         text: String,
         link: Option<String>,
+        /// The note part and the source cluster of its mark (several vertical glyphs can
+        /// draw one mark, whereas adjacent references can target the same part).
+        note: Option<NoteMark>,
         /// Byte range of `text` each glyph shows (one per glyph; a ligature's range covers all
         /// its characters). Empty when unknown: the PDF writer then guesses from the font.
         ranges: Vec<std::ops::Range<usize>>,

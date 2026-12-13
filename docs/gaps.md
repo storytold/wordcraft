@@ -81,6 +81,8 @@ Print Markup text-copy exports also walk paragraph objects once when collecting 
 
 Active footnote and endnote text stays readable while editing (#2545). This fixes a display-context defect; the broader fidelity, accessibility and readiness gates below are unchanged.
 
+Tagged PDFs expose each footnote and endnote at its reference in the reading order (#7472). Clickable note navigation is tracked in #7288.
+
 Russian language-aware sorting now keeps ё with е instead of after я, with the diaeresis as a secondary difference. Composed and decomposed ё and й compare equally. Fixed synthetic collation tests cover order, case and index headings; this does not establish full Cyrillic or CLDR collation parity.
 
 Table sorting and formulas use decimal points for Cuban and Peruvian Spanish (`es-CU`, `es-PE`),
@@ -214,6 +216,8 @@ Table rows and cells inside `mc:AlternateContent` use the same selected-branch p
 Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
 
 ## Revision history
+
+> 2026-12-12 · Tagged PDF note structure covers automatic and custom marks (#7472).
 
 > 2026-11-10 · Gap 1: the opt-in `cargo xtask docx-corpus` runner opens, renders, saves and reopens a local `.docx` directory and reports text and page-count differences; no corpus is checked in and no Word comparison exists, so the gap stays open and readiness is unchanged.
 

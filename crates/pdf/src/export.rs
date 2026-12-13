@@ -121,6 +121,10 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
     if let Some(o) = ex.outline(pages) {
         pdf.set_outline(o);
     }
+    let mut display = opts.display_options();
+    if opts.tagged {
+        display.note_labels = super::tags::note_labels(doc).map(std::sync::Arc::new);
+    }
     for sheet in sheets {
         let size = Size::from_wh(clamp_side(sheet.width), clamp_side(sheet.height)).ok_or(PdfError::NoPages)?;
         let mut kp = pdf.start_page_with(PageSettings::new(size));
@@ -135,7 +139,7 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
                 surface.push_clip_path(clip, &FillRule::NonZero);
             }
             surface.push_transform(&Transform::from_row(fit.k, 0.0, 0.0, fit.k, fit.dx, fit.dy));
-            ex.page(&mut surface, page, clamp_side(fit.page_w), clamp_side(page.h));
+            ex.page(&mut surface, page, clamp_side(fit.page_w), clamp_side(page.h), &display);
             surface.pop();
             if clip.is_some() {
                 surface.pop();
