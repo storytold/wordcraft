@@ -801,7 +801,7 @@ fn check_dup_main(pkg: &Package, acc: &mut Acc) {
     // through an altChunk is content, not a second main document or an XML part: the XML classifier
     // excludes it (never the part an officeDocument relationship selects), and its contents are not
     // examined. Every such excluded part with an XML content type is noted, main-typed or not.
-    let alt_chunks = relationship_targets(pkg, "aFChunk");
+    let alt_chunks = relationship_targets_unfiltered(pkg, "aFChunk");
     let mut main_typed: Vec<&str> = Vec::new();
     for e in pkg.entries.iter().filter(|e| !e.is_dir && !e.name.eq_ignore_ascii_case("[Content_Types].xml")) {
         let name = e.name.as_str();
@@ -4653,6 +4653,39 @@ fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
     set
 }
 
+/// Collect lowercased internal target paths for an official relationship kind from every
+/// relationships part, without the establishment gate [`relationship_targets`] applies.
+///
+/// This mirrors the loader's `classified_xml_parts` exclusion (see `package.rs`), which
+/// collects `aFChunk` targets from all relationships parts — its only guard is
+/// `exclusion_sound` — when deciding which parts to exclude from XML examination. It exists
+/// solely for `check_dup_main`'s coverage reporting: a part the loader excluded on the
+/// strength of an orphan relationships part must still receive its "contents were not
+/// examined" note, even though that relationships part is not established. Do not use it
+/// for classification or grading decisions, which stay gated on establishment.
+fn relationship_targets_unfiltered(pkg: &Package, kind: &str) -> HashSet<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*2,type.HashSet*2";
+        scope: "source-local bounded extraction from all relationships parts, mirroring the loader's classified_xml_parts aFChunk exclusion for coverage reporting; no establishment gate and no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let mut set = HashSet::new();
+    for rp in &pkg.rels {
+        for r in &rp.rels {
+            if r.role.kind() == Some(kind)
+                && let Some(t) = &r.target_abs
+            {
+                set.insert(t.to_ascii_lowercase());
+            }
+        }
+    }
+    set
+}
+
 /// Determine the expected media format kind from file extension or content type.
 fn media_kind(name: &str, ct: Option<&str>) -> Option<&'static str> {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
@@ -8176,6 +8209,31 @@ mod budget_tests {
         assert!(unknown.coverage_notes.is_empty());
         assert_eq!(unknown.findings.len(), 2);
         assert!(unknown.findings.iter().all(|f| f.severity == Severity::Error && !f.message.contains("relationship reaches")));
+    }
+
+    #[test]
+    fn orphan_rels_altchunk_target_keeps_embedded_coverage_note() {
+        // The loader's `classified_xml_parts` collects aFChunk targets from every relationships
+        // part (ungated), so an orphan relationships part still excludes its ZIP-bodied,
+        // XML-typed target from XML examination. `check_dup_main` must mirror that set for its
+        // coverage note even though the relationships part is not established (its owner
+        // `word/ghost.xml` is absent): the "contents were not examined" note must not disappear.
+        let report = validate_bytes(&tiny_zip(&[
+            ("[Content_Types].xml", content_types_with_override("word/blob.xml", "application/xml")),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+            ("word/_rels/ghost.xml.rels", rels(&format!(r#"<Relationship Id="rChunk" Type="{NS_R}/aFChunk" Target="blob.xml"/>"#))),
+            ("word/blob.xml", minimal_zip()),
+        ]));
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|note| note == "word/blob.xml is a package embedded through an altChunk relationship; its contents were not examined"),
+            "{report:?}"
+        );
+        assert!(!report.findings.iter().any(|f| f.rule == "CT-DUP-MAIN" && f.part.as_deref() == Some("word/blob.xml")), "{report:?}");
     }
 
     #[test]
