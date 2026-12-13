@@ -4661,8 +4661,11 @@ fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
 /// `exclusion_sound` — when deciding which parts to exclude from XML examination. It exists
 /// solely for `check_dup_main`'s coverage reporting: a part the loader excluded on the
 /// strength of an orphan relationships part must still receive its "contents were not
-/// examined" note, even though that relationships part is not established. Do not use it
-/// for classification or grading decisions, which stay gated on establishment.
+/// examined" note, even though that relationships part is not established. The set feeds
+/// `check_dup_main`'s embedded determination, which controls both the coverage note and
+/// duplicate-main cardinality: a loader-excluded embedded part is not counted as a second
+/// main document. Do not use it for classification or grading decisions, which stay gated
+/// on establishment.
 fn relationship_targets_unfiltered(pkg: &Package, kind: &str) -> HashSet<String> {
     observation_contract! {
         rules: "-";
@@ -4679,7 +4682,7 @@ fn relationship_targets_unfiltered(pkg: &Package, kind: &str) -> HashSet<String>
             if r.role.kind() == Some(kind)
                 && let Some(t) = &r.target_abs
             {
-                set.insert(t.to_ascii_lowercase());
+                set.insert(t.trim_start_matches('/').to_ascii_lowercase());
             }
         }
     }
@@ -8234,6 +8237,52 @@ mod budget_tests {
             "{report:?}"
         );
         assert!(!report.findings.iter().any(|f| f.rule == "CT-DUP-MAIN" && f.part.as_deref() == Some("word/blob.xml")), "{report:?}");
+    }
+
+    #[test]
+    fn orphan_rels_altchunk_encoded_target_keeps_embedded_coverage_note() {
+        // The encoded target `/%2Fword/blob.xml` resolves with a leading slash after
+        // percent-decoding, so membership in the embedded-part set must be tested against the
+        // loader-normalized form (`word/blob.xml`).
+        let report = validate_bytes(&tiny_zip(&[
+            ("[Content_Types].xml", content_types_with_override("word/blob.xml", "application/xml")),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+            ("word/_rels/ghost.xml.rels", rels(&format!(r#"<Relationship Id="rChunk" Type="{NS_R}/aFChunk" Target="/%2Fword/blob.xml"/>"#))),
+            ("word/blob.xml", minimal_zip()),
+        ]));
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|note| note == "word/blob.xml is a package embedded through an altChunk relationship; its contents were not examined"),
+            "{report:?}"
+        );
+        assert!(!report.findings.iter().any(|f| f.rule == "CT-DUP-MAIN" && f.part.as_deref() == Some("word/blob.xml")), "{report:?}");
+    }
+
+    #[test]
+    fn orphan_rels_altchunk_encoded_main_typed_target_is_not_a_duplicate_main() {
+        // A loader-excluded embedded part reached through an encoded altChunk target must keep
+        // its CT-DUP-MAIN coverage note and must not be counted as a second main document.
+        let report = validate_bytes(&tiny_zip(&[
+            ("[Content_Types].xml", content_types_with_override("word/blob.xml", package::MAIN_CONTENT_TYPE)),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+            ("word/_rels/ghost.xml.rels", rels(&format!(r#"<Relationship Id="rChunk" Type="{NS_R}/aFChunk" Target="/%2Fword/blob.xml"/>"#))),
+            ("word/blob.xml", minimal_zip()),
+        ]));
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|note| note
+                    == "CT-DUP-MAIN: word/blob.xml is a package embedded through an altChunk relationship; its contents were not examined"),
+            "{report:?}"
+        );
+        assert!(!report.findings.iter().any(|f| f.rule == "CT-DUP-MAIN"), "{report:?}");
     }
 
     #[test]
