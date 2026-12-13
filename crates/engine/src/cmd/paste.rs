@@ -310,21 +310,66 @@ fn source_url(html: &str) -> Option<&str> {
     (!url.is_empty()).then_some(url)
 }
 
-/// Resolve an HTML `<img src>` to an `http://` or `https://` URL, using `base` (e.g. CF_HTML
-/// `SourceURL`) for relative or protocol-relative references. Non-HTTP schemes (`data:`, `file:`,
-/// etc.) return `None`.
+/// Longest image URL a paste resolves or fetches, bytes. Longer `<img src>` values, and relative
+/// ones under a longer base, are skipped, so each reference costs work bounded by this and not by
+/// the clipboard's `SourceURL` (#3292).
 #[cfg(not(target_arch = "wasm32"))]
-fn resolve_remote_url(src: &str, base: Option<&str>) -> Option<String> {
+const MAX_URL: usize = 16 << 10;
+
+/// Whether `s` starts with the ASCII `prefix`, ignoring case, without copying `s`.
+#[cfg(not(target_arch = "wasm32"))]
+fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.as_bytes().get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// A paste's base URL (e.g. CF_HTML `SourceURL`), parsed once per paste.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct BaseUrl {
+    /// Whether the base is `http://`, so protocol-relative references keep plain HTTP.
+    http: bool,
+    /// `scheme://authority`, `path?query` (`/` when absent), the length of its path, and of its
+    /// directory (through the last `/`). `None` unless the base is HTTP(S) and at most [`MAX_URL`].
+    parts: Option<(String, String, usize, usize)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BaseUrl {
+    fn parse(base: Option<&str>) -> Self {
+        let Some(base) = base.map(str::trim) else { return Self::default() };
+        let http = starts_with_ci(base, "http://");
+        if (!http && !starts_with_ci(base, "https://")) || base.len() > MAX_URL {
+            return Self { http, parts: None };
+        }
+        let parts = base.find("://").map(|i| i + 3).and_then(|scheme_end| {
+            let after_scheme = base.get(scheme_end..)?;
+            let (authority, path_and_rest) = match after_scheme.find('/') {
+                Some(i) => (&base[..scheme_end + i], &after_scheme[i..]),
+                None => (base, "/"),
+            };
+            let path_and_query = path_and_rest.split('#').next().unwrap_or("/");
+            let path = path_and_query.split('?').next().unwrap_or("/");
+            let dir = path.rfind('/').map_or(0, |i| i + 1);
+            Some((authority.to_string(), path_and_query.to_string(), path.len(), dir))
+        });
+        Self { http, parts }
+    }
+}
+
+/// Resolve an HTML `<img src>` to an `http://` or `https://` URL, using `base` for relative or
+/// protocol-relative references. Non-HTTP schemes (`data:`, `file:`, etc.) and URLs longer than
+/// [`MAX_URL`] return `None`.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_remote_url(src: &str, base: &BaseUrl) -> Option<String> {
     let src = src.trim();
-    if src.is_empty() {
+    if src.is_empty() || src.len() > MAX_URL {
         return None;
     }
-    let lower = src.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
+    if starts_with_ci(src, "http://") || starts_with_ci(src, "https://") {
         return Some(src.to_string());
     }
     if src.starts_with("//") {
-        let scheme = if base.is_some_and(|b| b.trim_start().to_ascii_lowercase().starts_with("http://")) { "http:" } else { "https:" };
+        let scheme = if base.http { "http:" } else { "https:" };
         return Some(format!("{scheme}{src}"));
     }
     // Reject any other explicit scheme (`data:`, `file:`, `javascript:`, ...).
@@ -332,40 +377,25 @@ fn resolve_remote_url(src: &str, base: Option<&str>) -> Option<String> {
     if before_delim.contains(':') {
         return None;
     }
-    let base = base?.trim();
-    let base_lower = base.to_ascii_lowercase();
-    if !base_lower.starts_with("http://") && !base_lower.starts_with("https://") {
+    let (authority, path_and_query, path_len, dir_len) = base.parts.as_ref()?;
+    let middle = match src.as_bytes()[0] {
+        b'/' => "",
+        b'#' => path_and_query.as_str(),
+        b'?' => &path_and_query[..*path_len],
+        _ if *dir_len == 0 => "/",
+        _ => &path_and_query[..*dir_len],
+    };
+    if authority.len() + middle.len() + src.len() > MAX_URL {
         return None;
     }
-    let scheme_end = base.find("://")? + 3;
-    let after_scheme = base.get(scheme_end..)?;
-    let (authority, path_and_rest) = match after_scheme.find('/') {
-        Some(i) => (&base[..scheme_end + i], &after_scheme[i..]),
-        None => (base, "/"),
-    };
-    if src.starts_with('/') {
-        return Some(format!("{authority}{src}"));
-    }
-    let path_and_query = path_and_rest.split('#').next().unwrap_or("/");
-    let path = path_and_query.split('?').next().unwrap_or("/");
-    if src.starts_with('#') {
-        return Some(format!("{authority}{path_and_query}{src}"));
-    }
-    if src.starts_with('?') {
-        return Some(format!("{authority}{path}{src}"));
-    }
-    let dir = match path.rfind('/') {
-        Some(i) => &path[..=i],
-        None => "/",
-    };
-    Some(format!("{authority}{dir}{src}"))
+    Some(format!("{authority}{middle}{src}"))
 }
 
 /// Bounded HTTP/HTTPS image fetcher for pasted HTML fragments (#3292).
 #[cfg(not(target_arch = "wasm32"))]
 struct RemoteImages {
     agent: ureq::Agent,
-    base: Option<String>,
+    base: BaseUrl,
     started: std::time::Instant,
     left: std::cell::Cell<u64>,
     fetches: std::cell::Cell<usize>,
@@ -384,7 +414,7 @@ impl RemoteImages {
         let config = ureq::Agent::config_builder().timeout_global(Some(Self::TIMEOUT)).max_redirects(5).http_status_as_error(false).build();
         Self {
             agent: config.into(),
-            base: base.map(str::to_string),
+            base: BaseUrl::parse(base),
             started: std::time::Instant::now(),
             left: std::cell::Cell::new(Self::BUDGET),
             fetches: std::cell::Cell::new(0),
@@ -398,9 +428,12 @@ impl RemoteImages {
         left.map(|_| ())
     }
 
+    /// The picture at `src`. The cache is keyed by the trimmed `src` (the base is fixed for the
+    /// paste), so a repeated reference is answered without resolving it again, even after the
+    /// deadline or the fetch limit; a new reference after either is skipped before resolution.
     fn load(&self, src: &str) -> Option<Arc<Vec<u8>>> {
-        let url = resolve_remote_url(src, self.base.as_deref())?;
-        if let Some(cached) = self.cache.borrow().get(&url) {
+        let src = src.trim();
+        if let Some(cached) = self.cache.borrow().get(src) {
             let data = cached.as_ref()?.clone();
             self.charge(data.len())?;
             return Some(data);
@@ -408,9 +441,10 @@ impl RemoteImages {
         if self.fetches.get() >= Self::MAX_IMAGES || self.started.elapsed() >= Self::TOTAL_DEADLINE {
             return None;
         }
+        let url = resolve_remote_url(src, &self.base)?;
         self.fetches.set(self.fetches.get() + 1);
         let data = self.fetch(&url).map(Arc::new);
-        self.cache.borrow_mut().insert(url, data.clone());
+        self.cache.borrow_mut().insert(src.to_string(), data.clone());
         data
     }
 
@@ -776,4 +810,30 @@ fn adopt(s: &mut Session, src: Document) -> Fragment {
     }
     unlink_sections(&mut frag.blocks);
     frag
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_urls_resolve_against_an_ordinary_base_but_not_an_oversized_one() {
+        let base = BaseUrl::parse(Some(" http://example.com/a/post.html?x=1#top "));
+        let r = |src| resolve_remote_url(src, &base);
+        assert_eq!(r("pic.png").as_deref(), Some("http://example.com/a/pic.png"));
+        assert_eq!(r("/pic.png").as_deref(), Some("http://example.com/pic.png"));
+        assert_eq!(r("?y=2").as_deref(), Some("http://example.com/a/post.html?y=2"));
+        assert_eq!(r("#f").as_deref(), Some("http://example.com/a/post.html?x=1#f"));
+        assert_eq!(r("//cdn.example.com/p.png").as_deref(), Some("http://cdn.example.com/p.png"));
+        assert_eq!(r("data:image/png;base64,AAAA"), None);
+
+        // A clipboard `SourceURL` past the bound resolves no relative reference, so each one
+        // costs no more than the bound, while absolute and protocol-relative ones still resolve.
+        let huge = BaseUrl::parse(Some(&format!("http://example.com/{}/post.html", "d".repeat(MAX_URL))));
+        assert_eq!(resolve_remote_url("pic.png", &huge), None);
+        assert_eq!(resolve_remote_url("/pic.png", &huge), None);
+        assert_eq!(resolve_remote_url("//cdn.example.com/p.png", &huge).as_deref(), Some("http://cdn.example.com/p.png"));
+        assert!(resolve_remote_url("https://example.com/p.png", &huge).is_some());
+        assert_eq!(resolve_remote_url(&format!("https://example.com/{}", "p".repeat(MAX_URL)), &huge), None);
+    }
 }
