@@ -1458,12 +1458,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
         let start = b.len();
         let mut content = start..start;
         for (index, (it, &split)) in (c.items.start..).zip(items.iter().zip(splits)) {
-            if index == c.content.start {
-                content.start = b.len();
-            }
-            if index == c.content.end {
-                content.end = b.len();
-            }
+            record_split_content_boundary(&c.content, &mut content, index, b.len());
             // A background picture: the part above the cut stays, and the continuation's area
             // shows the rest of it, from the cut down.
             if let Placed::Clip { rect, spin, items: pictures } = it
@@ -1573,12 +1568,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 }
             }
         }
-        if c.content.start == c.items.end {
-            content.start = b.len();
-        }
-        if c.content.end == c.items.end {
-            content.end = b.len();
-        }
+        record_split_content_boundary(&c.content, &mut content, c.items.end, b.len());
         parts.push(CellPart { top: c.top, items: start..b.len(), content, end: end.map(|e| e - shift), align: None });
     }
     // The part left on the page is placed and never split again.
@@ -1662,6 +1652,17 @@ fn shorter(items: &[Placed], by: f32) -> Vec<Placed> {
             other => other.clone(),
         })
         .collect()
+}
+
+/// Record where an original content boundary lands among the continuation items.
+/// An empty range records both ends at the same boundary.
+fn record_split_content_boundary(source: &std::ops::Range<usize>, tail: &mut std::ops::Range<usize>, index: usize, items: usize) {
+    if index == source.start {
+        tail.start = items;
+    }
+    if index == source.end {
+        tail.end = items;
+    }
 }
 
 type CellItems<'a> = Vec<std::borrow::Cow<'a, [Placed]>>;
