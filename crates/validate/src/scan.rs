@@ -708,9 +708,10 @@ impl AltSuppress {
     }
 }
 
-/// Check whether an element identifier corresponds to `mc:AlternateContent`.
+/// Check whether an element identifier corresponds to `mc:AlternateContent` (or an
+/// `AlternateContent` whose namespace is unresolved, matching `scan_part`'s `enter_alt`).
 fn is_alternate_content(id: &ElemId) -> bool {
-    id.ns == Some(NS_MC.as_bytes()) && id.local == "AlternateContent"
+    id.local == "AlternateContent" && (id.ns == Some(NS_MC.as_bytes()) || id.unknown.is_some())
 }
 
 /// The last observed direct block child of a table cell.

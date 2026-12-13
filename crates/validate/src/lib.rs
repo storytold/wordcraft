@@ -12503,4 +12503,80 @@ mod entity_spelling_8183_tests {
         );
         assert_eq!(mv_nested.verdict, Verdict::Incomplete, "{mv_nested:?}");
     }
+
+    #[test]
+    fn r4_n5_unresolved_mc_namespace_suppresses_alternate_content_in_aux_parsers() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+
+        // Direction 1: Ex part with Choice Ex 3 and Fallback Ex 1 under literal, &a;, and &n; MC namespace bindings.
+        for (label, mc_attr) in [("literal", NS_MC), ("single-entity", "&a;"), ("nested-entity", "&n;")] {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY a "{NS_MC}"><!ENTITY n "&a;"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{mc_attr}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"><e:commentEx e:paraId="00000003"/></mc:Choice><mc:Fallback><e:commentEx e:paraId="00000001"/></mc:Fallback></mc:AlternateContent></e:commentsEx>"#
+            );
+            let bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let rep = doc_check(&bytes);
+            assert!(
+                !rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+                "Ex MC binding ({label}) must not leak unselected Choice Ex 3 warnings: {rep:?}"
+            );
+            assert_eq!(rep.verdict, Verdict::Incomplete, "Ex MC binding ({label}) must be Incomplete: {rep:?}");
+            let full = validate_bytes(&bytes);
+            assert!(!full.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "full Ex MC ({label}): {full:?}");
+            assert_eq!(full.verdict, Verdict::Incomplete, "full Ex MC ({label}): {full:?}");
+
+            // Direct aux parse: zero leaked entries and guard.unresolved() == true.
+            let mut guard = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            let parsed = scan::parse_comments_extended(&ext_xml, 100, &mut guard).expect("valid XML");
+            assert!(parsed.entries.is_empty(), "direct Ex MC ({label}) must suppress both branches");
+            assert!(guard.unresolved(), "direct Ex MC ({label}) must mark guard unresolved");
+        }
+
+        // Direction 1 with genuine sibling Ex 5 outside unresolved-MC wrapper: Ex 5 keeps its 2 warnings, Ex 3/1 earn 0.
+        let ext_sibling = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY a "{NS_MC}"><!ENTITY n "&a;"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="&a;" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"><e:commentEx e:paraId="00000003"/></mc:Choice><mc:Fallback><e:commentEx e:paraId="00000001"/></mc:Fallback></mc:AlternateContent><e:commentEx e:paraId="00000005"/></e:commentsEx>"#
+        );
+        let ext_sib_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_sibling, Some(&cids_only_1)));
+        let ext_sib_links: Vec<_> = ext_sib_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(ext_sib_links.len(), 2, "genuine sibling Ex 5 must retain its 2 warnings: {ext_sib_rep:?}");
+        assert!(ext_sib_links.iter().all(|f| f.message.contains("00000005")), "{ext_sib_rep:?}");
+        assert_eq!(ext_sib_rep.verdict, Verdict::Incomplete, "{ext_sib_rep:?}");
+
+        // Direction 2: IDs part with Choice CID 4 and Fallback CID 1 under literal, &a;, and &n; MC bindings.
+        for (label, mc_attr) in [("literal", NS_MC), ("single-entity", "&a;"), ("nested-entity", "&n;")] {
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ENTITY a "{NS_MC}"><!ENTITY n "&a;"><!ELEMENT c:commentsIds ANY>]><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{mc_attr}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"><c:commentId c:paraId="00000004" c:durableId="00000004"/></mc:Choice><mc:Fallback><c:commentId c:paraId="00000001" c:durableId="00000001"/></mc:Fallback></mc:AlternateContent></c:commentsIds>"#
+            );
+            let bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let rep = doc_check(&bytes);
+            assert!(
+                !rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+                "IDs MC binding ({label}) must not leak unselected Choice CID 4 warning: {rep:?}"
+            );
+            assert_eq!(rep.verdict, Verdict::Incomplete, "IDs MC binding ({label}) must be Incomplete: {rep:?}");
+            let full = validate_bytes(&bytes);
+            assert!(!full.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "full IDs MC ({label}): {full:?}");
+            assert_eq!(full.verdict, Verdict::Incomplete, "full IDs MC ({label}): {full:?}");
+
+            let mut guard = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+            let (ids, _) = scan::parse_comments_ids(&cids_xml, 100, &mut guard).expect("valid XML");
+            assert!(ids.is_empty(), "direct IDs MC ({label}) must suppress both branches");
+            assert!(guard.unresolved(), "direct IDs MC ({label}) must mark guard unresolved");
+        }
+
+        // Direction 2 with genuine sibling CID 5 outside unresolved-MC wrapper: CID 5 keeps its 1 warning, CID 4/1 earn 0.
+        let cids_sibling = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ENTITY a "{NS_MC}"><!ENTITY n "&a;"><!ELEMENT c:commentsIds ANY>]><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="&a;" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"><c:commentId c:paraId="00000004" c:durableId="00000004"/></mc:Choice><mc:Fallback><c:commentId c:paraId="00000001" c:durableId="00000001"/></mc:Fallback></mc:AlternateContent><c:commentId c:paraId="00000005" c:durableId="00000005"/></c:commentsIds>"#
+        );
+        let cids_sib_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_sibling)));
+        let cids_sib_links: Vec<_> = cids_sib_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(cids_sib_links.len(), 1, "genuine sibling CID 5 must retain its 1 warning: {cids_sib_rep:?}");
+        assert!(cids_sib_links[0].message.contains("00000005"), "{cids_sib_rep:?}");
+        assert_eq!(cids_sib_rep.verdict, Verdict::Incomplete, "{cids_sib_rep:?}");
+    }
 }
