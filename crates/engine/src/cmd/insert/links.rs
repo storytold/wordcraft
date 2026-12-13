@@ -54,7 +54,22 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Params("`url` must be non-empty and at most 4096 UTF-8 bytes".into()));
     }
     let style = Some("Hyperlink".to_string());
-    if s.sel.is_collapsed() {
+    let rows = column_link_rows(s);
+    if !rows.is_empty() {
+        // A column (block) selection: each row's piece is linked and keeps its text. The block
+        // isn't one line of text, so there is no text to display to retype (#8602). A text that
+        // differs from the block's own is not applied, and the caller is told so (#8541).
+        let kept = p::str(v, "text").is_some_and(|t| !t.is_empty() && s.selected_text() != t);
+        for (a, b) in &rows {
+            s.doc.format_range(a, b, &|c| {
+                c.link = Some(url.clone());
+                c.style = style.clone();
+            })?;
+        }
+        if kept {
+            return kept_text_result(s);
+        }
+    } else if s.sel.is_collapsed() {
         let text = p::str(v, "text").unwrap_or(&label).to_string();
         let mut props = s.typing_props();
         props.link = Some(url.clone());
@@ -84,14 +99,27 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
             c.style = style.clone();
         })?;
         if kept {
-            const KEPT: &str = "Text to display was not applied: the selection is linked with its own text.";
-            s.status = KEPT.into();
-            let mut out = sel_result(s)?;
-            out["warning"] = json!(KEPT);
-            return Ok(out);
+            return kept_text_result(s);
         }
     }
     sel_result(s)
+}
+
+/// The result of a link whose Text to display was not applied: the status line and the result's
+/// `warning` both say the selection kept its own text (#8541).
+fn kept_text_result(s: &mut Session) -> CmdResult {
+    const KEPT: &str = "Text to display was not applied: the selection is linked with its own text.";
+    s.status = KEPT.into();
+    let mut out = sel_result(s)?;
+    out["warning"] = json!(KEPT);
+    Ok(out)
+}
+
+/// The pieces of a column (block) selection that a link goes on: each row's text. Empty without
+/// a block, and for a block that holds no text. An empty cell is left out, so its paragraph mark
+/// takes no link (#413).
+pub(crate) fn column_link_rows(s: &Session) -> Vec<(Pos, Pos)> {
+    crate::cmd::format::column_rows(s).unwrap_or_default().into_iter().filter(|(a, b)| a != b).collect()
 }
 
 /// What can't stand in one line of text: breaks, and pictures or fields.

@@ -233,7 +233,7 @@ fn selected_text_box(s: &Session) -> Option<(Pos, Pos)> {
 
 /// The non-empty rows of a column selection, if one is active. Of whole cells, every paragraph:
 /// an empty one's mark takes the formatting.
-fn column_rows(s: &Session) -> Option<Vec<(Pos, Pos)>> {
+pub(super) fn column_rows(s: &Session) -> Option<Vec<(Pos, Pos)>> {
     let segs = s.column_segments()?;
     let cells = s.cell_range().is_some();
     let rows: Vec<(Pos, Pos)> = segs

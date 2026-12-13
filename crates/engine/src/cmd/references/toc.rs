@@ -552,6 +552,23 @@ fn bookmark_heading(s: &mut Session, path: &Path, lead: usize) -> Result<String,
     };
     shift(&mut s.sel.anchor);
     shift(&mut s.sel.focus);
+    // A column (block) selection keeps its pieces of that paragraph too (#8602).
+    if let Some(block) = &mut s.column {
+        shift(&mut block.sel.anchor);
+        shift(&mut block.sel.focus);
+        for (a, b) in &mut block.segments {
+            // A piece from the heading's first letter starts after the new bookmark, not on it.
+            if a.story == StoryRef::Body && &a.path == path && a.off == 0 && lead == 0 {
+                a.off = MARK;
+            } else {
+                shift(a);
+            }
+            shift(b);
+            if b.path == a.path && b.off < a.off {
+                b.off = a.off;
+            }
+        }
+    }
     Ok(name)
 }
 
