@@ -118,11 +118,9 @@ impl PartGraph {
                 relationships.insert(key, vec![rp]);
             }
         }
-        for rps in relationships.values_mut() {
-            if rps.len() > 1 {
-                rps.sort_by(|a, b| a.name.cmp(&b.name));
-            }
-        }
+        // For collided keys, `pkg.entries` (and thus `pkg.rels`) is already sorted by
+        // `(name, leading_slashes)` during `package::load`, so multi-entry vectors are
+        // already in deterministic order.
         let mut memberships: BTreeMap<_, _> =
             names.keys().cloned().map(|id| (id, if complete { Membership::Unowned } else { Membership::Unknown })).collect();
         if owners == [OwnerContext::Fallback] {

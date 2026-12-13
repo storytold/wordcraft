@@ -306,7 +306,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*6,field.incomplete*7,field.rels*1,parser.parse_content_types*1,type.Vec*4";
+        collections: "field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.Vec*4";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -481,8 +481,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
     let discovery_complete = !entries_truncated && !unknown_unreadable && !package_rels_unavailable && !package_rels.is_some_and(|rp| rp.incomplete);
     let package_rels_collided = has_case_collision(&case_collided_names, "_rels/.rels");
-    let discovery_complete =
-        discovery_complete && !package_rels_collided && !rels.iter().any(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels") && rp.incomplete);
+    let discovery_complete = discovery_complete && !package_rels_collided;
     let xml_parts = classified_xml_parts(&entries, &content_types, &rels, discovery_complete);
     for e in entries.iter_mut().filter(|e| !e.is_dir) {
         if e.decoded.is_some() || e.decode_error.is_some() || e.bytes.is_none() {
@@ -506,7 +505,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         .and_then(|t| {
             canonical(&entries, t).map(|name| {
                 let trimmed = t.trim_start_matches('/');
-                if has_case_collision(&case_collided_names, &trimmed.to_ascii_lowercase()) { trimmed.to_string() } else { name }
+                if has_case_collision_name(&case_collided_names, trimmed) { trimmed.to_string() } else { name }
             })
         });
     let main = main_selection(main, package_rels_collapsed || package_rels_collided, main_ambiguous, discovery_complete);
@@ -628,7 +627,7 @@ fn glossary_part(
 
     if let Some(main) = main {
         let want = rels_part_name(main);
-        if case_collided_names.contains(&want.to_ascii_lowercase()) {
+        if has_case_collision_name(case_collided_names, &want) {
             return Resolution::Unknown("owner relationships part has case-colliding entries");
         }
         let rp = rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want));
@@ -642,7 +641,7 @@ fn glossary_part(
             && let Some(r) = rp.rels.iter().find(|r| !r.external && r.role.kind() == Some("glossaryDocument"))
             && let Some(t) = &r.target_abs
         {
-            if case_collided_names.contains(&t.trim_start_matches('/').to_ascii_lowercase()) {
+            if has_case_collision_name(case_collided_names, t) {
                 return Resolution::Unknown("case-colliding entries compete for this part");
             }
             if let Some(name) = canonical(entries, t) {
@@ -858,6 +857,21 @@ fn has_case_collision(case_collided_names: &HashSet<String>, folded_name: &str) 
     }
 
     !case_collided_names.is_empty() && case_collided_names.contains(folded_name)
+}
+
+/// Whether `name` (case-insensitive, leading `/` ignored) is in `case_collided_names`.
+/// Short-circuits before allocating a lowercased string when the set is empty.
+fn has_case_collision_name(case_collided_names: &HashSet<String>, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    !case_collided_names.is_empty() && case_collided_names.contains(&name.trim_start_matches('/').to_ascii_lowercase())
 }
 
 /// Whether `name` (case-insensitive, leading `/` ignored) has ASCII case-colliding twins in the
@@ -1872,7 +1886,7 @@ pub(crate) fn content_unavailable(pkg: &Package, name: &str) -> Resolution<bool>
 fn reachability(rels: &[RelsPart], case_collided_names: &HashSet<String>, main: Option<&str>) -> HashSet<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*2,type.HashMap*2,type.HashSet*5,type.Vec*4";
+        collections: "field.rels*2,type.HashMap*2,type.HashSet*5,type.Vec*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1893,12 +1907,7 @@ fn reachability(rels: &[RelsPart], case_collided_names: &HashSet<String>, main: 
     seen.insert("_rels/.rels".to_string());
     let mut queue: Vec<String> = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
-    let pkg_rels_iter: Vec<&RelsPart> = if has_case_collision(case_collided_names, "_rels/.rels") {
-        rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")).collect()
-    } else {
-        rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels")).into_iter().collect()
-    };
-    for rp in pkg_rels_iter {
+    for rp in rels.iter().filter(|r| r.name.eq_ignore_ascii_case("_rels/.rels")) {
         for r in &rp.rels {
             if let Some(t) = &r.target_abs {
                 seen.insert(t.to_ascii_lowercase());
