@@ -77,6 +77,15 @@ pub fn live_role(role: Role) -> LiveRole {
     }
 }
 
+/// The contract role a request asks for, in the vocabulary [`live_role`] answers in: a `Comment`
+/// writer is an `Edit` caller locally, so both name the same level.
+fn requested_role(role: LiveRole) -> LiveRole {
+    match role {
+        LiveRole::Comment => LiveRole::Edit,
+        other => other,
+    }
+}
+
 struct LockRecord {
     session: SessionId,
     expires_at_ms: u64,
@@ -96,6 +105,8 @@ pub struct ContractSession {
     next_token: RefCell<u64>,
     clock_ms: RefCell<u64>,
     texts: TextStore,
+    /// Journal entries [`ContractSession::sync_texts`] could not decode.
+    text_errors: RefCell<Vec<(u64, String)>>,
 }
 
 impl ContractSession {
@@ -115,6 +126,7 @@ impl ContractSession {
             next_token: RefCell::new(0),
             clock_ms: RefCell::new(0),
             texts,
+            text_errors: RefCell::new(Vec::new()),
         }
     }
 
@@ -140,7 +152,8 @@ impl ContractSession {
 
     /// Move the wrapper's logical clock, so a test can let a lock expire.
     pub fn advance_ms(&self, ms: u64) {
-        *self.clock_ms.borrow_mut() = self.clock_ms.borrow().saturating_add(ms);
+        let mut clock = self.clock_ms.borrow_mut();
+        *clock = clock.saturating_add(ms);
     }
 
     /// Submit one edit through the contract, holding [`ADAPTER_SCOPE`] for the call.
@@ -185,14 +198,26 @@ impl ContractSession {
     /// Take the CRDT journal this replica has not merged yet, decode every entry into a
     /// [`TextUpdate`] and merge it. A repeated call hands over nothing new; a reconnect replays the
     /// whole journal, which is safe because the merge is idempotent and commutative.
+    ///
+    /// An entry that does not decode — one a peer wrote with another version of the app — is
+    /// reported through [`ContractSession::text_errors`] and skipped, never fatal for the batch:
+    /// the valid entries after it still merge, so a journal that holds one incompatible entry
+    /// cannot hide an acknowledged text operation from every later sync.
     pub fn sync_texts(&self) -> Result<Vec<crate::seam::CrdtDelivery>, SessionError> {
         let deliveries = self.with_session(|inner| inner.sync_crdt()).map_err(map_refusal)?;
         for delivery in &deliveries {
-            self.texts.ingest(&delivery.update).map_err(|error| {
-                SessionError::Invalid(format!("the crdt journal entry {} does not decode into a text op: {error}", delivery.version))
-            })?;
+            if let Err(error) = self.texts.ingest(&delivery.update) {
+                self.text_errors.borrow_mut().push((delivery.version, error.to_string()));
+            }
         }
         Ok(deliveries)
+    }
+
+    /// The journal entries [`ContractSession::sync_texts`] could not decode, oldest first: the
+    /// version and why. They are skipped rather than retried, and no later entry is withheld
+    /// because of them.
+    pub fn text_errors(&self) -> Vec<(u64, String)> {
+        self.text_errors.borrow().clone()
     }
 
     fn queue(&self, edit: Edit, scope: &LiveScope) -> Body {
@@ -265,9 +290,11 @@ impl LiveSession for ContractSession {
     fn join(&self, document: &DocumentId, request: &JoinRequest) -> Result<Joined, SessionError> {
         self.check(document, &self.session)?;
         let role = self.with_session(|session| session.role());
-        let requested = adapter_role(request.role);
-        if requested != role {
-            return Err(SessionError::Invalid(format!("the replica joined as {role:?}; the contract asked for {requested:?}")));
+        // The replica keeps the role the relay granted; the request may name the same level in the
+        // contract's vocabulary. An `Owner` replica is `Edit` through the contract, so an `Edit`
+        // request is exactly its level — comparing the internal `Role` instead would refuse it.
+        if requested_role(request.role) != live_role(role) {
+            return Err(SessionError::Invalid(format!("the replica joined as {role:?}; the contract asked for {:?}", requested_role(request.role))));
         }
         let (version, replica, display) = self.with_session(|session| (session.version(), session.ids.replica(), session.peer().to_owned()));
         let resumed = matches!(request.resume, Join::After(_) | Join::Session(_));
@@ -488,5 +515,58 @@ mod tests {
             .submit(&DocumentId::new("doc"), contract.session_id(), Body::Crdt { kind: crate::texts::TEXT_UPDATE_KIND.into(), payload })
             .expect_err("a viewer does not write");
         assert_eq!(refused, SessionError::ReadOnly);
+    }
+
+    #[test]
+    fn advancing_the_clock_lets_a_lock_expire() {
+        let contract = ContractSession::new(replica("ann", Role::Editor), "doc");
+        let document = DocumentId::new("doc");
+        let scope = LiveScope::new("wordcraft:edit");
+        contract.acquire(&document, contract.session_id(), &scope, 1000).expect("ann takes the scope");
+        assert_eq!(contract.locks().len(), 1, "the lock is held before the clock moves");
+        contract.advance_ms(1001);
+        assert!(contract.locks().is_empty(), "the clock advanced instead of panicking, and the lock expired");
+    }
+
+    #[test]
+    fn an_owner_replica_joins_through_the_contract_as_edit() {
+        let contract = ContractSession::new(replica("own", Role::Owner), "doc");
+        let request = |role| JoinRequest { display: "own".into(), role, resume: Join::After(craft_live::Sequence(0)) };
+        let joined = contract.join(&DocumentId::new("doc"), &request(LiveRole::Edit)).expect("an owner replica is a writer");
+        assert_eq!(joined.peer.role, LiveRole::Edit, "the contract sees the owner as an editor");
+        contract.join(&DocumentId::new("doc"), &request(LiveRole::Comment)).expect("a commenter writes through the same gate locally");
+
+        let viewer = ContractSession::new(replica("vic", Role::Viewer), "doc");
+        assert!(
+            viewer.join(&DocumentId::new("doc"), &request(LiveRole::Edit)).is_err(),
+            "a viewer replica is not an editor, whatever the request says"
+        );
+    }
+
+    #[test]
+    fn an_incompatible_journal_entry_does_not_hide_the_text_after_it() {
+        let base = document("hello");
+        let relay = MockRelay::new(base.clone());
+        let attach = |peer: &str| {
+            let client = relay.connect(peer);
+            ContractSession::new(DocSession::attach(peer, Role::Editor, base.clone(), Box::new(client)).expect("the replica joins"), "doc")
+        };
+        let ann = attach("ann");
+        let bob = attach("bob");
+        // An entry a peer wrote with another version of the app: four bytes that declare seven
+        // text-id bytes and carry none.
+        ann.with_session(|session| session.submit_crdt(vec![7, 0, 0, 0])).expect("the opaque entry is sequenced");
+        let text = TextId::new("body:0");
+        ann.submit_text(&text, TextOp::Insert { id: ElementId { replica: ReplicaId(1), counter: 0 }, after: None, text: 'a' })
+            .expect("the valid insert is sequenced after it");
+
+        bob.create_text(&text);
+        let delivered = bob.sync_texts().expect("the journal is taken, the batch is not fatal");
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(bob.text(&text).as_deref(), Some("a"), "the valid insert after the incompatible entry still merges");
+        let errors = bob.text_errors();
+        assert_eq!(errors.len(), 1, "the skipped entry is reported");
+        assert_eq!(errors[0].0, 1, "and named by its version");
+        assert!(bob.text_errors().len() == 1, "a second read does not duplicate the report");
     }
 }

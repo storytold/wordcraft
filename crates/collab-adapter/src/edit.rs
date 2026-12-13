@@ -150,10 +150,20 @@ pub enum Edit {
     /// or the ids of the definition this edit creates; a list id another peer took for a
     /// different kind is refused [`EditError::Stale`] so the author syncs and retries.
     ApplyList { blocks: Vec<BlockId>, level: u8, kind: ListKind, num: u32, abstract_id: u32 },
-    /// Undo [`Edit::ApplyList`]: put every block's previous numbering back and, when the list was
-    /// created by the edit (`created`), drop its definition if nothing else references it. The
-    /// inverse is the same [`Edit::ApplyList`], so redo restores the same list id.
-    RestoreList { refs: Vec<(BlockId, Option<NumRef>)>, level: u8, kind: ListKind, num: u32, abstract_id: u32, created: bool },
+    /// Undo [`Edit::ApplyList`]: put every block's previous numbering back and drop the definition
+    /// entries the forward edit created — `created_num` for the list and `created_abstract` for
+    /// the abstract definition, each only when nothing else references it. An abstract definition
+    /// that already existed when the list was created stays. The inverse is the same
+    /// [`Edit::ApplyList`], so redo restores the same list id.
+    RestoreList {
+        refs: Vec<(BlockId, Option<NumRef>)>,
+        level: u8,
+        kind: ListKind,
+        num: u32,
+        abstract_id: u32,
+        created_num: bool,
+        created_abstract: bool,
+    },
     /// Replace a table's content whole, keeping the table's own id. `ids` follows
     /// [`crate::ids::block_node_paths`] of the carried table: the table itself first, then every
     /// row, cell and block inside it. The author of a merge or a split computes the new content
@@ -396,9 +406,19 @@ pub fn apply(doc: &mut Document, ids: &mut IdMap, edit: &Edit) -> Result<Effect,
         Edit::InsertColumn { table, index, ids: minted } => insert_column(doc, ids, *table, *index, minted),
         Edit::RemoveColumn { table, index } => remove_column(doc, ids, *table, *index),
         Edit::ApplyList { blocks, level, kind, num, abstract_id } => apply_list(doc, ids, blocks, *level, *kind, *num, *abstract_id),
-        Edit::RestoreList { refs, level, kind, num, abstract_id, created } => {
-            restore_list(doc, ids, refs, ListState { level: *level, kind: *kind, num: *num, abstract_id: *abstract_id, created: *created })
-        }
+        Edit::RestoreList { refs, level, kind, num, abstract_id, created_num, created_abstract } => restore_list(
+            doc,
+            ids,
+            refs,
+            ListState {
+                level: *level,
+                kind: *kind,
+                num: *num,
+                abstract_id: *abstract_id,
+                created_num: *created_num,
+                created_abstract: *created_abstract,
+            },
+        ),
         Edit::ReplaceTable { table, content, ids: minted } => replace_table(doc, ids, *table, content.as_ref(), minted),
         Edit::InsertComment { id, comment, blocks, ids: minted, anchors } => insert_comment(doc, ids, *id, comment, blocks, minted, anchors),
         Edit::RemoveComment { id, anchors } => remove_comment(doc, ids, *id, anchors),
@@ -513,6 +533,40 @@ fn refuse_half_controls(para: &Paragraph, from: usize, to: usize) -> Result<(), 
     Ok(())
 }
 
+/// Refuse a resolution that would delete exactly one marker of a content control.
+///
+/// `Paragraph::delete` drains a control's start marker and leaves its end one, the same damage
+/// [`refuse_half_controls`] refuses for an ordinary deletion. The resolution deletes several
+/// disjoint ranges in one pass, so the check is over their union: a pair whose two markers are
+/// covered by two separate removed runs is intact, and a pair with one marker covered and one
+/// kept is refused.
+fn refuse_half_controls_removed(para: &Paragraph, ranges: &[(usize, usize)]) -> Result<(), EditError> {
+    let covered = |at: usize| ranges.iter().any(|(from, to)| at >= *from && at < *to);
+    let mut open: Vec<bool> = Vec::new();
+    for (at, object) in para.objects_with_offsets() {
+        match object {
+            InlineObject::ControlStart { .. } => open.push(covered(at)),
+            InlineObject::ControlEnd => match open.pop() {
+                Some(start_covered) => {
+                    if start_covered != covered(at) {
+                        return Err(EditError::Unsupported);
+                    }
+                }
+                None => {
+                    if covered(at) {
+                        return Err(EditError::Unsupported);
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    if open.iter().any(|covered| *covered) {
+        return Err(EditError::Unsupported);
+    }
+    Ok(())
+}
+
 fn insert_fragment(doc: &mut Document, ids: &mut IdMap, block: BlockId, at: usize, fragment: &TextFragment) -> Result<Effect, EditError> {
     let (story, path) = resolve(ids, block)?;
     check_offset(paragraph(doc, story, &path)?, at)?;
@@ -616,29 +670,46 @@ fn node_ids(ids: &IdMap, story: StoryRef, path: &[u32], block: &Block) -> Result
 
 fn remove_block(doc: &mut Document, ids: &mut IdMap, block: BlockId) -> Result<Effect, EditError> {
     let (story, path) = resolve(ids, block)?;
-    if path.len() != 1 {
+    if path.is_empty() {
         return Err(EditError::Unsupported);
     }
-    let index = index_of(&path)?;
-    let len = doc.story(story).map(|blocks| blocks.len()).ok_or(EditError::Unsupported)?;
+    // A block removal names a position in the list that holds it, at any depth: the body, a part
+    // or the block list of a table cell. The undo of an insertion inside a cell returns to this
+    // path, so a top-level-only removal would leave a restored nested paragraph that redo cannot
+    // take away again.
+    let container = path.split_last().map(|(_, prefix)| prefix.to_vec()).ok_or(EditError::Unsupported)?;
+    let index = last_index(&path)?;
+    let (len, last_is_table) = {
+        let blocks = doc.container(story, &Path(path.clone())).ok_or(EditError::Unsupported)?;
+        let last_is_table =
+            index + 1 == blocks.len() && index > 0 && blocks.get(index - 1).is_some_and(|block| matches!(block.as_ref(), Block::Table(_)));
+        (blocks.len(), last_is_table)
+    };
     if len <= 1 {
         return Err(EditError::LastParagraph);
     }
     // `Document::remove_block` appends a blank paragraph when the block it leaves last is a table.
     // That paragraph is born without an id, so a session could not edit it and the inverse would
     // leave it behind: refuse until the replacement's identity travels with the edit.
-    let blocks = doc.story(story).ok_or(EditError::Unsupported)?;
-    if index + 1 == blocks.len() && index > 0 && blocks.get(index - 1).is_some_and(|block| matches!(block.as_ref(), Block::Table(_))) {
+    if last_is_table {
         return Err(EditError::Unsupported);
     }
     // The removed nodes already have ids on every replica; the inverse hands those back instead
     // of minting new ones, so a replay spends nothing from a replica's slice and the restored
     // paragraph keeps the identities the session knew.
     let removed = doc.block(story, &Path(path.clone())).ok_or(EditError::Unsupported)?.clone();
-    let restored = block_ids(ids, story, index, &removed)?;
-    let after = index.checked_sub(1).and_then(|i| u32::try_from(i).ok()).and_then(|i| ids.id_for_story(story, &[i]));
-    doc.remove_block(story, &Path::top(index)).map_err(|_| EditError::Unsupported)?;
-    ids.remove_in(story, &[], u32::try_from(index).map_err(|_| EditError::BadOffset)?);
+    let restored = node_ids(ids, story, &path, &removed)?;
+    // The anchor is the previous sibling, or the cell itself when the removed block was first in
+    // it: [`insertion_point`] reads a cell id as "the start of this cell".
+    let after = if index == 0 {
+        if container.is_empty() { None } else { Some(ids.id_for_story(story, &container).ok_or(EditError::Unsupported)?) }
+    } else {
+        let mut previous = container.clone();
+        previous.push(u32::try_from(index - 1).map_err(|_| EditError::BadOffset)?);
+        Some(ids.id_for_story(story, &previous).ok_or(EditError::Unsupported)?)
+    };
+    doc.remove_block(story, &Path(path)).map_err(|_| EditError::Unsupported)?;
+    ids.remove_in(story, &container, u32::try_from(index).map_err(|_| EditError::BadOffset)?);
     Ok(Effect { inverse: Edit::InsertBlock { story, after, block: Box::new(removed), ids: restored.clone() }, touched: restored })
 }
 
@@ -713,19 +784,6 @@ fn insert_paragraph(
     Ok(Effect { inverse: Edit::RemoveParagraph { block: id }, touched: vec![id] })
 }
 
-/// The ids the block at top-level `index` of `story` already has, in the order
-/// [`block_node_paths`] walks it.
-fn block_ids(ids: &IdMap, story: StoryRef, index: usize, block: &Block) -> Result<Vec<BlockId>, EditError> {
-    let at = u32::try_from(index).map_err(|_| EditError::BadOffset)?;
-    let mut out = Vec::new();
-    for relative in block_node_paths(block) {
-        let mut node = vec![at];
-        node.extend(relative);
-        out.push(ids.id_for_story(story, &node).ok_or(EditError::Unsupported)?);
-    }
-    Ok(out)
-}
-
 fn set_format(doc: &mut Document, ids: &mut IdMap, block: BlockId, patch: &FormatPatch) -> Result<Effect, EditError> {
     let (story, path) = resolve(ids, block)?;
     let para = paragraph(doc, story, &path)?;
@@ -786,25 +844,41 @@ fn insert_row(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usize,
 
 fn remove_row(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usize) -> Result<Effect, EditError> {
     let (story, path) = resolve(ids, table)?;
-    let row = {
-        let table = table_at(doc, story, &path)?;
-        if index >= table.rows.len() {
+    let before = {
+        let current = table_at(doc, story, &path)?;
+        if index >= current.rows.len() {
             return Err(EditError::Gone);
         }
-        if table.rows.len() <= 1 {
+        if current.rows.len() <= 1 {
             // `Table::insert_row` copies an existing row: a table with none cannot get one back,
             // so the removal would not be undoable through its inverse.
             return Err(EditError::Unsupported);
         }
-        table.rows.get(index).ok_or(EditError::Gone)?.clone()
+        current.clone()
     };
     // The row's nodes already have ids on every replica; the inverse hands those back instead of
     // minting new ones, so replaying a removal spends nothing from a replica's slice and the
     // restored nodes keep the identities the session knew.
-    let restored = row_ids(ids, story, &path, index, &row)?;
-    doc.table_mut(story, &Path(path.clone())).map_err(|_| EditError::Unsupported)?.rows.remove(index);
+    let restored = row_ids(ids, story, &path, index, &before.rows[index])?;
+    let mut after = before.clone();
+    // `Table::delete_row`, not `rows.remove`: a vertical merge that starts in the removed row has
+    // to start in the row below afterwards, and only the document primitive does that repair.
+    after.delete_row(index);
+    let repaired = after
+        .rows
+        .get(index)
+        .zip(before.rows.get(index + 1))
+        .is_some_and(|(now, was)| now.cells.iter().zip(was.cells.iter()).any(|(now, was)| now.props.vmerge != was.props.vmerge));
+    // A repair changes a cell of a row the edit does not otherwise name. Only the exact previous
+    // table carries those flags back, so the inverse becomes the table whole in that case.
+    let before_ids = if repaired { Some(table_ids(ids, story, &path, &before)?) } else { None };
+    *doc.table_mut(story, &Path(path.clone())).map_err(|_| EditError::Unsupported)? = after;
     ids.remove_in(story, &path, u32::try_from(index).map_err(|_| EditError::BadOffset)?);
-    Ok(Effect { inverse: Edit::InsertRow { table, index, row, ids: restored }, touched: Vec::new() })
+    let inverse = match before_ids {
+        Some(before_ids) => Edit::ReplaceTable { table, content: Box::new(before), ids: before_ids },
+        None => Edit::InsertRow { table, index, row: before.rows[index].clone(), ids: restored },
+    };
+    Ok(Effect { inverse, touched: Vec::new() })
 }
 
 fn insert_column(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usize, minted: &[BlockId]) -> Result<Effect, EditError> {
@@ -812,6 +886,12 @@ fn insert_column(doc: &mut Document, ids: &mut IdMap, table: BlockId, index: usi
     let plan = {
         let table = table_at(doc, story, &path)?;
         if table.grid.len() >= MAX_COLS {
+            return Err(EditError::Unsupported);
+        }
+        // A table whose grid is empty has no column to remove afterwards: `RemoveColumn` refuses a
+        // one-column table, so the insertion would have no inverse. Refuse it before the change;
+        // a column inserted into a nonempty grid is unaffected.
+        if table.grid.is_empty() {
             return Err(EditError::Unsupported);
         }
         if index > table.grid.len() {
@@ -982,6 +1062,30 @@ fn collect_table_nodes(table: &Table, path: &mut Vec<u32>, out: &mut Vec<(Vec<u3
     }
 }
 
+/// The scope a block-list edit takes when the list is inside a table: the id of its container.
+///
+/// A paragraph inserted into or removed from a cell changes that cell's block list, and a whole
+/// table replacement overwrites the list. Without a scope of its own the insertion would not be
+/// ordered against the replacement, and a merge built from an older snapshot could remove the
+/// acknowledged paragraph. The body's block list has no id, so a top-level edit carries no scope,
+/// exactly as before.
+pub(crate) fn block_list_scope(ids: &IdMap, edit: &Edit) -> Option<Scope> {
+    let (story, container) = match edit {
+        Edit::InsertParagraph { story, after, .. } | Edit::InsertBlock { story, after, .. } => (*story, insertion_point(ids, *story, *after).ok()?.0),
+        Edit::RemoveParagraph { block } | Edit::RemoveBlock { block } => {
+            let story = ids.story(*block)?;
+            let path = ids.path(*block)?;
+            let (_, container) = path.split_last()?;
+            (story, container.to_vec())
+        }
+        _ => return None,
+    };
+    if container.is_empty() {
+        return None;
+    }
+    ids.id_for_story(story, &container).map(Scope::Shape)
+}
+
 /// The scopes a [`Edit::ReplaceTable`] does not commute over.
 ///
 /// The table's own shape is in [`Edit::scopes`]; this adds the shape of every nested table and the
@@ -1002,6 +1106,9 @@ pub(crate) fn replacement_scopes(ids: &IdMap, doc: &Document, table: BlockId, co
                 NodeKind::Para => Scope::Paragraph(id),
             });
         }
+        // Every row and cell is a block list of its own: an edit that inserts or removes a
+        // paragraph there takes the same `Shape` scope.
+        push_container_scopes(&|node: &[u32]| ids.id_for_story(story, node), &path, before, &mut scopes, 0);
     }
     // The content's nodes already carry the ids the edit names; the walk order is the one
     // `block_node_paths` gives, so its paths line up with `minted`.
@@ -1017,8 +1124,43 @@ pub(crate) fn replacement_scopes(ids: &IdMap, doc: &Document, table: BlockId, co
                 NodeKind::Para => Scope::Paragraph(*id),
             });
         }
+        push_container_scopes(&|node: &[u32]| by_path.get(node).copied(), &[], content, &mut scopes, 0);
     }
     scopes
+}
+
+/// Every row and cell of `table`, at every depth, as a `Shape` scope under its own id.
+///
+/// `lookup` maps a path relative to `table_path` to the id the node has: the room's map for the
+/// table being replaced, the edit's minted ids for the content replacing it.
+fn push_container_scopes(lookup: &dyn Fn(&[u32]) -> Option<BlockId>, table_path: &[u32], table: &Table, out: &mut Vec<Scope>, depth: usize) {
+    if depth > MAX_TABLE_DEPTH {
+        return;
+    }
+    for (r, row) in table.rows.iter().enumerate() {
+        let Ok(r) = u32::try_from(r) else { continue };
+        let mut row_path = table_path.to_vec();
+        row_path.push(r);
+        if let Some(id) = lookup(&row_path) {
+            out.push(Scope::Shape(id));
+        }
+        for (c, cell) in row.cells.iter().enumerate() {
+            let Ok(c) = u32::try_from(c) else { continue };
+            let mut cell_path = row_path.clone();
+            cell_path.push(c);
+            if let Some(id) = lookup(&cell_path) {
+                out.push(Scope::Shape(id));
+            }
+            for (index, block) in cell.blocks.iter().enumerate() {
+                let Ok(index) = u32::try_from(index) else { continue };
+                if let Block::Table(inner) = block.as_ref() {
+                    cell_path.push(index);
+                    push_container_scopes(lookup, &cell_path, inner, out, depth.saturating_add(1));
+                    cell_path.pop();
+                }
+            }
+        }
+    }
 }
 
 /// The ids the nodes of `table` already have, in the order [`block_node_paths`] walks them.
@@ -1084,14 +1226,26 @@ fn apply_list(
         para.touch();
     }
     let touched = blocks.to_vec();
-    Ok(Effect { inverse: Edit::RestoreList { refs, level, kind, num, abstract_id, created: created.is_some() }, touched })
+    Ok(Effect {
+        inverse: Edit::RestoreList { refs, level, kind, num, abstract_id, created_num: created.num, created_abstract: created.abstract_id },
+        touched,
+    })
 }
 
-/// Make sure the list `num` (`abstract_id`) exists and is of `kind`; `Some((num, abstract_id))` when
-/// this edit created the definition, `None` when it was already there and only a paragraph joined
-/// it. A free `num` whose `abstract_id` belongs to another kind, or a taken `num` that points at a
-/// different abstract, is [`EditError::Stale`]: the author syncs and computes ids again.
-fn ensure_list(doc: &mut Document, kind: ListKind, num: u32, abstract_id: u32) -> Result<Option<(u32, u32)>, EditError> {
+/// Which definition entries a [`Edit::ApplyList`] created: the list number and, separately, the
+/// abstract definition. The split matters on undo: a list that joined an abstract definition that
+/// was already there must not take that definition away with it.
+#[derive(Clone, Copy, Debug, Default)]
+struct ListCreated {
+    num: bool,
+    abstract_id: bool,
+}
+
+/// Make sure the list `num` (`abstract_id`) exists and is of `kind`; reports which entries this
+/// edit created, so the inverse drops only those. A free `num` whose `abstract_id` belongs to
+/// another kind, or a taken `num` that points at a different abstract, is [`EditError::Stale`]: the
+/// author syncs and computes ids again.
+fn ensure_list(doc: &mut Document, kind: ListKind, num: u32, abstract_id: u32) -> Result<ListCreated, EditError> {
     if num == 0 {
         // `num` 0 is "no list"; an abstract id of 0 is a real definition.
         return Err(EditError::Mismatch);
@@ -1104,10 +1258,12 @@ fn ensure_list(doc: &mut Document, kind: ListKind, num: u32, abstract_id: u32) -
         if !numbering.level(num, 0).is_some_and(|level| kind_matches(kind, level)) {
             return Err(EditError::Stale);
         }
-        return Ok(None);
+        return Ok(ListCreated::default());
     }
+    let mut created = ListCreated::default();
     if !numbering.abstracts.iter().any(|abstract_num| abstract_num.id == abstract_id) {
         numbering.abstracts.push(AbstractNum { id: abstract_id, levels: levels_for(kind), ..AbstractNum::default() });
+        created.abstract_id = true;
     } else if !numbering
         .abstracts
         .iter()
@@ -1120,10 +1276,11 @@ fn ensure_list(doc: &mut Document, kind: ListKind, num: u32, abstract_id: u32) -
     if numbering.num(num).is_some() {
         // A definition appeared between the checks above: only a replay of the same list may join
         // it, and its abstract was checked already.
-        return Ok(None);
+        return Ok(created);
     }
     numbering.nums.push(Num { id: num, abstract_id, ..Num::default() });
-    Ok(Some((num, abstract_id)))
+    created.num = true;
+    Ok(created)
 }
 
 /// The list fields of a [`Edit::RestoreList`], grouped so the function that undoes a list edit
@@ -1133,7 +1290,8 @@ struct ListState {
     kind: ListKind,
     num: u32,
     abstract_id: u32,
-    created: bool,
+    created_num: bool,
+    created_abstract: bool,
 }
 
 fn restore_list(doc: &mut Document, ids: &mut IdMap, refs: &[(BlockId, Option<NumRef>)], state: ListState) -> Result<Effect, EditError> {
@@ -1154,8 +1312,11 @@ fn restore_list(doc: &mut Document, ids: &mut IdMap, refs: &[(BlockId, Option<Nu
         para.props.numbering = *previous;
         para.touch();
     }
-    if state.created {
-        drop_unused_list(doc, state.num, state.abstract_id);
+    if state.created_num {
+        drop_list(doc, state.num);
+    }
+    if state.created_abstract {
+        drop_abstract(doc, state.abstract_id);
     }
     let blocks: Vec<BlockId> = refs.iter().map(|(block, _)| *block).collect();
     Ok(Effect {
@@ -1164,15 +1325,20 @@ fn restore_list(doc: &mut Document, ids: &mut IdMap, refs: &[(BlockId, Option<Nu
     })
 }
 
-/// Drop `num` and, when no other list uses it, its abstract definition — only when no paragraph in
-/// any story still points at the list. An undo of a list application removes the definition it
-/// created; a definition another paragraph still uses stays.
-fn drop_unused_list(doc: &mut Document, num: u32, abstract_id: u32) {
+/// Drop `num` when no paragraph in any story still points at it. An undo of a list application
+/// removes the list it created; a list another paragraph still uses stays.
+fn drop_list(doc: &mut Document, num: u32) {
     if references_list(doc, num) {
         return;
     }
     let numbering = Arc::make_mut(&mut doc.numbering);
     numbering.nums.retain(|entry| entry.id != num);
+}
+
+/// Drop `abstract_id` when no list uses it — only when this edit created the abstract definition,
+/// so an undo never takes away a definition that existed before the edit.
+fn drop_abstract(doc: &mut Document, abstract_id: u32) {
+    let numbering = Arc::make_mut(&mut doc.numbering);
     if !numbering.nums.iter().any(|entry| entry.abstract_id == abstract_id) {
         numbering.abstracts.retain(|entry| entry.id != abstract_id);
     }
@@ -1310,13 +1476,6 @@ fn with_tail(path: &[u32], tail: u32) -> Vec<u32> {
 
 fn resolve(ids: &IdMap, block: BlockId) -> Result<(StoryRef, Vec<u32>), EditError> {
     ids.address(block).map(|(story, path)| (story, path.to_vec())).ok_or(EditError::Gone)
-}
-
-fn index_of(path: &[u32]) -> Result<usize, EditError> {
-    match path {
-        [index] => usize::try_from(*index).map_err(|_| EditError::Unsupported),
-        _ => Err(EditError::Unsupported),
-    }
 }
 
 /// The last index of a path of any length: the index of the node in its container.
@@ -1589,6 +1748,10 @@ fn resolve_revision(doc: &mut Document, ids: &mut IdMap, block: BlockId, revisio
         marks.extend(marks_in(para, *from, *to));
     }
     marks.sort_by_key(|(from, _, _, _)| *from);
+    // The resolution deletes the removed runs below; a content control whose partner it keeps would
+    // be left one-sided. Every removal of this batch is checked together, before the paragraph
+    // changes, so a pair covered by two removed runs is still accepted.
+    refuse_half_controls_removed(para, &removed)?;
     let para = doc.para_mut(story, &Path(path)).map_err(|_| EditError::Unsupported)?;
     // Clear the marker on every span that stays, before deleting: formatting keeps the text's
     // offsets, so the spans still name what they named when `affected` was read.
@@ -1691,10 +1854,24 @@ fn validate_markers(doc: &Document, ids: &IdMap, anchors: &[CommentAnchor]) -> R
     }
     let start = anchors.iter().find(|anchor| !anchor.end).ok_or(EditError::Mismatch)?;
     let end = anchors.iter().find(|anchor| anchor.end).ok_or(EditError::Mismatch)?;
-    if start.at > end.at {
+    // The comparison is document order, not the byte offset alone: a comment may start late in one
+    // paragraph and end early in the next, and offsets from two paragraphs do not compare.
+    let (start_story, start_path) = resolve(ids, start.block)?;
+    let (end_story, end_path) = resolve(ids, end.block)?;
+    let start_key = (story_rank(start_story), start_path, start.at);
+    let end_key = (story_rank(end_story), end_path, end.at);
+    if start_key > end_key {
         return Err(EditError::BadOffset);
     }
     Ok(())
+}
+
+/// Where a story sits in the document's reading order: the body first, then every part by id.
+fn story_rank(story: StoryRef) -> (u8, u32) {
+    match story {
+        StoryRef::Body => (0, 0),
+        StoryRef::Part(id) => (1, id),
+    }
 }
 
 /// Insert a comment's entry and text story with the ids its nodes were given. The entry and part
@@ -2245,6 +2422,107 @@ mod tests {
         apply(&mut doc, &mut ids, &effect.inverse).expect("the inverse hands the ids back");
         assert_eq!(doc.table(StoryRef::Body, &Path::top(0)).expect("the table").rows.len(), 2);
         assert!(restored.iter().all(|id| ids.path(*id).is_some()), "the restored nodes kept their ids");
+    }
+
+    #[test]
+    fn removing_the_first_row_of_a_vertical_merge_repairs_it_and_the_inverse_restores_the_flags() {
+        let mut doc = table_only(3, 1);
+        {
+            let table = doc.table_mut(StoryRef::Body, &Path::top(0)).expect("the table");
+            table.rows[0].cells[0].props.vmerge = wordcraft_doc::props::VMerge::Restart;
+            table.rows[1].cells[0].props.vmerge = wordcraft_doc::props::VMerge::Continue;
+            table.rows[2].cells[0].props.vmerge = wordcraft_doc::props::VMerge::Continue;
+        }
+        let mut ids = IdMap::bind(&doc, 1);
+        let table = ids.id_at(0).expect("the table id");
+        let effect = apply(&mut doc, &mut ids, &Edit::RemoveRow { table, index: 0 }).expect("the row goes");
+        let after = doc.table(StoryRef::Body, &Path::top(0)).expect("the table");
+        assert_eq!(after.rows.len(), 2);
+        assert_eq!(after.rows[0].cells[0].props.vmerge, wordcraft_doc::props::VMerge::Restart, "the merge starts in the new first row");
+        assert!(matches!(effect.inverse, Edit::ReplaceTable { .. }), "only the exact previous table carries the repaired flag back");
+        apply(&mut doc, &mut ids, &effect.inverse).expect("the inverse lands");
+        let restored = doc.table(StoryRef::Body, &Path::top(0)).expect("the table");
+        assert_eq!(restored.rows.len(), 3);
+        assert_eq!(restored.rows[0].cells[0].props.vmerge, wordcraft_doc::props::VMerge::Restart);
+        assert_eq!(restored.rows[1].cells[0].props.vmerge, wordcraft_doc::props::VMerge::Continue, "the restored row keeps its Continue flag");
+    }
+
+    #[test]
+    fn a_column_cannot_be_inserted_into_an_empty_grid() {
+        let mut doc = table_only(1, 1);
+        doc.table_mut(StoryRef::Body, &Path::top(0)).expect("the table").grid.clear();
+        let mut ids = IdMap::bind(&doc, 1);
+        let table = ids.id_at(0).expect("the table id");
+        assert_eq!(apply(&mut doc, &mut ids, &Edit::InsertColumn { table, index: 0, ids: Vec::new() }), Err(EditError::Unsupported));
+        assert!(doc.table(StoryRef::Body, &Path::top(0)).expect("the table").grid.is_empty(), "nothing changed");
+    }
+
+    #[test]
+    fn undoing_a_list_keeps_an_abstract_definition_that_existed_before_the_edit() {
+        let mut doc = document(&["one"]);
+        Arc::make_mut(&mut doc.numbering).abstracts.push(AbstractNum { id: 7, levels: levels_for(ListKind::Bullet), ..AbstractNum::default() });
+        let mut ids = IdMap::bind(&doc, 1);
+        let block = ids.id_at(0).expect("an id");
+        let effect = apply(&mut doc, &mut ids, &Edit::ApplyList { blocks: vec![block], level: 0, kind: ListKind::Bullet, num: 4, abstract_id: 7 })
+            .expect("the list lands");
+        assert!(doc.numbering.num(4).is_some(), "the list was created");
+        apply(&mut doc, &mut ids, &effect.inverse).expect("the inverse lands");
+        assert!(doc.numbering.num(4).is_none(), "the list this edit created is gone");
+        assert!(doc.numbering.abstracts.iter().any(|entry| entry.id == 7), "the abstract definition that existed before the edit stays");
+    }
+
+    #[test]
+    fn a_cell_paragraph_restored_by_an_inverse_can_be_removed_again() {
+        let mut doc = table_with_text(1, 1, &["A"]);
+        let mut ids = IdMap::bind(&doc, 1);
+        let first = ids.id_for(&[0, 0, 0, 0]).expect("cell A's paragraph");
+        let minted = ids.allocate().expect("room");
+        apply(&mut doc, &mut ids, &Edit::InsertParagraph { story: StoryRef::Body, after: Some(first), id: minted, text: "second".into() })
+            .expect("a second paragraph lands inside the cell");
+        let effect = apply(&mut doc, &mut ids, &Edit::RemoveParagraph { block: first }).expect("the first paragraph goes");
+        let restore = apply(&mut doc, &mut ids, &effect.inverse).expect("the inverse puts it back at the top of the cell");
+        assert_eq!(ids.path(first), Some(&[0, 0, 0, 0][..]));
+        apply(&mut doc, &mut ids, &restore.inverse).expect("the redo removes the restored nested paragraph");
+        assert_eq!(ids.path(first), None);
+        assert_eq!(cell_text_one(&doc, 0), "second", "the paragraph the edit did not name is untouched");
+    }
+
+    #[test]
+    fn resolving_a_tracked_deletion_that_would_orphan_a_control_marker_is_refused() {
+        let mut doc = document(&["abc"]);
+        let mut ids = IdMap::bind(&doc, 1);
+        let block = ids.id_at(0).expect("an id");
+        {
+            let para = doc.para_mut(StoryRef::Body, &Path::top(0)).expect("the paragraph");
+            para.insert_object(0, InlineObject::ControlStart { control: Box::default() }, &CharProps::default()).expect("the start lands");
+            para.insert_object(4, InlineObject::ControlEnd, &CharProps::default()).expect("the end lands");
+        }
+        // Mark only the start marker for deletion: resolving it would drop the start and keep the
+        // end, which an ordinary deletion refuses too.
+        let revision = Revision::new(RevisionKind::Delete, "alice", "2026-12-08T00:00:00Z");
+        apply(&mut doc, &mut ids, &Edit::TrackDelete { block, from: 0, to: OBJ.len_utf8(), revision: Box::new(revision) })
+            .expect("the mark lands on the start marker");
+        let index = doc.revisions.len().saturating_sub(1) as u32;
+        let before = doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph").clone();
+        assert_eq!(
+            apply(&mut doc, &mut ids, &Edit::ResolveRevision { block, revision: index, accept: true }),
+            Err(EditError::Unsupported),
+            "one side of a control pair is not deleted"
+        );
+        assert_eq!(doc.para(StoryRef::Body, &Path::top(0)), Some(&before), "nothing changed");
+    }
+
+    #[test]
+    fn a_comment_may_start_late_in_one_paragraph_and_end_early_in_the_next() {
+        let doc = document(&["abcdef", "ghij"]);
+        let ids = IdMap::bind(&doc, 1);
+        let first = ids.id_at(0).expect("the first paragraph");
+        let second = ids.id_at(1).expect("the second paragraph");
+        let anchors = vec![CommentAnchor { block: first, at: 5, end: false }, CommentAnchor { block: second, at: 1, end: true }];
+        validate_markers(&doc, &ids, &anchors).expect("document order, not the byte offset, orders the range");
+
+        let backwards = vec![CommentAnchor { block: second, at: 1, end: false }, CommentAnchor { block: first, at: 5, end: true }];
+        assert_eq!(validate_markers(&doc, &ids, &backwards), Err(EditError::BadOffset), "an end before its start is refused");
     }
 
     #[test]

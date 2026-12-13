@@ -480,3 +480,34 @@ The seventh- and eighth-increment gaps that are trait shapes (no tail, no author
 separate presence, refusal names) are unchanged; this increment only makes the lock-free half's
 payload and merge the shared layer's.
 
+
+## The review round of `#10743`: seventeen findings closed (2026-12-13)
+
+CodeRabbit's review of `#10743` left seventeen threads, seven of them major. Each is fixed or
+answered on this line with a test that fails without the fix; the document half's scope model and
+every inverse stay as they were.
+
+- **The contract seam.** `advance_ms` takes one mutable borrow (it panicked on two); `sync_texts`
+  merges every decodable entry and reports the ones it cannot decode through `text_errors` instead
+  of failing the batch and stranding every entry after them; `join` compares normalized roles, so
+  an `Owner` replica answers a `LiveRole::Edit` request as the documented mapping says.
+- **The document half.** `RemoveBlock` reaches a cell's block list, so the inverse of an insertion
+  there can be taken back again; `RemoveRow` repairs a vertical merge through `Table::delete_row`
+  and returns the exact previous table when a flag changed; a column inserted into an empty grid
+  is refused, because `RemoveColumn` has nothing to undo with; the list inverse drops only the
+  entries the edit created, so a pre-existing abstract definition stays; resolving a tracked
+  deletion that would orphan a content-control marker is refused, the pair checked over the union
+  of the removed runs; comment anchors compare in document order, so a range that starts late in
+  one paragraph and ends early in the next is accepted.
+- **The id map.** `allocate_many` checks the slice before it spends an id, so a smaller retry still
+  gets the id that was free; `shift_many_in` applies every applicable removal to a node, so a cell
+  survives a column removal *and* a row removal in one batch.
+- **The relay.** A refused join no longer moves the peer's membership to the session that was
+  refused, so the original handle keeps its lease; a table replacement is stamped with the shape
+  of every row and cell of the table, and a block-list edit inside a cell with its container, so a
+  replacement built before a paragraph appeared in a cell is refused `Stale` and rebuilds.
+- **The session.** `submit` returns the acknowledgment the relay gave the edit, not the version
+  the replica later caught up to; remote comment and part insertions move the local id counters,
+  so a removed comment's id is not handed out again after a replay or a reconnect.
+- **The cases.** The revision case submits a generated inverse and covers a rejection; the text
+  case delivers an insert before its predecessor to a fresh store and compares the reading.

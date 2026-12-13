@@ -142,14 +142,23 @@ impl DocSession {
         if !self.role.may_edit() {
             return Err(Refusal::new(RefusalCode::ReadOnly, "a viewer reads and does not write"));
         }
-        self.transport.submit(edit, self.version)?;
+        let accepted = self.transport.submit(edit, self.version)?;
         if let Err(refusal) = self.sync() {
             return Err(Refusal::new(
                 RefusalCode::Resync,
                 format!("the edit was sequenced but this replica could not apply it ({refusal}); sync or reconnect, do not resubmit"),
             ));
         }
-        Ok(self.version)
+        if self.version < accepted.version {
+            return Err(Refusal::new(
+                RefusalCode::Resync,
+                format!("the edit was sequenced at {} but this replica applied only {}", accepted.version, self.version),
+            ));
+        }
+        // The acknowledgment belongs to the edit this call sequenced. The sync above may also have
+        // applied peers' later edits, so the replica's version can be ahead of it; reporting that
+        // version would tell the caller its own edit was sequenced later than it was.
+        Ok(accepted.version)
     }
 
     /// Submit a shared-layer CRDT update.
@@ -587,9 +596,34 @@ impl DocSession {
             }
             apply(&mut self.doc, &mut self.ids, &delivery.edit)
                 .map_err(|error| Refusal::new(RefusalCode::Resync, format!("version {} does not apply here: {error}", delivery.version)))?;
+            self.note_remote_ids(&delivery.edit);
             self.version = delivery.version;
         }
         Ok(())
+    }
+
+    /// Keep the local id counters above the comment and part ids a replayed edit created.
+    ///
+    /// `next_comment_id`/`next_part_id` allocate above both the document's highest id and this
+    /// replica's own counter, but a comment a peer created and then removed leaves no entry to read
+    /// the id from. Counting the insertions as they replay keeps a removed id out of circulation on
+    /// every replica, so a delayed `SetCommentResolved` cannot land on a new comment. The counters
+    /// are never reset: a reconnect rebuilds the document but not the ids it already handed out.
+    fn note_remote_ids(&mut self, edit: &Edit) {
+        match edit {
+            Edit::InsertComment { id, comment, .. } | Edit::InsertReply { id, comment, .. } => {
+                self.comment_seq = self.comment_seq.max(id.saturating_add(1));
+                self.part_seq = self.part_seq.max(comment.part.saturating_add(1));
+            }
+            Edit::InsertCommentThread { root, entries, .. } => {
+                self.comment_seq = self.comment_seq.max(root.saturating_add(1));
+                for entry in entries {
+                    self.comment_seq = self.comment_seq.max(entry.id.saturating_add(1));
+                    self.part_seq = self.part_seq.max(entry.comment.part.saturating_add(1));
+                }
+            }
+            _ => {}
+        }
     }
 
     fn ensure_current(&self, version: u64) -> Result<(), Refusal> {
@@ -614,7 +648,7 @@ impl std::fmt::Debug for DocSession {
 #[cfg(test)]
 mod review_round_tests {
     use super::*;
-    use crate::seam::{Accepted, Committed, CrdtDelivery, Join, Peer, Recovered};
+    use crate::seam::{Accepted, Committed, CrdtDelivery, Delivery, Join, Peer, Recovered};
 
     fn delivery(version: u64) -> CrdtDelivery {
         CrdtDelivery { version, author: "relay".to_owned(), update: vec![u8::try_from(version).unwrap_or(0)] }
@@ -626,6 +660,7 @@ mod review_round_tests {
         fail_next: bool,
         replay: Vec<CrdtDelivery>,
         tail: Vec<CrdtDelivery>,
+        deliveries: Vec<Delivery>,
     }
 
     impl Session for Flaky {
@@ -645,7 +680,7 @@ mod review_round_tests {
         }
 
         fn receive(&mut self, _since: u64) -> Result<Vec<Delivery>, Refusal> {
-            Ok(Vec::new())
+            Ok(self.deliveries.clone())
         }
 
         fn submit_crdt(&mut self, _update: Vec<u8>) -> Result<Accepted, Refusal> {
@@ -683,12 +718,27 @@ mod review_round_tests {
 
     #[test]
     fn a_refused_crdt_tail_keeps_the_join_replay_for_the_next_call() {
-        let transport = Flaky { fail_next: true, replay: vec![delivery(1), delivery(2)], tail: vec![delivery(3)] };
+        let transport = Flaky { fail_next: true, replay: vec![delivery(1), delivery(2)], tail: vec![delivery(3)], deliveries: Vec::new() };
         let mut session = DocSession::attach("peer", Role::Editor, Document::new(), Box::new(transport)).expect("the join");
         assert!(session.sync_crdt().is_err(), "the tail fetch is refused");
         let entries = session.sync_crdt().expect("the retry");
         let versions: Vec<u64> = entries.iter().map(|entry| entry.version).collect();
         assert_eq!(versions, vec![1, 2, 3], "the join replay is still handed over, then the tail");
         assert_eq!(session.crdt_version(), 3);
+    }
+
+    #[test]
+    fn the_acknowledgment_names_the_submitted_edit_not_the_later_version() {
+        let block = BlockId(1);
+        let deliveries = vec![
+            Delivery { version: 1, author: "peer".into(), edit: Edit::InsertText { block, at: 0, text: "a".into() } },
+            Delivery { version: 2, author: "bob".into(), edit: Edit::InsertText { block, at: 1, text: "b".into() } },
+        ];
+        let transport = Flaky { fail_next: false, replay: Vec::new(), tail: Vec::new(), deliveries };
+        let mut session = DocSession::attach("peer", Role::Editor, Document::new(), Box::new(transport)).expect("the join");
+        let sequence = session.submit(Edit::InsertText { block, at: 0, text: "a".into() }).expect("the edit is sequenced");
+        assert_eq!(sequence, 1, "the acknowledgment is the version the relay gave this edit");
+        assert_eq!(session.version(), 2, "the replica also applied the peer's later edit");
+        assert_eq!(session.text(), "ab");
     }
 }

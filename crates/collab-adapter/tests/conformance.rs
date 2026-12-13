@@ -8,12 +8,12 @@
 use std::sync::Arc;
 
 use wordcraft_collab_adapter::contract::ContractSession;
-use wordcraft_collab_adapter::edit::{Edit, EditError, FormatPatch};
+use wordcraft_collab_adapter::edit::{Edit, EditError, FormatPatch, apply};
 use wordcraft_collab_adapter::ids::{BlockId, IdMap, block_node_paths};
 use wordcraft_collab_adapter::relay::MockRelay;
 use wordcraft_collab_adapter::seam::{CommitRefusalCode, RefusalCode, Role, Session};
 use wordcraft_collab_adapter::session::{CommentDraft, DocSession};
-use wordcraft_collab_adapter::{ElementId, ReplicaId, TextId, TextOp};
+use wordcraft_collab_adapter::{DocumentId, ElementId, ReplicaId, TextId, TextOp, TextStore};
 use wordcraft_doc::props::CharProps;
 use wordcraft_doc::{Block, Cell, Document, ListKind, Paragraph, Path, Run, StoryRef, Table};
 
@@ -531,6 +531,38 @@ fn note_text(doc: &Document, part: u32) -> String {
     doc.para(StoryRef::Part(part), &Path::top(0)).map(Paragraph::plain_text).unwrap_or_default()
 }
 
+/// A paragraph a cell gained after another peer built a replacement: the replacement is refused,
+/// and the same edit rebuilt on the synced content lands.
+#[test]
+fn a_table_replacement_built_before_a_paragraph_appeared_in_a_cell_is_stale() {
+    let base = table_document();
+    let ids = IdMap::bind(&base, 0);
+    let table = ids.id_for(&[1]).expect("the table");
+    let cell_a = ids.id_for(&[1, 0, 0, 0]).expect("cell A's paragraph");
+    let before = table_of(&base).clone();
+    let before_ids = table_node_ids(&ids, &[1], &before);
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Editor, &base);
+    let mut bob = attach(&relay, "bob", Role::Editor, &base);
+
+    let minted = bob.next_block_id().expect("room for the paragraph");
+    bob.submit(Edit::InsertParagraph { story: StoryRef::Body, after: Some(cell_a), id: minted, text: "new".into() })
+        .expect("bob's paragraph lands in the cell");
+    let refused = alice
+        .submit(Edit::ReplaceTable { table, content: Box::new(before), ids: before_ids })
+        .expect_err("the cell gained a paragraph after alice's base");
+    assert_eq!(refused.code, RefusalCode::Stale);
+    assert_eq!(relay.head(), 1, "nothing was sequenced from the older snapshot");
+
+    alice.sync().expect("alice takes bob's edit");
+    assert_eq!(cell_text(&alice.doc, 0, 0), "A\nnew", "alice now holds the paragraph her snapshot would have erased");
+    let current = table_of(&alice.doc).clone();
+    let current_ids = table_node_ids(&alice.ids, &[1], &current);
+    alice.submit(Edit::ReplaceTable { table, content: Box::new(current), ids: current_ids }).expect("the rebuilt replacement lands");
+    bob.sync().expect("bob syncs");
+    assert_eq!(cell_text(&bob.doc, 0, 0), "A\nnew", "the acknowledged paragraph survives the replacement");
+}
+
 #[test]
 fn a_comment_crosses_the_relay_and_its_text_is_editable() {
     let base = document(&["hello world"]);
@@ -645,6 +677,31 @@ fn accept_and_reject_of_a_revision_cross_the_relay_with_their_inverse() {
     bob.sync().expect("bob syncs");
     assert_eq!(bob.text(), "XYcdef", "the accepted deletion dropped the text on both");
     assert_eq!(alice.text(), "XYcdef");
+
+    // A rejection takes the inserted text away instead; its inverse, generated on the state the
+    // resolve is applied to and submitted as a normal operation, must reach the other replica.
+    let rejection = alice.doc.revisions.len() as u32;
+    alice.track_insert(block, 0, "zz", "alice", "2026-12-08T00:02:00Z").expect("alice types another tracked insertion");
+    bob.sync().expect("bob syncs the insertion");
+    assert_eq!(bob.text(), "zzXYcdef");
+    let mut scratch_doc = bob.doc.clone();
+    let mut scratch_ids = bob.ids.clone();
+    let effect = apply(&mut scratch_doc, &mut scratch_ids, &Edit::ResolveRevision { block, revision: rejection, accept: false })
+        .expect("the rejection applies to a copy of the receiving state");
+    alice.resolve_revision(block, rejection, false).expect("alice rejects the insertion");
+    bob.sync().expect("bob syncs the rejection");
+    assert_eq!(alice.text(), "XYcdef", "the rejected insertion is gone");
+    assert_eq!(bob.text(), "XYcdef");
+
+    alice.submit(effect.inverse).expect("the generated inverse is sequenced through the session");
+    bob.sync().expect("bob syncs the inverse");
+    assert_eq!(alice.text(), "zzXYcdef", "the author's text came back");
+    assert_eq!(bob.text(), "zzXYcdef", "and the receiving peer restored it too");
+    let para = bob.doc.para(StoryRef::Body, &Path::top(0)).expect("the paragraph");
+    assert!(
+        para.run_ranges().any(|(range, props)| range.start == 0 && props.ins == Some(rejection)),
+        "the restored run carries the revision mark again"
+    );
 }
 
 #[test]
@@ -890,6 +947,21 @@ fn a_text_op_crosses_the_shared_contract_and_a_repeat_does_not_move_the_text() {
     }
     assert_eq!(bob.text(&text).as_deref(), Some("hi"));
     assert_eq!(bob.text_state(&text).expect("bob has the text"), before, "a repeat does not move the state");
+
+    // A fresh replica receives the second insert before its predecessor. An implementation that
+    // drops a causally early operation would end up with one character less; the engine keeps it
+    // and the reading is the in-order one. The reference engine's state is an append log, so the
+    // arrival order shows there: the reading, not the byte order of the log, is the invariant.
+    let fresh = TextStore::new(DocumentId::new("doc"));
+    fresh.ensure_text(&text);
+    fresh.ingest(&delivered[1].update).expect("the later entry decodes on its own");
+    fresh.ingest(&delivered[0].update).expect("the earlier entry decodes after it");
+    assert_eq!(fresh.read(&text).as_deref(), Some("hi"), "the out-of-order replica holds both characters");
+    assert_eq!(format!("{:?}", fresh.snapshot(&text).expect("the store holds the text")), "TextState(2 operations)", "both operations are kept");
+    for entry in delivered.iter().rev().chain(delivered.iter()) {
+        fresh.ingest(&entry.update).expect("a duplicate decodes");
+    }
+    assert_eq!(fresh.read(&text).as_deref(), Some("hi"), "a replay in any order does not move the reading");
 
     // The author takes the same journal: the entries it already merged are a no-op.
     assert_eq!(ann.sync_texts().expect("ann takes the journal too").len(), 2);

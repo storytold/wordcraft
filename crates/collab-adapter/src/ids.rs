@@ -106,7 +106,19 @@ impl IdMap {
     }
 
     /// Mint `count` ids, in the order the caller walks the nodes it creates.
+    ///
+    /// The whole batch is checked against the slice before the first id is spent: a request that
+    /// does not fit is refused with the counter where it was, so a smaller retry still gets the id
+    /// that was free when the larger one failed, and a caller that gets `Ok` never receives a
+    /// partly allocated list.
     pub fn allocate_many(&mut self, count: usize) -> Result<Vec<BlockId>, Refusal> {
+        let left = usize::try_from(IDS_PER_REPLICA.saturating_sub(self.next)).unwrap_or(usize::MAX);
+        if count > left {
+            return Err(Refusal::new(
+                RefusalCode::BadRequest,
+                format!("replica {} has {left} ids of its slice left and the batch asks for {count}", self.replica),
+            ));
+        }
         let mut ids = Vec::with_capacity(count);
         for _ in 0..count {
             ids.push(self.allocate()?);
@@ -246,8 +258,11 @@ impl IdMap {
     /// Shift the children of many containers of one story in one pass over the map.
     ///
     /// A column edit moves one entry of every row: a thousand rows would otherwise scan the whole
-    /// map a thousand times, with the room lock held. A node moves at most once, through the first
-    /// container that reaches it; the containers this adapter passes are siblings and disjoint.
+    /// map a thousand times, with the room lock held. A node moves once, but every applicable
+    /// removal is applied to it: removing a column can drop a cell of a row *and* drop an earlier
+    /// row, and the surviving node has to reach the destination both removals leave. Each shift is
+    /// matched against the node's path as it was before the batch, so an ancestor's shift does not
+    /// hide a sibling's.
     pub fn shift_many_in(&mut self, story: StoryRef, shifts: &[(Vec<u32>, u32, i64)]) {
         if shifts.is_empty() {
             return;
@@ -257,6 +272,7 @@ impl IdMap {
             if *node_story != story {
                 continue;
             }
+            let mut destination: Option<Vec<u32>> = None;
             for (container, at, by) in shifts {
                 if path.len() <= container.len() || !path.starts_with(container) {
                     continue;
@@ -267,10 +283,16 @@ impl IdMap {
                 }
                 let shifted = i64::from(child).saturating_add(*by);
                 let Ok(shifted) = u32::try_from(shifted) else { continue };
-                let mut key = path.clone();
-                key[container.len()] = shifted;
+                if let Some(key) = destination.as_mut() {
+                    key[container.len()] = shifted;
+                } else {
+                    let mut key = path.clone();
+                    key[container.len()] = shifted;
+                    destination = Some(key);
+                }
+            }
+            if let Some(key) = destination {
                 moved.push(((story, key), *id));
-                break;
             }
         }
         self.apply_moves(moved);
@@ -686,5 +708,40 @@ mod tests {
         }
         assert_eq!(many.len(), one.len(), "both passes forget the same nodes");
         assert_eq!(many.id_for(&[1, 0, 0, 0]), one.id_for(&[1, 0, 0, 0]), "and move the rest alike");
+    }
+
+    #[test]
+    fn a_batch_that_does_not_fit_spends_nothing() {
+        let doc = three_paragraphs();
+        let mut ids = IdMap::bind(&doc, 2);
+        let base = ids.slice_base();
+        let penultimate = BlockId(base.saturating_add(IDS_PER_REPLICA.saturating_sub(2)));
+        ids.put_index(0, penultimate);
+        let refused = ids.allocate_many(2).expect_err("one id is left and the batch asks for two");
+        assert_eq!(refused.code, RefusalCode::BadRequest);
+        assert!(refused.detail.contains("1 ids of its slice left"), "the refusal says how much room is left: {}", refused.detail);
+        let one = ids.allocate_many(1).expect("the id that was free before the refused batch is still free");
+        assert_eq!(one, vec![BlockId(base.saturating_add(IDS_PER_REPLICA.saturating_sub(1)))]);
+    }
+
+    #[test]
+    fn a_column_and_a_row_removal_in_one_batch_move_a_surviving_node_by_both() {
+        // Two grid columns; row 0 holds A alone, row 1 holds B and C. Removing column 0 drops A
+        // and B, drops row 0 and moves C to row 0's only cell: two removals, one destination.
+        let mut doc = Document::new();
+        doc.body.clear();
+        let mut table = Table::new(2, 2, 200.0);
+        table.rows[0].cells.remove(1);
+        doc.body.push(std::sync::Arc::new(Block::Table(table)));
+        let mut ids = IdMap::bind(&doc, 1);
+        let a = ids.id_for(&[0, 0, 0, 0]).expect("cell A's paragraph");
+        let b = ids.id_for(&[0, 1, 0, 0]).expect("cell B's paragraph");
+        let c = ids.id_for(&[0, 1, 1, 0]).expect("cell C's paragraph");
+
+        ids.remove_many(&[(vec![0, 1], 0), (vec![0], 0)]);
+
+        assert_eq!(ids.path(a), None, "A went with its column");
+        assert_eq!(ids.path(b), None, "B went with its column");
+        assert_eq!(ids.path(c), Some(&[0, 0, 0, 0][..]), "C reaches the destination both removals leave");
     }
 }

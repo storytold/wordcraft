@@ -166,9 +166,12 @@ impl Session for MockClient {
         // number with it: a refused join would otherwise burn an identity for good. The same holds
         // for a join the lease refuses: it is decided before any identity is spent.
         room.check_replica(&self.peer)?;
-        room.sessions.insert(self.peer.clone(), self.session.clone());
+        // Both checks run before the membership changes: a refused join must leave the room exactly
+        // as it was, or a replacement handle for a peer would take the identity of the session that
+        // still holds the lease and disable the original handle's writes.
         room.claim(role, &self.session)?;
         let replica = room.replica_of(&self.peer)?;
+        room.sessions.insert(self.peer.clone(), self.session.clone());
         room.roles.insert(self.peer.clone(), role);
         self.role = role;
         self.replica = replica;
@@ -496,16 +499,23 @@ impl Room {
         // state the edit's offsets or positions no longer describe, so it is refused rather than
         // applied over the change; the author syncs and rebuilds it.
         //
+        // A paragraph inserted into or removed from a cell changes that cell's block list; the
+        // cell's id is stamped as a scope so a whole-table replacement, which overwrites that list,
+        // is ordered against it.
+        //
         // A whole-table replacement overwrites more than its own shape: text inside the cells and
         // the shape of every nested table. Its scopes are widened here, where the room's document
         // is at hand, so a replacement built before an acknowledged edit inside that table is
         // refused instead of copying the old cell contents over it.
         let mut scopes = edit.scopes();
+        if let Some(scope) = crate::edit::block_list_scope(&self.ids, &edit) {
+            scopes.push(scope);
+        }
         if let Edit::ReplaceTable { table, content, ids: minted } = &edit {
             scopes.extend(replacement_scopes(&self.ids, &self.doc, *table, content, minted));
-            scopes.sort_unstable();
-            scopes.dedup();
         }
+        scopes.sort_unstable();
+        scopes.dedup();
         for scope in &scopes {
             if let Some(version) = self.locks.get(scope)
                 && *version > base
@@ -759,7 +769,7 @@ mod review_round_tests {
     use crate::ids::IdMap;
     use std::sync::Arc;
     use wordcraft_doc::props::CharProps;
-    use wordcraft_doc::{Block, Cell, Paragraph, Revision, RevisionKind, Table};
+    use wordcraft_doc::{Block, Cell, Paragraph, Revision, RevisionKind, StoryRef, Table};
 
     fn document(texts: &[&str]) -> Document {
         let mut doc = Document::new();
@@ -869,5 +879,53 @@ mod review_round_tests {
         late.commit(None).expect("the second room publishes first");
         let refused = early.commit(None).expect_err("the first room opened before that commit");
         assert_eq!(refused.code, CommitRefusalCode::Conflict, "the first commit is checked, not blind");
+    }
+
+    #[test]
+    fn a_refused_join_leaves_the_previous_membership_alone() {
+        let base = document(&["one"]);
+        let ids = IdMap::bind(&base, 0);
+        let one = ids.id_at(0).expect("an id");
+        let relay = MockRelay::new(base);
+        let mut alice = relay.connect_in("alice", "cabinet-a");
+        alice.join(Role::Editor, None).expect("alice joins the first cabinet session");
+
+        // A replacement handle for the same peer in another cabinet session is refused the lease.
+        // The membership must not move to that session, or the original handle would lose a lease it
+        // still holds.
+        let mut replacement = relay.connect_in("alice", "cabinet-b");
+        let refused = replacement.join(Role::Editor, None).expect_err("another session holds the lease");
+        assert_eq!(refused.code, RefusalCode::Lease);
+        assert_eq!(relay.roles().get("alice"), Some(&Role::Editor), "the refused handle joined nothing");
+        alice.submit(Edit::InsertText { block: one, at: 0, text: "A".into() }, 0).expect("the original handle still holds the lease and writes");
+    }
+
+    #[test]
+    fn a_table_replacement_built_before_a_paragraph_appeared_in_a_cell_is_stale() {
+        let mut base = Document::new();
+        base.body.clear();
+        let mut table = Table::new(1, 1, 200.0);
+        table.rows[0].cells[0] = Cell::with_text("cell");
+        base.body.push(Arc::new(Block::Table(table.clone())));
+        let ids = IdMap::bind(&base, 0);
+        let table_id = ids.id_for(&[0]).expect("the table");
+        let cell_paragraph = ids.id_for(&[0, 0, 0, 0]).expect("the cell's paragraph");
+        let minted = node_ids(&ids, &[0], &table);
+        let relay = MockRelay::new(base);
+        let mut alice = relay.connect("alice");
+        alice.join(Role::Editor, None).expect("alice joins");
+        let mut bob = relay.connect("bob");
+        bob.join(Role::Editor, None).expect("bob joins");
+
+        // Bob adds a paragraph to the cell from version 0: the table's content the replacement
+        // would copy no longer holds everything the room has.
+        let paragraph = BlockId(crate::ids::GENERATED_BASE.saturating_add(50));
+        bob.submit(Edit::InsertParagraph { story: StoryRef::Body, after: Some(cell_paragraph), id: paragraph, text: "new".into() }, 0)
+            .expect("bob's paragraph lands in the cell");
+        let refused = alice
+            .submit(Edit::ReplaceTable { table: table_id, content: Box::new(table), ids: minted }, 0)
+            .expect_err("the cell gained a paragraph after alice's base");
+        assert_eq!(refused.code, RefusalCode::Stale);
+        assert_eq!(relay.head(), 1, "nothing was sequenced from the older snapshot");
     }
 }
