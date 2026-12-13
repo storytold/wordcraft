@@ -225,9 +225,15 @@ pub fn define_bullet(s: &mut Session, v: &Value) -> CmdResult {
     // paragraphs at level 2 without any of their own).
     let styles = s.doc.styles.clone();
     let level_of = |pp: &wordcraft_doc::props::ParaProps| styles.resolve_para(pp).numbering.filter(|n| n.num != 0).map_or(0, |n| n.level);
-    let story = s.sel.focus.story;
-    let used: std::collections::BTreeSet<u8> =
-        super::selected_paths(s).iter().filter_map(|p| s.doc.para(story, p)).map(|x| level_of(&x.props)).collect();
+    // Resolve each selected paragraph in its own story. A `tools.selectAllTables` selection spans
+    // body/header/footer tables with a merged `s.sel` range, so the focus story plus `selected_paths`
+    // yields no targets and the generated bullet definition would not match the paragraphs that
+    // actually receive the list (#10127 review, outside-diff).
+    let used: std::collections::BTreeSet<u8> = super::selected_para_targets(s)
+        .into_iter()
+        .filter_map(|(story, path)| s.doc.para(story, &path))
+        .map(|x| level_of(&x.props))
+        .collect();
     let mut levels = levels_for(ListKind::BulletChar(ch));
     for l in used {
         if let Some(lv) = levels.get_mut(usize::from(l)) {

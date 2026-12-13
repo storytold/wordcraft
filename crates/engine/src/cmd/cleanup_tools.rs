@@ -243,9 +243,10 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
     // overrides). Layout resolves those styles, so cleanup must not delete them.
     for a in &s.doc.numbering.abstracts {
         for lvl in &a.levels {
-            if let Some(id) = &lvl.chr.style {
-                used.insert(id.clone());
-            }
+            // A level's label formatting can name a style only in fmtChange.old while its live
+            // chr.style is unset. Native save writes the old id verbatim, so collect both current
+            // and old ids with the shared helper (#10127 review). Keep the level's paragraph style.
+            collect_run_props_style(Some(&lvl.chr), &mut used);
             if let Some(id) = &lvl.style {
                 used.insert(id.clone());
             }
@@ -253,9 +254,8 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
     }
     for n in &s.doc.numbering.nums {
         for (_, lvl) in &n.level_overrides {
-            if let Some(id) = &lvl.chr.style {
-                used.insert(id.clone());
-            }
+            // Same old-id gap applies to the per-num level overrides (#10127 review).
+            collect_run_props_style(Some(&lvl.chr), &mut used);
             if let Some(id) = &lvl.style {
                 used.insert(id.clone());
             }
@@ -316,6 +316,20 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
     // references (#10127 full-review finding 4901852850).
     used.insert("Caption".to_string());
     used.insert("TOCHeading".to_string());
+    // TOC generation installs `TOC{level}` (levels 1..=9) for every heading level it sees, but
+    // reuse a document's own non-default definition when present. Cleanup removing a custom TOC1
+    // makes the first generated TOC fall back to the built-in style instead of the document's
+    // formatting. Retain the exact entry-style ids as implicit references (#10127 review).
+    for level in 1..=9u8 {
+        used.insert(format!("TOC{level}"));
+    }
+    // `para.heading1/2/3` look the exact id up without installing a missing built-in (the full
+    // `para.headingN` family is registered for 1..=3 in cmd/para.rs). A custom, unused Heading2
+    // with no built-in copy left would make the shortcut fail with `no style Heading2`. Keep these
+    // shortcut ids as implicit roots like Hyperlink/Header/Footer; other custom styles stay eligible.
+    used.insert("Heading1".to_string());
+    used.insert("Heading2".to_string());
+    used.insert("Heading3".to_string());
     // `list.apply` / the Bullets and Numbering commands assign the exact `ListParagraph` id to a
     // Normal paragraph without restoring the definition. A native document with that custom style
     // but no list yet would otherwise lose it here and fall back to Normal formatting on the
@@ -355,9 +369,13 @@ fn style_char_deps(st: &wordcraft_doc::styles::Style) -> Vec<String> {
     let mut out = vec![st.chr.style.clone(), st.para.style.clone()].into_iter().flatten().collect::<Vec<_>>();
     if let Some(table) = &st.table {
         for part in wordcraft_doc::styles::TablePart::ALL {
-            if let Some(id) = table.part(part).chr.style {
-                out.push(id);
-            }
+            // A retained region can carry a style only in fmtChange.old with the live chr.style
+            // unset. Native save writes that id verbatim, so collect current and old ids from the
+            // region's character properties (#10127 review). Dependencies are seeded only from
+            // definitions that survive (both callers skip candidates in the delete set).
+            let mut ids = BTreeSet::new();
+            collect_run_props_style(Some(&table.part(part).chr), &mut ids);
+            out.extend(ids);
         }
     }
     out
@@ -2048,6 +2066,232 @@ mod tests {
         }
         s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
         assert!(s.doc.styles.get("HeaderFaceX").is_some(), "the retained table style's header region depends on it");
+    }
+
+    #[test]
+    fn cleanup_keeps_old_style_ids_in_numbering_levels() {
+        // A native numbering level (or per-num override) can carry a style only in fmtChange.old
+        // with the live chr.style unset. Native save writes the old id verbatim, so cleanup must
+        // retain it in both loops (#10127 current-head review).
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "x"})).unwrap();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("OldAbstractFace", "Old Abstract Face", StyleKind::Character));
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("OldOverrideFace", "Old Override Face", StyleKind::Character));
+        {
+            let numbering = std::sync::Arc::make_mut(&mut s.doc.numbering);
+            let mut a = wordcraft_doc::numbering::AbstractNum::default();
+            let mut lvl = wordcraft_doc::numbering::Level::default();
+            lvl.chr.fmt_change = Some(Box::new(PropChange {
+                rev: 0,
+                old: CharProps { style: Some("OldAbstractFace".into()), ..Default::default() },
+            }));
+            a.levels.push(lvl);
+            numbering.abstracts.push(a);
+            let mut n = wordcraft_doc::numbering::Num::default();
+            let mut ov = wordcraft_doc::numbering::Level::default();
+            ov.chr.fmt_change = Some(Box::new(PropChange {
+                rev: 0,
+                old: CharProps { style: Some("OldOverrideFace".into()), ..Default::default() },
+            }));
+            n.level_overrides.push((0, ov));
+            numbering.nums.push(n);
+        }
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("OldAbstractFace").is_some(), "old id in an abstract level must survive");
+        assert!(s.doc.styles.get("OldOverrideFace").is_some(), "old id in a per-num override must survive");
+    }
+
+    #[test]
+    fn cleanup_keeps_custom_toc_entry_styles() {
+        // TOC generation installs TOC{level} but reuses a document's own definition. Cleanup must
+        // retain the exact entry-style ids so a generated TOC does not fall back to built-ins
+        // (#10127 current-head review).
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "x"})).unwrap();
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            for id in ["TOC1", "TOC2"] {
+                if let Some(st) = styles.get_mut(id) {
+                    st.builtin = false;
+                    st.default = false;
+                } else {
+                    styles.styles.push(style(id, id, StyleKind::Paragraph));
+                }
+            }
+        }
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("TOC1").is_some(), "custom TOC1 must survive for TOC generation");
+        assert!(s.doc.styles.get("TOC2").is_some(), "custom TOC2 must survive for TOC generation");
+    }
+
+    #[test]
+    fn cleanup_keeps_heading_shortcut_definitions() {
+        // para.heading1/2/3 look the exact id up without installing a built-in. A custom, unused
+        // Heading2 with no built-in copy left would make the shortcut fail (#10127 current-head).
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "x"})).unwrap();
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            for id in ["Heading1", "Heading2", "Heading3"] {
+                if let Some(st) = styles.get_mut(id) {
+                    st.builtin = false;
+                    st.default = false;
+                } else {
+                    styles.styles.push(style(id, id, StyleKind::Paragraph));
+                }
+            }
+        }
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        for id in ["Heading1", "Heading2", "Heading3"] {
+            assert!(s.doc.styles.get(id).is_some(), "{id} shortcut must keep its definition");
+        }
+        s.run("para.heading2", &json!({})).unwrap();
+        assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().props.style.as_deref(), Some("Heading2"));
+    }
+
+    #[test]
+    fn cleanup_keeps_old_style_ids_in_a_retained_table_style_region() {
+        // A retained table style's header region can name a style only in fmtChange.old with the
+        // live chr.style unset. Native save writes that id verbatim, so style_char_deps must keep
+        // it (#10127 review).
+        let mut s = session();
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            let mut tbl = style("RetainedTbl2", "Retained Tbl 2", StyleKind::Table);
+            tbl.builtin = true;
+            tbl.table = Some(TableStyleParts {
+                header_chr: CharProps {
+                    fmt_change: Some(Box::new(PropChange {
+                        rev: 0,
+                        old: CharProps { style: Some("OldHeaderFace".into()), ..Default::default() },
+                    })),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            styles.styles.push(tbl);
+            styles.styles.push(style("OldHeaderFace", "Old Header Face", StyleKind::Character));
+        }
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("OldHeaderFace").is_some(), "the retained table region's old style id must survive");
+    }
+
+    // ---- outside-diff findings: story-aware paragraph-command targets under Select All Tables ----
+
+    fn cross_story_tables_with_bold_ordinary() -> (Session, u32) {
+        // Body: bold ordinary paragraph, then a bold table; header: a bold table. Selecting all
+        // tables must not let a paragraph command's direct-formatting reset touch the ordinary
+        // paragraph (#10127 review, outside-diff).
+        let mut s = session();
+        let bold = || CharProps { bold: Some(true), ..Default::default() };
+        let mut ordinary = Paragraph::with_text("ordinary".into(), bold());
+        ordinary.mark = bold();
+        s.doc.body = vec![
+            Arc::new(Block::Para(ordinary)),
+            Arc::new(Block::Table(Table::new(1, 1, 100.0))),
+        ];
+        for cp in [StoryRef::Body] {
+            if let Ok(p) = s.doc.para_mut(cp, &Path(vec![1, 0, 0, 0])) {
+                for r in p.runs.iter_mut() { r.props.bold = Some(true); }
+                p.mark = bold();
+            }
+        }
+        let header = s.doc.add_part(PartKind::Header, vec![Arc::new(Block::Table(Table::new(1, 1, 100.0)))]);
+        s.doc.last_section.headers.default = Some(header);
+        if let Ok(p) = s.doc.para_mut(StoryRef::Part(header), &Path(vec![0, 0, 0, 0])) {
+            for r in p.runs.iter_mut() { r.props.bold = Some(true); }
+            p.mark = bold();
+        }
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        (s, header)
+    }
+
+    #[test]
+    fn para_style_reset_leaves_ordinary_paragraph_between_tables() {
+        let (mut s, header) = cross_story_tables_with_bold_ordinary();
+        s.run("para.style", &json!({"style": "Normal"})).unwrap();
+        // Empty table cells store bold on the paragraph mark, which the reset clears; the
+        // unselected ordinary paragraph between tables keeps its stored mark.
+        assert_eq!(s.doc.para(StoryRef::Body, &Path(vec![1, 0, 0, 0])).unwrap().mark.bold, None,
+            "body table cell's bold was reset");
+        assert_eq!(s.doc.para(StoryRef::Part(header), &Path(vec![0, 0, 0, 0])).unwrap().mark.bold, None,
+            "header table cell's bold was reset");
+        let ordinary = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+        assert_eq!(ordinary.mark.bold, Some(true), "ordinary paragraph between tables keeps bold");
+    }
+
+    #[test]
+    fn list_toggle_removes_bullets_from_all_selected_tables() {
+        // Both selected table cells carry a bullet list; toggling bullets must clear both, not
+        // leave the header cell numbered because the focus story is the body. An explicit
+        // `off:true` would make the toggle decision independent of the target stories, so this
+        // test deliberately uses the plain button path. Set up numbering and define the list
+        // BEFORE selecting tables (list.define clears the column block).
+        let mut s = session();
+        let bold = || CharProps { bold: Some(true), ..Default::default() };
+        s.doc.body = vec![
+            Arc::new(Block::Para(Paragraph::with_text("ordinary".into(), bold()))),
+            Arc::new(Block::Table(Table::new(1, 1, 100.0))),
+        ];
+        let header = s.doc.add_part(PartKind::Header, vec![Arc::new(Block::Table(Table::new(1, 1, 100.0)))]);
+        s.doc.last_section.headers.default = Some(header);
+        let num = s.run("list.define", &json!({"levels": [{"format": "bullet", "text": "•"}], "apply": false})).unwrap()["num"].as_u64().unwrap() as u32;
+        for (story, path) in [(StoryRef::Body, Path(vec![1, 0, 0, 0])), (StoryRef::Part(header), Path(vec![0, 0, 0, 0]))] {
+            s.doc.para_mut(story, &path).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+        }
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        let r = s.run("para.bullets", &json!({})).unwrap();
+        assert_eq!(s.doc.para(StoryRef::Body, &Path(vec![1, 0, 0, 0])).unwrap().props.numbering.map(|n| n.num), Some(0),
+            "body table bullet toggled off: {r}");
+        assert_eq!(s.doc.para(StoryRef::Part(header), &Path(vec![0, 0, 0, 0])).unwrap().props.numbering.map(|n| n.num), Some(0),
+            "header table bullet toggled off: {r}");
+    }
+
+    #[test]
+    fn define_bullet_levels_follow_selected_table_paragraphs() {
+        let mut s = session();
+        let bold = || CharProps { bold: Some(true), ..Default::default() };
+        s.doc.body = vec![
+            Arc::new(Block::Para(Paragraph::with_text("ordinary".into(), bold()))),
+            Arc::new(Block::Table(Table::new(1, 1, 100.0))),
+        ];
+        let header = s.doc.add_part(PartKind::Header, vec![Arc::new(Block::Table(Table::new(1, 1, 100.0)))]);
+        s.doc.last_section.headers.default = Some(header);
+        // Define the list and set the cell levels BEFORE selectAllTables (list.define clears the
+        // column block). The body cell is on level 0 while the header cell, in a different story,
+        // is on level 2; resolving every path in the focus story would miss level 2 entirely.
+        let num = s.run("list.define", &json!({"levels": [
+            {"format": "bullet", "text": "•"}, {"format": "bullet", "text": "◦"}, {"format": "bullet", "text": "▪"}
+        ], "apply": false})).unwrap()["num"].as_u64().unwrap() as u32;
+        for (story, path, level) in [
+            (StoryRef::Body, Path(vec![1, 0, 0, 0]), 0),
+            (StoryRef::Part(header), Path(vec![0, 0, 0, 0]), 2),
+        ] {
+            s.doc.para_mut(story, &path).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level });
+        }
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        s.run("para.defineBullet", &json!({"size": 24, "bold": true})).unwrap();
+        let body_cell = s.doc.para(StoryRef::Body, &Path(vec![1, 0, 0, 0])).unwrap().props.numbering.unwrap();
+        let header_cell = s.doc.para(StoryRef::Part(header), &Path(vec![0, 0, 0, 0])).unwrap().props.numbering.unwrap();
+        assert_eq!(body_cell.num, header_cell.num, "both cells join the newly defined list");
+        assert_eq!(header_cell.level, 2, "the header cell keeps its original level");
+        let defined = s.doc.numbering.level(body_cell.num, 2).unwrap();
+        assert_eq!(defined.chr.size, Some(24.0), "level 2 appearance was configured for the cross-story selection");
+        assert_eq!(defined.chr.bold, Some(true), "level 2 bold was configured from the header cell");
+    }
+
+    #[test]
+    fn outline_promote_follows_selected_table_stories() {
+        let (mut s, header) = cross_story_tables_with_bold_ordinary();
+        s.run("para.promote", &json!({})).unwrap();
+        let body_cell = Path(vec![1, 0, 0, 0]);
+        let header_cell = Path(vec![0, 0, 0, 0]);
+        assert_eq!(s.doc.styles.resolve_para(&s.doc.para(StoryRef::Body, &body_cell).unwrap().props).style, "Heading1",
+            "body table cell was promoted");
+        assert_eq!(s.doc.styles.resolve_para(&s.doc.para(StoryRef::Part(header), &header_cell).unwrap().props).style, "Heading1",
+            "header table cell was promoted in its own story");
+        assert_eq!(s.doc.styles.resolve_para(&s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().props).style, "Normal",
+            "the ordinary paragraph between the tables is outside the table selection");
     }
 
 }
