@@ -13197,6 +13197,114 @@ mod entity_spelling_8183_tests {
     }
 
     #[test]
+    fn r6_r5_2_entity_spelled_foreign_key_and_element_ns_do_not_withhold() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+
+        // Ex direction: entity-spelled provably foreign key namespace AND foreign element namespace
+        // inside skipped Fallback (empty and paired tags) must keep all 3 warnings and Pass, matching
+        // the literal `urn:vendor:vendor` control in both entry points.
+        for (label, inner) in [
+            ("literal-foreign-key-empty", r#"<e:commentEx xmlns:z="urn:vendor:vendor" z:paraId="00000001"/>"#),
+            ("entity-foreign-key-empty", r#"<e:commentEx xmlns:z="urn:vendor:&a;" z:paraId="00000001"/>"#),
+            ("entity-foreign-key-paired", r#"<e:commentEx xmlns:z="urn:vendor:&a;" z:paraId="00000001"></e:commentEx>"#),
+            ("entity-foreign-elem-empty", r#"<z:commentEx xmlns:z="urn:vendor:&a;" e:paraId="00000001"/>"#),
+            ("entity-foreign-elem-paired", r#"<z:commentEx xmlns:z="urn:vendor:&a;" e:paraId="00000001"></z:commentEx>"#),
+        ] {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY a "vendor"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback>{inner}</mc:Fallback></mc:AlternateContent><e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+            );
+            let bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let rep = doc_check(&bytes);
+            let links: Vec<_> = rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(links.len(), 3, "R5-2 Ex ({label}) must keep all 3 warnings: {rep:?}");
+            assert_eq!(rep.verdict, Verdict::Pass, "R5-2 Ex ({label}) must Pass: {rep:?}");
+            let full = validate_bytes(&bytes);
+            let full_links: Vec<_> = full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(full_links.len(), 3, "R5-2 Ex validate_bytes ({label}): {full:?}");
+            assert_eq!(full.verdict, Verdict::Pass, "R5-2 Ex validate_bytes ({label}) verdict: {full:?}");
+
+            let mut g_ext = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            assert!(scan::parse_comments_extended(&ext_xml, 100, &mut g_ext).is_some());
+            assert!(!g_ext.unresolved(), "R5-2 direct Ex parse ({label}) must stay resolved");
+        }
+
+        // CID direction: entity-spelled provably foreign key/element namespace inside skipped Fallback
+        // must keep both warnings and Pass in both entry points.
+        for (label, inner) in [
+            ("literal-foreign-key-empty", r#"<c:commentId xmlns:z="urn:vendor:vendor" z:paraId="00000001"/>"#),
+            ("entity-foreign-key-empty", r#"<c:commentId xmlns:z="urn:vendor:&a;" z:paraId="00000001"/>"#),
+            ("entity-foreign-key-paired", r#"<c:commentId xmlns:z="urn:vendor:&a;" z:paraId="00000001"></c:commentId>"#),
+            ("entity-foreign-elem-empty", r#"<z:commentId xmlns:z="urn:vendor:&a;" c:paraId="00000001"/>"#),
+            ("entity-foreign-elem-paired", r#"<z:commentId xmlns:z="urn:vendor:&a;" c:paraId="00000001"></z:commentId>"#),
+        ] {
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ENTITY a "vendor"><!ELEMENT c:commentsIds ANY>]><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback>{inner}</mc:Fallback></mc:AlternateContent><c:commentId c:paraId="00000004" c:durableId="00000004"/></c:commentsIds>"#
+            );
+            let bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let rep = doc_check(&bytes);
+            let links: Vec<_> = rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(links.len(), 2, "R5-2 CID ({label}) must keep both warnings: {rep:?}");
+            assert_eq!(rep.verdict, Verdict::Pass, "R5-2 CID ({label}) must Pass: {rep:?}");
+            let full = validate_bytes(&bytes);
+            let full_links: Vec<_> = full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(full_links.len(), 2, "R5-2 CID validate_bytes ({label}): {full:?}");
+            assert_eq!(full.verdict, Verdict::Pass, "R5-2 CID validate_bytes ({label}) verdict: {full:?}");
+
+            let mut g_cid = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+            assert!(scan::parse_comments_ids(&cids_xml, 100, &mut g_cid).is_some());
+            assert!(!g_cid.unresolved(), "R5-2 direct CID parse ({label}) must stay resolved");
+        }
+
+        // Controls: entity binding to the actual W15 / W16CID URI (on key or element) still withholds
+        // the one counterpart edge and marks Incomplete; undeclared key prefix also stays possible.
+        for (label, inner) in [
+            ("w15-key-entity", r#"<e:commentEx xmlns:z="&w;" z:paraId="00000001"/>"#),
+            ("w15-elem-entity", r#"<z:commentEx xmlns:z="&w;" e:paraId="00000001"/>"#),
+        ] {
+            let ex_w15_ctrl = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY w "{NS_W15}"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback>{inner}</mc:Fallback></mc:AlternateContent><e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+            );
+            let ex_w15_rep = doc_check(&commentex_package_with_comments(&comments_1, &ex_w15_ctrl, Some(&cids_only_1)));
+            assert_eq!(
+                ex_w15_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                2,
+                "R5-2 Ex control ({label}) must withhold 1 edge: {ex_w15_rep:?}"
+            );
+            assert_eq!(ex_w15_rep.verdict, Verdict::Incomplete, "R5-2 Ex control ({label}) verdict: {ex_w15_rep:?}");
+        }
+
+        for (label, inner) in [
+            ("w16cid-key-entity", r#"<c:commentId xmlns:z="&w;" z:paraId="00000001"/>"#),
+            ("w16cid-elem-entity", r#"<z:commentId xmlns:z="&w;" c:paraId="00000001"/>"#),
+        ] {
+            let cid_w16_ctrl = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ENTITY w "{NS_W16CID}"><!ELEMENT c:commentsIds ANY>]><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback>{inner}</mc:Fallback></mc:AlternateContent><c:commentId c:paraId="00000004" c:durableId="00000004"/></c:commentsIds>"#
+            );
+            let cid_w16_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cid_w16_ctrl)));
+            assert_eq!(
+                cid_w16_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                1,
+                "R5-2 CID control ({label}) must withhold 1 edge: {cid_w16_rep:?}"
+            );
+            assert_eq!(cid_w16_rep.verdict, Verdict::Incomplete, "R5-2 CID control ({label}) verdict: {cid_w16_rep:?}");
+        }
+
+        // Undeclared key prefix control: matches existing literal-control behavior (still treated as possible).
+        let ex_undecl_key = format!(
+            r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback><e:commentEx z:paraId="00000001"/></mc:Fallback></mc:AlternateContent><e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+        );
+        let mut g_undecl = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+        assert!(scan::parse_comments_extended(&ex_undecl_key, 100, &mut g_undecl).is_some());
+        assert!(g_undecl.unresolved(), "R5-2 undeclared key prefix control must stay possible");
+    }
+
+    #[test]
     fn r6_r5_3_over_budget_padded_binding_returns_uncertain() {
         let comments_1 = format!(
             r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
