@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::para::{InlineObject, OBJ, Run};
-use crate::props::{CharProps, ParaProps};
+use crate::props::{CellMergeChange, CellProps, CharProps, ParaProps};
 use crate::{Block, Blocks, DocError, Document, Paragraph, Part, PartKind, Path, Pos, Result, para_block};
 use crate::{Table, table::MAX_TABLE_DEPTH};
 
@@ -23,9 +23,16 @@ pub struct Fragment {
     /// Media items referenced by objects in this fragment.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "crate::byte_store")]
     pub media: BTreeMap<String, Arc<Vec<u8>>>,
+    #[serde(skip)]
+    box_alloc: DeferredBoxAlloc,
 }
 
 impl Fragment {
+    /// A fragment from its blocks and the stories and media they reference.
+    pub fn new(blocks: Vec<Block>, parts: BTreeMap<u32, Part>, media: BTreeMap<String, Arc<Vec<u8>>>) -> Self {
+        Self { blocks, parts, media, box_alloc: DeferredBoxAlloc::default() }
+    }
+
     /// Text box story IDs referenced by the fragment's objects in document order, falling
     /// back to the parts map's keys if no inline objects reference them.
     fn text_box_ids(&self) -> Vec<u32> {
@@ -242,6 +249,64 @@ const MAX_PASTED_BOXES: usize = 4096;
 /// are shared between those stories, not copied, so they are not charged per box.
 const MAX_PASTED_BOX_BYTES: usize = 32 << 20;
 
+/// The allocation failures to report for one paste. Copy limits are tracked separately.
+#[derive(Debug, Default)]
+struct BoxAllocFailures {
+    failed: usize,
+    error: Option<String>,
+}
+
+impl BoxAllocFailures {
+    fn merge(&mut self, other: Self) {
+        self.failed = self.failed.saturating_add(other.failed);
+        if self.error.is_none() {
+            self.error = other.error;
+        }
+    }
+
+    fn warn(&self) {
+        if self.failed > 0 {
+            let reason = self.error.as_deref().unwrap_or("no free part id");
+            let noun = if self.failed == 1 { "text box is" } else { "text boxes are" };
+            log::warn!("adopt_text_box: {} {noun} left empty; cannot add a part: {reason}", self.failed);
+        }
+    }
+}
+
+/// An adoption may be inserted, bypass the normal insert path, or be abandoned. Its report is
+/// shared by clones of the adopted fragment and belongs to this adoption until consumed.
+#[derive(Clone, Debug, Default)]
+struct DeferredBoxAlloc(Option<Arc<DeferredBoxAllocWarning>>);
+
+#[derive(Debug)]
+struct DeferredBoxAllocWarning(std::sync::Mutex<BoxAllocFailures>);
+
+impl Drop for DeferredBoxAllocWarning {
+    fn drop(&mut self) {
+        self.0.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).warn();
+    }
+}
+
+impl DeferredBoxAlloc {
+    fn new(failures: BoxAllocFailures) -> Self {
+        Self((failures.failed > 0).then(|| Arc::new(DeferredBoxAllocWarning(std::sync::Mutex::new(failures)))))
+    }
+
+    fn take(&self) -> BoxAllocFailures {
+        match &self.0 {
+            Some(warning) => std::mem::take(&mut *warning.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)),
+            None => BoxAllocFailures::default(),
+        }
+    }
+}
+
+// A diagnostic does not change fragment contents.
+impl PartialEq for DeferredBoxAlloc {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// What a paste may still spend on text box stories.
 struct BoxBudget {
     stories: usize,
@@ -254,6 +319,7 @@ struct BoxBudget {
     costs: BTreeMap<u32, usize>,
     /// Boxes left without a story because the paste's budget couldn't hold theirs.
     skipped: usize,
+    alloc: BoxAllocFailures,
     /// A box the fragment has no story for may show this document's story of that id (a
     /// fragment copied from this document without its parts). Off for another document's
     /// fragment, whose ids mean nothing here.
@@ -262,7 +328,15 @@ struct BoxBudget {
 
 impl BoxBudget {
     fn new() -> BoxBudget {
-        BoxBudget { stories: MAX_PASTED_BOXES, bytes: MAX_PASTED_BOX_BYTES, active: Vec::new(), costs: BTreeMap::new(), skipped: 0, local: true }
+        BoxBudget {
+            stories: MAX_PASTED_BOXES,
+            bytes: MAX_PASTED_BOX_BYTES,
+            active: Vec::new(),
+            costs: BTreeMap::new(),
+            skipped: 0,
+            alloc: BoxAllocFailures::default(),
+            local: true,
+        }
     }
 }
 
@@ -477,9 +551,7 @@ impl Relink<'_> {
                     for row in t.rows.iter_mut() {
                         self.shift_change(&mut row.props.fmt_change);
                         for cell in row.cells.iter_mut() {
-                            self.shift_change(&mut cell.props.fmt_change);
-                            let merge = cell.props.merge_change.take();
-                            cell.props.merge_change = merge.and_then(|m| Some(crate::props::CellMergeChange { rev: self.rev_id(m.rev)?, ..m }));
+                            self.shift_cell_changes(&mut cell.props);
                             todo.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                         }
                     }
@@ -519,6 +591,16 @@ impl Relink<'_> {
         match (c.as_ref().and_then(|c| self.rev_id(c.rev)), c.as_mut()) {
             (Some(v), Some(x)) => x.rev = v,
             _ => *c = None,
+        }
+    }
+
+    /// Earlier formatting can also carry a tracked cell merge from the source document.
+    fn shift_cell_changes(&self, mut props: &mut CellProps) {
+        loop {
+            props.merge_change = props.merge_change.and_then(|merge| self.rev_id(merge.rev).map(|rev| CellMergeChange { rev, ..merge }));
+            self.shift_change(&mut props.fmt_change);
+            let Some(change) = props.fmt_change.as_deref_mut() else { break };
+            props = &mut change.old;
         }
     }
 
@@ -1092,6 +1174,10 @@ impl Document {
                 if para.mark.link.take().is_some() {
                     para.mark.style = style.filter(|s| s != "Hyperlink");
                 }
+                // The mark sets an empty paragraph's height and its ¶'s font, and `format` above
+                // changes nothing (so touches nothing) in an empty paragraph: a cached layout of
+                // it must not outlive the new mark.
+                para.touch();
             }
         }
         Ok(())
@@ -1126,7 +1212,7 @@ impl Document {
         crate::control::balance_blocks(&mut blocks);
         let parts = self.text_box_parts(&blocks);
         let media = self.media_of_blocks(&blocks);
-        Fragment { blocks, parts, media }
+        Fragment::new(blocks, parts, media)
     }
 
     /// A copy of the block at `path` (a whole table, say) as a fragment, with its text boxes.
@@ -1149,7 +1235,7 @@ impl Document {
         crate::control::balance_blocks(&mut blocks);
         let parts = self.text_box_parts(&blocks);
         let media = self.media_of_blocks(&blocks);
-        Fragment { blocks, parts, media }
+        Fragment::new(blocks, parts, media)
     }
 
     /// The table whose whole text `a..b` covers when the range runs across its cells: from the
@@ -1192,7 +1278,7 @@ impl Document {
         let blocks: Vec<Block> = self.body.iter().map(|b| (**b).clone()).collect();
         let parts = self.text_box_parts(&blocks);
         let media = self.media_of_blocks(&blocks);
-        Fragment { blocks, parts, media }
+        Fragment::new(blocks, parts, media)
     }
 
     /// Another document's body as a fragment of this one, to insert: the media, lists, styles,
@@ -1207,12 +1293,26 @@ impl Document {
     /// `w:matchSrc`): a style whose id we already have comes along under a new id, and its
     /// document defaults go into its base styles, which its unstyled paragraphs then use.
     pub fn adopt_with(&mut self, src: Document, keep_styles: bool) -> Fragment {
-        self.adopt_in(src, keep_styles, &mut 0)
+        self.adopt_with_allocator(src, keep_styles, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    fn adopt_with_allocator<F>(&mut self, src: Document, keep_styles: bool, add_part: &mut F) -> Fragment
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
+        let mut budget = BoxBudget::new();
+        let mut frag = self.adopt_in_with(src, keep_styles, &mut 0, &mut budget, add_part);
+        // Only the report goes with the fragment. Its body still gets its own copy budget.
+        frag.box_alloc = DeferredBoxAlloc::new(budget.alloc);
+        frag
     }
 
     /// [`Self::adopt_with`], its permission range ids from at least `perms` on (and past ours);
     /// `perms` moves past them.
-    fn adopt_in(&mut self, mut src: Document, keep_styles: bool, perms: &mut u32) -> Fragment {
+    fn adopt_in_with<F>(&mut self, mut src: Document, keep_styles: bool, perms: &mut u32, budget: &mut BoxBudget, add_part: &mut F) -> Fragment
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         let mut renamed = BTreeMap::new();
         let mut default_style = None;
         if keep_styles {
@@ -1277,6 +1377,9 @@ impl Document {
         para_defaults.space_before.get_or_insert(0.0);
         para_defaults.space_after.get_or_insert(0.0);
         para_defaults.line_spacing.get_or_insert(crate::props::LineSpacing::Multiple(1.0));
+        let rev = u32::try_from(self.revisions.len()).unwrap_or(u32::MAX);
+        let revs = u32::try_from(src.revisions.len()).unwrap_or(u32::MAX);
+        let rev_id = |r: u32| if r < revs { rev.checked_add(r) } else { None };
         for st in &src.styles.styles {
             let mut st = st.clone();
             // Our defaults stay ours.
@@ -1291,20 +1394,48 @@ impl Document {
                 restyle(&mut st.linked);
                 // A character style's runs get the defaults through their paragraph's style.
                 if st.based_on.is_none() && st.kind != crate::styles::StyleKind::Character {
-                    let mut chr = src.styles.default_chr.clone();
-                    chr.overlay(&st.chr);
-                    st.chr = chr;
-                    let mut para = para_defaults.clone();
-                    para.overlay(&st.para);
-                    st.para = para;
+                    overlay_adopted_style_defaults(&mut st, &src.styles.default_chr, &para_defaults);
                 }
             }
             if self.styles.get(&st.id).is_none() {
                 renumber(&mut st.para.numbering);
+                match (st.para_change.as_ref().and_then(|c| rev_id(c.rev)), st.para_change.as_mut()) {
+                    (Some(v), Some(c)) => {
+                        c.rev = v;
+                        restyle(&mut c.old.style);
+                        renumber(&mut c.old.numbering);
+                    }
+                    _ => st.para_change = None,
+                }
+                match (st.chr_change.as_ref().and_then(|c| rev_id(c.rev)), st.chr_change.as_mut()) {
+                    (Some(v), Some(c)) => {
+                        c.rev = v;
+                        restyle(&mut c.old.style);
+                    }
+                    _ => st.chr_change = None,
+                }
+                match (st.para.fmt_change.as_ref().and_then(|c| rev_id(c.rev)), st.para.fmt_change.as_mut()) {
+                    (Some(v), Some(c)) => {
+                        c.rev = v;
+                        restyle(&mut c.old.style);
+                        renumber(&mut c.old.numbering);
+                    }
+                    _ => st.para.fmt_change = None,
+                }
+                match (st.para.num_change.as_ref().and_then(|c| rev_id(c.rev)), st.para.num_change.as_mut()) {
+                    (Some(v), Some(c)) => c.rev = v,
+                    _ => st.para.num_change = None,
+                }
+                match (st.chr.fmt_change.as_ref().and_then(|c| rev_id(c.rev)), st.chr.fmt_change.as_mut()) {
+                    (Some(v), Some(c)) => {
+                        c.rev = v;
+                        restyle(&mut c.old.style);
+                    }
+                    _ => st.chr.fmt_change = None,
+                }
                 Arc::make_mut(&mut self.styles).upsert(st);
             }
         }
-        let rev = u32::try_from(self.revisions.len()).unwrap_or(u32::MAX);
         self.revisions.extend(src.revisions.iter().cloned());
         // Notes and comments get stories (and comments ids) of their own here; their text is
         // relinked below, once every new id is known.
@@ -1333,7 +1464,7 @@ impl Document {
             boxes: &boxes,
             perms: first_perm,
             rev,
-            revs: u32::try_from(src.revisions.len()).unwrap_or(u32::MAX),
+            revs,
             styles: &renamed,
             default_style: default_style.as_deref(),
         };
@@ -1342,12 +1473,11 @@ impl Document {
             part.blocks.iter_mut().for_each(|b| link.block(Arc::make_mut(b)));
         }
         // A note's or comment's text boxes get stories here now; the body's go with the fragment.
-        let mut budget = BoxBudget::new();
         for (old, new) in &notes {
             let Some(part) = src.parts.get(old) else { continue };
             let mut blocks: Vec<Block> = part.blocks.iter().map(|b| (**b).clone()).collect();
             blocks.iter_mut().for_each(|b| link.block(b));
-            self.adopt_text_boxes(&mut blocks, &parts, 0, &mut budget);
+            self.adopt_text_boxes_with(&mut blocks, &parts, 0, budget, add_part);
             if let Some(p) = self.parts.get_mut(new) {
                 p.blocks = blocks.into_iter().map(Arc::new).collect();
             }
@@ -1361,7 +1491,7 @@ impl Document {
         }
         let mut blocks: Vec<Block> = src.body.iter().map(|b| (**b).clone()).collect();
         blocks.iter_mut().for_each(|b| link.block(b));
-        Fragment { blocks, parts, media: self.media.clone() }
+        Fragment::new(blocks, parts, self.media.clone())
     }
 
     /// [`Self::adopt_with`] as blocks to place in a story directly (a reader building one): its
@@ -1369,9 +1499,21 @@ impl Document {
     /// id the reader hasn't given out (ranges it holds aren't in this document yet); it moves past
     /// the adopted ones.
     pub fn adopt_blocks(&mut self, src: Document, keep_styles: bool, perms: &mut u32) -> Vec<Block> {
-        let Fragment { mut blocks, parts, .. } = self.adopt_in(src, keep_styles, perms);
+        self.adopt_blocks_with(src, keep_styles, perms, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    fn adopt_blocks_with<F>(&mut self, src: Document, keep_styles: bool, perms: &mut u32, add_part: &mut F) -> Vec<Block>
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
+        let mut notes = BoxBudget::new();
+        let Fragment { mut blocks, parts, .. } = self.adopt_in_with(src, keep_styles, perms, &mut notes, add_part);
+        // As with `adopt_with` and a paste, the body gets a copy limit of its own; only the
+        // allocation-failure report is shared, so it warns once.
         let mut budget = BoxBudget::new();
-        self.adopt_text_boxes(&mut blocks, &parts, 0, &mut budget);
+        budget.alloc.merge(notes.alloc);
+        self.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, add_part);
+        budget.alloc.warn();
         blocks
     }
 
@@ -1579,7 +1721,15 @@ impl Document {
     /// Give every text box in `blocks` a new story of its own, copied from `parts` (or, for a
     /// fragment without them, from this document's text box of that id). A box whose story can't
     /// be found keeps no story rather than showing an unrelated one.
+    #[cfg(test)]
     fn adopt_text_boxes(&mut self, blocks: &mut [Block], parts: &BTreeMap<u32, Part>, depth: usize, budget: &mut BoxBudget) {
+        self.adopt_text_boxes_with(blocks, parts, depth, budget, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks));
+    }
+
+    fn adopt_text_boxes_with<F>(&mut self, blocks: &mut [Block], parts: &BTreeMap<u32, Part>, depth: usize, budget: &mut BoxBudget, add_part: &mut F)
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         let mut any = false;
         for b in blocks.iter() {
             each_para(b, 0, &mut |p| any |= box_ids(p).next().is_some());
@@ -1593,7 +1743,7 @@ impl Document {
                 for o in p.objects.iter_mut() {
                     for story in o.text_box_slots() {
                         if let Some(old) = *story {
-                            *story = self.adopt_text_box(old, parts, depth, budget);
+                            *story = self.adopt_text_box(old, parts, depth, budget, add_part);
                             changed = true;
                         }
                     }
@@ -1609,7 +1759,10 @@ impl Document {
     /// text boxes are shared with the source (copy-on-write), the others copied. A box showing a
     /// story it is inside, or whose story the paste's budget can't hold, gets none (CWE-400);
     /// only that box: a later box with a smaller story is still copied while the budget lasts.
-    fn adopt_text_box(&mut self, old: u32, parts: &BTreeMap<u32, Part>, depth: usize, budget: &mut BoxBudget) -> Option<u32> {
+    fn adopt_text_box<F>(&mut self, old: u32, parts: &BTreeMap<u32, Part>, depth: usize, budget: &mut BoxBudget, add_part: &mut F) -> Option<u32>
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         if depth >= MAX_BOX_DEPTH || budget.active.contains(&old) {
             return None;
         }
@@ -1644,17 +1797,20 @@ impl Document {
             each_para(&b, 0, &mut |p| boxes |= box_ids(p).next().is_some());
             if boxes {
                 let mut copy = (*b).clone();
-                self.adopt_text_boxes(std::slice::from_mut(&mut copy), parts, depth + 1, budget);
+                self.adopt_text_boxes_with(std::slice::from_mut(&mut copy), parts, depth + 1, budget, add_part);
                 blocks.push(Arc::new(copy));
             } else {
                 blocks.push(b);
             }
         }
         budget.active.pop();
-        let id = match self.try_add_part(PartKind::TextBox, blocks) {
+        let id = match add_part(self, blocks) {
             Ok(id) => id,
             Err(e) => {
-                log::warn!("adopt_text_boxes: cannot add a part: {e}");
+                budget.alloc.failed = budget.alloc.failed.saturating_add(1);
+                if budget.alloc.error.is_none() {
+                    budget.alloc.error = Some(e.to_string());
+                }
                 return None;
             }
         };
@@ -1662,6 +1818,115 @@ impl Document {
             p.body = body;
         }
         Some(id)
+    }
+
+    /// Make the list references of `blocks`, which come from another document whose lists are
+    /// `src`, name lists of this document (#6900: Compare puts the revised document's
+    /// paragraphs in the original). A list of `src` whose definition this document has too
+    /// (the same levels, start overrides and level overrides, as two versions of one document
+    /// have) takes this document's list, the one of the same id first, so their numbers
+    /// continue; each list here is taken once at most, so two lists of `src` keep counting
+    /// apart. Any other is copied here with free ids of its own, its definition reused when this
+    /// document has it. A reference to a list `src` doesn't have, or to one whose definition it
+    /// lacks, names none (`0`), as it showed no numbers there. Every paragraph is changed, in
+    /// tables too, and the old numbering of a tracked paragraph change with it.
+    pub fn adopt_lists(&mut self, src: &crate::numbering::Numbering, blocks: &mut [Arc<Block>]) {
+        let mut used = std::collections::BTreeSet::new();
+        for b in blocks.iter() {
+            each_para(b, 0, &mut |p| {
+                let old = p.props.fmt_change.as_ref().and_then(|c| c.old.numbering);
+                used.extend(p.props.numbering.iter().chain(old.iter()).map(|n| n.num).filter(|n| *n != 0));
+            });
+        }
+        if used.is_empty() {
+            return;
+        }
+        // A definition apart from its own id.
+        let same_abs = |a: &crate::numbering::AbstractNum, b: &crate::numbering::AbstractNum| {
+            a.levels == b.levels && a.name == b.name && a.nsid == b.nsid && a.tmpl == b.tmpl && a.multi_level_type == b.multi_level_type
+        };
+        let mut map: BTreeMap<u32, u32> = BTreeMap::new();
+        // A list here is taken by one list of `src` at most, so two lists there keep counting
+        // apart here. Those of the same id go first, so a list both have keeps its own.
+        let mut taken = std::collections::BTreeSet::new();
+        for same_id in [true, false] {
+            for &id in &used {
+                if map.contains_key(&id) {
+                    continue;
+                }
+                let Some(n) = src.nums.iter().find(|n| n.id == id) else {
+                    map.insert(id, 0);
+                    continue;
+                };
+                let abs = src.abstracts.iter().find(|a| a.id == n.abstract_id);
+                let same_list = |m: &crate::numbering::Num| {
+                    m.start_overrides == n.start_overrides
+                        && m.level_overrides == n.level_overrides
+                        && match (abs, self.numbering.abstracts.iter().find(|a| a.id == m.abstract_id)) {
+                            (Some(x), Some(y)) => same_abs(x, y),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                };
+                let here =
+                    self.numbering.nums.iter().filter(|m| (!same_id || m.id == id) && !taken.contains(&m.id) && same_list(m)).map(|m| m.id).min();
+                if let Some(here) = here {
+                    map.insert(id, here);
+                    taken.insert(here);
+                    continue;
+                }
+                if same_id {
+                    continue;
+                }
+                // A list whose definition `src` lacks shows no numbers there: none here either,
+                // rather than a definition of this document that has the same id.
+                let Some(a) = abs else {
+                    map.insert(id, 0);
+                    continue;
+                };
+                let abstracts = &self.numbering.abstracts;
+                let abstract_id = match abstracts.iter().find(|b| same_abs(a, b)) {
+                    Some(b) => Some(b.id),
+                    None => crate::parts::free_id(abstracts.iter().map(|b| b.id).max(), abstracts.iter().map(|b| b.id), 0).inspect(|fresh| {
+                        Arc::make_mut(&mut self.numbering).abstracts.push(crate::numbering::AbstractNum { id: *fresh, ..a.clone() });
+                    }),
+                };
+                let nums = &self.numbering.nums;
+                let fresh = crate::parts::free_id(nums.iter().map(|m| m.id).max(), nums.iter().map(|m| m.id), 1);
+                // Every id taken: no list rather than another's.
+                let (Some(abstract_id), Some(fresh)) = (abstract_id, fresh) else {
+                    map.insert(id, 0);
+                    continue;
+                };
+                Arc::make_mut(&mut self.numbering).nums.push(crate::numbering::Num { id: fresh, abstract_id, ..n.clone() });
+                map.insert(id, fresh);
+                taken.insert(fresh);
+            }
+        }
+        if map.iter().all(|(a, b)| a == b) {
+            return;
+        }
+        let remap = |n: &mut Option<crate::props::NumRef>| {
+            if let Some(n) = n.as_mut()
+                && let Some(to) = map.get(&n.num)
+            {
+                n.num = *to;
+            }
+        };
+        for b in blocks.iter_mut() {
+            let mut refers = false;
+            each_para(b, 0, &mut |p| refers |= p.props.numbering.is_some_and(|n| n.num != 0) || p.props.fmt_change.is_some());
+            if !refers {
+                continue;
+            }
+            each_para_mut(Arc::make_mut(b), 0, &mut |p| {
+                remap(&mut p.props.numbering);
+                if let Some(c) = p.props.fmt_change.as_mut() {
+                    remap(&mut c.old.numbering);
+                }
+                p.touch();
+            });
+        }
     }
 
     /// Copies `media` into `self.media`, returning a remap for keys whose bytes differ from an
@@ -1687,6 +1952,13 @@ impl Document {
     /// fragment's parts (as a paste does), to place them in this document; a box the fragment
     /// has no story for keeps none.
     pub fn adopt_fragment(&mut self, frag: &Fragment) -> Vec<Block> {
+        self.adopt_fragment_with(frag, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    fn adopt_fragment_with<F>(&mut self, frag: &Fragment, add_part: &mut F) -> Vec<Block>
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         let media_remap = self.adopt_media(&frag.media);
         let mut blocks = frag.blocks.clone();
         let mut remapped_parts;
@@ -1698,18 +1970,27 @@ impl Document {
             &remapped_parts
         };
         let mut budget = BoxBudget { local: false, ..BoxBudget::new() };
-        self.adopt_text_boxes(&mut blocks, parts, 0, &mut budget);
+        budget.alloc.merge(frag.box_alloc.take());
+        self.adopt_text_boxes_with(&mut blocks, parts, 0, &mut budget, add_part);
         if budget.skipped > 0 {
             log::warn!(
                 "{} text boxes are left empty; their stories are past what one copy brings ({MAX_PASTED_BOXES} stories, {MAX_PASTED_BOX_BYTES} bytes)",
                 budget.skipped
             );
         }
+        budget.alloc.warn();
         blocks
     }
 
     /// Insert a fragment at `pos`; returns the position after the pasted content.
     pub fn insert_fragment(&mut self, pos: &Pos, frag: &Fragment) -> Result<Pos> {
+        self.insert_fragment_with(pos, frag, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    fn insert_fragment_with<F>(&mut self, pos: &Pos, frag: &Fragment, add_part: &mut F) -> Result<Pos>
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         let media_remap = self.adopt_media(&frag.media);
         // Tables that would nest deeper than the limit here become their paragraphs (#1596).
         let room = MAX_TABLE_DEPTH.saturating_sub(pos.path.depth());
@@ -1718,6 +1999,7 @@ impl Document {
             fit_tables(b, room, &mut blocks);
         }
         if blocks.is_empty() {
+            frag.box_alloc.take().warn();
             return Ok(pos.clone());
         }
         let Some(dest_para) = self.para_at(pos) else {
@@ -1730,7 +2012,8 @@ impl Document {
         remap_media_in(&mut blocks, &mut parts, &media_remap);
         // Pasted text boxes get stories of their own (never shared with the copy's source).
         let mut budget = BoxBudget::new();
-        self.adopt_text_boxes(&mut blocks, &parts, 0, &mut budget);
+        budget.alloc.merge(frag.box_alloc.take());
+        self.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, add_part);
         if budget.skipped > 0 {
             // Once per paste, not once per box (review of #3874).
             log::warn!(
@@ -1738,6 +2021,7 @@ impl Document {
                 budget.skipped
             );
         }
+        budget.alloc.warn();
         // Single paragraph: inline insert keeping runs.
         if blocks.len() == 1
             && let Some(Block::Para(src)) = blocks.first()
@@ -1832,6 +2116,29 @@ impl Document {
         }
         Ok(())
     }
+}
+
+/// Overlay the source document's default run and paragraph properties onto an adopted style's
+/// live properties and tracked-change baselines so rejecting restores the source defaults.
+fn overlay_adopted_style_defaults(st: &mut crate::styles::Style, default_chr: &CharProps, para_defaults: &ParaProps) {
+    let mut chr = default_chr.clone();
+    chr.overlay(&st.chr);
+    for slot in [chr.fmt_change.as_mut(), st.chr_change.as_mut()].into_iter().flatten() {
+        let mut old = default_chr.clone();
+        old.overlay(&slot.old);
+        slot.old = old;
+    }
+    st.chr = chr;
+    let mut para = para_defaults.clone();
+    para.overlay(&st.para);
+    para.fmt_change = st.para.fmt_change.take();
+    para.num_change = st.para.num_change.take();
+    for slot in [para.fmt_change.as_mut(), st.para_change.as_mut()].into_iter().flatten() {
+        let mut old = para_defaults.clone();
+        old.overlay(&slot.old);
+        slot.old = old;
+    }
+    st.para = para;
 }
 
 /// Paragraph formatting of the table style enclosing `pos`, if any.

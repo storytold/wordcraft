@@ -1,8 +1,8 @@
 {
-  "lib.rs::set_unknown_unreadable": [
+  "grades.rs::set_unknown_unreadable": [
     "self . unknown_unreadable = true"
   ],
-  "lib.rs::absence_suppressed": [
+  "grades.rs::absence_suppressed": [
     "self . unknown_unreadable && matches ! (severity , Severity :: Corrupt | Severity :: Error) && contracts_generated :: PACKAGE_ABSENCE_RULES . contains (& rule)"
   ],
   "lib.rs::has_unique_rels_owner": [

@@ -250,7 +250,7 @@ fn read_bytes(name: &str, bytes: &[u8], password: Option<&str>, page: &wordcraft
         // Plain text goes through the formats importer: BOMs, unmarked UTF-16, Windows-1252.
         "txt" | "text" => wordcraft_formats::txt::import_on(bytes, page),
         "json" => {
-            let mut d = serde_json::from_slice::<Document>(bytes).map_err(|e| format!("{name}: {e}"))?;
+            let mut d = read_native(bytes).map_err(|e| format!("{name}: {e}"))?;
             d.normalize_runs();
             d
         }
@@ -261,6 +261,55 @@ fn read_bytes(name: &str, bytes: &[u8], password: Option<&str>, page: &wordcraft
     };
     opened(&mut doc);
     Ok((doc, false))
+}
+
+/// Nested JSON containers a native `.json` file may hold. serde_json's own limit (128) is below
+/// what a save can write: Word files open with tables 24 deep (six containers each) and
+/// equations 64 deep, so a save of one went past it and could not be reopened (#10209). Reading
+/// recurses once per level, and files open on the UI thread, whose stack is 1 MB on Windows and
+/// in the web build. The test build overflowed 1 MB at about 260 levels of nested tables, so the
+/// bound sits below that: above the roughly 150 levels of 24 nested tables, and short of what
+/// the smallest stack holds, so a deeper file is an error and not a crash.
+pub(crate) const NATIVE_MAX_DEPTH: usize = 192;
+
+/// The deepest nesting of arrays and objects in `bytes`, read without recursion; strings skipped.
+pub(crate) fn json_depth(bytes: &[u8]) -> usize {
+    let (mut depth, mut deepest, mut in_str, mut escaped) = (0_usize, 0, false, false);
+    for &b in bytes {
+        if in_str {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'[' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// A native `.json` document, nested at most [`NATIVE_MAX_DEPTH`] deep.
+fn read_native(bytes: &[u8]) -> Result<Document, String> {
+    use serde::Deserialize;
+    if json_depth(bytes) > NATIVE_MAX_DEPTH {
+        return Err(format!("nested more than {NATIVE_MAX_DEPTH} levels deep"));
+    }
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    // The scan above bounds the depth serde_json would otherwise cap at 128.
+    de.disable_recursion_limit();
+    let doc = Document::deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(doc)
 }
 
 /// Read a Word package (decrypted with `password` if it is encrypted), bringing in its
@@ -901,15 +950,18 @@ impl FileStamp {
 }
 
 /// Why a save that may write only over an unchanged file ([`save_path_checked`]) wrote nothing.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct ChangedOnDisk(String);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl std::fmt::Display for ChangedOnDisk {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} was changed or removed by another program after it was opened or saved here", self.0)
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl std::error::Error for ChangedOnDisk {}
 
 /// Write `bytes` to `path` as [`save_path_with`] does, and return the written file's stamp. With
@@ -968,6 +1020,38 @@ fn only_case_differs(source: &std::path::Path, destination: &std::path::Path) ->
     std::fs::read_dir(dir).is_ok_and(|entries| entries.filter_map(Result::ok).all(|entry| entry.file_name() != to))
 }
 
+/// The app's own file at `path` (the Normal template): `Ok(None)` when there is none, an error
+/// for anything but a regular file of at most `limit` bytes. Not for paths a command was given:
+/// those go through [`read_file`] and the automation read root.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_app_file(path: &std::path::Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Ok(_) => {}
+    }
+    read_regular_file_within(path, limit).map(Some).ok_or_else(|| format!("{}: not a readable file of at most {limit} bytes", path.display()))
+}
+
+/// Replace the app's own file at `path` with `bytes`, making its folder first; the old file is
+/// replaced only once the new bytes are fully written.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_app_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    safe_save::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Delete the app's own file at `path`; a missing one is not an error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn remove_app_file(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", path.display())),
+        _ => Ok(()),
+    }
+}
+
 /// Write `bytes` to the file at `path`, inside the automation write root when there is one.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
@@ -1011,9 +1095,41 @@ pub fn save_path_checked(
     opts: &ExportOptions,
     unchanged: Option<FileStamp>,
 ) -> Result<FileStamp, String> {
+    save_generated_path(path, unchanged, || save_bytes_with(&path.to_string_lossy(), doc, password, opts))
+}
+
+/// Write a PDF and report the non-metric substitutions used in that output.
+pub(crate) fn save_pdf_with_font_notices(
+    path: &std::path::Path,
+    doc: &Document,
+    opts: &ExportOptions,
+    unchanged: Option<FileStamp>,
+) -> Result<(FileStamp, Vec<(&'static str, String)>), String> {
+    let mut notices = Vec::new();
+    let stamp = save_generated_path(path, unchanged, || {
+        crate::io_ext::export_pdf(doc, opts, |layout| notices = crate::cmd::font::output_metric_font_notices(&layout.pages))
+    })?;
+    Ok((stamp, notices))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_generated_path(
+    path: &std::path::Path,
+    unchanged: Option<FileStamp>,
+    generate: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<FileStamp, String> {
     crate::file_access::check_write(&path.to_string_lossy())?;
-    let bytes = save_bytes_with(&path.to_string_lossy(), doc, password, opts)?;
+    let bytes = generate()?;
     write_checked(path, &bytes, unchanged)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn save_generated_path(
+    path: &std::path::Path,
+    _unchanged: Option<FileStamp>,
+    _generate: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<FileStamp, String> {
+    Err(format!("{}: files are saved through the browser on the web", path.display()))
 }
 
 /// Saves a document to `path` with optional password and export options on web targets.
