@@ -7,7 +7,7 @@
 
 use crate::common::*;
 use crate::raw_zip::{self, Record};
-use wordcraft_validate::{Report, Severity, Verdict, validate_bytes};
+use wordcraft_validate::{Evidence, Report, Severity, Verdict, validate_bytes};
 
 fn rel(id: &str, kind: &str, target: &str) -> String {
     let ns = match kind {
@@ -978,4 +978,376 @@ fn minor2_checks_run_sole_obligation_vs_partial_coverage() {
         assert!(reports[0].checks_run.contains(&"REF-NOTE"), "active non-colliding endnotes must keep REF-NOTE in checks_run");
         assert!(!reports[0].findings.iter().any(|f| f.rule == "REF-NOTE"), "colliding footnotes must not emit REF-NOTE: {:?}", reports[0]);
     }
+}
+
+/// Build a ZIP with per-record compression methods (stored local/CD bodies), emitting central
+/// directory headers in `cd_order` while keeping local headers, offsets, and payloads fixed.
+fn build_with_cd_order_and_methods(records: &[(&str, u16, &[u8])], cd_order: &[usize]) -> Vec<u8> {
+    assert_eq!(records.len(), cd_order.len());
+    let mut out = Vec::new();
+    let mut locals: Vec<(u32, u32, u32)> = Vec::with_capacity(records.len());
+    for &(name, method, body) in records {
+        let offset = u32::try_from(out.len()).unwrap();
+        let size = u32::try_from(body.len()).unwrap();
+        let crc = raw_zip::crc32(body);
+        let n = u16::try_from(name.len()).unwrap();
+        out.extend(0x04034b50u32.to_le_bytes());
+        for value in [20u16, 0, method, 0, 0] {
+            out.extend(value.to_le_bytes());
+        }
+        for value in [crc, size, size] {
+            out.extend(value.to_le_bytes());
+        }
+        for value in [n, 0u16] {
+            out.extend(value.to_le_bytes());
+        }
+        out.extend(name.as_bytes());
+        out.extend(body);
+        locals.push((offset, size, crc));
+    }
+    let cd_offset = u32::try_from(out.len()).unwrap();
+    let mut central = Vec::new();
+    for &idx in cd_order {
+        let (name, method, _) = records[idx];
+        let (offset, size, crc) = locals[idx];
+        let n = u16::try_from(name.len()).unwrap();
+        central.extend(0x02014b50u32.to_le_bytes());
+        for value in [20u16, 20, 0, method, 0, 0] {
+            central.extend(value.to_le_bytes());
+        }
+        for value in [crc, size, size] {
+            central.extend(value.to_le_bytes());
+        }
+        for value in [n, 0u16, 0, 0, 0] {
+            central.extend(value.to_le_bytes());
+        }
+        central.extend(0u32.to_le_bytes());
+        central.extend(offset.to_le_bytes());
+        central.extend(name.as_bytes());
+    }
+    let cd_size = u32::try_from(central.len()).unwrap();
+    out.extend(central);
+    out.extend(0x06054b50u32.to_le_bytes());
+    let count = u16::try_from(records.len()).unwrap();
+    for value in [0u16, 0, count, count] {
+        out.extend(value.to_le_bytes());
+    }
+    for value in [cd_size, cd_offset] {
+        out.extend(value.to_le_bytes());
+    }
+    out.extend(0u16.to_le_bytes());
+    out
+}
+
+/// Round-3 Major A: package relationships (`_rels/.rels` + `/_rels/.rels`, no case collision) must
+/// iterate every matching root in `reachability`, keeping `XML-MALFORMED` on `word/a.xml` at
+/// Error / Inferred in both central-directory orders (matching base).
+#[test]
+fn round3_major_a_package_rels_reachability_no_case_collision() {
+    let ct = content_types_xml(&[("xml", "application/xml")], &[]);
+    let rels_a = rels_xml(&rel("rDoc", "officeDocument", "word/a.xml"));
+    let rels_b = rels_xml(&rel("rDoc", "officeDocument", "word/b.xml"));
+    let records = [
+        Record::new("[Content_Types].xml", 0, &ct),
+        Record::new("word/a.xml", 0, "<broken>"),
+        Record::new("word/b.xml", 0, "<ok/>"),
+        Record::new("_rels/.rels", 0, &rels_a),
+        Record::new("/_rels/.rels", 0, &rels_b),
+    ];
+
+    for (label, cd_order) in [("_rels/.rels first", [0, 1, 2, 3, 4]), ("/_rels/.rels first", [0, 1, 2, 4, 3])] {
+        let report = validate_bytes(&build_with_cd_order(&records, &cd_order));
+        assert!(!report.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "{label}: unexpected PKG-CASE-COLLISION: {report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{label}: expected PKG-DUP-ENTRY: {report:?}");
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("zip directory record count disagrees")),
+            "{label}: expected count disagreement note: {:?}",
+            report.coverage_notes
+        );
+        let mal = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/a.xml"))
+            .unwrap_or_else(|| panic!("{label}: expected XML-MALFORMED on word/a.xml: {report:?}"));
+        assert_eq!(mal.severity, Severity::Error, "{label}: word/a.xml must be reachable (Error): {report:?}");
+        assert_eq!(mal.evidence, Evidence::Inferred, "{label}: word/a.xml evidence must be Inferred: {report:?}");
+    }
+}
+
+/// Round-3 Major B: distinct reader keys that only alias after leading-slash trimming
+/// (`word/Footnotes.xml` vs `/word/Footnotes.xml`) inside a case group must NOT be blanked as
+/// reader-collapsed exact duplicates; each independent body must reach streaming checks and the
+/// retained alias must follow a deterministic `(name, leading_slashes)` secondary key.
+#[test]
+fn round3_major_b_slash_alias_inside_case_group_preserves_independent_xml() {
+    let fn_xml = |ids: &[u32]| -> Vec<u8> {
+        let items: String = ids.iter().map(|id| format!(r#"<w:footnote w:id="{id}"><w:p/></w:footnote>"#)).collect();
+        format!(r#"<w:footnotes {NS}>{items}</w:footnotes>"#).into_bytes()
+    };
+
+    // 1. Astra delta-2 probe B: `word/footnotes.xml` [2], `word/Footnotes.xml` `<broken>`,
+    // `/word/Footnotes.xml` [3] across all 6 permutations -> XML-MALFORMED Error in 6/6 and no
+    // false exact-duplicate survivor blanking note.
+    {
+        let mut base = Doc::minimal();
+        base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES)]));
+        base.set_doc_rels(&rel("rFn", "footnotes", "footnotes.xml"));
+        let reports = validate_cd_permutations(
+            &base,
+            &[("word/footnotes.xml", fn_xml(&[2])), ("word/Footnotes.xml", b"<broken>".to_vec()), ("/word/Footnotes.xml", fn_xml(&[3]))],
+        );
+        assert_eq!(reports.len(), 6);
+        assert_all_permutations_invariant(&reports, "Major B slash alias preserves XML-MALFORMED");
+        for (idx, report) in reports.iter().enumerate() {
+            assert_eq!(report.coverage_notes, reports[0].coverage_notes, "Major B raw note order differed at perm {idx}");
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == "XML-MALFORMED" && f.severity == Severity::Error && f.part.as_deref() == Some("word/Footnotes.xml")),
+                "perm {idx}: expected XML-MALFORMED Error on word/Footnotes.xml: {report:?}"
+            );
+            assert!(report.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "perm {idx}: expected PKG-DUP-ENTRY");
+            assert!(
+                !report.coverage_notes.iter().any(|n| n.contains("exact-duplicate case-colliding record")),
+                "perm {idx}: distinct reader keys must not emit exact-duplicate blanking note: {:?}",
+                report.coverage_notes
+            );
+        }
+    }
+
+    // 2. Deterministic secondary key `(name, leading_slashes)` for retained `PartFacts` (`NOTE-DUP`):
+    // unslashed `word/Footnotes.xml` (`leading_slashes = 0`) consistently wins over `/word/Footnotes.xml` (`leading_slashes = 1`).
+    {
+        let mut base = Doc::minimal();
+        base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES)]));
+        base.set_doc_rels(&rel("rFn", "footnotes", "footnotes.xml"));
+        let dup_on_unslashed = validate_cd_permutations(
+            &base,
+            &[("word/footnotes.xml", fn_xml(&[2])), ("word/Footnotes.xml", fn_xml(&[1, 1])), ("/word/Footnotes.xml", fn_xml(&[3]))],
+        );
+        assert_all_permutations_invariant(&dup_on_unslashed, "Major B NOTE-DUP on unslashed alias");
+        assert!(dup_on_unslashed[0].findings.iter().any(|f| f.rule == "NOTE-DUP" && f.part.as_deref() == Some("word/Footnotes.xml")));
+
+        let dup_on_slashed = validate_cd_permutations(
+            &base,
+            &[("word/footnotes.xml", fn_xml(&[2])), ("word/Footnotes.xml", fn_xml(&[3])), ("/word/Footnotes.xml", fn_xml(&[1, 1]))],
+        );
+        assert_all_permutations_invariant(&dup_on_slashed, "Major B NOTE-DUP on slashed alias");
+        assert!(!dup_on_slashed[0].findings.iter().any(|f| f.rule == "NOTE-DUP"));
+    }
+
+    // 3. Real reader collapse on `/word/Footnotes.xml` (2 copies) alongside distinct `word/Footnotes.xml`
+    // (`<broken>`) and `word/footnotes.xml`: across all 24 permutations, only `/word/Footnotes.xml`
+    // is blanked while `word/Footnotes.xml` retains its `XML-MALFORMED` Error.
+    {
+        let mut base = Doc::minimal();
+        base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES)]));
+        base.set_doc_rels(&rel("rFn", "footnotes", "footnotes.xml"));
+        let reports = validate_cd_permutations(
+            &base,
+            &[
+                ("word/footnotes.xml", fn_xml(&[2])),
+                ("word/Footnotes.xml", b"<broken>".to_vec()),
+                ("/word/Footnotes.xml", fn_xml(&[1, 1])),
+                ("/word/Footnotes.xml", fn_xml(&[3])),
+            ],
+        );
+        assert_eq!(reports.len(), 24);
+        assert_all_permutations_invariant(&reports, "Major B mixed exact collapse + distinct slash alias");
+        assert!(
+            reports[0]
+                .findings
+                .iter()
+                .any(|f| f.rule == "XML-MALFORMED" && f.severity == Severity::Error && f.part.as_deref() == Some("word/Footnotes.xml"))
+        );
+        assert!(!reports[0].findings.iter().any(|f| f.rule == "NOTE-DUP"));
+        assert!(
+            reports[0]
+                .coverage_notes
+                .iter()
+                .any(|n| n == "exact-duplicate case-colliding record for /word/Footnotes.xml: its reader-retained body was not examined"),
+            "{:?}",
+            reports[0].coverage_notes
+        );
+    }
+}
+
+/// Round-3 Minor C:
+/// (i) An exact-duplicate case-colliding entry with one method-12 copy and one readable copy must
+///     not emit survivor-dependent unreadable notes across all 6 permutations.
+/// (ii) Unreadable case-colliding pairs exceeding the 10,000-note cap must order pending read
+///      notes deterministically before spending the cap.
+#[test]
+fn round3_minor_c_unreadable_notes_exact_case_and_note_cap() {
+    let fn_xml = |ids: &[u32]| -> Vec<u8> {
+        let items: String = ids.iter().map(|id| format!(r#"<w:footnote w:id="{id}"><w:p/></w:footnote>"#)).collect();
+        format!(r#"<w:footnotes {NS}>{items}</w:footnotes>"#).into_bytes()
+    };
+
+    // (i) Delta-1 probe 3 with one exact `word/Footnotes.xml` using unsupported compression method 12.
+    {
+        let mut base = Doc::minimal();
+        base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES)]));
+        base.set_doc_rels(&rel("rFn", "footnotes", "footnotes.xml"));
+        let fn2 = fn_xml(&[2]);
+        let fn3 = fn_xml(&[3]);
+        let fn11 = fn_xml(&[1, 1]);
+        let mut recs: Vec<(&str, u16, &[u8])> = base.entries.iter().map(|(n, b)| (n.as_str(), 0u16, b.as_slice())).collect();
+        let fixed_len = recs.len();
+        recs.push(("word/footnotes.xml", 0, &fn2));
+        recs.push(("word/Footnotes.xml", 12, &fn11));
+        recs.push(("word/Footnotes.xml", 0, &fn3));
+
+        let tail: Vec<usize> = (fixed_len..recs.len()).collect();
+        let reports: Vec<Report> = permutations(&tail)
+            .into_iter()
+            .map(|p| {
+                let mut order: Vec<usize> = (0..fixed_len).collect();
+                order.extend(p);
+                validate_bytes(&build_with_cd_order_and_methods(&recs, &order))
+            })
+            .collect();
+        assert_eq!(reports.len(), 6);
+        assert_all_permutations_invariant(&reports, "Minor C(i) exact-case method 12");
+        for (idx, report) in reports.iter().enumerate() {
+            assert_eq!(report.coverage_notes, reports[0].coverage_notes, "Minor C(i) raw note order differed at perm {idx}");
+            assert!(
+                !report.coverage_notes.iter().any(|n| n.contains("part word/Footnotes.xml could not be read")),
+                "perm {idx}: blanked exact-duplicate survivor must not emit open-failure note: {:?}",
+                report.coverage_notes
+            );
+            assert!(
+                report
+                    .coverage_notes
+                    .iter()
+                    .any(|n| n == "exact-duplicate case-colliding record for word/Footnotes.xml: its reader-retained body was not examined"),
+                "perm {idx}: missing blanking note: {:?}",
+                report.coverage_notes
+            );
+        }
+    }
+
+    // (ii) 3,334 method-12 pairs `X0.dat`/`x0.dat` .. `X3333.dat`/`x3333.dat`: swapping pair 3332
+    // must keep the exact same surviving notes and raw note order at the 10,000-note cap.
+    {
+        let mut names: Vec<String> = Vec::with_capacity(6_668);
+        for i in 0..3_334usize {
+            names.push(format!("X{i}.dat"));
+            names.push(format!("x{i}.dat"));
+        }
+        let recs: Vec<(&str, u16, &[u8])> = names.iter().map(|n| (n.as_str(), 12u16, b"x".as_slice())).collect();
+        let order_a: Vec<usize> = (0..recs.len()).collect();
+        let mut order_b = order_a.clone();
+        order_b.swap(3_332 * 2, 3_332 * 2 + 1);
+
+        let a = validate_bytes(&build_with_cd_order_and_methods(&recs, &order_a));
+        let b = validate_bytes(&build_with_cd_order_and_methods(&recs, &order_b));
+        assert_order_invariant(&a, &b, "Minor C(ii) 10,000-note cap on collided method-12 pairs");
+        assert_eq!(a.coverage_notes, b.coverage_notes, "Minor C(ii) raw coverage note sequence must be identical across pair swap");
+        assert_eq!(a.coverage_notes.len(), 10_000);
+        assert_eq!(a.coverage_notes.last().map(String::as_str), Some("coverage-note budget exhausted; additional explanations omitted"));
+        assert!(
+            a.coverage_notes.iter().any(|n| n == "part X3332.dat could not be read from the archive and was not checked"),
+            "expected X3332.dat note to survive deterministically"
+        );
+        assert!(
+            a.coverage_notes.iter().any(|n| n == "part x3332.dat could not be read from the archive and was not checked"),
+            "expected x3332.dat note to survive deterministically in lexicographic order"
+        );
+        assert!(
+            !a.coverage_notes.iter().any(|n| n == "part x999.dat could not be read from the archive and was not checked"),
+            "expected lexicographically last x999.dat note to be past the deterministic cap"
+        );
+    }
+}
+
+/// Round-3 Minor D: when the case-collision set is empty, read-loop open failures must be emitted
+/// in place (before directory and duplicate notes), matching base note order and cap survival.
+#[test]
+fn round3_minor_d_non_colliding_note_order_and_cap_match_base() {
+    // 1. One method-12 `err.xml` followed by two readable `val.xml` records: unreadable note precedes
+    // duplicate note (exact base sequence).
+    {
+        let base = Doc::minimal();
+        let mut recs: Vec<(&str, u16, &[u8])> = base.entries.iter().map(|(n, b)| (n.as_str(), 0u16, b.as_slice())).collect();
+        recs.push(("err.xml", 12, b"<ok/>"));
+        recs.push(("val.xml", 0, b"<ok/>"));
+        recs.push(("val.xml", 0, b"<ok/>"));
+        let order: Vec<usize> = (0..recs.len()).collect();
+        let report = validate_bytes(&build_with_cd_order_and_methods(&recs, &order));
+        assert!(!report.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"));
+        let err_pos = report
+            .coverage_notes
+            .iter()
+            .position(|n| n.contains("err.xml") && n.contains("could not be read"))
+            .unwrap_or_else(|| panic!("missing err.xml unreadable note: {:?}", report.coverage_notes));
+        let dup_pos = report
+            .coverage_notes
+            .iter()
+            .position(|n| n.contains("duplicate records for val.xml"))
+            .unwrap_or_else(|| panic!("missing val.xml duplicate note: {:?}", report.coverage_notes));
+        assert!(err_pos < dup_pos, "non-colliding unreadable note must precede duplicate note (base order): {:?}", report.coverage_notes);
+    }
+
+    // 2. Trailing data with a method-12 entry: unreadable note precedes directory-parse note.
+    {
+        let base = Doc::minimal();
+        let mut recs: Vec<(&str, u16, &[u8])> = base.entries.iter().map(|(n, b)| (n.as_str(), 0u16, b.as_slice())).collect();
+        recs.push(("err.xml", 12, b"<ok/>"));
+        let order: Vec<usize> = (0..recs.len()).collect();
+        let mut zip = build_with_cd_order_and_methods(&recs, &order);
+        zip.extend_from_slice(b"trailing");
+        let report = validate_bytes(&zip);
+        let err_pos = report
+            .coverage_notes
+            .iter()
+            .position(|n| n.contains("err.xml") && n.contains("could not be read"))
+            .unwrap_or_else(|| panic!("missing err.xml unreadable note: {:?}", report.coverage_notes));
+        let dir_pos = report
+            .coverage_notes
+            .iter()
+            .position(|n| n.contains("zip central directory could not be parsed"))
+            .unwrap_or_else(|| panic!("missing directory-parse note: {:?}", report.coverage_notes));
+        assert!(err_pos < dir_pos, "trailing-data unreadable note must precede directory-parse note (base order): {:?}", report.coverage_notes);
+    }
+
+    // 3. 10,000 unreadable unique entries followed by two readable `x.xml` records: entry 9998's
+    // unreadable note survives at the 10,000-note cap and the duplicate note is omitted (base priority).
+    {
+        let names: Vec<String> = (0..10_000usize).map(|i| format!("u{i:05}.dat")).collect();
+        let mut recs: Vec<(&str, u16, &[u8])> = names.iter().map(|n| (n.as_str(), 12u16, b"x".as_slice())).collect();
+        recs.push(("x.xml", 0, b"<a/>"));
+        recs.push(("x.xml", 0, b"<b/>"));
+        let order: Vec<usize> = (0..recs.len()).collect();
+        let report = validate_bytes(&build_with_cd_order_and_methods(&recs, &order));
+        assert_eq!(report.coverage_notes.len(), 10_000);
+        assert_eq!(report.coverage_notes[9_998], "entry 9998 (u09998.dat) could not be read from the archive and was not checked");
+        assert_eq!(report.coverage_notes[9_999], "coverage-note budget exhausted; additional explanations omitted");
+        assert!(
+            !report.coverage_notes.iter().any(|n| n.contains("duplicate records for x.xml")),
+            "duplicate note must not displace entry 9998 on non-colliding archive"
+        );
+    }
+}
+
+/// Round-3 Minor E: case-colliding `_rels/.rels` / `_RELS/.RELS` must report that competing
+/// records cannot establish a unique package root rather than claiming a twin was unexamined.
+#[test]
+fn round3_minor_e_package_root_collision_note_wording() {
+    let mut base = Doc::minimal();
+    base.remove("_rels/.rels");
+    let pkg_rels = rels_xml(&rel("rId1", "officeDocument", "word/document.xml"));
+    let reports = validate_cd_permutations(&base, &[("_rels/.rels", pkg_rels.clone()), ("_RELS/.RELS", pkg_rels)]);
+    assert_all_permutations_invariant(&reports, "Minor E package root collision note");
+    assert!(
+        reports[0].coverage_notes.iter().any(|n| n.contains("competing records cannot establish a unique package root")),
+        "expected accurate package-root collision note: {:?}",
+        reports[0].coverage_notes
+    );
+    assert!(
+        !reports[0].coverage_notes.iter().any(|n| n.contains("the colliding twin was not examined")),
+        "package-root collision note must not falsely claim a twin was unexamined: {:?}",
+        reports[0].coverage_notes
+    );
 }
