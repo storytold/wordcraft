@@ -3244,6 +3244,150 @@ fn accept_all_exits_header_editing_when_only_quick_part_references_it() {
     assert_eq!(s_shared.hf_return, Some(crate::Selection::caret(Pos::body(2, 2))));
 }
 
+/// #8093 (#8152, thread 4902632037): a surviving section that references the open header only
+/// in an inactive variant (first-page slot with Different First Page off, or even slot with
+/// Different Odd & Even Pages off) keeps the part alive for later use, but no surviving page
+/// displays it, so Accept All must exit header editing to the remapped `hf_return` instead of
+/// leaving the caret in an undisplayed header. When the variant is active, editing stays open.
+#[test]
+fn accept_all_exits_header_editing_when_only_inactive_variant_references_it() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Pos, Revision, RevisionKind, SectionProps, StoryRef, para_block};
+
+    // `first_slot`: surviving section references the header in its first-page slot (else the
+    // even slot); `variant_active`: the matching document/section option is on.
+    let build_doc = |first_slot: bool, variant_active: bool| {
+        let mut doc = Document::new();
+        doc.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+        let active_id = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Active H", CharProps::default()))]);
+        let other_id = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Surviving J", CharProps::default()))]);
+
+        let mut sec0 = SectionProps::default();
+        sec0.headers.default = Some(active_id);
+        let mut p0 = Paragraph::new();
+        p0.mark.del = Some(0);
+        p0.section = Some(Box::new(sec0));
+
+        doc.last_section.headers.default = Some(other_id);
+        if first_slot {
+            doc.last_section.headers.first = Some(active_id);
+            doc.last_section.title_page = variant_active;
+        } else {
+            doc.last_section.headers.even = Some(active_id);
+            doc.settings.even_odd_headers = variant_active;
+        }
+
+        doc.body = vec![
+            Arc::new(Block::Para(p0)),
+            Arc::new(Block::Table(sample_table_2x2())),
+            Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+            Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+        ];
+        (doc, active_id)
+    };
+
+    for first_slot in [true, false] {
+        let (doc, active_id) = build_doc(first_slot, false);
+        let mut s = Session::new(doc);
+        s.sel = crate::Selection::caret(Pos::body(3, 2)); // "Tail"@2
+        s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+        assert_eq!(s.sel.focus.story, StoryRef::Part(active_id));
+
+        s.run("review.acceptAll", &json!({})).unwrap();
+        assert!(s.doc.parts.contains_key(&active_id), "first_slot={first_slot}: inactive reference must keep the part alive");
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(2, 2)), "first_slot={first_slot}: must exit header editing to remapped Tail@2");
+        assert_eq!(s.hf_return, None, "first_slot={first_slot}");
+        assert_eq!(s.hf_section, None, "first_slot={first_slot}");
+
+        // Control: with the variant active, a surviving page displays the header, so it stays open.
+        let (doc_on, on_id) = build_doc(first_slot, true);
+        let mut s_on = Session::new(doc_on);
+        s_on.sel = crate::Selection::caret(Pos::body(3, 2));
+        s_on.run("insert.editHeader", &json!({"page": 0})).unwrap();
+        assert_eq!(s_on.sel.focus.story, StoryRef::Part(on_id));
+        s_on.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(s_on.sel.focus.story, StoryRef::Part(on_id), "first_slot={first_slot}: active variant must keep the header open");
+        assert_eq!(s_on.hf_return, Some(crate::Selection::caret(Pos::body(2, 2))), "first_slot={first_slot}");
+    }
+}
+
+/// #8093 (#8152, thread 4902632042): when Accept All removes the very section the open header
+/// was opened from, the surviving section that shifts into `hf_section`'s index may not display
+/// the header (it references it only in an inactive variant) even though an earlier section
+/// still displays it. The hint must be rebound to a section that displays the header, so Page
+/// Setup / margin edits target that section; if the shifted section itself displays the
+/// header, the hint stays.
+#[test]
+fn accept_all_rebinds_hf_section_when_hint_section_no_longer_displays_header() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Revision, RevisionKind, SectionProps, StoryRef, para_block};
+
+    // `last_displays`: the final section uses the header as its default (else only in its
+    // disabled first-page slot, with a different default).
+    let build_doc = |last_displays: bool| {
+        let mut doc = Document::new();
+        doc.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+        let h = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Shared H", CharProps::default()))]);
+        let j = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Final J", CharProps::default()))]);
+
+        let mut sec0 = SectionProps::default();
+        sec0.headers.default = Some(h);
+        let p0 = Paragraph::with_text("Sec0 body", CharProps::default());
+        let mut p0 = p0;
+        p0.section = Some(Box::new(sec0));
+
+        let mut sec1 = SectionProps::default();
+        sec1.headers.default = Some(h);
+        let mut p1 = Paragraph::new();
+        p1.mark.del = Some(0);
+        p1.section = Some(Box::new(sec1));
+
+        if last_displays {
+            doc.last_section.headers.default = Some(h);
+        } else {
+            doc.last_section.headers.default = Some(j);
+            doc.last_section.headers.first = Some(h);
+        }
+
+        doc.body = vec![
+            Arc::new(Block::Para(p0)),
+            Arc::new(Block::Para(p1)),
+            Arc::new(Block::Table(sample_table_2x2())),
+            Arc::new(Block::Para(Paragraph::with_text("Sec2 body", CharProps::default()))),
+        ];
+        (doc, h)
+    };
+
+    let (doc, h) = build_doc(false);
+    let mut s = Session::new(doc);
+    s.run("insert.editHeader", &json!({"page": 1})).unwrap();
+    assert_eq!(s.sel.focus.story, StoryRef::Part(h));
+    assert_eq!(s.hf_section, Some(1), "precondition: header opened from section 1");
+
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.sections().len(), 2, "section 1 break before table dropped");
+    assert_eq!(s.sel.focus.story, StoryRef::Part(h), "header stays open: section 0 still displays it");
+    assert_eq!(s.hf_section, Some(0), "hint must rebind to section 0, the section that displays the header");
+    s.run("layout.margins", &json!({"top": 108.0})).unwrap();
+    let secs = s.doc.sections();
+    assert!((secs[0].1.margin_top - 108.0).abs() < 0.01, "margin edit must target section 0, got {}", secs[0].1.margin_top);
+    assert!((secs[1].1.margin_top - 72.0).abs() < 0.01, "former final section must keep top=72, got {}", secs[1].1.margin_top);
+
+    // Control: the shifted section displays the header itself, so the hint stays at index 1.
+    let (doc_ctrl, h_ctrl) = build_doc(true);
+    let mut sc = Session::new(doc_ctrl);
+    sc.run("insert.editHeader", &json!({"page": 1})).unwrap();
+    assert_eq!(sc.hf_section, Some(1));
+    sc.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(sc.doc.sections().len(), 2);
+    assert_eq!(sc.sel.focus.story, StoryRef::Part(h_ctrl));
+    assert_eq!(sc.hf_section, Some(1), "control: hint stays when the shifted section displays the header");
+    sc.run("layout.margins", &json!({"top": 108.0})).unwrap();
+    let secs = sc.doc.sections();
+    assert!((secs[1].1.margin_top - 108.0).abs() < 0.01, "control: margin edit must target section 1");
+    assert!((secs[0].1.margin_top - 72.0).abs() < 0.01, "control: section 0 must keep top=72");
+}
+
 /// #8093 (#8152, thread 4901554055): when Accept/Reject and Move to Next resolves a linked move
 /// from a header and exits that header to `hf_return`, the next-change search must use the
 /// pre-restore navigation origin (wrapping to the first body change, such as one inside the body

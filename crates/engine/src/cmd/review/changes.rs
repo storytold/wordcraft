@@ -199,6 +199,31 @@ fn section_references_hf(doc: &wordcraft_doc::Document, id: u32) -> bool {
     })
 }
 
+/// Whether section `sec_idx` displays header/footer part `id` on some page: `id` must be the
+/// effective (inherited from earlier sections) reference of a variant active for that section —
+/// the default variant always, the first-page variant only under `title_page`, the even variant
+/// only when the document enables different odd/even headers. A reference in an inactive
+/// variant keeps the part alive for pruning, but no page displays it.
+fn section_displays_hf(doc: &wordcraft_doc::Document, sec_idx: usize, id: u32) -> bool {
+    let Some(part) = doc.parts.get(&id) else { return false };
+    let is_header = matches!(part.kind, wordcraft_doc::PartKind::Header);
+    let sections = doc.sections();
+    let Some((_, sec)) = sections.get(sec_idx) else { return false };
+    let mut eff = wordcraft_doc::section::HeaderSet::default();
+    for (_, s) in &sections[..=sec_idx] {
+        let set = if is_header { &s.headers } else { &s.footers };
+        eff.default = set.default.or(eff.default);
+        eff.first = set.first.or(eff.first);
+        eff.even = set.even.or(eff.even);
+    }
+    eff.default == Some(id) || (sec.title_page && eff.first == Some(id)) || (doc.settings.even_odd_headers && eff.even == Some(id))
+}
+
+/// The first section index that displays header/footer part `id` on some page, if any.
+fn first_section_displaying_hf(doc: &wordcraft_doc::Document, id: u32) -> Option<usize> {
+    (0..doc.sections().len()).find(|&i| section_displays_hf(doc, i, id))
+}
+
 /// Snapshot of the active header/footer story before resolution: `(part_id, had_section_ref)`.
 fn active_hf_before(s: &Session) -> Option<(u32, bool)> {
     let StoryRef::Part(id) = s.sel.focus.story else { return None };
@@ -209,19 +234,28 @@ fn active_hf_before(s: &Session) -> Option<(u32, bool)> {
         .then(|| (id, section_references_hf(&s.doc, id)))
 }
 
-/// If resolution pruned the active header or footer story — or removed its last current
-/// body-section reference while a glossary Quick Part (or pending section snapshot) still keeps
-/// the part alive — move the selection to the remapped `hf_return` (falling back to body start)
-/// and clear `hf_return` and `hf_section`. Returns whether header/footer editing was exited.
+/// If resolution pruned the active header or footer story — or left it displayed on no
+/// surviving page (its last displaying section is gone, or only an inactive variant or a
+/// glossary Quick Part still references it) — move the selection to the remapped `hf_return`
+/// (falling back to body start) and clear `hf_return` and `hf_section`. Returns whether
+/// header/footer editing was exited.
 fn restore_pruned_active_hf(s: &mut Session, before: Option<(u32, bool)>) -> bool {
     let Some((id, had_section_ref)) = before else { return false };
-    if !s.in_header_footer() || (had_section_ref && !section_references_hf(&s.doc, id)) {
+    if !s.in_header_footer() || (had_section_ref && first_section_displaying_hf(&s.doc, id).is_none()) {
         s.sel = s.hf_return.take().unwrap_or_else(|| Selection::caret(s.doc.start_of(StoryRef::Body)));
         s.hf_section = None;
-        true
-    } else {
-        false
+        return true;
     }
+    // The header or footer stays open, but the saved section hint may now name a section that
+    // does not display it — its own section was removed and a non-displaying section shifted
+    // into its index — so rebind the hint to the first section that displays it.
+    if let Some(hint) = s.hf_section
+        && !section_displays_hf(&s.doc, hint, id)
+        && let Some(sec) = first_section_displaying_hf(&s.doc, id)
+    {
+        s.hf_section = Some(sec);
+    }
+    false
 }
 
 /// Remove header/footer parts in `candidates` when no remaining section in `doc` (including
