@@ -1281,6 +1281,52 @@ fn percent_encoded_target_resolves() {
     assert!(!has(&report, "REL-DANGLING"), "{:?}", report.findings);
 }
 
+fn image_doc(entry: &str, target: &str) -> Doc {
+    let mut d = Doc::minimal();
+    d.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
+    d.set(entry, b"\x89PNG\r\n\x1a\npng body".to_vec());
+    d.set_doc_rels(&format!(
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="{target}"/>"#
+    ));
+    d
+}
+
+#[test]
+fn percent_encoded_entry_name_matches_encoded_target() {
+    let encoded = validate(&image_doc("word/media/my%20image.png", "media/my%20image.png"));
+    assert!(!has(&encoded, "REL-DANGLING"), "{:?}", encoded.findings);
+}
+
+#[test]
+fn unescaped_target_does_not_match_encoded_entry() {
+    let report = validate(&image_doc("word/media/my%20image.png", "media/my image.png"));
+    assert_finding(&report, "REL-DANGLING", Some("word/_rels/document.xml.rels"));
+}
+
+#[test]
+fn percent_encoded_entry_name_is_not_an_orphan_or_untyped() {
+    let mut d = image_doc("word/media/my%20image.png", "media/my%20image.png");
+    d.set("[Content_Types].xml", content_types_xml(&[], &[("/word/media/my%20image.png", "image/png")]));
+    let report = validate(&d);
+    assert!(!has(&report, "REL-DANGLING"), "{:?}", report.findings);
+    assert!(!has(&report, "CT-UNDECLARED"), "{:?}", report.findings);
+    assert!(!report.findings.iter().any(|f| f.part.as_deref() == Some("word/media/my%20image.png")), "{:?}", report.findings);
+}
+
+#[test]
+fn missing_percent_encoded_target_still_dangles() {
+    let report = validate(&image_doc("word/media/other%20image.png", "media/my%20image.png"));
+    assert_finding(&report, "REL-DANGLING", Some("word/_rels/document.xml.rels"));
+}
+
+#[test]
+fn encoded_separator_in_entry_name_is_not_a_path_separator() {
+    for entry in ["word/media%2Fimage1.png", "word/media%2fimage1.png", "word/media%5Cimage1.png", "word/media%5cimage1.png"] {
+        let report = validate(&image_doc(entry, "media/image1.png"));
+        assert_finding(&report, "REL-DANGLING", Some("word/_rels/document.xml.rels"));
+    }
+}
+
 #[test]
 fn target_with_query_and_fragment_resolves() {
     let mut d = Doc::minimal();
