@@ -943,6 +943,14 @@ fn assert_menu(h: &H, labels: &[&str], there: bool) {
     }
 }
 
+/// Whether a label belongs to the open menu itself. `menu_entry` also accepts same-named ribbon
+/// or tooltip nodes below the page top, which can make a read-only-menu assertion flaky depending
+/// on what else was on screen earlier in the suite (#10132 re-review).
+fn menu_has(h: &H, label: &str) -> bool {
+    let menu = h.get_by_role(egui::accesskit::Role::Menu).rect();
+    h.query_all_by_label_contains(label).any(|n| menu.contains(n.rect().center()))
+}
+
 /// The screen point at the centre of the object at `pos`, on its page.
 fn object_centre(h: &mut H, pos: &Pos) -> Pos2 {
     let rect = h.state_mut().session.layout().object(pos, 0).expect("the object is laid out").rect;
@@ -1173,8 +1181,44 @@ fn read_mode_hides_toc_editing_rows() {
     h.state_mut().canvas.context_request = Some(crate::canvas::context_menu::ContextAsk::AtCaret);
     steps(&mut h, 3);
     assert!(h.state().canvas.context_menu_open, "the Read Mode menu opens");
-    assert_menu(&h, &["Copy"], true);
-    assert_menu(&h, &["Update Field", "Edit Field…", "Toggle Field Codes", "Remove Table of Contents"], false);
+    assert!(menu_has(&h, "Copy"), "Copy stays available in Read Mode");
+    for label in ["Update Field", "Edit Field…", "Toggle Field Codes", "Remove Table of Contents"] {
+        assert!(!menu_has(&h, label), "{label} must not be in the Read Mode menu");
+    }
+}
+
+/// The field branch has the same read-only contract: an imported TOC is a range field, so a
+/// Read Mode caret inside it must not offer Update Field / Edit Field / Toggle Field Codes either
+/// (#10132 re-review). Copy stays available and Page View keeps every field row.
+#[test]
+fn read_mode_hides_field_editing_rows() {
+    let (mut h, _) = toc_window();
+    h.state_mut().run("view.readMode", json!({})).unwrap();
+    steps(&mut h, 6);
+    let paras: Vec<(usize, usize)> = h.state().session.doc.body.iter().enumerate()
+        .filter_map(|(i, b)| b.as_para().map(|p| (i, p.plain_text().len())))
+        .collect();
+    let mut at_field = None;
+    'search: for (para, len) in paras {
+        for off in 0..=len {
+            let pos = Pos::body(para, off);
+            h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(pos.clone()));
+            if !wordcraft_engine::cmd::fields::selected(&h.state().session).is_empty() {
+                at_field = Some(pos);
+                break 'search;
+            }
+        }
+    }
+    let at_field = at_field.expect("the TOC document has a field to select");
+    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(at_field.clone()));
+    steps(&mut h, 2);
+    h.state_mut().canvas.context_request = Some(crate::canvas::context_menu::ContextAsk::AtCaret);
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "the Read Mode menu opens");
+    assert!(menu_has(&h, "Copy"), "Copy stays available in Read Mode");
+    for label in ["Update Field", "Edit Field…", "Toggle Field Codes"] {
+        assert!(!menu_has(&h, label), "{label} must not be in the Read Mode menu");
+    }
 }
 
 /// #2182: after Update Field has refreshed a table of contents once, the context menu on it

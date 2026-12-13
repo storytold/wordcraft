@@ -246,7 +246,10 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
     item(app, ui, "Paragraph…", "ui.dialog", json!({"name": "paragraph"}));
     item(app, ui, "Link…", "ui.dialog", json!({"name": "link"}));
     item(app, ui, "New Comment", "review.newComment", json!({}));
-    if !wordcraft_engine::cmd::fields::selected(&app.session).is_empty() {
+    // Read Mode can now select a clicked field/TOC entry, but field updates rewrite the document
+    // (an imported TOC range is converted in place). Keep field editing rows in Page View only;
+    // Copy above stays available (#10132 re-review).
+    if !app.session.view.read_mode && !wordcraft_engine::cmd::fields::selected(&app.session).is_empty() {
         rule(ui);
         item(app, ui, "Update Field", "references.updateFields", json!({}));
         item(app, ui, "Edit Field…", "fields.setCode", json!({}));
