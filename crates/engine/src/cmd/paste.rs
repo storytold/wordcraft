@@ -192,7 +192,18 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             r["pastedAs"] = json!(fmt);
             return Ok(r);
         }
-        "formatted" => s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?,
+        "formatted" => {
+            // #10131 review 6318661150 (outside diff): a native section copy can carry an empty
+            // heading in a custom style that the destination lacks. Ordinary Paste adopts the
+            // fragment's styles before insertion; Paste Special's formatted arm must do the same
+            // or structural heading detection resolves the missing style through Normal and drops
+            // the copied heading silently.
+            let mut frag = s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?;
+            let styles = s.clipboard_styles.clone().unwrap_or_else(|| s.doc.styles.clone());
+            let numbering = s.clipboard_numbering.clone().unwrap_or_else(|| s.doc.numbering.clone());
+            adopt_fragment_styles(s, &mut frag, &styles, &numbering);
+            frag
+        }
         "html" => adopt(s, import_html(&src).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?),
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
@@ -404,6 +415,9 @@ pub(crate) fn adopt_fragment_styles(s: &mut Session, frag: &mut Fragment, source
 fn scan_para_styles(b: &mut wordcraft_doc::Block, used: &mut Vec<String>, has_numbers: &mut bool) {
     each_para(b, 0, &mut |p| {
         push_style(used, p.props.style.as_deref());
+        // #10131 review 4903013912: a retained paragraph-format revision can restore an old
+        // style on Reject All. Import its dependencies too, as for retained old numbering.
+        push_style(used, p.props.fmt_change.as_ref().and_then(|c| c.old.style.as_deref()));
         push_style(used, p.mark.style.as_deref());
         for r in &p.runs {
             push_style(used, r.props.style.as_deref());
@@ -481,7 +495,19 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
     // lists already present in the destination stay independent and keep separate counters.
     let mut consumed_abs: BTreeSet<u32> = BTreeSet::new();
     let mut abstracts = BTreeMap::new();
+    // eliets2 review 4903013915: reserve same-ID definitions before content-only matching. A
+    // source snapshot can hold list A's old definition alongside list B's identical one after A
+    // was redefined in the destination; content matching alone consumes B for A and restarts B.
     for a in source.abstracts.iter() {
+        if a.id != 0 && existing_abstracts.iter().any(|d| d.id == a.id) {
+            consumed_abs.insert(a.id);
+            abstracts.insert(a.id, a.id);
+        }
+    }
+    for a in source.abstracts.iter() {
+        if abstracts.contains_key(&a.id) {
+            continue;
+        }
         let probe = AbstractNum { id: 0, ..a.clone() };
         let reused = existing_abstracts.iter().find(|d| {
             !consumed_abs.contains(&d.id) && {
@@ -512,6 +538,15 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
     let mut consumed_nums: BTreeSet<u32> = BTreeSet::new();
     let mut nums = BTreeMap::new();
     for n in source.nums.iter() {
+        if n.id != 0 && existing_nums.iter().any(|d| d.id == n.id) {
+            consumed_nums.insert(n.id);
+            nums.insert(n.id, n.id);
+        }
+    }
+    for n in source.nums.iter() {
+        if nums.contains_key(&n.id) {
+            continue;
+        }
         let abstract_id = abstracts.get(&n.abstract_id).copied().unwrap_or(0);
         let probe = Num { id: 0, abstract_id, ..n.clone() };
         let reused = existing_nums.iter().find(|d| {
@@ -901,6 +936,71 @@ fn adopt(s: &mut Session, src: Document) -> Fragment {
 #[cfg(test)]
 mod numbering_tests {
     use super::*;
+    use wordcraft_doc::{Pos, StoryRef};
+
+    #[test]
+    fn same_id_list_definitions_are_reserved_before_content_matching() {
+        // #10131 review 4903013915: source A holds list A's old definition while the destination
+        // has already redefined A; both source lists look identical by content. Same-ID matches
+        // must win, or source B gets a fresh id and its pasted paragraphs restart at 1.
+        let mut source = Document::from_text("");
+        for (id, nsid) in [(1u32, "decimal"), (2, "decimal")] {
+            Arc::make_mut(&mut source.numbering).abstracts.push(AbstractNum { id, nsid: Some(nsid.into()), ..Default::default() });
+            Arc::make_mut(&mut source.numbering).nums.push(Num { id, abstract_id: id, ..Default::default() });
+        }
+        let snapshot = source.numbering.clone();
+        let mut dest = Document::from_text("");
+        Arc::make_mut(&mut dest.numbering).abstracts.push(AbstractNum { id: 1, nsid: Some("bullets".into()), ..Default::default() });
+        Arc::make_mut(&mut dest.numbering).nums.push(Num { id: 1, abstract_id: 1, ..Default::default() });
+        Arc::make_mut(&mut dest.numbering).abstracts.push(AbstractNum { id: 2, nsid: Some("decimal".into()), ..Default::default() });
+        Arc::make_mut(&mut dest.numbering).nums.push(Num { id: 2, abstract_id: 2, ..Default::default() });
+        let mut s = Session::new(dest);
+        let map = import_numbering(&mut s, &snapshot);
+        assert_eq!(map.get(&1).copied(), Some(1), "A keeps its own (redefined) id");
+        assert_eq!(map.get(&2).copied(), Some(2), "B continues the unchanged destination list");
+        assert_eq!(s.doc.numbering.nums.len(), 2, "nothing new was imported");
+    }
+
+    #[test]
+    #[allow(unused_imports)]
+    fn style_scan_collects_the_old_style_of_a_retained_format_revision() {
+        // #10131 review 4903013912: Reject All can restore an old style that the destination
+        // does not have, so the old style's dependencies must be imported with the current one.
+        use wordcraft_doc::props::PropChange;
+        let mut p = Paragraph::default();
+        p.props.style = Some("Heading2".into());
+        p.props.fmt_change = PropChange::boxed(0, ParaProps { style: Some("Old".into()), ..Default::default() });
+        let mut block = wordcraft_doc::para_block(p);
+        let mut used = Vec::new();
+        let mut numbered = false;
+        super::scan_para_styles(Arc::make_mut(&mut block), &mut used, &mut numbered);
+        assert!(used.iter().any(|id| id == "Heading2"));
+        assert!(used.iter().any(|id| id == "Old"), "the old style must be adopted too");
+    }
+
+    #[test]
+    fn paste_special_formatted_adopts_a_missing_empty_heading_style() {
+        // #10131 review 6318661150 (outside diff): the formatted arm used to take the raw
+        // clipboard fragment, so a custom style missing in the destination made structural
+        // heading detection fail and the empty heading silently disappear.
+        let mut source = Document::from_text("Custom heading\nnext");
+        Arc::make_mut(&mut source.styles).upsert(wordcraft_doc::Style {
+            id: "MyHeading".into(), name: "MyHeading".into(), kind: StyleKind::Paragraph,
+            based_on: Some("Heading2".into()), ..Default::default()
+        });
+        source.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("MyHeading".into());
+        let frag = source.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+        let mut s = Session::new(Document::from_text("target"));
+        s.clipboard = Some(frag);
+        s.clipboard_styles = Some(source.styles.clone());
+        s.clipboard_numbering = Some(source.numbering.clone());
+        s.sel = Selection::caret(Pos::body(0, 3));
+        s.run("edit.pasteSpecial", &json!({"as": "formatted"})).unwrap();
+        let styles: Vec<Option<String>> = s.doc.para_paths(StoryRef::Body).into_iter()
+            .map(|p| s.doc.para(StoryRef::Body, &p).and_then(|x| x.props.style.clone())).collect();
+        assert!(styles.iter().any(|x| x.as_deref() == Some("MyHeading")), "the empty custom heading must be inserted: {styles:?}");
+        assert!(s.doc.styles.get("MyHeading").is_some(), "Paste Special must adopt the missing style definition, not just its id");
+    }
 
     #[test]
     fn same_document_list_is_reused_after_an_unrelated_arc_make_mut() {
@@ -1033,6 +1133,37 @@ mod numbering_tests {
         let mut para = ParaProps { numbering: Some(NumRef { num: 1, level: 0 }), ..Default::default() };
         remap_para_props(&mut para, &BTreeMap::new());
         assert_eq!(para.numbering.map(|n| n.num), Some(1));
+    }
+
+    /// #10131 review 4903013903: a heading+table paste at the end of the final paragraph
+    /// creates its own caret paragraph; that new mark is inserted, while an already existing
+    /// paragraph after the table must stay untouched.
+    #[test]
+    fn structural_heading_table_paste_tracks_only_a_new_caret_paragraph() {
+        use wordcraft_doc::{Block, table::Table};
+        let mut src = Document::from_text("Heading\nnext");
+        src.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("Heading2".into());
+        src.body.insert(1, Arc::new(Block::Table(Table::new(1, 1, 100.0))));
+        let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(2, 0));
+        assert!(frag.includes_paragraph_boundary && frag.trailing_endpoint_is_placeholder);
+
+        let mut dest = Document::from_text("target");
+        dest.settings.track_changes = true;
+        let mut s = Session::new(dest);
+        s.sel = Selection::caret(Pos::body(0, 6));
+        insert_as_is(&mut s, frag).unwrap();
+        let last = s.doc.body.last().unwrap().as_para().unwrap();
+        assert!(last.is_empty() && last.mark.ins.is_some(), "the new caret paragraph after the table must be tracked");
+
+        let mut dest2 = Document::from_text("target\nnext");
+        dest2.settings.track_changes = true;
+        let mut s2 = Session::new(dest2);
+        s2.sel = Selection::caret(Pos::body(0, 6));
+        let frag2 = src.copy_range(&Pos::body(0, 0), &Pos::body(2, 0));
+        insert_as_is(&mut s2, frag2).unwrap();
+        let last2 = s2.doc.body.last().unwrap().as_para().unwrap();
+        assert_eq!(last2.text, "next", "the original following paragraph survives");
+        assert!(last2.mark.ins.is_none(), "an existing paragraph after the table must not be marked as inserted");
     }
 
     /// #10131 review (outside-diff paste.rs:789): a structural heading paste inserts whole

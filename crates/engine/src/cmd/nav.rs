@@ -564,7 +564,12 @@ fn bookmark_markers_at_depth(
         match &**block {
             Block::Para(p) => {
                 for (_, obj) in p.objects_with_offsets() {
-                    if matches!(obj, wordcraft_doc::InlineObject::BookmarkStart { .. } | wordcraft_doc::InlineObject::BookmarkEnd { .. }) {
+                    if matches!(obj,
+                        wordcraft_doc::InlineObject::BookmarkStart { .. }
+                        | wordcraft_doc::InlineObject::BookmarkEnd { .. }
+                        | wordcraft_doc::InlineObject::FieldStart { .. }
+                        | wordcraft_doc::InlineObject::FieldEnd
+                    ) {
                         out.push((Path(prefix.clone()), obj.clone()));
                     }
                 }
@@ -583,6 +588,32 @@ fn bookmark_markers_at_depth(
         }
         prefix.pop();
     }
+}
+
+/// A range field is a `FieldStart` ... `FieldEnd` pair with ordinary content between. Removing one
+/// marker leaves the other half of the field behind; Move can also put the end before the start.
+/// The shared preflight checks the same document-order walk used above for bookmarks.
+fn splits_field(s: &Session, container: &[u32], first: usize, end: usize) -> bool {
+    let mut markers = Vec::new();
+    if let Some(bl) = s.doc.story(StoryRef::Body) {
+        bookmark_markers_at_depth(bl, &mut Vec::new(), 0, &mut markers);
+    }
+    let mut open: Vec<bool> = Vec::new();
+    for (path, obj) in markers {
+        let removed = marker_in_blocks(&path, container, first, end);
+        match obj {
+            wordcraft_doc::InlineObject::FieldStart { .. } => open.push(removed),
+            wordcraft_doc::InlineObject::FieldEnd => {
+                if let Some(start_removed) = open.pop()
+                    && start_removed != removed
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn splits_bookmark(s: &Session, container: &[u32], first: usize, end: usize) -> bool {
@@ -620,6 +651,97 @@ fn splits_bookmark(s: &Session, container: &[u32], first: usize, end: usize) -> 
     split
 }
 
+/// Give every bookmark endpoint a stable identity equal to its original document-order ordinal.
+/// The probe below is a clone, so renaming its markers cannot affect the live document. Without
+/// this, re-numbering identical markers after a move hides a rebind: `Start, Start, End, End`
+/// still looks like the same two pairs no matter which end each start now reaches. The original
+/// name is kept before the separator so Go To's "next matching end" rule can still be simulated.
+fn stamp_bookmark_ids(doc: &mut wordcraft_doc::Document) {
+    use std::collections::HashMap;
+    let mut starts: HashMap<String, usize> = HashMap::new();
+    let mut ends: HashMap<String, usize> = HashMap::new();
+    doc.objects_mut(
+        &|o| matches!(o,
+            wordcraft_doc::InlineObject::BookmarkStart { .. }
+            | wordcraft_doc::InlineObject::BookmarkEnd { .. }
+        ),
+        &mut |o| match o {
+            wordcraft_doc::InlineObject::BookmarkStart { name } => {
+                let n = starts.entry(name.clone()).or_default();
+                *n += 1;
+                *name = format!("{name}\u{1}s{n}");
+            }
+            wordcraft_doc::InlineObject::BookmarkEnd { name } => {
+                let n = ends.entry(name.clone()).or_default();
+                *n += 1;
+                *name = format!("{name}\u{1}e{n}");
+            }
+            _ => {}
+        },
+    );
+}
+
+/// Which stamped end currently closes each stamped start, matching by the original bookmark name
+/// in document order (the same rule Go To uses). Marker names are `name\u{1}{s|e}{ordinal}` after
+/// [`stamp_bookmark_ids`], so a pair is `(original name, start id, end id)` and a rebind shows up
+/// as a changed end id for the same start id.
+fn bookmark_pairs(doc: &wordcraft_doc::Document) -> Vec<(String, String, String)> {
+    let mut markers = Vec::new();
+    if let Some(bl) = doc.story(StoryRef::Body) {
+        bookmark_markers_at_depth(bl, &mut Vec::new(), 0, &mut markers);
+    }
+    let mut open: std::collections::HashMap<String, std::collections::VecDeque<String>> = std::collections::HashMap::new();
+    let mut pairs = Vec::new();
+    for (_, obj) in markers {
+        let (name, endpoint) = match &obj {
+            wordcraft_doc::InlineObject::BookmarkStart { name }
+            | wordcraft_doc::InlineObject::BookmarkEnd { name } => {
+                let (name, endpoint) = name.split_once('\u{1}').unwrap_or((name.as_str(), ""));
+                (name.to_owned(), endpoint.to_owned())
+            }
+            _ => continue,
+        };
+        match obj {
+            wordcraft_doc::InlineObject::BookmarkStart { .. } => {
+                open.entry(name).or_default().push_back(endpoint);
+            }
+            wordcraft_doc::InlineObject::BookmarkEnd { .. } => {
+                if let Some(start) = open.get_mut(&name).and_then(|v| v.pop_front()) {
+                    pairs.push((name, start, endpoint));
+                }
+            }
+            _ => {}
+        }
+    }
+    pairs.sort();
+    pairs
+}
+
+/// #10131 review 4903013909: two complete same-named bookmarks can be moved so that a start now
+/// closes with the other pair's end. The source split check misses that; simulate the splice and
+/// compare endpoint associations before touching the live document.
+fn move_rebinds_bookmark(doc: &wordcraft_doc::Document, container: &[u32], first: usize, end: usize, to: usize) -> bool {
+    let mut probe = doc.clone();
+    // Stamp before both snapshots so identical same-named endpoints keep the identity they had
+    // before the move; otherwise the ordinals are reassigned in the moved order and no rebind
+    // can ever be observed.
+    stamp_bookmark_ids(&mut probe);
+    let before = bookmark_pairs(&probe);
+    let mut path = Path(container.to_vec());
+    path.0.push(first as u32);
+    let taken: Vec<_> = {
+        let Ok(blocks) = probe.container_mut(StoryRef::Body, &path) else { return false };
+        if first >= blocks.len() || end > blocks.len() { return false; }
+        blocks.drain(first..end).collect()
+    };
+    let mut landing = Path(container.to_vec());
+    landing.0.push(to as u32);
+    let Ok(blocks) = probe.container_mut(StoryRef::Body, &landing) else { return false };
+    if to > blocks.len() { return false; }
+    blocks.splice(to..to, taken);
+    before != bookmark_pairs(&probe)
+}
+
 /// Preflight a whole-block removal while the document and clipboard are still untouched. A
 /// control whose markers are both inside the section is removed whole; a deletion-locked one
 /// must not be removed, just as ordinary range deletion refuses it.
@@ -635,6 +757,10 @@ fn check_section_deletion(
     }
     if splits_bookmark(s, container, first, end) {
         return Err(CmdError::Params(format!("{verb} this section would split a bookmark")));
+    }
+    // #10131 review 4903013908: Cut and Delete must not leave one half of a range field behind.
+    if splits_field(s, container, first, end) {
+        return Err(CmdError::Params(format!("{verb} this section would split a field")));
     }
     let path_at = |i: usize| {
         let mut p = Path(container.to_vec());
@@ -808,6 +934,10 @@ fn move_to(s: &mut Session, v: &Value) -> CmdResult {
     // Moving removes the section from its current place first. A deletion-locked control wholly
     // inside the section is just as forbidden as a split one.
     check_section_deletion(s, &container, first, end, "moving")?;
+    let landing_at = if at > end { at - (end - first) } else { at };
+    if move_rebinds_bookmark(&s.doc, &container, first, end, landing_at) {
+        return Err(CmdError::Failed("moving this section would rebind a bookmark".into()));
+    }
     // Check the destination in the original document, before draining shifts block indices. A
     // zero-length edit refuses a point strictly inside a content control locked against edits
     // while still allowing an editable boundary.
@@ -1163,6 +1293,60 @@ mod tests {
         let before = texts(&s);
         assert!(s.run("nav.remove", &json!({"path": [4]})).is_err(), "B's end also closes A's earlier start");
         assert_eq!(texts(&s), before, "the refused delete leaves the document untouched");
+    }
+
+    #[test]
+    fn deleting_a_section_that_splits_a_range_field_is_refused() {
+        // #10131 review 4903013908: one half of a FieldStart/FieldEnd pair must never survive.
+        let mut s = two_sections();
+        let props = CharProps::default();
+        let put = |s: &mut Session, block, mark: InlineObject| {
+            let p = s.doc.para_mut(StoryRef::Body, &Path::top(block)).unwrap();
+            let at = p.len();
+            p.insert_object(at, mark, &props).unwrap();
+        };
+        put(&mut s, 1, InlineObject::FieldStart { instr: "REF X".into(), locked: false, dirty: false });
+        put(&mut s, 5, InlineObject::FieldEnd);
+        let before = texts(&s);
+        assert!(s.run("nav.remove", &json!({"path": [4]})).is_err(), "B holds only the field end");
+        assert_eq!(texts(&s), before, "the refused delete leaves the document untouched");
+    }
+
+    fn same_named_bookmarks_in_two_sections() -> Session {
+        let mut s = two_sections();
+        let props = CharProps::default();
+        let put = |s: &mut Session, block, mark: InlineObject| {
+            let p = s.doc.para_mut(StoryRef::Body, &Path::top(block)).unwrap();
+            let at = p.len();
+            p.insert_object(at, mark, &props).unwrap();
+        };
+        // A's pair spans its heading and following paragraph; B holds a complete pair.
+        put(&mut s, 0, InlineObject::BookmarkStart { name: "X".into() });
+        put(&mut s, 1, InlineObject::BookmarkEnd { name: "X".into() });
+        put(&mut s, 4, InlineObject::BookmarkStart { name: "X".into() });
+        put(&mut s, 5, InlineObject::BookmarkEnd { name: "X".into() });
+        s
+    }
+
+    #[test]
+    fn move_rebind_detects_a_same_named_bookmark_pair_moved_into_another_pair() {
+        // #10131 review 4903013909: Both pairs are complete in the source, but splicing B
+        // between A's start and end makes Go To stop at B's end instead of A's original end.
+        let s = same_named_bookmarks_in_two_sections();
+        assert!(!super::move_rebinds_bookmark(&s.doc, &[], 4, 6, 4), "moving B onto itself changes nothing");
+        assert!(super::move_rebinds_bookmark(&s.doc, &[], 4, 6, 1), "B between A's start and end rebinds A");
+        assert!(!super::move_rebinds_bookmark(&s.doc, &[], 4, 6, 2), "B after A's end leaves A's pair intact");
+    }
+
+    #[test]
+    fn moving_a_section_between_a_bookmarks_endpoints_is_refused() {
+        let mut s = same_named_bookmarks_in_two_sections();
+        let before = texts(&s);
+        assert!(s.run("nav.move", &json!({"path": [4], "before": [1]})).is_err(),
+            "A's start must keep resolving to A's original end");
+        assert_eq!(texts(&s), before, "the refused move leaves the document untouched");
+        assert!(s.run("nav.move", &json!({"path": [4], "before": [2]})).is_ok(),
+            "moving B after A's complete pair stays allowed");
     }
 
     #[test]

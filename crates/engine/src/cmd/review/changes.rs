@@ -81,8 +81,9 @@ fn resolve_para(
         // except when the previous block is also a table: that separator must survive (#5667).
         if ins.is_some()
             && !accept
-            && story == StoryRef::Body
-            && path.0.len() == 1
+            // #10131 review 4903013918: a heading inside a cell, immediately before a nested
+            // table, is the same shape and must be removed too.
+            && (path.0.len() == 1 || path.cell().is_some())
             && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none())
             && matches!(
                 s.doc.block(story, &path.with_last(path.last().saturating_add(1))),
@@ -92,6 +93,17 @@ fn resolve_para(
                 matches!(s.doc.block(story, &path.with_last(i)), Some(wordcraft_doc::Block::Table(_)))
             })
         {
+            // #10131 review 4903013920: the paragraph may sit inside a content control whose
+            // markers are in other paragraphs. Preflight the whole paragraph, mark included,
+            // before removing it; document protection being off is not permission to edit a
+            // content-locked control.
+            let next = path.with_last(path.last().saturating_add(1));
+            let end = if s.doc.block(story, &next).is_some() {
+                Pos { story, path: next, off: 0 }
+            } else {
+                Pos { story, path: path.clone(), off: s.doc.para(story, path).map_or(0, |p| p.len()) }
+            };
+            crate::cmd::controls::check_delete(s, &Pos { story, path: path.clone(), off: 0 }, &end)?;
             s.doc.remove_block(story, path)?;
             return Ok(Some(0));
         }

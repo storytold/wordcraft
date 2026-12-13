@@ -1933,11 +1933,19 @@ impl Document {
     pub fn insert_fragment_with_breaks(&mut self, pos: &Pos, frag: &Fragment) -> Result<(Pos, Option<(usize, usize)>, bool)> {
         // Decide structural from the fitted blocks and the real placeholder flag, so a copy that
         // ends in an empty endpoint cannot make a plain merge look structural (#10131 review).
+        let fitted = fitted_fragment_blocks(frag, pos);
         let structural = frag.includes_paragraph_boundary
-            && structural_heading(self, &fitted_fragment_blocks(frag, pos), frag.trailing_endpoint_is_placeholder);
+            && structural_heading(self, &fitted, frag.trailing_endpoint_is_placeholder);
         let target_len = self.para(pos.story, &pos.path).map_or(0, Paragraph::len);
         let at_start = pos.off == 0;
         let at_end = pos.off >= target_len;
+        // #10131 review 4903013903: a heading+table paste at the end of the last paragraph
+        // creates its own caret paragraph. Its mark is new and must be tracked, while an existing
+        // paragraph after the table must stay untracked. Check before the insertion moves blocks.
+        let first_inserted = if at_start { pos.path.last() } else { pos.path.last() + 1 };
+        // The block that was at `first_inserted` shifts to the caret index after the table, so a
+        // paragraph there means the caret paragraph already existed and must stay untracked.
+        let table_caret_existed = self.para(pos.story, &pos.path.with_last(first_inserted)).is_some();
         // A fragment that ends in a table reports the paragraph *after* the table as its caret.
         // Derive this from the effective (fitted, placeholder-dropped) blocks, not the raw tail.
         let ends_with_table = fragment_ends_with_table_at(frag, pos);
@@ -1945,7 +1953,7 @@ impl Document {
         let breaks = if structural && self.settings.track_changes && pos.story == end.story && pos.path.parent() == end.path.parent() {
             let from = if at_start || !at_end { pos.path.last() } else { pos.path.last() + 1 };
             let to = if ends_with_table {
-                end.path.last()
+                end.path.last() + usize::from(!table_caret_existed)
             } else if at_start || at_end {
                 end.path.last() + 1
             } else {
