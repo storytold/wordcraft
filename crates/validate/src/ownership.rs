@@ -99,7 +99,7 @@ impl PartGraph {
     fn with_budget(pkg: &Package, mut remaining: usize) -> Self {
         observation_contract! {
             rules: "-";
-            collections: "field.entries*1,field.first*1,field.incomplete*1,field.rels*1,type.BTreeMap*4,type.BTreeSet*2,type.Vec*1";
+            collections: "field.collapsed_names*1,field.entries*1,field.first*1,field.incomplete*1,field.rels*1,type.BTreeMap*4,type.BTreeSet*3,type.Vec*1";
             scope: "explicit nearest-story-root graph; each glossary-typed part is its own root; shared membership retained; Unowned and Unknown distinct";
             loss: "missing/truncated manifest or relationships; unavailable entry identity; graph traversal/fanout budget";
             fallback: "never substitute main for unreached references; incomplete discovery yields Unknown; only named package-registry consumers may admit unowned declarations";
@@ -109,6 +109,7 @@ impl PartGraph {
         let owners = owner_scopes(pkg);
         let complete = crate::ownership_discovery_complete(pkg);
         let entries_complete = !pkg.entries_truncated && !pkg.identity_incomplete && !pkg.directory_truncated;
+        let collapsed_names: BTreeSet<PartId> = pkg.collapsed_names.iter().map(|n| PartId::new(n)).collect();
         let names: BTreeMap<_, _> = pkg.entries.iter().filter(|e| !e.is_dir).map(|e| (PartId::new(&e.name), e.name.as_str())).collect();
         let mut relationships: BTreeMap<PartId, Vec<&package::RelsPart>> = BTreeMap::new();
         for rp in package::diagnostic_rels(pkg) {
@@ -165,11 +166,13 @@ impl PartGraph {
                 if let Some(rps) = relationships.get(&rel_key) {
                     if package::is_case_collided_folded(pkg, rel_key.as_str()) {
                         let twins_complete = entries_complete && rps.len() >= 2 && rps.iter().all(|rp| !rp.incomplete && rp.inventory_complete);
-                        if entries_complete && rps.len() >= 2 {
+                        if collapsed_names.contains(&rel_key) || !twins_complete {
+                            collided_rels_loss = true;
+                        } else {
                             match unanimous_collided_targets(rps, &names, &mut remaining) {
                                 Ok((targets, all_agree)) => {
                                     queue.extend(targets);
-                                    if !(twins_complete && all_agree) {
+                                    if !all_agree {
                                         collided_rels_loss = true;
                                     }
                                 }
@@ -178,8 +181,6 @@ impl PartGraph {
                                     break 'owners;
                                 }
                             }
-                        } else {
-                            collided_rels_loss = true;
                         }
                     } else if let Some(rp) = rps.first() {
                         for rel in &rp.rels {

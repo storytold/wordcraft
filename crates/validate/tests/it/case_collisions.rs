@@ -2420,3 +2420,76 @@ fn fix7_finding1_strict_profile_requires_directory_completeness() {
         strict_last.findings
     );
 }
+
+/// Astra delta-6 finding 2: incomplete relationship twins (`rp.incomplete || !rp.inventory_complete`)
+/// must not establish unanimous ownership in `PartGraph::with_budget`.
+/// - Competing twin with a missing `Target` (resolved against source dir `word` -> `word`) and
+///   either an unclosed container (`incomplete=true`) or closed container (`inventory_complete=false`)
+///   must withhold ownership of `word` (no `REF-NOTE`).
+/// - Empty competing twin control still withholds ownership; two complete agreeing twins still
+///   establish ownership and emit `REF-NOTE`.
+#[test]
+fn fix7_finding2_incomplete_collided_rels_twins_do_not_establish_ownership() {
+    let footer_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer";
+    let mut base = Doc::minimal();
+    base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/h.xml", CT_FOOTER), ("/word", CT_FOOTER)]));
+    base.set_doc_rels(&rel("rH", "footer", "h.xml"));
+    base.set("word/h.xml", format!(r#"<w:ftr {NS}/>"#));
+    base.set("word", format!(r#"<w:ftr {NS}><w:p><w:r><w:endnoteReference w:id="792"/></w:r></w:p></w:ftr>"#));
+
+    let explicit_target = rels_xml(&format!(r#"<Relationship Type="{footer_ns}" Target="/word" Id="a"/>"#));
+    let missing_target_closed = rels_xml(&format!(r#"<Relationship Type="{footer_ns}" Id="b"/>"#));
+    let missing_target_unclosed =
+        format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Type="{footer_ns}" Id="b"/>"#)
+            .into_bytes();
+    let empty_rels = rels_xml("");
+
+    // (i) Unclosed competing twin with missing Target (Astra delta-6 construction).
+    {
+        let reports = validate_cd_permutations(
+            &base,
+            &[("word/_rels/h.xml.rels", explicit_target.clone()), ("word/_rels/H.xml.rels", missing_target_unclosed)],
+        );
+        assert_all_permutations_invariant(&reports, "Astra delta-6 finding 2(i) unclosed twin no Target");
+        assert!(
+            !reports[0].findings.iter().any(|f| f.rule == "REF-NOTE" && f.part.as_deref() == Some("word")),
+            "incomplete unclosed twin without Target must not establish ownership of `word`: {:?}",
+            reports[0].findings
+        );
+    }
+
+    // (ii) Closed competing twin with missing Target (`inventory_complete == false`, `incomplete == false`).
+    {
+        let reports =
+            validate_cd_permutations(&base, &[("word/_rels/h.xml.rels", explicit_target.clone()), ("word/_rels/H.xml.rels", missing_target_closed)]);
+        assert_all_permutations_invariant(&reports, "Astra delta-6 finding 2(ii) closed twin no Target");
+        assert!(
+            !reports[0].findings.iter().any(|f| f.rule == "REF-NOTE" && f.part.as_deref() == Some("word")),
+            "twin with missing Target (inventory_complete=false) must not establish ownership of `word`: {:?}",
+            reports[0].findings
+        );
+    }
+
+    // (iii) Empty competing twin control: withholds ownership.
+    {
+        let reports = validate_cd_permutations(&base, &[("word/_rels/h.xml.rels", explicit_target.clone()), ("word/_rels/H.xml.rels", empty_rels)]);
+        assert_all_permutations_invariant(&reports, "Astra delta-6 finding 2(iii) empty twin control");
+        assert!(
+            !reports[0].findings.iter().any(|f| f.rule == "REF-NOTE" && f.part.as_deref() == Some("word")),
+            "empty competing twin must withhold ownership of `word`: {:?}",
+            reports[0].findings
+        );
+    }
+
+    // (iv) Complete unanimous agreement control: establishes ownership and emits REF-NOTE.
+    {
+        let reports =
+            validate_cd_permutations(&base, &[("word/_rels/h.xml.rels", explicit_target.clone()), ("word/_rels/H.xml.rels", explicit_target)]);
+        assert_all_permutations_invariant(&reports, "Astra delta-6 finding 2(iv) complete agreement control");
+        assert!(
+            reports[0].findings.iter().any(|f| f.rule == "REF-NOTE" && f.part.as_deref() == Some("word")),
+            "two complete agreeing twins must establish ownership and emit REF-NOTE on `word`: {:?}",
+            reports[0].findings
+        );
+    }
+}
