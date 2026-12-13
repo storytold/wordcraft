@@ -84,6 +84,13 @@ pub(crate) fn is_open(app: &WordApp) -> bool {
     app.chrome.search
 }
 
+/// Read mode has its own toolbar; in full screen the strip can be hidden.
+pub(crate) fn in_strip(app: &WordApp, ui: &Ui) -> bool {
+    use craft::ui::runtime::windows::WindowHost;
+    use craft::ui::shell::{Frame, ScreenMode};
+    !app.session.view.read_mode && app.screen_mode() == ScreenMode::Standard && matches!(WindowHost::of(ui.ctx()).frame(), Frame::Integrated(_))
+}
+
 /// Shows the search field, and its results while it is open, as the inspected region the keytips badge; returns the
 /// rect it took. `compact` (a narrow window, #5886) shows the magnifier alone, and the search opens as a box over
 /// the window, since the bar has no room for the field.
@@ -94,10 +101,11 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, compact: bool) -> egui::Rect 
     let suggested: Vec<CommandRef> = crate::dialogs::SEARCH_SUGGESTIONS.iter().map(|id| CommandRef::new(*id)).collect();
     let mut open = app.chrome.search;
     let name = tl!("Search commands and help").to_string();
+    let strip = in_strip(app, ui);
     let commands: &WordApp = app;
     let ((rect, out, cache), _) = inspect::record(ui, crate::keytips::search_region(), |ui| {
         let mut rect = None;
-        if compact {
+        if compact && !strip {
             let button = IconButton::new(IconId::new("wordcraft.search")).label(name.clone()).tooltip(TooltipSpec::new(name.clone())).show(ui);
             if button.response.clicked() {
                 open = true;
@@ -109,7 +117,7 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, compact: bool) -> egui::Rect 
         let cache = SearchCache::for_pass(kept, commands, &view);
         let out = CommandPalette::new(name.clone(), &cache.entries, &cache.index, Bind::bound(&mut open))
             .popup_min_width(SEARCH_POPUP_MIN_WIDTH)
-            .face(if compact { PaletteFace::Dialog } else { PaletteFace::InPlace })
+            .face(if compact || strip { PaletteFace::Dialog } else { PaletteFace::InPlace })
             .look(FieldLook::Quiet)
             .placeholder(Label::from(name.clone()))
             .suggested((Label::from(tl!("Suggested").to_string()), suggested))

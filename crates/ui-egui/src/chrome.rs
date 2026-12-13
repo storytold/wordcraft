@@ -328,6 +328,8 @@ impl WordApp {
         self.ui.quick_access_toolbar.hash(&mut h);
         self.ui.show_discord.hash(&mut h);
         self.ui.backstage.hash(&mut h);
+        self.session.view.read_mode.hash(&mut h);
+        self.session.view.full_screen.hash(&mut h);
         self.chrome.title_fit.step().hash(&mut h);
         self.chrome.focus_tick.hash(&mut h);
         self.command_states.revision().hash(&mut h);

@@ -71,7 +71,10 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
         // The end region sits at the bar's end edge whatever its width, so its outer edge less the leading controls'
         // is the room it has, less a gap on either side of the title's place between them.
         let span = if super::interface_direction().is_rtl() { l.min.x - t.min.x } else { t.max.x - l.max.x };
-        let room = span - TITLE_FIT_GAP;
+        // With the caption buttons on this row, shorten Discord before the document name
+        // shrinks to its first letters. Reserve room in proportion to the title bar's text scale.
+        let title_room = if a.has_document() && super::search::in_strip(&a, ui) { 3.0 * Env::of(ui).tokens.size.bar.title } else { 0.0 };
+        let room = span - TITLE_FIT_GAP - title_room;
         if a.chrome.title_fit.note(step, t.width(), room) {
             ui.ctx().request_repaint();
         }
@@ -95,6 +98,9 @@ const TITLE_FIT_GAP: f32 = 16.0;
 
 /// AutoSave and the Quick Access Toolbar, at the start of the bar; returns the rect they took.
 fn leading(app: &mut WordApp, ui: &mut Ui) -> Option<egui::Rect> {
+    if super::search::in_strip(app, ui) {
+        craft::ui::display::Picture::svg("", include_bytes!("../../../../assets/app-icon/wordcraft.svg")).show(ui);
+    }
     let switch = autosave(app, ui);
     // Hidden (#1945): neither the buttons nor the … menu; the title centres as before.
     let toolbar = if app.ui.quick_access_toolbar { quick_access(app, ui) } else { None };
@@ -275,7 +281,12 @@ const DISCORD_ICON: CustomVariant = CustomVariant::new::<IconButtonStyleKey>("wo
 /// window they give way by `step` (#5886, as the old bar's fit): at 1 the Discord button drops its label, at 2 the
 /// search shows its magnifier alone as well.
 fn trailing(app: &mut WordApp, ui: &mut Ui, step: usize) -> Option<egui::Rect> {
-    let mut rects = vec![super::search::show(app, ui, step >= 2)];
+    let mut rects = Vec::new();
+    // In the integrated frame the strip owns the trigger. The same palette serves the button
+    // and the keyboard shortcut without occupying a second place in the title bar.
+    if !super::search::in_strip(app, ui) || app.chrome.search {
+        rects.push(super::search::show(app, ui, step >= 2));
+    }
     if app.ui.show_discord {
         let tip = TooltipSpec::new(tl!("Join the ArtCraft community on Discord").to_string());
         let clicked = if step >= 1 {
