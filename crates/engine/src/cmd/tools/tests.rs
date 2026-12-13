@@ -1713,6 +1713,48 @@ fn compare_with_a_revised_file_keeps_its_text_boxes_backed() {
 }
 
 #[test]
+fn compare_tracks_a_text_box_ruby_guides_formatting() {
+    let mut original = Session::new(Document::from_text("Body"));
+    original.run("insert.textBox", &json!({"text": ""})).unwrap();
+    let id = original.doc.body[0].as_para().unwrap().objects[0].text_boxes()[0];
+    let guide = InlineObject::Ruby {
+        base: "漢".into(),
+        ruby: "かん".into(),
+        align: wordcraft_doc::para::RubyAlign::Center,
+        size: 6.0,
+        raise: 10.0,
+        base_size: 12.0,
+        lang: "ja-JP".into(),
+        props: Box::default(),
+    };
+    let first = wordcraft_doc::Path::top(0);
+    original.doc.para_mut(StoryRef::Part(id), &first).unwrap().insert_object(0, guide, &CharProps::default()).unwrap();
+    let mut revised = original.doc.clone();
+    let InlineObject::Ruby { props, .. } = &mut revised.para_mut(StoryRef::Part(id), &first).unwrap().objects[0] else { panic!("missing guide") };
+    props.bold = Some(true);
+    let path = std::env::temp_dir().join(format!("wc-compare-ruby-guide-{}.json", std::process::id()));
+    crate::io::save_path(&path, &revised).unwrap();
+    let mut identical = Session::new(revised);
+    let same = identical.run("review.compare", &json!({"path": path}));
+    let mut ignore = Session::new(original.doc.clone());
+    let ignored = ignore.run("review.compare", &json!({"path": path, "formatting": false}));
+    let changed = original.run("review.compare", &json!({"path": path}));
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(same.unwrap()["changes"], 0);
+    assert_eq!(ignored.unwrap()["changes"], 0);
+    assert_ne!(changed.unwrap()["changes"], 0);
+    for (command, bold) in [("review.rejectAll", false), ("review.acceptAll", true)] {
+        let mut result = Session::new(original.doc.clone());
+        result.run(command, &json!({})).unwrap();
+        let anchors = &result.doc.body[0].as_para().unwrap().objects;
+        assert_eq!(anchors.len(), 1);
+        let story = anchors[0].text_boxes()[0];
+        let InlineObject::Ruby { props, .. } = &result.doc.parts[&story].blocks[0].as_para().unwrap().objects[0] else { panic!("missing guide") };
+        assert_eq!(props.bold.unwrap_or(false), bold, "{command}");
+    }
+}
+
+#[test]
 fn compare_bounds_total_diff_work() {
     // Many long, slightly different paragraphs: each pair alone fits one comparison table,
     // but the work over all pairs must stay bounded. Pairs past the budget are compared

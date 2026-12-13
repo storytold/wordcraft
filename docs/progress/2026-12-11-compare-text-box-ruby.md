@@ -1,0 +1,1 @@
+- 2026-12-11 · Compare detects a change to the formatting of a phonetic guide inside a text box. Accept All keeps the revised guide and Reject All restores the original (#8130). Readiness estimates unchanged.
