@@ -3725,3 +3725,164 @@ fn compare_ruby_coalesced_ws_alternating_styles_emit_is_linear() {
     assert_eq!(pk.runs, norm_k.runs, "KeepIns emitted runs must already be normalized");
     assert_eq!(plain_text_after_review_cmd(&small_kdoc, "review.acceptAll"), format!(" {} A new", " ".repeat(500)));
 }
+
+/// #8137: ordinary diff operations (`Same`, `Del`, `Ins`) on coalesced text before a Ruby guide
+/// must preserve per-span source formatting and formatting revisions through Accept All / Reject
+/// All while emitting runs directly in O(N) time.
+#[test]
+fn compare_ruby_coalesced_ordinary_ops_preserve_per_span_formatting() {
+    let plain = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..CharProps::default() };
+    let italic = CharProps { italic: Some(true), ..CharProps::default() };
+    let ruby = ruby_with_text("A", "read", false);
+
+    let build_para = |prefix: &str, second_sp: &str, second_props: &CharProps, suffix: &str| -> Paragraph {
+        let mut p = Paragraph::with_text(prefix, plain.clone());
+        if !second_sp.is_empty() {
+            let at = p.len();
+            p.insert_text(at, second_sp, second_props).unwrap();
+        }
+        let at = p.len();
+        p.insert_object(at, ruby.clone(), &plain).unwrap();
+        if !suffix.is_empty() {
+            let at = p.len();
+            p.insert_text(at, suffix, &plain).unwrap();
+        }
+        p
+    };
+
+    let resolve_para = |doc: &Document, cmd: &str| -> Paragraph {
+        let mut s = Session::new(doc.clone());
+        s.run(cmd, &json!({})).unwrap();
+        assert_all_revision_indices_valid(&s.doc);
+        s.doc.body[0].as_para().unwrap().clone()
+    };
+
+    // 1. Exact thread 4902646800 repro: unchanged `plain "same "` + `bold " "` before Ruby("A"),
+    //    with ` old` -> ` new` forcing word_diff under whiteSpace=false.
+    let (_, doc_same) = compare_ruby_docs(
+        "ruby-coalesced-same-keep-bold",
+        build_para("same ", " ", &bold, " old"),
+        build_para("same ", " ", &bold, " new"),
+        json!({"whiteSpace": false}),
+    );
+    let p_same = doc_same.body[0].as_para().unwrap();
+    assert_eq!(p_same.props_of_char(5).bold, Some(true), "second space must stay bold before review resolution");
+    assert!(p_same.props_of_char(5).fmt_change.is_none(), "unchanged bold space must not record fmt_change");
+    assert_eq!(resolve_para(&doc_same, "review.acceptAll").props_of_char(5).bold, Some(true), "Accept All must keep second space bold");
+    assert_eq!(resolve_para(&doc_same, "review.rejectAll").props_of_char(5).bold, Some(true), "Reject All must keep second space bold");
+
+    // 2. Formatting change on coalesced second space across all span-shape combinations:
+    //    (multi -> multi: bold -> italic), (multi -> single: bold -> plain), (single -> multi: plain -> bold).
+    for (tag, orig_sp_props, rev_sp_props, orig_bold, rev_bold, rev_italic) in [
+        ("ruby-coalesced-same-bold-to-italic", &bold, &italic, Some(true), None, Some(true)),
+        ("ruby-coalesced-same-bold-to-plain", &bold, &plain, Some(true), None, None),
+        ("ruby-coalesced-same-plain-to-bold", &plain, &bold, None, Some(true), None),
+    ] {
+        let (_, doc_fc) = compare_ruby_docs(
+            tag,
+            build_para("same ", " ", orig_sp_props, " old"),
+            build_para("same ", " ", rev_sp_props, " new"),
+            json!({"whiteSpace": false, "formatting": true}),
+        );
+        let p_fc = doc_fc.body[0].as_para().unwrap();
+        assert!(p_fc.props_of_char(5).fmt_change.is_some(), "{tag}: formatting change on second space must be recorded");
+        assert!(p_fc.props_of_char(0).fmt_change.is_none(), "{tag}: unchanged word prefix must not carry fmt_change");
+        let acc = resolve_para(&doc_fc, "review.acceptAll");
+        assert_eq!(acc.props_of_char(5).bold, rev_bold, "{tag}: Accept All bold mismatch");
+        assert_eq!(acc.props_of_char(5).italic, rev_italic, "{tag}: Accept All italic mismatch");
+        let rej = resolve_para(&doc_fc, "review.rejectAll");
+        assert_eq!(rej.props_of_char(5).bold, orig_bold, "{tag}: Reject All bold mismatch");
+        assert_eq!(rej.props_of_char(5).italic, None, "{tag}: Reject All italic mismatch");
+    }
+
+    // 3. Different whitespace lengths on Same (`whiteSpace=false`) + multi-byte case change (`caseChanges=false`).
+    let (_, doc_ws_len) = compare_ruby_docs(
+        "ruby-coalesced-same-ws-len",
+        build_para("same ", " ", &bold, " old"),
+        build_para("same ", "  ", &italic, " new"),
+        json!({"whiteSpace": false, "formatting": true}),
+    );
+    let acc_ws = resolve_para(&doc_ws_len, "review.acceptAll");
+    assert_eq!(acc_ws.props_of_char(5).italic, Some(true));
+    assert_eq!(acc_ws.props_of_char(6).italic, Some(true));
+    let rej_ws = resolve_para(&doc_ws_len, "review.rejectAll");
+    assert_eq!(rej_ws.props_of_char(5).bold, Some(true));
+    assert_eq!(rej_ws.props_of_char(6).bold, Some(true));
+
+    // Multi-byte case match (`\u{212A}` 3 bytes -> `k` 1 byte under `to_lowercase`) must stay in
+    // DiffOp::Same without slicing on a non-char-boundary and preserve the bold second space.
+    let (_, doc_case) = compare_ruby_docs(
+        "ruby-coalesced-same-multibyte-case",
+        build_para("\u{212A} ", " ", &bold, " old"),
+        build_para("k ", " ", &bold, " new"),
+        json!({"whiteSpace": false, "caseChanges": false}),
+    );
+    let p_case = doc_case.body[0].as_para().unwrap();
+    assert!(p_case.props_of_char(0).ins.is_none() && p_case.props_of_char(0).del.is_none(), "Kelvin sign and 'k' must match as Same");
+    assert_eq!(p_case.props_of_char(2).bold, Some(true), "second space after multi-byte case match must stay bold");
+
+    // 4. Coalesced Del and Ins before Ruby preserve per-span formatting on Reject / Accept.
+    let (_, doc_del) = compare_ruby_docs(
+        "ruby-coalesced-del",
+        build_para("gone ", " ", &bold, " tail"),
+        build_para("", "", &plain, " tail"),
+        json!({"whiteSpace": false}),
+    );
+    let rej_del = resolve_para(&doc_del, "review.rejectAll");
+    assert_eq!(rej_del.props_of_char(0).bold, None);
+    assert_eq!(rej_del.props_of_char(5).bold, Some(true), "Reject All must restore bold on deleted coalesced space");
+
+    let (_, doc_ins) = compare_ruby_docs(
+        "ruby-coalesced-ins",
+        build_para("", "", &plain, " tail"),
+        build_para("added ", " ", &bold, " tail"),
+        json!({"whiteSpace": false}),
+    );
+    let acc_ins = resolve_para(&doc_ins, "review.acceptAll");
+    assert_eq!(acc_ins.props_of_char(0).bold, None);
+    assert_eq!(acc_ins.props_of_char(6).bold, Some(true), "Accept All must keep bold on inserted coalesced space");
+
+    // 5. Linearity check: Same with N alternating bold/italic spaces before Ruby emits directly in O(N).
+    let build_same_alt = |n: usize, suffix: &str| -> Paragraph {
+        let mut p = Paragraph::new();
+        p.text.push_str("same ");
+        p.runs.push(wordcraft_doc::para::Run { len: 5, props: plain.clone() });
+        for k in 0..n {
+            p.text.push(' ');
+            p.runs.push(wordcraft_doc::para::Run { len: 1, props: if k % 2 == 0 { bold.clone() } else { italic.clone() } });
+        }
+        p.text.push(wordcraft_doc::para::OBJ);
+        p.objects.push(ruby.clone());
+        p.text.push_str(suffix);
+        p.runs.push(wordcraft_doc::para::Run { len: wordcraft_doc::para::OBJ.len_utf8() + suffix.len(), props: plain.clone() });
+        p
+    };
+    let measure_same = |tag: &str, n: usize| -> (u64, Document) {
+        let mut orig = Document::new();
+        orig.body = vec![para_block(build_same_alt(n, " old"))];
+        let mut rev = Document::new();
+        rev.body = vec![para_block(build_same_alt(n, " new"))];
+        let rev_path = save_temp_json(tag, &rev);
+        let params = json!({"path": rev_path.to_string_lossy(), "whiteSpace": false, "level": "word"});
+        let mut s = Session::new(orig);
+        let steps = wordcraft_doc::work::count(|| {
+            s.run("review.compare", &params).unwrap();
+        });
+        let _ = std::fs::remove_file(&rev_path);
+        assert_all_revision_indices_valid(&s.doc);
+        (steps, s.doc)
+    };
+    let (small_s, _) = measure_same("ruby-coalesced-same-alt-500", 500);
+    let (big_s, big_sdoc) = measure_same("ruby-coalesced-same-alt-4000", 4_000);
+    assert!(
+        big_s <= small_s.saturating_mul(16).saturating_add(4_000),
+        "Same 8x alternating spaces must scale linearly: N=500 took {small_s} steps, N=4000 took {big_s} steps"
+    );
+    let ps = big_sdoc.body[0].as_para().unwrap();
+    let mut norm_s = ps.clone();
+    norm_s.normalize();
+    assert_eq!(ps.runs, norm_s.runs, "Same emitted runs must already be normalized");
+    assert_eq!(ps.props_of_char(5).bold, Some(true));
+    assert_eq!(ps.props_of_char(6).italic, Some(true));
+}

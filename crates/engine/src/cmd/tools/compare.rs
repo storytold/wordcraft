@@ -2976,14 +2976,15 @@ fn output_props(side: &mut SideProps<'_>, t: Option<&Tok<'_>>, fallback: &CharPr
 
 /// Add a token at the end of `p` with `props`.
 ///
-/// `p` is built sequentially from `Paragraph::new()` inside `word_diff`, so appending an inline
-/// object directly onto `p.text`/`p.objects`/`p.runs` preserves every `Paragraph` invariant in
-/// O(1) without rescanning the prefix through `Paragraph::objects_before`.
+/// `p` is built sequentially from `Paragraph::new()` inside `word_diff`, so appending text or an
+/// inline object directly onto `p.text`/`p.objects`/`p.runs` preserves every `Paragraph` invariant
+/// in O(1) without rescanning the prefix through `Paragraph::insert_text` or `objects_before`.
 fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
-    let at = p.len();
     match t {
         Some(Tok::Text(t, _, _)) => {
-            let _ = p.insert_text(at, t, props);
+            if append_text_run(p, t, props) {
+                p.touch();
+            }
         }
         Some(Tok::Obj(o, _)) => {
             let mut obj = (*o).clone();
@@ -3003,7 +3004,7 @@ fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
 /// Appends plain text `seg` (dropping any literal `OBJ` marker, matching [`Paragraph::insert_text`])
 /// directly onto `p.text`/`p.runs` by extending or pushing only the final run, maintaining
 /// `Paragraph`'s run normalization invariant in O(1) without rescanning existing runs.
-fn append_kept_text_run(p: &mut Paragraph, seg: &str, props: &CharProps) -> bool {
+fn append_text_run(p: &mut Paragraph, seg: &str, props: &CharProps) -> bool {
     let clean: std::borrow::Cow<'_, str> = if seg.contains(OBJ) { seg.chars().filter(|c| *c != OBJ).collect::<String>().into() } else { seg.into() };
     if clean.is_empty() {
         return false;
@@ -3017,41 +3018,141 @@ fn append_kept_text_run(p: &mut Paragraph, seg: &str, props: &CharProps) -> bool
     true
 }
 
-/// Emits `tok`'s text slice starting at byte offset `from` at the end of `p` with untracked
-/// formatting from `side` (or `plain_fallback` when the revised side is plain text). When `tok`
-/// carries source spans, each contributing span takes its own source run's properties and appends
-/// directly onto `p.text`/`p.runs` in O(1) per segment without rescanning existing runs.
-fn emit_kept_text_slice(p: &mut Paragraph, tok: &Tok<'_>, from: usize, side: &mut SideProps<'_>, plain_fallback: Option<&CharProps>) {
+fn strip_run_props(side: &mut SideProps<'_>, off: usize) -> CharProps {
+    let c = side.run_props(off);
+    CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
+}
+
+/// Emits `tok`'s text slice `slice_range` at the end of `p` with source formatting from `side` (or
+/// `plain_fallback` when the revised side is plain text) and revision marks `(ins, del)`. When
+/// `tok` carries source spans, each overlapping span takes its own source run's properties and
+/// appends directly onto `p.text`/`p.runs` in O(1) per segment without rescanning existing runs.
+fn emit_text_slice(
+    p: &mut Paragraph,
+    tok: &Tok<'_>,
+    slice_range: std::ops::Range<usize>,
+    side: &mut SideProps<'_>,
+    plain_fallback: Option<&CharProps>,
+    rev: (Option<u32>, Option<u32>),
+) {
     let Tok::Text(text, range, spans) = tok else { return };
-    let Some(slice) = text.get(from..).filter(|s| !s.is_empty()) else { return };
+    let (lo_bound, hi_bound) = (slice_range.start, slice_range.end);
+    let Some(slice) = text.get(lo_bound..hi_bound).filter(|s| !s.is_empty()) else { return };
+    let (ins, del) = rev;
     if let Some(fallback) = plain_fallback {
-        if append_kept_text_run(p, slice, fallback) {
+        let props = CharProps { ins, del, fmt_change: None, ..fallback.clone() };
+        if append_text_run(p, slice, &props) {
             p.touch();
         }
         return;
     }
     if spans.is_empty() {
-        let c = side.run_props(range.start);
-        let props = CharProps { ins: None, del: None, fmt_change: None, ..c.clone() };
-        if append_kept_text_run(p, slice, &props) {
+        let props = CharProps { ins, del, ..strip_run_props(side, range.start) };
+        if append_text_run(p, slice, &props) {
             p.touch();
         }
         return;
     }
     let mut appended = false;
     for sp in spans {
-        let lo = sp.text.start.max(from);
-        let hi = sp.text.end;
+        let lo = sp.text.start.max(lo_bound);
+        let hi = sp.text.end.min(hi_bound);
         if lo < hi
             && let Some(seg) = text.get(lo..hi)
         {
-            let c = side.run_props(sp.src);
-            let props = CharProps { ins: None, del: None, fmt_change: None, ..c.clone() };
-            appended |= append_kept_text_run(p, seg, &props);
+            let props = CharProps { ins, del, ..strip_run_props(side, sp.src) };
+            appended |= append_text_run(p, seg, &props);
         }
     }
     if appended {
         p.touch();
+    }
+}
+
+struct SideTokSlice<'a> {
+    text: &'a str,
+    spans: &'a [TokSpan],
+    region: std::ops::Range<usize>,
+}
+
+struct SameTextEmit<'a, 'c, 'p, 'q> {
+    doc: &'a mut Document,
+    ctx: &'a mut DiffCtx<'c>,
+    p: &'a mut Paragraph,
+    a_props: &'a mut SideProps<'p>,
+    b_props: &'a mut SideProps<'q>,
+}
+
+impl SameTextEmit<'_, '_, '_, '_> {
+    fn emit_region(&mut self, a: SideTokSlice<'_>, b: SideTokSlice<'_>) -> bool {
+        if b.region.is_empty() {
+            return false;
+        }
+        let mut ia = 0usize;
+        let mut ib = 0usize;
+        let mut b_pos = b.region.start;
+        let mut appended = false;
+        while b_pos < b.region.end {
+            while ib + 1 < b.spans.len() && b.spans[ib].text.end <= b_pos {
+                ib += 1;
+            }
+            let b_rel = b_pos - b.region.start;
+            let a_raw = a.region.start.saturating_add(b_rel);
+            let a_in_region = a_raw < a.region.end;
+            let a_pos = if a_in_region { a_raw } else { a.region.end.saturating_sub(1).min(a.text.len().saturating_sub(1)) };
+            while ia + 1 < a.spans.len() && a.spans[ia].text.end <= a_pos {
+                ia += 1;
+            }
+            let mut next = b.spans[ib].text.end.min(b.region.end);
+            if next <= b_pos {
+                next = b.region.end;
+            }
+            if a_in_region {
+                let a_span_end = a.spans[ia].text.end.min(a.region.end);
+                if a_span_end > a_raw {
+                    let a_mapped_end = b.region.start.saturating_add(a_span_end - a.region.start);
+                    if a_mapped_end > b_pos && a_mapped_end < next && b.text.is_char_boundary(a_mapped_end) {
+                        next = a_mapped_end;
+                    }
+                }
+            }
+            if let Some(seg) = b.text.get(b_pos..next) {
+                let old_props = strip_run_props(self.a_props, a.spans[ia].src);
+                let props = if self.ctx.plain_revised {
+                    old_props
+                } else {
+                    let mut p_b = strip_run_props(self.b_props, b.spans[ib].src);
+                    p_b.fmt_change = fmt_prop_change(self.doc, self.ctx, old_props.formatting(), &p_b.formatting());
+                    p_b
+                };
+                appended |= append_text_run(self.p, seg, &props);
+            }
+            b_pos = next;
+        }
+        appended
+    }
+
+    fn emit_same_text(&mut self, tok_a: &Tok<'_>, tok_b: &Tok<'_>) {
+        let (Tok::Text(text_a, range_a, spans_a), Tok::Text(text_b, range_b, spans_b)) = (tok_a, tok_b) else {
+            return;
+        };
+        let single_a = [TokSpan { text: 0..text_a.len(), src: range_a.start }];
+        let single_b = [TokSpan { text: 0..text_b.len(), src: range_b.start }];
+        let a_spans = if spans_a.is_empty() { &single_a[..] } else { spans_a.as_slice() };
+        let b_spans = if spans_b.is_empty() { &single_b[..] } else { spans_b.as_slice() };
+        let core_a = text_a.trim_end_matches(char::is_whitespace).len();
+        let core_b = text_b.trim_end_matches(char::is_whitespace).len();
+        let mut appended = self.emit_region(
+            SideTokSlice { text: text_a, spans: a_spans, region: 0..core_a },
+            SideTokSlice { text: text_b, spans: b_spans, region: 0..core_b },
+        );
+        appended |= self.emit_region(
+            SideTokSlice { text: text_a, spans: a_spans, region: core_a..text_a.len() },
+            SideTokSlice { text: text_b, spans: b_spans, region: core_b..text_b.len() },
+        );
+        if appended {
+            self.p.touch();
+        }
     }
 }
 
@@ -3134,36 +3235,54 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 // `ctx.opts.formatting` is enabled so Reject All restores the original formatting;
                 // a plain-text revised side has no runs to speak of, so the original run's
                 // formatting is kept instead.
-                let old_props = output_props(&mut a_props, ta.get(i), &fallback);
-                let props = if plain_revised {
-                    old_props
+                if let (Some(tok_a @ Tok::Text(_, _, spans_a)), Some(tok_b @ Tok::Text(_, _, spans_b))) = (ta.get(i), tb.get(j))
+                    && (!spans_a.is_empty() || !spans_b.is_empty())
+                {
+                    SameTextEmit { doc, ctx, p: &mut p, a_props: &mut a_props, b_props: &mut b_props }.emit_same_text(tok_a, tok_b);
                 } else {
-                    let mut p_b = output_props(&mut b_props, tb.get(j), &fallback_b);
-                    p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
-                    p_b
-                };
-                put(&mut p, tb.get(j), &props);
+                    let old_props = output_props(&mut a_props, ta.get(i), &fallback);
+                    let props = if plain_revised {
+                        old_props
+                    } else {
+                        let mut p_b = output_props(&mut b_props, tb.get(j), &fallback_b);
+                        p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
+                        p_b
+                    };
+                    put(&mut p, tb.get(j), &props);
+                }
                 i += 1;
                 j += 1;
             }
             DiffOp::Del => {
-                let props = output_props(&mut a_props, ta.get(i), &fallback);
-                put(&mut p, ta.get(i), &CharProps { del: Some(ctx.del), ..props });
+                if let Some(tok @ Tok::Text(text, _, spans)) = ta.get(i)
+                    && !spans.is_empty()
+                {
+                    emit_text_slice(&mut p, tok, 0..text.len(), &mut a_props, None, (None, Some(ctx.del)));
+                } else {
+                    let props = output_props(&mut a_props, ta.get(i), &fallback);
+                    put(&mut p, ta.get(i), &CharProps { del: Some(ctx.del), ..props });
+                }
                 i += 1;
             }
             DiffOp::Ins => {
-                let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
-                put(&mut p, tb.get(j), &CharProps { ins: Some(ctx.ins), ..props });
+                if let Some(tok @ Tok::Text(text, _, spans)) = tb.get(j)
+                    && !spans.is_empty()
+                {
+                    emit_text_slice(&mut p, tok, 0..text.len(), &mut b_props, None, (Some(ctx.ins), None));
+                } else {
+                    let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
+                    put(&mut p, tb.get(j), &CharProps { ins: Some(ctx.ins), ..props });
+                }
                 j += 1;
             }
             DiffOp::IgnoreDel => {
                 i += 1;
             }
             DiffOp::KeepIns => {
-                if let Some(tok @ Tok::Text(_, _, spans)) = tb.get(j)
+                if let Some(tok @ Tok::Text(text, _, spans)) = tb.get(j)
                     && !spans.is_empty()
                 {
-                    emit_kept_text_slice(&mut p, tok, 0, &mut b_props, plain_revised.then_some(&fallback));
+                    emit_text_slice(&mut p, tok, 0..text.len(), &mut b_props, plain_revised.then_some(&fallback), (None, None));
                 } else {
                     let props = if plain_revised { fallback.clone() } else { output_props(&mut b_props, tb.get(j), &fallback_b) };
                     put(&mut p, tb.get(j), &props);
@@ -3171,30 +3290,34 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 j += 1;
             }
             DiffOp::DelTrimTrailWs => {
-                let props = output_props(&mut a_props, ta.get(i), &fallback);
-                let del_props = CharProps { del: Some(ctx.del), ..props };
                 if let Some(tok) = ta.get(i)
-                    && let Tok::Text(text, _, _) = tok
                     && let Some(split) = text_trail_ws_split(tok)
                 {
-                    let at = p.len();
-                    let _ = p.insert_text(at, &text[..split], &del_props);
+                    emit_text_slice(&mut p, tok, 0..split, &mut a_props, None, (None, Some(ctx.del)));
+                } else if let Some(tok @ Tok::Text(text, _, spans)) = ta.get(i)
+                    && !spans.is_empty()
+                {
+                    emit_text_slice(&mut p, tok, 0..text.len(), &mut a_props, None, (None, Some(ctx.del)));
                 } else {
+                    let props = output_props(&mut a_props, ta.get(i), &fallback);
+                    let del_props = CharProps { del: Some(ctx.del), ..props };
                     put(&mut p, ta.get(i), &del_props);
                 }
                 i += 1;
             }
             DiffOp::InsKeepTrailWs => {
-                let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
-                let ins_props = CharProps { ins: Some(ctx.ins), ..props };
-                if let Some(tok) = tb.get(j)
-                    && let Tok::Text(text, _, _) = tok
+                if let Some(tok @ Tok::Text(text, _, _)) = tb.get(j)
                     && let Some(split) = text_trail_ws_split(tok)
                 {
-                    let at = p.len();
-                    let _ = p.insert_text(at, &text[..split], &ins_props);
-                    emit_kept_text_slice(&mut p, tok, split, &mut b_props, plain_revised.then_some(&fallback));
+                    emit_text_slice(&mut p, tok, 0..split, &mut b_props, None, (Some(ctx.ins), None));
+                    emit_text_slice(&mut p, tok, split..text.len(), &mut b_props, plain_revised.then_some(&fallback), (None, None));
+                } else if let Some(tok @ Tok::Text(text, _, spans)) = tb.get(j)
+                    && !spans.is_empty()
+                {
+                    emit_text_slice(&mut p, tok, 0..text.len(), &mut b_props, None, (Some(ctx.ins), None));
                 } else {
+                    let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
+                    let ins_props = CharProps { ins: Some(ctx.ins), ..props };
                     put(&mut p, tb.get(j), &ins_props);
                 }
                 j += 1;
