@@ -201,6 +201,10 @@ impl Recorder<'_> {
                 self.rid = Some(rev);
             }
             if let Some(Replacement(want)) = self.change_values(b.para.formatting(), a.para.formatting(), &b.para_change, &a.para_change) {
+                // Rejecting restores the numbering provenance of the old side the change records:
+                // the earlier change's when it is kept, otherwise the style's before this command.
+                let kept = matches!((&want, &b.para_change), (Some(w), Some(p)) if w.rev == p.rev);
+                a.old_numbering_from_base = if kept { b.old_numbering_from_base } else { b.numbering_from_base };
                 a.para_change = want;
             }
             if let Some(Replacement(want)) = self.change_values(b.chr.formatting(), a.chr.formatting(), &b.chr_change, &a.chr_change) {

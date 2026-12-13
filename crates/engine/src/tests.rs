@@ -5292,6 +5292,35 @@ fn non_property_style_changes_are_not_recorded_as_formatting() {
     assert!(st.para_change.is_none() && st.chr_change.is_none());
 }
 
+/// #5841 review: a tracked style paragraph change records the numbering provenance the style had
+/// before it, so rejecting restores it rather than a stale flag.
+#[test]
+fn tracked_style_change_records_old_numbering_provenance() {
+    use wordcraft_doc::props::NumRef;
+    let mut s = s();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    {
+        let st = std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("Heading1").unwrap();
+        st.para.numbering = Some(NumRef { num: 7, level: 0 });
+        st.numbering_from_base = false;
+        st.old_numbering_from_base = true;
+    }
+    let before = s.doc.clone();
+    {
+        let st = std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("Heading1").unwrap();
+        st.para.numbering = Some(NumRef { num: 9, level: 0 });
+        st.numbering_from_base = true;
+    }
+    crate::cmd::fmt_revisions::record(&mut s, "styles.modify", &before);
+    let st = s.doc.styles.get("Heading1").unwrap();
+    assert!(st.para_change.is_some(), "the change is recorded");
+    assert!(!st.old_numbering_from_base, "the old side is the style's explicit list");
+    let mut st = st.clone();
+    crate::cmd::fmt_revisions::resolve_style(&mut st, false);
+    assert!(!st.numbering_from_base, "rejecting restores the explicit list");
+    assert_eq!(st.para.numbering, Some(NumRef { num: 7, level: 0 }));
+}
+
 /// #2697: saving a tracked style change to .docx and reopening keeps the change, the old
 /// paragraph/run properties and the revision author.
 #[test]
