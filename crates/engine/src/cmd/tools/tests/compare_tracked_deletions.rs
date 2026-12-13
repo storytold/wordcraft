@@ -3906,3 +3906,155 @@ fn combine_many_alternating_deleted_segments_in_single_word_preserves_marks_and_
     assert_eq!(reject_all_text(&combined.doc, StoryRef::Body), "before");
 }
 
+fn make_expired_para_block(rev: u32, text: &str) -> Arc<Block> {
+    let mut p = Paragraph::with_text(text, CharProps { del: Some(rev), ..Default::default() });
+    p.mark.del = Some(rev);
+    para_block(p)
+}
+
+fn make_single_cell_table_blocks(blocks: Vec<Arc<Block>>) -> Arc<Block> {
+    let mut cell = wordcraft_doc::table::Cell::empty();
+    cell.blocks = blocks;
+    Arc::new(Block::Table(wordcraft_doc::table::Table {
+        grid: vec![200.0],
+        rows: vec![wordcraft_doc::table::Row { cells: vec![cell], ..Default::default() }],
+        ..Default::default()
+    }))
+}
+
+fn run_compare_json_docs(orig: &Document, rev: &Document, tag: &str) -> (Session, Value) {
+    let path = std::env::temp_dir().join(format!("wc-term-tbl-{tag}-{}.wcraft.json", std::process::id()));
+    crate::io::save_path(&path, rev).unwrap();
+    let mut s = Session::new(orig.clone());
+    let res = s.run("review.compare", &json!({"path": path.to_string_lossy(), "author": "Compare Study", "showIn": "new"})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    (s, res)
+}
+
+#[test]
+fn compare_terminal_table_deleted_paragraph_preserves_counts_and_two_table_separator() {
+    let single_cell_table = |label: &str| make_single_cell_table_blocks(vec![para_block(Paragraph::with_text(label, CharProps::default()))]);
+
+    // 1. Expired / table / Expired vs normalized table / empty in BOTH directions:
+    //    removing the terminal paragraph emits a replacement immediately so the leading Expired
+    //    still sees total_paras > 1 and is also removed (0 changes in both directions).
+    let mut with_dels = Document::new();
+    with_dels.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior", "2026-10-15T09:30:00Z"));
+    with_dels.body = vec![make_expired_para_block(0, "Expired"), single_cell_table("T"), make_expired_para_block(0, "Expired")];
+
+    let mut normalized = Document::new();
+    normalized.body = vec![single_cell_table("T"), para_block(Paragraph::new())];
+
+    let (fwd, res_fwd) = run_compare_json_docs(&with_dels, &normalized, "fwd");
+    assert_eq!(res_fwd["changes"], 0, "Expired / table / Expired as original must match table / empty: {res_fwd}");
+    assert_eq!(fwd.doc.body.len(), 2);
+    assert!(fwd.doc.body[0].as_table().is_some());
+    assert!(fwd.doc.body[1].as_para().is_some_and(Paragraph::is_empty));
+
+    let (rev_dir, res_rev) = run_compare_json_docs(&normalized, &with_dels, "rev");
+    assert_eq!(res_rev["changes"], 0, "Expired / table / Expired as revised must match table / empty: {res_rev}");
+    assert_eq!(rev_dir.doc.body.len(), 2);
+    assert!(rev_dir.doc.body[0].as_table().is_some());
+    assert!(rev_dir.doc.body[1].as_para().is_some_and(Paragraph::is_empty));
+
+    // 2. Two-table separator rule stays intact alongside a terminal table:
+    //    Expired / table1 / Expired_sep / table2 / Expired -> table1 / empty_sep / table2 / empty.
+    let mut two_tbl_dels = Document::new();
+    two_tbl_dels.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior", "2026-10-15T09:30:00Z"));
+    two_tbl_dels.body = vec![
+        make_expired_para_block(0, "Lead"),
+        single_cell_table("T1"),
+        make_expired_para_block(0, "Sep"),
+        single_cell_table("T2"),
+        make_expired_para_block(0, "Tail"),
+    ];
+    let mut two_tbl_norm = Document::new();
+    two_tbl_norm.body = vec![single_cell_table("T1"), para_block(Paragraph::new()), single_cell_table("T2"), para_block(Paragraph::new())];
+
+    let (two_fwd, res_two_fwd) = run_compare_json_docs(&two_tbl_dels, &two_tbl_norm, "two-fwd");
+    assert_eq!(res_two_fwd["changes"], 0, "two-table separator + terminal table (fwd): {res_two_fwd}");
+    assert_eq!(two_fwd.doc.body.len(), 4);
+    assert!(two_fwd.doc.body[0].as_table().is_some());
+    assert!(two_fwd.doc.body[1].as_para().is_some_and(Paragraph::is_empty));
+    assert!(two_fwd.doc.body[2].as_table().is_some());
+    assert!(two_fwd.doc.body[3].as_para().is_some_and(Paragraph::is_empty));
+
+    let (_, res_two_rev) = run_compare_json_docs(&two_tbl_norm, &two_tbl_dels, "two-rev");
+    assert_eq!(res_two_rev["changes"], 0, "two-table separator + terminal table (rev): {res_two_rev}");
+}
+
+#[test]
+fn compare_terminal_table_deleted_paragraph_preserves_parts_and_nested_cell_invariant() {
+    let single_cell_table = |label: &str| make_single_cell_table_blocks(vec![para_block(Paragraph::with_text(label, CharProps::default()))]);
+
+    // 1. Independent header and footer parts (`ensure_nonempty` does not append after a trailing
+    //    table in nonempty parts): Keep / table / Expired must still end with a plain paragraph.
+    let mut with_parts = Document::from_text("Body");
+    with_parts.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior", "2026-10-15T09:30:00Z"));
+    let hdr_id = with_parts.add_part(
+        wordcraft_doc::PartKind::Header,
+        vec![para_block(Paragraph::with_text("Keep", CharProps::default())), single_cell_table("H"), make_expired_para_block(0, "Expired")],
+    );
+    let ftr_id = with_parts.add_part(
+        wordcraft_doc::PartKind::Footer,
+        vec![make_expired_para_block(0, "Expired"), single_cell_table("F"), make_expired_para_block(0, "Expired")],
+    );
+    with_parts.last_section.headers.default = Some(hdr_id);
+    with_parts.last_section.footers.default = Some(ftr_id);
+    let plain_body = Document::from_text("Body");
+
+    let (parts_out, res_parts) = run_compare_json_docs(&with_parts, &plain_body, "parts");
+    assert_eq!(res_parts["changes"], 0, "parts-only deletions should not report body changes: {res_parts}");
+    let hdr_blocks = &parts_out.doc.parts.get(&hdr_id).expect("header survives").blocks;
+    assert_eq!(hdr_blocks.len(), 3, "header Keep / table / Expired must keep trailing replacement paragraph");
+    assert_eq!(hdr_blocks[0].as_para().unwrap().plain_text(), "Keep");
+    assert!(hdr_blocks[1].as_table().is_some());
+    assert!(hdr_blocks[2].as_para().is_some_and(Paragraph::is_empty));
+
+    let ftr_blocks = &parts_out.doc.parts.get(&ftr_id).expect("footer survives").blocks;
+    assert_eq!(ftr_blocks.len(), 2, "footer Expired / table / Expired must normalize to table / empty");
+    assert!(ftr_blocks[0].as_table().is_some());
+    assert!(ftr_blocks[1].as_para().is_some_and(Paragraph::is_empty));
+
+    // 2. Nested table cells (depth 2, beyond `ensure_nonempty`'s depth-1 body repair):
+    //    both `Keep / inner / Expired` and `Expired / inner / Expired` inside a nested cell must
+    //    preserve the trailing paragraph and leading deletion decision in both directions.
+    let nested_doc = |with_del_rev: bool, blocks: Vec<Arc<Block>>| {
+        let mut d = Document::new();
+        if with_del_rev {
+            d.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior", "2026-10-15T09:30:00Z"));
+        }
+        let mid_tbl = make_single_cell_table_blocks(blocks);
+        let outer_tbl = make_single_cell_table_blocks(vec![mid_tbl, para_block(Paragraph::new())]);
+        d.body = vec![outer_tbl, para_block(Paragraph::new())];
+        d
+    };
+
+    let nested_keep_dels = nested_doc(
+        true,
+        vec![para_block(Paragraph::with_text("Keep", CharProps::default())), single_cell_table("Leaf"), make_expired_para_block(0, "Expired")],
+    );
+    let nested_keep_norm = nested_doc(
+        false,
+        vec![para_block(Paragraph::with_text("Keep", CharProps::default())), single_cell_table("Leaf"), para_block(Paragraph::new())],
+    );
+    let (nk_fwd, res_nk_fwd) = run_compare_json_docs(&nested_keep_dels, &nested_keep_norm, "nested-keep-fwd");
+    assert_eq!(res_nk_fwd["changes"], 0, "nested cell Keep / table / Expired (fwd): {res_nk_fwd}");
+    let nk_blocks = &nk_fwd.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks[0].as_table().unwrap().rows[0].cells[0].blocks;
+    assert_eq!(nk_blocks.len(), 3);
+    assert!(nk_blocks[2].as_para().is_some_and(Paragraph::is_empty));
+    let (_, res_nk_rev) = run_compare_json_docs(&nested_keep_norm, &nested_keep_dels, "nested-keep-rev");
+    assert_eq!(res_nk_rev["changes"], 0, "nested cell Keep / table / Expired (rev): {res_nk_rev}");
+
+    let nested_both_dels =
+        nested_doc(true, vec![make_expired_para_block(0, "Expired"), single_cell_table("Leaf"), make_expired_para_block(0, "Expired")]);
+    let nested_both_norm = nested_doc(false, vec![single_cell_table("Leaf"), para_block(Paragraph::new())]);
+    let (nb_fwd, res_nb_fwd) = run_compare_json_docs(&nested_both_dels, &nested_both_norm, "nested-both-fwd");
+    assert_eq!(res_nb_fwd["changes"], 0, "nested cell Expired / table / Expired (fwd): {res_nb_fwd}");
+    let nb_blocks = &nb_fwd.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks[0].as_table().unwrap().rows[0].cells[0].blocks;
+    assert_eq!(nb_blocks.len(), 2);
+    assert!(nb_blocks[0].as_table().is_some());
+    assert!(nb_blocks[1].as_para().is_some_and(Paragraph::is_empty));
+    let (_, res_nb_rev) = run_compare_json_docs(&nested_both_norm, &nested_both_dels, "nested-both-rev");
+    assert_eq!(res_nb_rev["changes"], 0, "nested cell Expired / table / Expired (rev): {res_nb_rev}");
+}

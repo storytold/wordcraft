@@ -459,6 +459,18 @@ fn resolve_container_mark_deletions(blocks: &mut wordcraft_doc::Blocks, mut last
             if p.is_empty() && p.section.is_none() && !(prev_is_table && next_is_table) && total_paras > 1 {
                 run.pop();
                 total_paras -= 1;
+                // Mirror `Document::remove_block`: if removing this paragraph leaves a table at
+                // the end of the container, emit a plain replacement paragraph immediately so both
+                // the container-end invariant (including parts and nested cells) and the running
+                // paragraph count for earlier blocks stay exact.
+                if out_rev.is_empty() && prev_is_table {
+                    out_rev.push(para_block(Paragraph::new()));
+                    total_paras += 1;
+                } else if out_rev.first().is_some_and(|b| b.as_table().is_some()) {
+                    out_rev.insert(0, para_block(Paragraph::new()));
+                    next_sect_idx = next_sect_idx.map(|idx| idx + 1);
+                    total_paras += 1;
+                }
                 continue;
             }
             if let Some(blk) = run.last_mut()
