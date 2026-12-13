@@ -718,14 +718,15 @@ fn is_alternate_content(id: &ElemId) -> bool {
     id.ns == Some(NS_MC.as_bytes()) && id.local == "AlternateContent"
 }
 
-/// Result of incrementally comparing an attribute value against `NS_MC`.
+/// Result of incrementally comparing an attribute value slice against a target namespace URI.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum McMatch {
-    /// Bytes matched `NS_MC` so far; continue checking remaining input.
+    /// Slice completed without proving `Foreign` or hitting an early `Uncertain` exit (may hold an
+    /// active wildcard and/or buffered trailing literal segment for `UriMatchState::finish`).
     Continue,
-    /// Normalized bytes provably diverged from `NS_MC` (or exceeded its length).
+    /// Normalized prefix or a provably-literal segment around a wildcard diverged from the target.
     Foreign,
-    /// Expansion encountered an undeclared/unmodelled entity, nested `&` char ref, depth/work cap, or syntax error.
+    /// Early exit: real byte budget exhausted with unread input, malformed syntax/UTF-8, or segment-buffer overflow.
     Uncertain,
 }
 
@@ -855,16 +856,18 @@ impl UriMatchState {
 
 /// Incrementally match a raw XML 1.0 attribute value fragment against `target`, expanding
 /// predefined XML entities, numeric character references, and declared internal general entities
-/// (from `decls`) within fixed recursion and real byte-work bounds. When an unavailable or
-/// depth-capped general entity reference is encountered, scanning continues in bounded wildcard
-/// mode so provably incompatible literal middle or trailing segments still rule out `target`.
+/// (from `decls`) within fixed recursion and real byte-work bounds. When an unavailable,
+/// depth-capped, or generated nested reference (`&#38;` / `&#x26;` inside an entity replacement)
+/// is encountered, scanning continues in bounded wildcard mode so provably incompatible literal
+/// segments still rule out `target` immediately; when the slice finishes with `McMatch::Continue`,
+/// `UriMatchState::finish` decides the final exact-length or trailing-suffix check.
 fn match_uri_slice(raw: &[u8], target: &[u8], decls: &BTreeMap<String, String>, depth: usize, state: &mut UriMatchState) -> McMatch {
     observation_contract! {
         rules: "COMMENTEX-LINK";
         collections: "type.BTreeMap*1";
         scope: "one namespace-declaration attribute value and the internal general entity declarations of a single part";
-        loss: "undeclared or unmodelled entity reference; entity nesting depth (>8) or real byte budget (>512 bytes across expansion); malformed reference or UTF-8";
-        fallback: "check bounded provably-literal segments around unavailable or depth-capped references and return Foreign when incompatible with target; otherwise return Uncertain so the caller conservatively treats the binding as potentially matching target";
+        loss: "undeclared or unmodelled entity reference (including generated references from nested character-reference ampersands); entity nesting depth (>8) or real byte budget (>512 bytes across expansion); malformed reference or UTF-8";
+        fallback: "enter bounded wildcard mode on unavailable, depth-capped, or generated nested references and return Foreign immediately when exact prefix bytes or any buffered provably-literal segment cannot occur in the remaining target; return Uncertain immediately only on early exits (512-byte budget exhaustion with unread input, malformed syntax/UTF-8, or segment-buffer overflow); otherwise return Continue with updated state and defer the final exact-length or trailing-suffix decision to UriMatchState::finish in binding_could_be_uri";
         package_loss: "independent";
     }
 
@@ -1012,8 +1015,8 @@ fn binding_could_be_uri(raw: &[u8], target: &[u8], decls: &BTreeMap<String, Stri
         rules: "COMMENTEX-LINK";
         collections: "type.BTreeMap*1";
         scope: "one namespace-declaration attribute value and the internal general entity declarations of a single part";
-        loss: "undeclared or unmodelled entity reference; entity nesting depth (>8) or real byte budget (>512 bytes across expansion); malformed reference or UTF-8";
-        fallback: "return true (conservatively potentially matching target) on uncertainty; return false only when normalized prefix or bounded provably-literal segments around unavailable references provably diverge from target or finish shorter than target";
+        loss: "undeclared or unmodelled entity reference (including generated references from nested character-reference ampersands); entity nesting depth (>8) or real byte budget (>512 bytes across expansion); malformed reference or UTF-8";
+        fallback: "return true (conservatively potentially matching target) on Uncertain early exits or when UriMatchState::finish accepts the final length/suffix; return false only when match_uri_slice returns Foreign or UriMatchState::finish rejects an incomplete exact prefix or incompatible trailing literal segment";
         package_loss: "independent";
     }
 
@@ -7792,5 +7795,14 @@ mod tests {
             assert_eq!(state.work, 512, "R6-3 ({label}) work must be 512");
             assert_eq!(state.matched, 1, "R6-3 ({label}) matched must be 1");
         }
+
+        // R6-5: verify deferred decision contract — `H&a;2` and `H&a;6` both return `Continue`
+        // from `match_uri_slice` (since both occur in `"2006"`), and only `finish` distinguishes them.
+        let mut state_2 = UriMatchState::new();
+        assert!(match_uri_slice(format!("{mc_head}&a;2").as_bytes(), NS_MC.as_bytes(), &empty, 0, &mut state_2) == McMatch::Continue);
+        assert!(state_2.wildcard && !state_2.finish(NS_MC.as_bytes()));
+        let mut state_6 = UriMatchState::new();
+        assert!(match_uri_slice(format!("{mc_head}&a;6").as_bytes(), NS_MC.as_bytes(), &empty, 0, &mut state_6) == McMatch::Continue);
+        assert!(state_6.wildcard && state_6.finish(NS_MC.as_bytes()));
     }
 }
