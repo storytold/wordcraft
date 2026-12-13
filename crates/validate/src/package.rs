@@ -2455,60 +2455,75 @@ fn is_media_token(s: &str) -> bool {
     !s.is_empty() && s.as_bytes().iter().all(|&b| is_media_token_byte(b))
 }
 
-/// Validate one or more `; name=value` parameter segments starting at the leading `;`.
-fn valid_media_params(mut rest: &str) -> bool {
-    while !rest.is_empty() {
-        let tail = skip_ascii_ws_str(rest);
-        let Some(tail) = tail.strip_prefix(';') else {
-            return false;
-        };
-        let tail = skip_ascii_ws_str(tail);
-        let name_len = tail.as_bytes().iter().take_while(|&&b| is_media_token_byte(b)).count();
-        if name_len == 0 {
-            return false;
-        }
-        let Some(val_start) = tail[name_len..].strip_prefix('=') else {
-            return false;
-        };
-        let Some(after_val) = consume_param_value(val_start) else {
-            return false;
-        };
-        rest = after_val;
+/// Validate one or more `; name=value` parameter segments starting at the leading `;`,
+/// against the parameter grammar of ECMA-376 Part 2 `ST_ContentType`:
+/// `((\s+)*;(\s+)* name = (token | quoted-string))*`, where a quoted string is a
+/// double quote, then any sequence of ordinary quoted characters, whitespace, and
+/// backslash escapes, then a closing double quote.
+///
+/// Inside a quoted string a backslash is ambiguous in the schema grammar: it is
+/// itself an ordinary quoted character (Basic Latin other than Cc, `"` and newline)
+/// and also the start of a `\` + Basic Latin escape, so `"\é"` and `"abc\"` are
+/// valid alongside `"a\"b"`. Validity is therefore existential. A single
+/// right-to-left pass computes, for every character position, whether the suffix
+/// there is a valid sequence of further segments (`segments`) and whether quoted
+/// content starting there can still close with a valid suffix after the closing
+/// quote (`quoted`), which keeps the check linear with no backtracking blow-up.
+fn valid_media_params(params: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "one [Content_Types].xml ContentType parameter suffix";
+        loss: "malformed parameter grammar";
+        fallback: "reject the declaration; valid sibling declarations remain observable";
+        package_loss: "independent";
     }
-    true
-}
 
-fn skip_ascii_ws_str(s: &str) -> &str {
-    s.trim_start_matches(|c: char| c.is_ascii_whitespace())
-}
-
-/// Consume a parameter value (either an HTTP token or a double-quoted string whose
-/// characters follow the ECMA-376 Part 2 `ST_ContentType` quoted-string repertoire:
-/// Basic Latin and Latin-1 Supplement characters other than Cc controls and the
-/// quote itself, whitespace, and backslash escapes of any Basic Latin character).
-fn consume_param_value(rest: &str) -> Option<&str> {
-    if let Some(mut inner) = rest.strip_prefix('"') {
-        loop {
-            let c = inner.chars().next()?;
-            let after = &inner[c.len_utf8()..];
-            match c {
-                '"' => return Some(after),
-                '\\' => {
-                    let escaped = after.chars().next()?;
-                    if !escaped.is_ascii() {
-                        return None;
+    let chars: Vec<char> = params.chars().collect();
+    let n = chars.len();
+    let token_char = |c: char| c.is_ascii() && is_media_token_byte(c as u8);
+    let skip_ws = |mut i: usize| {
+        while i < n && chars[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let mut segments = vec![false; n + 1];
+    let mut quoted = vec![false; n + 1];
+    segments[n] = true;
+    for i in (0..n).rev() {
+        let j = skip_ws(i);
+        if j < n && chars[j] == ';' {
+            let k = skip_ws(j + 1);
+            let mut m = k;
+            while m < n && token_char(chars[m]) {
+                m += 1;
+            }
+            if m > k && m < n && chars[m] == '=' {
+                let v = m + 1;
+                segments[i] = if v < n && chars[v] == '"' {
+                    quoted[v + 1]
+                } else {
+                    let mut t = v;
+                    while t < n && token_char(chars[t]) {
+                        t += 1;
                     }
-                    inner = &after[escaped.len_utf8()..];
-                }
-                ' ' | '\t' | '\n' | '\r' => inner = after,
-                _ if valid_quoted_char(c) => inner = after,
-                _ => return None,
+                    t > v && segments[t]
+                };
             }
         }
-    } else {
-        let len = rest.as_bytes().iter().take_while(|&&b| is_media_token_byte(b)).count();
-        (len > 0).then(|| &rest[len..])
+        let c = chars[i];
+        quoted[i] = if c == '"' {
+            segments[i + 1]
+        } else if c == '\\' {
+            quoted[i + 1] || (i + 1 < n && chars[i + 1].is_ascii() && quoted[i + 2])
+        } else if matches!(c, ' ' | '\t' | '\n' | '\r') || valid_quoted_char(c) {
+            quoted[i + 1]
+        } else {
+            false
+        };
     }
+    segments[0]
 }
 
 /// Whether `c` may appear unescaped inside an `ST_ContentType` quoted parameter value:
@@ -2722,5 +2737,34 @@ mod tests {
         assert_eq!(ct.of("word/data.euro"), None);
         assert_eq!(ct.of("word/data.nel"), None);
         assert_eq!(ct.of("word/data.tok"), None);
+    }
+    /// #8182 Astra delta on c6e011ffd: inside an `ST_ContentType` quoted string a
+    /// backslash is both an ordinary quoted character and an escape starter, so
+    /// validity is existential — `note="\é"` (ordinary backslash) and `note="abc\"`
+    /// (backslash before the closing quote) are schema-valid, as is the escape parse
+    /// `note="a\"b"` followed by further parameters. Unterminated strings, including
+    /// a trailing backslash with no closing quote, still invalidate the entry.
+    #[test]
+    fn content_types_quoted_param_backslash_is_existential() {
+        let manifest = r#"<?xml version="1.0"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="bs1" ContentType='text/plain; note="\é"'/>
+  <Default Extension="bs2" ContentType='text/plain; note="abc\"'/>
+  <Default Extension="bs3" ContentType='text/plain; note="a\"b"; x=1'/>
+  <Default Extension="bs4" ContentType='text/plain; note="abc'/>
+  <Default Extension="bs5" ContentType='text/plain; note="a\'/>
+</Types>"#;
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(1024, 32);
+        assert!(!parse_content_types(manifest, &mut ct, 64, &mut guard));
+        assert!(!ct.incomplete);
+
+        assert_eq!(ct.of("word/data.bs1"), Some(r#"text/plain; note="\é""#));
+        assert_eq!(ct.of("word/data.bs2"), Some(r#"text/plain; note="abc\""#));
+        assert_eq!(ct.of("word/data.bs3"), Some(r#"text/plain; note="a\"b"; x=1"#));
+
+        // Unterminated quoted strings confer no type.
+        assert_eq!(ct.of("word/data.bs4"), None);
+        assert_eq!(ct.of("word/data.bs5"), None);
     }
 }
