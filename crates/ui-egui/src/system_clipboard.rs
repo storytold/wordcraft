@@ -310,6 +310,11 @@ fn share_selection_at(app: &mut WordApp, ctx: &egui::Context, now: f64) {
         last.rev = current.rev;
         last.range = current.range.clone();
         last.column = current.column.clone();
+        // The recorded text follows the revision and range, so a later focused pass compares
+        // against what this record now selects, not the text of the older revision.
+        if last.text.is_some() {
+            last.text = Some(app.session.selected_clipboard_text());
+        }
     }
     if let Some(last) = app.shared_selection.as_mut().filter(|s| s.same(&current)) {
         if last.failures == 0 {
