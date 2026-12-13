@@ -2108,6 +2108,15 @@ fn map_byte_offsets(a: &str, b: &str, opts: &CompareOptions) -> Vec<usize> {
         if let (Some(a_lead), Some(b_lead)) = (a.get(..lead_a), b.get(..lead_b)) {
             map_ws_span(&mut out[..lead_a], a_lead, b_lead, 0, lead_b);
         }
+        // Trailing whitespace that `whiteSpace: false` drops from the key maps character by
+        // character onto the other side's trailing whitespace instead of clamping to `b.len()`.
+        let trail_a = a.trim_end().len();
+        let trail_b = b.trim_end().len();
+        if trail_a >= lead_a
+            && let (Some(a_trail), Some(b_trail)) = (a.get(trail_a..), b.get(trail_b..))
+        {
+            map_ws_span(&mut out[trail_a..a.len()], a_trail, b_trail, trail_b, b.len());
+        }
         // A run of interior white space that the key collapsed to one space maps character by
         // character into the other side's run, not onto the following letter.
         for (idx, ch) in key_a.chars().enumerate() {
@@ -2344,6 +2353,24 @@ mod tests {
         assert_eq!(m[3], 2, "first retained character still maps to the first retained character");
         // Text without leading white space keeps the normalized mapping at offset zero.
         assert_eq!(map_byte_offsets("foo", "  foo", &opts)[0], 2);
+    }
+
+    #[test]
+    fn dropped_trailing_whitespace_maps_onto_the_other_sides_whitespace() {
+        let opts = CompareOptions { case: false, white_space: false, formatting: true, characters: false };
+        // Trailing whitespace dropped by `whiteSpace: false` maps character by character onto the
+        // other side's trailing whitespace instead of clamping to `b.len()`.
+        let m = map_byte_offsets("FOO\t ", "foo\t ", &opts);
+        assert_eq!(m[3], 3, "trailing tab maps to original tab");
+        assert_eq!(m[4], 4, "trailing space maps to original space");
+        assert_eq!(m[5], 5, "end sentinel remains at b.len()");
+
+        // Extra trailing whitespace clamps to `b.len()`, while multi-byte trailing whitespace maps
+        // character by character.
+        let m = map_byte_offsets("FOO\u{2003}\u{2003}", "foo\u{2003}", &opts);
+        assert_eq!(m[3], 3);
+        assert_eq!(m[6], 6);
+        assert_eq!(m[9], 6);
     }
 
     #[test]

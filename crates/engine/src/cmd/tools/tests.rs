@@ -3619,6 +3619,42 @@ fn compare_preserves_leading_whitespace_formatting_when_whitespace_ignored() {
     assert_eq!(tab_run.1.fmt_change, None, "leading tab has no spurious fmt_change");
 }
 
+/// #5861: Trailing whitespace keeps its original formatting on Reject when `whiteSpace: false`.
+#[test]
+fn compare_preserves_trailing_whitespace_formatting_when_whitespace_ignored() {
+    let mut orig = Document::from_text("foo\t old");
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        p.runs = vec![
+            wordcraft_doc::Run { len: 4, props: CharProps { bold: Some(true), ..Default::default() } },
+            wordcraft_doc::Run { len: 1, props: CharProps { italic: Some(true), ..Default::default() } },
+            wordcraft_doc::Run { len: 3, props: CharProps::default() },
+        ];
+    }
+    let mut rev = Document::from_text("FOO\t new");
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        p.runs = vec![
+            wordcraft_doc::Run { len: 3, props: CharProps { bold: Some(true), ..Default::default() } },
+            wordcraft_doc::Run {
+                len: 1,
+                props: CharProps { bold: Some(true), underline: Some(wordcraft_doc::props::Underline::Single), ..Default::default() },
+            },
+            wordcraft_doc::Run { len: 1, props: CharProps { italic: Some(true), ..Default::default() } },
+            wordcraft_doc::Run { len: 3, props: CharProps::default() },
+        ];
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-trail-ws-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "caseChanges": false, "whiteSpace": false})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let p = s.doc.body[0].as_para().unwrap();
+    let tab_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains('\t')).unwrap();
+    assert_eq!(tab_run.1.bold, Some(true), "rejected trailing tab restores original bold");
+    assert_eq!(tab_run.1.italic, None, "rejected trailing tab is not italic");
+    assert_eq!(tab_run.1.underline, None, "rejected trailing tab drops revised underline");
+}
+
 /// Verifies that paired CJK paragraphs diff by character by default when within MAX_CHAR_DIFF.
 #[test]
 fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
