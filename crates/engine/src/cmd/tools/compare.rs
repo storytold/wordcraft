@@ -2360,15 +2360,36 @@ fn para_has_cjk(p: &Paragraph) -> bool {
     if p.objects.is_empty() { p.text.chars().any(wordcraft_fonts::is_cjk) } else { p.plain_text().chars().any(wordcraft_fonts::is_cjk) }
 }
 
+/// Appends `slice` as a text run at the end of `p`. Like [`Paragraph::insert_text`], U+FFFC is
+/// dropped, so only an inline object's own position carries an object marker.
 fn push_text_run(p: &mut Paragraph, slice: &str, props: CharProps) {
-    if slice.is_empty() {
+    let clean: std::borrow::Cow<'_, str> =
+        if slice.contains(OBJ) { slice.chars().filter(|c| *c != OBJ).collect::<String>().into() } else { slice.into() };
+    if clean.is_empty() {
         return;
     }
-    p.text.push_str(slice);
+    p.text.push_str(&clean);
     match p.runs.last_mut() {
-        Some(last) if last.props == props => last.len += slice.len(),
-        _ => p.runs.push(wordcraft_doc::para::Run { len: slice.len(), props }),
+        Some(last) if last.props == props => last.len += clean.len(),
+        _ => p.runs.push(wordcraft_doc::para::Run { len: clean.len(), props }),
     }
+}
+
+/// Returns `true` if the raw run lengths exactly tile `text` and every cumulative boundary is a
+/// UTF-8 character boundary. A token's text can differ from its source range (it is expanded),
+/// and then the source run lengths do not describe it, so the caller must emit it whole.
+fn runs_tile_text(text: &str, runs: &[(usize, &CharProps)]) -> bool {
+    let mut off = 0usize;
+    for &(len, _) in runs {
+        off = match off.checked_add(len) {
+            Some(o) => o,
+            None => return false,
+        };
+        if !text.is_char_boundary(off) {
+            return false;
+        }
+    }
+    off == text.len()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2519,7 +2540,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 if let (Some(Tok::Text(text_a, range_a)), Some(Tok::Text(text_b, range_b))) = (ta.get(i), tb.get(j)) {
                     let runs_a = a_props.runs_in(range_a);
                     let runs_b = b_props.runs_in(range_b);
-                    if runs_a.len() > 1 || runs_b.len() > 1 {
+                    if (runs_a.len() > 1 || runs_b.len() > 1) && runs_tile_text(text_a, &runs_a) && runs_tile_text(text_b, &runs_b) {
                         emit_matched_multi_run_token(doc, &mut p, text_a, text_b, &runs_a, &runs_b, &fallback, &fallback_b, ctx);
                         i += 1;
                         j += 1;
@@ -2540,7 +2561,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             Op::Del => {
                 if let Some(Tok::Text(text_a, range_a)) = ta.get(i) {
                     let runs_a = a_props.runs_in(range_a);
-                    if runs_a.len() > 1 {
+                    if runs_a.len() > 1 && runs_tile_text(text_a, &runs_a) {
                         emit_deleted_runs(&mut p, text_a, &runs_a, ctx.del);
                         i += 1;
                         continue;
