@@ -3611,3 +3611,117 @@ fn compare_ruby_kept_ws_preserves_mid_token_run_and_field_transitions() {
         verify_ws_triplet(tag, orig, rev, expected, after_italic, 1, leading_space);
     }
 }
+
+/// #8137: emitting N alternating-style coalesced whitespace spans before a matched Ruby guide must
+/// append runs in O(N) total work rather than rescanning the growing run list via `insert_text`
+/// (`insert_run` + `normalize`, which would be O(N^2) in run visits).
+#[test]
+fn compare_ruby_coalesced_ws_alternating_styles_emit_is_linear() {
+    let plain = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..CharProps::default() };
+    let italic = CharProps { italic: Some(true), ..CharProps::default() };
+    let ruby = ruby_with_text(" A", "read", false);
+
+    // Build `"new "` + N alternating bold/italic ASCII spaces + Ruby(" A") in O(N).
+    let build_ins_keep_rev = |n: usize| {
+        let mut p = Paragraph::new();
+        p.text.push_str("new ");
+        p.runs.push(wordcraft_doc::para::Run { len: 4, props: plain.clone() });
+        for k in 0..n {
+            p.text.push(' ');
+            p.runs.push(wordcraft_doc::para::Run { len: 1, props: if k % 2 == 0 { bold.clone() } else { italic.clone() } });
+        }
+        p.text.push(wordcraft_doc::para::OBJ);
+        p.objects.push(ruby.clone());
+        p.runs.push(wordcraft_doc::para::Run { len: wordcraft_doc::para::OBJ.len_utf8(), props: plain.clone() });
+        p
+    };
+
+    // Build `" "` + N alternating bold/italic ASCII spaces + Ruby(" A") + `" new"` in O(N).
+    let build_keepins_rev = |n: usize| {
+        let mut p = Paragraph::new();
+        p.text.push(' ');
+        p.runs.push(wordcraft_doc::para::Run { len: 1, props: plain.clone() });
+        for k in 0..n {
+            p.text.push(' ');
+            p.runs.push(wordcraft_doc::para::Run { len: 1, props: if k % 2 == 0 { bold.clone() } else { italic.clone() } });
+        }
+        p.text.push(wordcraft_doc::para::OBJ);
+        p.objects.push(ruby.clone());
+        p.text.push_str(" new");
+        p.runs.push(wordcraft_doc::para::Run { len: wordcraft_doc::para::OBJ.len_utf8() + 4, props: plain.clone() });
+        p
+    };
+
+    let measure = |tag: &str, orig_para: Paragraph, rev_para: Paragraph| -> (u64, Document) {
+        let mut orig = Document::new();
+        orig.body = vec![para_block(orig_para)];
+        let mut rev = Document::new();
+        rev.body = vec![para_block(rev_para)];
+        let rev_path = save_temp_json(tag, &rev);
+        let params = json!({"path": rev_path.to_string_lossy(), "whiteSpace": false, "level": "word"});
+        let mut s = Session::new(orig);
+        let steps = wordcraft_doc::work::count(|| {
+            s.run("review.compare", &params).unwrap();
+        });
+        let _ = std::fs::remove_file(&rev_path);
+        assert_all_revision_indices_valid(&s.doc);
+        (steps, s.doc)
+    };
+
+    // 1. InsKeepTrailWs path: "old" + Ruby(" A") vs "new " + N alternating bold/italic spaces + Ruby(" A").
+    let mut orig1 = Paragraph::with_text("old", plain.clone());
+    let at = orig1.len();
+    orig1.insert_object(at, ruby.clone(), &plain).unwrap();
+
+    let (small_steps, small_doc) = measure("ruby-ws-alt-inskeep-500", orig1.clone(), build_ins_keep_rev(500));
+    let (big_steps, big_doc) = measure("ruby-ws-alt-inskeep-4000", orig1, build_ins_keep_rev(4_000));
+    eprintln!(
+        "InsKeepTrailWs alternating spaces steps: N=500 -> {small_steps}, N=4000 -> {big_steps} ({:.2}x)",
+        big_steps as f64 / small_steps.max(1) as f64
+    );
+    assert!(small_steps > 0, "work counter must observe run emissions/scans");
+    assert!(
+        big_steps <= small_steps.saturating_mul(16).saturating_add(4_000),
+        "InsKeepTrailWs 8x alternating spaces must scale linearly, not quadratically: N=500 took {small_steps} steps, N=4000 took {big_steps} steps"
+    );
+
+    // Verify exact run count, normalization invariant, and per-space bold/italic styling.
+    for (n, doc) in [(500usize, &small_doc), (4_000usize, &big_doc)] {
+        let p = doc.body[0].as_para().unwrap();
+        assert_eq!(p.objects.len(), 1, "Ruby must stay matched");
+        assert_eq!(p.runs.len(), n + 4, "expected del(old) + ins(new) + plain(' ') + N alt spaces + plain(Ruby)");
+        let mut norm = p.clone();
+        norm.normalize();
+        assert_eq!(p.runs, norm.runs, "emitted runs must already be normalized");
+        assert_eq!(p.runs.iter().map(|r| r.len).sum::<usize>(), p.text.len(), "runs must cover text exactly");
+        let first_alt = p.text.find(' ').unwrap() + 1;
+        for k in [0usize, 1, n / 2, n - 2, n - 1] {
+            let props = p.props_of_char(first_alt + k);
+            assert_eq!(props.bold, (k % 2 == 0).then_some(true), "space {k} bold mismatch");
+            assert_eq!(props.italic, (k % 2 == 1).then_some(true), "space {k} italic mismatch");
+            assert!(props.ins.is_none() && props.del.is_none(), "space {k} must remain untracked");
+        }
+    }
+    assert_eq!(plain_text_after_review_cmd(&small_doc, "review.acceptAll"), format!("new {} A", " ".repeat(500)));
+
+    // 2. KeepIns path: Ruby(" A") + " old" vs " " + N alternating bold/italic spaces + Ruby(" A") + " new".
+    let mut orig2 = Paragraph::new();
+    orig2.insert_object(0, ruby.clone(), &plain).unwrap();
+    let at = orig2.len();
+    orig2.insert_text(at, " old", &plain).unwrap();
+
+    let (small_k, small_kdoc) = measure("ruby-ws-alt-keepins-500", orig2.clone(), build_keepins_rev(500));
+    let (big_k, big_kdoc) = measure("ruby-ws-alt-keepins-4000", orig2, build_keepins_rev(4_000));
+    eprintln!("KeepIns alternating spaces steps: N=500 -> {small_k}, N=4000 -> {big_k} ({:.2}x)", big_k as f64 / small_k.max(1) as f64);
+    assert!(small_k > 0, "KeepIns work counter must observe run emissions/scans");
+    assert!(
+        big_k <= small_k.saturating_mul(16).saturating_add(4_000),
+        "KeepIns 8x alternating spaces must scale linearly, not quadratically: N=500 took {small_k} steps, N=4000 took {big_k} steps"
+    );
+    let pk = big_kdoc.body[0].as_para().unwrap();
+    let mut norm_k = pk.clone();
+    norm_k.normalize();
+    assert_eq!(pk.runs, norm_k.runs, "KeepIns emitted runs must already be normalized");
+    assert_eq!(plain_text_after_review_cmd(&small_kdoc, "review.acceptAll"), format!(" {} A new", " ".repeat(500)));
+}

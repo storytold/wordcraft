@@ -3000,24 +3000,45 @@ fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
     }
 }
 
+/// Appends plain text `seg` (dropping any literal `OBJ` marker, matching [`Paragraph::insert_text`])
+/// directly onto `p.text`/`p.runs` by extending or pushing only the final run, maintaining
+/// `Paragraph`'s run normalization invariant in O(1) without rescanning existing runs.
+fn append_kept_text_run(p: &mut Paragraph, seg: &str, props: &CharProps) -> bool {
+    let clean: std::borrow::Cow<'_, str> = if seg.contains(OBJ) { seg.chars().filter(|c| *c != OBJ).collect::<String>().into() } else { seg.into() };
+    if clean.is_empty() {
+        return false;
+    }
+    wordcraft_doc::work::steps(1);
+    p.text.push_str(&clean);
+    match p.runs.last_mut() {
+        Some(r) if r.props == *props => r.len += clean.len(),
+        _ => p.runs.push(wordcraft_doc::para::Run { len: clean.len(), props: props.clone() }),
+    }
+    true
+}
+
 /// Emits `tok`'s text slice starting at byte offset `from` at the end of `p` with untracked
 /// formatting from `side` (or `plain_fallback` when the revised side is plain text). When `tok`
-/// carries coalesced source spans, each contributing span takes its own source run's properties.
+/// carries source spans, each contributing span takes its own source run's properties and appends
+/// directly onto `p.text`/`p.runs` in O(1) per segment without rescanning existing runs.
 fn emit_kept_text_slice(p: &mut Paragraph, tok: &Tok<'_>, from: usize, side: &mut SideProps<'_>, plain_fallback: Option<&CharProps>) {
     let Tok::Text(text, range, spans) = tok else { return };
     let Some(slice) = text.get(from..).filter(|s| !s.is_empty()) else { return };
     if let Some(fallback) = plain_fallback {
-        let at = p.len();
-        let _ = p.insert_text(at, slice, fallback);
+        if append_kept_text_run(p, slice, fallback) {
+            p.touch();
+        }
         return;
     }
     if spans.is_empty() {
         let c = side.run_props(range.start);
         let props = CharProps { ins: None, del: None, fmt_change: None, ..c.clone() };
-        let at = p.len();
-        let _ = p.insert_text(at, slice, &props);
+        if append_kept_text_run(p, slice, &props) {
+            p.touch();
+        }
         return;
     }
+    let mut appended = false;
     for sp in spans {
         let lo = sp.text.start.max(from);
         let hi = sp.text.end;
@@ -3026,9 +3047,11 @@ fn emit_kept_text_slice(p: &mut Paragraph, tok: &Tok<'_>, from: usize, side: &mu
         {
             let c = side.run_props(sp.src);
             let props = CharProps { ins: None, del: None, fmt_change: None, ..c.clone() };
-            let at = p.len();
-            let _ = p.insert_text(at, seg, &props);
+            appended |= append_kept_text_run(p, seg, &props);
         }
+    }
+    if appended {
+        p.touch();
     }
 }
 
