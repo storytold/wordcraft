@@ -200,9 +200,25 @@ impl Recorder<'_> {
             if let Some(rev) = prior_style_rid {
                 self.rid = Some(rev);
             }
-            if let Some(Replacement(want)) = self.change_values(b.para.formatting(), a.para.formatting(), &b.para_change, &a.para_change) {
+            // Numbering provenance (`numbering_from_base`) is part of the compared value: making an
+            // inherited list explicit with identical formatting is still a tracked change.
+            let (fb, fa) = (b.para.formatting(), a.para.formatting());
+            if fb == fa && b.numbering_from_base == a.numbering_from_base {
+                if let Some(Replacement(want)) = self.change_values(fb, fa, &b.para_change, &a.para_change) {
+                    a.para_change = want;
+                    a.para.fmt_change = None;
+                }
+            } else {
                 let own = b.para_change.as_ref().filter(|c| self.own(c.rev));
-                a.old_numbering_from_base = if own.is_some() { b.old_numbering_from_base } else { b.numbering_from_base };
+                let old_prov = if own.is_some() { b.old_numbering_from_base } else { b.numbering_from_base };
+                let old = own.map(|c| c.old.clone()).unwrap_or(fb);
+                let want = if old == fa && old_prov == a.numbering_from_base {
+                    None
+                } else {
+                    let rev = own.map(|c| c.rev).unwrap_or_else(|| self.rid());
+                    PropChange::boxed(rev, old)
+                };
+                a.old_numbering_from_base = old_prov;
                 a.para_change = want;
                 a.para.fmt_change = None;
             }

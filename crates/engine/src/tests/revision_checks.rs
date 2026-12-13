@@ -659,3 +659,45 @@ fn tracked_style_edit_preserves_old_numbering_from_base_and_individual_reject_re
     assert_eq!(child.para.align, None);
     assert_eq!(child.para.numbering, Some(NumRef { num: 99, level: 1 }));
 }
+
+/// Making an inherited list explicit with identical formatting changes only the style's numbering
+/// provenance; that is still a tracked change, and rejecting it restores the inheritance.
+#[test]
+fn tracked_style_numbering_provenance_change_with_same_formatting_is_reversible() {
+    let mut doc = Document::from_text("Item");
+    {
+        let styles = Arc::make_mut(&mut doc.styles);
+        styles.styles.push(Style {
+            id: "Base".into(),
+            name: "Base".into(),
+            kind: StyleKind::Paragraph,
+            para: ParaProps { numbering: Some(NumRef { num: 42, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+        styles.styles.push(Style {
+            id: "Child".into(),
+            name: "Child".into(),
+            kind: StyleKind::Paragraph,
+            based_on: Some("Base".into()),
+            para: ParaProps { numbering: Some(NumRef { num: 42, level: 1 }), ..Default::default() },
+            numbering_from_base: true,
+            ..Default::default()
+        });
+    }
+    let mut s = Session::new(doc);
+    s.doc.settings.track_changes = true;
+    run(&mut s, "styles.modify", json!({"style": "Child", "para": {"numbering": {"num": 42, "level": 1}}}));
+    let child = s.doc.styles.get("Child").expect("Child");
+    assert!(!child.numbering_from_base, "the list is now explicit");
+    assert!(child.para_change.is_some(), "the provenance change is tracked");
+    assert!(child.old_numbering_from_base);
+
+    let mut accepted = Session::new(s.doc.clone());
+    run(&mut accepted, "review.acceptAll", json!({}));
+    assert!(!accepted.doc.styles.get("Child").expect("Child").numbering_from_base, "accepting keeps the explicit list");
+
+    run(&mut s, "review.rejectAll", json!({}));
+    let child = s.doc.styles.get("Child").expect("Child after reject");
+    assert!(child.numbering_from_base, "rejecting restores the inherited list");
+    assert_eq!(child.para.numbering, Some(NumRef { num: 42, level: 1 }));
+}
