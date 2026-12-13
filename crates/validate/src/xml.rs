@@ -259,76 +259,103 @@ fn normalize_xml10_raw(raw: &str) -> Option<(String, RefKindMask)> {
 /// [`resolve_element`], which reports it as unknown.
 const UNRESOLVED_DEFAULT: &[u8] = b"\0unresolved";
 
+const HOT_PREFIX_COUNT: usize = 8;
+const HOT_PREFIX_PROBES: [&[u8]; HOT_PREFIX_COUNT] = [b"w:_", b"r:_", b"a:_", b"m:_", b"wp:_", b"mc:_", b"w14:_", b"w15:_"];
+
+fn hot_prefix_slot(prefix: &[u8]) -> Option<usize> {
+    match prefix {
+        b"w" => Some(0),
+        b"r" => Some(1),
+        b"a" => Some(2),
+        b"m" => Some(3),
+        b"wp" => Some(4),
+        b"mc" => Some(5),
+        b"w14" => Some(6),
+        b"w15" => Some(7),
+        _ => None,
+    }
+}
+
 /// Namespace resolver with an O(1) cache for the hot OOXML prefixes (`w`, `r`, `a`, `wp`, `mc`,
-/// `w14`, `w15`, `m`). Rebuilt only when an element adds or pops an `xmlns` binding, avoiding
-/// worst-case backward linear scans over 15–20 root declarations on every element and attribute.
+/// `w14`, `w15`, `m`). Only slots modified at a nesting level are updated and restored on scope
+/// exit (by moving prior values back without cloning unrelated URIs).
 #[derive(Default)]
 pub(crate) struct NamespaceResolver {
     inner: InnerResolver,
-    binding_depths: Vec<u16>,
-    ns_w: Option<Vec<u8>>,
-    ns_r: Option<Vec<u8>>,
-    ns_a: Option<Vec<u8>>,
-    ns_m: Option<Vec<u8>>,
-    ns_wp: Option<Vec<u8>>,
-    ns_mc: Option<Vec<u8>>,
-    ns_w14: Option<Vec<u8>>,
-    ns_w15: Option<Vec<u8>>,
+    hot: [Option<Vec<u8>>; HOT_PREFIX_COUNT],
+    hot_undo: Vec<(u16, u8, Option<Vec<u8>>)>,
 }
 
 impl NamespaceResolver {
-    fn refresh_cache(&mut self) {
+    fn save_hot_slot(&mut self, level: u16, slot: usize, touched_mask: &mut u8) {
         observation_contract! {
             rules: "-";
-            collections: "field.ns_a*1,field.ns_m*1,field.ns_mc*1,field.ns_r*1,field.ns_w*1,field.ns_w14*1,field.ns_w15*1,field.ns_wp*1";
-            scope: "cache of active URI bindings for common OOXML prefixes synchronized with inner NamespaceResolver";
+            collections: "field.hot*1,field.hot_undo*1";
+            scope: "record previous cached binding for one modified hot prefix before overwriting it at this nesting level";
+            loss: "none";
+            fallback: "none";
+            package_loss: "independent";
+        }
+        let bit = 1u8 << slot;
+        if (*touched_mask & bit) == 0 {
+            *touched_mask |= bit;
+            let prev = self.hot.get_mut(slot).and_then(Option::take);
+            self.hot_undo.push((level, slot as u8, prev));
+        }
+    }
+
+    fn refresh_hot_mask(&mut self, mask: u8) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.hot*1";
+            scope: "synchronize only the hot OOXML prefix slots modified at the current nesting level with inner NamespaceResolver";
             loss: "none";
             fallback: "uncached prefixes fall through to inner NamespaceResolver";
             package_loss: "independent";
         }
-        self.ns_w = bound_prefix_bytes(&self.inner, b"w:_");
-        self.ns_r = bound_prefix_bytes(&self.inner, b"r:_");
-        self.ns_a = bound_prefix_bytes(&self.inner, b"a:_");
-        self.ns_m = bound_prefix_bytes(&self.inner, b"m:_");
-        self.ns_wp = bound_prefix_bytes(&self.inner, b"wp:_");
-        self.ns_mc = bound_prefix_bytes(&self.inner, b"mc:_");
-        self.ns_w14 = bound_prefix_bytes(&self.inner, b"w14:_");
-        self.ns_w15 = bound_prefix_bytes(&self.inner, b"w15:_");
+        for (slot, probe) in HOT_PREFIX_PROBES.iter().enumerate() {
+            if (mask & (1u8 << slot)) != 0
+                && let Some(entry) = self.hot.get_mut(slot)
+            {
+                *entry = bound_prefix_bytes(&self.inner, probe);
+            }
+        }
     }
 
     fn fast_prefixed<'n>(&self, name: QName<'n>) -> Option<(ResolveResult<'_>, LocalName<'n>)> {
         observation_contract! {
             rules: "-";
-            collections: "field.ns_a*1,field.ns_m*1,field.ns_mc*1,field.ns_r*1,field.ns_w*1,field.ns_w14*1,field.ns_w15*1,field.ns_wp*1";
+            collections: "field.hot*1";
             scope: "O(1) lookup for cached hot OOXML prefixes";
             loss: "none";
             fallback: "return None so caller falls through to inner NamespaceResolver";
             package_loss: "independent";
         }
         let raw = name.into_inner();
-        let cached = if raw.get(1) == Some(&b':') {
+        let slot = if raw.get(1) == Some(&b':') {
             match raw[0] {
-                b'w' => self.ns_w.as_deref(),
-                b'r' => self.ns_r.as_deref(),
-                b'a' => self.ns_a.as_deref(),
-                b'm' => self.ns_m.as_deref(),
+                b'w' => Some(0),
+                b'r' => Some(1),
+                b'a' => Some(2),
+                b'm' => Some(3),
                 _ => None,
             }
         } else if raw.get(2) == Some(&b':') {
             match (raw[0], raw[1]) {
-                (b'w', b'p') => self.ns_wp.as_deref(),
-                (b'm', b'c') => self.ns_mc.as_deref(),
+                (b'w', b'p') => Some(4),
+                (b'm', b'c') => Some(5),
                 _ => None,
             }
         } else if raw.get(3) == Some(&b':') {
             match (raw[0], raw[1], raw[2]) {
-                (b'w', b'1', b'4') => self.ns_w14.as_deref(),
-                (b'w', b'1', b'5') => self.ns_w15.as_deref(),
+                (b'w', b'1', b'4') => Some(6),
+                (b'w', b'1', b'5') => Some(7),
                 _ => None,
             }
         } else {
             None
         };
+        let cached = slot.and_then(|idx| self.hot.get(idx).and_then(Option::as_deref));
         cached.map(|ns| (ResolveResult::Bound(Namespace(ns)), name.local_name()))
     }
 
@@ -349,17 +376,23 @@ impl NamespaceResolver {
     fn pop(&mut self) {
         observation_contract! {
             rules: "-";
-            collections: "field.binding_depths*2";
-            scope: "pop current XML namespace nesting level and refresh prefix cache if bindings changed";
+            collections: "field.hot*1,field.hot_undo*2";
+            scope: "pop current XML namespace nesting level and restore only hot prefixes modified at that level";
             loss: "none";
             fallback: "none";
             package_loss: "independent";
         }
         let level = self.inner.level();
         self.inner.pop();
-        if self.binding_depths.last() == Some(&level) {
-            self.binding_depths.pop();
-            self.refresh_cache();
+        while let Some(&(undo_level, _, _)) = self.hot_undo.last() {
+            if undo_level != level {
+                break;
+            }
+            if let Some((_, slot, prev)) = self.hot_undo.pop()
+                && let Some(target) = self.hot.get_mut(usize::from(slot))
+            {
+                *target = prev;
+            }
         }
     }
 }
@@ -474,20 +507,29 @@ impl<'a> XmlReader<'a> {
     }
 
     fn push(&mut self, element: &BytesStart<'_>) -> quick_xml::Result<()> {
+        let level = self.resolver.inner.level().checked_add(1).ok_or_else(|| std::io::Error::other("XML namespace nesting overflow"))?;
+        self.resolver.inner.set_level(level);
+        if !contains_xmlns(element.attributes_raw()) {
+            return Ok(());
+        }
+        let mut touched_hot: u8 = 0;
+        let res = self.push_bindings(element, level, &mut touched_hot);
+        if touched_hot != 0 {
+            self.resolver.refresh_hot_mask(touched_hot);
+        }
+        res
+    }
+
+    fn push_bindings(&mut self, element: &BytesStart<'_>, level: u16, touched_hot: &mut u8) -> quick_xml::Result<()> {
         observation_contract! {
             rules: "-";
-            collections: "field.binding_depths*1,type.HashSet*1";
+            collections: "type.HashSet*1";
             scope: "namespace declarations on one element, capped by max_declarations_per_element";
             loss: "declaration cap exceeded, malformed or duplicate namespace binding, or nesting overflow";
             fallback: "poison duplicate or unreadable bindings as unknown/unresolved and return cap or nesting errors";
             package_loss: "independent";
         }
 
-        let level = self.resolver.inner.level().checked_add(1).ok_or_else(|| std::io::Error::other("XML namespace nesting overflow"))?;
-        self.resolver.inner.set_level(level);
-        if !contains_xmlns(element.attributes_raw()) {
-            return Ok(());
-        }
         let cap = self.resolver.inner.max_declarations_per_element();
         let mut count = 0;
         let mut seen = HashSet::new();
@@ -514,11 +556,14 @@ impl<'a> XmlReader<'a> {
                 (None, PrefixDeclaration::Default) => UNRESOLVED_DEFAULT,
                 (None, PrefixDeclaration::Named(_)) => b"",
             };
+            let hot_slot = match prefix {
+                PrefixDeclaration::Named(p) => hot_prefix_slot(p),
+                PrefixDeclaration::Default => None,
+            };
             self.resolver.inner.add(prefix, Namespace(value))?;
-        }
-        if count > 0 {
-            self.resolver.binding_depths.push(level);
-            self.resolver.refresh_cache();
+            if let Some(slot) = hot_slot {
+                self.resolver.save_hot_slot(level, slot, touched_hot);
+            }
         }
         Ok(())
     }
@@ -767,5 +812,80 @@ mod tests {
             resolve_inner(dup_named),
             vec![("outer".to_string(), Some("urn:outer".to_string()), false), ("dup".to_string(), None, true), ("child".to_string(), None, true),]
         );
+    }
+
+    #[test]
+    fn hot_prefix_cache_restores_without_cloning_unrelated_or_shadowed_uris() {
+        let long_w14 = format!("urn:long:{}", "a".repeat(32 * 1024));
+        let xml = format!(
+            concat!(
+                r#"<w:root xmlns:w="urn:w" xmlns:w14="{long}">"#,
+                r#"<x:a xmlns:x="urn:x1"><x:b xmlns:x="urn:x2"/></x:a>"#,
+                r#"<w:shadow xmlns:w="urn:w-inner"><w14:inner xmlns:w14="urn:short"/></w:shadow>"#,
+                r#"<w:dup xmlns:w="urn:d1" xmlns:w="urn:d2"/>"#,
+                r#"<w:unbind xmlns:w=""/>"#,
+                r#"<w:after/>"#,
+                r#"</w:root>"#,
+            ),
+            long = long_w14
+        );
+        let mut reader = XmlReader::new(&xml);
+        let ptr_of = |res: &NamespaceResolver, q: &[u8]| -> Option<(*const u8, usize)> {
+            match res.resolve_element(QName(q)).0 {
+                ResolveResult::Bound(Namespace(ns)) => Some((ns.as_ptr(), ns.len())),
+                _ => None,
+            }
+        };
+        let mut root_w14_ptr = None;
+        let mut root_w_ptr = None;
+        let mut checked_unrelated = 0usize;
+        let mut checked_after = false;
+        loop {
+            let ev = reader.read_event().unwrap();
+            let res = reader.resolver();
+            match ev {
+                Event::Start(ref e) | Event::Empty(ref e) => {
+                    let name = e.name();
+                    let local = name.local_name();
+                    match local.as_ref() {
+                        b"root" => {
+                            root_w14_ptr = ptr_of(res, b"w14:t");
+                            root_w_ptr = ptr_of(res, b"w:t");
+                            assert_eq!(root_w14_ptr.map(|(_, len)| len), Some(long_w14.len()));
+                        }
+                        b"a" | b"b" => {
+                            // Unrelated xmlns:x declarations must never clone or move w14 or w.
+                            assert_eq!(ptr_of(res, b"w14:t"), root_w14_ptr);
+                            assert_eq!(ptr_of(res, b"w:t"), root_w_ptr);
+                            checked_unrelated += 1;
+                        }
+                        b"shadow" => {
+                            // Shadowing w must leave w14 untouched in place.
+                            assert_eq!(ptr_of(res, b"w14:t"), root_w14_ptr);
+                            assert_eq!(res.resolve_element(QName(b"w:t")).0, ResolveResult::Bound(Namespace(b"urn:w-inner")));
+                        }
+                        b"inner" => {
+                            assert_eq!(res.resolve_element(QName(b"w14:t")).0, ResolveResult::Bound(Namespace(b"urn:short")));
+                        }
+                        b"dup" | b"unbind" => {
+                            // Duplicate or empty binding poisons/unbinds w while leaving w14 intact.
+                            assert!(!matches!(res.resolve_element(QName(b"w:t")).0, ResolveResult::Bound(_)));
+                            assert_eq!(ptr_of(res, b"w14:t"), root_w14_ptr);
+                        }
+                        b"after" => {
+                            // Popping shadowed/poisoned/unbound scopes moves the exact prior buffers back.
+                            assert_eq!(ptr_of(res, b"w14:t"), root_w14_ptr);
+                            assert_eq!(ptr_of(res, b"w:t"), root_w_ptr);
+                            checked_after = true;
+                        }
+                        _ => {}
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        assert_eq!(checked_unrelated, 2);
+        assert!(checked_after);
     }
 }
