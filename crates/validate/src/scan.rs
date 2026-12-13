@@ -4535,9 +4535,9 @@ pub(crate) fn parse_mark_as_final(text: &str, guard: &mut ParseGuard) -> Result<
                     (true, "bool") => true,
                     (
                         true,
-                        "array" | "blob" | "bstr" | "clsid" | "cy" | "date" | "decimal" | "empty" | "error" | "filetime" | "i1" | "i2" | "i4" | "i8"
-                        | "int" | "lpstr" | "lpwstr" | "null" | "oblob" | "ostorage" | "ostream" | "r4" | "r8" | "storage" | "stream" | "ui1" | "ui2"
-                        | "ui4" | "ui8" | "uint" | "vector" | "vstream",
+                        "array" | "blob" | "bstr" | "cf" | "clsid" | "cy" | "date" | "decimal" | "empty" | "error" | "filetime" | "i1" | "i2" | "i4"
+                        | "i8" | "int" | "lpstr" | "lpwstr" | "null" | "oblob" | "ostorage" | "ostream" | "r4" | "r8" | "storage" | "stream" | "ui1"
+                        | "ui2" | "ui4" | "ui8" | "uint" | "vector" | "vstream",
                     ) => false,
                     _ => {
                         let name = e.name();

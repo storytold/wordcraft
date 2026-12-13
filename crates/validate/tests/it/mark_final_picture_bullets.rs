@@ -144,7 +144,7 @@ fn unreadable_numbering_withholds_the_check() {
 
 #[test]
 fn recognized_non_boolean_types_complete_the_check() {
-    for value in ["<vt:lpwstr>true</vt:lpwstr>", "<vt:empty/>"] {
+    for value in ["<vt:lpwstr>true</vt:lpwstr>", "<vt:empty/>", r#"<vt:cf format="1" size="1">AA==</vt:cf>"#] {
         let doc = package(2, true, Some(&property("_MarkAsFinal", value)), true);
         let report = validate_bytes(&doc.build());
         assert_eq!(report.verdict, Verdict::Pass, "{value}: {report:?}");
