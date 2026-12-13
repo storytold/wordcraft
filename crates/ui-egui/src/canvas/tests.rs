@@ -4067,9 +4067,9 @@ fn collapsed_cell_paint_scans_header_and_requires_table_paragraphs() {
         ..Default::default()
     });
 
-    assert!(collapsed_table_cell_rects(&layout, &s.doc, &segs, false).is_empty(),
+    assert!(collapsed_table_cell_rects(&layout, &s.doc, &segs, false, 0).is_empty(),
         "a collapsed caret without table-paragraph selection must not paint a whole cell");
-    let painted = collapsed_table_cell_rects(&layout, &s.doc, &segs, true);
+    let painted = collapsed_table_cell_rects(&layout, &s.doc, &segs, true, 0);
     assert_eq!(painted.len(), 1, "{painted:?}");
     assert_eq!(painted[0].0, 0, "the header cell is painted on its page");
 }
