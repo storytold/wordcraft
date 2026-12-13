@@ -1903,9 +1903,13 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
 /// Parse `[Content_Types].xml`. Returns `true` when the declaration budget stopped it early.
 ///
 /// Uses a dedicated walk (leaving `parse_opc_children` / `parse_rels` unchanged) so paired
-/// `<Override>` / `<Default>` elements are committed only when their `Event::End` establishes an
-/// empty XSD content model (no child elements, text including whitespace-only, character/entity
-/// references, or CDATA; well-formed XML comments and processing instructions are permitted).
+/// `<Override>` / `<Default>` elements are committed only when their `Event::End` arrives without
+/// disqualifying content: XML-whitespace-only `Event::Text` (space, tab, CR, LF — ignorable
+/// whitespace used by real-world manifests such as `<Default ...> </Default>`), well-formed XML
+/// comments, and well-formed processing instructions are permitted, whereas child elements,
+/// non-whitespace text, character/entity references, malformed comments/PIs, `Decl`/`DocType`, and
+/// any CDATA section (including whitespace-only CDATA, because CDATA is explicit character data
+/// rather than ignorable whitespace) disqualify the pending entry.
 fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mut ParseGuard) -> bool {
     observation_contract! {
         rules: "-";
@@ -1943,7 +1947,9 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
                 walk.depth = walk.depth.saturating_sub(1);
             }
             Event::Text(e) => {
-                if !e.is_empty() {
+                // XML-whitespace-only character content (space, tab, CR, LF) is ignorable
+                // whitespace in paired `<Default>` / `<Override>` elements.
+                if !crate::scan::is_whitespace(&e) {
                     walk.pending = None;
                 }
             }
@@ -1952,6 +1958,7 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
                 let defined = matches!(e.as_ref(), b"lt" | b"gt" | b"amp" | b"apos" | b"quot");
                 walk.unknown_namespace |= !defined && !e.as_ref().starts_with(b"#");
             }
+            // Any CDATA section (including whitespace-only) is explicit character data and disqualifies.
             Event::CData(_) | Event::Decl(_) => walk.pending = None,
             Event::Comment(e) => {
                 if !valid_xml_comment(e.as_ref()) {

@@ -9782,9 +9782,11 @@ mod budget_tests {
         }
     }
 
-    /// #8182 M1: `<Override>` has an empty XSD content model; paired elements carrying child elements,
-    /// text (including whitespace-only), or CDATA must not be recorded or confer roles, while paired
-    /// empty elements (`></Override>`) and comment-only bodies must record identically to self-closing.
+    /// #8182 M1 (+ fix round 3): `<Override>` has an empty content model; paired elements carrying
+    /// child elements, non-whitespace text, character/entity references, or any CDATA section
+    /// (including whitespace-only CDATA) must not be recorded or confer roles, while paired empty
+    /// elements (`></Override>`), XML-whitespace-only bodies, and comment-only bodies must record
+    /// identically to self-closing.
     #[test]
     fn nonempty_override_child_and_text_do_not_confer_chart_role() {
         let chart_ct = "application/vnd.openxmlformats-officedocument.drawingml.chart+XML";
@@ -9804,13 +9806,21 @@ mod budget_tests {
         let self_closing = run_override(&format!(r#"<Override PartName="/word/charts/chart1.xml" ContentType="{chart_ct}"/>"#));
         let no_override = run_override("");
 
-        // Positive controls: paired empty (and comment-only) behave identically to self-closing.
+        // Positive controls: paired empty, XML-whitespace-only, and comment-only behave identically to self-closing.
         let paired_empty = run_override(&format!(r#"<Override PartName="/word/charts/chart1.xml" ContentType="{chart_ct}"></Override>"#));
         assert_eq!(
             finding_signature(&paired_empty),
             finding_signature(&self_closing),
             "paired empty Override must confer chart role identically to self-closing: {paired_empty:?}"
         );
+        for (label, body) in [("single-space", " "), ("mixed-xml-ws", " \t\r\n")] {
+            let paired_ws = run_override(&format!(r#"<Override PartName="/word/charts/chart1.xml" ContentType="{chart_ct}">{body}</Override>"#));
+            assert_eq!(
+                finding_signature(&paired_ws),
+                finding_signature(&self_closing),
+                "paired Override with XML-whitespace-only body ({label}) must confer chart role: {paired_ws:?}"
+            );
+        }
         let paired_comment =
             run_override(&format!(r#"<Override PartName="/word/charts/chart1.xml" ContentType="{chart_ct}"><!-- ok --></Override>"#));
         assert_eq!(
@@ -9819,12 +9829,14 @@ mod budget_tests {
             "paired Override containing only an XML comment must confer chart role: {paired_comment:?}"
         );
 
-        // Nonempty Override cases: child element, text, whitespace-only text, CDATA -> no role.
+        // Nonempty Override cases: child element, non-whitespace text, any CDATA (including
+        // whitespace-only), and character references -> no role.
         for (label, entry) in [
             ("child-element", format!(r#"<Override PartName="/word/charts/chart1.xml" ContentType="{chart_ct}"><extra/></Override>"#)),
             ("text-content", format!(r#"<Override PartName="/word/charts/chart1.xml" ContentType="{chart_ct}">text</Override>"#)),
-            ("whitespace-text", format!(r#"<Override PartName="/word/charts/chart1.xml" ContentType="{chart_ct}"> </Override>"#)),
             ("cdata-content", format!(r#"<Override PartName="/word/charts/chart1.xml" ContentType="{chart_ct}"><![CDATA[x]]></Override>"#)),
+            ("whitespace-cdata", format!(r#"<Override PartName="/word/charts/chart1.xml" ContentType="{chart_ct}"><![CDATA[ ]]></Override>"#)),
+            ("char-ref-space", format!(r#"<Override PartName="/word/charts/chart1.xml" ContentType="{chart_ct}">&#x20;</Override>"#)),
         ] {
             let report = run_override(&entry);
             assert_eq!(
@@ -10073,6 +10085,63 @@ mod budget_tests {
             bound_report.findings.iter().any(|f| f.rule == "CT-UNDECLARED" && f.part.as_deref() == Some("word/data.bin")),
             "bound <Relationship/> must not record a content-type declaration for word/data.bin: {bound_report:?}"
         );
+    }
+
+    /// #8182 fix round 3: real published packages declare paired `<Default>` / `<Override>` entries
+    /// whose body is only XML whitespace (e.g. a single space: `<Default Extension="jpg" ContentType="image/jpg"> </Default>`).
+    /// XML-whitespace-only character content is ignorable and must still record the entry so `.jpg`
+    /// parts are typed (no `CT-UNDECLARED`, no `REL-TYPED`), while whitespace-only CDATA and
+    /// character references still disqualify the entry.
+    #[test]
+    fn paired_default_with_whitespace_only_body_types_image_part() {
+        let jpeg_bytes = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xFF\xD9".to_vec();
+        let img_rels = rels(&format!(r#"<Relationship Id="rImg" Type="{NS_R}/image" Target="media/image1.jpg"/>"#));
+        let run = |default_entry: &str| {
+            validate_bytes(&tiny_zip(&[
+                ("[Content_Types].xml", content_types_with_raw_entry(default_entry)),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", img_rels.clone()),
+                ("word/media/image1.jpg", jpeg_bytes.clone()),
+            ]))
+        };
+
+        let self_closing = run(r#"<Default Extension="jpg" ContentType="image/jpg"/>"#);
+        assert_eq!(self_closing.verdict, Verdict::Pass, "self-closing control must pass: {self_closing:?}");
+
+        for (label, entry) in [
+            ("single-space", r#"<Default Extension="jpg" ContentType="image/jpg"> </Default>"#),
+            ("mixed-xml-ws", "<Default Extension=\"jpg\" ContentType=\"image/jpg\"> \t\r\n</Default>"),
+        ] {
+            let report = run(entry);
+            assert!(
+                !report.findings.iter().any(|f| f.rule == "CT-UNDECLARED" && f.part.as_deref() == Some("word/media/image1.jpg")),
+                "paired Default ({label}) must type word/media/image1.jpg without CT-UNDECLARED: {report:?}"
+            );
+            assert!(
+                !report.findings.iter().any(|f| f.rule == "REL-TYPED"),
+                "paired Default ({label}) must satisfy image relationship without REL-TYPED: {report:?}"
+            );
+            assert_eq!(
+                finding_signature(&report),
+                finding_signature(&self_closing),
+                "paired Default ({label}) must match self-closing control: {report:?}"
+            );
+        }
+
+        // Whitespace-only CDATA is explicit character data, and character references are not raw
+        // ignorable whitespace; both must still disqualify the paired Default.
+        for (label, entry) in [
+            ("whitespace-cdata", r#"<Default Extension="jpg" ContentType="image/jpg"><![CDATA[ ]]></Default>"#),
+            ("whitespace-char-ref", r#"<Default Extension="jpg" ContentType="image/jpg">&#x20;</Default>"#),
+        ] {
+            let report = run(entry);
+            assert!(
+                report.findings.iter().any(|f| f.rule == "CT-UNDECLARED" && f.part.as_deref() == Some("word/media/image1.jpg")),
+                "paired Default ({label}) must still be rejected and leave image undeclared: {report:?}"
+            );
+            assert!(report.findings.iter().any(|f| f.rule == "REL-TYPED"), "paired Default ({label}) must still produce REL-TYPED: {report:?}");
+        }
     }
 }
 
