@@ -12,14 +12,13 @@ use craft::theme::Variant;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::buttons::ControlPlace;
-use craft::ui::buttons::IconButton;
 use craft::ui::contract::{
     BodyCx, CollectionEvent, Commands as _, Gap, LeastWidth, Pad, Props as _, Scroll, Show as _, ShowContainer as _, Sizing, clicked,
 };
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::Notice;
-use craft::ui::primitives::{HAlign, IconSpec};
+use craft::ui::primitives::HAlign;
 use craft::ui::runtime::env::{Label, with_env};
 use craft::ui::runtime::inspect;
 use craft::ui::style::{SurfaceKind, TypeRole};
@@ -262,10 +261,18 @@ fn side_menu(ui: &mut Ui, band: f32, current: &str, has_document: bool, show_dis
                     overrides.values.set(ControlPlace::SideMenu);
                 },
                 |ui| {
-                    let _ = IconButton::command(IconSpec::svg(IconId::new("chevronLeft")), BackstagePageCommand::Back).show(ui);
+                    // Use a row's padding and icon column, keeping the command's accessible name.
+                    // Only the arrow and its padding take clicks, not the rest of the rail (#3041).
+                    let _ = Button::command(BackstagePageCommand::Back)
+                        .painted(Label::Empty)
+                        .icon(IconId::new("arrow_left_fixed"))
+                        .variant(Variant::GHOST)
+                        .align(HAlign::Start)
+                        .show(ui);
                 },
             );
         })
+        .header_inset(Pad::Tight)
         // The community link above About, both at the reading start, as production's bottom links: rows of the side
         // menu place too, so they read in the rail's white ink over the brand colour, not a panel button's dark ink.
         .footer(move |ui, _| {
