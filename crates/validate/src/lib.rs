@@ -11759,4 +11759,33 @@ mod entity_spelling_8183_tests {
         );
         assert_ne!(rep_neg.verdict, Verdict::Incomplete, "{rep_neg:?}");
     }
+
+    #[test]
+    fn r2_finding5_withheld_cell_note_reports_accurate_cause() {
+        // Direct &para; delivering <w:p/> with all namespaces literal: STRUCT-TC-NO-P note must NOT blame unresolved namespace.
+        let ent_report = doc_check(&table_cell_package(r#"<!DOCTYPE w:document [<!ENTITY para "<w:p/>">]>"#, "&para;"));
+        let ent_note =
+            ent_report.coverage_notes.iter().find(|n| n.contains("STRUCT-TC-NO-P")).expect("STRUCT-TC-NO-P withholding note must be present");
+        assert!(!ent_note.contains("unresolved namespace"), "entity-withheld STRUCT-TC-NO-P note must not blame unresolved namespace: {ent_note}");
+        assert!(ent_note.contains("entity"), "entity-withheld note should name entity cause: {ent_note}");
+
+        // UnresolvedSubset &para; with all namespaces literal: same accurate cause.
+        let subset_report = doc_check(&table_cell_package(r#"<!DOCTYPE w:document [<!ENTITY % pe "<!ENTITY para '<w:p/>'>">%pe;]>"#, "&para;"));
+        let subset_note =
+            subset_report.coverage_notes.iter().find(|n| n.contains("STRUCT-TC-NO-P")).expect("STRUCT-TC-NO-P withholding note must be present");
+        assert!(
+            !subset_note.contains("unresolved namespace"),
+            "subset-entity-withheld STRUCT-TC-NO-P note must not blame unresolved namespace: {subset_note}"
+        );
+        assert!(subset_note.contains("entity"), "subset-entity-withheld note should name entity cause: {subset_note}");
+
+        // Control: actual unresolved-namespace element <q:p/> still names unresolved namespace.
+        let ns_report = doc_check(&table_cell_package(
+            r#"<!DOCTYPE w:document [<!ENTITY yr "2006">]>"#,
+            r#"<q:p xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/&yr;/main"/>"#,
+        ));
+        let ns_note =
+            ns_report.coverage_notes.iter().find(|n| n.contains("STRUCT-TC-NO-P")).expect("STRUCT-TC-NO-P withholding note must be present");
+        assert!(ns_note.contains("unresolved namespace"), "unresolved-namespace STRUCT-TC-NO-P note must preserve namespace reason: {ns_note}");
+    }
 }

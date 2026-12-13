@@ -736,6 +736,9 @@ struct State {
     /// Checks whose judgement depended on the identity of an element of unresolved namespace and so were not made
     /// (by rule id): the part reports them as undecided rather than passing them silently.
     withheld: BTreeSet<&'static str>,
+    /// Checks whose judgement depended on an unexamined entity reference in element content (unexpanded
+    /// replacement text or unresolvable DOCTYPE subset) and so were not made (by rule id).
+    withheld_entity: BTreeSet<&'static str>,
     /// This settings part carries `w:uiCompat97to2003` (the Word 97–2003
     /// compatibility flag the count limits key on).
     compat_97: bool,
@@ -1488,7 +1491,7 @@ fn mark_tc_unchecked_entity(state: &mut State) {
         rules: "STRUCT-TC-NO-P";
         collections: "field.frames*1";
         scope: "direct-child unexamined entity reference in an open w:tc cell";
-        loss: "XML event/depth budget";
+        loss: "XML event/depth budget; unexamined entity replacement text; unresolvable DOCTYPE subset";
         fallback: "mark the immediately enclosing table cell so STRUCT-TC-NO-P is withheld (Incomplete) instead of manufactured; leave cells with known block content and outer cells for which the entity is not a direct child unaffected";
         package_loss: "independent";
     }
@@ -1794,9 +1797,9 @@ fn frame_for(id: &ElemId) -> Frame {
 fn close_cell(state: &mut State, f: &Frame, part: &str, role: PartRole, acc: &mut Acc) {
     observation_contract! {
         rules: "STRUCT-END-P,STRUCT-TC-NO-P";
-        collections: "field.withheld*1";
+        collections: "field.withheld*1,field.withheld_entity*1";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unexamined entity replacement text; unresolvable DOCTYPE subset";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
@@ -1811,20 +1814,26 @@ fn close_cell(state: &mut State, f: &Frame, part: &str, role: PartRole, acc: &mu
         acc.add(&crate::STRUCT_TC_NO_P, Some(part.to_string()), format!("w:tc in {part} has no block-level content"));
     }
     // A cell whose only block-level candidate is an element of unresolved namespace or an
-    // unexamined direct-child entity reference was not judged.
-    if (f.tc_unresolved_candidate || f.tc_unchecked_entity) && !f.tc_known_block {
-        state.withheld.insert("STRUCT-TC-NO-P");
+    // unexamined direct-child entity reference was not judged; record each cause accurately.
+    if !f.tc_known_block {
+        if f.tc_unresolved_candidate {
+            state.withheld.insert("STRUCT-TC-NO-P");
+        }
+        if f.tc_unchecked_entity {
+            state.withheld_entity.insert("STRUCT-TC-NO-P");
+        }
     }
 }
 
-/// Report the checks an unresolved element left undecided: the part is incomplete, never silently passed.
+/// Report the checks an unresolved element or unexamined entity reference left undecided: the part
+/// is incomplete, never silently passed.
 fn note_withheld(state: &State, part: &str, acc: &mut Acc) {
     observation_contract! {
         rules: "-";
-        collections: "field.withheld*2,type.Vec*1";
+        collections: "field.withheld*2,field.withheld_entity*2,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "an element of unresolved namespace that a check's inputs depend on";
-        fallback: "withhold the check; note it and take the incomplete path";
+        loss: "an element of unresolved namespace, unexamined entity replacement text, or an unresolvable DOCTYPE subset that a check's inputs depend on";
+        fallback: "withhold the check; note it with its cause and take the incomplete path";
         package_loss: "independent";
     }
 
@@ -1832,6 +1841,14 @@ fn note_withheld(state: &State, part: &str, acc: &mut Acc) {
         let rules: Vec<&str> = state.withheld.iter().copied().collect();
         acc.note(format!(
             "{part}: {} could not be decided because an element of unresolved namespace may be one the check depends on",
+            rules.join(", ")
+        ));
+        acc.set_incomplete();
+    }
+    if !state.withheld_entity.is_empty() {
+        let rules: Vec<&str> = state.withheld_entity.iter().copied().collect();
+        acc.note(format!(
+            "{part}: {} could not be decided because an unexamined entity reference may deliver content the check depends on",
             rules.join(", ")
         ));
         acc.set_incomplete();
