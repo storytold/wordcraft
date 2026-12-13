@@ -307,6 +307,15 @@ fn per_row(s: &mut Session, run: fn(&mut Session, &Value) -> CmdResult, v: &Valu
     let track_mapped = matches!(empty, EmptyCellFormat::Skip);
     let mut mapped: Vec<(Pos, Pos)> = segs.to_vec();
     let mut last_mapped_sel: Option<Selection> = None;
+    // Build the object-selection guard once with an empty segment vector. Cloning the whole block
+    // per row copied every selected segment (quadratic for large selections) only to clear them
+    // (#10127 full-review finding 4902428236).
+    let guard_template = if table_paragraphs && !track_mapped {
+        block.as_ref().map(|c| crate::ColumnBlock {
+            sel: c.sel.clone(), anchor_x: c.anchor_x, focus_x: c.focus_x,
+            segments: Vec::new(), cells: c.cells.clone(), table_paragraphs: true,
+        })
+    } else { None };
     for (idx, (a, b)) in segs.iter().enumerate().rev() {
         let (a, b) = (s.doc.clamp(a), s.doc.clamp(b));
         if a.path != b.path || (a == b && !visit_collapsed) {
@@ -318,12 +327,7 @@ fn per_row(s: &mut Session, run: fn(&mut Session, &Value) -> CmdResult, v: &Valu
         // table-paragraph block is active; keep that guard during the inner command. An empty
         // segment list stops `column_rows` from re-applying the command to every row
         // (#10127 full-review finding 4901852860).
-        let guard = if table_paragraphs && !track_mapped {
-            let mut g = block.clone().unwrap();
-            g.segments.clear();
-            Some(g)
-        } else { None };
-        s.column = guard;
+        s.column = guard_template.clone();
         let ran = run(s, v);
         s.column = None;
         if let Err(e) = ran {
@@ -356,10 +360,18 @@ fn per_row(s: &mut Session, run: fn(&mut Session, &Value) -> CmdResult, v: &Valu
     }
     s.pending = pending_before;
     if track_mapped {
-        // Length-changing conversions update the corners; length-preserving ones keep them.
-        if let (Some(c), Some(sel)) = (block.as_mut(), last_mapped_sel) {
-            c.sel = sel;
+        // Keep the mapped per-row segments, but do NOT replace the whole block's corners with the
+        // last row's selection: an ordinary column selection spans several paragraphs, so that
+        // would narrow a following `para.indent` to one paragraph (#10127 full-review finding
+        // 4902428239). A table-paragraph selection's corners are the single cell range the
+        // inner command mapped, so there the mapped selection is the whole block.
+        if let Some(c) = block.as_mut() {
             c.segments = mapped;
+            if table_paragraphs {
+                if let Some(sel) = last_mapped_sel {
+                    c.sel = sel;
+                }
+            }
             s.sel = c.sel.clone();
         }
     } else if let Some(c) = &block {

@@ -194,7 +194,13 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
     // Native save writes `defaultChr.style` / `defaultPara.style` verbatim, so deleting their
     // definitions leaves dangling ids (#10127 full-review finding 4901852844).
     collect_run_props_style(Some(&s.doc.styles.default_chr), &mut used);
+    // `defaultPara` can carry a pending format change too; its old style id is written verbatim
+    // on native save, so it must be kept just like `defaultChr.fmtChange.old.style`
+    // (#10127 full-review finding 4902428231).
     if let Some(id) = &s.doc.styles.default_para.style {
+        used.insert(id.clone());
+    }
+    if let Some(Some(id)) = s.doc.styles.default_para.fmt_change.as_ref().map(|c| &c.old.style) {
         used.insert(id.clone());
     }
     for story in stories(s) {
@@ -1700,6 +1706,28 @@ mod tests {
     }
 
     #[test]
+    fn change_case_keeps_the_whole_column_in_scope_for_paragraph_commands() {
+        // A length-preserving Change Case on an ORDINARY column selection (cells: None, so
+        // `selected_para_targets` reads the live `s.sel`, not the retained segments) must not
+        // replace the block's corners with the last processed row's selection; otherwise a
+        // following `para.indent` narrows to one paragraph (#10127 finding 4902428239).
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "ABC\nABC"})).unwrap();
+        let a = serde_json::to_value(Pos::body(0, 0)).unwrap();
+        let f = serde_json::to_value(Pos::body(1, 3)).unwrap();
+        s.run("select.column", &json!({"anchor": a, "focus": f})).unwrap();
+        assert!(s.cell_range().is_none(), "ordinary column, not whole cells");
+        assert!(s.column.as_ref().is_some_and(|c| !c.table_paragraphs));
+        s.run("format.changeCase", &json!({"mode": "lower"})).unwrap();
+        assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().text, "abc");
+        assert_eq!(s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().text, "abc");
+        let sel = s.sel.clone();
+        s.run("para.indent", &json!({})).unwrap();
+        assert!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().props.indent_left.is_some(), "first row stays in scope: sel={:?}", sel);
+        assert!(s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().props.indent_left.is_some(), "second row stays in scope: sel={:?}", sel);
+    }
+
+    #[test]
     fn clear_formatting_on_a_text_box_only_cell_targets_the_cell_paragraph() {
         // A cell whose only content is a text-box object yields a non-collapsed segment over the
         // object marker. Taking the block for per-row formatting used to drop the table-paragraph
@@ -1946,6 +1974,22 @@ mod tests {
         s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
         assert!(s.doc.styles.get("DefaultFaceX").is_some(), "defaultChr.style names this definition");
         assert!(s.doc.styles.get("DefaultBodyX").is_some(), "defaultPara.style names this definition");
+    }
+
+    #[test]
+    fn cleanup_keeps_the_old_style_in_paragraph_defaults() {
+        // `defaultPara.fmtChange.old.style` is written verbatim on native save; deleting its
+        // definition leaves a dangling id just like the run-level `fmtChange.old.style`
+        // (#10127 full-review finding 4902428231).
+        let mut s = session();
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.default_para.fmt_change =
+                PropChange::boxed(0, ParaProps { style: Some("OldDefaultFace".into()), ..Default::default() });
+            styles.styles.push(style("OldDefaultFace", "Old Default Face", StyleKind::Paragraph));
+        }
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("OldDefaultFace").is_some(), "defaultPara.fmtChange.old.style names this definition");
     }
 
     #[test]
