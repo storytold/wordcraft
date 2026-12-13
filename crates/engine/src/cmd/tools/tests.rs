@@ -3521,6 +3521,7 @@ fn compare_revised_only_inheriting_style_resolves_against_merged_base_without_or
     std::fs::write(&orig_path, serde_json::to_vec(&original).unwrap()).unwrap();
 
     let mut revised = Document::from_text("Item");
+    let _dummy = Arc::make_mut(&mut revised.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
     let num_rev = Arc::make_mut(&mut revised.numbering).add_list(wordcraft_doc::numbering::ListKind::Bullet);
     {
         let styles = Arc::make_mut(&mut revised.styles);
@@ -3612,6 +3613,7 @@ fn compare_style_definition_changes() {
     assert_eq!(rej_h1.chr.size, Some(16.0));
     assert!(rej_h1.chr_change.is_none());
     assert_eq!(rej_h1.para.space_after, Some(6.0));
+    assert!(rej_h1.para_change.is_none());
     assert!(rej_h1.para.fmt_change.is_none());
 
     // Accepting all changes keeps the revised properties and drops the revision.
@@ -3619,8 +3621,10 @@ fn compare_style_definition_changes() {
     accepted_s.run("review.acceptAll", &json!({})).unwrap();
     let acc_h1 = accepted_s.doc.styles.get("Heading1").expect("Heading1 after accept");
     assert_eq!(acc_h1.chr.size, Some(24.0));
+    assert!(acc_h1.chr_change.is_none());
     assert!(acc_h1.chr.fmt_change.is_none());
     assert_eq!(acc_h1.para.space_after, Some(18.0));
+    assert!(acc_h1.para_change.is_none());
     assert!(acc_h1.para.fmt_change.is_none());
 
     // With formatting: false, style differences are ignored.
@@ -4282,4 +4286,25 @@ fn resolve_style_and_style_diffs_handle_num_change() {
         crate::cmd::fmt_revisions::resolve_style_rev(&mut st_rev, 9, accept);
         assert!(st_rev.para.num_change.is_none(), "resolve_style_rev(accept={accept}) must clear matching rev");
     }
+}
+
+/// Verifies that paired CJK paragraphs diff by character by default when within MAX_CHAR_DIFF.
+#[test]
+fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
+    let orig = Document::from_text("会议改到周三下午。");
+    let rev = Document::from_text("会议改到周四下午。");
+
+    let mut s = Session::new(orig);
+    let path = std::env::temp_dir().join(format!("wc-compare-cjk-default-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let p = s.doc.body[0].as_para().unwrap();
+    let runs: Vec<_> = p.run_ranges().map(|(r, props)| (&p.text[r], props.ins, props.del)).collect();
+
+    assert!(runs.iter().any(|(t, _, del)| *t == "三" && del.is_some()), "三 must be marked as deleted");
+    assert!(runs.iter().any(|(t, ins, _)| *t == "四" && ins.is_some()), "四 must be marked as inserted");
+    assert!(runs.iter().any(|(t, ins, del)| t.contains("会议改到周") && ins.is_none() && del.is_none()));
+    assert!(runs.iter().any(|(t, ins, del)| t.contains("下午。") && ins.is_none() && del.is_none()));
 }
