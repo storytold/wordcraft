@@ -351,9 +351,12 @@ pub fn copy_styles(doc: &mut Document, src: &Document, ids: &[String]) -> Value 
         map.insert(st.id.clone(), target.clone());
         order.push((st.id.clone(), target));
     }
-    // References to `src` ids → the document's ids (copied styles, or same-named ones).
+    // References to `src` ids → the document's ids (copied styles, or same-named ones of the
+    // same kind; a same-named style of another kind is not a valid target).
     let resolve = |doc: &Document, map: &HashMap<String, String>, r: &str| -> Option<String> {
-        map.get(r).cloned().or_else(|| sheet.get(r).and_then(|st| same_name(doc, st)))
+        map.get(r)
+            .cloned()
+            .or_else(|| sheet.get(r).and_then(|st| same_name(doc, st).filter(|id| doc.styles.get(id).is_some_and(|d| d.kind == st.kind))))
     };
     let mut nums: HashMap<u32, u32> = HashMap::new();
     for (src_id, target) in order {
@@ -536,6 +539,45 @@ mod tests {
         s.path = Some(PathBuf::from("//fileserver/share/Letter.docx"));
         let err = s.run("tools.updateStyles", &json!({"path": "Report.dotx"})).unwrap_err().to_string();
         assert!(err.contains("not a local file"), "{err}");
+    }
+
+    /// A copied style that inherits its list keeps the imported list when the document's
+    /// same-named base is of another kind, or when its chain is deeper than the ancestor limit.
+    #[test]
+    fn copied_inherited_numbering_survives_incompatible_base_and_deep_chain() {
+        let list = |t: &mut Document| Arc::make_mut(&mut t.numbering).add_list(ListKind::Numbered);
+        let para = |id: &str, based_on: Option<String>, num: u32, inherit: bool| Style {
+            id: id.into(),
+            name: id.into(),
+            kind: StyleKind::Paragraph,
+            based_on,
+            para: wordcraft_doc::props::ParaProps { numbering: Some(NumRef { num, level: 0 }), ..Default::default() },
+            numbering_from_base: inherit,
+            ..Default::default()
+        };
+
+        let mut src = Document::new();
+        let num = list(&mut src);
+        Arc::make_mut(&mut src.styles).upsert(para("Base", None, num, false));
+        Arc::make_mut(&mut src.styles).upsert(para("Child", Some("Base".into()), num, true));
+        let mut doc = Document::new();
+        Arc::make_mut(&mut doc.styles).upsert(Style { id: "Base".into(), name: "Base".into(), kind: StyleKind::Character, ..Default::default() });
+        copy_styles(&mut doc, &src, &["Child".into()]);
+        let child = doc.styles.get("Child").unwrap();
+        assert_ne!(child.based_on.as_deref(), Some("Base"), "a character style is not a paragraph style's base");
+        assert!(child.para.numbering.is_some_and(|n| n.num != 0), "{:?}", child.para.numbering);
+
+        let mut src = Document::new();
+        let num = list(&mut src);
+        Arc::make_mut(&mut src.styles).upsert(para("S0", None, num, false));
+        for i in 1..40 {
+            Arc::make_mut(&mut src.styles).upsert(para(&format!("S{i}"), Some(format!("S{}", i - 1)), num, true));
+        }
+        let mut doc = Document::new();
+        copy_styles(&mut doc, &src, &["S39".into()]);
+        let top = doc.styles.get("S0").unwrap().para.numbering.unwrap().num;
+        assert_ne!(top, 0);
+        assert_eq!(doc.styles.get("S39").unwrap().para.numbering.map(|n| n.num), Some(top), "a truncated walk keeps the copied list");
     }
 
     #[test]

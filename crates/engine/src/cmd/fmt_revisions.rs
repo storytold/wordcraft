@@ -480,8 +480,10 @@ pub(crate) fn recompute_inherited_numbering(sheet: &mut StyleSheet) -> Vec<Strin
         let mut visited = [usize::MAX; MAX_CHAIN];
         let mut seen = 0usize;
         let mut found_num = None;
+        let mut truncated = false;
         while let Some(idx) = cur {
             if seen >= MAX_CHAIN || visited[..seen].contains(&idx) {
+                truncated = true;
                 break;
             }
             visited[seen] = idx;
@@ -494,6 +496,11 @@ pub(crate) fn recompute_inherited_numbering(sheet: &mut StyleSheet) -> Vec<Strin
                 break;
             }
             cur = parent.get(idx).copied().flatten();
+        }
+        // A walk cut short by the ancestor limit or a cycle is inconclusive: keep the stored list
+        // rather than clearing it, which is reserved for a chain that really ends without one.
+        if truncated && found_num.is_none() {
+            continue;
         }
         let next = Some(NumRef { num: found_num.unwrap_or(0), level });
         if let Some(st) = sheet.styles.get_mut(i)
