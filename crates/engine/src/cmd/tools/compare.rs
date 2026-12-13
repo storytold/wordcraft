@@ -1407,7 +1407,9 @@ fn merge_fmt_change<T: Clone + PartialEq>(
     let own = prior.filter(|c| doc.revisions.get(c.rev as usize).is_some_and(|r| r.author == ctx.author));
     let baseline = own.map(|c| c.old.clone()).unwrap_or(old);
     if baseline == *new {
-        return None;
+        // Reverted to the author's own baseline: nothing left to reject. Another author's pending
+        // change stays, so it remains rejectable.
+        return if own.is_some() { None } else { prior.cloned().map(Box::new) };
     }
     if !ctx.opts.formatting {
         return prior.cloned().map(Box::new);

@@ -3607,3 +3607,36 @@ fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
     assert!(runs.iter().any(|(t, ins, del)| t.contains("会议改到周") && ins.is_none() && del.is_none()));
     assert!(runs.iter().any(|(t, ins, del)| t.contains("下午。") && ins.is_none() && del.is_none()));
 }
+
+/// #5861: an unchanged paragraph keeps another author's pending formatting change, so it stays
+/// rejectable.
+#[test]
+fn compare_unchanged_formatting_keeps_foreign_fmt_change() {
+    let mut orig = Document::from_text("keep old");
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "Alice".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    {
+        let p = orig.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.props.style = Some("Heading1".into());
+        p.props.fmt_change =
+            wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::ParaProps { style: Some("Normal".into()), ..Default::default() });
+    }
+    let mut s = Session::new(orig);
+
+    let mut rev = Document::from_text("keep new");
+    rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("Heading1".into());
+    let path = std::env::temp_dir().join(format!("wc-compare-foreign-fmt-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let p = s.doc.body[0].as_para().unwrap();
+    let ch = p.props.fmt_change.as_ref().expect("Alice's pending formatting change must survive");
+    assert_eq!(s.doc.revisions[ch.rev as usize].author, "Alice");
+    assert_eq!(ch.old.style.as_deref(), Some("Normal"));
+}
