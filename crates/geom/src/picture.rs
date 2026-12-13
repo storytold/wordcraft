@@ -478,12 +478,57 @@ fn skip_doctype(mut bytes: &[u8]) -> Option<&[u8]> {
     None
 }
 
+/// The most a gzip stream is inflated to look for a metafile header: an EMF header is 44 bytes
+/// to the signature, a WMF 6. The rest of the stream is never read.
+const GZIP_PEEK: usize = 256;
+
+/// The first bytes (at most [`GZIP_PEEK`]) a gzip member inflates to, or `None` when `bytes` are not
+/// a gzip header with the deflate method. A truncated or damaged stream gives the bytes that came
+/// out before it failed.
+fn gzip_prefix(bytes: &[u8]) -> Option<Vec<u8>> {
+    use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF};
+    // ID1, ID2, CM = deflate, FLG without the reserved bits; then MTIME, XFL, OS.
+    let [0x1f, 0x8b, 0x08, flg, ..] = *bytes else { return None };
+    if flg & 0xe0 != 0 || bytes.len() < 10 {
+        return None;
+    }
+    let mut at = 10usize;
+    if flg & 4 != 0 {
+        // FEXTRA: a two-byte length, then that many bytes.
+        let len = usize::from(u16::from_le_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]));
+        at = at.checked_add(2 + len)?;
+    }
+    for bit in [8, 16] {
+        // FNAME, FCOMMENT: zero-terminated.
+        if flg & bit != 0 {
+            at = at.checked_add(bytes.get(at..)?.iter().position(|&b| b == 0)? + 1)?;
+        }
+    }
+    if flg & 2 != 0 {
+        // FHCRC.
+        at = at.checked_add(2)?;
+    }
+    let deflate = bytes.get(at..)?;
+    let mut out = vec![0u8; GZIP_PEEK];
+    let mut state = DecompressorOxide::new();
+    // No more-input flag: a stream that ends early is reported, with the output so far.
+    let (_, _, written) = decompress(&mut state, deflate, &mut out, 0, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+    out.truncate(written);
+    Some(out)
+}
+
 /// Whether `bytes` are a picture format that WordCraft recognizes but does not draw: one the shared
 /// detector ([`detect`]) names (Netpbm, ICO, AVIF, JPEG 2000 and others), a Photoshop document
-/// (which [`inspect_raster`] reads), or SVG. A container that only shares a header with other
-/// things (gzip, OLE) is not enough.
+/// (which [`inspect_raster`] reads), SVG, an Apple PICT, or a gzip-compressed EMF or WMF (`.emz`,
+/// `.wmz`: nothing inflates these first). A gzip stream is only believed when its first inflated
+/// bytes, a bounded prefix, start like an EMF or WMF; a container that only shares a header with
+/// other things (OLE, gzip of anything else) is not enough.
 fn is_known_unsupported_format(bytes: &[u8]) -> bool {
-    detect(bytes).is_some() || bytes.starts_with(b"8BPS") || is_svg(bytes)
+    detect(bytes).is_some()
+        || bytes.starts_with(b"8BPS")
+        || is_svg(bytes)
+        || craft_metafile::is_pict(bytes)
+        || gzip_prefix(bytes).is_some_and(|p| craft_metafile::is_metafile(&p))
 }
 
 /// Whether a raster picture decodes for drawing, by the rule the exporters use ([`probe`] within
@@ -604,12 +649,122 @@ mod tests {
         assert!(unsupported(b"qoif\x00\x00\x00\x01\x00\x00\x00\x01\x03\x00"));
         assert!(unsupported(b"8BPS\x00\x01"));
         assert!(unsupported(&[0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0]));
-        // A gzip stream or an OLE compound file is not a picture just for its container header.
+        // A gzip stream or an OLE compound file is not a picture just for its container header: a
+        // header-only stub holds nothing that inflates to a metafile.
         assert!(corrupt(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]));
         assert!(corrupt(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0, 0, 0]));
         // A "P" that isn't a Netpbm header stays corrupt.
         assert!(corrupt(b"Pxyz"));
         assert!(corrupt(b"P6"));
+    }
+
+    /// A gzip member around `deflated` (raw deflate): the 10-byte header plus `extra` header fields
+    /// selected by `flg`, and a zero trailer (CRC and length are never checked).
+    fn gzip_with(flg: u8, extra: &[u8], deflated: &[u8]) -> Vec<u8> {
+        let mut v = vec![0x1f, 0x8b, 0x08, flg, 0, 0, 0, 0, 0, 3];
+        v.extend_from_slice(extra);
+        v.extend_from_slice(deflated);
+        v.extend_from_slice(&[0; 8]);
+        v
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        gzip_with(0, &[], &miniz_oxide::deflate::compress_to_vec(data, 6))
+    }
+
+    fn emf() -> Vec<u8> {
+        let mut v = vec![0u8; 88];
+        v[0..4].copy_from_slice(&1u32.to_le_bytes());
+        v[4..8].copy_from_slice(&88u32.to_le_bytes());
+        v[40..44].copy_from_slice(&0x464D_4520u32.to_le_bytes());
+        v
+    }
+
+    fn wmf(placeable: bool) -> Vec<u8> {
+        let mut v = Vec::new();
+        if placeable {
+            v.extend_from_slice(&0x9AC6_CDD7u32.to_le_bytes());
+            v.extend_from_slice(&[0; 16]);
+        }
+        for w in [1u16, 9, 0x300, 0, 0, 0, 0, 0, 0] {
+            v.extend_from_slice(&w.to_le_bytes());
+        }
+        v
+    }
+
+    /// `.emz` and `.wmz` are gzip-compressed metafiles that nothing inflates before drawing: a
+    /// recognized format we can't draw yet, not a broken part. The check looks only at a bounded
+    /// prefix of the inflated bytes (#9471).
+    #[test]
+    fn gzip_of_a_metafile_is_unsupported_and_gzip_of_anything_else_is_corrupt() {
+        let unsupported = |b: &[u8]| check_for_drawing(b, 100) == Err(DrawFailure::UnsupportedFormat);
+        let corrupt = |b: &[u8]| check_for_drawing(b, 100) == Err(DrawFailure::Corrupt);
+        assert!(unsupported(&gzip(&emf())));
+        assert!(unsupported(&gzip(&wmf(false))));
+        assert!(unsupported(&gzip(&wmf(true))));
+        assert!(corrupt(&gzip(b"not a metafile, just text that is gzipped")));
+        assert!(corrupt(&gzip(&[])));
+        // A metafile header with a long body is read for its prefix only: a big stream is not inflated.
+        let mut big = emf();
+        big.resize(8 << 20, 7);
+        assert!(unsupported(&gzip(&big)));
+        // Truncated after enough deflated bytes for the header (a stored block keeps them in order).
+        let mut stored = vec![0x01];
+        stored.extend_from_slice(&(emf().len() as u16).to_le_bytes());
+        stored.extend_from_slice(&(!(emf().len() as u16)).to_le_bytes());
+        stored.extend_from_slice(&emf());
+        let whole = gzip_with(0, &[], &stored);
+        assert!(unsupported(&whole[..10 + 5 + 44]));
+        assert!(corrupt(&whole[..10 + 5 + 43]));
+        let compressed = gzip(&emf());
+        assert!(unsupported(&compressed[..compressed.len() - 8]));
+        // Optional header fields (extra, name, comment, header CRC) are skipped, bounds-checked.
+        let deflated = miniz_oxide::deflate::compress_to_vec(&emf(), 6);
+        let extra = [3, 0, b'a', b'b', b'c'];
+        assert!(unsupported(&gzip_with(4, &extra, &deflated)));
+        assert!(unsupported(&gzip_with(8, b"logo.emf\0", &deflated)));
+        assert!(unsupported(&gzip_with(16, b"a comment\0", &deflated)));
+        assert!(unsupported(&gzip_with(2, &[0, 0], &deflated)));
+        assert!(corrupt(&gzip_with(4, &[0xff, 0xff, 1], &deflated)));
+        assert!(corrupt(&gzip_with(8, b"no terminator", &[])));
+        // Reserved flag bits and a method other than deflate are not gzip we read.
+        assert!(corrupt(&gzip_with(0x20, &[], &deflated)));
+        let mut other_method = gzip(&emf());
+        other_method[2] = 7;
+        assert!(corrupt(&other_method));
+    }
+
+    /// An Apple PICT has no magic at offset 0: a version opcode follows `picSize` and the frame,
+    /// after an optional 512-byte file header.
+    #[test]
+    fn pict_is_unsupported_and_near_misses_are_corrupt() {
+        let unsupported = |b: &[u8]| check_for_drawing(b, 100) == Err(DrawFailure::UnsupportedFormat);
+        let corrupt = |b: &[u8]| check_for_drawing(b, 100) == Err(DrawFailure::Corrupt);
+        let pict = |frame: [u16; 4], version: &[u8]| {
+            let mut v = vec![0, 0];
+            for c in frame {
+                v.extend_from_slice(&c.to_be_bytes());
+            }
+            v.extend_from_slice(version);
+            v.extend_from_slice(&[0; 16]);
+            v
+        };
+        let v2 = [0x00, 0x11, 0x02, 0xff, 0x0c, 0x00];
+        let sane = [0, 0, 20, 30];
+        let bare = pict(sane, &v2);
+        assert!(unsupported(&bare));
+        let mut with_header = vec![0u8; 512];
+        with_header.extend_from_slice(&bare);
+        assert!(unsupported(&with_header));
+        assert!(unsupported(&pict(sane, &[0x11, 0x01])));
+        // Near misses: no header opcode after the v2 version, an empty or inverted frame, a lone
+        // v1 version byte pair elsewhere, and bytes that only start like a frame.
+        assert!(corrupt(&pict(sane, &[0x00, 0x11, 0x02, 0xff])));
+        assert!(corrupt(&pict([0, 0, 0, 30], &v2)));
+        assert!(corrupt(&pict([20, 30, 0, 0], &[0x11, 0x01])));
+        assert!(corrupt(&pict(sane, &[0x00, 0x11, 0x03, 0xff, 0x0c, 0x00])));
+        assert!(corrupt(&bare[..11]));
+        assert!(corrupt(&[0x11, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
     }
 
     #[test]

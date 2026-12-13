@@ -9338,8 +9338,10 @@ name = "wordcraft-geom"
 version = "0.20.1"
 dependencies = [
  "craft-image-codecs",
+ "craft-metafile",
  "craft-tiff",
  "image",
+ "miniz_oxide 0.9.1",
  "serde",
 ]
 
