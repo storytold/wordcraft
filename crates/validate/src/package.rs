@@ -981,24 +981,91 @@ fn stream_binary_entry<R: Read>(f: &mut R, read_cap: u64, scratch: &mut [u8]) ->
     }
 }
 
-/// Stream a failing compressed entry into a caller-owned discard buffer using the same initial
-/// capacity and doubling read boundaries as `Vec::with_capacity(init)` + `read_to_end`, clamped to
-/// `scratch.len()` so peak memory stays O(1) even on multi-hundred-megabyte corrupt streams.
-fn stream_discard_with_read_to_end_bounds<R: Read>(f: &mut R, declared_size: u64, read_cap: u64, scratch: &mut [u8]) -> Result<u64, u64> {
-    let mut virtual_cap = declared_size.min(read_cap).min(1 << 20);
-    let mut read_total: u64 = 0;
-    let mut limited = f.take(read_cap.saturating_add(1));
+const REPLAY_DEFAULT_BUF_SIZE: usize = 8_192;
+const REPLAY_PROBE_SIZE: usize = 32;
+/// Maximum physical scratch allocation for corrupt-DEFLATE `read_to_end` replay (9 MiB).
+/// Strictly above the 8,455,694-byte single-read bound (8,455,434 max RFC 1951 output from one
+/// 8 KiB `zip` `BufReader` chunk + 260-byte `zlib-rs` `INFLATE_FAST_MIN_LEFT` threshold) so every
+/// `Deflated` `ZipFile::read` behaves identically to an unbounded `Vec`.
+const MAX_REPLAY_SCRATCH_BYTES: usize = 9 * 1024 * 1024;
+
+fn grow_amortized(cap: usize, len: usize, additional: usize) -> usize {
+    cap.saturating_mul(2).max(len.saturating_add(additional)).max(8)
+}
+
+fn read_retrying_interrupted<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     loop {
-        if virtual_cap.saturating_sub(read_total) < 32 {
-            virtual_cap = virtual_cap.saturating_mul(2).max(read_total.saturating_add(32));
-        }
-        let spare = virtual_cap.saturating_sub(read_total);
-        let chunk_len = usize::try_from(spare).unwrap_or(scratch.len()).min(scratch.len()).max(1);
-        match limited.read(&mut scratch[..chunk_len]) {
-            Ok(0) => return Ok(read_total),
-            Ok(n) => read_total = read_total.saturating_add(n as u64),
+        match r.read(buf) {
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(read_total),
+            other => return other,
+        }
+    }
+}
+
+/// Replay a failing compressed entry through a bounded virtual-`Vec` emulation of
+/// `std::io::default_read_to_end`, matching `Vec::with_capacity(declared_size.min(read_cap).min(1 << 20))`
+/// paired with `f.take(read_cap.saturating_add(1)).read_to_end(&mut buf)` while capping physical
+/// scratch storage at [`MAX_REPLAY_SCRATCH_BYTES`] (9 MiB) grown lazily on demand.
+fn stream_discard_with_read_to_end_bounds<R: Read>(f: &mut R, declared_size: u64, read_cap: u64, replay_scratch: &mut Vec<u8>) -> Result<u64, u64> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "bounded virtual-Vec read_to_end replay scratch capped at 9 MiB for one failing compressed binary entry";
+        loss: "stream decompression failure";
+        fallback: "return exact partial decompressed byte count delivered before failure";
+        package_loss: "independent";
+    }
+    let start_cap = usize::try_from(declared_size.min(read_cap).min(1 << 20)).unwrap_or(1 << 20);
+    let mut len: usize = 0;
+    let mut cap: usize = start_cap;
+    let mut initialized: usize = 0;
+    let mut max_read_size: usize = REPLAY_DEFAULT_BUF_SIZE;
+    let mut limited = f.take(read_cap.saturating_add(1));
+
+    loop {
+        if cap.saturating_sub(len) < REPLAY_PROBE_SIZE && cap == start_cap {
+            let mut probe = [0u8; REPLAY_PROBE_SIZE];
+            match read_retrying_interrupted(&mut limited, &mut probe) {
+                Ok(0) => return Ok(len as u64),
+                Ok(n) => {
+                    if cap.saturating_sub(len) < n {
+                        cap = grow_amortized(cap, len, n);
+                    }
+                    len = len.saturating_add(n);
+                    initialized = initialized.saturating_sub(n);
+                    continue;
+                }
+                Err(_) => return Err(len as u64),
+            }
+        }
+
+        if cap.saturating_sub(len) < REPLAY_PROBE_SIZE {
+            cap = grow_amortized(cap, len, REPLAY_PROBE_SIZE);
+        }
+
+        let spare_cap = cap.saturating_sub(len);
+        let buf_cap = spare_cap.min(max_read_size);
+        if initialized <= REPLAY_PROBE_SIZE && buf_cap > initialized {
+            initialized = buf_cap;
+        }
+
+        let phys_len = initialized.min(MAX_REPLAY_SCRATCH_BYTES);
+        if replay_scratch.len() < phys_len {
+            replay_scratch.clear();
+            replay_scratch.reserve_exact(phys_len);
+            replay_scratch.resize(phys_len, 0);
+        }
+
+        match read_retrying_interrupted(&mut limited, &mut replay_scratch[..phys_len]) {
+            Ok(0) => return Ok(len as u64),
+            Ok(filled) => {
+                len = len.saturating_add(filled);
+                initialized = initialized.saturating_sub(filled);
+                if filled == buf_cap && buf_cap == max_read_size {
+                    max_read_size = max_read_size.saturating_mul(2);
+                }
+            }
+            Err(_) => return Err(len as u64),
         }
     }
 }
@@ -1083,8 +1150,8 @@ struct ReplayEntry {
 enum LoadEntryResult {
     Done(Entry),
     /// A compressed binary entry failed streaming decompression with a non-checksum error; replay
-    /// into the fixed discard scratch buffer using `read_to_end`-equivalent read boundaries so
-    /// partial-output budget accounting stays accurate in O(1) memory.
+    /// through an ephemeral bounded virtual-`Vec` `read_to_end` discard buffer (<= 9 MiB) so
+    /// partial-output budget accounting matches `read_to_end` without accumulating whole-part output.
     ReplayCorrupt(ReplayEntry),
 }
 
@@ -1192,17 +1259,25 @@ fn load_opened_entry<R: Read>(
     }
 }
 
-/// Replay a failed compressed binary stream through the fixed `scratch` discard buffer using
-/// `read_to_end`-equivalent read boundaries so partial decompressed bytes produced before a
-/// DEFLATE/format error are charged to `total` without accumulating whole-part output in memory.
+/// Replay a failed compressed binary stream through a local ephemeral virtual-`Vec` `read_to_end`
+/// discard buffer (lazily grown up to [`MAX_REPLAY_SCRATCH_BYTES`] and dropped immediately on
+/// return) so partial decompressed bytes produced before a DEFLATE/format error match `read_to_end`
+/// byte-for-byte without accumulating whole-part output or retaining replay capacity past this entry.
 fn replay_corrupt_binary_entry<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     req: ReplayEntry,
     total: &mut u64,
-    scratch: &mut [u8],
     io_ctx: &LoadIoContext<'_>,
     acc: &mut Acc,
 ) -> std::io::Result<Entry> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "ephemeral replay scratch buffer allocated per failing compressed binary entry and dropped before returning";
+        loss: "archive reopen or decompression failure";
+        fallback: "propagate OS I/O or changed-file errors on disk sources; charge exact read_to_end partial byte count and mark part incomplete";
+        package_loss: "independent";
+    }
     let name = req.name;
     let meta = req.meta;
     let read_cap = req.read_cap;
@@ -1221,7 +1296,9 @@ fn replay_corrupt_binary_entry<R: Read + Seek>(
             return Ok(blank_entry(name, false));
         }
     };
-    let read_res = stream_discard_with_read_to_end_bounds(&mut f, meta.declared_size, read_cap, scratch);
+    let mut replay_scratch = Vec::new();
+    let read_res = stream_discard_with_read_to_end_bounds(&mut f, meta.declared_size, read_cap, &mut replay_scratch);
+    drop(replay_scratch);
     io_ctx.check_io_error()?;
     match read_res {
         Err(partial) => {
@@ -1416,7 +1493,7 @@ pub(crate) fn load<'a>(source: impl Into<ArchiveSource<'a>>, acc: &mut Acc) -> s
             LoadEntryResult::Done(entry) => entries.push(entry),
             LoadEntryResult::ReplayCorrupt(req) => {
                 drop(f);
-                entries.push(replay_corrupt_binary_entry(&mut zip, req, &mut total, &mut scratch, &io_ctx, acc)?);
+                entries.push(replay_corrupt_binary_entry(&mut zip, req, &mut total, &io_ctx, acc)?);
             }
         }
     }
@@ -4299,5 +4376,200 @@ mod tests {
         assert_eq!(aligned(&["word/media/a/b c.png", "word/media/a/b%20c.png"], "media/a%2Fb%20c.png", true), "word/media/a%2Fb%20c.png");
         assert_eq!(aligned(&["word/media/café.png"], "media/caf%C3%A9.png", true), "word/media/café.png");
         assert_eq!(aligned(&["word/media/café image.png"], "media/caf%C3%A9%20image.png", true), "word/media/caf%C3%A9%20image.png");
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReadStep {
+        Full,
+        Exact(usize),
+        Leave(usize),
+        Interrupted,
+        Error,
+        Eof,
+    }
+
+    struct ScriptedReader {
+        steps: Vec<ReadStep>,
+        pos: usize,
+        offered: Vec<usize>,
+    }
+
+    impl ScriptedReader {
+        fn new(steps: Vec<ReadStep>) -> Self {
+            Self { steps, pos: 0, offered: Vec::new() }
+        }
+    }
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.offered.push(buf.len());
+            let step = self.steps.get(self.pos).copied().unwrap_or(ReadStep::Eof);
+            self.pos += 1;
+            match step {
+                ReadStep::Full => Ok(buf.len()),
+                ReadStep::Exact(n) => Ok(n.min(buf.len())),
+                ReadStep::Leave(rem) => Ok(buf.len().saturating_sub(rem).max(1).min(buf.len())),
+                ReadStep::Interrupted => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "interrupted")),
+                ReadStep::Error => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "corrupt")),
+                ReadStep::Eof => Ok(0),
+            }
+        }
+    }
+
+    fn assert_replay_matches_std(label: &str, declared_size: u64, read_cap: u64, steps: &[ReadStep]) {
+        let start_cap = usize::try_from(declared_size.min(read_cap).min(1 << 20)).unwrap_or(1 << 20);
+        let mut std_reader = ScriptedReader::new(steps.to_vec());
+        let mut std_buf = Vec::with_capacity(start_cap);
+        let std_res = match (&mut std_reader).take(read_cap.saturating_add(1)).read_to_end(&mut std_buf) {
+            Ok(_) => Ok(std_buf.len() as u64),
+            Err(_) => Err(std_buf.len() as u64),
+        };
+
+        let mut replay_reader = ScriptedReader::new(steps.to_vec());
+        let mut replay_scratch = Vec::new();
+        let replay_res = stream_discard_with_read_to_end_bounds(&mut replay_reader, declared_size, read_cap, &mut replay_scratch);
+
+        assert!(replay_scratch.capacity() <= MAX_REPLAY_SCRATCH_BYTES, "{label}: replay_scratch exceeded cap: {}", replay_scratch.capacity());
+        if std_reader.offered.iter().all(|&n| n <= MAX_REPLAY_SCRATCH_BYTES) {
+            assert_eq!(
+                replay_reader.offered, std_reader.offered,
+                "{label} (declared={declared_size}, read_cap={read_cap}): offered buffer lengths diverged"
+            );
+            assert_eq!(replay_res, std_res, "{label} (declared={declared_size}, read_cap={read_cap}): returned byte count diverged");
+        }
+    }
+
+    fn deterministic_script(seed: &mut u64, len: usize, end_with_err: bool) -> Vec<ReadStep> {
+        let mut next = || {
+            let mut x = *seed;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *seed = x;
+            x
+        };
+        let mut steps = Vec::with_capacity(len + 1);
+        for _ in 0..len {
+            let step = match next() % 11 {
+                0 | 1 => ReadStep::Full,
+                2 => ReadStep::Leave(1),
+                3 => ReadStep::Leave(17),
+                4 => ReadStep::Leave(31),
+                5 => ReadStep::Leave(32),
+                6 => ReadStep::Leave(33),
+                7 => ReadStep::Leave(4096),
+                8 => ReadStep::Exact(1 + (next() as usize % 64)),
+                9 => ReadStep::Exact(1 + (next() as usize % 9000)),
+                _ => ReadStep::Interrupted,
+            };
+            steps.push(step);
+        }
+        steps.push(if end_with_err { ReadStep::Error } else { ReadStep::Eof });
+        steps
+    }
+
+    /// Direct equivalence between `stream_discard_with_read_to_end_bounds` and
+    /// `(&mut reader).take(limit).read_to_end(&mut Vec::with_capacity(start_cap))`.
+    #[test]
+    fn virtual_vec_replay_matches_std_read_to_end_exactly() {
+        let start_caps: &[u64] = &[0, 1, 7, 8, 16, 31, 32, 33, 100, 4097, 8192, 65_536, 500_000, 1 << 20];
+        let scripted_cases: &[(&str, &[ReadStep])] = &[
+            ("immediate-eof", &[ReadStep::Eof]),
+            ("immediate-err", &[ReadStep::Error]),
+            ("interrupted-then-err", &[ReadStep::Interrupted, ReadStep::Interrupted, ReadStep::Error]),
+            ("interrupted-then-eof", &[ReadStep::Interrupted, ReadStep::Eof]),
+            ("full-ramp-to-err", &[ReadStep::Full, ReadStep::Full, ReadStep::Full, ReadStep::Full, ReadStep::Full, ReadStep::Full, ReadStep::Error]),
+            ("full-ramp-to-eof", &[ReadStep::Full, ReadStep::Full, ReadStep::Full, ReadStep::Full, ReadStep::Full, ReadStep::Eof]),
+            (
+                "short-leave-lt32-and-ge32",
+                &[
+                    ReadStep::Interrupted,
+                    ReadStep::Leave(31),
+                    ReadStep::Leave(32),
+                    ReadStep::Leave(33),
+                    ReadStep::Leave(1),
+                    ReadStep::Exact(7),
+                    ReadStep::Interrupted,
+                    ReadStep::Full,
+                    ReadStep::Leave(100),
+                    ReadStep::Exact(31),
+                    ReadStep::Error,
+                ],
+            ),
+            (
+                "probe-loop-tiny-reads",
+                &[
+                    ReadStep::Exact(1),
+                    ReadStep::Interrupted,
+                    ReadStep::Exact(5),
+                    ReadStep::Exact(10),
+                    ReadStep::Exact(15),
+                    ReadStep::Exact(32),
+                    ReadStep::Leave(31),
+                    ReadStep::Full,
+                    ReadStep::Error,
+                ],
+            ),
+        ];
+
+        for &cap in start_caps {
+            for &(name, steps) in scripted_cases {
+                assert_replay_matches_std(name, cap, 16 * 1024 * 1024, steps);
+            }
+            // Also verify `declared_size` clamping against `read_cap` and `1 << 20`, plus `Take` cutoffs.
+            for &read_cap in &[0u64, 15, 31, 32, 100, 4096, 20_000, 100_000] {
+                assert_replay_matches_std("take-cutoff-full", cap, read_cap, &[ReadStep::Full; 24]);
+                assert_replay_matches_std(
+                    "take-cutoff-short",
+                    cap,
+                    read_cap,
+                    &[
+                        ReadStep::Exact(7),
+                        ReadStep::Leave(31),
+                        ReadStep::Leave(32),
+                        ReadStep::Interrupted,
+                        ReadStep::Full,
+                        ReadStep::Full,
+                        ReadStep::Error,
+                    ],
+                );
+            }
+        }
+        // `declared_size` larger than 1 MiB must clamp `start_cap` to `1 << 20`.
+        assert_replay_matches_std(
+            "declared-above-1mib",
+            50 * 1024 * 1024,
+            16 * 1024 * 1024,
+            &[ReadStep::Full, ReadStep::Leave(32), ReadStep::Leave(31), ReadStep::Full, ReadStep::Error],
+        );
+
+        // Deterministic randomized sweep across every `start_cap`.
+        let mut seed = 0x8122_C0DE_u64;
+        for &cap in start_caps {
+            for trial in 0..64 {
+                let steps = deterministic_script(&mut seed, 4 + (trial % 16), trial % 2 == 0);
+                let read_cap = if trial % 5 == 0 { 1024 + (trial as u64) * 3000 } else { 16 * 1024 * 1024 };
+                assert_replay_matches_std("randomized", cap, read_cap, &steps);
+            }
+        }
+        // Explicitly pin `cap == start_cap` transitions across `cap - len` = 33 -> 32 -> 31.
+        for &cap in &[32u64, 33, 64] {
+            assert_replay_matches_std(
+                "start-cap-probe-boundary",
+                cap,
+                16 * 1024 * 1024,
+                &[ReadStep::Leave(33), ReadStep::Leave(32), ReadStep::Exact(1), ReadStep::Exact(1), ReadStep::Full, ReadStep::Error],
+            );
+        }
+
+        // Verify physical scratch clamp at `MAX_REPLAY_SCRATCH_BYTES` when `max_read_size` grows past 9 MiB.
+        let mut big_reader = ScriptedReader::new([ReadStep::Full; 18].into_iter().chain(std::iter::once(ReadStep::Error)).collect());
+        let mut big_scratch = Vec::new();
+        let big_res = stream_discard_with_read_to_end_bounds(&mut big_reader, 1 << 20, 64 * 1024 * 1024, &mut big_scratch);
+        assert!(big_res.is_err());
+        assert_eq!(big_scratch.len(), MAX_REPLAY_SCRATCH_BYTES);
+        assert_eq!(big_scratch.capacity(), MAX_REPLAY_SCRATCH_BYTES);
+        assert!(big_reader.offered.iter().all(|&n| n <= MAX_REPLAY_SCRATCH_BYTES));
+        assert!(big_reader.offered.contains(&MAX_REPLAY_SCRATCH_BYTES));
     }
 }
