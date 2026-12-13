@@ -241,8 +241,8 @@ fn colliding_footnotes_note_pr_and_positive_findings_are_entry_order_independent
     assert_order_invariant(&f1, &r1, "footnotes NOTE-PR");
     assert!(!f1.findings.iter().any(|f| matches!(f.rule, "NOTE-PR-LISTING" | "NOTE-PR-DANGLING")), "{f1:?}");
 
-    // 2. Positive duplicate NOTE-DUP inside one twin (tests xml.parts scan-layer determinism and
-    // pins that ASCII-first spelling `word/Footnotes.xml` is the retained spelling).
+    // 2. Positive within-body duplicate NOTE-DUP inside either twin must be preserved in both
+    // archive orders (per-source duplicate check before discarding non-selected collided facts).
     let mut dup_base = Doc::minimal();
     dup_base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES)]));
     dup_base.set_doc_rels(&rel("rFn", "footnotes", "footnotes.xml"));
@@ -251,7 +251,10 @@ fn colliding_footnotes_note_pr_and_positive_findings_are_entry_order_independent
     let f2 = validate_bytes(&build_with_pair(&dup_base, ("word/footnotes.xml", dup_notes.clone()), ("word/Footnotes.xml", empty.clone()), false));
     let r2 = validate_bytes(&build_with_pair(&dup_base, ("word/footnotes.xml", dup_notes.clone()), ("word/Footnotes.xml", empty.clone()), true));
     assert_order_invariant(&f2, &r2, "footnotes NOTE-DUP in lowercase twin");
-    assert!(!f2.findings.iter().any(|f| f.rule == "NOTE-DUP"), "ASCII-first empty `word/Footnotes.xml` wins retention over lowercase twin: {f2:?}");
+    assert!(
+        f2.findings.iter().any(|f| f.rule == "NOTE-DUP" && f.part.as_deref() == Some("word/footnotes.xml")),
+        "within-body duplicate in lowercase `word/footnotes.xml` must emit NOTE-DUP in both orders: {f2:?}"
+    );
 
     let f2b = validate_bytes(&build_with_pair(&dup_base, ("word/Footnotes.xml", dup_notes.clone()), ("word/footnotes.xml", empty.clone()), false));
     let r2b = validate_bytes(&build_with_pair(&dup_base, ("word/Footnotes.xml", dup_notes), ("word/footnotes.xml", empty.clone()), true));
@@ -1156,7 +1159,11 @@ fn round3_major_b_slash_alias_inside_case_group_preserves_independent_xml() {
             &[("word/footnotes.xml", fn_xml(&[2])), ("word/Footnotes.xml", fn_xml(&[3])), ("/word/Footnotes.xml", fn_xml(&[1, 1]))],
         );
         assert_all_permutations_invariant(&dup_on_slashed, "Major B NOTE-DUP on slashed alias");
-        assert!(!dup_on_slashed[0].findings.iter().any(|f| f.rule == "NOTE-DUP"));
+        assert!(
+            dup_on_slashed[0].findings.iter().any(|f| f.rule == "NOTE-DUP" && f.part.as_deref() == Some("word/Footnotes.xml")),
+            "within-body duplicate in distinct `/word/Footnotes.xml` alias must also emit NOTE-DUP: {:?}",
+            dup_on_slashed[0].findings
+        );
     }
 
     // 3. Real reader collapse on `/word/Footnotes.xml` (2 copies) alongside distinct `word/Footnotes.xml`
@@ -2013,6 +2020,78 @@ fn cr5_4903320475_rel_typed_omits_credit_when_both_paths_skip() {
             reports[0].checks_run.contains(&"REL-TYPED"),
             "REL-TYPED must stay in checks_run when main typed-target check completes: {:?}",
             reports[0].checks_run
+        );
+    }
+}
+
+/// CR 4903320466: per-source within-body definition duplicates (`NOTE-DUP`, `ID-COMMENT-DUP`) in
+/// non-selected collided twins must still be reported without combining definitions across twins,
+/// while ambiguous absence checks (`REF-NOTE`, `ID-COMMENT-REF`) remain withheld.
+#[test]
+fn cr5_4903320466_within_body_definition_duplicates_survive_collided_discard() {
+    let empty_fn = format!(r#"<w:footnotes {NS}/>"#).into_bytes();
+    let one_fn = format!(r#"<w:footnotes {NS}><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#).into_bytes();
+    let dup_fn =
+        format!(r#"<w:footnotes {NS}><w:footnote w:id="1"><w:p/></w:footnote><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#).into_bytes();
+
+    // 1. Within-body duplicate in lowercase `word/footnotes.xml` alongside empty `word/Footnotes.xml`:
+    // must report `NOTE-DUP` on `word/footnotes.xml` while still withholding `REF-NOTE`.
+    {
+        let mut base = Doc::minimal();
+        base.set_document(r#"<w:p><w:r><w:footnoteReference w:id="99"/></w:r></w:p>"#);
+        base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES)]));
+        base.set_doc_rels(&rel("rFn", "footnotes", "footnotes.xml"));
+        let reports = validate_cd_permutations(&base, &[("word/footnotes.xml", dup_fn), ("word/Footnotes.xml", empty_fn.clone())]);
+        assert_all_permutations_invariant(&reports, "CR 4903320466 lowercase twin NOTE-DUP");
+        assert!(
+            reports[0].findings.iter().any(|f| f.rule == "NOTE-DUP" && f.part.as_deref() == Some("word/footnotes.xml")),
+            "within-body duplicate in word/footnotes.xml must still emit NOTE-DUP: {:?}",
+            reports[0].findings
+        );
+        assert!(
+            !reports[0].findings.iter().any(|f| f.rule == "REF-NOTE"),
+            "REF-NOTE must stay withheld when footnotes source is ambiguous: {:?}",
+            reports[0].findings
+        );
+    }
+
+    // 2. One definition of ID 1 in each twin (and slash alias): must NEVER combine across twins.
+    {
+        let mut base = Doc::minimal();
+        base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES)]));
+        base.set_doc_rels(&rel("rFn", "footnotes", "footnotes.xml"));
+        let reports = validate_cd_permutations(
+            &base,
+            &[("word/Footnotes.xml", one_fn.clone()), ("word/footnotes.xml", one_fn.clone()), ("/word/footnotes.xml", one_fn)],
+        );
+        assert_all_permutations_invariant(&reports, "CR 4903320466 never combine across twins");
+        assert!(
+            !reports[0].findings.iter().any(|f| f.rule == "NOTE-DUP"),
+            "definitions in distinct twins must never combine into NOTE-DUP: {:?}",
+            reports[0].findings
+        );
+    }
+
+    // 3. Within-body `ID-COMMENT-DUP` in lowercase `word/comments.xml` alongside empty `word/Comments.xml`.
+    {
+        let mut base = Doc::minimal();
+        base.set_document(r#"<w:p><w:r><w:commentReference w:id="99"/></w:r></w:p>"#);
+        base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/comments.xml", CT_COMMENTS)]));
+        base.set_doc_rels(&rel("rCm", "comments", "comments.xml"));
+        let dup_cm =
+            format!(r#"<w:comments {NS}><w:comment w:id="1"><w:p/></w:comment><w:comment w:id="1"><w:p/></w:comment></w:comments>"#).into_bytes();
+        let empty_cm = format!(r#"<w:comments {NS}/>"#).into_bytes();
+        let reports = validate_cd_permutations(&base, &[("word/comments.xml", dup_cm), ("word/Comments.xml", empty_cm)]);
+        assert_all_permutations_invariant(&reports, "CR 4903320466 lowercase twin ID-COMMENT-DUP");
+        assert!(
+            reports[0].findings.iter().any(|f| f.rule == "ID-COMMENT-DUP" && f.part.as_deref() == Some("word/comments.xml")),
+            "within-body duplicate in word/comments.xml must still emit ID-COMMENT-DUP: {:?}",
+            reports[0].findings
+        );
+        assert!(
+            !reports[0].findings.iter().any(|f| f.rule == "ID-COMMENT-REF"),
+            "ID-COMMENT-REF must stay withheld when comments source is ambiguous: {:?}",
+            reports[0].findings
         );
     }
 }

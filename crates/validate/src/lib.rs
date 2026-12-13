@@ -817,9 +817,17 @@ enum Compat {
     Unknown,
 }
 
+struct DefinitionDup {
+    rule: &'static RuleSpec,
+    part: String,
+    what: &'static str,
+    id: DecimalId,
+}
+
 struct XmlScan {
     graph: PartGraph,
     parts: std::collections::BTreeMap<PartId, PartFacts>,
+    extra_definition_dups: Vec<DefinitionDup>,
     compat: Compat,
 }
 
@@ -1026,7 +1034,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*15";
+        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*17";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1050,6 +1058,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         acc.set_incomplete();
     }
     let mut parts = std::collections::BTreeMap::new();
+    let mut extra_definition_dups: Vec<DefinitionDup> = Vec::new();
     let mut fact_budget = [0usize; 14];
 
     let mut refs: Vec<(String, usize, Vec<RefFact>)> = Vec::new();
@@ -1148,6 +1157,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         let collided = package::is_case_collided_folded(pkg, &l);
         record_part_facts(
             &mut parts,
+            &mut extra_definition_dups,
             PartFacts::new(
                 PartSource { name: &e.name, leading_slashes: e.leading_slashes, collided },
                 scanned.facts,
@@ -1250,17 +1260,62 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     }
     store_note_observations(&mut parts, note_listings, special_notes, note_incomplete_parts, acc.limits.facts);
     store_relationship_observations(&mut parts, refs, content_parts, content_part_exemptions, content_part_incomplete_owners);
-    XmlScan { graph, parts, compat }
+    XmlScan { graph, parts, extra_definition_dups, compat }
+}
+
+/// Extract within-body definition duplicates from one discarded collided XML source without
+/// combining definitions across competing twins.
+fn collect_source_definition_dups(facts: &scan::StoryFacts, out: &mut Vec<DefinitionDup>) {
+    observation_contract! {
+        rules: "-";
+        collections: "access.prefix*3,field.comment_defs*1,field.endnote_defs*1,field.footnote_defs*1,type.Vec*1";
+        scope: "per-source positive definition duplicate extraction before discarding non-selected collided facts";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain positive within-source duplicates; never combine definitions across competing twins";
+        package_loss: "independent";
+    }
+
+    collect_single_source_dups(&ID_COMMENT_DUP, facts.comment_defs.prefix(), "w:comment id", out);
+    collect_single_source_dups(&NOTE_DUP, facts.footnote_defs.prefix(), "w:footnote id", out);
+    collect_single_source_dups(&NOTE_DUP, facts.endnote_defs.prefix(), "w:endnote id", out);
+}
+
+/// Collect duplicate decimal IDs within a single scanned definition source.
+fn collect_single_source_dups(rule: &'static RuleSpec, items: &[(DecimalId, String)], what: &'static str, out: &mut Vec<DefinitionDup>) {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*4,type.Vec*1";
+        scope: "within-body duplicate detection for one definition source";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven within-source duplicate findings without combining twins";
+        package_loss: "independent";
+    }
+
+    if items.len() < 2 {
+        return;
+    }
+    let mut seen: HashSet<&DecimalId> = HashSet::new();
+    let mut reported: HashSet<&DecimalId> = HashSet::new();
+    for (id, part) in items {
+        if !seen.insert(id) && reported.insert(id) {
+            out.push(DefinitionDup { rule, part: part.clone(), what, id: id.clone() });
+        }
+    }
 }
 
 /// Retain one `PartFacts` per case-folded `PartId` in deterministic `(name, leading_slashes)`
 /// order for case-colliding parts (independent of ZIP entry order), and base last-wins order for
 /// non-colliding parts. Case-colliding parts have all collections invalidated so no absence
-/// conclusion is ever drawn from one colliding twin.
-fn record_part_facts(parts: &mut std::collections::BTreeMap<PartId, PartFacts>, mut part_facts: PartFacts) {
+/// conclusion is ever drawn from one colliding twin; any discarded collided source still runs
+/// per-source definition-duplicate extraction so within-body duplicates are never dropped.
+fn record_part_facts(
+    parts: &mut std::collections::BTreeMap<PartId, PartFacts>,
+    extra_definition_dups: &mut Vec<DefinitionDup>,
+    mut part_facts: PartFacts,
+) {
     observation_contract! {
         rules: "-";
-        collections: "access.invalidate*3,field.content*1,field.exemptions*1,type.BTreeMap*1";
+        collections: "access.invalidate*3,field.content*1,field.exemptions*1,type.BTreeMap*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1270,11 +1325,16 @@ fn record_part_facts(parts: &mut std::collections::BTreeMap<PartId, PartFacts>, 
     let part_id = PartId::new(&part_facts.name);
     if part_facts.collided {
         if !parts.get(&part_id).is_none_or(|existing| (&part_facts.name, part_facts.leading_slashes) < (&existing.name, existing.leading_slashes)) {
+            collect_source_definition_dups(&part_facts.facts, extra_definition_dups);
             return;
         }
         part_facts.facts.invalidate("case-colliding part");
         part_facts.content.invalidate("case-colliding part");
         part_facts.exemptions.invalidate("case-colliding part");
+        if let Some(replaced) = parts.insert(part_id, part_facts) {
+            collect_source_definition_dups(&replaced.facts, extra_definition_dups);
+        }
+        return;
     }
     parts.insert(part_id, part_facts);
 }
@@ -2444,7 +2504,7 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
 fn check_story(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "BOOKMARK-COUNT,BOOKMARK-UNPAIRED,COMMENT-RANGE-COUNT,COMMENT-RANGE-UNPAIRED,FLD-UNBALANCED,ID-BOOKMARK-DUP,ID-COMMENT-DUP,ID-COMMENT-REF,ID-DOCPR-DUP,ID-REVISION-DUP,MOVE-RANGE-COUNT,NOTE-DUP,PARAID-DUP,PARAID-VALUE,PERM-COUNT,REF-HEADER,REF-NOTE,REF-STYLE,STRUCT-DELTEXT,STRUCT-MOVE-UNPAIRED,STRUCT-TC-NO-P";
-        collections: "access.prefix*6,field.bookmark_starts*2,field.bookmarks*1,field.comment_defs*2,field.comment_refs*1,field.docpr*1,field.endnote_defs*2,field.endnote_refs*1,field.footnote_defs*2,field.footnote_refs*1,field.revisions*1";
+        collections: "access.prefix*6,field.bookmark_starts*2,field.bookmarks*1,field.comment_defs*2,field.comment_refs*1,field.docpr*1,field.endnote_defs*2,field.endnote_refs*1,field.extra_definition_dups*2,field.footnote_defs*2,field.footnote_refs*1,field.revisions*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2505,6 +2565,9 @@ fn check_story(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     }
     acc.ran("ID-COMMENT-DUP");
     report_definition_dups(acc, &ID_COMMENT_DUP, facts.comment_defs.prefix(), "w:comment id");
+    for dup in xml.extra_definition_dups.iter().filter(|d| d.rule.id() == ID_COMMENT_DUP.id()) {
+        acc.add(dup.rule, Some(dup.part.clone()), format!("duplicate {} {} in {}", dup.what, dup.id, dup.part));
+    }
     if check_owned_ids(pkg, xml, "comments", package::COMMENTS_CONTENT_TYPE, |f| &f.comment_defs, |f| &f.comment_refs, acc).ran() {
         acc.ran("ID-COMMENT-REF");
     }
@@ -2525,6 +2588,9 @@ fn check_story(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     acc.ran("NOTE-DUP");
     report_definition_dups(acc, &NOTE_DUP, facts.footnote_defs.prefix(), "w:footnote id");
     report_definition_dups(acc, &NOTE_DUP, facts.endnote_defs.prefix(), "w:endnote id");
+    for dup in xml.extra_definition_dups.iter().filter(|d| d.rule.id() == NOTE_DUP.id()) {
+        acc.add(dup.rule, Some(dup.part.clone()), format!("duplicate {} {} in {}", dup.what, dup.id, dup.part));
+    }
     let footnotes = check_owned_ids(pkg, xml, "footnotes", package::FOOTNOTES_CONTENT_TYPE, |f| &f.footnote_defs, |f| &f.footnote_refs, acc);
     let endnotes = check_owned_ids(pkg, xml, "endnotes", package::ENDNOTES_CONTENT_TYPE, |f| &f.endnote_defs, |f| &f.endnote_refs, acc);
     if footnotes.merge(endnotes).ran() {
