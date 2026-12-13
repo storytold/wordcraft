@@ -82,7 +82,10 @@ fn has_cuttable(s: &Session) -> Option<&'static str> {
     }
     if crate::cmd::para::styles::is_style_column(s)
         && s.column_segments().is_some_and(|segs| {
-            segs.iter().all(|(a, b)| {
+            // A mixed column (an empty mark plus deletable text elsewhere) must also refuse:
+            // column Cut skips the mark, so it would otherwise delete only part of the reported
+            // selection. Text-only columns have no such segment and stay cuttable (#10123 review).
+            segs.iter().any(|(a, b)| {
                 a.story == b.story && a.path == b.path && s.doc.clamp(a) == s.doc.clamp(b)
             })
         })

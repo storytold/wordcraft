@@ -338,5 +338,21 @@ pub fn shades_text(s: &Session) -> bool {
 /// Whether Shading (`para.shading` without `paragraph: true`) shades table cells: the selection is inside one
 /// table and is not text within one paragraph ([`shades_text`]). What reads the colour in effect asks this too.
 pub fn shades_cells(s: &Session) -> bool {
-    !shades_text(s) && super::table::in_one_table(s)
+    if shades_text(s) {
+        return false;
+    }
+    if styles::is_style_column(s) {
+        // Styles › Select All Instances installs a disjoint column. `sel` still points at the
+        // first instance, so `in_one_table` would classify the whole command by that one cell and
+        // shade it while paragraphs outside the table never reach the formatter. Classify the
+        // active column instead: only a column wholly inside one table shades its cells (#10123
+        // review). A mixed selection of whole paragraphs uses paragraph shading.
+        let cells: Vec<_> = crate::cmd::selected_positions(s)
+            .into_iter()
+            .map(|p| p.path.cell().map(|(table, _, _)| table))
+            .collect();
+        let Some(Some(table)) = cells.first() else { return false };
+        return cells.iter().all(|c| c.as_ref() == Some(table));
+    }
+    super::table::in_one_table(s)
 }

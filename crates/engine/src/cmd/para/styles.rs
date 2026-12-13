@@ -399,7 +399,11 @@ fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool)
             // not through header_story/footer_story. A style used only in a visible note is
             // counted by `style_use_counts()` (which walks every part), so Select All must offer
             // it too; otherwise a positive use count has no selectable instance (#10123 review).
-            for placed in &page.items {
+            // A text box in a header or footer is placed in `page.header`/`page.footer`, not in
+            // `page.items`; `header_story` names the header itself, not the box's own story.
+            // Scan all three lists so a style used only in a visible box is still selectable
+            // (#10123 review). `add_part` keeps the part-existence and dedup checks.
+            for placed in page.header.iter().chain(page.footer.iter()).chain(page.items.iter()) {
                 if let wordcraft_layout::Placed::Lines { story, .. } = placed {
                     add_part(*story);
                 }
@@ -408,8 +412,26 @@ fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool)
     } else {
         stories.extend(s.doc.parts.keys().map(|k| StoryRef::Part(*k)));
     }
+    // In Outline view, a body paragraph hidden under a collapsed heading has no caret geometry.
+    // Selecting it installs a column whose first segment the caret machinery cannot activate, so
+    // Select All must report zero and leave the prior selection alone. Reapply is unaffected:
+    // it calls this with `visible_only = false` and still reaches hidden instances (#10123 review).
+    let hidden_body: Vec<bool> = if visible_only
+        && s.view.mode == wordcraft_layout::ViewMode::Outline
+        && !s.view.outline.collapsed.is_empty()
+    {
+        let levels = wordcraft_layout::outline::levels(&s.doc);
+        wordcraft_layout::outline::hidden(&levels, &s.view.outline.view())
+    } else {
+        Vec::new()
+    };
     for story in stories {
         for path in s.doc.para_paths(story) {
+            if story == StoryRef::Body
+                && hidden_body.get(path.0.first().copied().unwrap_or(0) as usize).copied().unwrap_or(false)
+            {
+                continue;
+            }
             let Some(p) = s.doc.para(story, &path) else { continue };
             if kind == StyleKind::Character {
                 let mut at = 0;
@@ -1973,5 +1995,80 @@ mod tests {
         let found = s.run("styles.selectAll", &json!({"style": "Heading1"})).unwrap();
         assert_eq!(found["count"], json!(1));
         assert!(s.math.is_none(), "a selection installed by Select All must leave equation editing");
+    }
+
+    #[test]
+    fn mixed_style_column_with_an_empty_mark_refuses_cut_but_keeps_copy() {
+        // A style column holding an empty Heading1 and a later non-empty one made `all(...)` true
+        // only for the all-empty case, so Cut reported success after deleting just the text
+        // (#10123 review). Refuse as soon as one segment is an undeletable mark; text-only columns
+        // must still cut.
+        let mut s = Session::new(wordcraft_doc::Document::from_text("\nHeading text"));
+        for block in [0, 1] {
+            s.doc.para_mut(StoryRef::Body, &Path::top(block)).unwrap().props.style = Some("Heading1".into());
+        }
+        s.touch();
+        let picked = s.run("styles.selectAll", &json!({"style": "Heading1"})).unwrap();
+        assert_eq!(picked["count"], json!(2), "{picked}");
+        assert!(s.why_disabled("edit.cut").is_some(), "mixed empty-mark column must refuse Cut");
+        assert!(s.why_disabled("edit.copy").is_none(), "the mark is still copyable");
+        s.run("edit.copy", &json!({})).unwrap();
+
+        let mut text_only = Session::new(wordcraft_doc::Document::from_text("One\nTwo"));
+        for block in [0, 1] {
+            text_only.doc.para_mut(StoryRef::Body, &Path::top(block)).unwrap().props.style = Some("Heading1".into());
+        }
+        text_only.touch();
+        text_only.run("styles.selectAll", &json!({"style": "Heading1"})).unwrap();
+        assert!(text_only.why_disabled("edit.cut").is_none(), "text-only style columns still cut");
+        text_only.run("edit.cut", &json!({})).unwrap();
+    }
+
+    #[test]
+    fn select_all_ignores_a_body_paragraph_hidden_by_a_collapsed_heading() {
+        // Outline view collapses the only Heading1's subtree, hiding the sole Normal paragraph.
+        // Selecting it yields count 0 and leaves the prior selection; Reapply still reaches it.
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Heading\nBody"));
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+        s.view.mode = wordcraft_layout::ViewMode::Outline;
+        s.view.outline.collapsed = vec![(0, 0)];
+        s.touch();
+        let picked = s.run("styles.selectAll", &json!({"style": "Normal"})).unwrap();
+        assert_eq!(picked["count"], json!(0), "a hidden instance has no active column: {picked}");
+
+        let reapplied = s.run("styles.reapply", &json!({"style": "Normal"})).unwrap();
+        assert_eq!(reapplied["count"], json!(1), "Reapply still visits hidden instances: {reapplied}");
+    }
+
+    #[test]
+    fn shading_a_column_spanning_a_cell_and_body_uses_paragraph_shading() {
+        // `in_one_table` reads only the primary selection, so a Select All column whose first
+        // instance is in a cell shaded that one cell and left the other paragraphs untouched
+        // (#10123 review). Classify the whole active column instead.
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Outside"));
+        s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+        let cell = Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 0 };
+        let body = Pos::body(0, 0);
+        assert!(cell.path.cell().is_some(), "the fixture needs a real table cell");
+
+        s.sel = Selection::caret(cell.clone());
+        s.column = Some(crate::ColumnBlock {
+            sel: s.sel.clone(),
+            anchor_x: STYLE_COLUMN_X,
+            focus_x: STYLE_COLUMN_X,
+            segments: vec![(cell.clone(), cell.clone()), (body.clone(), body.clone())],
+            cells: None,
+        });
+        assert!(!super::super::shades_cells(&s), "mixed cell/body column is paragraph shading");
+
+        // A column wholly inside one table still shades cells.
+        s.column = Some(crate::ColumnBlock {
+            sel: s.sel.clone(),
+            anchor_x: STYLE_COLUMN_X,
+            focus_x: STYLE_COLUMN_X,
+            segments: vec![(cell.clone(), cell.clone())],
+            cells: None,
+        });
+        assert!(super::super::shades_cells(&s), "a cell-only column still shades cells");
     }
 }
