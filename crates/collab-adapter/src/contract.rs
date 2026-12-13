@@ -105,10 +105,11 @@ pub struct ContractSession {
     next_token: RefCell<u64>,
     clock_ms: RefCell<u64>,
     texts: TextStore,
-    /// Journal entries [`ContractSession::sync_texts`] could not decode, once per journal and
-    /// version: a reconnect replays the whole journal, and the same entry must not be reported
-    /// again, while a replacement relay starts a journal of its own.
-    text_errors: RefCell<BTreeMap<(String, u64), String>>,
+    /// Journal entries [`ContractSession::sync_texts`] could not decode, in discovery order. An
+    /// entry of a named journal is recorded once per journal and version — a reconnect replays the
+    /// whole journal, and the same entry must not be reported again — while an unnamed transport
+    /// cannot prove two deliveries are the same entry, so every failure is kept.
+    text_errors: RefCell<Vec<(Option<String>, u64, String)>>,
 }
 
 impl ContractSession {
@@ -128,7 +129,7 @@ impl ContractSession {
             next_token: RefCell::new(0),
             clock_ms: RefCell::new(0),
             texts,
-            text_errors: RefCell::new(BTreeMap::new()),
+            text_errors: RefCell::new(Vec::new()),
         }
     }
 
@@ -209,10 +210,18 @@ impl ContractSession {
         let deliveries = self.with_session(|inner| inner.sync_crdt()).map_err(map_refusal)?;
         // The journal identity, not the document, names the entry: a reconnect to the same room
         // replays the same positions, while a replacement relay starts its own journal.
-        let journal = self.with_session(|inner| inner.journal_id()).unwrap_or_else(|| self.relay.as_str().to_owned());
+        let journal = self.with_session(|inner| inner.journal_id());
         for delivery in &deliveries {
             if let Err(error) = self.texts.ingest(&delivery.update) {
-                self.text_errors.borrow_mut().entry((journal.clone(), delivery.version)).or_insert_with(|| error.to_string());
+                let mut errors = self.text_errors.borrow_mut();
+                // A named journal identifies the entry; a reconnect to the same one must not report
+                // it twice. Without a name two deliveries are indistinguishable, so both are kept.
+                let seen = journal.as_ref().is_some_and(|journal| {
+                    errors.iter().any(|(recorded, version, _)| recorded.as_ref() == Some(journal) && *version == delivery.version)
+                });
+                if !seen {
+                    errors.push((journal.clone(), delivery.version, error.to_string()));
+                }
             }
         }
         Ok(deliveries)
@@ -223,7 +232,7 @@ impl ContractSession {
     /// because of them. A reconnect to the same journal replays the whole of it, but each entry is
     /// reported once.
     pub fn text_errors(&self) -> Vec<(u64, String)> {
-        self.text_errors.borrow().iter().map(|((_, version), error)| (*version, error.clone())).collect()
+        self.text_errors.borrow().iter().map(|(_, version, error)| (*version, error.clone())).collect()
     }
 
     fn queue(&self, edit: Edit, scope: &LiveScope) -> Body {

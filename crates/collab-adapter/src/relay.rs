@@ -27,9 +27,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use wordcraft_doc::{Comment, Document};
+use wordcraft_doc::{Blocks, Document, StoryRef};
 
-use crate::edit::{Edit, EditError, Scope, apply, replacement_scopes};
+use crate::edit::{CommentEntry, Edit, EditError, Scope, apply, replacement_scopes, story_node_paths};
 use crate::ids::{BlockId, IdMap};
 use crate::seam::{
     Accepted, CommitRefusal, CommitRefusalCode, Committed, CrdtDelivery, Delivery, Join, Lease, Peer, Recovered, Refusal, RefusalCode, Role, Session,
@@ -396,9 +396,10 @@ struct Room {
     /// id's history and must not mint it again.
     comment_ids: BTreeMap<u32, u64>,
     part_ids: BTreeMap<u32, u64>,
-    /// The entry each removed comment id carried when it was taken out. A restore may bring back
-    /// only the exact entry recorded here; a fresh creation may not take the id at all.
-    retired: BTreeMap<u32, Comment>,
+    /// The exact inverse a removal produced, keyed by comment id (the root for a thread). A
+    /// restore may bring back only this latest inverse, content, node ids and anchors included; a
+    /// fresh creation may not take the id at all.
+    retired: BTreeMap<u32, Edit>,
     /// The session that holds the document's lease, and when it was last seen (the room's clock).
     lease: Option<(String, u64)>,
     /// Seconds of silence after which another cabinet session may take the lease.
@@ -523,26 +524,51 @@ impl Room {
         self.roles.iter().map(|(id, role)| Peer { id: id.clone(), role: *role, at: self.presence.get(id).cloned().flatten() }).collect()
     }
 
-    /// The comment entries a removal retires, read from the room's document before the edit
-    /// lands. A single removal names one entry; a thread names its root and every reply, each
-    /// visited once even if a malformed document makes the parent links cyclic.
-    fn removed_comments(&self, edit: &Edit) -> Vec<(u32, Comment)> {
-        let mut out = Vec::new();
-        let mut frontier = match edit {
-            Edit::RemoveComment { id, .. } => vec![*id],
-            Edit::RemoveCommentThread { id, .. } => vec![*id],
-            _ => return out,
+    /// The exact insertion inverse a removal produces, read from the room's document before the
+    /// edit lands: content, node ids and anchors, keyed by comment id (the root for a thread).
+    fn retired_edits(&self, edit: &Edit) -> Vec<(u32, Edit)> {
+        let part_ids = |part: u32, blocks: &Blocks| -> Option<Vec<BlockId>> {
+            story_node_paths(blocks).into_iter().map(|path| self.ids.id_for_story(StoryRef::Part(part), &path)).collect()
         };
-        let mut seen = BTreeSet::new();
-        while let Some(id) = frontier.pop() {
-            if !seen.insert(id) {
-                continue;
+        match edit {
+            Edit::RemoveComment { id, anchors } => {
+                let Some(comment) = self.doc.comments.get(id) else { return Vec::new() };
+                let Some(blocks) = self.doc.parts.get(&comment.part).map(|part| part.blocks.clone()) else { return Vec::new() };
+                let Some(ids) = part_ids(comment.part, &blocks) else { return Vec::new() };
+                let inverse = if comment.parent.is_some() && anchors.is_empty() {
+                    Edit::InsertReply { id: *id, comment: Box::new(comment.clone()), blocks: Box::new(blocks), ids }
+                } else {
+                    Edit::InsertComment { id: *id, comment: Box::new(comment.clone()), blocks: Box::new(blocks), ids, anchors: anchors.clone() }
+                };
+                vec![(*id, inverse)]
             }
-            let Some(comment) = self.doc.comments.get(&id) else { continue };
-            out.push((id, comment.clone()));
-            frontier.extend(self.doc.comments.iter().filter(|(_, other)| other.parent == Some(id)).map(|(child, _)| *child));
+            Edit::RemoveCommentThread { id, anchors } => {
+                // Root first, then each reply once, the order the thread's own inverse lists.
+                let mut order = vec![*id];
+                let mut index = 0usize;
+                let mut seen = BTreeSet::new();
+                while index < order.len() {
+                    let parent = order[index];
+                    if seen.insert(parent) {
+                        for (other, comment) in &self.doc.comments {
+                            if comment.parent == Some(parent) && !order.contains(other) {
+                                order.push(*other);
+                            }
+                        }
+                    }
+                    index += 1;
+                }
+                let mut entries = Vec::with_capacity(order.len());
+                for comment_id in order {
+                    let Some(comment) = self.doc.comments.get(&comment_id) else { return Vec::new() };
+                    let Some(blocks) = self.doc.parts.get(&comment.part).map(|part| part.blocks.clone()) else { return Vec::new() };
+                    let Some(ids) = part_ids(comment.part, &blocks) else { return Vec::new() };
+                    entries.push(CommentEntry { id: comment_id, comment: comment.clone(), blocks, ids });
+                }
+                vec![(*id, Edit::InsertCommentThread { root: *id, entries, anchors: anchors.clone() })]
+            }
+            _ => Vec::new(),
         }
-        out
     }
 
     fn submit(&mut self, peer: &str, edit: Edit, base: u64) -> Result<Accepted, Refusal> {
@@ -599,24 +625,28 @@ impl Room {
         // retired on removal. This is decided on the edit, not on the author's base, so a peer
         // that has not replayed the removal cannot mint another comment's identity either.
         let minted_comments = edit.minted_comment_ids();
-        let restore = matches!(edit, Edit::RestoreComment { .. });
-        for (comment_id, comment) in &minted_comments {
-            let part = comment.part;
-            if restore {
-                if !self.retired.get(comment_id).is_some_and(|retired| retired == comment) {
+        if let Edit::RestoreComment { edit: inner } = &edit {
+            // A restore must carry the exact latest inverse of the removal it undoes: the same
+            // entry, text blocks, node ids and anchors. An older inverse is refused.
+            let (key, exact) = match inner.as_ref() {
+                Edit::InsertComment { id, .. } | Edit::InsertReply { id, .. } => (*id, Some(inner.as_ref())),
+                Edit::InsertCommentThread { root, .. } => (*root, Some(inner.as_ref())),
+                _ => (0, None),
+            };
+            if exact.is_none() || self.retired.get(&key) != exact {
+                return Err(Refusal::new(RefusalCode::BadRequest, format!("comment {key} is not the retired inverse this restore may bring back")));
+            }
+        } else {
+            for (comment_id, comment) in &minted_comments {
+                if self.comment_ids.contains_key(comment_id) || self.part_ids.contains_key(&comment.part) {
                     return Err(Refusal::new(
                         RefusalCode::BadRequest,
-                        format!("comment {comment_id} is not a retired entry this restore may bring back"),
+                        format!("comment {comment_id} or part {} was already used and cannot be handed out again", comment.part),
                     ));
                 }
-            } else if self.comment_ids.contains_key(comment_id) || self.part_ids.contains_key(&part) {
-                return Err(Refusal::new(
-                    RefusalCode::BadRequest,
-                    format!("comment {comment_id} or part {part} was already used and cannot be handed out again"),
-                ));
             }
         }
-        let retired = self.removed_comments(&edit);
+        let retired = self.retired_edits(&edit);
         match apply(&mut self.doc, &mut self.ids, &edit) {
             Ok(_) => {
                 self.head = self.head.saturating_add(1);
@@ -628,10 +658,12 @@ impl Room {
                     self.comment_ids.insert(comment_id, version);
                     self.part_ids.insert(comment.part, version);
                 }
-                for (comment_id, comment) in retired {
-                    self.comment_ids.insert(comment_id, version);
-                    self.part_ids.insert(comment.part, version);
-                    self.retired.insert(comment_id, comment);
+                for (key, inverse) in retired {
+                    for (comment_id, comment) in inverse.minted_comment_ids() {
+                        self.comment_ids.insert(comment_id, version);
+                        self.part_ids.insert(comment.part, version);
+                    }
+                    self.retired.insert(key, inverse);
                 }
                 self.journal.push(Delivery { version, author: peer.to_owned(), edit });
                 Ok(Accepted { version })
@@ -872,7 +904,7 @@ mod review_round_tests {
     use crate::ids::IdMap;
     use std::sync::Arc;
     use wordcraft_doc::props::CharProps;
-    use wordcraft_doc::{Block, Cell, Paragraph, Revision, RevisionKind, StoryRef, Table};
+    use wordcraft_doc::{Block, Cell, Comment, Paragraph, Revision, RevisionKind, StoryRef, Table};
 
     fn document(texts: &[&str]) -> Document {
         let mut doc = Document::new();

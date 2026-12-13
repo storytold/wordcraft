@@ -459,13 +459,13 @@ pub fn apply(doc: &mut Document, ids: &mut IdMap, edit: &Edit) -> Result<Effect,
         Edit::RemoveComment { id, anchors } => remove_comment(doc, ids, *id, anchors),
         Edit::InsertReply { id, comment, blocks, ids: minted } => insert_reply(doc, ids, *id, comment, blocks, minted),
         Edit::RemoveCommentThread { id, anchors } => remove_comment_thread(doc, ids, *id, anchors),
-        Edit::InsertCommentThread { root, entries, anchors } => insert_comment_thread(doc, ids, *root, entries, anchors),
+        Edit::InsertCommentThread { root, entries, anchors } => insert_comment_thread(doc, ids, *root, entries, anchors, false),
         Edit::RestoreComment { edit } => match edit.as_ref() {
             Edit::InsertComment { id, comment, blocks, ids: minted, anchors } => {
                 insert_comment(doc, ids, *id, comment, blocks, minted, anchors, true)
             }
             Edit::InsertReply { id, comment, blocks, ids: minted } => insert_reply(doc, ids, *id, comment, blocks, minted),
-            Edit::InsertCommentThread { root, entries, anchors } => insert_comment_thread(doc, ids, *root, entries, anchors),
+            Edit::InsertCommentThread { root, entries, anchors } => insert_comment_thread(doc, ids, *root, entries, anchors, true),
             _ => Err(EditError::Unsupported),
         },
         Edit::SetCommentResolved { id, resolved } => set_comment_resolved(doc, *id, *resolved),
@@ -1009,6 +1009,14 @@ fn restore_row(
             let cell = usize::try_from(*cell).map_err(|_| EditError::Unsupported)?;
             let now = current.rows.get(index).and_then(|row| row.cells.get(cell)).ok_or(EditError::Unsupported)?;
             if now.props.vmerge != *expected {
+                return Err(EditError::Unsupported);
+            }
+            // The repaired cell may have kept its id and flag but moved to another grid column (a
+            // column inserted before it). The restored row must supply a merge cell at the current
+            // grid position, or the restart and continuation would sit in different columns.
+            let grid = current.grid_col(index, cell);
+            let restored_cell = row_cell_at_grid(row, grid).ok_or(EditError::Unsupported)?;
+            if row.cells.get(restored_cell).is_none_or(|cell| cell.props.vmerge != *expected) {
                 return Err(EditError::Unsupported);
             }
             targets.push((cell, *previous));
@@ -1706,6 +1714,19 @@ fn row_ids(ids: &IdMap, story: StoryRef, table_path: &[u32], index: usize, row: 
     Ok(out)
 }
 
+/// The cell of `row` that covers grid column `grid`, if one does.
+fn row_cell_at_grid(row: &Row, grid: usize) -> Option<usize> {
+    let mut at = row.first_grid();
+    for (index, cell) in row.cells.iter().enumerate() {
+        let next = at.saturating_add(cell.span());
+        if grid >= at && grid < next {
+            return Some(index);
+        }
+        at = next;
+    }
+    None
+}
+
 /// How many tables deep the row nests, below the table it is inserted into: 0 when it carries no
 /// table, and one unit per table level, the way [`Path::depth`] and `Document::insert_block` count.
 fn row_table_height(row: &Row) -> usize {
@@ -1752,7 +1773,7 @@ pub fn cell_node_paths(index: usize, cell: &wordcraft_doc::Cell) -> Vec<Vec<u32>
 
 /// The relative paths of every node a story's block list holds, in the order [`block_node_paths`]
 /// walks each block. A part's blocks are addressed like the body's, one story deep.
-fn story_node_paths(blocks: &Blocks) -> Vec<Vec<u32>> {
+pub fn story_node_paths(blocks: &Blocks) -> Vec<Vec<u32>> {
     let mut out = Vec::new();
     for (index, block) in blocks.iter().enumerate() {
         let Ok(index) = u32::try_from(index) else { continue };
@@ -2133,19 +2154,25 @@ fn remove_comment_thread(doc: &mut Document, ids: &mut IdMap, id: u32, anchors: 
     // the thread untouched, never after half the thread has left the document.
     validate_markers(doc, ids, anchors)?;
     let positions = marker_positions(doc, ids, id, anchors)?;
+    // Gather every entry first: a failure here leaves the room exactly as it was, and no story is
+    // dropped before its marker positions have been used.
     let mut entries = Vec::with_capacity(order.len());
     for comment_id in order.iter().rev() {
-        // Replies go first, the root last, so removing a parent never leaves an orphan behind.
         let comment = doc.comments.get(comment_id).cloned().ok_or(EditError::Gone)?;
         let blocks = doc.parts.get(&comment.part).map(|part| part.blocks.clone()).ok_or(EditError::Unsupported)?;
         let part_ids = story_ids(ids, StoryRef::Part(comment.part), &blocks)?;
-        doc.parts.remove(&comment.part);
-        doc.comments.remove(comment_id);
-        ids.forget_subtree_in(StoryRef::Part(comment.part), &[]);
         entries.push(CommentEntry { id: *comment_id, comment, blocks, ids: part_ids });
     }
-    // The root's markers come out the same way a single comment's do.
+    // Delete the markers before their stories: an imported thread may hold an end marker inside a
+    // reply's story, and dropping that story first would make the deletion fail on a half-removed
+    // document.
     delete_markers_at(doc, &positions)?;
+    for entry in &entries {
+        doc.parts.remove(&entry.comment.part);
+        doc.comments.remove(&entry.id);
+        ids.forget_subtree_in(StoryRef::Part(entry.comment.part), &[]);
+    }
+    // The entries were gathered replies-first; the inverse lists the root first.
     entries.reverse();
     Ok(Effect {
         inverse: Edit::RestoreComment { edit: Box::new(Edit::InsertCommentThread { root: id, entries, anchors: anchors.to_vec() }) },
@@ -2155,12 +2182,14 @@ fn remove_comment_thread(doc: &mut Document, ids: &mut IdMap, id: u32, anchors: 
 
 /// Restore a comment thread removed by [`Edit::RemoveCommentThread`]: every entry with its text
 /// story, root first, then the root's markers.
+#[allow(clippy::too_many_arguments)]
 fn insert_comment_thread(
     doc: &mut Document,
     ids: &mut IdMap,
     root: u32,
     entries: &[CommentEntry],
     anchors: &[CommentAnchor],
+    restore: bool,
 ) -> Result<Effect, EditError> {
     if entries.is_empty() || entries[0].id != root || entries[0].comment.parent.is_some() {
         return Err(EditError::Mismatch);
@@ -2191,7 +2220,13 @@ fn insert_comment_thread(
             }
         }
     }
-    validate_markers(doc, ids, anchors)?;
+    // A fresh thread must stay inside one story; a restore puts back a range an imported document
+    // may already have split across stories.
+    if restore {
+        validate_markers(doc, ids, anchors)?;
+    } else {
+        validate_creation_markers(doc, ids, anchors)?;
+    }
     for entry in entries {
         insert_comment_story(doc, ids, entry.id, &entry.comment, &entry.blocks, &entry.ids);
     }

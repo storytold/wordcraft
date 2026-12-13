@@ -59,6 +59,10 @@ pub struct DocSession {
     /// join carried that have not been taken yet. The adapter never applies them: `Texts` does.
     crdt_version: u64,
     crdt_pending: Vec<CrdtDelivery>,
+    /// The journal this replica's current transport is bound to, when the backend names one. A
+    /// reconnect to a different journal must replay the document from the start, not ask that
+    /// journal for a tail built on another one.
+    journal: Option<String>,
     /// The next comment and part ids this replica will hand out. They only move up: a removed
     /// comment's id is never given to a new one, so a peer that still shows the old comment cannot
     /// address the new one.
@@ -79,6 +83,7 @@ impl DocSession {
         // The base file's comment and part ids are in circulation even before the journal replays:
         // a late joiner that replays only a removal must not hand out an id the base already used.
         let (comment_seq, part_seq) = seed_counters(&doc);
+        let journal = transport.journal_id();
         let base = doc.clone();
         let mut session = DocSession {
             doc,
@@ -90,6 +95,7 @@ impl DocSession {
             cabinet_etag: None,
             crdt_version: join.crdt_version,
             crdt_pending: join.crdt_replay,
+            journal,
             comment_seq,
             part_seq,
             transport,
@@ -515,13 +521,36 @@ impl DocSession {
     }
 
     /// Rejoin through a new transport, replaying only what this replica missed.
+    ///
+    /// A transport that names another journal cannot serve the point this replica applied: that
+    /// version numbers another room's history, so the replica starts again from the document and
+    /// replays the whole new journal. An unnamed transport is treated as the same journal.
     pub fn reconnect(&mut self, mut transport: Box<dyn Session>) -> Result<(), Refusal> {
+        let next_journal = transport.journal_id();
+        let same_journal = match (&self.journal, &next_journal) {
+            (Some(current), Some(next)) => current == next,
+            _ => true,
+        };
+        if !same_journal {
+            let join = transport.join(self.role, None)?;
+            self.doc = self.base.clone();
+            self.ids = IdMap::bind(&self.doc, join.replica);
+            self.version = 0;
+            self.apply(&join.replay)?;
+            self.ensure_current(join.version)?;
+            self.crdt_version = join.crdt_version;
+            self.crdt_pending = join.crdt_replay;
+            self.journal = next_journal;
+            self.transport = transport;
+            return Ok(());
+        }
         match transport.join(self.role, Some(self.version)) {
             Ok(join) => {
                 self.apply(&join.replay)?;
                 self.ensure_current(join.version)?;
                 self.crdt_version = join.crdt_version;
                 self.crdt_pending = join.crdt_replay;
+                self.journal = next_journal;
                 self.transport = transport;
                 Ok(())
             }
@@ -536,6 +565,7 @@ impl DocSession {
                 self.ensure_current(join.version)?;
                 self.crdt_version = join.crdt_version;
                 self.crdt_pending = join.crdt_replay;
+                self.journal = next_journal;
                 self.transport = transport;
                 Ok(())
             }

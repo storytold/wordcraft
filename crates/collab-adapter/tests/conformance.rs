@@ -957,6 +957,27 @@ fn crdt_updates_pass_through_lock_free_and_merge_in_any_order_or_twice() {
     assert_eq!(relay.crdt_head(), 3, "the refused submission journalled nothing");
 }
 
+/// A reconnect to another room's journal must rebuild from the document: the edit version numbers
+/// the old journal, and asking the new one for a tail at that version would hide its history.
+#[test]
+fn a_reconnect_to_another_journal_replays_the_whole_document() {
+    let base = document(&["hello"]);
+    let seed = IdMap::bind(&base, 0);
+    let block = seed.id_at(0).expect("the paragraph");
+    let first = MockRelay::new(base.clone());
+    let second = MockRelay::new(base.clone());
+    let mut ann = attach(&first, "ann", Role::Editor, &base);
+    let mut other = attach(&second, "other", Role::Owner, &base);
+
+    ann.submit(Edit::InsertText { block, at: 0, text: "A".into() }).expect("the first journal changes the text");
+    other.submit(Edit::InsertText { block, at: 0, text: "B".into() }).expect("the second journal changes it differently");
+    assert_eq!(ann.text(), "Ahello");
+
+    ann.reconnect(Box::new(second.connect("ann"))).expect("the replica rejoins the second journal");
+    assert_eq!(ann.text(), "Bhello", "the replica rebuilt from the other journal's document");
+    assert_eq!(ann.version(), 1, "it applied the other journal's one edit");
+}
+
 /// §1 delegation: the same edit, submitted through the shared `craft-live` contract, reaches the
 /// document primitives and converges with a peer that speaks the internal seam.
 #[test]
