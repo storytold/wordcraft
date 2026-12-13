@@ -27,6 +27,26 @@ fn paths_between_matches_every_path_filtered() {
 }
 
 #[test]
+fn collapsed_cell_range_uses_the_direct_single_paragraph_path() {
+    // A collapsed range on one table cell paragraph must resolve to exactly that path. The direct
+    // index fast path skips walking every cell of the containing table, but must agree with the
+    // general walk for nested cells and reject stale indices (#10127 review).
+    let mut d = doc(&["x"]);
+    let inner = Table::new(2, 3, 100.0);
+    let mut outer = Table::new(1, 2, 200.0);
+    outer.rows[0].cells[0].blocks.push(Arc::new(Block::Table(inner)));
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(outer)).unwrap();
+    // A nested cell paragraph path: [outer block, row, cell, inner block, row, cell].
+    let all = d.para_paths(StoryRef::Body);
+    let target = all.iter().find(|p| p.0.len() == 7).cloned().expect("a nested cell para path");
+    let pos = Pos { story: StoryRef::Body, path: target.clone(), off: 0 };
+    assert_eq!(d.paths_between(&pos, &pos), vec![target.clone()]);
+    // A stale index falls back to the general walk and returns nothing rather than a wrong path.
+    let stale = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0, 9, 9]), off: 0 };
+    assert!(d.paths_between(&stale, &stale).is_empty());
+}
+
+#[test]
 fn split_and_join() {
     let mut d = doc(&["Hello world"]);
     let p = d.split_paragraph(&Pos::body(0, 5)).unwrap();

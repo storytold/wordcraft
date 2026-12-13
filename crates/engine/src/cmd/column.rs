@@ -316,7 +316,12 @@ fn per_row(s: &mut Session, run: fn(&mut Session, &Value) -> CmdResult, v: &Valu
     // Build the object-selection guard once with an empty segment vector. Cloning the whole block
     // per row copied every selected segment (quadratic for large selections) only to clear them
     // (#10127 full-review finding 4902428236).
-    let guard_template = if table_paragraphs && !track_mapped {
+    // Change Case also needs the object-selection guard: with the table-paragraph route it sets
+    // track_mapped, but a selected cell holding only a text box must still act on the cell
+    // paragraph, not be redirected into the text-box story. The empty-segment guard is independent
+    // of endpoint mapping (which is tracked separately below), so apply it to every per-row route
+    // (#10127 review).
+    let guard_template = if table_paragraphs {
         block.as_ref().map(|c| crate::ColumnBlock {
             sel: c.sel.clone(), anchor_x: c.anchor_x, focus_x: c.focus_x,
             segments: Vec::new(), cells: c.cells.clone(), table_paragraphs: true,

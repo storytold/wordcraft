@@ -597,6 +597,7 @@ fn collapsed_table_cell_rects(
     doc: &wordcraft_doc::Document,
     segments: &[(Pos, Pos)],
     table_paragraphs: bool,
+    page_hint: usize,
 ) -> Vec<(usize, wordcraft_geom::Rect)> {
     let mut out = Vec::new();
     // A collapsed caret inside a cell (plain column selection) has a segment here too, but no
@@ -633,7 +634,21 @@ fn collapsed_table_cell_rects(
             continue;
         }
         if let Some(rects) = by_cell.get(&(a.story, table, row, cell)) {
-            out.extend(rects.iter().copied());
+            // A repeated header/footer is painted on every page, but the text path (part_pieces)
+            // selects only the hinted page: a complete repeated header paragraph is finished on
+            // that page. Use the same preferred-page policy for an empty cell so a two-page header
+            // table with one empty and one text cell does not show only the empty cell selected on
+            // the second page. Body cells spanning pages keep every placement (#10127 review).
+            let repeated = match a.story {
+                wordcraft_doc::StoryRef::Part(id) => doc.parts.get(&id)
+                    .is_some_and(|part| matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer)),
+                wordcraft_doc::StoryRef::Body => false,
+            };
+            if repeated && rects.iter().any(|(pi, _)| *pi == page_hint) {
+                out.extend(rects.iter().copied().filter(|(pi, _)| *pi == page_hint));
+            } else {
+                out.extend(rects.iter().copied());
+            }
         }
     }
     out
@@ -660,7 +675,7 @@ fn column_segment_rects(
         .filter(|(a, b)| a != b)
         .flat_map(|(a, b)| layout.selection_rects(doc, a, b, page_hint))
         .collect();
-    out.extend(collapsed_table_cell_rects(layout, doc, segments, table_paragraphs));
+    out.extend(collapsed_table_cell_rects(layout, doc, segments, table_paragraphs, page_hint));
     out
 }
 
@@ -686,7 +701,7 @@ fn selection_page_rects(app: &mut WordApp, layout: &DocLayout) -> Vec<(usize, wo
         }
     } else if let Some(segs) = app.session.column_segments() {
         let table_paragraphs = app.session.column.as_ref().is_some_and(|c| c.table_paragraphs);
-        collapsed_table_cell_rects(layout, &app.session.doc, segs, table_paragraphs)
+        collapsed_table_cell_rects(layout, &app.session.doc, segs, table_paragraphs, app.session.page_hint)
     } else {
         Vec::new()
     }
@@ -713,7 +728,7 @@ fn live_selection_screen_rects(app: &mut WordApp, pages: &[PlacedPage]) -> Vec<R
         }
     } else if let Some(segs) = app.session.column_segments() {
         let table_paragraphs = app.session.column.as_ref().is_some_and(|c| c.table_paragraphs);
-        collapsed_table_cell_rects(&layout, &app.session.doc, segs, table_paragraphs)
+        collapsed_table_cell_rects(&layout, &app.session.doc, segs, table_paragraphs, app.session.page_hint)
     } else {
         Vec::new()
     };

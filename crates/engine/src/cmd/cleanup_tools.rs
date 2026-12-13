@@ -327,9 +327,13 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
     // `para.headingN` family is registered for 1..=3 in cmd/para.rs). A custom, unused Heading2
     // with no built-in copy left would make the shortcut fail with `no style Heading2`. Keep these
     // shortcut ids as implicit roots like Hyperlink/Header/Footer; other custom styles stay eligible.
-    used.insert("Heading1".to_string());
-    used.insert("Heading2".to_string());
-    used.insert("Heading3".to_string());
+    // Outline demotion also reuses the exact `Heading{n}` id for every level 1..=9: `ensure_heading_style`
+    // only installs a built-in when the id is absent, so deleting an unused custom Heading4 makes a
+    // later demotion fall back to the built-in instead of the document's own formatting (#10127
+    // review). Retain the whole Heading1..Heading9 id family as implicit roots.
+    for level in 1..=9u8 {
+        used.insert(format!("Heading{level}"));
+    }
     // `list.apply` / the Bullets and Numbering commands assign the exact `ListParagraph` id to a
     // Normal paragraph without restoring the definition. A native document with that custom style
     // but no list yet would otherwise lose it here and fall back to Normal formatting on the
@@ -390,6 +394,28 @@ fn style_char_deps(st: &wordcraft_doc::styles::Style) -> Vec<String> {
             out.extend(ids);
         }
     }
+    out
+}
+
+/// Style ids named by a retained style's unresolved formatting revisions. Like
+/// [`style_char_deps`] for live properties, this follows both the current style id and a nested
+/// `fmtChange.old.style` in each revision's pre-change props: a native document can store a
+/// dependency only at that depth, and a native save writes it verbatim, so deleting its target
+/// would leave a dangling id (#10127 review, finding 4903777256).
+fn style_change_deps(st: &wordcraft_doc::styles::Style) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut direct = BTreeSet::new();
+    if let Some(change) = &st.para_change {
+        let old = &change.old;
+        out.extend(old.style.clone());
+        if let Some(Some(id)) = old.fmt_change.as_ref().map(|c| &c.old.style) {
+            out.push(id.clone());
+        }
+    }
+    if let Some(change) = &st.chr_change {
+        collect_run_props_style(Some(&change.old), &mut direct);
+    }
+    out.extend(direct);
     out
 }
 
@@ -560,10 +586,7 @@ fn deletion_plan(
         // that nothing else references. Rejecting the revision restores those properties, so the
         // saved id must survive cleanup or the style would point at a missing definition (#10127
         // full-review finding 4900813705).
-        pending.extend([
-            st.para_change.as_ref().and_then(|ch| ch.old.style.clone()),
-            st.chr_change.as_ref().and_then(|ch| ch.old.style.clone()),
-        ].into_iter().flatten());
+        pending.extend(style_change_deps(st));
     }
     // An exact-id index keeps a long retained chain linear instead of rescanning the whole
     // stylesheet for every dependency (#10127 review).
@@ -618,6 +641,19 @@ fn clean_unused_styles(s: &mut Session, v: &Value) -> CmdResult {
         // A missing/null payload is the ordinary no-argument call and stays unrestricted.
     } else if !v.is_object() {
         return Err(CmdError::Params("expected an object with optional keep/delete arrays".into()));
+    } else {
+        // An unknown key must fail, not silently bypass the approval filter. A typo such as
+        // `{"delet":["GhostA"]}` would otherwise find no `delete` allowlist and plan an
+        // unrestricted cleanup, removing every candidate instead of the one style named
+        // (#10127 review). `confirmed` is consumed by dispatch; keep/delete are the options
+        // this handler reads. `{}` and the no-argument call stay unrestricted as before.
+        if let Some(obj) = v.as_object() {
+            for key in obj.keys() {
+                if !matches!(key.as_str(), "confirmed" | "keep" | "delete") {
+                    return Err(CmdError::Params(format!("unknown cleanup option `{key}`")));
+                }
+            }
+        }
     }
     let before = s.doc.styles.styles.len();
     // A malformed keep list must not silently become "keep nothing": `{"keep":"Foo"}` would
@@ -1477,20 +1513,29 @@ mod tests {
 
     #[test]
     fn duplicate_style_ids_are_never_queued_for_deletion() {
+        // Use two ordinary custom definitions with the same unreferenced id, not Heading1: the
+        // implicit-root check already retains Heading1 even with the duplicate-id guard removed,
+        // so the old test passed without exercising the guard at all (#10127 review).
         let mut s = session();
+        s.run("document.setText", &json!({"text": "x"})).unwrap();
         {
             let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
-            let mut builtin = style("Heading1", "Heading 1", StyleKind::Paragraph);
-            builtin.builtin = true;
-            styles.styles.push(builtin);
-            styles.styles.push(style("Heading1", "Heading 1", StyleKind::Paragraph));
+            styles.styles.push(style("DupGhost", "Dup Ghost A", StyleKind::Paragraph));
+            styles.styles.push(style("DupGhost", "Dup Ghost B", StyleKind::Paragraph));
+            // A unique unreferenced control that cleanup must still remove.
+            styles.styles.push(style("UniqueGhost", "Unique Ghost", StyleKind::Paragraph));
         }
-        // The default sheet already defines Heading1; record the real baseline instead of
-        // assuming two definitions, and require the cleanup to leave that count untouched.
-        let before = s.doc.styles.styles.iter().filter(|st| st.id == "Heading1").count();
+        // The preview omits the ambiguous id from the deletable candidates.
+        let preview = s.run("tools.previewUnusedStyles", &json!({})).unwrap();
+        let ids: Vec<&str> = preview["candidates"].as_array().unwrap()
+            .iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert!(!ids.contains(&"DupGhost"), "ambiguous id must be omitted from the preview");
+        assert!(ids.contains(&"UniqueGhost"), "a unique unused id stays a candidate");
+        // Cleanup preserves both definitions sharing the ambiguous id and deletes the control.
         s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
-        let after = s.doc.styles.styles.iter().filter(|st| st.id == "Heading1").count();
-        assert_eq!(after, before, "an ambiguous id must not be removed by cleanup");
+        let dup_count = s.doc.styles.styles.iter().filter(|st| st.id == "DupGhost").count();
+        assert_eq!(dup_count, 2, "both definitions with an ambiguous id must survive cleanup");
+        assert!(s.doc.styles.get("UniqueGhost").is_none(), "the uniquely identified ghost must be deleted");
     }
 
     #[test]
@@ -1716,6 +1761,57 @@ mod tests {
     }
 
     #[test]
+    fn align_toggle_on_tables_samples_the_cell_not_the_intervening_paragraph() {
+        // With an empty final cell, `cur` used to sample through para_paths_in, which drops the
+        // endpoint paragraph and lands on the ordinary paragraph between the tables. An align
+        // toggle then read that paragraph's Right state and wrote Left to both tables (#10127
+        // outside-diff). Sample the actual segment targets, empty cells included.
+        let mut s = session();
+        let mut first = Table::new(1, 1, 100.0);
+        first.rows[0].cells[0] = wordcraft_doc::Cell::with_text("A");
+        let second = Table::new(1, 1, 100.0); // empty cell
+        s.doc.body = vec![
+            Arc::new(Block::Table(first)),
+            Arc::new(Block::Para({
+                let mut p = Paragraph::with_text("gap".into(), Default::default());
+                p.props.align = Some(wordcraft_doc::props::Align::Right);
+                p
+            })),
+            Arc::new(Block::Table(second)),
+        ];
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        s.run("para.alignRight", &json!({})).unwrap();
+        // Both selected table cells must end up right-aligned; the toggle must not have read the
+        // intervening Right paragraph and flipped them to Left.
+        assert_eq!(s.doc.para(StoryRef::Body, &Path(vec![0, 0, 0, 0])).unwrap().props.align,
+            Some(wordcraft_doc::props::Align::Right), "first table cell is right-aligned");
+        assert_eq!(s.doc.para(StoryRef::Body, &Path(vec![2, 0, 0, 0])).unwrap().props.align,
+            Some(wordcraft_doc::props::Align::Right), "empty final cell's table is right-aligned");
+    }
+
+    #[test]
+    fn align_resolves_each_target_direction_independently_across_stories() {
+        // An LTR body cell and an RTL header cell are both selected. The header (focus) being RTL
+        // must not make the body cell's unset bidi resolve to RTL and align Right (#10127
+        // outside-diff). Each target uses its own effective direction.
+        let mut s = session();
+        let mut body_table = Table::new(1, 1, 100.0);
+        body_table.rows[0].cells[0] = wordcraft_doc::Cell::with_text("body");
+        let mut header_table = Table::new(1, 1, 100.0);
+        header_table.rows[0].cells[0] = wordcraft_doc::Cell::with_text("header");
+        s.doc.body = vec![Arc::new(Block::Table(body_table))];
+        let header = s.doc.add_part(PartKind::Header, vec![Arc::new(Block::Table(header_table))]);
+        s.doc.last_section.headers.default = Some(header);
+        // The header cell is explicitly RTL so it becomes the RTL focus.
+        s.doc.para_mut(StoryRef::Part(header), &Path(vec![0, 0, 0, 0])).unwrap().props.bidi = Some(true);
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        s.run("para.align", &json!({"value": "left"})).unwrap();
+        let body_align = s.doc.para(StoryRef::Body, &Path(vec![0, 0, 0, 0])).unwrap().props.align;
+        assert_eq!(body_align, Some(wordcraft_doc::props::Align::Left),
+            "LTR body cell aligns Left even when an RTL header cell has focus: {body_align:?}");
+    }
+
+    #[test]
     fn trim_leading_spaces_refuses_a_select_all_tables_selection() {
         // The default scope treats disjoint table targets as one live stream and would delete the
         // spaces of an ordinary paragraph between the tables. Refuse the unsupported selection;
@@ -1780,6 +1876,32 @@ mod tests {
         s.run("format.clear", &json!({})).unwrap();
         let cell_para = s.doc.para(StoryRef::Body, &Path(vec![0, 0, 0, 0])).unwrap();
         assert!(cell_para.mark.bold.is_none(), "Clear resets the cell paragraph, not the text-box text");
+    }
+
+    #[test]
+    fn change_case_on_a_text_box_only_cell_does_not_redirect_into_the_text_box() {
+        // With the table-paragraph route Change Case sets track_mapped; the guard must still be in
+        // place or selected_text_box redirects the command into the cell's text-box story and
+        // upper-cases its text (#10127 review). The cell paragraph itself stays the target.
+        let mut s = session();
+        let mut table = Table::new(1, 1, 100.0);
+        table.rows[0].cells[0] = wordcraft_doc::Cell::empty();
+        s.doc.body = vec![Arc::new(Block::Table(table))];
+        let cell = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+        s.run("caret.set", &json!({"pos": cell.clone()})).unwrap();
+        s.run("insert.textBox", &json!({"text": "abc"})).unwrap();
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        assert!(s.column.as_ref().is_some_and(|c| c.table_paragraphs));
+        s.run("format.changeCase", &json!({"mode": "upper"})).unwrap();
+        // No part story (the text box) may now contain an upper-cased "ABC".
+        let redirected = stories(&s).into_iter()
+            .filter(|story| *story != StoryRef::Body)
+            .any(|story| {
+                s.doc.para_paths(story).iter().any(|p| {
+                    s.doc.para(story, p).is_some_and(|para| para.text.contains("ABC"))
+                })
+            });
+        assert!(!redirected, "Change Case must not be redirected into the text-box story");
     }
 
     #[test]
@@ -2402,6 +2524,74 @@ mod tests {
             "outline.promote delegate must promote the header table cell in its own story");
         assert_eq!(s.doc.styles.resolve_para(&s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().props).style, "Normal",
             "the ordinary paragraph between the tables stays outside the selection");
+    }
+
+    #[test]
+    fn cleanup_retains_every_outline_heading_level_definition() {
+        // Outline demotion reuses the exact Heading{n} id for all levels 1..=9; cleanup must not
+        // delete an unused custom Heading4..Heading9 or demotion would install a built-in instead
+        // of the document's own formatting (#10127 review).
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "x"})).unwrap();
+        {
+            let styles = Arc::make_mut(&mut s.doc.styles);
+            for level in 1..=9u8 {
+                let id = format!("Heading{level}");
+                if let Some(st) = styles.get_mut(&id) {
+                    st.builtin = false;
+                    st.default = false;
+                } else {
+                    styles.styles.push(style(&id, &id, StyleKind::Paragraph));
+                }
+            }
+        }
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        for level in 1..=9u8 {
+            let id = format!("Heading{level}");
+            assert!(s.doc.styles.get(&id).is_some(), "{id} definition must survive cleanup for outline demotion");
+        }
+    }
+
+    #[test]
+    fn unknown_cleanup_option_is_rejected_before_deletion() {
+        // A typo like `delet` must fail rather than bypass the approval allowlist and delete every
+        // candidate (#10127 review).
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "x"})).unwrap();
+        Arc::make_mut(&mut s.doc.styles).styles.push(style("GhostA", "GhostA", StyleKind::Paragraph));
+        let before = s.doc.styles.styles.len();
+        let err = s.run("tools.cleanUnusedStyles", &json!({"confirmed": true, "delet": ["GhostA"]}))
+            .unwrap_err().to_string();
+        assert!(err.contains("unknown cleanup option"), "unexpected error: {err}");
+        assert_eq!(s.doc.styles.styles.len(), before, "no style may be deleted on an unknown option");
+        // Supported keys still work.
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("GhostA").is_none(), "a valid call still cleans unused styles");
+    }
+
+    #[test]
+    fn cleanup_keeps_nested_style_reference_in_a_style_revision() {
+        // A retained style's chrChange can hold a style id only at chrChange.old.fmtChange.old.style.
+        // Native save writes it verbatim, so cleanup must retain that definition (#10127 review).
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "x"})).unwrap();
+        {
+            let styles = Arc::make_mut(&mut s.doc.styles);
+            styles.styles.push(style("OwnerStyle", "Owner Style", StyleKind::Paragraph));
+            styles.styles.push(style("DeepOldFace", "Deep Old Face", StyleKind::Character));
+            let owner = styles.styles.iter_mut().find(|st| st.id == "OwnerStyle").unwrap();
+            // A retained definition: mark it used by a paragraph so it survives.
+            owner.builtin = false;
+            let deep_chr = CharProps {
+                fmt_change: PropChange::boxed(1, CharProps { style: Some("DeepOldFace".into()), ..Default::default() }),
+                ..Default::default()
+            };
+            owner.chr_change = PropChange::boxed(1, deep_chr);
+        }
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("OwnerStyle".into());
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("DeepOldFace").is_some(),
+            "a style referenced only by chrChange.old.fmtChange.old.style must be retained");
     }
 
 }
