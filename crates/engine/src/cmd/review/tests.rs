@@ -2993,6 +2993,64 @@ fn remove_resolved_mark_drops_section_breaks_with_and_without_open_hf() {
     assert!((secs[1].1.margin_top - 72.0).abs() < 0.01);
 }
 
+/// #8093 (#8152, thread 4901554039): when a protected document rejects a review resolution after
+/// `remove_resolved_mark` has already remapped `hf_section`, command rollback must restore
+/// `hf_section` alongside the document, selection, and `hf_return`, while keeping the remapped
+/// hint when resolution succeeds.
+#[test]
+fn rejected_review_resolve_restores_hf_section() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, InlineObject, Paragraph, PartKind, Revision, RevisionKind, SectionProps, StoryRef, para_block};
+
+    let mut doc = Document::new();
+    doc.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+    let h0 = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Sec0 Header", CharProps::default()))]);
+    let shared_hdr = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Shared Header", CharProps::default()))]);
+
+    let mut sec0 = SectionProps::default();
+    sec0.headers.default = Some(h0);
+    let mut p0 = Paragraph::new();
+    p0.mark.del = Some(0);
+    p0.section = Some(Box::new(sec0));
+
+    let mut sec1 = SectionProps::default();
+    sec1.headers.default = Some(shared_hdr);
+    let mut p2 = Paragraph::with_text("Sec1 body", CharProps::default());
+    p2.section = Some(Box::new(sec1));
+
+    let mut p3 = Paragraph::with_text("Sec2 editable", CharProps::default());
+    p3.insert_object(p3.len(), InlineObject::PermEnd { id: 1 }, &CharProps::default()).unwrap();
+    p3.insert_object(0, InlineObject::PermStart { id: 1, group: "everyone".into(), editor: String::new() }, &CharProps::default()).unwrap();
+
+    doc.body = vec![
+        Arc::new(Block::Para(p0)),
+        Arc::new(Block::Table(sample_table_2x2())),
+        Arc::new(Block::Para(p2)),
+        Arc::new(Block::Para(p3)),
+    ];
+    doc.settings.protection = Some("readOnly".into());
+
+    let mut s = Session::new(doc);
+    s.run("insert.editHeader", &json!({"page": 2})).unwrap();
+    assert_eq!(s.sel.focus.story, StoryRef::Part(shared_hdr));
+    assert_eq!(s.hf_section, Some(2));
+    assert_eq!(crate::cmd::page::section_of_part(&s, shared_hdr), 2);
+
+    let err = s.run("review.acceptAll", &json!({})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Disabled(_)), "protection post-check must reject section removal: {err:?}");
+    assert_eq!(s.doc.sections().len(), 3, "rejected acceptAll must roll back the section break");
+    assert_eq!(s.sel.focus.story, StoryRef::Part(shared_hdr));
+    assert_eq!(s.hf_section, Some(2), "rollback must restore hf_section to section 2");
+    assert_eq!(crate::cmd::page::section_of_part(&s, shared_hdr), 2, "section lookup must stay on section 2");
+
+    // Once protection is lifted, Accept All succeeds and keeps the remapped section hint (2 -> 1).
+    s.run("review.restrict", &json!({"stop": true})).unwrap();
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.sections().len(), 2);
+    assert_eq!(s.hf_section, Some(1), "successful acceptAll must keep remapped hf_section");
+    assert_eq!(crate::cmd::page::section_of_part(&s, shared_hdr), 1);
+}
+
 /// #8093 (#8152, thread 4871746128): when pruning removes the active header or footer story during
 /// Accept All / Reject All (or linked-move resolve), selection must move to the remapped
 /// `hf_return` and `hf_return`/`hf_section` must be cleared; when the active story survives, the
