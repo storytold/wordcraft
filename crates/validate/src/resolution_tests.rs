@@ -1220,3 +1220,61 @@ fn cr8303_cr11_event_budget_stop_preserves_dtd_defaulted_external_mode() {
         );
     }
 }
+
+/// PR #8303 CR fix round 2, Major 1 (item 11): general DTD declaration or edge loss must not
+/// mark an omitted `TargetMode` unresolved when bounded DOCTYPE analysis proves no `External`
+/// `TargetMode` default applies (no applicable ATTLIST, `#IMPLIED`, or literal `'Internal'`),
+/// while unsupported subsets that could supply `External` stay conservatively unresolved.
+#[test]
+fn cr8303_cr2_r11_doctype_without_external_default_retains_rel_dangling() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let build_single_link = |doctype: &str, mode_attr: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/_rels/document.xml.rels",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE {doctype}><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="only" Type="{REL_NS}/hyperlink" Target="missing.xml"{mode_attr}/></Relationships>"#
+            )
+            .into_bytes(),
+        );
+        d.build()
+    };
+
+    // Reviewer's four single-link controls: OPC default is Internal / Expat delivers Internal.
+    for (label, doctype) in [
+        ("element-decl-only", "Relationships [<!ELEMENT Relationships ANY>]"),
+        ("unrelated-attlist", "Relationships [<!ATTLIST Relationships value CDATA 'hello'>]"),
+        ("targetmode-implied", "Relationships [<!ATTLIST Relationship TargetMode CDATA #IMPLIED>]"),
+        ("targetmode-internal-default", "Relationships [<!ATTLIST Relationship TargetMode CDATA 'Internal'>]"),
+    ] {
+        let report = validate_bytes(&build_single_link(doctype, ""));
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: established internal dangling link must yield Fail: {report:?}");
+        let dangling = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "REL-DANGLING")
+            .unwrap_or_else(|| panic!("{label}: expected REL-DANGLING Error, got {report:?}"));
+        assert_eq!(dangling.severity, Severity::Error, "{label}: REL-DANGLING must be Error: {dangling:?}");
+    }
+
+    // Genuine uncertainty controls: unsupported subsets that could supply External keep omitted mode
+    // unresolved (no REL-DANGLING), while explicit TargetMode="Internal" still emits REL-DANGLING.
+    for (label, doctype) in [
+        ("external-subset-system", r#"Relationships SYSTEM "ext.dtd""#),
+        ("parameter-entity", "Relationships [%pe;]"),
+        ("mixed-element-and-external-default", r#"Relationships [<!ELEMENT Relationships ANY><!ATTLIST Relationship TargetMode CDATA "External">]"#),
+        ("prefixed-relationship-external-default", r#"Relationships [<!ATTLIST r:Relationship TargetMode CDATA "External">]"#),
+        ("entity-ref-in-targetmode-default", r#"Relationships [<!ATTLIST Relationship TargetMode CDATA "Ext&#x65;rnal">]"#),
+    ] {
+        let omitted = validate_bytes(&build_single_link(doctype, ""));
+        assert!(
+            !omitted.findings.iter().any(|f| f.rule == "REL-DANGLING"),
+            "{label}: uncertain DTD must keep omitted TargetMode unresolved (no REL-DANGLING): {omitted:?}"
+        );
+        let explicit = validate_bytes(&build_single_link(doctype, r#" TargetMode="Internal""#));
+        assert!(
+            explicit.findings.iter().any(|f| f.rule == "REL-DANGLING" && f.severity == Severity::Error),
+            "{label}: explicit TargetMode=\"Internal\" must still emit REL-DANGLING Error: {explicit:?}"
+        );
+    }
+}

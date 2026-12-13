@@ -3098,6 +3098,7 @@ fn parse_opc_children(
     let mut saw_depth1_relationship = false;
     let mut doctypes = 0usize;
     let mut only_cdata_targetmode_external_defaults = true;
+    let mut doctype_targetmode_uncertain = false;
     // Hashing expanded attribute names can rescan an inherited URI. Bound that work
     // separately from reading namespace declarations, which are expanded once.
     let mut namespace_work = text.len().saturating_mul(16);
@@ -3172,7 +3173,7 @@ fn parse_opc_children(
                             saw_depth1_relationship = true;
                         }
                         let default_targetmode_external = container == b"Relationships" && doctypes == 1 && only_cdata_targetmode_external_defaults;
-                        let doctype_mode_uncertain = container == b"Relationships" && doctype_loss && !default_targetmode_external;
+                        let doctype_mode_uncertain = container == b"Relationships" && doctype_targetmode_uncertain && !default_targetmode_external;
                         let ok = visit(&e, default_targetmode_external, doctype_mode_uncertain);
                         inventory_complete &= ok;
                         dtd_edge_risk |= !ok;
@@ -3215,8 +3216,11 @@ fn parse_opc_children(
                 inventory_complete = false;
                 doctypes += 1;
                 doctype_loss |= !crate::scan::parse_doctype_entities(e.as_ref(), 4096).0.is_complete();
+                let single_prolog_doctype = doctypes == 1 && roots == 0 && depth == 0;
                 only_cdata_targetmode_external_defaults &=
-                    doctypes == 1 && roots == 0 && depth == 0 && crate::scan::doctype_is_only_cdata_targetmode_external_defaults(e.as_ref(), 4096);
+                    single_prolog_doctype && crate::scan::doctype_is_only_cdata_targetmode_external_defaults(e.as_ref(), 4096);
+                doctype_targetmode_uncertain |=
+                    !(single_prolog_doctype && crate::scan::doctype_forbids_external_targetmode_default(e.as_ref(), 4096));
             }
             Event::Eof => {
                 let complete = depth == 0 && !structural_loss && !doctype_loss;
