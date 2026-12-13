@@ -389,7 +389,9 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 if above {
                     edges.up = (y + lead - prev_end).max(0.0);
                 }
+                let pushed = items.len();
                 prev_end = push_para(&mut items, (story, &path), &pl, (0, pl.lines.len()), (0.0, y + lead), width, edges);
+                shade_to_cell_edges(items.get_mut(pushed..).unwrap_or_default(), &pl, width, cell_edges);
                 joint = Joint::after(&pl, (0, pl.lines.len()), i, (0.0, y + lead), edges.bottom).filter(|_| mark_hidden && !shows_nothing).or(joint);
                 // Pictures, shapes and text boxes: drawn, their areas and text boxes' text.
                 if !p.objects.is_empty() {
@@ -896,6 +898,32 @@ impl TakenUp {
         let Some(t) = taken else { return y + after };
         ctx.joined = outer;
         y.max(t.joint.bottom()) + after
+    }
+}
+
+/// In a cell (`cell_edges`), shading that reaches the text column's edge runs on over the cell
+/// margin to the cell's edge, so the cell's own fill doesn't show beside it (Word). A side with a
+/// border keeps its shading inside the border (Word). Other fills are left alone.
+fn shade_to_cell_edges(items: &mut [Placed], pl: &ParaLayout, width: f32, cell_edges: Option<(f32, f32)>) {
+    let (Some((left, right)), Some(shade)) = (cell_edges, pl.rp.shading) else { return };
+    let b = pl.rp.borders.unwrap_or_default();
+    let left = b.left.is_none_or(|l| !l.is_visible()).then_some(left);
+    let right = b.right.is_none_or(|r| !r.is_visible()).then_some(right);
+    for it in items {
+        let Placed::Fill { rect, color } = it else { continue };
+        if *color != shade {
+            continue;
+        }
+        let l = match left {
+            Some(left) if rect.x <= 0.01 => rect.x.min(left),
+            _ => rect.x,
+        };
+        let r = rect.right();
+        let r = match right {
+            Some(right) if r >= width - 0.01 => r.max(right),
+            _ => r,
+        };
+        *rect = Rect::new(l, rect.y, r - l, rect.h);
     }
 }
 
