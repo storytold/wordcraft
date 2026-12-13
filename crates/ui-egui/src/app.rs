@@ -27,6 +27,8 @@ mod prefs;
 
 #[cfg(test)]
 pub(crate) use commands::works_without_document;
+#[cfg(test)]
+pub(crate) use control::bind_agent_roots;
 
 /// WordCraft's own sizes over the size set. The display role is the File pages' titles (Info, Open, Print,
 /// Options…), production's 26 pt semibold over its 15 pt section headings; the suite's display size (38 pt) is a
@@ -425,6 +427,9 @@ impl WordApp {
     /// Read Aloud, its file dialog, AutoSave of its document. Runs in [`WordApp::logic`] for the
     /// active window and, with native windows, as each window draws.
     pub(crate) fn window_work(&mut self, ctx: &egui::Context) {
+        if crate::keys::mod_shift_v_key_pressed(ctx) {
+            self.canvas.mod_shift_v_pressed = true;
+        }
         crate::windows::arrange::poll(self, ctx);
         if self.windows.native() {
             let doc = self.session.document_id();

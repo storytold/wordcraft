@@ -121,6 +121,8 @@ struct Scan {
     decimal: Option<DecimalScan>,
     /// The width of the spaces so far on this line, after its last tab.
     space_w: f32,
+    /// A tab at the first line's hanging-indent stop.
+    hanging_tab: Option<usize>,
     /// Whether spaces after the last tab so far may shrink (true initially and after left/default
     /// tabs; false after right, center, or decimal tabs whose anchors use unshrunk widths).
     shrink_tab: bool,
@@ -132,6 +134,12 @@ struct Scan {
     line_carry: Option<f32>,
     /// Where a tab that ran behind a float went.
     behind_float: Option<f32>,
+}
+
+/// The stop of the positional tab at cluster `j`, if it is one.
+fn ptab_at(bk: &Breaker, pl: &ParaLayout, j: usize) -> Option<TabStop> {
+    let rp = &bk.rp;
+    pl.ptabs.iter().find(|t| t.0 == j).map(|&(_, a, b, l)| ptab_stop(a, b, l, bk.width, (rp.indent_left, rp.indent_right)))
 }
 
 /// Whether anything but markers (a bookmark, say) is among the clusters `c0..j`: an empty line
@@ -226,11 +234,11 @@ impl<'e> Breaker<'e> {
             default_tab: settings.default_tab,
             hanging_at: if rp.indent_first < 0.0 { Some(rp.indent_left) } else { None },
             tab_origin: if settings.odf.is_some_and(|o| o.tabs_from_indent) { rp.indent_left } else { 0.0 },
-            shrink_spaces: rp.align == Align::Justify && settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT,
-            clamp_far_tabs: settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT,
-            layout_2013: settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT,
+            shrink_spaces: rp.align == Align::Justify && settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT,
+            clamp_far_tabs: settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT,
+            layout_2013: settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT,
             tight_indent: settings.do_not_suppress_indentation
-                && settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT
+                && settings.effective_compat_mode() < wordcraft_doc::COMPAT_MODE_CURRENT
                 && level.is_none()
                 && pl.label.is_none()
                 // A drop cap sits at the indent: starting its lines at a float's edge would put
@@ -262,7 +270,7 @@ impl<'e> Breaker<'e> {
             skipped: 0,
             joined: env.joined,
             wrapped_tab: None,
-            tabs_behind_floats: settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT,
+            tabs_behind_floats: settings.effective_compat_mode() < wordcraft_doc::COMPAT_MODE_CURRENT,
             carry: None,
         }
     }
@@ -378,6 +386,7 @@ impl<'e> Breaker<'e> {
             pending_tab: None,
             decimal: None,
             space_w: 0.0,
+            hanging_tab: None,
             shrink_tab: true,
             non_left_tabs: Vec::new(),
             skip: false,
@@ -543,9 +552,10 @@ impl<'e> Breaker<'e> {
             let (a, d) = if check_box {
                 // Word sizes a line by a legacy check box as by text of the box's size (measured
                 // with Arial at 10 and 20 pt: a 20 pt box's line is 23 pt, times the spacing).
+                // The box is drawn on the unshifted baseline, so the line still holds all of it.
                 let (a, d) = st.line_extent();
                 let k = if st.ascent > 0.0 { c.obj_h / st.ascent } else { 1.0 };
-                (a * k, d * k)
+                ((a * k).max(c.obj_h), (d * k).max(c.obj_d))
             } else if object.is_some() && c.obj_h + c.obj_d > 0.0 {
                 if math {
                     // Exact spacing keeps the run's baseline; tall math may overflow the
@@ -576,8 +586,8 @@ impl<'e> Breaker<'e> {
         if (!any || (ex.asc == 0.0 && ex.desc == 0.0))
             && let Some(st) = pl.styles.get(self.mark_style as usize)
         {
-            ex.asc = st.ascent;
-            ex.desc = st.descent;
+            // A raised or lowered mark moves its line's box like raised text.
+            (ex.asc, ex.desc) = st.shifted(st.ascent, st.descent);
         }
         ex
     }
@@ -753,7 +763,7 @@ impl<'e> Breaker<'e> {
     fn empty_last_line(&mut self, pl: &ParaLayout) {
         let rp = &self.rp;
         let grid = self.grid.as_ref();
-        let (asc, desc) = pl.styles.get(self.mark_style as usize).map(|s| (s.ascent, s.descent)).unwrap_or((10.0, 3.0));
+        let (asc, desc) = pl.styles.get(self.mark_style as usize).map(|s| s.shifted(s.ascent, s.descent)).unwrap_or((10.0, 3.0));
         let natural = asc + desc;
         let h = match (rp.line_spacing, grid) {
             (LineSpacing::Multiple(m), Some(g)) => g.snap_height(natural) * m,
@@ -962,7 +972,7 @@ impl Scan {
         self.space_w = 0.0;
         resolve_tab(pl, &mut self.pending_tab, &mut self.xs, self.c0, self.x, &mut self.x);
         let rp = &bk.rp;
-        let ptab = pl.ptabs.iter().find(|t| t.0 == j).map(|&(_, a, b, l)| ptab_stop(a, b, l, bk.width, (rp.indent_left, rp.indent_right)));
+        let ptab = ptab_at(bk, pl, j);
         let mut stop = ptab.unwrap_or_else(|| next_tab(self.x, &rp.tabs, bk.default_tab, bk.hanging_at, bk.tab_origin));
         if ptab.is_none() && bk.clamp_far_tabs && matches!(stop.align, TabAlign::Right | TabAlign::Center) && stop.pos > bk.width + 0.01 {
             // Past the margin, Word 2013+ ends the text at the right indent, as a right tab, with
@@ -1026,6 +1036,9 @@ impl Scan {
             }
         }
         self.place_tab(pl, stop);
+        if bk.first && bk.hanging_at.is_some_and(|h| (stop.pos - h).abs() < 0.01) {
+            self.hanging_tab = Some(j);
+        }
         self.last_break = Some(j);
         self.j += 1;
         false
@@ -1216,7 +1229,7 @@ impl Scan {
         {
             self.last_break = Some(pj);
         }
-        self.tab_with_its_text(pl);
+        self.tab_with_its_text(bk, pl);
         if let Some(b) = self.last_break.filter(|b| *b >= c0) {
             self.xs.truncate(b + 1 - c0);
             self.j = b + 1;
@@ -1227,13 +1240,32 @@ impl Scan {
         }
     }
 
-    /// The text after a right, centre or decimal tab doesn't fit: like Word, the tab goes to the
-    /// next line with its text (a TOC entry's page number stays at the right margin, after a
-    /// leader) instead of ending this line.
-    fn tab_with_its_text(&mut self, pl: &ParaLayout) {
-        if let Some((tj, ..)) = self.pending_tab
-            && self.last_break == Some(tj)
-            && has_content(pl, self.c0, tj)
+    /// The text after a tab doesn't fit: like Word, the tab goes to the next line with its text
+    /// and takes the first stop there (a TOC entry's page number stays at the right margin, after
+    /// a leader) instead of ending this line. Not at the first line's hanging-indent stop (a label
+    /// such as "[1]" keeps its tab), nor when the word after it wouldn't fit after the tab there
+    /// either: the tab would get a line of its own. Nor a left tab that ran behind a float: its
+    /// text goes on past the float.
+    // shortcut: measured against the next line unnarrowed; beside a float the tab can still get
+    // a span of its own, upgrade if that shows up in documents.
+    fn tab_with_its_text(&mut self, bk: &Breaker, pl: &ParaLayout) {
+        // The room after the tab once it's moved: past its stop on the next line (a positional
+        // tab's own place, else the first stop).
+        let moved_room = |tj| {
+            let next_stop =
+                ptab_at(bk, pl, tj).unwrap_or_else(|| next_tab(bk.rp.indent_left, &bk.rp.tabs, bk.default_tab, bk.hanging_at, bk.tab_origin));
+            match next_stop.align {
+                TabAlign::Left | TabAlign::Bar | TabAlign::Clear => bk.base_right - next_stop.pos,
+                _ => bk.base_right - bk.rp.indent_left,
+            }
+        };
+        if let Some(tj) = self.last_break
+            && pl.clusters.get(tj).is_some_and(|c| c.kind == ClKind::Tab)
+            && self.hanging_tab != Some(tj)
+            // After a tab has run behind a float, only one still waiting for its text moves.
+            && (self.behind_float.is_none() || self.pending_tab.is_some())
+            && (self.c0..tj).any(|k| pl.clusters.get(k).is_some_and(takes_room))
+            && bk.widths.get(tj + 1).is_some_and(|w| *w <= moved_room(tj) + 0.01)
         {
             self.last_break = Some(tj - 1);
             self.pending_tab = None;

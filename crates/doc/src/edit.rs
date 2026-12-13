@@ -1174,6 +1174,10 @@ impl Document {
                 if para.mark.link.take().is_some() {
                     para.mark.style = style.filter(|s| s != "Hyperlink");
                 }
+                // The mark sets an empty paragraph's height and its ¶'s font, and `format` above
+                // changes nothing (so touches nothing) in an empty paragraph: a cached layout of
+                // it must not outlive the new mark.
+                para.touch();
             }
         }
         Ok(())
@@ -1373,6 +1377,9 @@ impl Document {
         para_defaults.space_before.get_or_insert(0.0);
         para_defaults.space_after.get_or_insert(0.0);
         para_defaults.line_spacing.get_or_insert(crate::props::LineSpacing::Multiple(1.0));
+        let rev = u32::try_from(self.revisions.len()).unwrap_or(u32::MAX);
+        let revs = u32::try_from(src.revisions.len()).unwrap_or(u32::MAX);
+        let rev_id = |r: u32| if r < revs { rev.checked_add(r) } else { None };
         for st in &src.styles.styles {
             let mut st = st.clone();
             // Our defaults stay ours.
@@ -1387,20 +1394,48 @@ impl Document {
                 restyle(&mut st.linked);
                 // A character style's runs get the defaults through their paragraph's style.
                 if st.based_on.is_none() && st.kind != crate::styles::StyleKind::Character {
-                    let mut chr = src.styles.default_chr.clone();
-                    chr.overlay(&st.chr);
-                    st.chr = chr;
-                    let mut para = para_defaults.clone();
-                    para.overlay(&st.para);
-                    st.para = para;
+                    overlay_adopted_style_defaults(&mut st, &src.styles.default_chr, &para_defaults);
                 }
             }
             if self.styles.get(&st.id).is_none() {
                 renumber(&mut st.para.numbering);
+                match (st.para_change.as_ref().and_then(|c| rev_id(c.rev)), st.para_change.as_mut()) {
+                    (Some(v), Some(c)) => {
+                        c.rev = v;
+                        restyle(&mut c.old.style);
+                        renumber(&mut c.old.numbering);
+                    }
+                    _ => st.para_change = None,
+                }
+                match (st.chr_change.as_ref().and_then(|c| rev_id(c.rev)), st.chr_change.as_mut()) {
+                    (Some(v), Some(c)) => {
+                        c.rev = v;
+                        restyle(&mut c.old.style);
+                    }
+                    _ => st.chr_change = None,
+                }
+                match (st.para.fmt_change.as_ref().and_then(|c| rev_id(c.rev)), st.para.fmt_change.as_mut()) {
+                    (Some(v), Some(c)) => {
+                        c.rev = v;
+                        restyle(&mut c.old.style);
+                        renumber(&mut c.old.numbering);
+                    }
+                    _ => st.para.fmt_change = None,
+                }
+                match (st.para.num_change.as_ref().and_then(|c| rev_id(c.rev)), st.para.num_change.as_mut()) {
+                    (Some(v), Some(c)) => c.rev = v,
+                    _ => st.para.num_change = None,
+                }
+                match (st.chr.fmt_change.as_ref().and_then(|c| rev_id(c.rev)), st.chr.fmt_change.as_mut()) {
+                    (Some(v), Some(c)) => {
+                        c.rev = v;
+                        restyle(&mut c.old.style);
+                    }
+                    _ => st.chr.fmt_change = None,
+                }
                 Arc::make_mut(&mut self.styles).upsert(st);
             }
         }
-        let rev = u32::try_from(self.revisions.len()).unwrap_or(u32::MAX);
         self.revisions.extend(src.revisions.iter().cloned());
         // Notes and comments get stories (and comments ids) of their own here; their text is
         // relinked below, once every new id is known.
@@ -1429,7 +1464,7 @@ impl Document {
             boxes: &boxes,
             perms: first_perm,
             rev,
-            revs: u32::try_from(src.revisions.len()).unwrap_or(u32::MAX),
+            revs,
             styles: &renamed,
             default_style: default_style.as_deref(),
         };
@@ -1471,8 +1506,12 @@ impl Document {
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
+        let mut notes = BoxBudget::new();
+        let Fragment { mut blocks, parts, .. } = self.adopt_in_with(src, keep_styles, perms, &mut notes, add_part);
+        // As with `adopt_with` and a paste, the body gets a copy limit of its own; only the
+        // allocation-failure report is shared, so it warns once.
         let mut budget = BoxBudget::new();
-        let Fragment { mut blocks, parts, .. } = self.adopt_in_with(src, keep_styles, perms, &mut budget, add_part);
+        budget.alloc.merge(notes.alloc);
         self.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, add_part);
         budget.alloc.warn();
         blocks
@@ -1781,6 +1820,115 @@ impl Document {
         Some(id)
     }
 
+    /// Make the list references of `blocks`, which come from another document whose lists are
+    /// `src`, name lists of this document (#6900: Compare puts the revised document's
+    /// paragraphs in the original). A list of `src` whose definition this document has too
+    /// (the same levels, start overrides and level overrides, as two versions of one document
+    /// have) takes this document's list, the one of the same id first, so their numbers
+    /// continue; each list here is taken once at most, so two lists of `src` keep counting
+    /// apart. Any other is copied here with free ids of its own, its definition reused when this
+    /// document has it. A reference to a list `src` doesn't have, or to one whose definition it
+    /// lacks, names none (`0`), as it showed no numbers there. Every paragraph is changed, in
+    /// tables too, and the old numbering of a tracked paragraph change with it.
+    pub fn adopt_lists(&mut self, src: &crate::numbering::Numbering, blocks: &mut [Arc<Block>]) {
+        let mut used = std::collections::BTreeSet::new();
+        for b in blocks.iter() {
+            each_para(b, 0, &mut |p| {
+                let old = p.props.fmt_change.as_ref().and_then(|c| c.old.numbering);
+                used.extend(p.props.numbering.iter().chain(old.iter()).map(|n| n.num).filter(|n| *n != 0));
+            });
+        }
+        if used.is_empty() {
+            return;
+        }
+        // A definition apart from its own id.
+        let same_abs = |a: &crate::numbering::AbstractNum, b: &crate::numbering::AbstractNum| {
+            a.levels == b.levels && a.name == b.name && a.nsid == b.nsid && a.tmpl == b.tmpl && a.multi_level_type == b.multi_level_type
+        };
+        let mut map: BTreeMap<u32, u32> = BTreeMap::new();
+        // A list here is taken by one list of `src` at most, so two lists there keep counting
+        // apart here. Those of the same id go first, so a list both have keeps its own.
+        let mut taken = std::collections::BTreeSet::new();
+        for same_id in [true, false] {
+            for &id in &used {
+                if map.contains_key(&id) {
+                    continue;
+                }
+                let Some(n) = src.nums.iter().find(|n| n.id == id) else {
+                    map.insert(id, 0);
+                    continue;
+                };
+                let abs = src.abstracts.iter().find(|a| a.id == n.abstract_id);
+                let same_list = |m: &crate::numbering::Num| {
+                    m.start_overrides == n.start_overrides
+                        && m.level_overrides == n.level_overrides
+                        && match (abs, self.numbering.abstracts.iter().find(|a| a.id == m.abstract_id)) {
+                            (Some(x), Some(y)) => same_abs(x, y),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                };
+                let here =
+                    self.numbering.nums.iter().filter(|m| (!same_id || m.id == id) && !taken.contains(&m.id) && same_list(m)).map(|m| m.id).min();
+                if let Some(here) = here {
+                    map.insert(id, here);
+                    taken.insert(here);
+                    continue;
+                }
+                if same_id {
+                    continue;
+                }
+                // A list whose definition `src` lacks shows no numbers there: none here either,
+                // rather than a definition of this document that has the same id.
+                let Some(a) = abs else {
+                    map.insert(id, 0);
+                    continue;
+                };
+                let abstracts = &self.numbering.abstracts;
+                let abstract_id = match abstracts.iter().find(|b| same_abs(a, b)) {
+                    Some(b) => Some(b.id),
+                    None => crate::parts::free_id(abstracts.iter().map(|b| b.id).max(), abstracts.iter().map(|b| b.id), 0).inspect(|fresh| {
+                        Arc::make_mut(&mut self.numbering).abstracts.push(crate::numbering::AbstractNum { id: *fresh, ..a.clone() });
+                    }),
+                };
+                let nums = &self.numbering.nums;
+                let fresh = crate::parts::free_id(nums.iter().map(|m| m.id).max(), nums.iter().map(|m| m.id), 1);
+                // Every id taken: no list rather than another's.
+                let (Some(abstract_id), Some(fresh)) = (abstract_id, fresh) else {
+                    map.insert(id, 0);
+                    continue;
+                };
+                Arc::make_mut(&mut self.numbering).nums.push(crate::numbering::Num { id: fresh, abstract_id, ..n.clone() });
+                map.insert(id, fresh);
+                taken.insert(fresh);
+            }
+        }
+        if map.iter().all(|(a, b)| a == b) {
+            return;
+        }
+        let remap = |n: &mut Option<crate::props::NumRef>| {
+            if let Some(n) = n.as_mut()
+                && let Some(to) = map.get(&n.num)
+            {
+                n.num = *to;
+            }
+        };
+        for b in blocks.iter_mut() {
+            let mut refers = false;
+            each_para(b, 0, &mut |p| refers |= p.props.numbering.is_some_and(|n| n.num != 0) || p.props.fmt_change.is_some());
+            if !refers {
+                continue;
+            }
+            each_para_mut(Arc::make_mut(b), 0, &mut |p| {
+                remap(&mut p.props.numbering);
+                if let Some(c) = p.props.fmt_change.as_mut() {
+                    remap(&mut c.old.numbering);
+                }
+                p.touch();
+            });
+        }
+    }
+
     /// Copies `media` into `self.media`, returning a remap for keys whose bytes differ from an
     /// existing entry under the same key.
     fn adopt_media(&mut self, media: &BTreeMap<String, Arc<Vec<u8>>>) -> BTreeMap<String, String> {
@@ -1968,6 +2116,29 @@ impl Document {
         }
         Ok(())
     }
+}
+
+/// Overlay the source document's default run and paragraph properties onto an adopted style's
+/// live properties and tracked-change baselines so rejecting restores the source defaults.
+fn overlay_adopted_style_defaults(st: &mut crate::styles::Style, default_chr: &CharProps, para_defaults: &ParaProps) {
+    let mut chr = default_chr.clone();
+    chr.overlay(&st.chr);
+    for slot in [chr.fmt_change.as_mut(), st.chr_change.as_mut()].into_iter().flatten() {
+        let mut old = default_chr.clone();
+        old.overlay(&slot.old);
+        slot.old = old;
+    }
+    st.chr = chr;
+    let mut para = para_defaults.clone();
+    para.overlay(&st.para);
+    para.fmt_change = st.para.fmt_change.take();
+    para.num_change = st.para.num_change.take();
+    for slot in [para.fmt_change.as_mut(), st.para_change.as_mut()].into_iter().flatten() {
+        let mut old = para_defaults.clone();
+        old.overlay(&slot.old);
+        slot.old = old;
+    }
+    st.para = para;
 }
 
 /// Paragraph formatting of the table style enclosing `pos`, if any.

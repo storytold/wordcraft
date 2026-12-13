@@ -981,10 +981,11 @@ fn main() -> eframe::Result {
                 log::warn!("local recovery unavailable: {e}");
             }
         }
-        // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI agents)
-        // names WordCraft, the agent link serves them and publishes where, so `wordcraft-cli mcp`
-        // finds the window. `--control` runs its own server for the whole run instead. Allow
-        // Agent Control off (File › Options › Agents) refuses both. A Nightly window serves none.
+        // Agents in the open window: while the person lets them in (File › Options › Agents › Let
+        // AI agents use this window; with the suite's AI-MCP flag, the ArtCraft Launcher's switch),
+        // the agent link serves them and publishes where, so `wordcraft-cli mcp` finds the window.
+        // `--control` runs its own server for the whole run instead. Allow Agent Control off
+        // refuses both. A Nightly window serves none.
         let mut control_server = None;
         if !nightly {
             let settings_dir = wordcraft_control_key::settings_dir();
@@ -993,7 +994,7 @@ fn main() -> eframe::Result {
             if let Some(dir) = &settings_dir {
                 craft::automation::agents::remove_stale_connection(dir);
             }
-            let allow = settings.lock().get().integrations.allow_agent_control;
+            let allow = settings.lock().get().integrations.agents.allow_agent_control;
             let launched = match control.port {
                 Some(port) if !allow => {
                     complain(format_args!("File › Options › Agents › Allow Agent Control is off: not listening on port {port}"));

@@ -294,7 +294,7 @@ fn a_justified_line_adjusts_spaces_without_the_line_end_pair() {
         let family = legacy_kern_family(family, 'A', 'V', units);
         let doc = |indent_right: f32| {
             let mut d = Document::from_text(j_text);
-            d.settings.compat_mode = wordcraft_doc::COMPAT_MODE_CURRENT;
+            d.settings.compat_mode = Some(wordcraft_doc::COMPAT_MODE_CURRENT);
             let st = Arc::make_mut(&mut d.styles);
             st.default_chr.kern = Some(1.0);
             st.default_chr.font = Some(family.into());

@@ -4,8 +4,8 @@ use super::options::DisplayOptions;
 use super::page::{char_box, stroke_of};
 use super::paint::Stroke;
 use super::{
-    Block, Border, ClKind, DeleteMark, Document, Draw, InlineObject, InsertMark, LineEnd, MItem, ParaLayout, Path, Rect, Rgb, SectionStart, Spin,
-    StoryRef, TextColor, Underline,
+    Block, Border, ClKind, DeleteMark, Document, Draw, InlineObject, InsertMark, LineEnd, MItem, MarkFont, ParaLayout, Path, Rect, Rgb, SectionStart,
+    Spin, StoryRef, TextColor, Underline,
 };
 use crate::display::Paint;
 use wordcraft_doc::Paragraph;
@@ -462,20 +462,13 @@ fn comment_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
 
 /// Paint highlights and shading before glyphs, grouping adjacent equal character borders.
 fn character_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
+    character_fills(ctx, out);
     let mut open: Option<(Border, f32, f32)> = None;
     for k in ctx.line.c0..ctx.line.c1 {
         let (Some(cluster), Some(left), Some(right)) = (ctx.pl.clusters.get(k), ctx.line.cl_left(k), ctx.line.cl_right(k)) else { continue };
         let Some(style) = ctx.pl.styles.get(cluster.style as usize) else { continue };
         if cluster.kind == ClKind::Marker {
             continue;
-        }
-        if let Some(color) = style.rc.highlight.or(style.rc.shading) {
-            out.push(Draw::Fill {
-                rect: Rect::new(ctx.x + left, ctx.top, (right - left).max(0.0), ctx.line.height),
-                color,
-                alpha: ctx.alpha,
-                text_bg: true,
-            });
         }
         let border = style.rc.border;
         if let Some((open_border, x0, x1)) = open.as_mut()
@@ -492,6 +485,51 @@ fn character_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     }
     if let Some((border, x0, x1)) = open {
         char_box(&border, x0, x1, ctx.top, ctx.bottom, ctx.alpha, out);
+    }
+}
+
+/// Highlight and character shading, one fill per run of touching letters with the same colour.
+/// One fill per letter left hairline seams where anti-aliased edges met at fractional pixels.
+/// Letters join in screen order, not reading order: in mixed-direction text a run's letters are
+/// not laid out in the order they are read. Unshaded text leaves a gap, so a fill never stretches
+/// across it. Drawn before the borders, so a fill never covers a neighbouring run's border.
+fn character_fills(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
+    // Points; cluster edges that meet can differ by float rounding.
+    const TOUCH: f32 = 0.01;
+    let fill = |(color, x0, x1): (Rgb, f32, f32)| Draw::Fill {
+        rect: Rect::new(x0, ctx.top, (x1 - x0).max(0.0), ctx.line.height),
+        color,
+        alpha: ctx.alpha,
+        text_bg: true,
+    };
+    let mut spans: Vec<(Rgb, f32, f32)> = Vec::new();
+    for k in ctx.line.c0..ctx.line.c1 {
+        let (Some(cluster), Some(left), Some(right)) = (ctx.pl.clusters.get(k), ctx.line.cl_left(k), ctx.line.cl_right(k)) else { continue };
+        let Some(style) = ctx.pl.styles.get(cluster.style as usize) else { continue };
+        // A zero-width letter paints nothing, and must not split the fill around it.
+        if cluster.kind == ClKind::Marker || right <= left {
+            continue;
+        }
+        if let Some(color) = style.rc.highlight.or(style.rc.shading) {
+            spans.push((color, ctx.x + left, ctx.x + right));
+        }
+    }
+    spans.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut open: Option<(Rgb, f32, f32)> = None;
+    for (color, left, right) in spans {
+        if let Some((open_color, _, x1)) = open.as_mut()
+            && *open_color == color
+            && left <= *x1 + TOUCH
+        {
+            *x1 = x1.max(right);
+            continue;
+        }
+        if let Some(run) = open.replace((color, left, right)) {
+            out.push(fill(run));
+        }
+    }
+    if let Some(run) = open {
+        out.push(fill(run));
     }
 }
 
@@ -608,12 +646,14 @@ fn formatting_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             let arrow = if line.rtl { '←' } else { '→' };
             match c.kind {
                 ClKind::Space if marks.spaces => {
-                    out.push(Draw::Mark { x: (cx + nx) / 2.0 - size * 0.12, baseline: base - size * 0.08, size, ch: '·', color: None })
+                    out.push(Draw::Mark { x: (cx + nx) / 2.0 - size * 0.12, baseline: base - size * 0.08, size, ch: '·', color: None, font: None })
                 }
                 ClKind::Tab if marks.tabs => {
-                    out.push(Draw::Mark { x: cx + ((nx - cx) / 2.0 - size * 0.3).max(0.0), baseline: base, size, ch: arrow, color: None })
+                    out.push(Draw::Mark { x: cx + ((nx - cx) / 2.0 - size * 0.3).max(0.0), baseline: base, size, ch: arrow, color: None, font: None })
                 }
-                ClKind::LineBreak if marks.paragraphs => out.push(Draw::Mark { x: cx + 1.0, baseline: base, size, ch: '↵', color: None }),
+                ClKind::LineBreak if marks.paragraphs => {
+                    out.push(Draw::Mark { x: cx + 1.0, baseline: base, size, ch: '↵', color: None, font: None })
+                }
                 ClKind::PageBreak | ClKind::ColumnBreak if marks.paragraphs => {
                     let label = if c.kind == ClKind::PageBreak { '⤓' } else { '⇥' };
                     out.push(Draw::Line {
@@ -627,7 +667,7 @@ fn formatting_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                         alpha,
                         text_bg: None,
                     });
-                    out.push(Draw::Mark { x: cx + 1.0, baseline: base, size, ch: label, color: None });
+                    out.push(Draw::Mark { x: cx + 1.0, baseline: base, size, ch: label, color: None, font: None });
                 }
                 _ => {}
             }
@@ -657,7 +697,14 @@ fn formatting_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 let (x0, x1) = if line.rtl { (x + line.left, ex - 2.0) } else { (ex + 2.0, x + line.right) };
                 section_break_mark(start, x0, x1, base, size, alpha, out);
             } else {
-                out.push(Draw::Mark { x: mx, baseline: base, size, ch: '¶', color });
+                // Drawn in the paragraph mark's own font, weight and slant, as Word does (the
+                // mark's style is the paragraph's first); a face without a ¶ keeps the fixed one.
+                let font = pl.styles.first().filter(|s| s.face.glyph_for('¶') != 0).map(|s| MarkFont {
+                    face: s.face,
+                    synth_bold: s.synth_bold,
+                    synth_italic: s.synth_italic,
+                });
+                out.push(Draw::Mark { x: mx, baseline: base, size, ch: '¶', color, font });
             }
         }
     }
@@ -713,7 +760,7 @@ fn inline_objects(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         let cx = x + line.cl_left(k).unwrap_or(0.0);
         let obj = para.and_then(|p| p.objects.get(oi));
         let link = pl.styles.get(c.style as usize).and_then(|style| style.rc.link.as_deref());
-        let modern = doc.settings.compat_mode >= wordcraft_doc::COMPAT_MODE_CURRENT;
+        let modern = doc.settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT;
         let rect = inline_rect(obj, cx, base, c.adv, (c.obj_h, c.obj_d), pl.rule_room(line, k), modern);
         let spin = obj.and_then(InlineObject::frame).map(|(_, _, f)| f.spin()).unwrap_or_default();
         match obj {
