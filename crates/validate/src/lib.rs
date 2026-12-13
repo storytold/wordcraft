@@ -13473,4 +13473,88 @@ mod entity_spelling_8183_tests {
             assert_eq!(rep.verdict, Verdict::Incomplete, "R6-1 control ({label}) must be Incomplete: {rep:?}");
         }
     }
+
+    #[test]
+    fn r7_r6_2_incompatible_buffered_segment_decided_before_budget_exit() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+        let mc_head = "http://schemas.openxmlformats.org/markup-compatibility/";
+        let pad500 = "0".repeat(500);
+
+        // ELEMENT first (declaration of `&a;` unavailable -> wildcard mode): literal middle segments
+        // `02` and `X` lie wholly within the first ~60 bytes and occur nowhere in remaining `2006`.
+        // Both short `&#54;` and 500-zero-padded `&#000...54;` must classify Foreign and keep 3/2 warnings.
+        for (label, middle, ref_tail) in [
+            ("middle-02-short", "02", "&#54;".to_string()),
+            ("middle-02-padded", "02", format!("&#{pad500}54;")),
+            ("middle-X-short", "X", "&#54;".to_string()),
+            ("middle-X-padded", "X", format!("&#{pad500}54;")),
+        ] {
+            let binding = format!("{mc_head}&a;{middle}{ref_tail}");
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY a "2">]><e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="{binding}"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let mut g_ext = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            let parsed_ext = scan::parse_comments_extended(&ext_xml, 100, &mut g_ext).expect("valid XML");
+            assert_eq!(parsed_ext.entries.len(), 1, "R6-2 direct Ex ({label}) must read wrapped commentEx");
+            assert!(!g_ext.unresolved(), "R6-2 direct Ex ({label}) must not mark guard unresolved");
+
+            let ex_bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let ex_rep = doc_check(&ex_bytes);
+            assert_eq!(
+                ex_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                3,
+                "R6-2 Ex ({label}) must keep all 3 warnings: {ex_rep:?}"
+            );
+            assert!(
+                !ex_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R6-2 Ex ({label}) must not report skipped definitions: {ex_rep:?}"
+            );
+            let ex_full = validate_bytes(&ex_bytes);
+            assert_eq!(ex_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(), 3, "R6-2 Ex validate_bytes ({label}): {ex_full:?}");
+
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY a "2">]><c:commentsIds xmlns:c="{NS_W16CID}"><v:AlternateContent xmlns:v="{binding}"><c:commentId c:paraId="00000004" c:durableId="00000004"></c:commentId></v:AlternateContent></c:commentsIds>"#
+            );
+            let mut g_cid = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+            let (parsed_ids, _) = scan::parse_comments_ids(&cids_xml, 100, &mut g_cid).expect("valid XML");
+            assert_eq!(parsed_ids.len(), 1, "R6-2 direct CID ({label}) must read wrapped commentId");
+            assert!(!g_cid.unresolved(), "R6-2 direct CID ({label}) must not mark guard unresolved");
+
+            let cid_bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let cid_rep = doc_check(&cid_bytes);
+            assert_eq!(
+                cid_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                2,
+                "R6-2 CID ({label}) must keep both warnings: {cid_rep:?}"
+            );
+            assert!(
+                !cid_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R6-2 CID ({label}) must not report skipped definitions: {cid_rep:?}"
+            );
+            let cid_full = validate_bytes(&cid_bytes);
+            assert_eq!(cid_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(), 2, "R6-2 CID validate_bytes ({label}): {cid_full:?}");
+        }
+
+        // Compatible controls (`00` occurs inside `2006`): both short `&#54;`, padded `&#000...54;`,
+        // and padded `&#000...55;` (over-budget token must stay unread) must stay suppressed (0 warnings, Incomplete).
+        for (label, ref_tail) in [
+            ("middle-00-short-54", "&#54;".to_string()),
+            ("middle-00-padded-54", format!("&#{pad500}54;")),
+            ("middle-00-padded-55-unread", format!("&#{pad500}55;")),
+        ] {
+            let binding = format!("{mc_head}&a;00{ref_tail}");
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY a "2">]><e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="{binding}"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1)));
+            assert!(!rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "R6-2 control ({label}) must suppress: {rep:?}");
+            assert_eq!(rep.verdict, Verdict::Incomplete, "R6-2 control ({label}) must be Incomplete: {rep:?}");
+        }
+    }
 }

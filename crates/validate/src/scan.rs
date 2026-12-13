@@ -790,6 +790,9 @@ impl UriMatchState {
 
     /// Feed normalized bytes into either exact prefix mode or wildcard literal-segment mode.
     fn feed(&mut self, bytes: &[u8], target: &[u8]) -> McMatch {
+        if bytes.is_empty() {
+            return McMatch::Continue;
+        }
         if !self.wildcard {
             for &b in bytes {
                 if target.get(self.matched) != Some(&b) {
@@ -799,9 +802,9 @@ impl UriMatchState {
             }
             return McMatch::Continue;
         }
-        let rem_len = target.len().saturating_sub(self.matched);
+        let rem = target.get(self.matched..).unwrap_or_default();
         let next_len = self.seg_len.saturating_add(bytes.len());
-        if next_len > rem_len {
+        if next_len > rem.len() {
             return McMatch::Foreign;
         }
         if next_len > self.seg_buf.len() {
@@ -809,6 +812,10 @@ impl UriMatchState {
         }
         self.seg_buf[self.seg_len..next_len].copy_from_slice(bytes);
         self.seg_len = next_len;
+        let seg = &self.seg_buf[..self.seg_len];
+        if !seg.is_empty() && !rem.windows(seg.len()).any(|w| w == seg) {
+            return McMatch::Foreign;
+        }
         McMatch::Continue
     }
 
@@ -7695,6 +7702,7 @@ mod tests {
     #[test]
     fn r7_matcher_generated_ref_buffered_segment_and_crlf_bound() {
         let mc_head = "http://schemas.openxmlformats.org/markup-compatibility/";
+        let empty = BTreeMap::new();
 
         // R6-1: generated reference from nested numeric ampersand (`&#38;` / `&#x26;`) becomes an
         // opaque gap so the outer literal suffix `X` still proves Foreign, while `b="2006"` (no
@@ -7728,6 +7736,24 @@ mod tests {
                 binding_could_be_uri(format!("{mc_head}&a;6").as_bytes(), NS_MC.as_bytes(), &decls_exact),
                 "R6-1 control ({amp}) with compatible suffix `6` must stay possible"
             );
+        }
+
+        // R6-2: incompatible buffered literal segment (`02`, `X`) is rejected before an over-budget
+        // padded reference triggers Uncertain, while compatible `00` leaves the padded token unread.
+        let pad500 = "0".repeat(500);
+        for mid in ["02", "X"] {
+            let raw = format!("{mc_head}&a;{mid}&#{pad500}54;");
+            let mut state = UriMatchState::new();
+            let res = match_uri_slice(raw.as_bytes(), NS_MC.as_bytes(), &empty, 0, &mut state);
+            assert!(res == McMatch::Foreign, "R6-2 incompatible middle {mid:?} before padded ref must return Foreign");
+            assert!(state.work < 100, "R6-2 middle {mid:?} should reject before scanning padded ref, got work={}", state.work);
+        }
+        for code in ["54", "55"] {
+            let raw = format!("{mc_head}&a;00&#{pad500}{code};");
+            let mut state = UriMatchState::new();
+            let res = match_uri_slice(raw.as_bytes(), NS_MC.as_bytes(), &empty, 0, &mut state);
+            assert!(res == McMatch::Uncertain, "R6-2 compatible middle 00 + over-budget ref ({code}) must return Uncertain");
+            assert!(state.work <= URI_MATCH_MAX_BYTES, "R6-2 budget must stay <= 512, got {}", state.work);
         }
     }
 }
