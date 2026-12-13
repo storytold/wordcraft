@@ -392,58 +392,68 @@ fn inline_table_closes_and_reopens_merged_cell_shading_around_a_drawing_gap() {
     assert!(fills.iter().all(|rect| rect.bottom() <= picture.y + EPS || rect.y >= picture.bottom() - EPS));
 }
 
+fn merged_table_between_drawings(wrap: Wrap, later_height: f32, line_count: usize, repeat_header: bool) -> Document {
+    let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
+    let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { panic!("expected cover paragraph") };
+    let InlineObject::Image { float, .. } = &mut p.objects[0] else { panic!("expected left cover picture") };
+    float.dist = 0.0;
+    let mut later = p.objects[0].clone();
+    let InlineObject::Image { float, w, h, .. } = &mut later else { panic!("expected later cover picture") };
+    *w = 336.0;
+    *h = later_height;
+    float.x = 204.0;
+    float.y = 114.0;
+    float.wrap = wrap;
+    p.insert_object(0, later, &Default::default()).unwrap();
+
+    let table = table(&mut doc, 150.0, 11);
+    table.rows[0].props.header = repeat_header;
+    for (i, row) in table.rows.iter_mut().enumerate() {
+        row.props.height = Some(20.0);
+        row.props.height_rule = HeightRule::Exact;
+        row.cells[0].props.vmerge = match i {
+            2 => VMerge::Restart,
+            3..=9 => VMerge::Continue,
+            _ => VMerge::None,
+        };
+    }
+    let label = (0..line_count).map(|i| format!("Line {i}")).collect::<Vec<_>>().join(&LINE_BREAK.to_string());
+    table.rows[2].cells[0].blocks = vec![para_block(text(&label))];
+    doc
+}
+
+fn right_cover_drawing(items: &[Placed]) -> Rect {
+    items
+        .iter()
+        .find_map(|item| match item {
+            Placed::Image { rect, .. } if rect.x > 200.0 => Some(*rect),
+            _ => None,
+        })
+        .expect("right cover picture")
+}
+
+fn merged_label_lines(items: &[Placed]) -> impl Iterator<Item = (std::ops::Range<usize>, (f32, f32))> + '_ {
+    items.iter().filter_map(|item| match item {
+        Placed::Lines { path, l0, l1, .. } if path.0 == [1, 2, 0, 0] => Some((*l0..*l1, item.vertical_span())),
+        _ => None,
+    })
+}
+
 #[test]
 fn inline_table_defers_a_merged_restart_whose_text_would_cross_a_drawing_gap() {
     for (blocks_flow, line_count) in [(true, 8), (true, 2), (false, 8)] {
-        let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
-        let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { panic!("expected cover paragraph") };
-        let InlineObject::Image { float, .. } = &mut p.objects[0] else { panic!("expected left cover picture") };
-        float.dist = 0.0;
-        let mut later = p.objects[0].clone();
-        let InlineObject::Image { float, w, h, .. } = &mut later else { panic!("expected later cover picture") };
-        *w = 336.0;
-        *h = 100.0;
-        float.x = 204.0;
-        float.y = 114.0;
-        float.wrap = if blocks_flow { Wrap::Square } else { Wrap::BehindText };
-        p.insert_object(0, later, &Default::default()).unwrap();
-
-        let table = table(&mut doc, 150.0, 11);
-        for (i, row) in table.rows.iter_mut().enumerate() {
-            row.props.height = Some(20.0);
-            row.props.height_rule = HeightRule::Exact;
-            row.cells[0].props.vmerge = match i {
-                2 => VMerge::Restart,
-                3..=9 => VMerge::Continue,
-                _ => VMerge::None,
-            };
-        }
-        let label = (0..line_count).map(|i| format!("Line {i}")).collect::<Vec<_>>().join(&LINE_BREAK.to_string());
-        table.rows[2].cells[0].blocks = vec![para_block(text(&label))];
-
+        let wrap = if blocks_flow { Wrap::Square } else { Wrap::BehindText };
+        let doc = merged_table_between_drawings(wrap, 100.0, line_count, false);
         let layout = lay(&doc);
         assert_eq!(layout.pages.len(), 1);
         let items = &layout.pages[0].items;
-        let later = items
-            .iter()
-            .find_map(|item| match item {
-                Placed::Image { rect, .. } if rect.x > 200.0 => Some(*rect),
-                _ => None,
-            })
-            .expect("right cover picture");
+        let later = right_cover_drawing(items);
         let rows = cells(&layout, 0);
         assert!(rows.iter().map(|(row, _)| *row).eq(0..11));
         assert!(rows[1].1.bottom() <= later.y + EPS, "leading rows stay above the drawing");
-        let pieces: Vec<_> = items
-            .iter()
-            .filter_map(|item| match item {
-                Placed::Lines { path, l0, l1, .. } if path.0 == [1, 2, 0, 0] => Some((*l0..*l1, item.vertical_span())),
-                _ => None,
-            })
-            .collect();
-        assert!(pieces.iter().flat_map(|(lines, _)| lines.clone()).eq(0..line_count), "every merged line appears once, in order");
+        assert!(merged_label_lines(items).flat_map(|(lines, _)| lines).eq(0..line_count), "every merged line appears once, in order");
         if blocks_flow {
-            assert!(pieces.iter().all(|(_, (top, bottom))| *bottom <= later.y + EPS || *top >= later.bottom() - EPS));
+            assert!(merged_label_lines(items).all(|(_, (top, bottom))| bottom <= later.y + EPS || top >= later.bottom() - EPS));
             assert!(rows.last().unwrap().1.y >= later.bottom() - EPS);
         }
         if blocks_flow && line_count == 8 {
@@ -451,6 +461,33 @@ fn inline_table_defers_a_merged_restart_whose_text_would_cross_a_drawing_gap() {
         } else {
             assert!(rows[2].1.y < later.y, "short or unobstructed merge text keeps its start");
         }
+    }
+}
+
+#[test]
+fn inline_table_carries_merged_text_to_the_next_page_when_the_last_drawing_leaves_only_room_for_the_row() {
+    const LINE_COUNT: usize = 10;
+    for repeat_header in [false, true] {
+        let doc = merged_table_between_drawings(Wrap::Square, 507.0, LINE_COUNT, repeat_header);
+        let layout = lay(&doc);
+        assert_eq!(layout.pages.len(), 2);
+        let first = &layout.pages[0];
+        let second = &layout.pages[1];
+        let later = right_cover_drawing(&first.items);
+        let leading = cells(&layout, 0);
+        let resumed = cells(&layout, 1);
+
+        assert!(leading.iter().map(|(row, _)| *row).eq(0..2));
+        assert!(leading[1].1.bottom() <= later.y + EPS);
+        let room = first.body.bottom() - later.bottom();
+        assert!((20.0..40.0).contains(&room), "the restart row box would fit below the last drawing");
+        assert_eq!(merged_label_lines(&first.items).count(), 0);
+        assert!(resumed.iter().map(|(row, _)| *row).eq(repeat_header.then_some(0).into_iter().chain(2..11)));
+        assert!(merged_label_lines(&second.items).flat_map(|(lines, _)| lines).eq(0..LINE_COUNT));
+        assert!(merged_label_lines(&second.items).all(|(_, (top, bottom))| top >= second.body.y - EPS && bottom <= second.body.bottom() + EPS));
+        let (page, _, y) = paragraph(&layout, 2);
+        assert_eq!(page, 1);
+        assert!(y >= resumed.last().unwrap().1.bottom() - EPS);
     }
 }
 

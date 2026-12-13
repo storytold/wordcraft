@@ -220,9 +220,9 @@ fn row_can_start(
     laid: &table::RowLayout,
     room: f32,
     page_height: f32,
-    drawing_cut: bool,
+    fit_merge_text: bool,
 ) -> bool {
-    if drawing_cut && merged_text_bottom(laid, true) > room + 0.01 {
+    if fit_merge_text && merged_text_bottom(laid, true) > room + 0.01 {
         return false;
     }
     // Whole, the row needs the border below it too, as `place_table` places it.
@@ -305,7 +305,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         .take(header_rows.len())
         .fold((0.0f32, 0.0f32), |(y, bottom), row| (y + row.height, bottom.max(y + merged_text_bottom(row, false))));
     let doc = ctx.doc;
-    let kept_next_cannot_start = |ri: usize, room: f32, page_height: f32, drawing_cut: bool| {
+    let kept_next_cannot_start = |ri: usize, room: f32, page_height: f32, fit_merge_text: bool| {
         if ri.checked_sub(1).and_then(|prev| kept.get(prev)).is_some_and(|&(end, _)| end >= ri) {
             return false;
         }
@@ -314,7 +314,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 return false;
             }
             let (Some(next), Some(laid)) = (t.rows.get(end), tl.rows.get(end)) else { return false };
-            height <= page_height + 0.01 && !row_can_start(doc, next, laid, room - height, page_height, drawing_cut)
+            height <= page_height + 0.01 && !row_can_start(doc, next, laid, room - height, page_height, fit_merge_text)
         })
     };
     let resume_here =
@@ -327,7 +327,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let first = headers + (row.height + row.edge).max(merged_text_bottom(row, true));
             let start = fit_inline_fragment(ctx, pb, &tl, (remaining + headers).max(first), first, (top, Some(x)))?;
             let room = pb.bottom.min(start.bottom) - start.top - headers;
-            row_can_start(ctx.doc, t.rows.get(ri)?, row, room, pb.bottom - pb.top - headers, start.bottom < pb.bottom).then_some(start)
+            // A band that reaches the page bottom still has to hold the restart's text.
+            row_can_start(ctx.doc, t.rows.get(ri)?, row, room, pb.bottom - pb.top - headers, true).then_some(start)
         };
     let advance_fragment = |ctx: &mut Ctx, pb: &mut PageBuilder, (ri, row): (usize, &table::RowLayout), remaining: f32, headers: f32| {
         // A drawing can leave too little room even after a column advance. Allow the remaining
@@ -341,11 +342,14 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let (x, bottom) = if inline { inline_fragment(ctx, pb, &tl, (remaining + headers).max(first), first) } else { None }
                 .unwrap_or_else(|| (pb.col_x() + tl.x, f32::INFINITY));
             let room = pb.bottom.min(bottom) - pb.y - headers;
-            let drawing_cut = bottom < pb.bottom;
-            if advances_left == 0
-                || (!drawing_cut && pb.y <= top)
-                || t.rows.get(ri).is_some_and(|r| row_can_start(ctx.doc, r, row, room, pb.bottom - top - headers, drawing_cut))
-            {
+            // At an unobstructed region's top, retain the ordinary oversized-row fallback.
+            // If a drawing shortened or moved the band, check the text and repeated headers.
+            let unobstructed_top = bottom >= pb.bottom && pb.y <= top;
+            let fits_band = || {
+                header_bottom <= headers + room + 0.01
+                    && t.rows.get(ri).is_some_and(|r| row_can_start(ctx.doc, r, row, room, pb.bottom - top - headers, true))
+            };
+            if advances_left == 0 || unobstructed_top || fits_band() {
                 return (x, bottom);
             }
             advances_left -= 1;
@@ -539,12 +543,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             // repeating the header unless the table actually moves to another region.
             if let Some(start) = resume_here(ctx, pb, (fragment_bottom, x), (ri, next), height, 0.0)
                 && (rest.is_some()
-                    || !kept_next_cannot_start(
-                        ri,
-                        pb.bottom.min(start.bottom) - start.top,
-                        pb.bottom - body_top - repeated_height,
-                        start.bottom < pb.bottom,
-                    ))
+                    || !kept_next_cannot_start(ri, pb.bottom.min(start.bottom) - start.top, pb.bottom - body_top - repeated_height, true))
             {
                 close_merges(pb);
                 pb.y = start.top;
