@@ -39,7 +39,7 @@ const PAGES: [(&str, &str, &str); 11] = [
     ("saveAs", "Save As", "saveAs"),
     ("print", "Print", "print"),
     ("export", "Export", "export"),
-    ("close", "Close", "close"),
+    ("close", "Close", "x_circle"),
     ("options", "Options", "options"),
 ];
 
@@ -300,23 +300,26 @@ fn side_menu(ui: &mut Ui, band: f32, current: &str, has_document: bool, show_dis
 
 /// The side menu's foot: the community link (unless the user turned it off) above About.
 fn footer_links(ui: &mut Ui, show_discord: bool, choice: &MenuChoice) {
+    // The full translated link can overflow the rail. Keep it as the accessible name and tooltip.
     if show_discord
         && clicked(
-            &Button::new(label("Discord community"))
+            &menu_button("Discord community", crate::icons::id("discordPill"))
                 .id_salt("backstage-discord")
-                .variant(Variant::GHOST)
-                .sizing(Sizing::FillWidth)
-                .align(HAlign::Start)
+                .painted(Label::from("Discord"))
+                .tooltip(craft::ui::contract::TooltipSpec::new(tl!("Discord community").to_string()))
                 .show(ui),
         )
     {
         choice.discord.set(true);
     }
-    if clicked(
-        &Button::new(label("About")).id_salt("backstage-about").variant(Variant::GHOST).sizing(Sizing::FillWidth).align(HAlign::Start).show(ui),
-    ) {
+    if clicked(&menu_button("About", IconId::new("info")).id_salt("backstage-about").show(ui)) {
         choice.about.set(true);
     }
+}
+
+/// All destinations use the same leading icon slot and text column, including the footer.
+fn menu_button(name: &str, icon: IconId) -> Button<'static> {
+    Button::new(label(name)).icon(icon).variant(Variant::GHOST).sizing(Sizing::FillWidth).align(HAlign::Start)
 }
 
 /// The side menu's page rows, one full-width button per page.
@@ -324,16 +327,7 @@ fn page_rows(ui: &mut Ui, current: &str, has_document: bool, choice: &MenuChoice
     for (id, name, icon) in PAGES {
         // No document open (#1129): Info, Save, Save As, Print and Export are greyed out.
         let on = has_document || works_without_document(id);
-        let row = Button::new(label(name))
-            .id_salt(("backstage-page", id))
-            .icon(crate::icons::spec(icon))
-            .variant(Variant::GHOST)
-            .sizing(Sizing::FillWidth)
-            // Icon and name at the reading start of the full-width row, as production's menu.
-            .align(HAlign::Start)
-            .selected(current == id)
-            .enabled(on)
-            .show(ui);
+        let row = menu_button(name, crate::icons::id(icon)).id_salt(("backstage-page", id)).selected(current == id).enabled(on).show(ui);
         if clicked(&row) {
             *choice.page.borrow_mut() = Some(id);
         }
