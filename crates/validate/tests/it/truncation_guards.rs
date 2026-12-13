@@ -3998,3 +3998,68 @@ fn cr8303_cr4_ct_conflict_applies_consumption_exemption_per_type_in_both_orders(
         }
     }
 }
+
+/// PR #8303 CR fix item 7 (MAJOR): `classify_doctype_entry` must use the reachability walk's
+/// rooted `customXml` targets (not `relationship_targets` over all loaded `.rels` bodies) for both
+/// `CustomXmlItem` and `CustomXmlItemRels` grading. A disconnected part's sidecar must not promote
+/// a generic XML item or its sidecar to measured `Error`, while a reached owner's edge still
+/// selects the measured cell (`Error / ByConstruction`).
+#[test]
+fn cr8303_cr7_doctype_custom_xml_requires_reached_owner_edge() {
+    let ct = common::content_types_xml(&[], &[("/word/orphan.xml", common::CT_HEADER), ("/customXml/item1.xml", "application/xml")]);
+    let orphan_hdr = format!(r#"<?xml version="1.0"?><w:hdr {NS}><w:p/></w:hdr>"#).into_bytes();
+    let orphan_rels = common::rels_xml(&format!(r#"<Relationship Id="rCx" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#));
+    let item = br#"<?xml version="1.0"?><!DOCTYPE root [<!ENTITY greeting "hello">]><root/>"#.to_vec();
+    let item_sidecar =
+        br#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ENTITY greeting "hello">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#
+            .to_vec();
+
+    // 1. Disconnected owner `word/orphan.xml` (unreached from `_rels/.rels`) -> Warning for both item and sidecar.
+    let disconnected = validate_bytes(&stored_zip(&[
+        ("[Content_Types].xml".to_string(), ct.clone()),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+        ("word/orphan.xml".to_string(), orphan_hdr.clone()),
+        ("word/_rels/orphan.xml.rels".to_string(), orphan_rels.clone()),
+        ("customXml/item1.xml".to_string(), item.clone()),
+        ("customXml/_rels/item1.xml.rels".to_string(), item_sidecar.clone()),
+    ]));
+    for part in ["customXml/item1.xml", "customXml/_rels/item1.xml.rels"] {
+        let f = disconnected
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
+            .unwrap_or_else(|| panic!("disconnected: expected XML-DOCTYPE on {part}: {disconnected:?}"));
+        assert_eq!(
+            (f.severity, f.evidence),
+            (Severity::Warning, Evidence::ByConstruction),
+            "disconnected orphan sidecar must not promote {part} to Error: {f:?}"
+        );
+    }
+
+    // 2. Control: reached owner (`word/document.xml` links `word/orphan.xml`) -> Error for both item and sidecar.
+    let reached_doc_rels = common::rels_xml(&format!(r#"<Relationship Id="rH" Type="{R_NS}/header" Target="orphan.xml"/>"#));
+    let reached = validate_bytes(&stored_zip(&[
+        ("[Content_Types].xml".to_string(), ct),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), reached_doc_rels),
+        ("word/orphan.xml".to_string(), orphan_hdr),
+        ("word/_rels/orphan.xml.rels".to_string(), orphan_rels),
+        ("customXml/item1.xml".to_string(), item),
+        ("customXml/_rels/item1.xml.rels".to_string(), item_sidecar),
+    ]));
+    for part in ["customXml/item1.xml", "customXml/_rels/item1.xml.rels"] {
+        let f = reached
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part))
+            .unwrap_or_else(|| panic!("reached: expected XML-DOCTYPE on {part}: {reached:?}"));
+        assert_eq!(
+            (f.severity, f.evidence),
+            (Severity::Error, Evidence::ByConstruction),
+            "reached owner customXml edge must grade {part} as measured Error: {f:?}"
+        );
+    }
+}

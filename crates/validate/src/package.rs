@@ -318,6 +318,8 @@ pub(crate) struct Package {
     pub roots_ambiguous: bool,
     /// Lowercased names of parts reachable from the package root.
     pub reachable: HashSet<String>,
+    /// Lowercased internal `customXml` targets reached by the rooted reachability walk.
+    pub reachable_custom_xml: HashSet<String>,
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
     /// decoding and the XML pass (J4).
     pub xml_parts: HashSet<String>,
@@ -626,7 +628,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let glossary = load_glossary(&entries, &content_types, &rels, main_name, !entries_truncated && !unknown_unreadable, main_ambiguous, acc);
     let glossary_ambiguous = matches!(glossary, Resolution::Ambiguous(_));
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
-    let (reachable, _, _, _) =
+    let (reachable, reachable_custom_xml, _, _) =
         reachability(&rels, &reader_collapsed_names, suffix_rels.as_ref(), unexamined_reader_dups, unexamined_duplicate_names.as_ref());
     Some(Package {
         entries,
@@ -642,6 +644,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         glossary,
         roots_ambiguous,
         reachable,
+        reachable_custom_xml,
         xml_parts,
         xml_parts_complete,
         entries_truncated,
