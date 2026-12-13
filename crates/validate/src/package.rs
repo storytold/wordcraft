@@ -239,10 +239,14 @@ pub(crate) struct Package {
     /// Decoded, leading-slash-trimmed names with unexamined competing records.
     pub collapsed_names: HashSet<String>,
     /// Lowercased, leading-slash-trimmed names of non-directory entries with ASCII case-colliding
-    /// twins in the archive. Part lookup (`canonical_entry` / `entry_by_name`) stays first-match
-    /// in archive order for identity/presence, while selection and dependent absence checks treat
-    /// names in this set as unestablished so findings never depend on ZIP entry order (mirroring
-    /// `collapsed_names`).
+    /// twins in the archive. When this set is empty, `entries` keeps archive order so
+    /// `canonical_entry` / `entry_by_name` return the first match in archive order; when non-empty,
+    /// `load` sorts `entries` by `(name, leading_slashes)` so first-match lookup selects the
+    /// lexicographically first stored spelling (breaking trimmed-name ties by leading-slash count)
+    /// for a fully observed case group. Separately, `Package::main` uses the `officeDocument`
+    /// relationship target spelling when the main target is case-collided. Selection and dependent
+    /// absence checks treat names in this set as unestablished so findings never depend on ZIP
+    /// entry order (mirroring `collapsed_names`).
     pub case_collided_names: HashSet<String>,
     pub content_types: ContentTypes,
     pub content_types_present: bool,
@@ -539,7 +543,9 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
 fn main_selection_loss(package_rels_collapsed: bool, package_rels_collided: bool, main_ambiguous: bool) -> Option<&'static str> {
     match (package_rels_collapsed, package_rels_collided, main_ambiguous) {
         (true, _, _) => Some("the package main is unproven because _rels/.rels is duplicated; the other record was not examined"),
-        (false, true, _) => Some("the package main is unproven because _rels/.rels has case-colliding records; the colliding twin was not examined"),
+        (false, true, _) => Some(
+            "the package main is unproven because _rels/.rels has case-colliding records; competing records cannot establish a unique package root",
+        ),
         (false, false, true) => Some(
             "ambiguous officeDocument selection for the package: distinct official targets compete; owner-dependent document checks were skipped",
         ),
@@ -952,9 +958,11 @@ fn has_case_collision_name(case_collided_names: &HashSet<String>, name: &str) ->
 }
 
 /// Whether `name` (case-insensitive, leading `/` ignored) has ASCII case-colliding twins in the
-/// archive. Part lookup (`canonical_entry` / `entry_by_name`) stays first-match in archive order
-/// for identity/presence; selection and dependent absence checks consult this predicate so results
-/// never depend on which twin appeared first in the ZIP.
+/// archive. When `pkg.case_collided_names` is non-empty, `pkg.entries` is sorted by
+/// `(name, leading_slashes)` during `load`, so `canonical_entry` / `entry_by_name` resolve to the
+/// lexicographically first stored spelling for a fully observed case group (while `Package::main`
+/// separately retains the `officeDocument` relationship target spelling when collided). Selection
+/// and dependent absence checks consult this predicate so results never depend on one competing twin.
 pub(crate) fn is_case_collided(pkg: &Package, name: &str) -> bool {
     observation_contract! {
         rules: "-";
@@ -1774,14 +1782,7 @@ fn format_unreadable_note(index: usize, name: Option<&str>, case_collided_names:
 /// Either emit a read-loop note immediately in place (preserving exact base order and cap
 /// priority when no case collision exists) or buffer it for deterministic sorting on colliding
 /// archives.
-fn record_read_note(
-    pending: &mut Vec<PendingReadNote>,
-    defer: bool,
-    name: Option<(String, usize)>,
-    index: usize,
-    message: String,
-    acc: &mut Acc,
-) {
+fn record_read_note(pending: &mut Vec<PendingReadNote>, defer: bool, name: Option<(String, usize)>, index: usize, message: String, acc: &mut Acc) {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
@@ -1975,9 +1976,12 @@ pub(crate) fn rels_part_name(part: &str) -> String {
 }
 
 /// Find the stored case-preserving entry name matching `name` (case-insensitive, leading slash
-/// stripped). Selection rule: first-match in archive order for identity/presence only; consumers
-/// whose truth depends on the full content of a part must consult [`is_case_collided`] (or
-/// `Package::case_collided_names`) rather than drawing absence conclusions from one colliding twin.
+/// stripped). Selection rule: first matching entry in `entries` — archive order when the package
+/// has no case collisions, or lexicographically first `(name, leading_slashes)` after load-time
+/// sorting when `case_collided_names` is non-empty. (`load` separately preserves the relationship
+/// target spelling for `Package::main` when the `officeDocument` target is case-collided.)
+/// Consumers whose truth depends on the full content of a part must consult [`is_case_collided`]
+/// (or `Package::case_collided_names`) rather than drawing absence conclusions from one twin.
 fn canonical(entries: &[Entry], name: &str) -> Option<String> {
     observation_contract! {
         rules: "-";
@@ -1993,9 +1997,12 @@ fn canonical(entries: &[Entry], name: &str) -> Option<String> {
 }
 
 /// The stored spelling of the part at `name` (case-insensitive, leading `/` ignored).
-/// Selection rule: first-match in archive order for identity/presence; a missing candidate is
-/// Absent only after complete entry-identity discovery, otherwise Unknown. For content-dependent
-/// or absence checks on case-colliding parts, callers must consult [`is_case_collided`].
+/// Selection rule: first matching entry in `pkg.entries` — archive order when no case collisions
+/// exist, or lexicographically first `(name, leading_slashes)` when `pkg.case_collided_names` is
+/// non-empty (separately, `Package::main` retains the relationship target spelling for a collided
+/// main target). A missing candidate is Absent only after complete entry-identity discovery,
+/// otherwise Unknown. For content-dependent or absence checks on case-colliding parts, callers
+/// must consult [`is_case_collided`].
 pub(crate) fn canonical_entry(pkg: &Package, name: &str) -> Resolution<String> {
     observation_contract! {
         rules: "-";
@@ -2010,10 +2017,11 @@ pub(crate) fn canonical_entry(pkg: &Package, name: &str) -> Resolution<String> {
 }
 
 /// The entry at `name` (case-insensitive, leading `/` ignored), with entry-identity completeness.
-/// Selection rule: first-match in archive order for identity/presence. Named unreadable entries
-/// remain One; an unexamined suffix or unnamed entry prevents Absent. Consumers whose conclusions
-/// depend on the full content of a part must not rely on first-match alone when [`is_case_collided`]
-/// is true.
+/// Selection rule: first matching entry in `pkg.entries` — archive order when no case collisions
+/// exist, or lexicographically first `(name, leading_slashes)` when `pkg.case_collided_names` is
+/// non-empty. Named unreadable entries remain One; an unexamined suffix or unnamed entry prevents
+/// Absent. Consumers whose conclusions depend on the full content of a part must not rely on
+/// first-match alone when [`is_case_collided`] is true.
 pub(crate) fn entry_by_name<'a>(pkg: &'a Package, name: &str) -> Resolution<&'a Entry> {
     observation_contract! {
         rules: "-";

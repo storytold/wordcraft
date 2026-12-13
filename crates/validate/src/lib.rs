@@ -1276,10 +1276,7 @@ fn record_part_facts(parts: &mut std::collections::BTreeMap<PartId, PartFacts>, 
 
     let part_id = PartId::new(&part_facts.name);
     if part_facts.collided {
-        if !parts
-            .get(&part_id)
-            .is_none_or(|existing| (&part_facts.name, part_facts.leading_slashes) < (&existing.name, existing.leading_slashes))
-        {
+        if !parts.get(&part_id).is_none_or(|existing| (&part_facts.name, part_facts.leading_slashes) < (&existing.name, existing.leading_slashes)) {
             return;
         }
         part_facts.facts.invalidate("case-colliding part");
