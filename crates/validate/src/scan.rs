@@ -35,7 +35,7 @@ macro_rules! numeric_id {
             fn parse(raw: String) -> Self {
                 observation_contract! {
                     rules: "-";
-                    collections: "field.bytes*1";
+                    collections: "-";
                     scope: "source-local bounded extraction; no implicit document owner";
                     loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
                     fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -990,23 +990,76 @@ fn strip_residual_bom(wire: WireEncoding, rest: &[u8]) -> &[u8] {
     }
 }
 
-/// Decode a part to text once, strictly: honour a byte-order mark, then the aligned-at-0 UTF-16
+/// Strictly decoded XML text along with whether a UTF-8 wire stream carried a conflicting UTF-16
+/// XML declaration (`#12180`).
+pub(crate) struct DecodedXml {
+    pub(crate) text: String,
+    pub(crate) utf8_declares_utf16: bool,
+}
+
+/// Zero-copy strict XML part decoder: honours a byte-order mark, then the aligned-at-0 UTF-16
 /// `<` prefix (`3C 00` / `00 3C`) and XML declaration (`UTF-8` / `UTF-16LE` / `UTF-16BE`),
-/// defaulting to UTF-8. Invalid UTF-8, an unpaired surrogate or a truncated trailing unit is a
-/// decode failure, never a lossy `U+FFFD` substitution. A part declaring an unsupported encoding
-/// is reported as such; every consumer reads the one decoded representation.
-pub(crate) fn decode_strict(bytes: &[u8]) -> Result<String, DecodeError> {
-    let (encoding, rest) = xml_encoding(bytes)?;
+/// defaulting to UTF-8. Reuses the input `Vec<u8>` buffer directly for UTF-8 (the common case),
+/// preserves residual-BOM accounting so UTF-8 error byte indices match the counted prefix, and
+/// recovers any prolog DOCTYPE form before dropping raw bytes on decode failure.
+pub(crate) fn decode_strict_owned(mut bytes: Vec<u8>) -> Result<DecodedXml, (DecodeError, Option<DoctypeForm>)> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+    let (encoding, bom_len, residual_bom_len, utf8_declares_utf16) = match xml_encoding_info(&bytes) {
+        Ok((enc, rest, declares_utf16)) => {
+            let bom_len = bytes.len() - rest.len();
+            let residual_bom_len = if matches!(enc, Encoding::Utf8) { rest.len() - strip_residual_bom(WireEncoding::Utf8, rest).len() } else { 0 };
+            (enc, bom_len, residual_bom_len, declares_utf16)
+        }
+        Err(err) => return Err((err, None)),
+    };
     match encoding {
         Encoding::Utf8 => {
-            let counted = strip_residual_bom(WireEncoding::Utf8, rest);
-            let text = std::str::from_utf8(counted).map_err(|e| DecodeError::Malformed(format!("invalid UTF-8: {e}")))?;
-            if rest.len() == counted.len() { Ok(text.to_owned()) } else { Ok(format!("\u{feff}{text}")) }
+            if bom_len > 0 {
+                bytes.drain(..bom_len);
+            }
+            match String::from_utf8(bytes) {
+                Ok(text) => Ok(DecodedXml { text, utf8_declares_utf16 }),
+                Err(err) => {
+                    let fallback_err = err.utf8_error();
+                    let raw = err.into_bytes();
+                    let utf8_err = raw.get(residual_bom_len..).and_then(|s| std::str::from_utf8(s).err()).unwrap_or(fallback_err);
+                    let doctype = raw
+                        .get(..fallback_err.valid_up_to())
+                        .and_then(|prefix| std::str::from_utf8(prefix).ok())
+                        .and_then(doctype_in_prolog);
+                    Err((DecodeError::Malformed(format!("invalid UTF-8: {utf8_err}")), doctype))
+                }
+            }
         }
-        Encoding::Utf16Le => decode_utf16_strict(rest, true),
-        Encoding::Utf16Be => decode_utf16_strict(rest, false),
-        Encoding::Other(enc) => Err(DecodeError::Unsupported(enc)),
+        Encoding::Utf16Le => match decode_utf16_strict(&bytes[bom_len..], true) {
+            Ok(text) => Ok(DecodedXml { text, utf8_declares_utf16: false }),
+            Err(err) => {
+                let doctype = decoded_prefix(&bytes).and_then(|text| doctype_in_prolog(&text));
+                Err((err, doctype))
+            }
+        },
+        Encoding::Utf16Be => match decode_utf16_strict(&bytes[bom_len..], false) {
+            Ok(text) => Ok(DecodedXml { text, utf8_declares_utf16: false }),
+            Err(err) => {
+                let doctype = decoded_prefix(&bytes).and_then(|text| doctype_in_prolog(&text));
+                Err((err, doctype))
+            }
+        },
+        Encoding::Other(enc) => Err((DecodeError::Unsupported(enc), None)),
     }
+}
+
+/// Test-only borrowed wrapper forwarding directly through [`decode_strict_owned`].
+#[cfg(test)]
+pub(crate) fn decode_strict(bytes: &[u8]) -> Result<String, DecodeError> {
+    decode_strict_owned(bytes.to_vec()).map(|decoded| decoded.text).map_err(|(err, _)| err)
 }
 
 /// Determine the wire encoding of `bytes` before reading the declaration.
@@ -1032,29 +1085,23 @@ fn wire_encoding(bytes: &[u8]) -> (WireEncoding, &[u8]) {
     }
 }
 
-/// A supported declaration can still contradict the bytes. Use the same BOM accounting
-/// and bounded declaration reader as decoding, without treating the disagreement as a
-/// decode failure or skipping the other checks.
-pub(crate) fn utf8_declares_utf16(bytes: &[u8]) -> bool {
+fn xml_encoding_info(bytes: &[u8]) -> Result<(Encoding, &[u8], bool), DecodeError> {
     let (wire, rest) = wire_encoding(bytes);
-    if !matches!(wire, WireEncoding::Utf8) {
-        return false;
-    }
-    let Declared::Encoding(enc) = declared_encoding(wire, strip_residual_bom(wire, rest)) else { return false };
-    matches!(enc.trim().to_ascii_lowercase().as_str(), "utf-16" | "utf-16le" | "utf-16be")
+    let counted = strip_residual_bom(wire, rest);
+    let (encoding, utf8_declares_utf16) = match declared_encoding(wire, counted) {
+        Declared::Unterminated => return Err(DecodeError::IncompleteDeclaration),
+        Declared::None => (wire.into_encoding(), false),
+        Declared::Encoding(enc) => match enc.trim().to_ascii_lowercase().as_str() {
+            "utf-8" | "utf8" => (wire.into_encoding(), false),
+            "utf-16le" | "utf-16be" | "utf-16" => (wire.into_encoding(), matches!(wire, WireEncoding::Utf8)),
+            other => (Encoding::Other(other.to_string()), false),
+        },
+    };
+    Ok((encoding, rest, utf8_declares_utf16))
 }
 
 fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
-    let (wire, rest) = wire_encoding(bytes);
-    let counted = strip_residual_bom(wire, rest);
-    let encoding = match declared_encoding(wire, counted) {
-        Declared::Unterminated => return Err(DecodeError::IncompleteDeclaration),
-        Declared::None => wire.into_encoding(),
-        Declared::Encoding(enc) => match enc.trim().to_ascii_lowercase().as_str() {
-            "utf-8" | "utf8" | "utf-16le" | "utf-16be" | "utf-16" => wire.into_encoding(),
-            other => Encoding::Other(other.to_string()),
-        },
-    };
+    let (encoding, rest, _) = xml_encoding_info(bytes)?;
     Ok((encoding, rest))
 }
 
@@ -1376,7 +1423,7 @@ fn extract_declared_encoding<I: Iterator<Item = char>>(chars: I) -> Declared {
 fn declared_encoding(wire: WireEncoding, bytes: &[u8]) -> Declared {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*1";
+        collections: "-";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -5747,7 +5794,7 @@ fn expand_into(
 ) -> Option<()> {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*1,type.BTreeMap*1,type.Vec*1";
+        collections: "type.BTreeMap*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -6094,7 +6141,7 @@ fn clip_echo(text: &str) -> String {
 fn attr_ref_body_ok(body: &str) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*2";
+        collections: "-";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
