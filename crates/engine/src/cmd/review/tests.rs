@@ -3022,12 +3022,7 @@ fn rejected_review_resolve_restores_hf_section() {
     p3.insert_object(p3.len(), InlineObject::PermEnd { id: 1 }, &CharProps::default()).unwrap();
     p3.insert_object(0, InlineObject::PermStart { id: 1, group: "everyone".into(), editor: String::new() }, &CharProps::default()).unwrap();
 
-    doc.body = vec![
-        Arc::new(Block::Para(p0)),
-        Arc::new(Block::Table(sample_table_2x2())),
-        Arc::new(Block::Para(p2)),
-        Arc::new(Block::Para(p3)),
-    ];
+    doc.body = vec![Arc::new(Block::Para(p0)), Arc::new(Block::Table(sample_table_2x2())), Arc::new(Block::Para(p2)), Arc::new(Block::Para(p3))];
     doc.settings.protection = Some("readOnly".into());
 
     let mut s = Session::new(doc);
@@ -3247,6 +3242,101 @@ fn accept_all_exits_header_editing_when_only_quick_part_references_it() {
     assert!(s_shared.doc.parts.contains_key(&shared_id));
     assert_eq!(s_shared.sel.focus.story, StoryRef::Part(shared_id), "header still used by surviving section must stay open");
     assert_eq!(s_shared.hf_return, Some(crate::Selection::caret(Pos::body(2, 2))));
+}
+
+/// #8093 (#8152, thread 4901554055): when Accept/Reject and Move to Next resolves a linked move
+/// from a header and exits that header to `hf_return`, the next-change search must use the
+/// pre-restore navigation origin (wrapping to the first body change, such as one inside the body
+/// table) rather than the restored `hf_return` position, while still preserving `hf_return` when
+/// `next` is false or no unresolved change remains.
+#[test]
+fn accept_and_next_pruning_header_wraps_to_first_body_change_not_hf_return() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Path, Pos, Revision, RevisionKind, SectionProps, StoryRef, para_block};
+
+    let build_doc = |with_body_changes: bool| {
+        let mut doc = Document::new();
+        doc.revisions.push(Revision {
+            kind: RevisionKind::Delete,
+            author: "Alice".into(),
+            date: "2026-11-29T00:00:00Z".into(),
+            move_name: Some("move1".into()),
+            date_utc: None,
+        });
+        doc.revisions.push(Revision {
+            kind: RevisionKind::Insert,
+            author: "Alice".into(),
+            date: "2026-11-29T00:00:00Z".into(),
+            move_name: Some("move1".into()),
+            date_utc: None,
+        });
+        let mv_hdr =
+            doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Moved", CharProps { ins: Some(1), ..Default::default() }))]);
+        let other_hdr = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Other", CharProps::default()))]);
+        let mut sec0 = SectionProps::default();
+        sec0.headers.default = Some(mv_hdr);
+        let mut src_p = Paragraph::with_text("Moved", CharProps { del: Some(0), ..Default::default() });
+        src_p.mark.del = Some(0);
+        src_p.section = Some(Box::new(sec0));
+        doc.last_section.headers.default = Some(other_hdr);
+
+        let mut table = sample_table_2x2();
+        let mut tail = Paragraph::with_text("Tail", CharProps::default());
+        if with_body_changes {
+            doc.revisions.push(Revision::new(RevisionKind::Insert, "Alice", "2026-11-29T00:00:00Z"));
+            table.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("TblIns", CharProps { ins: Some(2), ..Default::default() }))];
+            tail.insert_text(tail.len(), "End", &CharProps { ins: Some(2), ..Default::default() }).unwrap();
+        }
+        doc.body = vec![
+            Arc::new(Block::Para(src_p)),
+            Arc::new(Block::Table(table)),
+            Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+            Arc::new(Block::Para(tail)),
+        ];
+        (doc, mv_hdr)
+    };
+
+    // 1. With a pending change in the table and another after Tail@2: Accept and Move to Next from
+    //    the pruned header must wrap to the table change rather than jumping past it to Tail.
+    let (doc_both, mv_hdr) = build_doc(true);
+    let mut s = Session::new(doc_both);
+    s.sel = crate::Selection::caret(Pos::body(3, 2)); // "Tail"@2
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    assert_eq!(s.sel.focus.story, StoryRef::Part(mv_hdr));
+    s.run("review.accept", &json!({"next": true})).unwrap();
+    assert!(!s.doc.parts.contains_key(&mv_hdr));
+    assert_eq!(
+        s.sel,
+        crate::Selection {
+            anchor: Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 },
+            focus: Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 6 },
+        },
+        "Accept and Move to Next from a pruned header must select the first body change (in the table), not skip to Tail"
+    );
+
+    // 2. With no unresolved changes left: Accept and Move to Next still preserves the remapped hf_return.
+    let (doc_none, mv_hdr_none) = build_doc(false);
+    let mut s_none = Session::new(doc_none);
+    s_none.sel = crate::Selection::caret(Pos::body(3, 2));
+    s_none.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    assert_eq!(s_none.sel.focus.story, StoryRef::Part(mv_hdr_none));
+    s_none.run("review.accept", &json!({"next": true})).unwrap();
+    assert!(!s_none.doc.parts.contains_key(&mv_hdr_none));
+    assert_eq!(s_none.sel, crate::Selection::caret(Pos::body(2, 2)), "with no changes remaining, restored Tail@2 must be preserved");
+    assert_eq!(s_none.hf_return, None);
+    assert_eq!(s_none.hf_section, None);
+
+    // 3. With `next: false` and pending body changes present: restored Tail@2 is preserved.
+    let (doc_stay, mv_hdr_stay) = build_doc(true);
+    let mut s_stay = Session::new(doc_stay);
+    s_stay.sel = crate::Selection::caret(Pos::body(3, 2));
+    s_stay.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    assert_eq!(s_stay.sel.focus.story, StoryRef::Part(mv_hdr_stay));
+    s_stay.run("review.accept", &json!({"next": false})).unwrap();
+    assert!(!s_stay.doc.parts.contains_key(&mv_hdr_stay));
+    assert_eq!(s_stay.sel, crate::Selection::caret(Pos::body(2, 2)), "with next=false, restored Tail@2 must be preserved");
+    assert_eq!(s_stay.hf_return, None);
+    assert_eq!(s_stay.hf_section, None);
 }
 
 /// #8093 (#8152, thread 4830744380): accepting or rejecting a tracked move via either linked

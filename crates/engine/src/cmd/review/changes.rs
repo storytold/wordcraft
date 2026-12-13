@@ -1339,15 +1339,21 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     }
     crate::cmd::moves::resolve(s, &moves, accept, Some(&mut after))?;
     resolve_styles_sel(s, whole_body, accept)?;
-    if !restore_pruned_active_hf(s, active_hf) {
-        s.sel = Selection::caret(after);
+    let exited_hf = restore_pruned_active_hf(s, active_hf);
+    if !exited_hf {
+        s.sel = Selection::caret(after.clone());
     }
     s.clamp_selection();
     if let Some(ret) = s.hf_return.as_mut() {
         ret.anchor = s.doc.clamp(&ret.anchor);
         ret.focus = s.doc.clamp(&ret.focus);
     }
-    if next { select_next_unresolved(s) } else { sel_result(s) }
+    if next {
+        let origin = if exited_hf { after } else { s.sel.ordered().0 };
+        select_next_unresolved_from(s, &origin)
+    } else {
+        sel_result(s)
+    }
 }
 
 fn changes(s: &Session) -> Vec<Change> {
@@ -1579,16 +1585,20 @@ pub(super) fn nav_change(s: &mut Session, dir: i32) -> CmdResult {
     sel_result(s)
 }
 
-/// After a change at the caret is resolved: select the first change from the caret on, including
+/// After a change at the caret is resolved: select the first change from `origin` on, including
 /// one that starts and ends there (an empty paragraph's, a paragraph mark's or a table's
 /// formatting), else the first change in the document.
-fn select_next_unresolved(s: &mut Session) -> CmdResult {
+fn select_next_unresolved_from(s: &mut Session, origin: &Pos) -> CmdResult {
     let list = changes(s);
-    let caret = s.sel.ordered().0;
-    if let Some(c) = list.iter().find(|c| c.a >= caret).or(list.first()) {
+    if let Some(c) = list.iter().find(|c| c.a >= *origin).or(list.first()) {
         select_change(s, c);
     }
     sel_result(s)
+}
+
+fn select_next_unresolved(s: &mut Session) -> CmdResult {
+    let origin = s.sel.ordered().0;
+    select_next_unresolved_from(s, &origin)
 }
 
 pub(super) fn list_changes(s: &mut Session, _: &Value) -> CmdResult {
