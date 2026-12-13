@@ -10326,6 +10326,17 @@ fn one_page_is_restored_when_the_document_is_reopened() {
     run(&mut s, "file.open", json!({"path": path}));
     assert!(s.view.fit.is_empty() && !s.view.single_column);
     assert!((s.view.zoom - 0.8).abs() < 1e-6);
+
+    // At 100% the file has no zoom entry. Vertical still belongs only to the current view.
+    run(&mut s, "view.vertical", json!({}));
+    run(&mut s, "view.zoom100", json!({}));
+    assert!(s.view.single_column);
+    run(&mut s, "file.save", json!({}));
+    run(&mut s, "file.closeDocument", json!({}));
+    run(&mut s, "file.open", json!({"path": path}));
+    assert!(s.doc.settings.zoom.is_none());
+    assert!((s.view.zoom - 1.0).abs() < 1e-6);
+    assert!(!s.view.single_column);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

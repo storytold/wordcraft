@@ -261,6 +261,9 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(z) = s.doc.settings.zoom {
         super::view::restore_zoom(s, z);
+    } else if s.view.fit.is_empty() {
+        // A plain 100% zoom has no saved entry. Don't carry Vertical across documents.
+        s.view.single_column = false;
     }
     s.path = Some(path.into());
     s.disk_stamp = disk_stamp;
