@@ -2204,3 +2204,59 @@ fn fix6_finding2_check_custom_xml_uses_diagnostic_entry_order() {
         reports[0].coverage_notes.iter().take(5).collect::<Vec<_>>()
     );
 }
+
+/// Astra delta-5 finding 3:
+/// (i) Unrelated discovery loss (an unreachable malformed `.rels`) must not block positively
+/// established unanimous edges across complete colliding `.rels` twins.
+/// (ii) Complete agreement across colliding `.rels` twins (e.g. both identically empty) is not
+/// ownership loss and must not convert unowned parts (such as custom XML properties) to unknown.
+#[test]
+fn fix6_finding3_ownership_unanimity_ignores_unrelated_loss_and_complete_agreement() {
+    // (i) Unanimous complete twins `h.xml.rels` / `H.xml.rels` -> `z.xml` (dangling endnote ref),
+    // plus an unreachable malformed `unrelated/_rels/d.xml.rels`: `REF-NOTE` must survive.
+    {
+        let mut base = Doc::minimal();
+        base.set(
+            "[Content_Types].xml",
+            content_types_xml(&[], &[("/word/endnotes.xml", CT_ENDNOTES), ("/word/h.xml", CT_HEADER), ("/word/z.xml", CT_HEADER)]),
+        );
+        base.set_doc_rels(&(rel("rEn", "endnotes", "endnotes.xml") + &rel("rH", "header", "h.xml")));
+        base.set("word/endnotes.xml", format!(r#"<w:endnotes {NS}><w:endnote w:id="8"><w:p/></w:endnote></w:endnotes>"#));
+        base.set("word/h.xml", format!(r#"<w:hdr {NS}><w:p/></w:hdr>"#));
+        base.set("word/z.xml", format!(r#"<w:hdr {NS}><w:p><w:r><w:endnoteReference w:id="1"/></w:r></w:p></w:hdr>"#));
+        base.set("unrelated/_rels/d.xml.rels", "<broken>");
+        let z_rels = rels_xml(&rel("rZ", "header", "z.xml"));
+        let reports = validate_cd_permutations(&base, &[("word/_rels/h.xml.rels", z_rels.clone()), ("word/_rels/H.xml.rels", z_rels)]);
+        assert_all_permutations_invariant(&reports, "Astra delta-5 finding 3(i) unanimous edge + unrelated malformed rels");
+        assert!(
+            reports[0].findings.iter().any(|f| f.rule == "REF-NOTE" && f.part.as_deref() == Some("word/z.xml")),
+            "unrelated malformed unreachable .rels must not suppress unanimous REF-NOTE: {:?}",
+            reports[0].findings
+        );
+    }
+
+    // (ii) Both reachable colliding `.rels` twins are identically empty (complete agreement):
+    // must NOT mark unowned custom XML properties unknown and drop its schema diagnostic.
+    {
+        let ct_custom_props = "application/vnd.openxmlformats-officedocument.customXmlProperties+xml";
+        let ns_ds = "http://schemas.openxmlformats.org/officeDocument/2006/customXml";
+        let mut base = Doc::minimal();
+        base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/h.xml", CT_HEADER), ("/customXml/itemProps1.xml", ct_custom_props)]));
+        base.set_doc_rels(&rel("rH", "header", "h.xml"));
+        base.set("word/h.xml", format!(r#"<w:hdr {NS}><w:p/></w:hdr>"#));
+        base.set(
+            "customXml/itemProps1.xml",
+            format!(
+                r#"<ds:datastoreItem xmlns:ds="{ns_ds}" ds:itemID="{{00000000-0000-0000-0000-000000000001}}"><ds:schemaRefs><ds:schemaRef ds:uri="urn:example:unattached"/></ds:schemaRefs></ds:datastoreItem>"#
+            ),
+        );
+        let empty_rels = rels_xml("");
+        let reports = validate_cd_permutations(&base, &[("word/_rels/h.xml.rels", empty_rels.clone()), ("word/_rels/H.xml.rels", empty_rels)]);
+        assert_all_permutations_invariant(&reports, "Astra delta-5 finding 3(ii) identically empty colliding rels");
+        assert!(
+            reports[0].coverage_notes.iter().any(|n| n.contains("urn:example:unattached")),
+            "identically empty agreeing colliding .rels twins must preserve unowned custom XML schema note: {:?}",
+            reports[0].coverage_notes
+        );
+    }
+}
