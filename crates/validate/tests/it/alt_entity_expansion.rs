@@ -1,8 +1,10 @@
 //! Regression tests for #8181 case 3 (ported from PR #8244): an `AlternateContent` wrapper whose
 //! namespace binding is spelled through an internal-subset entity with a definite plain-text
 //! expansion is established by that expansion, not promoted to markup-compatibility.
-//! Genuinely unresolvable well-formed bindings (external, chained, or parameter-entity subsets)
+//! Bindings the scanner leaves unresolved (external, chained, or parameter-entity subsets)
 //! keep the unresolved treatment: the wrapper may be the MC one, so its contents are skipped.
+//! (An external reference is itself not permitted in an attribute value - XML 1.0 section 3.1 -
+//! but this scanner stops at the unsupported declaration and treats the binding as unresolved.)
 //! Malformed entity references in the binding attribute (recursive or undefined in a complete
 //! subset) fail the part as `XML-MALFORMED` before the wrapper is entered, so wrapped checks
 //! still do not run.
@@ -91,7 +93,7 @@ fn case3_unresolvable_entity_bindings_keep_the_unresolved_wrapper_treatment() {
     ];
     for (dtd, binding) in unresolved_cases {
         let report = build(dtd, binding);
-        assert!(!has_rule(&report, "XML-MALFORMED"), "well-formed binding {binding} under {dtd} must not be XML-MALFORMED: {report:?}");
+        assert!(!has_rule(&report, "XML-MALFORMED"), "unresolved binding {binding} under {dtd} must not be XML-MALFORMED: {report:?}");
         assert!(has_mc_note(&report), "binding {binding} under {dtd} must keep the MC note: {report:?}");
         assert!(!has_rule(&report, "STRUCT-TC-NO-P"), "binding {binding} under {dtd} must keep STRUCT-TC-NO-P suppressed: {report:?}");
     }
