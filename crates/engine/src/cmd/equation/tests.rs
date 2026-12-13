@@ -1382,3 +1382,33 @@ fn a_forward_tracked_move_from_a_deep_table_is_refused() {
     s.run("equation.moveTo", &json!({"to": to, "copy": true})).unwrap();
     assert_eq!(s.doc.body[tail].as_para().unwrap().objects.len(), 1);
 }
+
+/// A tracked drop at a block control's paragraph end (after its end marker) lands inside the
+/// control, where the equation already is: the move never loses the equation, whether it goes
+/// through or is refused.
+#[test]
+fn a_tracked_move_to_a_block_controls_paragraph_end_never_loses_the_equation() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "ab"})).unwrap();
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 2) };
+    s.run("developer.richText", &json!({})).unwrap();
+    let r = s.doc.control_ranges(Pos::body(0, 0).story).into_iter().next().unwrap();
+    assert!(r.control.block);
+    s.doc.control_mut(&r.start).unwrap().showing_placeholder = true;
+    s.sel = Selection::caret(r.content_start());
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    s.run("equation.exit", &json!({})).unwrap();
+    assert_eq!(equation_offsets(&s).len(), 1);
+    let eq = equation_offsets(&s)[0];
+    s.sel = Selection::caret(Pos::body(0, eq));
+    s.run("equation.edit", &json!({})).unwrap();
+    s.doc.settings.track_changes = true;
+    let before = s.doc.clone();
+    let end = Pos::body(0, s.doc.para_at(&Pos::body(0, 0)).unwrap().len());
+    let r = s.run("equation.moveTo", &json!({"to": end}));
+    if r.is_err() {
+        assert_eq!(s.doc, before, "a refused move leaves the document as it was");
+    }
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(equation_offsets(&s).len(), 1, "exactly one equation survives accepting every change");
+}

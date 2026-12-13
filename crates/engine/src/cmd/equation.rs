@@ -412,9 +412,12 @@ fn move_equation(s: &mut Session, v: &Value) -> CmdResult {
     // `insert.equation` doesn't replace a placeholder, so the original can sit inside the
     // placeholder the drop replaces: the insert (which selects the whole showing placeholder)
     // then removes it, and nothing is left to delete. A copy lands as the placeholder's content.
+    // The insert types where a caret at `to` would type (a paragraph end after a block control's
+    // end marker steps back into it), so the control it replaces is looked up there.
+    let landing = super::controls::typing_caret(s, &to);
     let replaced_original = s
         .doc
-        .control_at(&to)
+        .control_at(&landing)
         .is_some_and(|r| r.control.showing_placeholder && r.control.lock.can_edit() && r.control.kind.takes_typing() && r.contains(&at));
     // The copy goes in first (tracked, as a paste would), then the original comes out.
     s.math = None;
@@ -432,6 +435,10 @@ fn move_equation(s: &mut Session, v: &Value) -> CmdResult {
                 from.path = path.clone();
                 from.off = len_at(s, &from).saturating_sub(text_after);
             }
+        }
+        // The landing is where the original is: deleting it would delete the copy just placed.
+        if from == new_at {
+            return Err(CmdError::Failed("the equation can't move onto its own position".into()));
         }
         // Never delete unrelated text: what is at `from` must be the equation that moved.
         if !matches!(s.doc.para_at(&from).and_then(|p| p.object_at(from.off)), Some(InlineObject::Equation { .. })) {
