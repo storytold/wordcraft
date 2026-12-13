@@ -99,7 +99,7 @@ impl PartGraph {
     fn with_budget(pkg: &Package, mut remaining: usize) -> Self {
         observation_contract! {
             rules: "-";
-            collections: "field.entries*1,field.rels*2,type.BTreeMap*3,type.BTreeSet*2";
+            collections: "field.collapsed_names*1,field.entries*1,field.first*1,field.incomplete*1,field.rels*1,type.BTreeMap*4,type.BTreeSet*3,type.Vec*1";
             scope: "explicit nearest-story-root graph; each glossary-typed part is its own root; shared membership retained; Unowned and Unknown distinct";
             loss: "missing/truncated manifest or relationships; unavailable entry identity; graph traversal/fanout budget";
             fallback: "never substitute main for unreached references; incomplete discovery yields Unknown; only named package-registry consumers may admit unowned declarations";
@@ -108,8 +108,20 @@ impl PartGraph {
 
         let owners = owner_scopes(pkg);
         let complete = crate::ownership_discovery_complete(pkg);
+        let entries_complete = !pkg.entries_truncated && !pkg.identity_incomplete && !pkg.directory_truncated;
+        let collapsed_names: BTreeSet<PartId> = pkg.collapsed_names.iter().map(|n| PartId::new(n)).collect();
         let names: BTreeMap<_, _> = pkg.entries.iter().filter(|e| !e.is_dir).map(|e| (PartId::new(&e.name), e.name.as_str())).collect();
-        let relationships: BTreeMap<_, _> = pkg.rels.iter().map(|rp| (PartId::new(&rp.name), rp)).collect();
+        let mut relationships: BTreeMap<PartId, Vec<&package::RelsPart>> = BTreeMap::new();
+        for rp in package::diagnostic_rels(pkg) {
+            let key = PartId::new(&rp.name);
+            if package::is_case_collided_folded(pkg, key.as_str()) {
+                relationships.entry(key).or_default().push(rp);
+            } else {
+                relationships.insert(key, vec![rp]);
+            }
+        }
+        // `diagnostic_rels` visits collided keys in deterministic canonical order while keeping
+        // non-colliding slash aliases in their relative archive order.
         let mut memberships: BTreeMap<_, _> =
             names.keys().cloned().map(|id| (id, if complete { Membership::Unowned } else { Membership::Unknown })).collect();
         if owners == [OwnerContext::Fallback] {
@@ -128,6 +140,7 @@ impl PartGraph {
             }
         }
         let mut budget_exhausted = false;
+        let mut collided_rels_loss = false;
         'owners: for (index, owner) in owners.iter().enumerate() {
             let Some(root) = owner.root() else { continue };
             let root_id = PartId::new(root);
@@ -149,31 +162,51 @@ impl PartGraph {
                     Membership::Owned(_) => {}
                     state => *state = Membership::Owned(vec![OwnerId(index)]),
                 }
-                let rel_name = package::rels_part_name(part);
-                if let Some(rp) = relationships.get(&PartId::new(&rel_name)) {
-                    for rel in &rp.rels {
-                        let Some(next) = remaining.checked_sub(1) else {
-                            budget_exhausted = true;
-                            break 'owners;
-                        };
-                        remaining = next;
-                        if let Some(target) = &rel.target_abs
-                            && let Some(&name) = names.get(&PartId::new(target))
-                        {
-                            queue.push(name);
+                let rel_key = PartId::new(&package::rels_part_name(part));
+                if let Some(rps) = relationships.get(&rel_key) {
+                    if package::is_case_collided_folded(pkg, rel_key.as_str()) {
+                        let twins_complete = entries_complete && rps.len() >= 2 && rps.iter().all(|rp| !rp.incomplete && rp.inventory_complete);
+                        if collapsed_names.contains(&rel_key) || !twins_complete {
+                            collided_rels_loss = true;
+                        } else {
+                            match unanimous_collided_targets(rps, &names, &mut remaining) {
+                                Ok((targets, all_agree)) => {
+                                    queue.extend(targets);
+                                    if !all_agree {
+                                        collided_rels_loss = true;
+                                    }
+                                }
+                                Err(()) => {
+                                    budget_exhausted = true;
+                                    break 'owners;
+                                }
+                            }
+                        }
+                    } else if let Some(rp) = rps.first() {
+                        for rel in &rp.rels {
+                            let Some(next) = remaining.checked_sub(1) else {
+                                budget_exhausted = true;
+                                break 'owners;
+                            };
+                            remaining = next;
+                            if let Some(target) = &rel.target_abs
+                                && let Some(&name) = names.get(&PartId::new(target))
+                            {
+                                queue.push(name);
+                            }
                         }
                     }
                 }
             }
         }
-        if budget_exhausted {
+        if budget_exhausted || collided_rels_loss {
             for state in memberships.values_mut() {
                 if matches!(state, Membership::Unowned) {
                     *state = Membership::Unknown;
                 }
             }
         }
-        Self { memberships, budget_exhausted, memberships_complete: complete && !budget_exhausted }
+        Self { memberships, budget_exhausted, memberships_complete: complete && !budget_exhausted && !collided_rels_loss }
     }
     /// Whether ownership coverage was limited by graph fanout, independent of XML/ZIP loss.
     pub(crate) fn budget_exhausted(&self) -> bool {
@@ -228,6 +261,58 @@ impl PartGraph {
             _ => None,
         })
     }
+}
+
+/// Collect internal targets unanimously declared by every competing twin of a case-colliding
+/// `.rels` part, bounded by `remaining` graph traversal steps and returned in deterministic
+/// `PartId` order alongside whether all twins declared the exact same set of existing targets.
+/// One-sided edges are excluded so unproven ownership cannot trigger owner-local absence findings.
+fn unanimous_collided_targets<'a>(
+    rps: &[&package::RelsPart],
+    names: &BTreeMap<PartId, &'a str>,
+    remaining: &mut usize,
+) -> Result<(Vec<&'a str>, bool), ()> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*2,type.BTreeMap*1,type.BTreeSet*2,type.Vec*2";
+        scope: "unanimous ownership edges across complete competing .rels twins within graph budget";
+        loss: "graph traversal budget or disagreeing colliding .rels twins";
+        fallback: "drop one-sided edges and stop on budget exhaustion so unproven edges never grant ownership";
+        package_loss: "independent";
+    }
+
+    let Some((first, rest)) = rps.split_first() else {
+        return Ok((Vec::new(), true));
+    };
+    let mut first_targets = BTreeSet::new();
+    for rel in &first.rels {
+        *remaining = remaining.checked_sub(1).ok_or(())?;
+        if let Some(target) = &rel.target_abs {
+            let id = PartId::new(target);
+            if names.get(&id).is_some() {
+                first_targets.insert(id);
+            }
+        }
+    }
+    let mut common = first_targets.clone();
+    let mut all_agree = true;
+    for rp in rest {
+        let mut next_targets = BTreeSet::new();
+        for rel in &rp.rels {
+            *remaining = remaining.checked_sub(1).ok_or(())?;
+            if let Some(target) = &rel.target_abs {
+                let id = PartId::new(target);
+                if names.get(&id).is_some() {
+                    next_targets.insert(id);
+                }
+            }
+        }
+        if next_targets != first_targets {
+            all_agree = false;
+        }
+        common = common.intersection(&next_targets).cloned().collect();
+    }
+    Ok((common.into_iter().filter_map(|id| names.get(&id).copied()).collect(), all_agree))
 }
 
 /// Intentional package-registry scope for declarations in established-unowned parts.
