@@ -4536,6 +4536,93 @@ fn reference_before_root_is_malformed() {
 }
 
 #[test]
+fn bare_ampersand_in_attribute_value_is_malformed() {
+    for value in ["R&D", "a & b", "R&D;x", "&#;", "&#xZ;", "&1a;"] {
+        let mut d = Doc::minimal();
+        d.set_document(&format!(r#"<w:p><w:pPr><w:pStyle w:val="{value}"/></w:pPr></w:p>"#));
+        let report = validate(&d);
+        assert_ne!(report.verdict, Verdict::Pass, "{value}: {:?}", report.findings);
+        assert_finding(&report, "XML-MALFORMED", Some("word/document.xml"));
+    }
+}
+
+#[test]
+fn bare_ampersand_attribute_still_reports_undeclared_prefixes() {
+    // Element prefix, and an attribute prefix; `q` is never declared.
+    for body in [r#"<q:x a="R&D"/>"#, r#"<w:p q:a="R&D"/>"#] {
+        let mut d = Doc::minimal();
+        d.set_document(body);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "{body}: {:?}", report.findings);
+        assert_finding(&report, "XML-MALFORMED", Some("word/document.xml"));
+        assert_finding(&report, "XML-UNDECLARED-PREFIX", Some("word/document.xml"));
+    }
+    // Unreferenced part: malformed alone is only a Warning, so the undeclared prefix must carry the Fail.
+    for body in [r#"<q:x a="R&D"/>"#, r#"<w:p q:a="R&D"/>"#] {
+        let mut d = Doc::minimal();
+        d.set("word/junk.xml", format!(r#"<j xmlns:w="{W_NS}">{body}</j>"#).into_bytes());
+        let report = validate(&d);
+        assert_finding(&report, "XML-UNDECLARED-PREFIX", Some("word/junk.xml"));
+        assert_ne!(report.verdict, Verdict::Pass, "{body}: {:?}", report.findings);
+    }
+}
+
+#[test]
+fn bad_reference_message_echoes_bounded_text() {
+    let long = "x".repeat(200);
+    let mut d = Doc::minimal();
+    d.set_document(&format!(r#"<w:p><w:pPr><w:pStyle w:val="&1{long};"/></w:pPr></w:p>"#));
+    let report = validate(&d);
+    let f = assert_finding(&report, "XML-MALFORMED", Some("word/document.xml"));
+    assert!(f.message.len() < 200, "{}", f.message);
+}
+
+#[test]
+fn undefined_entity_message_echoes_bounded_name() {
+    let long = "x".repeat(200);
+    let mut d = Doc::minimal();
+    d.set_document(&format!(r#"<w:p><w:pPr><w:pStyle w:val="&{long};"/></w:pPr></w:p>"#));
+    let report = validate(&d);
+    let f = assert_finding(&report, "XML-MALFORMED", Some("word/document.xml"));
+    assert!(f.message.contains("undefined entity reference"), "{}", f.message);
+    assert!(f.message.contains(&format!("&{}…;", "x".repeat(24))), "{}", f.message);
+    assert!(!f.message.contains(&"x".repeat(25)), "{}", f.message);
+}
+
+#[test]
+fn valid_references_in_attribute_values_are_not_malformed() {
+    let mut d = Doc::minimal();
+    d.set_document(r#"<w:p><w:pPr><w:pStyle w:val="R&amp;D &#38; &#x26; &lt;&gt;&quot;&apos;"/></w:pPr></w:p>"#);
+    let report = validate(&d);
+    assert!(!has(&report, "XML-MALFORMED"), "{:?}", report.findings);
+}
+
+#[test]
+fn xml_name_chars_in_attribute_reference_are_not_bare_ampersand() {
+    // U+203F is an XML NameChar but not Unicode-alphanumeric.
+    let mut d = Doc::minimal();
+    d.set_document("<w:p><w:pPr><w:pStyle w:val=\"&a\u{203F}b;\"/></w:pPr></w:p>");
+    let report = validate(&d);
+    assert!(!report.findings.iter().any(|f| f.message.contains("does not start a valid reference")), "{:?}", report.findings);
+}
+
+#[test]
+fn unexpanded_entity_in_attribute_value_leaves_coverage_note() {
+    let mut d = Doc::minimal();
+    for (entity, name, noted) in [(r#"<!ENTITY greet "hi"><!ENTITY alias "&greet;">"#, "alias", true), (r#"<!ENTITY greet "hi">"#, "greet", false)] {
+        d.set(
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [{entity}]><w:document xmlns:w="{W_NS}"><w:body><w:p><w:pPr><w:pStyle w:val="&{name};"/></w:pPr></w:p></w:body></w:document>"#
+            ),
+        );
+        let report = validate(&d);
+        assert!(!has(&report, "XML-MALFORMED"), "{entity}: {report:?}");
+        assert_eq!(report.coverage_notes.iter().any(|note| note.contains("was not expanded")), noted, "{entity}: {report:?}");
+    }
+}
+
+#[test]
 fn normal_character_reference_is_not_malformed() {
     let mut d = Doc::minimal();
     d.set_document(r#"<w:p><w:r><w:t>&#65;</w:t></w:r></w:p>"#);
@@ -4950,6 +5037,35 @@ fn blip_link_to_external_image_relationship_does_not_fire() {
     let report = validate(&d);
     assert_eq!(report.verdict, Verdict::Pass, "a genuine external link is legitimate: {:?}", report.findings);
     assert!(!has(&report, "REL-TYPED"), "a genuine external link is legitimate: {:?}", report.findings);
+}
+
+#[test]
+fn vml_imagedata_id_to_external_image_relationship_does_not_fire() {
+    let mut d = Doc::minimal();
+    d.set_doc_rels(
+        r#"<Relationship Id="rIdX" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="https://example.com/pic.png" TargetMode="External"/>"#,
+    );
+    let doc = format!(
+        r##"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:r="{R_NS}" xmlns:v="urn:schemas-microsoft-com:vml"><w:body><w:p><w:r><w:pict><v:shape id="_x0000_i1025" type="#_x0000_t75" style="width:100pt;height:50pt"><v:imagedata r:id="rIdX"/></v:shape></w:pict></w:r></w:p></w:body></w:document>"##
+    );
+    d.set("word/document.xml", doc.into_bytes());
+    let report = validate(&d);
+    assert!(!has(&report, "REL-TYPED"), "a linked VML picture is legitimate: {:?}", report.findings);
+    assert_ne!(report.verdict, Verdict::Fail, "findings: {:?}", report.findings);
+}
+
+#[test]
+fn vml_imagedata_id_does_not_hide_blip_id_to_same_external_relationship() {
+    let mut d = Doc::minimal();
+    d.set_doc_rels(
+        r#"<Relationship Id="rIdX" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="https://example.com/pic.png" TargetMode="External"/>"#,
+    );
+    let doc = format!(
+        r##"<?xml version="1.0"?><w:document xmlns:w="{W_NS}" xmlns:r="{R_NS}" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:body><w:p><w:r><w:pict><v:shape id="_x0000_i1025" type="#_x0000_t75" style="width:100pt;height:50pt"><v:imagedata r:id="rIdX"/></v:shape></w:pict></w:r><w:r><a:blip r:id="rIdX"/></w:r></w:p></w:body></w:document>"##
+    );
+    d.set("word/document.xml", doc.into_bytes());
+    let report = validate(&d);
+    assert!(has(&report, "REL-TYPED"), "the a:blip reference must still be checked: {:?}", report.findings);
 }
 
 #[test]
