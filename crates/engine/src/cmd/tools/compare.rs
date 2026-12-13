@@ -4177,9 +4177,6 @@ fn para_exceeds_char_limit(p: &Paragraph, limit: usize) -> bool {
     }
 }
 
-/// Whether two changed paragraphs genuinely share body content for section-identity tracing,
-/// independent of word vs. character diff granularity (`opts.characters`).
-///
 /// Code-point ranges of the Unicode general categories P* (punctuation), Unicode 15.0.
 /// Symbols (S*) and combining marks (M*) are deliberately absent: they are part of a word,
 /// so `$1` differs from `1`, and a decomposed accent stays attached to its base letter.
@@ -4393,6 +4390,9 @@ fn is_punctuation(c: char) -> bool {
         .is_ok()
 }
 
+/// Whether two changed paragraphs genuinely share body content for section-identity tracing,
+/// independent of word vs. character diff granularity (`opts.characters`).
+///
 /// Requires at least one shared whitespace-delimited word, compared with surrounding punctuation
 /// stripped and respecting `opts.case`, or a matching non-text inline object, so coincidental
 /// punctuation or single-character suffix matches (such as `"Old."` vs. `"New."` in character
