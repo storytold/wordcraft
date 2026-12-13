@@ -63,7 +63,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
                 ui.separator();
                 let kind = if endnote { "endnote" } else { "footnote" };
                 let (custom, align, rtl) = note_separator_state(&app.session.doc, endnote, slot);
-                let visual = align.unwrap_or(if rtl { Align::Right } else { Align::Left });
+                let visual = align.unwrap_or(Align::Left).visual(rtl);
 
                 if Button::new(tl!("Left")).selected(visual == Align::Left).show(ui).clicked() {
                     let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "align": "left", "rtl": false}));
@@ -72,7 +72,8 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
                     let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "align": "center"}));
                 }
                 if Button::new(tl!("Right")).selected(visual == Align::Right).show(ui).clicked() {
-                    let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "align": "right", "rtl": true}));
+                    // Logical `Left` mirrors to visual `Right` when `rtl` is true.
+                    let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "align": "left", "rtl": true}));
                 }
                 if Button::new(tl!("Reset")).enabled(custom).show(ui).clicked() {
                     let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "reset": true}));
@@ -108,7 +109,8 @@ fn handle_separator_keys(app: &mut WordApp, ui: &mut Ui, endnote: bool, slot: No
         i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::ArrowRight) || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowRight)
     });
     if move_right {
-        let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "align": "right", "rtl": true}));
+        // Logical `Left` mirrors to visual `Right` when `rtl` is true.
+        let _ = app.run("references.noteSeparator", json!({"kind": kind, "slot": slot.name(), "align": "left", "rtl": true}));
     }
 }
 
@@ -120,7 +122,7 @@ fn show_separator_preview(app: &WordApp, ui: &mut Ui, endnote: bool, slot: NoteS
 
     let seps = if endnote { &app.session.doc.endnote_separators } else { &app.session.doc.footnote_separators };
     let (_, align, rtl) = note_separator_state(&app.session.doc, endnote, slot);
-    let visual = align.unwrap_or(if rtl { Align::Right } else { Align::Left });
+    let visual = align.unwrap_or(Align::Left).visual(rtl);
 
     ui.vertical(|ui| {
         let avail = ui.available_width().max(120.0);
@@ -229,8 +231,10 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| show(&mut app, ui));
         });
         out.textures_delta.clear();
-        let (custom, _, rtl) = note_separator_state(&app.session.doc, false, NoteSeparatorSlot::Separator);
+        let (custom, align, rtl) = note_separator_state(&app.session.doc, false, NoteSeparatorSlot::Separator);
         assert!(custom && rtl, "Ctrl+Shift+Right moves the footnote separator to the right");
+        assert_eq!(align, Some(Align::Left), "RTL visual Right dispatches logical Left");
+        assert_eq!(align.unwrap_or(Align::Left).visual(rtl), Align::Right);
 
         let mut raw = egui::RawInput::default();
         raw.events.push(egui::Event::Key {
