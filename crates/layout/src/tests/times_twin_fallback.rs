@@ -267,3 +267,26 @@ fn atomic_field_spaces_do_not_raise_the_line() {
         assert!((field_h - text_h).abs() < 0.01, "a field line {field_h} matches the same text {text:?} outside a field {text_h}");
     }
 }
+
+#[test]
+fn arabic_extended_and_presentation_forms_keep_twin_height_and_lam_alef_cluster() {
+    crate::test_fonts();
+    let tinos = fake_tinos();
+    let plain = line_height("Aa", tinos);
+
+    // Arabic Presentation Forms-A (ﷺ U+FDFA, ﷼ U+FDFC) are covered by Times New Roman, so a
+    // metric twin keeps its own line height rather than taking the fallback face's height.
+    for ch in ['\u{FDFA}', '\u{FDFC}'] {
+        let h = line_height(&format!("A{ch}a"), tinos);
+        assert!((h - plain).abs() < 0.01, "expected twin height {plain} for {ch:?}, got {h}");
+    }
+
+    // lam + U+08F0 (Arabic Extended-A open fathatan) + alef stays in a single twin-height segment
+    // so lam and alef shape together without splitting at U+08F0.
+    let lam_alef = para_layout("\u{0644}\u{08F0}\u{0627}", tinos);
+    assert!((lam_alef.lines[0].height - plain).abs() < 0.01, "expected twin height {plain}, got {}", lam_alef.lines[0].height);
+    assert_eq!(
+        lam_alef.clusters[0].style, lam_alef.clusters[1].style,
+        "lam + U+08F0 + alef stays in a single style segment instead of splitting at U+08F0"
+    );
+}

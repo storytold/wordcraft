@@ -169,7 +169,7 @@ impl<'a> Builder<'a> {
             // its first mark the face lacks: matching it again at every later mark would make a
             // long run of marks quadratic.
             let twin_for = |face: Option<FaceRef>, ch: char| {
-                face.is_some_and(|f| is_times_twin(&primary.family) && !f.is_east_asian() && times_new_roman_covers(ch))
+                face.is_some_and(|f| is_times_twin(&primary.family) && !f.is_east_asian() && (!draws_something(ch) || times_new_roman_covers(ch)))
             };
             let mut with_base = false;
             let mut moved = None;
@@ -947,14 +947,16 @@ fn times_new_roman_covers(c: char) -> bool {
             | 0x0591..=0x05C7
             | 0x05D0..=0x05EA
             | 0x05EF..=0x05F4
-            // Arabic & Arabic Supplement
+            // Arabic, Arabic Supplement, & Arabic Extended-A
             | 0x0600..=0x06FF
             | 0x0750..=0x077F
+            | 0x08A0..=0x08FF
             // Phonetic Extensions, Latin Extended Additional, Greek Extended
             | 0x1D00..=0x1DBF
             | 0x1E00..=0x1FFF
-            // General Punctuation (includes U+2011 non-breaking hyphen, U+2012 figure dash)
+            // General Punctuation (includes U+2011 non-breaking hyphen, U+2012 figure dash) & Supplemental Punctuation
             | 0x2000..=0x206F
+            | 0x2E00..=0x2E42
             // Superscripts and Subscripts
             | 0x2070..=0x2071
             | 0x2074..=0x208E
@@ -1020,8 +1022,9 @@ fn times_new_roman_covers(c: char) -> bool {
             // Latin Extended-C, Latin Extended-D, Latin Extended-E
             | 0x2C60..=0x2C7F
             | 0xA720..=0xA7AE
+            | 0xA7B0..=0xA7B7
             | 0xAB30..=0xAB65
-            // Alphabetic Presentation Forms
+            // Alphabetic Presentation Forms & Arabic Presentation Forms-A
             | 0xFB00..=0xFB06
             | 0xFB13..=0xFB17
             | 0xFB1D..=0xFB36
@@ -1029,7 +1032,8 @@ fn times_new_roman_covers(c: char) -> bool {
             | 0xFB3E
             | 0xFB40..=0xFB41
             | 0xFB43..=0xFB44
-            | 0xFB46..=0xFB4F
+            | 0xFB46..=0xFBFF
+            | 0xFC00..=0xFDFF
             // Combining Half Marks, Arabic Presentation Forms-B
             | 0xFE20..=0xFE23
             | 0xFE70..=0xFEFC
