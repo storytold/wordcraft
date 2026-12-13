@@ -4891,3 +4891,26 @@ fn compare_style_equal_pending_numbering_level_records_nothing() {
     assert!(new.para_change.is_none());
     assert!(revisions.is_empty());
 }
+
+#[test]
+fn style_diffs_reports_pending_numbering_level_only_when_it_differs() {
+    let mk = |old: Option<u8>, new: Option<u8>| wordcraft_doc::Style {
+        id: "Pending".into(),
+        name: "Pending".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para_change: wordcraft_doc::props::PropChange::boxed(5, wordcraft_doc::props::ParaProps::default()),
+        pending_numbering_level: new,
+        old_pending_numbering_level: old,
+        ..Default::default()
+    };
+    let item = |st: &wordcraft_doc::Style| {
+        let diffs = crate::cmd::fmt_revisions::style_diffs(st);
+        assert_eq!(diffs.len(), 1, "the para item stays under the para_change revision");
+        assert_eq!(diffs[0].0, 5);
+        assert!(diffs[0].1.iter().any(|d| d["prop"] == "para"), "para item kept even when its diff is empty");
+        diffs[0].1.iter().find(|d| d["prop"] == "pendingNumberingLevel").cloned()
+    };
+    let differing = item(&mk(Some(1), Some(2))).expect("differing levels report an item");
+    assert_eq!(differing["value"], serde_json::json!(2));
+    assert!(item(&mk(Some(2), Some(2))).is_none(), "equal levels omit the item");
+}

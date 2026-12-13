@@ -409,6 +409,10 @@ pub fn style_diffs(st: &Style) -> Vec<(u32, Vec<Value>)> {
     let mut out: Vec<(u32, Vec<Value>)> = Vec::new();
     for (rev, prop, value) in [
         st.para_change.as_ref().map(|ch| (ch.rev, "para", json!(diff(&ch.old.formatting(), &st.para.formatting())))),
+        st.para_change
+            .as_ref()
+            .filter(|_| st.old_pending_numbering_level != effective_pending_level(st))
+            .map(|ch| (ch.rev, "pendingNumberingLevel", json!(effective_pending_level(st)))),
         st.para.num_change.as_ref().map(|nc| (nc.rev, "numbering", json!(nc.original))),
         st.chr_change.as_ref().map(|ch| (ch.rev, "chr", json!(diff(&ch.old.formatting(), &st.chr.formatting())))),
     ]
