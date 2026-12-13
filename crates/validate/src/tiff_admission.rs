@@ -25,24 +25,25 @@ pub(crate) enum Admission<'a> {
     Limited(String),
 }
 
-/// Outcome of bounded TIFF directory-graph admission owning the payload buffer.
+/// Outcome of resuming a paused bounded TIFF directory-graph admission walk.
 pub(crate) enum OwnedAdmission {
-    /// Complete acyclic directory graph within all bounds: owned payload buffer, admitted end offset, and main-chain IFD offsets.
-    Admitted(Vec<u8>, usize, Vec<u64>),
+    /// Complete acyclic directory graph within all bounds (unreachable for a paused walk).
+    Admitted,
     /// A decisive defect (cycle or malformed directory/pointer) was established within the examined subgraph.
     MalformedOrCyclic(Option<String>),
     /// No decisive defect was established within the examined subgraph, and a traversal bound stopped further exploration.
     Limited(String),
 }
 
-/// Outcome of starting a bounded TIFF directory-graph admission walk with an owned payload buffer.
-pub(crate) enum OwnedAdmissionStep {
-    /// Admission completed within its initial pass.
-    Done(OwnedAdmission),
+/// Outcome of starting a bounded TIFF directory-graph admission walk on a borrowed slice.
+/// Only walks that actually pause at a continuation point copy the live payload slice into an
+/// owned `'static` buffer so callers can keep reusing a single scratch buffer across candidates.
+pub(crate) enum AdmissionStep<'a> {
+    /// Admission completed within its initial pass (borrowing the input slice).
+    Done(Admission<'a>),
     /// The walk reached a continuation point (a malformed directory/pointer or per-branch bound)
-    /// while more queued directories remain. Callers assessing a multi-part package can defer
-    /// continuation until neighbouring parts finish their initial assessments so extra walk work
-    /// cannot starve unaffected parts of the package-wide decode budget.
+    /// while more queued directories remain. Owns a compact copy of the live TIFF slice so
+    /// deferring continuation never retains excess capacity from a caller's reusable scratch buffer.
     Paused(Box<PausedWalk<'static>>),
 }
 
@@ -91,23 +92,15 @@ pub(crate) fn payload(bytes: &[u8], mut reserve: impl FnMut(u64) -> Result<(), C
     Ok(state.finish_phase2())
 }
 
-/// Begin bounded TIFF directory-graph admission with an owned buffer, pausing at the first
-/// continuation point if other queued branches remain so multi-part callers can finish initial
-/// assessments of neighbouring parts and drop non-paused payloads immediately.
-pub(crate) fn start_owned(bytes: Vec<u8>, reserve: &mut impl FnMut(u64) -> Result<(), CodecError>) -> Result<OwnedAdmissionStep, CodecError> {
-    observation_contract! {
-        rules: "-";
-        collections: "type.Vec*1";
-        scope: "the TIFF directory graph within the part byte and metadata limits, taking ownership of the payload buffer";
-        loss: "header failure, malformed directory or metadata budget";
-        fallback: "leave the image unassessed";
-        package_loss: "independent";
-    }
-    let mut state = init_walk_cow(Cow::Owned(bytes), ParseOptions::default())?;
+/// Begin bounded TIFF directory-graph admission on a borrowed slice, pausing at the first
+/// continuation point if other queued branches remain. Only when the walk actually pauses is the
+/// live slice copied into a compact owned buffer, leaving the caller's scratch buffer reusable.
+pub(crate) fn start<'a>(bytes: &'a [u8], reserve: &mut impl FnMut(u64) -> Result<(), CodecError>) -> Result<AdmissionStep<'a>, CodecError> {
+    let mut state = init_walk(bytes, ParseOptions::default())?;
     if state.run_phase1(reserve, true)? {
-        Ok(OwnedAdmissionStep::Paused(Box::new(state)))
+        Ok(AdmissionStep::Paused(Box::new(state.into_owned())))
     } else {
-        Ok(OwnedAdmissionStep::Done(state.finish_phase2_owned()))
+        Ok(AdmissionStep::Done(state.finish_phase2()))
     }
 }
 
@@ -167,6 +160,41 @@ impl PausedWalk<'static> {
 }
 
 impl<'a> PausedWalk<'a> {
+    /// Detach a paused walk from its borrowed slice by copying only the live bytes.
+    fn into_owned(self) -> PausedWalk<'static> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.chain_next*1,field.children_of*1,field.entries*1,field.examined_dirs*1,field.failed_dirs*1,field.nearest*1,field.parsed*1,field.pending_chain_members*1,field.queue*1,field.value_spans*1,field.visited*1";
+            scope: "detach a paused TIFF directory walk from a borrowed scratch slice by copying only its live bytes";
+            loss: "none";
+            fallback: "none";
+            package_loss: "independent";
+        }
+        PausedWalk {
+            walk: DirectoryWalk {
+                bytes: Cow::Owned(self.walk.bytes.into_owned()),
+                order: self.walk.order,
+                big: self.walk.big,
+                limits: self.walk.limits,
+                parsed: self.walk.parsed,
+                examined_dirs: self.walk.examined_dirs,
+                failed_dirs: self.walk.failed_dirs,
+                value_spans: self.walk.value_spans,
+                entries: self.walk.entries,
+                end: self.walk.end,
+            },
+            root_offset: self.root_offset,
+            queue: self.queue,
+            visited: self.visited,
+            nearest: self.nearest,
+            children_of: self.children_of,
+            pending_chain_members: self.pending_chain_members,
+            chain_next: self.chain_next,
+            malformed: self.malformed,
+            bound_hit: self.bound_hit,
+        }
+    }
+
     /// Whether this paused walk has already established a malformed defect before pausing.
     pub(crate) fn has_established_defect(&self) -> bool {
         self.malformed
@@ -368,7 +396,7 @@ impl<'a> PausedWalk<'a> {
 
     fn finish_phase2_owned(self) -> OwnedAdmission {
         match self.finish_phase2_result() {
-            Ok((end, main_chain)) => OwnedAdmission::Admitted(self.walk.bytes.into_owned(), end, main_chain),
+            Ok(_) => OwnedAdmission::Admitted,
             Err(Ok(bound)) => OwnedAdmission::MalformedOrCyclic(bound),
             Err(Err(reason)) => OwnedAdmission::Limited(reason),
         }
@@ -973,5 +1001,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// M3 regression: pausing a small TIFF read into a large reusable scratch buffer must copy
+    /// only the live TIFF slice into the `PausedWalk` and leave the scratch buffer intact for reuse.
+    #[test]
+    fn paused_walk_copies_only_live_slice_without_retaining_scratch_capacity() {
+        let mut scratch = Vec::with_capacity(4 * 1024 * 1024);
+        scratch.resize(4 * 1024 * 1024, b'?');
+        let orig_cap = scratch.capacity();
+        scratch.clear();
+
+        // 74-byte classic LE TIFF with D0 -> SubIFD=[D1 (truncated/malformed), D2 (valid)].
+        let d0_off = 8u32;
+        let d1_off = d0_off + 2 + 2 * 12 + 4;
+        let d2_off = d1_off + 10;
+        let sub_arr_off = d2_off + 2 + 12 + 4;
+        scratch.extend_from_slice(b"II*\0\x08\0\0\0");
+        scratch.extend(2u16.to_le_bytes());
+        scratch.extend(330u16.to_le_bytes());
+        scratch.extend(4u16.to_le_bytes());
+        scratch.extend(2u32.to_le_bytes());
+        scratch.extend(sub_arr_off.to_le_bytes());
+        scratch.extend(40001u16.to_le_bytes());
+        scratch.extend(4u16.to_le_bytes());
+        scratch.extend(1u32.to_le_bytes());
+        scratch.extend(0u32.to_le_bytes());
+        scratch.extend(0u32.to_le_bytes());
+        scratch.extend(5u16.to_le_bytes());
+        scratch.extend([0u8; 8]);
+        scratch.extend(1u16.to_le_bytes());
+        scratch.extend(40002u16.to_le_bytes());
+        scratch.extend(4u16.to_le_bytes());
+        scratch.extend(1u32.to_le_bytes());
+        scratch.extend(0u32.to_le_bytes());
+        scratch.extend(0u32.to_le_bytes());
+        scratch.extend(d1_off.to_le_bytes());
+        scratch.extend(d2_off.to_le_bytes());
+        assert_eq!(scratch.len(), 74);
+
+        let mut reserve = |_: u64| Ok(());
+        let step = start(&scratch, &mut reserve).unwrap();
+        let AdmissionStep::Paused(paused) = step else {
+            panic!("expected paused TIFF walk");
+        };
+        assert_eq!(scratch.capacity(), orig_cap, "scratch buffer must remain reusable");
+        let Cow::Owned(ref owned) = paused.walk.bytes else {
+            panic!("paused walk must own its compact slice");
+        };
+        assert_eq!(owned.len(), 74);
+        assert!(owned.capacity() <= 256, "paused walk retained oversized capacity: {}", owned.capacity());
+        assert!(matches!(paused.resume(&mut reserve).unwrap(), OwnedAdmission::MalformedOrCyclic(None)));
     }
 }
