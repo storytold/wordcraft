@@ -254,6 +254,8 @@ fn job_of(settings: &Settings, collate: bool, options: Vec<(String, String)>) ->
         title: "WordCraft document".into(),
         options,
         driver_settings: None,
+        // The route the job took before the field existed (Windows only; CUPS ignores it).
+        windows_route: craft::print::WindowsRoute::default(),
     }
 }
 

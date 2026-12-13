@@ -26,6 +26,7 @@ use wordcraft_layout::{DocLayout, LineEnd, ParaLayout, Placed};
 
 use craft::pages::ui::PlacedPage;
 use craft::pages::ui::access::{AccessBuilder, AccessDescriber, AccessNode, AccessPosition, BlockRole, MAX_RUN};
+use craft::ui::runtime::access::RunDirection;
 
 /// Where floating pictures sit on a page, by (paragraph path, byte offset of the anchor character).
 type Pictures = HashMap<(Vec<u32>, usize), Rect>;
@@ -301,6 +302,12 @@ impl<'a, 'o> Walk<'a, 'o> {
             flush(&mut cur, &mut pieces, &mut runs, first_run);
 
             let horizontal = at.turn == TextDirection::Horizontal && !(line.rtl || !line.vis.is_empty());
+            // The run's reading direction: turned text reads down or up, the rest follows the line's own.
+            let direction = match at.turn {
+                TextDirection::Down => RunDirection::TopToBottom,
+                TextDirection::Up => RunDirection::BottomToTop,
+                _ => RunDirection::horizontal(line.rtl),
+            };
             let line_rect = at.rect(wordcraft_geom::Rect::new(line.left, top, 0.0, line.height));
             let mut nodes: Vec<(AccessNode, usize)> = Vec::new();
             for piece in pieces {
@@ -335,7 +342,7 @@ impl<'a, 'o> Walk<'a, 'o> {
                         } else {
                             Vec::new()
                         };
-                        let Some(node) = self.out.line(parent, &seg.text, &chars, line_rect) else { return false };
+                        let Some(node) = self.out.line(parent, &seg.text, &chars, line_rect, direction) else { return false };
                         nodes.push((node, seg.chars.len()));
                     }
                 }

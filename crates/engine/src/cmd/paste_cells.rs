@@ -10,13 +10,14 @@
 //! With a cell selection, Paste overwrites from its top-left, including when the copy is wider
 //! than the selection.
 //!
-//! Pasted cells take the destination's cell formatting (Word's default keeps the source's; not
-//! done yet). What this does not cover falls back to the old behaviour, a nested table (see
+//! Default Paste keeps the source's cell formatting (#10266). Merge Formatting keeps the
+//! destination's cell formatting. Both keep the destination's widths and table and row
+//! formatting. What this does not cover falls back to the old behaviour, a nested table (see
 //! [`paste_cells`]).
 
 use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::para::Wrap;
-use wordcraft_doc::props::VMerge;
+use wordcraft_doc::props::{CellProps, VMerge};
 use wordcraft_doc::table::{MAX_COLS, MAX_ROWS};
 use wordcraft_doc::{Block, Cell, InlineObject, Path, Pos, Row, StoryRef, Table};
 
@@ -153,7 +154,7 @@ pub(super) fn paste_over_selection(s: &mut Session, frag: &Fragment) -> Result<b
     let table = range.table.clone();
     let Some(dest) = s.doc.table(story, &table) else { return Ok(false) };
     let Some(edit) = plan(dest, src, src_cols, row, col, false) else { return Ok(false) };
-    apply_plan(s, frag, story, &table, row, col, edit)?;
+    apply_plan(s, frag, story, &table, (row, col), edit, CellFormatting::Source)?;
     s.column = None;
     s.goal_x = None;
     s.pending = None;
@@ -173,6 +174,15 @@ pub(super) fn paste_over_selection(s: &mut Session, frag: &Fragment) -> Result<b
 /// - the destination has one column and the copy more (a layout wrapper), or the paste would pass
 ///   the limits on a table's rows or columns.
 pub fn paste_cells(s: &mut Session, frag: &Fragment) -> Result<bool, CmdError> {
+    paste_cells_with_formatting(s, frag, CellFormatting::Source)
+}
+
+/// A copied table pasted with Merge Formatting uses the same placement as default Paste.
+pub(super) fn paste_cells_merging_formatting(s: &mut Session, frag: &Fragment) -> Result<bool, CmdError> {
+    paste_cells_with_formatting(s, frag, CellFormatting::Destination)
+}
+
+fn paste_cells_with_formatting(s: &mut Session, frag: &Fragment, formatting: CellFormatting) -> Result<bool, CmdError> {
     if s.doc.settings.track_changes || !s.sel.is_collapsed() || s.cell_range().is_some() {
         return Ok(false);
     }
@@ -203,18 +213,26 @@ pub fn paste_cells(s: &mut Session, frag: &Fragment) -> Result<bool, CmdError> {
     let story = at.story;
     let Some(dest) = s.doc.table(story, &tp) else { return Ok(false) };
     let Some(edit) = plan(dest, src, src_cols, row0, col0, true) else { return Ok(false) };
-    apply_plan(s, frag, story, &tp, row0, col0, edit)?;
+    apply_plan(s, frag, story, &tp, (row0, col0), edit, formatting)?;
     Ok(true)
 }
 
-fn apply_plan(s: &mut Session, frag: &Fragment, story: StoryRef, tp: &Path, row0: usize, col0: usize, plan: Plan) -> Result<(), CmdError> {
+fn apply_plan(
+    s: &mut Session,
+    frag: &Fragment,
+    story: StoryRef,
+    tp: &Path,
+    (row0, col0): (usize, usize),
+    plan: Plan,
+    formatting: CellFormatting,
+) -> Result<(), CmdError> {
     // The clipboard may outlive its source document. Resolve media keys before moving the cells.
     let blocks = s.doc.adopt_fragment(frag);
     let src = lone_table(&blocks).ok_or_else(|| CmdError::Failed("the copied table is missing".into()))?;
     let t = s.doc.table_mut(story, tp)?;
     let first = match plan {
-        Plan::InsertRows => insert_source_rows(t, src, row0),
-        Plan::Overwrite => overwrite_cells(t, src, row0, col0),
+        Plan::InsertRows => insert_source_rows(t, src, row0, formatting),
+        Plan::Overwrite => overwrite_cells(t, src, row0, col0, formatting),
     };
     super::table::touch_cells(s, tp)?;
     let mut path = tp.0.clone();
@@ -223,9 +241,33 @@ fn apply_plan(s: &mut Session, frag: &Fragment, story: StoryRef, tp: &Path, row0
     Ok(())
 }
 
-/// Insert the rows of `src` above row `at` of `t` (same column count), formatted as that row.
+#[derive(Clone, Copy)]
+enum CellFormatting {
+    Source,
+    Destination,
+}
+
+impl CellFormatting {
+    /// The width, merge and tracked-change records stay the destination cell's own.
+    fn apply(self, dest: &mut CellProps, src: &CellProps) {
+        if matches!(self, Self::Source) {
+            dest.shading = src.shading;
+            dest.borders = src.borders;
+            dest.valign = src.valign;
+            dest.margins = src.margins;
+            dest.partial_margins = src.partial_margins;
+            dest.text_direction = src.text_direction;
+            dest.text_direction_set = src.text_direction_set;
+            dest.no_wrap = src.no_wrap;
+            dest.hide_mark = src.hide_mark;
+        }
+    }
+}
+
+/// Insert the rows of `src` above row `at` of `t` (same column count), with that row's row
+/// formatting and cell properties as the template.
 /// Returns the (row, cell) of the first pasted cell.
-fn insert_source_rows(t: &mut Table, src: &Table, at: usize) -> (usize, usize) {
+fn insert_source_rows(t: &mut Table, src: &Table, at: usize, formatting: CellFormatting) -> (usize, usize) {
     let Some(template) = t.rows.get(at) else { return (at, 0) };
     let new_rows: Vec<Row> = src
         .rows
@@ -240,6 +282,7 @@ fn insert_source_rows(t: &mut Table, src: &Table, at: usize) -> (usize, usize) {
                 .map(|(dc, sc)| {
                     let mut c = Cell::empty();
                     c.props = dc.props.clone();
+                    formatting.apply(&mut c.props, &sc.props);
                     c.blocks = sc.blocks.clone();
                     c
                 })
@@ -253,7 +296,7 @@ fn insert_source_rows(t: &mut Table, src: &Table, at: usize) -> (usize, usize) {
 
 /// Lay the cells of `src` over those of `t` from (`row0`, column `col0`), adding the rows and
 /// columns they need. Returns the (row, cell) of the first pasted cell.
-fn overwrite_cells(t: &mut Table, src: &Table, row0: usize, col0: usize) -> (usize, usize) {
+fn overwrite_cells(t: &mut Table, src: &Table, row0: usize, col0: usize, formatting: CellFormatting) -> (usize, usize) {
     let src_cols = src.rows.first().map_or(0, |r| r.cells.len());
     while t.grid.len() < col0.saturating_add(src_cols) && t.grid.len() < MAX_COLS {
         t.insert_col(t.grid.len());
@@ -267,6 +310,7 @@ fn overwrite_cells(t: &mut Table, src: &Table, row0: usize, col0: usize) -> (usi
         for (j, sc) in sr.cells.iter().enumerate() {
             if let Some(dc) = row.cells.get_mut(col0 + j) {
                 dc.blocks = sc.blocks.clone();
+                formatting.apply(&mut dc.props, &sc.props);
             }
         }
     }
