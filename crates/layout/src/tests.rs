@@ -15,6 +15,7 @@ mod complex;
 mod float_top;
 mod grid;
 mod header_legacy_float;
+mod inline_table_wrap;
 mod joined;
 mod keep_next_section;
 mod ligature;

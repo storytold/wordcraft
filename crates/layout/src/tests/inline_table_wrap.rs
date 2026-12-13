@@ -1,0 +1,244 @@
+//! Synthetic cover-page geometry for #10727. The pictures are layout markers with no image asset.
+use super::lay;
+use crate::{Arc, Block, DocLayout, Document, Path, Placed, Rect, StoryRef};
+use wordcraft_doc::para::{Anchor, Float, InlineObject, LINE_BREAK, ShapeKind, Wrap, WrapText};
+use wordcraft_doc::props::{HeightRule, LineSpacing};
+use wordcraft_doc::wrap::WrapPolygon;
+use wordcraft_doc::{Paragraph, PartKind, Table, para_block};
+
+const GAP: f32 = 6.0;
+const EPS: f32 = 0.01;
+
+fn text(value: &str) -> Paragraph {
+    let mut p = Paragraph::with_text(value, Default::default());
+    p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+    p.props.space_before = Some(0.0);
+    p.props.space_after = Some(0.0);
+    p
+}
+
+fn cover(wrap: Wrap, side: WrapText, textbox: bool) -> Document {
+    let mut d = Document::new();
+    d.last_section.page_w = 612.0;
+    d.last_section.page_h = 792.0;
+    d.last_section.margin_left = 36.0;
+    d.last_section.margin_right = 36.0;
+    d.last_section.margin_top = 36.0;
+    d.last_section.margin_bottom = 113.4;
+    let mut float = Float { h_rel: Anchor::Margin, v_rel: Anchor::Margin, wrap, wrap_text: side, dist: GAP, ..Default::default() };
+    if wrap == Wrap::Tight {
+        // The upper third's half-width outline gives back space the rectangular frame occupies.
+        let points = [(0.0, 0.0), (0.5, 0.0), (0.5, 0.33), (1.0, 0.33), (1.0, 1.0), (0.0, 1.0)];
+        float.wrap_polygon = WrapPolygon::from_unit(true, &points).map(Arc::new);
+    }
+    let object = if textbox {
+        let story = d.add_part(PartKind::TextBox, vec![para_block(text("Inside the cover text box"))]);
+        InlineObject::Shape {
+            kind: ShapeKind::TextBox,
+            w: 204.0,
+            h: 640.0,
+            fill: None,
+            stroke: None,
+            stroke_width: 0.0,
+            float,
+            story: Some(story),
+            effects: Default::default(),
+            freeform: None,
+            extra: Default::default(),
+        }
+    } else {
+        InlineObject::Image {
+            media: "synthetic-cover-marker".into(),
+            w: 204.0,
+            h: 640.0,
+            alt: "Cover picture".into(),
+            float,
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        }
+    };
+    let mut headline = text("Cover");
+    headline.insert_object(0, object, &Default::default()).unwrap();
+    d.body = vec![para_block(headline), para_block(text("Following paragraph"))];
+    d
+}
+
+fn table(d: &mut Document, width: f32, rows: usize) -> &mut Table {
+    let mut table = Table::new(rows, 1, width);
+    table.props.style = None;
+    table.props.width = Some(width);
+    table.props.fixed = true;
+    for row in &mut table.rows {
+        row.cells[0].blocks = vec![para_block(text("Cell"))];
+    }
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(table)).unwrap();
+    let Block::Table(table) = Arc::make_mut(&mut d.body[1]) else { unreachable!() };
+    table
+}
+
+fn drawing(l: &DocLayout) -> Rect {
+    l.pages[0]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Placed::Image { rect, .. } | Placed::Object { rect, text_box: Some(_), .. } => Some(*rect),
+            _ => None,
+        })
+        .expect("cover drawing")
+}
+
+fn paragraph(l: &DocLayout, block: u32) -> (usize, f32, f32) {
+    l.pages
+        .iter()
+        .enumerate()
+        .find_map(|(page, layout)| {
+            layout.items.iter().find_map(|item| match item {
+                Placed::Lines { story: StoryRef::Body, path, para, x, y, l0, .. } if path.0 == [block] => {
+                    Some((page, x + para.lines[*l0].left, *y))
+                }
+                _ => None,
+            })
+        })
+        .expect("body paragraph")
+}
+
+fn cells(l: &DocLayout, page: usize) -> Vec<(usize, Rect)> {
+    l.pages[page]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Placed::Cell { story: StoryRef::Body, table, row, rect, .. } if table.0 == [1] => Some((*row, *rect)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn inline_table_and_following_paragraph_use_the_space_beside_a_square_body_drawing() {
+    for textbox in [false, true] {
+        let mut doc = cover(Wrap::Square, WrapText::BothSides, textbox);
+        let control = lay(&doc);
+        let (page, control_x, control_y) = paragraph(&control, 1);
+        assert_eq!(page, 0);
+        assert!(control_x >= drawing(&control).right() + GAP - EPS);
+
+        table(&mut doc, 150.0, 1);
+        let l = lay(&doc);
+        assert_eq!(l.pages.len(), 1, "textbox={textbox}");
+        let picture = drawing(&l);
+        let cell = cells(&l, 0)[0].1;
+        assert!(cell.x >= picture.right() + GAP - EPS && cell.right() <= l.pages[0].body.right() + EPS);
+        assert!(cell.y < picture.bottom());
+        let (page, x, y) = paragraph(&l, 2);
+        assert_eq!(page, 0);
+        assert!((x - control_x).abs() < EPS && y > control_y && y >= cell.bottom() - EPS && y < picture.bottom());
+    }
+}
+
+#[test]
+fn inline_table_goes_below_a_drawing_if_its_side_is_too_narrow_or_forbidden() {
+    for (wrap, side, width) in [
+        (Wrap::Square, WrapText::BothSides, 360.0),
+        (Wrap::Square, WrapText::Left, 150.0),
+        (Wrap::TopAndBottom, WrapText::BothSides, 150.0),
+    ] {
+        let mut doc = cover(wrap, side, false);
+        // Leave room below the picture here so the test distinguishes the clearance decision
+        // from pagination. A full-height blocked picture is covered by the DOCX replay.
+        let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { unreachable!() };
+        let InlineObject::Image { h, .. } = &mut p.objects[0] else { unreachable!() };
+        *h = 250.0;
+        table(&mut doc, width, 1);
+        let l = lay(&doc);
+        assert_eq!(l.pages.len(), 1);
+        let cell = cells(&l, 0)[0].1;
+        assert!(cell.y >= drawing(&l).bottom() - EPS, "wrap={wrap:?}, side={side:?}, width={width}");
+        assert!(paragraph(&l, 2).2 >= cell.bottom() - EPS);
+    }
+}
+
+#[test]
+fn inline_table_uses_the_tight_contour_for_its_whole_row_height() {
+    let mut doc = cover(Wrap::Tight, WrapText::BothSides, false);
+    table(&mut doc, 400.0, 1);
+    let l = lay(&doc);
+    assert_eq!(l.pages.len(), 1);
+    let picture = drawing(&l);
+    let cell = cells(&l, 0)[0].1;
+    assert!(cell.x >= picture.x + picture.w / 2.0 + GAP - EPS && cell.x < picture.right());
+    assert!(cell.bottom() < picture.y + picture.h / 3.0 && cell.right() <= l.pages[0].body.right() + EPS);
+}
+
+#[test]
+fn inline_table_repositions_repeated_headers_and_kept_rows_together_on_the_next_page() {
+    let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
+    let table = table(&mut doc, 150.0, 18);
+    table.rows[0].props.header = true;
+    for row in &mut table.rows {
+        row.props.height = Some(55.0);
+        row.props.height_rule = HeightRule::Exact;
+    }
+    let Block::Para(p) = Arc::make_mut(&mut table.rows[10].cells[0].blocks[0]) else { unreachable!() };
+    p.props.keep_next = Some(true);
+    let l = lay(&doc);
+    assert_eq!(l.pages.len(), 2);
+    let first = cells(&l, 0);
+    let second = cells(&l, 1);
+    let x1 = first[0].1.x;
+    let x2 = second[0].1.x;
+    assert!(x1 >= drawing(&l).right() + GAP - EPS && x2 < drawing(&l).right());
+    assert_eq!(second[0].0, 0, "the first row repeats");
+    assert_eq!(first.last().unwrap().0, 9);
+    assert_eq!((second[1].0, second[2].0), (10, 11), "row 10 stays with row 11");
+    assert!(first.iter().all(|(_, cell)| (cell.x - x1).abs() < EPS));
+    assert!(second.iter().all(|(_, cell)| (cell.x - x2).abs() < EPS));
+    let (page, _, y) = paragraph(&l, 2);
+    assert_eq!(page, 1);
+    assert!(y >= second.last().unwrap().1.bottom() - EPS);
+}
+
+#[test]
+fn inline_table_repositions_the_rest_of_a_split_row_on_the_next_page() {
+    let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
+    let content = std::iter::repeat_n("Cell line", 56).collect::<Vec<_>>().join(&LINE_BREAK.to_string());
+    table(&mut doc, 150.0, 1).rows[0].cells[0].blocks = vec![para_block(text(&content))];
+    let l = lay(&doc);
+    assert_eq!(l.pages.len(), 2);
+    let (row, first) = cells(&l, 0)[0];
+    let (continuation, second) = cells(&l, 1)[0];
+    assert_eq!((row, continuation), (0, 0));
+    assert!(first.x >= drawing(&l).right() + GAP - EPS);
+    assert!(second.x < drawing(&l).right());
+    let (page, _, y) = paragraph(&l, 2);
+    assert_eq!(page, 1);
+    assert!(y >= second.bottom() - EPS);
+}
+
+#[test]
+fn inline_table_uses_each_columns_own_position_on_the_same_page() {
+    let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
+    doc.last_section.columns.count = 2;
+    let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { unreachable!() };
+    let InlineObject::Image { w, .. } = &mut p.objects[0] else { unreachable!() };
+    *w = 72.0;
+    let table = table(&mut doc, 150.0, 18);
+    for row in &mut table.rows {
+        row.props.height = Some(55.0);
+        row.props.height_rule = HeightRule::Exact;
+    }
+    let l = lay(&doc);
+    assert_eq!(l.pages.len(), 1);
+    let page = &l.pages[0];
+    let cells = cells(&l, 0);
+    let left = cells[0].1;
+    let right = cells.last().unwrap().1;
+    let column_boundary = page.body.x + page.body.w / 2.0;
+    assert_eq!(cells.len(), 18);
+    assert!(left.x >= drawing(&l).right() + GAP - EPS && left.right() < column_boundary);
+    assert!(right.x > column_boundary && right.right() <= page.body.right() + EPS);
+    assert!(right.y < left.y);
+    let (page, x, y) = paragraph(&l, 2);
+    assert_eq!(page, 0);
+    assert!(x > column_boundary && y >= right.bottom() - EPS);
+}

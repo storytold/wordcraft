@@ -1,10 +1,11 @@
 use super::boxes::{BoxInput, clear_of_float_tables, layout_box};
 use super::ctx::{Ctx, with_pct_base};
-use super::floats::{AreaKind, WrapArea, align_in, body_wraps};
+use super::floats::{AreaKind, WrapArea, align_in, body_wraps, rel_exclusions};
 use super::flow::again;
 use super::headers::{begins_section, header_items_cap, header_table_areas, placed_cost};
 use super::notes::table_notes;
 use super::page::{PageBuilder, PageFrame, page_frame};
+use super::para::block_spans;
 use super::placed::Placed;
 use super::{Anchor, Arc, HeightRule, Path, Rect, StoryRef, TableFloat, ViewMode, WrapText, table};
 
@@ -243,8 +244,19 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     if let Some(s) = t.props.space_before.filter(|s| s.is_finite() && *s > 0.0 && !pb.at_top()) {
         pb.y += s.min(MAX_TABLE_SPACE);
     }
-    // A table in the text flow starts below the floating objects in its way.
-    below_floats(ctx, pb, pb.col_x() + tl.x, pb.col_x() + tl.x + tl.width);
+    let inline = t.props.float.is_none() && !pb.web;
+    let mut remaining: f64 = tl.rows.iter().map(|r| f64::from(r.height)).sum();
+    let bound = |remaining: f64| remaining as f32 + tl.rows.last().map_or(0.0, |r| r.edge);
+    let mut x = if inline {
+        inline_fragment_x(ctx, pb, &tl, bound(remaining), tl.rows.first().map_or(0.0, |r| r.height + r.edge))
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        let x = pb.col_x() + tl.x;
+        below_floats(ctx, pb, x, x + tl.width);
+        x
+    });
     let header_rows: Vec<usize> = (0..t.rows.len()).take_while(|r| t.rows.get(*r).is_some_and(|row| row.props.header)).collect();
     // What one more repeat of the header rows costs (see `MAX_HEADER_ITEMS`; the items repeated
     // so far are counted in the whole layout).
@@ -267,6 +279,29 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         }
     }
     let repeated_height: f32 = header_rows.iter().filter_map(|i| tl.rows.get(*i)).map(|r| r.height).sum();
+    let advance_fragment = |ctx: &mut Ctx, pb: &mut PageBuilder, (ri, row): (usize, &table::RowLayout), remaining: f32, headers: f32| {
+        // A drawing can leave too little room even after a column advance. Allow the remaining
+        // columns and a new page before leaving the oversized-row behavior to the row placer.
+        let mut advances_left = pb.cols.len().max(1);
+        loop {
+            pb.advance(block, body_top);
+            let top = pb.y;
+            let x = if inline {
+                inline_fragment_x(ctx, pb, &tl, remaining + headers, headers + row.height + row.edge)
+            } else {
+                None
+            }
+            .unwrap_or_else(|| pb.col_x() + tl.x);
+            let room = pb.bottom - pb.y - headers;
+            if advances_left == 0
+                || pb.y <= top
+                || t.rows.get(ri).is_some_and(|r| row_can_start(ctx.doc, r, row, room, pb.bottom - top - headers))
+            {
+                return x;
+            }
+            advances_left -= 1;
+        }
+    };
     // The page of the last body row placed, and the closing borders of its merges that run on
     // (drawn if the next row starts a new page).
     let last_page = std::cell::Cell::new((0u32, usize::MAX));
@@ -275,8 +310,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let pending_end: std::cell::RefCell<Vec<Placed>> = std::cell::RefCell::new(Vec::new());
     let pending_spans: std::cell::RefCell<Vec<(f32, f32)>> = std::cell::RefCell::new(Vec::new());
     let in_spans = |spans: &[(f32, f32)], rect: &Rect| spans.iter().any(|&(sx, sw)| (rect.x - sx).abs() < 0.01 && (rect.w - sw).abs() < 0.01);
-    let place = |pb: &mut PageBuilder, row: &table::RowLayout, body: bool| {
-        let (x, y) = (pb.col_x() + tl.x, pb.y);
+    let place = |pb: &mut PageBuilder, row: &table::RowLayout, x: f32, body: bool| {
+        let y = pb.y;
         let limit = pb.bottom.max(y + row.height);
         // A merged cell runs over the pages of its rows: on each its area is the rows there.
         let starts_page = body && last_page.get() != (pb.number, pb.col);
@@ -362,7 +397,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         let room = pb.bottom - pb.y - tl.rows.iter().take(first).map(|r| r.height).sum::<f32>();
         let splittable = !t.rows.get(first).is_some_and(|r| r.props.cant_split);
         if row.height + row.edge > room + 0.01 && (short_of_min(first, room) || !(splittable && split_keeping_nested(ctx.doc, row, room).is_some())) {
-            pb.advance(block, body_top);
+            x = advance_fragment(ctx, pb, (first, row), bound(remaining) - repeated_height, repeated_height);
         }
     }
     // For the move-on rule, the table's own header rows at the top of a page leave it empty.
@@ -435,7 +470,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             };
             match split {
                 Some((a, b)) => {
-                    place(pb, &a, true);
+                    place(pb, &a, x, true);
                     table_notes(ctx, pb, &a.items);
                     rest = Some(b);
                 }
@@ -445,19 +480,24 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 None => {}
             }
             close_merges(pb);
-            pb.advance(block, body_top);
-            // Repeat header rows, up to the layout's cap.
-            if ri >= header_rows.len() && ctx.header_repeats.saturating_add(header_cost) <= header_cap {
+            // Size and position the next fragment with its repeated headers, before drawing them.
+            let repeat = ri >= header_rows.len() && ctx.header_repeats.saturating_add(header_cost) <= header_cap;
+            let headers = if repeat { repeated_height } else { 0.0 };
+            let next = rest.as_ref().unwrap_or(row);
+            let height = bound(remaining - f64::from(row.height) + f64::from(next.height));
+            x = advance_fragment(ctx, pb, (ri, next), height, headers);
+            if repeat {
                 ctx.header_repeats = ctx.header_repeats.saturating_add(header_cost);
                 for h in header_rows.iter().filter_map(|hr| tl.rows.get(*hr)) {
-                    place(pb, h, false);
+                    place(pb, h, x, false);
                 }
             }
             fresh = true;
         }
         let last = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
-        place(pb, last, true);
+        place(pb, last, x, true);
         table_notes(ctx, pb, &last.items);
+        remaining -= f64::from(row.height);
     }
     // Its own space below (ODT).
     if let Some(s) = t.props.space_after.filter(|s| s.is_finite() && *s > 0.0) {
@@ -581,8 +621,73 @@ fn float_table_x(pb: &PageBuilder, w: f32, f: &TableFloat, legacy: f32, mirror: 
     if f.h_align.is_none() { x - legacy } else { x }
 }
 
-/// Move `pb.y` below the floating objects in the way of something spanning `x0..x1` that
-/// starts there (a table in the text flow doesn't wrap around them).
+/// Find one x for a body inline table's fragment next to a drawing, using the column's
+/// actual exclusions and the resolved table width. Fit the band that this fragment could fill
+/// so rows, continued merges, and repeated headers all use the same position.
+fn inline_fragment_x(ctx: &mut Ctx, pb: &mut PageBuilder, table: &table::TableLayout, remaining: f32, first: f32) -> Option<f32> {
+    let left = pb.col_x();
+    let right = left + pb.col_w();
+    let preferred = left + table.x;
+    // The ordinary position can have a legacy outdent or extend past the column. A new position
+    // selected to fit beside the drawing must fit inside the column itself.
+    let bounds = (left.min(preferred), right.max(preferred + table.width));
+    let bottom = pb.bottom;
+    let height_at = |y: f32| remaining.min((bottom - y).max(first)).max(0.01);
+    let hits = |r: &Rect, x0: f32, x1: f32, y: f32, height: f32| r.right() > x0 && r.x < x1 && r.bottom() > y && r.y < y + height;
+    let drawing = |kind: AreaKind| matches!(kind, AreaKind::Object | AreaKind::Tight);
+    if !pb.excl.iter().any(|(r, _, _, _, kind)| drawing(*kind) && hits(r, bounds.0, bounds.1, pb.y, height_at(pb.y))) {
+        return None;
+    }
+
+    let all = body_wraps(ctx, pb);
+    // Header and footer areas from body_wraps and floating tables retain their clearance rules.
+    // Only a drawing in the builder's body exclusions can trigger side placement.
+    let (other, body) = all.split_at(all.len() - pb.excl.len());
+    let fixed = other.iter().chain(body.iter().filter(|(_, _, _, _, kind)| !drawing(*kind)));
+    let mut y = pb.y;
+    for _ in 0..64 {
+        let height = height_at(y);
+        let fixed_blocks = |x: f32| {
+            fixed.clone().any(|(r, top_bottom, ..)| {
+                let (x0, x1) = if *top_bottom { bounds } else { (x, x + table.width) };
+                hits(r, x0, x1, y, height)
+            })
+        };
+        if fixed_blocks(preferred) {
+            return None;
+        }
+        let exclusions = rel_exclusions(body, 0.0, y, 0.0);
+        if let Ok(spans) = block_spans(&exclusions, height, bounds) {
+            if spans.iter().any(|&(a, b)| a <= preferred && preferred + table.width <= b) {
+                pb.y = y;
+                return Some(preferred);
+            }
+            let best = spans
+                .into_iter()
+                .filter_map(|(a, b)| {
+                    let lo = a.max(left);
+                    let hi = b.min(right) - table.width;
+                    (lo <= hi).then(|| preferred.clamp(lo, hi))
+                })
+                .filter(|&x| !fixed_blocks(x))
+                .min_by(|a, b| (a - preferred).abs().total_cmp(&(b - preferred).abs()));
+            if let Some(x) = best {
+                pb.y = y;
+                return Some(x);
+            }
+        }
+        // No permitted span fits this width. Try again below the first drawing that ends.
+        let next = body
+            .iter()
+            .filter(|(r, _, _, _, kind)| drawing(*kind) && hits(r, bounds.0, bounds.1, y, height))
+            .map(|(r, ..)| r.bottom())
+            .reduce(f32::min)?;
+        y = next;
+    }
+    None
+}
+
+/// Move `pb.y` below floating objects in the way of the table's ordinary `x0..x1` position.
 fn below_floats(ctx: &mut Ctx, pb: &mut PageBuilder, x0: f32, x1: f32) {
     pb.y = below(&body_wraps(ctx, pb), pb.y, x0, x1);
 }
