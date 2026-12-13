@@ -2027,10 +2027,13 @@ impl<'a> SideProps<'a> {
         self.raw_props_at(t, 0)
     }
 
-    /// The raw props of the run holding the byte `rel` bytes into the token.
+    /// The raw props of the run holding the byte `rel` bytes into the token. When the token's
+    /// text is not the source text at its range (an object's flattened text), `rel` does not map
+    /// to a source offset, so the lookup stays anchored at the token's start.
     fn raw_props_at(&mut self, t: &Tok<'_>, rel: usize) -> CharProps {
         let off = match t {
-            Tok::Text(_, range) | Tok::Obj(_, range) => range.start + rel,
+            Tok::Text(s, range) if self.text.get(range.clone()) == Some(s.as_str()) => range.start + rel,
+            Tok::Text(_, range) | Tok::Obj(_, range) => range.start,
         };
         self.run_props(off).clone()
     }
@@ -2195,9 +2198,10 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             sec.headers = Default::default();
             sec.footers = Default::default();
             sec.fmt_change = None;
-            // The break exists only in the revised file: track it as an insertion, so Reject All
-            // removes it.
-            p.mark.ins.get_or_insert(ctx.ins);
+            // The break exists only in the revised file, but the paragraph mark it sits on exists
+            // in both: marking that mark inserted would make Reject All join this paragraph with
+            // the next one. The model has no separate insertion mark for a section break, so the
+            // break is kept untracked.
             Some(Box::new(sec))
         }
         (Some(sa), None) if ctx.plain_revised => Some(sa.clone()),

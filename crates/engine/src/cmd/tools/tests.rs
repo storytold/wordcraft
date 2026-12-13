@@ -3649,23 +3649,47 @@ fn compare_pending_deletion_is_dropped_where_revised_text_is_live() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "keep gone new");
 }
 
-/// A section break only in the revised file is tracked as an insertion when the paragraph's text
-/// also changed: Reject All drops it, Accept All keeps it.
+/// A section break only in the revised file sits on a paragraph mark both files have, so it is
+/// not tracked as an inserted mark: Reject All must keep the paragraph boundary instead of
+/// joining the paragraph with the next one, and Accept All keeps the break.
 #[test]
-fn compare_revised_only_section_break_is_tracked_and_rejectable() {
+fn compare_revised_only_section_break_keeps_paragraph_boundary() {
     let orig = Document::from_text("keep old\nnext");
     let mut rev = Document::from_text("keep new\nnext");
     rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(wordcraft_doc::section::SectionProps::default()));
-    let s = compare_docs_for_revision_tests(orig.clone(), &rev, "sec-track");
-    assert!(s.doc.body[0].as_para().unwrap().mark.ins.is_some());
 
     let mut rejected = compare_docs_for_revision_tests(orig.clone(), &rev, "sec-reject");
     rejected.run("review.rejectAll", &json!({})).unwrap();
-    assert!(rejected.doc.body.iter().all(|b| b.as_para().is_some_and(|p| p.section.is_none())), "Reject All must drop the added section break");
+    assert_eq!(rejected.doc.plain_text(StoryRef::Body), orig.plain_text(StoryRef::Body), "Reject All must not merge paragraphs");
 
     let mut accepted = compare_docs_for_revision_tests(orig, &rev, "sec-accept");
     accepted.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(accepted.doc.plain_text(StoryRef::Body), rev.plain_text(StoryRef::Body));
     assert!(accepted.doc.body[0].as_para().unwrap().section.is_some(), "Accept All keeps the added section break");
+}
+
+/// A run boundary inside the revised side's literal text does not map into the original side's
+/// flattened field text: matched text there must not take the revision of a later original run.
+#[test]
+fn compare_literal_side_cut_does_not_pull_revision_from_next_token() {
+    let mut orig = Document::new();
+    orig.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Alice", ""));
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    let field = InlineObject::Field { instr: "QUOTE".into(), result: "abcdef".into(), locked: false, dirty: false, code: false, form: String::new() };
+    p.insert_object(p.len(), field, &CharProps::default()).unwrap();
+    let at = p.len();
+    p.insert_text(at, " old", &CharProps::default()).unwrap();
+    let old_at = p.text.rfind("old").unwrap();
+    p.format(old_at, old_at + 3, &|c| c.ins = Some(0)).unwrap();
+    orig.body = vec![Arc::new(Block::Para(p))];
+
+    let mut rev = Document::from_text("xabcdef new");
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        p.format(5, p.text.len(), &|c| c.bold = Some(true)).unwrap();
+    }
+    let mut s = compare_docs_for_revision_tests(orig, &rev, "literal-cut");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert!(s.doc.plain_text(StoryRef::Body).contains("abcdef"), "matched text must survive Reject All: {:?}", s.doc.plain_text(StoryRef::Body));
 }
 
 /// Verifies that paired CJK paragraphs diff by character by default when within MAX_CHAR_DIFF.
