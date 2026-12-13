@@ -524,10 +524,11 @@ impl WordApp {
             return;
         }
         // A secondary release later in the same batch may have opened or moved the menu (the
-        // canvas fallback does that during paint). Dismissing on an earlier outside release
-        // would close a menu the user just opened and leave the selection moved (#10132 review).
-        // Only an outside release after the menu's own touch may close it.
-        if self.canvas.context_menu_touch.is_some_and(|touch| touch > primary_idx) {
+        // canvas fallback does that during paint). An equation strip's primary release opens the
+        // menu too, and then `touch == primary_idx`. Dismissing on that opening release would
+        // close the menu the user just opened (#10132 finding 4901369395 follow-up). Only a
+        // release after the menu's own touch may close it.
+        if self.canvas.context_menu_touch.is_some_and(|touch| touch >= primary_idx) {
             return;
         }
         let mut dismissed = false;
@@ -583,5 +584,36 @@ impl WordApp {
         }
         // The synthetic step this frame took is done even when drawing ended early.
         self.control_ui(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The release that opened a menu is the latest primary release in its event batch, so its
+    /// index equals `primary_idx`. Dismissing on it closes the menu the user just opened
+    /// (#10132 finding 4901369395 follow-up).
+    #[test]
+    fn opening_primary_release_does_not_dismiss_the_menu_it_opened() {
+        let mut app = WordApp::new(
+            wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")),
+            Default::default(),
+        );
+        let ctx = egui::Context::default();
+        let at = egui::pos2(40.0, 60.0);
+        app.canvas.context_menu_open = true;
+        app.canvas.context_menu_at = Some(at);
+        ctx.input_mut(|i| {
+            i.events.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+        });
+        app.canvas.context_menu_touch = Some(0);
+        app.dismiss_context_menus_after_primary_release(&ctx);
+        assert!(app.canvas.context_menu_open, "the opening release must not close its own menu");
     }
 }
