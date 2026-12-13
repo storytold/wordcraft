@@ -18,7 +18,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::{Env, Label, ThemeScope};
 use craft::ui::shell::{
-    RecentFile, RecentSort, RecentView, ShellWords, StartAction, StartLayout, StartPlace, StartRecentCommands, StartScreen, Template, ThumbKey,
+    RecentFile, RecentSort, RecentView, ShellWords, StartAction, StartLayout, StartPlace, StartRecentCommands, StartScreen, Template,
 };
 use craft::ui::style::DataColor;
 use craft::ui::table::Table;
@@ -110,8 +110,7 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
             });
         })
         .templates(&cards)
-        // Greeting's built-in list uses landscape thumbnails. Give both File pages the same
-        // portrait list, keeping it inside the greeting's scroll area.
+        // Keep both File pages' recent rows alike, inside the greeting's scroll area on Home.
         .max_recent(0)
         .section(StartPlace::AfterSections, |ui, _| {
             aligned(ui, |ui| {
@@ -166,7 +165,7 @@ pub(super) fn open(ui: &mut Ui, app: &mut WordApp) {
 }
 
 fn recent_list(ui: &mut Ui, app: &mut WordApp) -> Vec<StartAction> {
-    // Only this section uses the roomier text and document pictures.
+    // Only this section uses the roomier text and file icons.
     super::Stack::new()
         .fill_width()
         .gap(Gap::Stack)
@@ -199,7 +198,7 @@ fn recent_headers(ui: &mut Ui, date_width: f32, modified: &Label) {
 }
 
 fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<StartAction> {
-    let (recent, source) = super::recent::files(ui, app);
+    let recent = super::recent::files(ui, app);
     let env = Env::of(ui);
     let words = env.words::<ShellWords>();
     // A single collection has a label, not a tab switcher.
@@ -224,10 +223,8 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
         }
     }
 
-    let store = thumbs::store(ui.ctx());
-    let (wide, high) = thumbs::page_aspect(&app.session.region());
     let modified = label("Last Modified");
-    // The fitted thumbnail includes the row padding in this height. Reserve the same space while loading.
+    // The fitted icon includes the row padding in this height.
     let row_height = ThumbSize::Custom(ThumbPoints::new(env.tokens.size.thumb.lg.round() as u16));
     let date_width = env.tokens.size.control.md * if super::recent::wide(ui) { 5.0 } else { 4.5 };
     recent_headers(ui, date_width, &modified);
@@ -253,20 +250,11 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
                 .layer(true)
                 .detail(folder.clone())
                 .tooltip(path.display().to_string())
-                .trailing_part_revealed(REMOVE, close, remove);
-            // Without metadata, including a confined frame, do not request even a cached stand-in.
-            let Some(date) = &file.note else { return row.thumb_height(row_height).icon(IconSpec::svg(IconId::new("file"))) };
-            let key = ThumbKey::Recent(path.clone());
-            let (store, source) = (&store, &source);
-            row.cell(MODIFIED, date.clone())
-                .cell_muted(MODIFIED)
-                .accessible_name(format!("{}, {folder}, {} {date}", file.name, modified.as_str()))
-                .thumb_fit(ThumbAspect::new(wide, high))
-                .thumb(row_height, move |cx, rect| {
-                    if !store.paint_cell(cx, rect, source, &key, None) {
-                        cx.icon(rect, &IconSpec::svg(IconId::new("file")));
-                    }
-                })
+                .trailing_part_revealed(REMOVE, close, remove)
+                .thumb_fit(ThumbAspect::new(15, 16))
+                .thumb(row_height, super::recent::file_icon(file));
+            let Some(date) = &file.note else { return row };
+            row.cell(MODIFIED, date.clone()).cell_muted(MODIFIED).accessible_name(format!("{}, {folder}, {} {date}", file.name, modified.as_str()))
         });
     for event in table.events {
         match event {

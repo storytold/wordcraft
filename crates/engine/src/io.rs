@@ -213,13 +213,6 @@ pub fn open_bytes_in(name: &str, bytes: &[u8], password: Option<&str>, region: &
     Ok((doc, encrypted))
 }
 
-/// Decode a recent document's bytes for its thumbnail without loading embedded fonts into
-/// the process, resolving linked files, or asking for a password.
-pub fn read_preview(name: &str, bytes: &[u8], region: &wordcraft_geom::Region) -> Option<Document> {
-    let (doc, encrypted) = read_bytes(name, bytes, None, &region_page(region)).ok()?;
-    (!encrypted).then_some(doc)
-}
-
 /// Load the fonts `doc` embeds (#1171) for this run, in memory only: text set in a font that isn't
 /// installed then lays out and exports with it instead of a fallback. Faces already available
 /// stay as they are.

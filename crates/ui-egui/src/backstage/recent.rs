@@ -6,23 +6,18 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use craft::i18n::{AgeStyle, DateLength, DateStyle, DateTime, TimeZone};
-use craft::ui::primitives::{LoadedPicture, Revision, ThumbRender, ThumbRequest, ThumbSource};
+use craft::ui::fonts::FontRef;
+use craft::ui::primitives::{ContentPainterCx, DocRun, DocText};
 use craft::ui::runtime::env::Env;
-use craft::ui::shell::{RecentFile, ThumbKey};
-use egui::{ColorImage, Ui};
+use craft::ui::shell::RecentFile;
+use craft::ui::style::DataColor;
+use egui::{Color32, Rect, Shape, Stroke, Ui, vec2};
 use wordcraft_engine::{file_access, io};
-use wordcraft_geom::Region;
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
-struct Stamp {
-    modified: SystemTime,
-    size: u64,
-}
-
-type Stamps = HashMap<PathBuf, Stamp>;
+type Stamps = HashMap<PathBuf, SystemTime>;
 
 /// Skip relative paths, UNC shares, symlink entries, devices and offline placeholders.
-fn stamp(path: &Path) -> Option<Stamp> {
+fn stamp(path: &Path) -> Option<SystemTime> {
     if file_access::current().is_some() || !path.is_absolute() || path.to_str()?.starts_with("//") {
         return None;
     }
@@ -43,7 +38,7 @@ fn stamp(path: &Path) -> Option<Stamp> {
             return None;
         }
     }
-    meta.is_file().then_some(Stamp { modified: meta.modified().ok()?, size: meta.len() })
+    meta.is_file().then_some(meta.modified().ok()?)
 }
 
 #[derive(Default)]
@@ -113,33 +108,21 @@ pub(super) fn wide(ui: &Ui) -> bool {
     ui.available_width() >= 14.0 * Env::of(ui).tokens.size.control.md
 }
 
-pub(super) fn files(ui: &Ui, app: &mut crate::WordApp) -> (Vec<RecentFile>, RecentThumbs) {
+pub(super) fn files(ui: &Ui, app: &mut crate::WordApp) -> Vec<RecentFile> {
     let paths = &app.ui.recent[..app.ui.recent_shown().min(app.ui.recent.len())];
-    let details = &mut app.backstage_state.recent;
-    let previous = details.stamps.clone();
-    let stamps = details.refresh(ui.ctx(), paths);
-    // A vanished or replaced file must not keep its old picture as a loading stand-in.
-    if !Arc::ptr_eq(&previous, &details.stamps) {
-        let store = super::thumbs::store(ui.ctx());
-        for (path, old) in previous.iter() {
-            if details.stamps.get(path) != Some(old) {
-                store.cache().forget(ui.ctx(), &ThumbKey::Recent(path.clone()));
-            }
-        }
-    }
+    let stamps = app.backstage_state.recent.refresh(ui.ctx(), paths);
     let env = Env::of(ui);
     // Keep the same subsecond precision as the file's timestamp at minute and day boundaries.
     // The web app has no local metadata, and its target does not support SystemTime::now().
     let now = if stamps.is_empty() { SystemTime::UNIX_EPOCH } else { SystemTime::now() };
-    let files = paths.iter().map(|path| row(path, stamps.get(Path::new(path)), &env, now)).collect();
-    (files, RecentThumbs { stamps, region: app.session.region() })
+    paths.iter().map(|path| row(path, stamps.get(Path::new(path)).copied(), &env, now)).collect()
 }
 
-fn row(path: &str, info: Option<&Stamp>, env: &Env, now: SystemTime) -> RecentFile {
+fn row(path: &str, info: Option<SystemTime>, env: &Env, now: SystemTime) -> RecentFile {
     let name = Path::new(path).file_name().map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
     let file = RecentFile::new(path, name);
     let Some(info) = info else { return file };
-    file.size(info.size).note(modified(env, info.modified, now))
+    file.note(modified(env, info, now))
 }
 
 fn modified(env: &Env, time: SystemTime, now: SystemTime) -> String {
@@ -154,111 +137,53 @@ fn modified(env: &Env, time: SystemTime, now: SystemTime) -> String {
     env.relative_age(seconds, AgeStyle::Short)
 }
 
-/// Only painted rows enqueue a render; the thumbnail store also caches missing pictures.
-pub(super) struct RecentThumbs {
-    stamps: Arc<Stamps>,
-    region: Region,
-}
-
-impl ThumbSource<ThumbKey> for RecentThumbs {
-    fn revision(&self, key: &ThumbKey, _request: &ThumbRequest) -> Revision {
-        match key {
-            ThumbKey::Recent(path) => Revision::of(&(self.stamps.get(path), self.region.uses_letter())),
-            _ => Revision::new(0),
-        }
-    }
-
-    fn render(&self, key: &ThumbKey, request: &ThumbRequest) -> ThumbRender {
-        let ThumbKey::Recent(path) = key else {
-            return ThumbRender::Blank;
-        };
-        let Some(&expected) = self.stamps.get(path) else { return ThumbRender::Blank };
-        let Some(limit) = byte_limit(path) else { return ThumbRender::Blank };
-        if expected.size > limit {
-            return ThumbRender::Blank;
-        }
-        let (path, region, side) = (path.clone(), self.region.clone(), request.side);
-        ThumbRender::Later(Box::new(move |cancel| {
-            let image = preview(&path, expected, &region, side, || cancel.is_cancelled());
-            Ok(image.map_or(LoadedPicture::Blank, LoadedPicture::Image))
-        }))
-    }
-}
-
-/// Packages can contain pictures; don't spend the same budget importing a plain-text file.
-fn byte_limit(path: &Path) -> Option<u64> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    if !io::OPEN_EXTS.contains(&ext.as_str()) {
+/// Derive the badge solely from the file name, even when the file cannot be reached.
+fn extension(file: &RecentFile) -> Option<String> {
+    let (_, ext) = file.name_and_extension();
+    let ext = ext?;
+    let key = ext.to_ascii_lowercase();
+    if !io::OPEN_EXTS.contains(&key.as_str()) {
         return None;
     }
     Some(match ext.as_str() {
-        "txt" | "md" | "markdown" | "tex" | "ltx" | "latex" => 256 * 1024,
-        _ => 8 * 1024 * 1024,
+        "MARKDOWN" => "MD".into(),
+        "MHTML" => "MHT".into(),
+        "LATEX" => "TEX".into(),
+        _ => ext,
     })
 }
 
-fn preview(path: &Path, expected: Stamp, region: &Region, side: u32, cancelled: impl Fn() -> bool) -> Option<ColorImage> {
-    if cancelled() || stamp(path)? != expected {
-        return None;
+/// Decorative only: the list row already speaks the full file name including its suffix.
+pub(super) fn file_icon(file: &RecentFile) -> impl FnOnce(&ContentPainterCx, Rect) + 'static {
+    let extension = extension(file);
+    move |cx, rect| {
+        let at = |x, y| rect.min + vec2(x * rect.width(), y * rect.height());
+        let paper = vec![
+            at(0.05, 0.0),
+            at(0.76, 0.0),
+            at(1.0, 0.22),
+            at(1.0, 0.95),
+            at(0.98, 0.99),
+            at(0.95, 1.0),
+            at(0.05, 1.0),
+            at(0.01, 0.99),
+            at(0.0, 0.95),
+            at(0.0, 0.05),
+            at(0.01, 0.01),
+        ];
+        cx.data_shapes([
+            Shape::convex_polygon(paper, Color32::WHITE, Stroke::new(0.75, Color32::from_gray(190))),
+            Shape::convex_polygon(vec![at(0.76, 0.0), at(1.0, 0.22), at(0.76, 0.22)], Color32::from_gray(209), Stroke::NONE),
+        ]);
+        let Some(ext) = extension else { return };
+        let run = DocRun::new(ext, FontRef::proportional(), rect.height() * 0.32, DataColor::new(Color32::from_gray(86))).bold();
+        let mut runs = [run];
+        let width = cx.layout(&DocText::new(&runs)).size().x;
+        runs[0].size *= (0.90 * rect.width() / width).min(1.0);
+        let layout = cx.layout(&DocText::new(&runs));
+        let bounds = Rect::from_center_size(at(0.5, 0.54), layout.size());
+        cx.with_draw(|draw| draw.galley(bounds.min, &layout));
     }
-    let bytes = io::read_regular_file_within(path, expected.size)?;
-    if cancelled() || stamp(path)? != expected {
-        return None;
-    }
-    let doc = io::read_preview(path.to_str()?, &bytes, region)?;
-    if cancelled() {
-        return None;
-    }
-    first_page(&doc, side, cancelled)
-}
-
-/// Layout paginates all stories. Bound both the text and the structure, including nested tables,
-/// before shaping even a single glyph. Paragraph lengths are byte counts, not a text scan.
-fn fits_layout(doc: &wordcraft_doc::Document) -> bool {
-    fn fits(blocks: &wordcraft_doc::Blocks, depth: usize, left: &mut usize) -> bool {
-        let count = blocks.len().max(1); // An empty cell still has to be laid out.
-        if depth > wordcraft_doc::PARA_WALK_DEPTH || count > *left / 128 {
-            return false;
-        }
-        *left -= count * 128;
-        blocks.iter().all(|block| match block.as_ref() {
-            wordcraft_doc::Block::Para(p) => {
-                if p.len() > (*left).min(32 * 1024) {
-                    return false;
-                }
-                *left -= p.len();
-                true
-            }
-            wordcraft_doc::Block::Table(table) => {
-                table.rows.len() <= 256 && table.rows.iter().all(|row| row.cells.iter().all(|cell| fits(&cell.blocks, depth + 1, left)))
-            }
-        })
-    }
-    let mut left = 128 * 1024;
-    fits(&doc.body, 0, &mut left) && doc.parts.values().all(|part| fits(&part.blocks, 0, &mut left))
-}
-
-fn first_page(doc: &wordcraft_doc::Document, side: u32, cancelled: impl Fn() -> bool) -> Option<ColorImage> {
-    // Word packages may already carry a first-page picture. Decode it under a separate budget.
-    for key in ["docProps/thumbnail.jpeg", "docProps/thumbnail.jpg", "docProps/thumbnail.png"] {
-        if let Some(bytes) = doc.passthrough.get(key)
-            && let Ok(image) = wordcraft_geom::picture::decode(bytes, 8 * 1024 * 1024)
-        {
-            let rgba = image.thumbnail(side, side).into_rgba8();
-            return Some(ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], &rgba));
-        }
-    }
-    if !fits_layout(doc) {
-        return None;
-    }
-    let layout = wordcraft_layout::layout(doc, &mut Default::default(), &Default::default());
-    let page = layout.pages.first()?;
-    if cancelled() {
-        return None;
-    }
-    let scale = side as f32 / page.w.max(page.h).max(1.0);
-    let image = wordcraft_render::render_page(doc, page, scale, &crate::canvas::thumbnail_render_options());
-    Some(ColorImage::from_rgba_unmultiplied([image.width as usize, image.height as usize], &image.to_straight()))
 }
 
 #[cfg(test)]
@@ -268,14 +193,14 @@ mod tests {
     #[test]
     fn modification_uses_the_local_clock_without_changing_last_opened() {
         let env = Env::of_root(&egui::Context::default());
-        let info = Stamp { modified: SystemTime::UNIX_EPOCH + Duration::from_secs(1_680_000_000), size: 42 };
-        let local = DateTime::from_system(info.modified, TimeZone::Local);
-        let now = info.modified + Duration::from_secs(86_400);
-        let file = row("docs/report.docx", Some(&info), &env, now);
+        let info = SystemTime::UNIX_EPOCH + Duration::from_secs(1_680_000_000);
+        let local = DateTime::from_system(info, TimeZone::Local);
+        let now = info + Duration::from_secs(86_400);
+        let file = row("docs/report.docx", Some(info), &env, now);
         assert_eq!(file.name, "report.docx");
         let date = env.dates().format(local, DateStyle { date: Some(DateLength::Short), time: None });
         assert_eq!(file.note.as_deref(), Some(date.as_str()));
-        assert_eq!(modified(&env, info.modified, info.modified - Duration::from_secs(3600)), date);
+        assert_eq!(modified(&env, info, info - Duration::from_secs(3600)), date);
         assert_eq!((file.opened, file.created), (None, None));
         assert!(row("missing.docx", None, &env, now).note.is_none());
     }
@@ -283,8 +208,8 @@ mod tests {
     #[test]
     fn recent_modifications_use_the_short_forms_until_a_day_has_passed() {
         let env = Env::of_root(&egui::Context::default());
-        let info = Stamp { modified: SystemTime::UNIX_EPOCH + Duration::from_millis(1_680_000_000_750), size: 42 };
-        let at = |age| row("notes.txt", Some(&info), &env, info.modified + Duration::from_secs(age));
+        let info = SystemTime::UNIX_EPOCH + Duration::from_millis(1_680_000_000_750);
+        let at = |age| row("notes.txt", Some(info), &env, info + Duration::from_secs(age));
         for age in [0, 59, 60, 32 * 60, 3599, 3600, 86_399] {
             let file = at(age);
             assert_eq!(file.note, Some(env.relative_age(age, AgeStyle::Short)));
@@ -292,7 +217,7 @@ mod tests {
         }
         assert_ne!(at(59).note, at(60).note);
         assert_ne!(at(86_399).note, at(86_400).note);
-        assert_eq!(modified(&env, info.modified, info.modified - Duration::from_secs(1)), env.relative_age(0, AgeStyle::Short));
+        assert_eq!(modified(&env, info, info - Duration::from_secs(1)), env.relative_age(0, AgeStyle::Short));
     }
 
     #[test]
@@ -300,7 +225,7 @@ mod tests {
     fn clearing_the_list_discards_even_a_completed_pending_snapshot() {
         let mut details = Details::default();
         details.paths.push("old.docx".into());
-        Arc::make_mut(&mut details.stamps).insert("old.docx".into(), Stamp { modified: SystemTime::UNIX_EPOCH, size: 42 });
+        Arc::make_mut(&mut details.stamps).insert("old.docx".into(), SystemTime::UNIX_EPOCH);
         details.pending = Some(Arc::new(std::sync::OnceLock::from(details.stamps.clone())));
         assert!(details.refresh(&egui::Context::default(), &[]).is_empty());
         assert!(details.pending.is_none());
@@ -311,7 +236,7 @@ mod tests {
         let mut details = Details::default();
         let roots = file_access::AutomationRoots::none();
         let path = "report.docx".to_string();
-        Arc::make_mut(&mut details.stamps).insert(path.clone().into(), Stamp { modified: SystemTime::UNIX_EPOCH, size: 42 });
+        Arc::make_mut(&mut details.stamps).insert(path.clone().into(), SystemTime::UNIX_EPOCH);
         file_access::confine(Some(&roots), || {
             assert!(details.refresh(&egui::Context::default(), &[path]).is_empty());
             assert!(details.pending.is_none());
@@ -319,40 +244,23 @@ mod tests {
     }
 
     #[test]
-    fn pictures_are_deferred_and_a_new_modification_invalidates_the_cache() {
-        let path = PathBuf::from("report.docx");
-        let key = ThumbKey::Recent(path.clone());
-        let request = ThumbRequest::for_cell(64.0, 1.0);
-        let mut source = RecentThumbs { stamps: Arc::default(), region: Region::default() };
-        assert!(matches!(source.render(&key, &request), ThumbRender::Blank));
-        let stamp = Stamp { modified: SystemTime::UNIX_EPOCH, size: 42 };
-        Arc::make_mut(&mut source.stamps).insert(path.clone(), stamp);
-        assert!(matches!(source.render(&key, &request), ThumbRender::Later(_)));
-        let before = source.revision(&key, &request);
-        Arc::make_mut(&mut source.stamps).insert(path, Stamp { modified: stamp.modified + Duration::from_secs(1), ..stamp });
-        assert!(source.revision(&key, &request) != before);
-    }
-
-    #[test]
-    fn large_plain_text_and_a_table_inside_one_block_do_not_start_layout() {
-        assert!(byte_limit(Path::new("report.TXT")).unwrap() < 8 * 1024 * 1024);
-        let mut doc = wordcraft_doc::Document::from_text(&"x".repeat(64 * 1024));
-        assert!(!fits_layout(&doc));
-        doc.body = vec![Arc::new(wordcraft_doc::Block::Table(wordcraft_doc::Table::new(48, 24, 500.0)))];
-        assert!(!fits_layout(&doc));
-    }
-
-    #[test]
-    fn a_saved_page_picture_wins_and_a_broken_one_falls_back_to_layout() {
-        let mut doc = io::read_preview("report.txt", b"First page", &Region::default()).unwrap();
-        let picture = image::RgbaImage::from_pixel(32, 16, image::Rgba([0, 128, 255, 255]));
-        let png = wordcraft_geom::picture::encode_format(&picture.into(), image::ImageFormat::Png).unwrap();
-        let key = "docProps/thumbnail.png".to_owned();
-        doc.passthrough.insert(key.clone(), Arc::new(png));
-        assert_eq!(first_page(&doc, 32, || false).unwrap().size, [32, 16]);
-        doc.passthrough.insert(key, Arc::new(vec![0]));
-        let page = first_page(&doc, 128, || false).unwrap();
-        assert_eq!(page.height(), 128);
-        assert!(page.width() < page.height());
+    fn file_icons_use_only_the_name_even_without_local_metadata() {
+        let env = Env::of_root(&egui::Context::default());
+        for (name, expected) in [
+            ("Draft.DoCx", Some("DOCX")),
+            ("file.odt", Some("ODT")),
+            ("file.TXT", Some("TXT")),
+            ("file.doc", Some("DOC")),
+            ("Draft.v2.rtf", Some("RTF")),
+            ("notes.markdown", Some("MD")),
+            ("unknown.xyz", None),
+            ("README", None),
+            (".docx", None),
+        ] {
+            let file = row(name, None, &env, SystemTime::UNIX_EPOCH);
+            assert_eq!(extension(&file).as_deref(), expected, "{name}");
+            assert_eq!(file.name, name);
+            assert!(file.note.is_none());
+        }
     }
 }

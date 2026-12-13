@@ -1066,6 +1066,7 @@ fn recent_columns_stay_above_long_file_names_in_both_file_pages() {
         let first = h.get_by_role_and_label(Role::ColumnHeader, "Name").rect();
         let last = h.get_by_role_and_label(Role::ColumnHeader, "Last Modified").rect();
         let row = recent_row(&h, &name).expect("the full name stays accessible when clipped").rect();
+        assert!(h.query_by_label("DOCX").is_none(), "{page}: the file icon must not repeat the extension to screen readers");
         assert!(first.width() > 0.0 && last.width() > 0.0 && first.max.x <= last.min.x, "{page}: {first:?}, {last:?}");
         assert!(last.max.x <= width && last.max.y <= row.min.y, "{page}: {last:?}, {row:?}");
         for title in ["Name", "Last Modified"] {
