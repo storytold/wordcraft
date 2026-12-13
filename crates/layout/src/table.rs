@@ -34,7 +34,7 @@ pub struct RowLayout {
 
 /// Items of a row for vertical merges crossing a page break (#8872). Rows are laid out before
 /// they meet a page, so these are placed only when the row starts or ends one.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct MergeEdges {
     /// When the row is the first on a page: the continuing merge's fill and top border.
     pub top: Vec<Placed>,
@@ -48,6 +48,7 @@ pub struct MergeEdges {
 }
 
 /// A cell of a [`RowLayout`].
+#[derive(Clone)]
 pub struct CellPart {
     /// Top cell margin and visible border band retained on a continuation.
     pub(crate) top: f32,
@@ -79,6 +80,66 @@ pub struct TableLayout {
     pub x: f32,
     pub width: f32,
     pub rows: Vec<RowLayout>,
+    /// Vertically merged restart cells whose alignment or turned text can change when a merge
+    /// crosses a page break, sorted ascending by row index.
+    merges: Vec<(usize, Vec<MergeRestart>)>,
+    /// Table-style cell text formatting referenced by [`MergedTurned::region`].
+    cell_text: Vec<(Region, CellText)>,
+}
+
+/// A vertically merged restart cell in a laid-out row whose placement depends on the height of
+/// the merge visible on the page it starts on.
+struct MergeRestart {
+    /// Cell index in the row's `cells`.
+    ci: usize,
+    /// Full height of the merge across all rows it spans.
+    span_h: f32,
+    /// Present for turned text, which must be laid out again when `room` shortens its line
+    /// length; horizontal cells only shift their existing items.
+    turned: Option<MergedTurned>,
+}
+
+struct MergedTurned {
+    /// The cell's turned items in the row's `items`.
+    content: std::ops::Range<usize>,
+    /// Line length the cell was laid out with in [`layout_table`].
+    len: f32,
+    /// Vertical margins and border bands subtracted from `align_span` to get the line length.
+    insets: f32,
+    frame: TurnedFrame,
+    region: Region,
+    snap: (Counters, u32),
+}
+
+#[derive(Clone, Copy)]
+struct TurnedFrame {
+    turn: TextDirection,
+    valign: VAlign,
+    x: f32,
+    left_margin: f32,
+    cw: f32,
+    top: f32,
+}
+
+fn valign_offset(valign: VAlign, span: f32, align_h: f32) -> f32 {
+    match valign {
+        VAlign::Top => 0.0,
+        VAlign::Center => ((span - align_h) / 2.0).max(0.0),
+        VAlign::Bottom => (span - align_h).max(0.0),
+    }
+}
+
+/// Rotate and position `items` inside a turned cell whose lines span `len` vertically and
+/// `across` horizontally.
+fn place_turned(items: &mut [Placed], frame: TurnedFrame, len: f32, across: f32) {
+    let off = valign_offset(frame.valign, frame.cw, across);
+    let (ox, oy) = match frame.turn {
+        TextDirection::Up => (frame.x + frame.left_margin + off, frame.top + len),
+        _ => (frame.x + frame.left_margin + frame.cw - off, frame.top),
+    };
+    for it in items {
+        it.turn(frame.turn, ox, oy);
+    }
 }
 
 const DEFAULT_MARGINS: [f32; 4] = [0.0, 5.4, 0.0, 5.4];
@@ -95,7 +156,8 @@ struct Turned {
     /// Line length it was laid out with, and how far its lines reach across the cell.
     len: f32,
     across: f32,
-    /// List counters and equation count before the cell, to lay it out again the same way.
+    /// List counters (for the lists used in the cell) and equation count before the cell, to lay
+    /// it out again the same way.
     snap: (Counters, u32),
     /// Its table style parts and cell index in the row.
     region: Region,
@@ -720,18 +782,6 @@ pub(crate) fn layout_table_prefix(ctx: &mut Ctx, story: StoryRef, t: &Table, pat
     layout_table_rows(ctx, story, t, path, avail, depth, RowScope::Prefix(count))
 }
 
-/// Row `ri` of the body table laid out again for where it lands on a page, `room` points above the
-/// bottom of the page body: a merged cell starting in it that runs on past the page end is
-/// aligned (and its turned text laid out) within that room, as its text is drawn with this row.
-/// The row's height is the one [`layout_table`] gave it.
-pub fn layout_table_row_in(ctx: &mut Ctx, t: &Table, path: &[u32], avail: f32, ri: usize, room: f32) -> Option<RowLayout> {
-    // A look ahead: list and equation numbers in the cells don't count again.
-    let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
-    let mut tl = layout_table_rows(ctx, StoryRef::Body, t, path, avail, 1, RowScope::Only(ri, room));
-    (ctx.counters, ctx.eq_count) = (counters, eq_count);
-    tl.rows.pop()
-}
-
 #[derive(Clone, Copy)]
 enum RowScope {
     /// Every row; `in_cell` when the table is nested in a table cell.
@@ -739,7 +789,6 @@ enum RowScope {
         in_cell: bool,
     },
     Prefix(usize),
-    Only(usize, f32),
 }
 
 fn row_continues_vmerge(row: &Row, g: usize) -> bool {
@@ -771,9 +820,134 @@ pub(crate) fn merge_rows_after(t: &Table, ri: usize) -> usize {
     most
 }
 
-/// [`layout_table`], or with `RowScope::Prefix(n)` only the first `n` rows, or with
-/// `RowScope::Only(row, room)` just that row, its merged cells aligned within `room` (see
-/// [`layout_table_row_in`]).
+impl TableLayout {
+    /// Whether row `ri` has any vertically merged restart cell whose alignment or turned text
+    /// can change when the merge runs past the bottom of the page it starts on.
+    pub(crate) fn has_adjustable_merge(&self, ri: usize) -> bool {
+        self.merges.binary_search_by_key(&ri, |(r, _)| *r).is_ok()
+    }
+
+    /// Row `ri` of the body table adjusted for where it lands on a page, `room` points above the
+    /// bottom of the page body: each merged cell starting in it that runs on past `room` is
+    /// aligned (and its turned text laid out) within `room`, as its text is drawn with this row.
+    /// Returns `None` when nothing in row `ri` changes for `room`.
+    pub(crate) fn align_row_in(&self, ctx: &mut Ctx, t: &Table, path: &[u32], ri: usize, room: f32) -> Option<RowLayout> {
+        let idx = self.merges.binary_search_by_key(&ri, |(r, _)| *r).ok()?;
+        let (_, restarts) = self.merges.get(idx)?;
+        let row = self.rows.get(ri)?;
+        let room = room.max(0.0);
+
+        let mut any_horiz = false;
+        let mut any_turned = false;
+        for m in restarts {
+            if m.span_h <= room + 0.01 {
+                continue;
+            }
+            if let Some(tn) = &m.turned {
+                let new_len = (room - tn.insets).clamp(4.0, TURNED_LIMIT);
+                if (new_len - tn.len).abs() > 0.01 {
+                    any_turned = true;
+                }
+            } else if let Some(al) = row.cells.get(m.ci).and_then(|c| c.align.as_ref()) {
+                let new_dy = valign_offset(al.valign, room, al.height);
+                if (new_dy - al.dy).abs() > 0.0 {
+                    any_horiz = true;
+                }
+            }
+        }
+        if !any_horiz && !any_turned {
+            return None;
+        }
+
+        if !any_turned {
+            let mut items = row.items.clone();
+            let mut cells = row.cells.clone();
+            for m in restarts {
+                if m.turned.is_some() || m.span_h <= room + 0.01 {
+                    continue;
+                }
+                let Some(part) = cells.get_mut(m.ci) else { continue };
+                let Some(al) = part.align.as_ref() else { continue };
+                let new_dy = valign_offset(al.valign, room, al.height);
+                let delta = new_dy - al.dy;
+                if delta.abs() <= 0.0 {
+                    continue;
+                }
+                if let Some(slice) = items.get_mut(al.content.clone()) {
+                    for it in slice {
+                        it.translate(0.0, delta);
+                    }
+                }
+                part.end = part.end.map(|e| e + delta);
+                part.align = (new_dy > 0.0).then_some(CellAlign { content: al.content.clone(), valign: al.valign, dy: new_dy, height: al.height });
+            }
+            return Some(RowLayout { height: row.height, items, bottom: row.bottom, edge: row.edge, cells, merge: row.merge.clone() });
+        }
+
+        // At least one turned restart cell needs re-layout at the shorter line length; rebuild
+        // the row's item list in one pass so cell ranges stay consistent.
+        let mut items = Vec::with_capacity(row.items.len());
+        let mut cells = Vec::with_capacity(row.cells.len());
+        for (ci, part) in row.cells.iter().enumerate() {
+            let first = items.len();
+            let restart = restarts.iter().find(|m| m.ci == ci && m.span_h > room + 0.01);
+            if let Some(m) = restart
+                && let Some(tn) = &m.turned
+            {
+                let new_len = (room - tn.insets).clamp(4.0, TURNED_LIMIT);
+                if (new_len - tn.len).abs() > 0.01 {
+                    if let Some(prefix) = row.items.get(part.items.start..tn.content.start) {
+                        items.extend(prefix.iter().cloned());
+                    }
+                    if let Some(cell) = t.rows.get(ri).and_then(|r| r.cells.get(ci)) {
+                        let mut cpath = path.to_vec();
+                        cpath.extend([ri as u32, ci as u32]);
+                        let text = self.cell_text.iter().find(|(r, _)| *r == tn.region).map(|(_, c)| c);
+                        let now = (std::mem::replace(&mut ctx.counters, tn.snap.0.clone()), std::mem::replace(&mut ctx.eq_count, tn.snap.1));
+                        let mut b = layout_box(ctx, BoxInput::cell(StoryRef::Body, &cell.blocks, &cpath, new_len, text, 1));
+                        let across = b.height.max(b.floats_bottom);
+                        (ctx.counters, ctx.eq_count) = now;
+                        place_turned(&mut b.items, tn.frame, new_len, across);
+                        items.extend(b.items);
+                    }
+                    if let Some(suffix) = row.items.get(tn.content.end..part.items.end) {
+                        items.extend(suffix.iter().cloned());
+                    }
+                    cells.push(CellPart { top: part.top, items: first..items.len(), end: None, align: None });
+                    continue;
+                }
+            }
+            if let Some(slice) = row.items.get(part.items.clone()) {
+                items.extend(slice.iter().cloned());
+            }
+            let mut end = part.end;
+            let align = part.align.as_ref().and_then(|al| {
+                let rel_start = al.content.start.saturating_sub(part.items.start);
+                let rel_end = al.content.end.saturating_sub(part.items.start);
+                let content = (first + rel_start)..(first + rel_end);
+                if restart.is_some_and(|m| m.turned.is_none()) {
+                    let new_dy = valign_offset(al.valign, room, al.height);
+                    let delta = new_dy - al.dy;
+                    if delta.abs() > 0.0 {
+                        if let Some(slice) = items.get_mut(content.clone()) {
+                            for it in slice {
+                                it.translate(0.0, delta);
+                            }
+                        }
+                        end = end.map(|e| e + delta);
+                    }
+                    (new_dy > 0.0).then_some(CellAlign { content, valign: al.valign, dy: new_dy, height: al.height })
+                } else {
+                    Some(CellAlign { content, valign: al.valign, dy: al.dy, height: al.height })
+                }
+            });
+            cells.push(CellPart { top: part.top, items: first..items.len(), end, align });
+        }
+        Some(RowLayout { height: row.height, items, bottom: row.bottom, edge: row.edge, cells, merge: row.merge.clone() })
+    }
+}
+
+/// [`layout_table`], or with `RowScope::Prefix(n)` only the first `n` rows.
 fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize, scope: RowScope) -> TableLayout {
     let in_cell = matches!(scope, RowScope::All { in_cell: true });
     let style = table_style(ctx, t);
@@ -784,7 +958,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
     let nrows = t.rows.len();
     let layout_count = match scope {
         RowScope::Prefix(n) => n.min(nrows),
-        RowScope::All { .. } | RowScope::Only(..) => nrows,
+        RowScope::All { .. } => nrows,
     };
     // First pass: lay out every cell's content.
 
@@ -793,6 +967,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
     let mut bottoms: Vec<f32> = Vec::with_capacity(layout_count);
     let mut edges: Vec<f32> = Vec::with_capacity(layout_count);
     for (ri, row) in t.rows.iter().take(layout_count).enumerate() {
+        crate::work::steps(1);
         let mut g = row.first_grid();
         let mut cells = Vec::with_capacity(row.cells.len());
         let mut rh = 0.0f32;
@@ -896,8 +1071,19 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                         natural_length(&probe).clamp(4.0, TURNED_MAX)
                     }
                 };
+                let prev_nums = ctx.num_log.replace(Vec::new());
                 let BoxLayout { items, height, floats_bottom, .. } = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
+                let nums = ctx.num_log.take().unwrap_or_default();
+                ctx.num_log = prev_nums.map(|mut prev| {
+                    for &num in &nums {
+                        if !prev.contains(&num) {
+                            prev.push(num);
+                        }
+                    }
+                    prev
+                });
                 let across = height.max(floats_bottom);
+                let snap = (snap.0.subset(&ctx.numbering, &nums), snap.1);
                 turned = Some(Turned { turn, len, across, snap, region, ci, top: margins[0] + band_t });
                 (items, len)
             } else {
@@ -970,12 +1156,8 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
         );
         rows.push(cells);
     }
-    let only = match scope {
-        RowScope::Only(row, room) => Some((row, room)),
-        RowScope::All { .. } | RowScope::Prefix(..) => None,
-    };
     grow_vertical_merges(t, &rows, &mut heights);
-    finish_table_rows(ctx, TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total, only })
+    finish_table_rows(ctx, TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total })
 }
 
 fn grow_vertical_merges(t: &Table, rows: &[Vec<CellBox>], heights: &mut [f32]) {
@@ -1003,26 +1185,6 @@ fn grow_vertical_merges(t: &Table, rows: &[Vec<CellBox>], heights: &mut [f32]) {
     }
 }
 
-/// Remember the fill and background picture (or none) each restart cell gives its merge's continuation.
-fn note_restarts<'a>(
-    merge_fill: &mut std::collections::HashMap<usize, Rgb>,
-    merge_picture: &mut std::collections::HashMap<usize, &'a wordcraft_doc::props::CellPicture>,
-    table: &'a Table,
-    ri: usize,
-    cells: &[CellBox],
-) {
-    for (ci, c) in cells.iter().enumerate().filter(|(_, c)| c.vmerge == VMerge::Restart) {
-        match c.fill {
-            Some(f) => merge_fill.insert(c.g, f),
-            None => merge_fill.remove(&c.g),
-        };
-        match table.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref()) {
-            Some(pic) => merge_picture.insert(c.g, pic),
-            None => merge_picture.remove(&c.g),
-        };
-    }
-}
-
 /// Append a cell's clipped background picture to `items` if it produces any placed images.
 fn push_cell_picture(items: &mut Vec<Placed>, pic: Option<&wordcraft_doc::props::CellPicture>, rect: Rect, story: StoryRef, path: &[u32]) {
     if let Some(pic) = pic {
@@ -1045,8 +1207,6 @@ struct TableRows<'a> {
     edges: Vec<f32>,
     x: f32,
     total: f32,
-    /// Only this row (and the room under its top for its merged cells), when set.
-    only: Option<(usize, f32)>,
 }
 
 /// Total height of a vertical merge from row `ri` (starting at `rh`) through its continuing rows.
@@ -1064,7 +1224,9 @@ fn cont_height(cont: &[Vec<usize>], heights: &[f32], ri: usize, g: usize, rh: f3
 /// rectangles, clipped where the row's exact height or a fixed table's column is too small for
 /// the cell's text.
 fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
-    let TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total, only } = input;
+    let TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total } = input;
+    // Only top-level body tables paginate across pages and re-align crossing vertical merges.
+    let record_merges = story == StoryRef::Body && depth == 1;
     // Grid columns holding a vertical-merge continuation, per row.
     let cont: Vec<Vec<usize>> = t
         .rows
@@ -1086,21 +1248,26 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
     let mut out = Vec::with_capacity(rows.len());
     let mut merge_fill: std::collections::HashMap<usize, Rgb> = std::collections::HashMap::new();
     let mut merge_picture: std::collections::HashMap<usize, &wordcraft_doc::props::CellPicture> = std::collections::HashMap::new();
+    let mut merges: Vec<(usize, Vec<MergeRestart>)> = Vec::new();
     for (ri, cells) in rows.into_iter().enumerate() {
-        if only.is_some_and(|(row, _)| row != ri) {
-            // The restart fills and background pictures of earlier rows still apply to the continuation of a merge.
-            note_restarts(&mut merge_fill, &mut merge_picture, t, ri, &cells);
-            continue;
-        }
         let rh = heights.get(ri).copied().unwrap_or(0.0);
         let exact = t.rows.get(ri).is_some_and(|r| r.props.height_rule == HeightRule::Exact && r.props.height.is_some_and(|h| h > 0.0));
         let mut items = Vec::new();
         let mut merge = MergeEdges::default();
         let mut parts = Vec::with_capacity(cells.len());
+        let mut row_has_merge = false;
+        let mut row_merges: Vec<MergeRestart> = Vec::new();
         for (ci, c) in cells.into_iter().enumerate() {
             let first = items.len();
             // A restart cell spans several rows: its height is their sum.
-            let span_h = if c.vmerge == VMerge::Restart { cont_height(&cont, &heights, ri, c.g, rh) } else { rh };
+            let span_h = if c.vmerge == VMerge::Restart {
+                if cont.get(ri + 1).is_some_and(|v| v.contains(&c.g)) {
+                    row_has_merge = true;
+                }
+                cont_height(&cont, &heights, ri, c.g, rh)
+            } else {
+                rh
+            };
             let rect = Rect::new(c.x, 0.0, c.w, span_h);
             if c.vmerge != VMerge::Continue
                 && let Some(f) = c.fill
@@ -1127,28 +1294,21 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     _ => None,
                 })
                 .fold(c.h, f32::max);
-            // A merged cell's text is drawn with its restart row, even when the merge runs on
-            // over later pages: only the room left on the page it starts on can align it.
-            let align_span = match only {
-                Some((_, room)) if c.vmerge == VMerge::Restart => span_h.min(room.max(0.0)),
-                _ => span_h,
-            };
-            let mut dy = match c.valign {
-                VAlign::Top => 0.0,
-                VAlign::Center => ((align_span - align_h) / 2.0).max(0.0),
-                VAlign::Bottom => (align_span - align_h).max(0.0),
-            };
+            let mut dy = valign_offset(c.valign, span_h, align_h);
             let end = (c.vmerge != VMerge::Continue && c.turned.is_none()).then_some(c.end + dy);
             let mut cell_items = c.items;
+            let mut turned_meta = None;
             if let Some(tn) = c.turned {
                 dy = 0.0;
                 let m = c.margins;
+                let insets = c.h - tn.len;
                 // The lines run the cell's whole height (laid out again if the row grew).
-                let len = (align_span - (c.h - tn.len)).clamp(4.0, TURNED_LIMIT);
+                let len = (span_h - insets).clamp(4.0, TURNED_LIMIT);
                 let mut across = tn.across;
-                if (len - tn.len).abs() > 0.01
+                let snap = if (len - tn.len).abs() > 0.01
                     && let Some(cell) = t.rows.get(ri).and_then(|r| r.cells.get(tn.ci))
                 {
+                    let save = (record_merges && c.vmerge == VMerge::Restart).then(|| tn.snap.clone());
                     let mut cpath = path.to_vec();
                     cpath.extend([ri as u32, tn.ci as u32]);
                     let text = cell_text.iter().find(|(r, _)| *r == tn.region).map(|(_, c)| c);
@@ -1157,21 +1317,17 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     let b = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
                     (cell_items, across) = (b.items, b.height.max(b.floats_bottom));
                     (ctx.counters, ctx.eq_count) = now;
-                }
+                    save
+                } else {
+                    (record_merges && c.vmerge == VMerge::Restart).then_some(tn.snap)
+                };
                 // Lines stack across the cell from its start edge (right for top-to-bottom text,
                 // left for bottom-to-top); the vertical alignment moves them across it.
                 let cw = (c.w - m[1] - m[3]).max(0.0);
-                let off = match c.valign {
-                    VAlign::Top => 0.0,
-                    VAlign::Center => ((cw - across) / 2.0).max(0.0),
-                    VAlign::Bottom => (cw - across).max(0.0),
-                };
-                let (ox, oy) = match tn.turn {
-                    TextDirection::Up => (c.x + m[1] + off, tn.top + len),
-                    _ => (c.x + m[1] + cw - off, tn.top),
-                };
-                for it in &mut cell_items {
-                    it.turn(tn.turn, ox, oy);
+                let frame = TurnedFrame { turn: tn.turn, valign: c.valign, x: c.x, left_margin: m[1], cw, top: tn.top };
+                place_turned(&mut cell_items, frame, len, across);
+                if let Some(snap) = snap {
+                    turned_meta = Some(MergedTurned { content: 0..0, len, insets, frame, region: tn.region, snap });
                 }
             }
             let content = items.len();
@@ -1179,7 +1335,16 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 it.translate(0.0, dy);
                 items.push(it);
             }
-            let align = (dy > 0.0).then_some(CellAlign { content: content..items.len(), valign: c.valign, dy, height: align_h });
+            let content_range = content..items.len();
+            if record_merges && c.vmerge == VMerge::Restart {
+                if let Some(mut tm) = turned_meta {
+                    tm.content = content_range.clone();
+                    row_merges.push(MergeRestart { ci, span_h, turned: Some(tm) });
+                } else if dy > 0.0 {
+                    row_merges.push(MergeRestart { ci, span_h, turned: None });
+                }
+            }
+            let align = (dy > 0.0).then_some(CellAlign { content: content_range, valign: c.valign, dy, height: align_h });
             let b = c.borders;
             let (x0, x1, y0, y1) = (c.x, c.x + c.w, 0.0, rh);
             // Horizontal edges run on over half of each visible vertical edge, so the corners
@@ -1245,6 +1410,9 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             let top = c.margins[0] + c.borders.top.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
             parts.push(CellPart { top, items: first..items.len(), end, align });
         }
+        if row_has_merge && !row_merges.is_empty() {
+            merges.push((ri, row_merges));
+        }
         out.push(RowLayout {
             height: rh,
             items,
@@ -1254,7 +1422,9 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             merge,
         });
     }
-    TableLayout { x, width: total, rows: out }
+    let has_turned_merge = merges.iter().any(|(_, ms)| ms.iter().any(|m| m.turned.is_some()));
+    let cell_text = if has_turned_merge { cell_text } else { Vec::new() };
+    TableLayout { x, width: total, rows: out, merges, cell_text }
 }
 
 /// Split a row at `cut` (points below the row's top) so the part above fits on this page.

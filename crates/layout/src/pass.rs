@@ -84,6 +84,7 @@ fn new_ctx<'a>(
         opts,
         hide_deleted: opts.hides_deleted(StoryRef::Body),
         counters: Counters::default(),
+        num_log: None,
         fields: FieldCtx {
             page: 1,
             pages: totals.pages,

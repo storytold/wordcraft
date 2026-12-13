@@ -27,6 +27,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) cache: &'a mut LayoutCache,
     pub(crate) opts: &'a LayoutOptions,
     pub(crate) counters: Counters,
+    /// List `num` ids touched while laying out a turned cell, to keep only their counter state.
+    pub(crate) num_log: Option<Vec<u32>>,
     pub(crate) fields: FieldCtx,
     pub(crate) notes_hash: u64,
     pub(crate) numbers: HashMap<u32, Arc<ParaLayout>>,
@@ -304,6 +306,11 @@ impl Ctx<'_> {
     }
     pub(crate) fn next_label(&mut self, p: &Paragraph) -> Option<(String, Level)> {
         let n = p.props.numbering.or_else(|| self.doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0)?;
+        if let Some(log) = &mut self.num_log
+            && !log.contains(&n.num)
+        {
+            log.push(n.num);
+        }
         self.counters.next_label_indexed(&self.numbering, n.num, n.level)
     }
 
@@ -611,6 +618,7 @@ mod tests {
             cache: &mut cache,
             opts: &opts,
             counters: Default::default(),
+            num_log: None,
             fields: FieldCtx::default(),
             notes_hash: 0,
             numbers: Default::default(),
