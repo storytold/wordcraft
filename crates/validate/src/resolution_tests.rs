@@ -553,4 +553,71 @@ fn package_indexes_preserve_case_twin_and_leading_slash_semantics() {
     assert!(part_reached(&pkg, "word/charts/chart1.xml"));
     assert!(part_reached(&pkg, "/WORD/charts/chart1.xml"));
     assert!(!part_reached(&pkg, "word/charts/chart2.xml"));
+/// Build a deflated ZIP with a collapsed duplicate `word/_rels/document.xml.rels`: the first
+/// record carries both `aFChunk` (`a`) and `customXml` (`b`) targeting the embedded-DOCX bytes in
+/// `word/chunk.xml`, while the trailing duplicate record carries only `aFChunk` (`a`). With
+/// `pad_dirs` distinct empty directories between them, the raw directory holds `7 + pad_dirs + 1`
+/// records that collapse to `7 + pad_dirs` reader entries.
+fn altchunk_collapsed_rels_zip(pad_dirs: usize) -> Vec<u8> {
+    use std::io::Write;
+    use zip::CompressionMethod;
+    use zip::write::SimpleFileOptions;
+
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let ct = common::content_types_xml(&[], &[("/word/item.xml", "text/xml")]);
+    let doc = common::document_xml(r#"<w:altChunk r:id="a"/><w:p/>"#);
+    let doc_rels_first = common::rels_xml(&format!(
+        r#"<Relationship Id="a" Type="{REL_NS}/aFChunk" Target="chunk.xml"/><Relationship Id="b" Type="{REL_NS}/customXml" Target="chunk.xml"/>"#
+    ));
+    let doc_rels_second = common::rels_xml(&format!(r#"<Relationship Id="a" Type="{REL_NS}/aFChunk" Target="chunk.xml"/>"#));
+    let chunk_rels = common::rels_xml(&format!(r#"<Relationship Id="c" Type="{REL_NS}/customXml" Target="item.xml"/>"#));
+    let embedded_docx = Doc::minimal().build();
+
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let write_file = |w: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>, name: &str, bytes: &[u8]| {
+        w.start_file(name, opts).unwrap();
+        w.write_all(bytes).unwrap();
+    };
+    write_file(&mut w, "[Content_Types].xml", &ct);
+    write_file(&mut w, "_rels/.rels", &common::package_rels_xml());
+    write_file(&mut w, "word/document.xml", &doc);
+    write_file(&mut w, "word/_rels/document.xml.rels", &doc_rels_first);
+    write_file(&mut w, "word/chunk.xml", &embedded_docx);
+    write_file(&mut w, "word/_rels/chunk.xml.rels", &chunk_rels);
+    write_file(&mut w, "word/item.xml", b"<x/>");
+    for i in 0..pad_dirs {
+        w.add_directory(format!("pad/d{i:05}/"), opts).unwrap();
+    }
+    write_file(&mut w, "word/_rels/document.xml.xels", &doc_rels_second);
+    let raw = w.finish().unwrap().into_inner();
+    common::replace_all(&raw, b"word/_rels/document.xml.xels", b"word/_rels/document.xml.rels")
+}
+
+/// PR #8303 delta fix: when a duplicate `.rels` record collapses across the default 20,000-entry
+/// raw-directory boundary, `discovery_complete` stays true while `role_targets_complete` becomes
+/// false. `classified_xml_parts` must not apply the altChunk embedded-package exclusion while
+/// role-target discovery is incomplete, so `word/chunk.xml` stays XML-classified and reports
+/// `XML-MALFORMED` Error instead of being silently dropped.
+#[test]
+fn cr8303_altchunk_exclusion_requires_complete_role_targets_at_default_limits() {
+    let report = validate_bytes(&altchunk_collapsed_rels_zip(19_993));
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+    assert!(
+        report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.severity == Severity::Error && f.part.as_deref() == Some("word/chunk.xml")),
+        "expected XML-MALFORMED Error on word/chunk.xml: {report:?}"
+    );
+}
+
+/// PR #8303 delta fix (compact entry-limit variant): the identical collapsed-duplicate archive
+/// without padding directories validated under `Limits { entries: 7 }` must likewise keep
+/// `word/chunk.xml` XML-classified and report `XML-MALFORMED` Error.
+#[test]
+fn cr8303_altchunk_exclusion_requires_complete_role_targets_under_custom_entry_limit() {
+    let report = validate_bytes_limited(&altchunk_collapsed_rels_zip(0), Limits { entries: 7, ..Limits::default() });
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+    assert!(
+        report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.severity == Severity::Error && f.part.as_deref() == Some("word/chunk.xml")),
+        "expected XML-MALFORMED Error on word/chunk.xml: {report:?}"
+    );
 }

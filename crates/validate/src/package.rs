@@ -1336,11 +1336,6 @@ fn classified_xml_parts(
     let mut role_targets_complete = entries_complete && !has_collapsed_rels && !(unexamined_reader_dups && !rels.is_empty());
     let mut alt_chunk_targets: HashSet<String> = HashSet::new();
     let mut office_document_targets: HashSet<String> = HashSet::new();
-    // An unreadable or partly examined relationships part, or an archive whose entries were not all
-    // examined (truncation, an unidentifiable unreadable entry, an unavailable `_rels/.rels`), leaves
-    // officeDocument and XML-role membership unknown, so no part may be excluded on the strength of
-    // not being the main document or not being an XML role target.
-    let exclusion_sound = discovery_complete && !rels.iter().any(|rp| rp.incomplete);
     for rp in rels {
         if rp.incomplete {
             role_targets_complete = false;
@@ -1366,6 +1361,12 @@ fn classified_xml_parts(
             }
         }
     }
+    // An unreadable or partly examined relationships part, an archive whose entries were not all
+    // examined (truncation, an unidentifiable unreadable entry, an unavailable `_rels/.rels`), or
+    // incomplete role-target discovery (collapsed or unexamined duplicate `.rels` bodies) leaves
+    // officeDocument and XML-role membership unknown, so no part may be excluded on the strength of
+    // not being the main document or not being an XML role target.
+    let exclusion_sound = discovery_complete && role_targets_complete && !rels.iter().any(|rp| rp.incomplete);
     // The manifest is always XML-classified, independently of its own declarations (K1): an
     // Override-only manifest has no effective content type and no relationship role, so without
     // this it would never reach the XML scanner and an illegal reference or malformed syntax
