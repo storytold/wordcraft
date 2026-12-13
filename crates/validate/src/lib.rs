@@ -1270,7 +1270,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
         let l = e.name.to_ascii_lowercase();
         let role = roles.get(&l).copied().unwrap_or_default();
-        if role.is_settings() && e.decode_error.is_some() {
+        if role.is_settings() && (e.content_unavailable || e.decode_error.is_some()) {
             compat_unreadable = true;
             *note_incomplete_parts.entry(l.clone()).or_default() |= scan::NOTE_ALL;
         }

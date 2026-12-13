@@ -621,3 +621,63 @@ fn cr8303_altchunk_exclusion_requires_complete_role_targets_under_custom_entry_l
         "expected XML-MALFORMED Error on word/chunk.xml: {report:?}"
     );
 }
+
+/// PR #8303 CR fix item 1: a settings part skipped by the per-part byte limit has
+/// `content_unavailable = true` and `decode_error = None`. `check_xml` must mark
+/// `compat_unreadable` from content availability so `xml.compat` resolves to `Compat::Unreadable`
+/// (not `Compat::Off`), while preserving `Compat::On` precedence when another readable settings
+/// part sets `w:uiCompat97to2003`, and keeping readable flag-free settings as `Compat::Off`.
+#[test]
+fn cr8303_cr1_byte_skipped_settings_part_marks_compat_unreadable() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let limits = Limits { part_bytes: 512, ..Limits::default() };
+    let oversized_settings = format!(r#"<?xml version="1.0"?><w:settings {NS}><!-- {} --></w:settings>"#, "x".repeat(600));
+    let small_off_settings = format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#);
+    let small_on_settings = format!(r#"<?xml version="1.0"?><w:settings {NS}><w:compat><w:uiCompat97to2003/></w:compat></w:settings>"#);
+
+    // 1. Oversized settings part skipped by byte limit -> Compat::Unreadable.
+    let mut d_skipped = Doc::minimal();
+    d_skipped.add_with_override("word/settings.xml", common::CT_SETTINGS, oversized_settings.clone());
+    d_skipped.set_doc_rels(&format!(r#"<Relationship Id="rS" Type="{REL_NS}/settings" Target="settings.xml"/>"#));
+    let raw_skipped = d_skipped.build();
+    let mut load_acc = Acc::with_limits(limits);
+    let pkg_skipped = package::load(&raw_skipped, &mut load_acc).unwrap();
+    let entry = pkg_skipped.entries.iter().find(|e| e.name == "word/settings.xml").unwrap();
+    assert!(entry.content_unavailable && entry.decode_error.is_none(), "expected byte-skipped settings entry");
+    let xml_skipped = check_xml(&pkg_skipped, &mut Acc::with_limits(limits));
+    assert!(matches!(xml_skipped.compat, Compat::Unreadable), "byte-skipped settings must yield Compat::Unreadable");
+    let report_skipped = validate_bytes_limited(&raw_skipped, limits);
+    assert_eq!(report_skipped.verdict, Verdict::Incomplete, "{report_skipped:?}");
+    assert!(
+        report_skipped.coverage_notes.iter().any(|n| n.contains("a settings part could not be read")),
+        "expected unreadable-settings compat note: {:?}",
+        report_skipped.coverage_notes
+    );
+
+    // 2. Oversized settings part + readable On settings part -> Compat::On precedence preserved.
+    let mut d_on = Doc::minimal();
+    d_on.add_with_override("word/settings.xml", common::CT_SETTINGS, oversized_settings);
+    d_on.add_with_override("word/settings2.xml", common::CT_SETTINGS, small_on_settings);
+    d_on.set_doc_rels(&format!(
+        r#"<Relationship Id="rS1" Type="{REL_NS}/settings" Target="settings.xml"/><Relationship Id="rS2" Type="{REL_NS}/settings" Target="settings2.xml"/>"#
+    ));
+    let raw_on = d_on.build();
+    let pkg_on = package::load(&raw_on, &mut Acc::with_limits(limits)).unwrap();
+    let xml_on = check_xml(&pkg_on, &mut Acc::with_limits(limits));
+    assert!(matches!(xml_on.compat, Compat::On), "readable On settings must still take precedence over unreadable settings");
+
+    // 3. Readable settings part without flag -> Compat::Off (distinct from Unreadable).
+    let mut d_off = Doc::minimal();
+    d_off.add_with_override("word/settings.xml", common::CT_SETTINGS, small_off_settings);
+    d_off.set_doc_rels(&format!(r#"<Relationship Id="rS" Type="{REL_NS}/settings" Target="settings.xml"/>"#));
+    let raw_off = d_off.build();
+    let pkg_off = package::load(&raw_off, &mut Acc::with_limits(limits)).unwrap();
+    let xml_off = check_xml(&pkg_off, &mut Acc::with_limits(limits));
+    assert!(matches!(xml_off.compat, Compat::Off), "readable settings without flag must stay Compat::Off");
+    let report_off = validate_bytes_limited(&raw_off, limits);
+    assert!(
+        !report_off.coverage_notes.iter().any(|n| n.contains("a settings part could not be read")),
+        "readable flag-free settings must not emit unreadable compat note: {:?}",
+        report_off.coverage_notes
+    );
+}
