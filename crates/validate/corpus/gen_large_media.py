@@ -137,7 +137,7 @@ def write_zip_entry(zf: zipfile.ZipFile, name: str, data: bytes, compress_type: 
     zf.writestr(zi, data, compress_type=compress_type, compresslevel=1 if compress_type == zipfile.ZIP_DEFLATED else None)
 
 
-def generate_large_media(out_path: str, target_mb: float, parts_count: int, seed: int) -> dict:
+def generate_large_media(out_path: str, target_mb: float, parts_count: int, seed: int, mismatch_magic: bool = False) -> dict:
     rng = random.Random(seed)
     target_bytes = int(target_mb * 1_000_000)
     per_part = max(4096, target_bytes // parts_count)
@@ -300,6 +300,8 @@ def generate_large_media(out_path: str, target_mb: float, parts_count: int, seed
                 payload = make_jpeg(rng, per_part)
             else:
                 payload = make_bmp(rng, per_part)
+            if mismatch_magic and len(payload) >= 4:
+                payload = b"????" + payload[4:]
             write_zip_entry(zf, name, payload, compress)
             total_uncompressed += len(payload)
             if compress == zipfile.ZIP_STORED:
@@ -316,6 +318,7 @@ def generate_large_media(out_path: str, target_mb: float, parts_count: int, seed
         "stored_entries": stored_count,
         "deflated_entries": deflated_count,
         "seed": seed,
+        "mismatch_magic": mismatch_magic,
     }
 
 
@@ -325,13 +328,18 @@ def main(argv=None) -> int:
     ap.add_argument("--target-mb", type=float, default=150.0, help="target file size in MB (default: 150)")
     ap.add_argument("--parts", type=int, default=30, help="number of media parts (default: 30)")
     ap.add_argument("--seed", type=int, default=8122, help="deterministic RNG seed (default: 8122)")
+    ap.add_argument(
+        "--mismatch-magic",
+        action="store_true",
+        help="replace the first 4 bytes of every media payload with '????' (valid CRCs) to benchmark mismatched-media streaming",
+    )
     args = ap.parse_args(argv)
-    info = generate_large_media(args.out, args.target_mb, args.parts, args.seed)
+    info = generate_large_media(args.out, args.target_mb, args.parts, args.seed, mismatch_magic=args.mismatch_magic)
     print(
         f"OK large-media: path={info['path']} size={info['file_bytes']} "
         f"({info['file_bytes'] / 1e6:.2f} MB) uncompressed={info['uncompressed_bytes']} "
         f"media_parts={info['media_parts']} stored={info['stored_entries']} "
-        f"deflated={info['deflated_entries']} seed={info['seed']}"
+        f"deflated={info['deflated_entries']} seed={info['seed']} mismatch_magic={info['mismatch_magic']}"
     )
     return 0
 
