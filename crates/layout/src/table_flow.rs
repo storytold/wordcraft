@@ -201,8 +201,8 @@ fn split_keeping_nested(doc: &wordcraft_doc::Document, row: &table::RowLayout, r
     table::split_row_keeping_cells(row, nested_keep_cut(doc, row, room))
 }
 
-/// The bottom of content that paints with the restart row, past its own height if needed.
-fn merged_content_bottom(row: &table::RowLayout, unaligned: bool) -> f32 {
+/// The extent of content that paints with the restart row, including ink outside the row box.
+fn merged_content_span(row: &table::RowLayout, unaligned: bool) -> (f32, f32) {
     row.cells
         .iter()
         .filter_map(|cell| {
@@ -212,24 +212,34 @@ fn merged_content_bottom(row: &table::RowLayout, unaligned: bool) -> f32 {
             let content = row.items.get(cell.content.clone())?;
             (rect.h > row.height + 0.01).then_some((content, dy))
         })
-        .flat_map(|(content, dy)| content.iter().filter_map(painted_content_bottom).map(move |bottom| bottom - dy))
-        .fold(0.0, f32::max)
+        .flat_map(|(content, dy)| content.iter().filter_map(painted_content_span).map(move |(top, bottom)| (top - dy, bottom - dy)))
+        .fold((0.0f32, 0.0f32), |(top, bottom), (a, b)| (top.min(a), bottom.max(b)))
 }
 
-fn painted_content_bottom(item: &Placed) -> Option<f32> {
+fn merged_content_bottom(row: &table::RowLayout, unaligned: bool) -> f32 {
+    merged_content_span(row, unaligned).1
+}
+
+fn painted_content_span(item: &Placed) -> Option<(f32, f32)> {
     match item {
         Placed::Cell { .. } | Placed::Object { .. } => None,
         Placed::Rule { x0, y0, x1, y1, border } => {
             let (dx, dy) = (x1 - x0, y1 - y0);
             // Rules have butt caps, so only the perpendicular stroke reaches past an endpoint.
             let length = dx.hypot(dy);
-            (length > 0.0 && border.is_visible()).then(|| y0.max(*y1) + dx.abs() / length * table::border_outset(Some(*border)))
+            (length > 0.0 && border.is_visible()).then(|| {
+                let outset = dx.abs() / length * table::border_outset(Some(*border));
+                (y0.min(*y1) - outset, y0.max(*y1) + outset)
+            })
         }
         Placed::Image { rect, spin, .. }
         | Placed::Shape { rect, spin, .. }
         | Placed::Graphic { rect, spin, .. }
-        | Placed::Clip { rect, spin, .. } => Some(spin.bounds(*rect).bottom()),
-        Placed::Lines { .. } | Placed::Fill { .. } => Some(item.vertical_span().1),
+        | Placed::Clip { rect, spin, .. } => {
+            let bounds = spin.bounds(*rect);
+            Some((bounds.y, bounds.bottom()))
+        }
+        Placed::Lines { .. } | Placed::Fill { .. } => Some(item.vertical_span()),
     }
 }
 
@@ -326,11 +336,11 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             *group = (end, row.height + height);
         }
     }
-    let (repeated_height, header_content_bottom) = tl
-        .rows
-        .iter()
-        .take(header_rows.len())
-        .fold((0.0f32, 0.0f32), |(y, bottom), row| (y + row.height, bottom.max(y + merged_content_bottom(row, false))));
+    let (repeated_height, header_content_top, header_content_bottom) =
+        tl.rows.iter().take(header_rows.len()).fold((0.0f32, 0.0f32, 0.0f32), |(y, top, bottom), row| {
+            let (a, b) = merged_content_span(row, false);
+            (y + row.height, top.min(y + a), bottom.max(y + b))
+        });
     let doc = ctx.doc;
     let kept_next_cannot_start = |ri: usize, room: f32, page_height: f32, fit_merge_content: bool| {
         if ri.checked_sub(1).and_then(|prev| kept.get(prev)).is_some_and(|&(end, _)| end >= ri) {
@@ -349,13 +359,19 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             if boundary >= pb.bottom {
                 return None;
             }
+            let (content_top, content_bottom) = merged_content_span(row, true);
+            let (header_top, header_bottom) = if headers > 0.0 { (header_content_top, header_content_bottom) } else { (0.0, 0.0) };
+            let leading = -(headers + content_top).min(header_top).min(0.0);
+            // Fit the painted band, then start the rows far enough down to clear the drawing
+            // even when a nested rule reaches above its row. Keep headers with the body row.
+            let first = (headers + (row.height + row.edge).max(content_bottom)).max(header_bottom);
             let top = boundary.max(pb.y);
-            // Search past any further band too short to hold the merged restart's content.
-            let first = headers + (row.height + row.edge).max(merged_content_bottom(row, true));
-            let start = fit_inline_fragment(ctx, pb, &tl, (remaining + headers).max(first), first, (top, Some(x)))?;
+            let mut start = fit_inline_fragment(ctx, pb, &tl, (remaining + headers).max(first) + leading, first + leading, (top, Some(x)))?;
+            start.top += leading;
             let room = pb.bottom.min(start.bottom) - start.top - headers;
-            // A band that reaches the page bottom still has to hold the restart's text.
-            row_can_start(ctx.doc, t.rows.get(ri)?, row, room, pb.bottom - pb.top - headers, true).then_some(start)
+            // A band that reaches the page bottom still has to hold the painted content.
+            (header_bottom <= headers + room + 0.01 && row_can_start(ctx.doc, t.rows.get(ri)?, row, room, pb.bottom - pb.top - headers, true))
+                .then_some(start)
         };
     let advance_fragment = |ctx: &mut Ctx, pb: &mut PageBuilder, (ri, row): (usize, &table::RowLayout), remaining: f32, headers: f32| {
         // A drawing can leave too little room even after a column advance. Allow the remaining

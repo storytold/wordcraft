@@ -662,6 +662,11 @@ fn inline_table_moves_nested_paint_with_a_merged_restart_without_moving_short_co
         assert!(rows.iter().all(|(_, cell)| (cell.x - rows[0].1.x).abs() < EPS));
         let content = items.iter().filter(|item| matches!(item, Placed::Lines { path, .. } if path.0 == [1, 2, 0, 0, 0, 0, 0]));
         assert_eq!(content.count(), 1, "the nested label survives once");
+        assert!(
+            items.iter().any(|item| matches!(item, Placed::Rule { x0, y0, x1, y1, border }
+                if border.color == Some(NESTED_BORDER) && y0 == y1 && x0.min(*x1) < later.right() && x0.max(*x1) > later.x)),
+            "a nested horizontal stroke actually crosses the drawing's x span"
+        );
         let outlines = items.iter().filter_map(|item| match item {
             Placed::Rule { x0, y0, x1, y1, border } if border.color == Some(NESTED_BORDER) => {
                 // Double horizontal rules have two outer edges 1.2 widths from the centreline.
