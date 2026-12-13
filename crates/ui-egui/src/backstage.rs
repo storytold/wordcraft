@@ -265,7 +265,7 @@ fn side_menu(ui: &mut Ui, band: f32, current: &str, has_document: bool, show_dis
                     // Only the arrow and its padding take clicks, not the rest of the rail (#3041).
                     let _ = Button::command(BackstagePageCommand::Back)
                         .painted(Label::Empty)
-                        .icon(IconId::new("arrow_left_fixed"))
+                        .icon(IconId::new("chevronLeft"))
                         .variant(Variant::GHOST)
                         .align(HAlign::Start)
                         .show(ui);
