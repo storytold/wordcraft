@@ -306,7 +306,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.Vec*2";
+        collections: "field.bytes*1,field.entries*6,field.incomplete*7,field.rels*1,parser.parse_content_types*1,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -442,7 +442,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
             "the package has no [Content_Types].xml part, so part content types cannot be resolved".to_string(),
         );
     }
-    let ct_collided = case_collided_names.iter().any(|name| name == "[content_types].xml");
+    let ct_collided = has_case_collision(&case_collided_names, "[content_types].xml");
     let mut content_types = ContentTypes { incomplete: !content_types_present && entries_truncated, ..ContentTypes::default() };
     content_types.incomplete |= ct_collided;
     let mut ct_guard = ParseGuard::new(limits.events, limits.depth);
@@ -477,6 +477,9 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let package_rels = rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
     let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
     let discovery_complete = !entries_truncated && !unknown_unreadable && !package_rels_unavailable && !package_rels.is_some_and(|rp| rp.incomplete);
+    let package_rels_collided = has_case_collision(&case_collided_names, "_rels/.rels");
+    let discovery_complete =
+        discovery_complete && !package_rels_collided && !rels.iter().any(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels") && rp.incomplete);
     let xml_parts = classified_xml_parts(&entries, &content_types, &rels, discovery_complete);
     for e in entries.iter_mut().filter(|e| !e.is_dir) {
         if e.decoded.is_some() || e.decode_error.is_some() || e.bytes.is_none() {
@@ -489,7 +492,6 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
 
     acc.ran("PKG-NO-MAIN");
     let package_rels_collapsed = collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
-    let package_rels_collided = case_collided_names.iter().any(|name| name == "_rels/.rels");
     let main_ambiguous = package_rels_collapsed || package_rels_collided || competing_targets(package_rels, is_office_document_relationship);
     if let Some(note) = main_selection_loss(package_rels_collapsed, package_rels_collided, main_ambiguous) {
         acc.note(note.to_string());
@@ -498,7 +500,12 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let main = package_rels
         .and_then(|rp| rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)))
         .and_then(|r| r.target_abs.as_deref())
-        .and_then(|t| canonical(&entries, t));
+        .and_then(|t| {
+            canonical(&entries, t).map(|name| {
+                let trimmed = t.trim_start_matches('/');
+                if has_case_collision(&case_collided_names, &trimmed.to_ascii_lowercase()) { trimmed.to_string() } else { name }
+            })
+        });
     let main = main_selection(main, package_rels_collapsed || package_rels_collided, main_ambiguous, discovery_complete);
     if matches!(main, Resolution::Absent) {
         acc.add(&crate::PKG_NO_MAIN, None, no_main_message(package_rels));
@@ -619,7 +626,7 @@ fn glossary_part(
     if let Some(main) = main {
         let want = rels_part_name(main);
         if case_collided_names.contains(&want.to_ascii_lowercase()) {
-            return Resolution::Ambiguous("owner relationships part has case-colliding entries");
+            return Resolution::Unknown("owner relationships part has case-colliding entries");
         }
         let rp = rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want));
         if competing_targets(rp, |kind| relationship_kind(kind) == Some("glossaryDocument")) {
@@ -633,7 +640,7 @@ fn glossary_part(
             && let Some(t) = &r.target_abs
         {
             if case_collided_names.contains(&t.trim_start_matches('/').to_ascii_lowercase()) {
-                return Resolution::Ambiguous("case-colliding entries compete for this part");
+                return Resolution::Unknown("case-colliding entries compete for this part");
             }
             if let Some(name) = canonical(entries, t) {
                 return Resolution::One(name);
@@ -835,11 +842,44 @@ pub(crate) fn is_xml_part(pkg: &Package, name: &str) -> bool {
     pkg.xml_parts.contains(&name.to_ascii_lowercase())
 }
 
+/// Whether a pre-folded (lowercased, leading-slash-trimmed) part name is in the case-collision
+/// set. Short-circuits when the set is empty so non-colliding packages avoid lookup work.
+fn has_case_collision(case_collided_names: &HashSet<String>, folded_name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    !case_collided_names.is_empty() && case_collided_names.contains(folded_name)
+}
+
 /// Whether `name` (case-insensitive, leading `/` ignored) has ASCII case-colliding twins in the
 /// archive. Part lookup (`canonical_entry` / `entry_by_name`) stays first-match in archive order
 /// for identity/presence; selection and dependent absence checks consult this predicate so results
 /// never depend on which twin appeared first in the ZIP.
 pub(crate) fn is_case_collided(pkg: &Package, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.case_collided_names*2";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if pkg.case_collided_names.is_empty() {
+        return false;
+    }
+    has_case_collision(&pkg.case_collided_names, &name.trim_start_matches('/').to_ascii_lowercase())
+}
+
+/// Like [`is_case_collided`] for a caller that already holds a lowercased, leading-slash-trimmed
+/// part name, avoiding an extra lowercase allocation.
+pub(crate) fn is_case_collided_folded(pkg: &Package, folded_name: &str) -> bool {
     observation_contract! {
         rules: "-";
         collections: "field.case_collided_names*1";
@@ -849,7 +889,25 @@ pub(crate) fn is_case_collided(pkg: &Package, name: &str) -> bool {
         package_loss: "independent";
     }
 
-    pkg.case_collided_names.contains(&name.trim_start_matches('/').to_ascii_lowercase())
+    has_case_collision(&pkg.case_collided_names, folded_name)
+}
+
+/// Whether the relationships part for a pre-folded owner name is case-collided. Short-circuits
+/// before constructing the `.rels` path when the archive has no case collisions.
+pub(crate) fn is_rels_case_collided_folded(pkg: &Package, folded_owner: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.case_collided_names*2";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if pkg.case_collided_names.is_empty() {
+        return false;
+    }
+    has_case_collision(&pkg.case_collided_names, &rels_part_name(folded_owner))
 }
 
 /// Format an explanatory error message when the package lacks a valid main document part.
@@ -1732,6 +1790,9 @@ pub(crate) fn content_unavailable(pkg: &Package, name: &str) -> Resolution<bool>
         package_loss: "independent";
     }
 
+    if is_case_collided(pkg, name) {
+        return Resolution::Ambiguous("case-colliding entries compete for this part");
+    }
     match entry_by_name(pkg, name) {
         Resolution::One(entry) => Resolution::One(entry.content_unavailable),
         Resolution::Absent => Resolution::discovered(None, !pkg.entries_truncated && !pkg.identity_incomplete),

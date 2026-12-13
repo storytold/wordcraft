@@ -543,6 +543,11 @@ fn owner_roots_supported(pkg: &Package, acc: &mut Acc) -> bool {
             OwnerContext::Glossary(name) => (name, "glossaryDocument"),
             OwnerContext::Fallback => continue,
         };
+        if package::is_case_collided(pkg, name) {
+            acc.note(format!("owner root {name} has case-colliding entries; root element check was skipped"));
+            acc.set_incomplete();
+            continue;
+        }
         let Resolution::One(entry) = entry_by_name(pkg, name) else { continue };
         let Some(text) = entry.decoded.as_deref() else { continue };
         let mut reader = xml::XmlReader::new(text);
@@ -1121,7 +1126,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
         let references_complete = scanned.facts_complete && !refs_pooled_capped && pooled_refs.saturating_add(scanned.refs.len()) <= acc.limits.facts;
         let drawing_refs_complete = scanned.drawing_refs_complete && role.is_story() && !role.conflicting();
-        let collided = package::is_case_collided(pkg, &e.name);
+        let collided = package::is_case_collided_folded(pkg, &l);
         record_part_facts(
             &mut parts,
             PartFacts::new(
@@ -1173,7 +1178,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             || scanned.fact_capped
             || scanned.refs_capped
             || scanned.content_part_unresolved
-            || package::is_case_collided(pkg, &rels_part_name(&e.name))
+            || package::is_rels_case_collided_folded(pkg, &l)
         {
             // An element of unresolved namespace named `contentPart` may be the consumer that exempts a customXml
             // part, so it too cannot establish non-consumption. A scan stopped by events/depth cannot establish non-consumption, even when no
@@ -2546,6 +2551,9 @@ fn owner_document_unreadable(pkg: &Package, owner: &OwnerContext) -> bool {
     }
 
     let Some(root) = owner.root() else { return false };
+    if package::is_case_collided(pkg, root) {
+        return true;
+    }
     match package::entry_by_name(pkg, root) {
         Resolution::One(entry) => entry.content_unavailable,
         Resolution::Absent => false,
@@ -2629,7 +2637,7 @@ fn check_owned_ids(
                 refs.append(references(&facts.facts));
                 // The retained copy cannot establish all references from a competing record.
                 // Keep its positive facts, but decide join completeness from the duplicate group.
-                if pkg.collapsed_names.contains(&facts.name) || package::is_case_collided(pkg, &facts.name) {
+                if pkg.collapsed_names.contains(&facts.name) || package::is_case_collided_folded(pkg, part.as_str()) {
                     refs.invalidate("duplicate story reference source");
                 }
             }
