@@ -4807,12 +4807,13 @@ fn compare_style_reuses_body_adopted_list_preserves_num_change_parent_default_pa
     assert_eq!(spacing_st.based_on.as_deref(), Some("Base"), "original parent must be retained");
     assert_eq!(spacing_st.para.num_change.as_deref().map(|nc| nc.original.as_str()), Some("A."));
 
-    for tid in ["MatchedTable", "RevisedTable"] {
-        let t = s.doc.styles.get(tid).expect("table style").table.as_ref().expect("table parts");
-        assert!(t.header_chr.bold == Some(true) && t.header_chr.fmt_change.is_none(), "{tid} header_chr");
-        let fr = t.regions.get(&wordcraft_doc::styles::TablePart::FirstRow).expect("FirstRow region");
-        assert!(fr.chr.italic == Some(true) && fr.chr.ins.is_none() && fr.chr.fmt_change.is_none(), "{tid} FirstRow region");
-    }
+    // A matched table style keeps the original's definition (Compare records no table changes);
+    // only a revised-only one is imported, with its source revisions stripped.
+    assert!(s.doc.styles.get("MatchedTable").expect("table style").table.is_none(), "the matched table style keeps the original's parts");
+    let t = s.doc.styles.get("RevisedTable").expect("table style").table.as_ref().expect("table parts");
+    assert!(t.header_chr.bold == Some(true) && t.header_chr.fmt_change.is_none(), "RevisedTable header_chr");
+    let fr = t.regions.get(&wordcraft_doc::styles::TablePart::FirstRow).expect("FirstRow region");
+    assert!(fr.chr.italic == Some(true) && fr.chr.ins.is_none() && fr.chr.fmt_change.is_none(), "RevisedTable FirstRow region");
 }
 
 /// Verifies that paired CJK paragraphs diff by character by default when within MAX_CHAR_DIFF.
@@ -4913,4 +4914,115 @@ fn style_diffs_reports_pending_numbering_level_only_when_it_differs() {
     let differing = item(&mk(Some(1), Some(2))).expect("differing levels report an item");
     assert_eq!(differing["value"], serde_json::json!(2));
     assert!(item(&mk(Some(2), Some(2))).is_none(), "equal levels omit the item");
+}
+
+/// `compare_docs` that also returns the command result.
+fn compare_docs_result(tag: &str, original: &Document, revised: &Document) -> (Session, Value) {
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-{tag}-orig-{}.json", std::process::id()));
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-{tag}-rev-{}.json", std::process::id()));
+    std::fs::write(&orig_path, serde_json::to_vec(original).unwrap()).unwrap();
+    std::fs::write(&rev_path, serde_json::to_vec(revised).unwrap()).unwrap();
+    let mut s = Session::new(Document::new());
+    let res = s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy(), "author": "Reviewer"}));
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+    (s, res.unwrap())
+}
+
+fn lists_styles_as_not_compared(r: &Value) -> bool {
+    r["notHonoured"].as_array().expect("notHonoured array").iter().any(|v| v == "styles")
+}
+
+/// A table style differing only in its header fill has nothing Compare records: the original's
+/// definition stays, so Reject All has nothing to restore, and the result lists styles as not
+/// compared.
+#[test]
+fn compare_style_keeps_original_table_style_and_lists_it_as_not_compared() {
+    let table_style = |fill| wordcraft_doc::Style {
+        id: "Grid".into(),
+        name: "Grid".into(),
+        kind: wordcraft_doc::StyleKind::Table,
+        table: Some(wordcraft_doc::styles::TableStyleParts { header_fill: Some(fill), ..Default::default() }),
+        ..Default::default()
+    };
+    let mut original = Document::from_text("Body");
+    Arc::make_mut(&mut original.styles).styles.push(table_style(wordcraft_doc::props::Rgb(1, 2, 3)));
+    let mut revised = Document::from_text("Body");
+    Arc::make_mut(&mut revised.styles).styles.push(table_style(wordcraft_doc::props::Rgb(200, 100, 50)));
+
+    let (mut s, r) = compare_docs_result("table-style", &original, &revised);
+    assert_eq!(r["changes"], 0, "an unrecorded difference is not a tracked change");
+    assert!(lists_styles_as_not_compared(&r));
+    let kept = s.doc.styles.get("Grid").expect("Grid style");
+    assert_eq!(kept.table, original.styles.get("Grid").unwrap().table, "the original's table style is kept");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.styles.get("Grid").unwrap().table, original.styles.get("Grid").unwrap().table);
+}
+
+/// Name, next, linked, locked and hidden are not recorded either, but a recorded paragraph
+/// difference of the same style is still applied and tracked.
+#[test]
+fn compare_style_does_not_apply_unrecorded_properties() {
+    let style = |name: &str, next, linked, locked, hidden, space_after| wordcraft_doc::Style {
+        id: "Custom".into(),
+        name: name.into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        next,
+        linked,
+        locked,
+        hidden,
+        para: wordcraft_doc::props::ParaProps { space_after, ..Default::default() },
+        ..Default::default()
+    };
+    let mut original = Document::from_text("Body");
+    Arc::make_mut(&mut original.styles).styles.push(style("Custom", None, None, false, false, Some(6.0)));
+    let mut revised = Document::from_text("Body");
+    Arc::make_mut(&mut revised.styles).styles.push(style("Renamed", Some("Normal".into()), Some("CustomChar".into()), true, true, Some(12.0)));
+
+    let (mut s, r) = compare_docs_result("style-props", &original, &revised);
+    let st = s.doc.styles.get("Custom").expect("Custom style");
+    assert_eq!((st.name.as_str(), &st.next, &st.linked, st.locked, st.hidden), ("Custom", &None, &None, false, false));
+    assert!(lists_styles_as_not_compared(&r));
+    assert_eq!(r["changes"], 1, "the paragraph difference is still tracked");
+    assert_eq!(st.para.space_after, Some(12.0));
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.styles.get("Custom").unwrap(), original.styles.get("Custom").unwrap(), "Reject All restores the original exactly");
+}
+
+/// A list used only by a style, defined identically in the revised file under other num and
+/// abstract ids, is the same list: no numbering change and no duplicate list.
+#[test]
+fn compare_style_only_list_with_other_ids_is_not_a_numbering_change() {
+    let mut original = Document::from_text("Body");
+    let list = Arc::make_mut(&mut original.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    let styled = |num| wordcraft_doc::Style {
+        id: "Listed".into(),
+        name: "Listed".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num, level: 0 }), ..Default::default() },
+        ..Default::default()
+    };
+    Arc::make_mut(&mut original.styles).styles.push(styled(list));
+
+    let mut revised = Document::from_text("Body");
+    revised.numbering = original.numbering.clone();
+    let other = {
+        let numbering = Arc::make_mut(&mut revised.numbering);
+        let abs_id = numbering.abstracts.iter().map(|a| a.id).max().unwrap_or(0) + 7;
+        let n = numbering.nums.iter_mut().find(|n| n.id == list).expect("list");
+        n.id = list + 4;
+        let old_abs = std::mem::replace(&mut n.abstract_id, abs_id);
+        let other = n.id;
+        numbering.abstracts.iter_mut().find(|a| a.id == old_abs).expect("abstract").id = abs_id;
+        other
+    };
+    Arc::make_mut(&mut revised.styles).styles.push(styled(other));
+
+    let (s, r) = compare_docs_result("style-list-ids", &original, &revised);
+    assert_eq!(r["changes"], 0, "the same definition under other ids is no change");
+    let st = s.doc.styles.get("Listed").expect("Listed style");
+    assert_eq!(st.para.numbering, Some(wordcraft_doc::props::NumRef { num: list, level: 0 }));
+    assert!(st.para_change.is_none() && st.para.num_change.is_none(), "no tracked numbering change");
+    assert_eq!(s.doc.numbering.nums.len(), original.numbering.nums.len(), "no duplicate list is added");
+    assert_eq!(s.doc.numbering.abstracts.len(), original.numbering.abstracts.len());
 }

@@ -1853,10 +1853,6 @@ impl Document {
         if used.is_empty() {
             return (BTreeMap::new(), BTreeMap::new());
         }
-        // A definition apart from its own id.
-        let same_abs = |a: &crate::numbering::AbstractNum, b: &crate::numbering::AbstractNum| {
-            a.levels == b.levels && a.name == b.name && a.nsid == b.nsid && a.tmpl == b.tmpl && a.multi_level_type == b.multi_level_type
-        };
         let mut map: BTreeMap<u32, u32> = BTreeMap::new();
         let mut abs_map: BTreeMap<u32, u32> = BTreeMap::new();
         // A list here is taken by one list of `src` at most, so two lists there keep counting
@@ -1877,17 +1873,13 @@ impl Document {
                     continue;
                 };
                 let abs = src.abstracts.iter().find(|a| a.id == n.abstract_id);
-                let same_list = |m: &crate::numbering::Num| {
-                    m.start_overrides == n.start_overrides
-                        && m.level_overrides == n.level_overrides
-                        && match (abs, self.numbering.abstracts.iter().find(|a| a.id == m.abstract_id)) {
-                            (Some(x), Some(y)) => same_abs(x, y),
-                            (None, None) => true,
-                            _ => false,
-                        }
-                };
-                let here =
-                    self.numbering.nums.iter().filter(|m| (!same_id || m.id == id) && !taken.contains(&m.id) && same_list(m)).map(|m| m.id).min();
+                let here = self
+                    .numbering
+                    .nums
+                    .iter()
+                    .filter(|m| (!same_id || m.id == id) && !taken.contains(&m.id) && self.numbering.same_list(m, src, n))
+                    .map(|m| m.id)
+                    .min();
                 if let Some(here) = here {
                     map.insert(id, here);
                     taken.insert(here);
@@ -1906,7 +1898,7 @@ impl Document {
                     continue;
                 };
                 let abstracts = &self.numbering.abstracts;
-                let abstract_id = match abstracts.iter().find(|b| same_abs(a, b)) {
+                let abstract_id = match abstracts.iter().find(|b| crate::numbering::Numbering::same_abstract(a, b)) {
                     Some(b) => Some(b.id),
                     None => crate::parts::free_id(abstracts.iter().map(|b| b.id).max(), abstracts.iter().map(|b| b.id), 0).inspect(|fresh| {
                         Arc::make_mut(&mut self.numbering).abstracts.push(crate::numbering::AbstractNum { id: *fresh, ..a.clone() });

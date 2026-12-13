@@ -162,7 +162,13 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     s.note_body_replaced();
     s.math = None;
     // Style definitions follow the revised document when comparing files.
-    changes += sync_style_definitions(s, &revised, is_text, opts.formatting, &author, &date, &mut maps);
+    let (style_changes, styles_not_compared) = sync_style_definitions(s, &revised, is_text, opts.formatting, &author, &date, &mut maps);
+    changes += style_changes;
+    if styles_not_compared && !not_honoured.contains(&"styles") {
+        // Style differences beyond paragraph, character and numbering formatting (table
+        // formatting, name, next, linked, locked, hidden...) are left as the original has them.
+        not_honoured.push("styles");
+    }
     if show_in != "original" || p::str(v, "original").is_some() {
         // The result is a new, untitled document: saving it never overwrites either file.
         s.path = None;
@@ -197,7 +203,10 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 /// Synchronize style definitions between the original document in `s` and the revised one, and
-/// return how many differed.
+/// return how many differed, with whether any matching style differs in something Compare doesn't
+/// track (table formatting, name, next, linked, locked, hidden...). A matching style keeps the
+/// original's definition for such properties: only paragraph, character and numbering formatting,
+/// which are recorded as tracked changes, are taken from the revised style.
 ///
 /// Styles only in the original are preserved untouched. With `formatting`, matching styles get the
 /// formatting delta recorded as tracked changes (pre-existing `fmt_change` revisions on the revised
@@ -214,11 +223,12 @@ fn sync_style_definitions(
     author: &str,
     date: &str,
     maps: &mut NumberingMaps,
-) -> usize {
+) -> (usize, bool) {
     if is_text {
-        return 0;
+        return (0, false);
     }
     let mut changes = 0usize;
+    let mut not_compared = false;
     if formatting {
         // The author's existing changes must stay recognizable while the loop appends new ones.
         let revisions_before = s.doc.revisions.clone();
@@ -229,16 +239,43 @@ fn sync_style_definitions(
         for new_st in &revised.styles.styles {
             if let Some(idx) = result_styles.styles.iter().position(|st| st.id == new_st.id) {
                 let old_st = matched.entry(idx).or_insert_with(|| result_styles.styles[idx].clone()).clone();
-                let mut updated = new_st.clone();
-                updated.based_on = old_st.based_on.clone();
-                strip_style_revisions(&mut updated);
-                let needs_remapping = !updated.numbering_from_base
-                    && updated.para.numbering.is_some_and(|n| {
-                        n.num != 0 && (old_st.para.numbering != Some(n) || !same_numbering(&s.doc.numbering, &revised.numbering, n.num))
-                    });
-                if needs_remapping {
-                    remap_style_numbering(&mut s.doc, &revised.numbering, &mut updated.para.numbering, maps);
+                let mut src = new_st.clone();
+                strip_style_revisions(&mut src);
+                if !src.numbering_from_base
+                    && let Some(n) = src.para.numbering.filter(|n| n.num != 0)
+                {
+                    // The original's own list stays when the revised one is the same definition
+                    // under other ids (as body paragraphs match them in `adopt_lists`).
+                    let same_list = old_st.para.numbering.filter(|o| o.num != 0 && s.doc.numbering.same_list_as(o.num, &revised.numbering, n.num));
+                    match same_list {
+                        Some(o) => src.para.numbering = Some(wordcraft_doc::props::NumRef { num: o.num, level: n.level }),
+                        None => remap_style_numbering(&mut s.doc, &revised.numbering, &mut src.para.numbering, maps),
+                    }
                 }
+                // Start from the original and take only what is recorded as a tracked change.
+                let mut updated = old_st.clone();
+                if updated.kind != wordcraft_doc::StyleKind::Character {
+                    updated.para = src.para.clone();
+                    updated.para_change = None;
+                    updated.numbering_from_base = src.numbering_from_base;
+                    updated.old_numbering_from_base = src.old_numbering_from_base;
+                    updated.pending_numbering_level = src.pending_numbering_level;
+                    updated.old_pending_numbering_level = src.old_pending_numbering_level;
+                }
+                if updated.kind != wordcraft_doc::StyleKind::Numbering {
+                    updated.chr = src.chr.clone();
+                    updated.chr_change = None;
+                }
+                let mut rest = src;
+                rest.para = updated.para.clone();
+                rest.chr = updated.chr.clone();
+                rest.para_change = updated.para_change.clone();
+                rest.chr_change = updated.chr_change.clone();
+                rest.numbering_from_base = updated.numbering_from_base;
+                rest.old_numbering_from_base = updated.old_numbering_from_base;
+                rest.pending_numbering_level = updated.pending_numbering_level;
+                rest.old_pending_numbering_level = updated.old_pending_numbering_level;
+                not_compared |= rest != updated;
                 result_styles.styles[idx] = updated;
             } else {
                 result_styles.styles.push(clone_revised_style_for_merge(&mut s.doc, &revised.numbering, new_st, maps));
@@ -268,7 +305,7 @@ fn sync_style_definitions(
         crate::cmd::fmt_revisions::recompute_inherited_numbering(&mut result_styles);
         s.doc.styles = Arc::new(result_styles);
     }
-    changes
+    (changes, not_compared)
 }
 
 fn strip_char_revisions(c: &mut CharProps) {
@@ -310,17 +347,6 @@ fn clone_revised_style_for_merge(
         remap_style_numbering(doc, revised_numbering, &mut added.para.numbering, maps);
     }
     added
-}
-
-/// Whether numbering `id` names the same list in both documents: the instance and the abstract
-/// definition it points at, with their overrides. Numbering IDs are document-local, so equal
-/// numbers alone don't make equal lists.
-fn same_numbering(a: &wordcraft_doc::numbering::Numbering, b: &wordcraft_doc::numbering::Numbering, id: u32) -> bool {
-    let (Some(a_abs), Some(b_abs)) = (a.abstract_of(id), b.abstract_of(id)) else {
-        // Two missing abstracts are not a shared list: nothing would define its formatting.
-        return false;
-    };
-    a.num(id) == b.num(id) && a_abs == b_abs
 }
 
 /// One numbering mapping shared by revised styles, with cached used IDs so importing many lists
