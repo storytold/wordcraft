@@ -2132,7 +2132,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
 }
 
 /// Alignment step within a run of changed blocks.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RunPair {
     Diff(usize, usize),
@@ -2140,15 +2140,15 @@ pub(super) enum RunPair {
     Ins(usize),
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 const MAX_RUN_ALIGN_CELLS: usize = 1_000_000;
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn section_incompatible(a: &Paragraph, b: &Paragraph, opts: &CompareOptions, plain_revised: bool) -> bool {
     !plain_revised && opts.formatting && a.section.is_some() != b.section.is_some()
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn positional_fallback(n: usize, m: usize, old_b: &[Arc<Block>], new_b: &[Arc<Block>], opts: &CompareOptions, plain_rev: bool) -> Vec<RunPair> {
     let mut pairs = Vec::with_capacity(n.max(m));
     for x in 0..n.max(m) {
@@ -2171,7 +2171,7 @@ fn positional_fallback(n: usize, m: usize, old_b: &[Arc<Block>], new_b: &[Arc<Bl
 
 /// Pairs blocks in an edited run between exact matches using bounded similarity DP,
 /// falling back to positional pairing when limits or budgets are exceeded.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn align_block_run(
     old_blocks: &[Arc<Block>],
     new_blocks: &[Arc<Block>],
@@ -2202,7 +2202,7 @@ pub(super) fn align_block_run(
     dp_align_from_scores(&scores, old_blocks, new_blocks, opts, plain_revised)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn dp_align_from_scores(scores: &[u32], old_b: &[Arc<Block>], new_b: &[Arc<Block>], opts: &CompareOptions, plain_rev: bool) -> Vec<RunPair> {
     let (n, m) = (old_b.len(), new_b.len());
     let stride = m.saturating_add(1);
@@ -2223,7 +2223,7 @@ fn dp_align_from_scores(scores: &[u32], old_b: &[Arc<Block>], new_b: &[Arc<Block
     backtrack_align_dp(scores, &dp, n, m)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn compute_align_scores(
     old_b: &[Arc<Block>],
     new_b: &[Arc<Block>],
@@ -2247,7 +2247,7 @@ fn compute_align_scores(
     Some(scores)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn backtrack_align_dp(scores: &[u32], dp: &[u32], n: usize, m: usize) -> Vec<RunPair> {
     let stride = m.saturating_add(1);
     let mut pairs = Vec::with_capacity(n.max(m));
