@@ -987,7 +987,7 @@ const REPLAY_PROBE_SIZE: usize = 32;
 /// Strictly above the 8,455,694-byte single-read bound (8,455,434 max RFC 1951 output from one
 /// 8 KiB `zip` `BufReader` chunk + 260-byte `zlib-rs` `INFLATE_FAST_MIN_LEFT` threshold) so every
 /// `Deflated` `ZipFile::read` behaves identically to an unbounded `Vec`.
-const MAX_REPLAY_SCRATCH_BYTES: usize = 9 * 1024 * 1024;
+pub(crate) const MAX_REPLAY_SCRATCH_BYTES: usize = 9 * 1024 * 1024;
 
 fn grow_amortized(cap: usize, len: usize, additional: usize) -> usize {
     cap.saturating_mul(2).max(len.saturating_add(additional)).max(8)
@@ -1150,8 +1150,8 @@ struct ReplayEntry {
 enum LoadEntryResult {
     Done(Entry),
     /// A compressed binary entry failed streaming decompression with a non-checksum error; replay
-    /// through an ephemeral bounded virtual-`Vec` `read_to_end` discard buffer (<= 9 MiB) so
-    /// partial-output budget accounting matches `read_to_end` without accumulating whole-part output.
+    /// through a loader-owned reusable bounded virtual-`Vec` `read_to_end` discard buffer (<= 9 MiB)
+    /// so partial-output budget accounting matches `read_to_end` without accumulating whole-part output.
     ReplayCorrupt(ReplayEntry),
 }
 
@@ -1259,21 +1259,23 @@ fn load_opened_entry<R: Read>(
     }
 }
 
-/// Replay a failed compressed binary stream through a local ephemeral virtual-`Vec` `read_to_end`
-/// discard buffer (lazily grown up to [`MAX_REPLAY_SCRATCH_BYTES`] and dropped immediately on
-/// return) so partial decompressed bytes produced before a DEFLATE/format error match `read_to_end`
-/// byte-for-byte without accumulating whole-part output or retaining replay capacity past this entry.
+/// Replay a failed compressed binary stream through a loader-owned reusable virtual-`Vec`
+/// `read_to_end` discard buffer (lazily allocated on first corrupt entry and capped at
+/// [`MAX_REPLAY_SCRATCH_BYTES`]) so partial decompressed bytes produced before a DEFLATE/format
+/// error match `read_to_end` byte-for-byte without accumulating whole-part output or churning
+/// per-entry large allocations under allocator page retention.
 fn replay_corrupt_binary_entry<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     req: ReplayEntry,
     total: &mut u64,
+    replay_scratch: &mut Vec<u8>,
     io_ctx: &LoadIoContext<'_>,
     acc: &mut Acc,
 ) -> std::io::Result<Entry> {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
-        scope: "ephemeral replay scratch buffer allocated per failing compressed binary entry and dropped before returning";
+        scope: "reusable loader-owned replay scratch buffer lazily grown up to 9 MiB across failing compressed binary entries";
         loss: "archive reopen or decompression failure";
         fallback: "propagate OS I/O or changed-file errors on disk sources; charge exact read_to_end partial byte count and mark part incomplete";
         package_loss: "independent";
@@ -1296,9 +1298,11 @@ fn replay_corrupt_binary_entry<R: Read + Seek>(
             return Ok(blank_entry(name, false));
         }
     };
-    let mut replay_scratch = Vec::new();
-    let read_res = stream_discard_with_read_to_end_bounds(&mut f, meta.declared_size, read_cap, &mut replay_scratch);
-    drop(replay_scratch);
+    #[cfg(test)]
+    let replay_before = (replay_scratch.as_ptr() as usize, replay_scratch.capacity());
+    let read_res = stream_discard_with_read_to_end_bounds(&mut f, meta.declared_size, read_cap, replay_scratch);
+    #[cfg(test)]
+    tests::record_replay_scratch(replay_before, (replay_scratch.as_ptr() as usize, replay_scratch.capacity()));
     io_ctx.check_io_error()?;
     match read_res {
         Err(partial) => {
@@ -1405,7 +1409,7 @@ fn decode_unconventional_xml_entries(
 pub(crate) fn load<'a>(source: impl Into<ArchiveSource<'a>>, acc: &mut Acc) -> std::io::Result<Option<Package>> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.entries*7,field.incomplete*5,field.rels*1,parser.parse_content_types*1,type.Vec*1";
+        collections: "field.entries*7,field.incomplete*5,field.rels*1,parser.parse_content_types*1,type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1437,6 +1441,7 @@ pub(crate) fn load<'a>(source: impl Into<ArchiveSource<'a>>, acc: &mut Acc) -> s
     // nothing can be concluded about what is absent from the package while it is set.
     let mut unknown_unreadable = false;
     let mut scratch = vec![0u8; SCRATCH_BUF_BYTES];
+    let mut replay_scratch = Vec::new();
     for i in 0..limit {
         // The identity is read before opening: `by_index` holds a mutable borrow of the archive for
         // the whole match, so the name must be cloned first. Both come from the same table, keyed by
@@ -1493,10 +1498,12 @@ pub(crate) fn load<'a>(source: impl Into<ArchiveSource<'a>>, acc: &mut Acc) -> s
             LoadEntryResult::Done(entry) => entries.push(entry),
             LoadEntryResult::ReplayCorrupt(req) => {
                 drop(f);
-                entries.push(replay_corrupt_binary_entry(&mut zip, req, &mut total, &io_ctx, acc)?);
+                entries.push(replay_corrupt_binary_entry(&mut zip, req, &mut total, &mut replay_scratch, &io_ctx, acc)?);
             }
         }
     }
+    drop(replay_scratch);
+    drop(scratch);
     let summary = capture_reader_summary(&zip, limits.entries);
     drop(zip);
 
@@ -4070,6 +4077,9 @@ fn attr_plain(e: &BytesStart, name: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::{ReplayScratchEvent, trace_replay_scratch};
+
+#[cfg(test)]
 mod tests {
     include!("zip_name_tests.rs");
 
@@ -4376,6 +4386,45 @@ mod tests {
         assert_eq!(aligned(&["word/media/a/b c.png", "word/media/a/b%20c.png"], "media/a%2Fb%20c.png", true), "word/media/a%2Fb%20c.png");
         assert_eq!(aligned(&["word/media/café.png"], "media/caf%C3%A9.png", true), "word/media/café.png");
         assert_eq!(aligned(&["word/media/café image.png"], "media/caf%C3%A9%20image.png", true), "word/media/caf%C3%A9%20image.png");
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct ReplayScratchEvent {
+        pub(crate) before_ptr: usize,
+        pub(crate) before_cap: usize,
+        pub(crate) after_ptr: usize,
+        pub(crate) after_cap: usize,
+    }
+
+    std::thread_local! {
+        static REPLAY_SCRATCH_TRACE: std::cell::RefCell<Option<Vec<ReplayScratchEvent>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn record_replay_scratch(before: (usize, usize), after: (usize, usize)) {
+        REPLAY_SCRATCH_TRACE.with(|slot| {
+            if let Some(events) = slot.borrow_mut().as_mut() {
+                events.push(ReplayScratchEvent { before_ptr: before.0, before_cap: before.1, after_ptr: after.0, after_cap: after.1 });
+            }
+        });
+    }
+
+    pub(crate) fn trace_replay_scratch<R>(f: impl FnOnce() -> R) -> (R, Vec<ReplayScratchEvent>) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                REPLAY_SCRATCH_TRACE.with(|slot| {
+                    *slot.borrow_mut() = None;
+                });
+            }
+        }
+        REPLAY_SCRATCH_TRACE.with(|slot| {
+            *slot.borrow_mut() = Some(Vec::new());
+        });
+        let _guard = Reset;
+        let out = f();
+        let events = REPLAY_SCRATCH_TRACE.with(|slot| slot.borrow_mut().take().unwrap_or_default());
+        (out, events)
     }
 
     #[derive(Clone, Copy)]

@@ -12284,6 +12284,127 @@ mod budget_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// M5 (Fix Round 4) regression: consecutive corrupt-DEFLATE replays inside one `package::load`
+    /// run must lazily allocate a single loader-owned replay scratch buffer, reuse it across every
+    /// subsequent corrupt entry without reallocating once sized, never exceed
+    /// `MAX_REPLAY_SCRATCH_BYTES`, and preserve exact multi-entry `read_to_end` charge accounting.
+    #[test]
+    fn corrupt_deflate_replays_reuse_single_bounded_scratch_across_entries() {
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        )
+        .into_bytes();
+        let pkg_rels = package_rels();
+        let doc_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/bullet.png"/></Relationships>"#.as_bytes().to_vec();
+        let doc = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId1"/></w:drawing></w:r></w:p></w:body></w:document>"#
+        )
+        .into_bytes();
+        let meta_bytes = (ct.len() + pkg_rels.len() + doc_rels.len() + doc.len()) as u64;
+
+        // Clean archive must never trigger replay allocation.
+        let valid_png = b"\x89PNG\r\n\x1a\n";
+        let clean_pkg = raw_zip_entries(&[
+            ("[Content_Types].xml", 0, test_crc32(&ct), ct.len() as u32, &ct),
+            ("_rels/.rels", 0, test_crc32(&pkg_rels), pkg_rels.len() as u32, &pkg_rels),
+            ("word/_rels/document.xml.rels", 0, test_crc32(&doc_rels), doc_rels.len() as u32, &doc_rels),
+            ("word/document.xml", 0, test_crc32(&doc), doc.len() as u32, &doc),
+            ("word/media/bullet.png", 0, test_crc32(valid_png), valid_png.len() as u32, valid_png),
+        ]);
+        let (clean_report, clean_events) = package::trace_replay_scratch(|| validate_bytes(&clean_pkg));
+        assert_eq!(clean_report.verdict, Verdict::Pass);
+        assert!(clean_events.is_empty(), "clean archive must not allocate replay scratch: {clean_events:?}");
+
+        // Three corrupt-final-block level-9 entries: a smaller entry followed by two larger
+        // identical entries so entry 1 allocates lazily, entry 2 receives entry 1's buffer and
+        // grows within the 9 MiB cap, and entry 3 reuses entry 2's allocation with zero realloc.
+        let mut small_plain = vec![0u8; 4_000_000];
+        small_plain[..4].copy_from_slice(b"\x89PNG");
+        let small_corrupt = corrupt_final_block_deflate(&small_plain, 9);
+
+        let mut large_plain = vec![0u8; 24_000_000];
+        large_plain[..4].copy_from_slice(b"\x89PNG");
+        let large_corrupt = corrupt_final_block_deflate(&large_plain, 9);
+
+        // Deflated 9 MiB zero-filled PNG (~9 KiB compressed) so `admit_total` exceeds
+        // `meta + c1 + c2 + declared_size(p3)` and all three corrupt entries open and replay.
+        let bullet_plain = vec![0u8; 9_000_000];
+        let bullet_crc = test_crc32(&bullet_plain);
+        let bullet_len = bullet_plain.len() as u64;
+        let bullet_deflated = deflate_raw_at_level(&bullet_plain, 1);
+
+        let multi_pkg = raw_zip_entries(&[
+            ("[Content_Types].xml", 0, test_crc32(&ct), ct.len() as u32, &ct),
+            ("_rels/.rels", 0, test_crc32(&pkg_rels), pkg_rels.len() as u32, &pkg_rels),
+            ("word/_rels/document.xml.rels", 0, test_crc32(&doc_rels), doc_rels.len() as u32, &doc_rels),
+            ("word/document.xml", 0, test_crc32(&doc), doc.len() as u32, &doc),
+            ("word/media/p1.png", 8, 0, small_plain.len() as u32, &small_corrupt),
+            ("word/media/p2.png", 8, 0, large_plain.len() as u32, &large_corrupt),
+            ("word/media/p3.png", 8, 0, large_plain.len() as u32, &large_corrupt),
+            ("word/media/bullet.png", 8, bullet_crc, bullet_len as u32, &bullet_deflated),
+        ]);
+
+        let part_cap = 64 * 1024 * 1024;
+        let c1 = read_to_end_oracle_charged(&multi_pkg, 4, part_cap);
+        let c2 = read_to_end_oracle_charged(&multi_pkg, 5, part_cap);
+        let c3 = read_to_end_oracle_charged(&multi_pkg, 6, part_cap);
+        assert_eq!(c2, c3);
+        let admit_total = meta_bytes + c1 + c2 + c3 + bullet_len;
+        let admit_limits = Limits { part_bytes: part_cap, total_bytes: admit_total, ..Limits::default() };
+        let skip_limits = Limits { part_bytes: part_cap, total_bytes: admit_total - 1, ..Limits::default() };
+
+        let assert_trace_reused = |label: &str, events: &[package::ReplayScratchEvent]| {
+            assert_eq!(events.len(), 3, "{label}: expected 3 replay events, got {events:?}");
+            // Entry 1 starts unallocated (lazy) and stays within MAX_REPLAY_SCRATCH_BYTES.
+            assert_eq!(events[0].before_cap, 0, "{label}: first replay must start lazily unallocated");
+            assert!(
+                events[0].after_cap > 0 && events[0].after_cap <= package::MAX_REPLAY_SCRATCH_BYTES,
+                "{label}: entry 1 cap out of bounds: {:?}",
+                events[0]
+            );
+            // Entry 2 receives entry 1's live allocation and stays within cap.
+            assert_eq!(events[1].before_ptr, events[0].after_ptr, "{label}: entry 2 must receive entry 1's buffer");
+            assert_eq!(events[1].before_cap, events[0].after_cap, "{label}: entry 2 must receive entry 1's capacity");
+            assert!(
+                events[1].after_cap >= events[0].after_cap && events[1].after_cap <= package::MAX_REPLAY_SCRATCH_BYTES,
+                "{label}: entry 2 cap out of bounds: {:?}",
+                events[1]
+            );
+            // Entry 3 (same size as entry 2) reuses the exact same allocation with zero reallocation.
+            assert_eq!(events[2].before_ptr, events[1].after_ptr, "{label}: entry 3 must receive entry 2's buffer");
+            assert_eq!(events[2].before_cap, events[1].after_cap, "{label}: entry 3 must receive entry 2's capacity");
+            assert_eq!(events[2].after_ptr, events[1].after_ptr, "{label}: entry 3 must not reallocate scratch");
+            assert_eq!(events[2].after_cap, events[1].after_cap, "{label}: entry 3 must keep exact scratch capacity");
+            assert!(events[2].after_cap <= package::MAX_REPLAY_SCRATCH_BYTES);
+        };
+
+        let dir = std::env::temp_dir().join(format!("wc-validate-m5-reuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc_path = dir.join("multi-corrupt.docx");
+        std::fs::write(&doc_path, &multi_pkg).unwrap();
+
+        let (rb_admit, ev_b_admit) = package::trace_replay_scratch(|| validate_bytes_limited(&multi_pkg, admit_limits));
+        let (rp_admit, ev_p_admit) = package::trace_replay_scratch(|| validate_path_limited(&doc_path, admit_limits).unwrap());
+        assert_trace_reused("bytes-admit", &ev_b_admit);
+        assert_trace_reused("path-admit", &ev_p_admit);
+        assert_eq!(serde_json::to_string(&rb_admit).unwrap(), serde_json::to_string(&rp_admit).unwrap());
+        assert_eq!(rb_admit.verdict, Verdict::Fail);
+        assert!(rb_admit.findings.iter().any(|f| f.rule == "MEDIA-MAGIC" && f.part.as_deref() == Some("word/media/bullet.png")));
+        assert_eq!(rb_admit.coverage_notes.len(), 3);
+
+        let (rb_skip, ev_b_skip) = package::trace_replay_scratch(|| validate_bytes_limited(&multi_pkg, skip_limits));
+        let (rp_skip, ev_p_skip) = package::trace_replay_scratch(|| validate_path_limited(&doc_path, skip_limits).unwrap());
+        assert_trace_reused("bytes-skip", &ev_b_skip);
+        assert_trace_reused("path-skip", &ev_p_skip);
+        assert_eq!(serde_json::to_string(&rb_skip).unwrap(), serde_json::to_string(&rp_skip).unwrap());
+        assert_eq!(rb_skip.verdict, Verdict::Incomplete);
+        assert!(rb_skip.findings.is_empty());
+        assert_eq!(rb_skip.coverage_notes.len(), 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// B3 regression: backward file search must find a CDFH signature at offset 0 even when it
     /// straddles the first 64 KiB window boundary (file lengths 131,091..=131,093).
     #[test]
