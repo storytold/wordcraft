@@ -569,11 +569,38 @@ fn mark_break_opportunities(clusters: &mut [Cluster], bt: &BreakText, rp: &Resol
     let cs_slash = |i: usize| !cs_slashes.is_empty() && bt.to_para(i + 1).is_some_and(|end| cs_slashes.contains(&(end - 1)));
     let opps: std::collections::HashSet<usize> = break_positions(&bt.text, rp, &cs_slash).into_iter().filter_map(|i| bt.to_para(i)).collect();
     let has_thai = !crate::kinsoku::thai_text_runs(&bt.text).is_empty();
-    for c in clusters {
+    for c in clusters.iter_mut() {
         c.break_after = opps.contains(&c.end) || matches!(c.kind, ClKind::Object(_) | ClKind::Tab);
         c.emergency_break_after = has_thai
             && matches!(c.kind, ClKind::Text | ClKind::Space)
             && bt.to_visible(c.end).is_some_and(|i| crate::kinsoku::is_safe_line_break(&bt.text, i));
+    }
+    glue_objects(clusters);
+}
+
+/// An inline object that takes room on the line (an inline picture, equation, legacy form check
+/// box or inline shape) is a character of the word it touches: Word keeps it and the text right
+/// after it (no space between) on one line. Zero-size objects (float anchors, empty separators)
+/// keep their break.
+///
+/// Touching sized objects (only markers between them) go with that word as one unit, as in Word:
+/// `glue` is where the run of sized objects starts while only objects and markers follow it;
+/// markers between them and the text keep no break either.
+pub(crate) fn glue_objects(clusters: &mut [Cluster]) {
+    let mut glue: Option<usize> = None;
+    for i in 0..clusters.len() {
+        let Some(kind) = clusters.get(i).map(|c| (c.kind, c.adv > 0.0 || c.obj_h > 0.0)) else { break };
+        match kind {
+            (ClKind::Marker, _) => {}
+            (ClKind::Text, _) => {
+                for c in glue.and_then(|g| clusters.get_mut(g..i)).into_iter().flatten() {
+                    c.break_after = false;
+                }
+                glue = None;
+            }
+            (ClKind::Object(_), true) => glue = glue.or(Some(i)),
+            _ => glue = None,
+        }
     }
 }
 
@@ -1071,7 +1098,7 @@ mod break_tests {
         let hyphen = text.find('-').unwrap() + 1;
         let thai_start = text.find('ท').unwrap();
         let thai_word_end = thai_start + "ทรัพยากร".len();
-        let breaks = super::break_positions(text, &rp);
+        let breaks = super::break_positions(text, &rp, &|_| false);
         assert!(breaks.contains(&hyphen), "hyphen before slash remains a break: {breaks:?}");
         assert!(breaks.contains(&thai_word_end), "Thai dictionary word boundary remains a break: {breaks:?}");
         assert!(!breaks.contains(&(thai_start + 'ท'.len_utf8())), "no break inside the Thai word: {breaks:?}");
