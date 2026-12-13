@@ -705,18 +705,14 @@ fn is_tombstone_name(name: &str) -> bool {
 fn complete_internal_targets(pkg: &Package) -> Option<CompleteSet<String>> {
     observation_contract! {
         rules: "-";
-        collections: "access.into_complete_set*1,field.case_collided_names*1,field.collapsed_names*1,field.rels*3,type.CompleteSet*1,type.Observed*1";
+        collections: "access.into_complete_set*1,field.collapsed_names*1,field.rels*3,type.CompleteSet*1,type.Observed*1";
         scope: "all package relationship declarations; conservative superset of explicit and implicit consumers";
         loss: "entry discovery incomplete, collapsed relationship records, or a malformed, unrecognized or incomplete relationship source";
         fallback: "withhold all non-consumption conclusions";
         package_loss: "independent";
     }
 
-    if !ownership_discovery_complete(pkg)
-        || !pkg.collapsed_names.is_empty()
-        || !pkg.case_collided_names.is_empty()
-        || pkg.rels.iter().any(|rp| !rp.inventory_complete)
-    {
+    if !ownership_discovery_complete(pkg) || !pkg.collapsed_names.is_empty() || pkg.rels.iter().any(|rp| !rp.inventory_complete) {
         return None;
     }
     let targets = pkg.rels.iter().flat_map(|rp| &rp.rels).filter_map(|rel| rel.target_abs.as_deref().map(str::to_ascii_lowercase));
@@ -4472,14 +4468,14 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
 fn possible_drawing_targets(pkg: &Package, xml: &XmlScan) -> Option<CompleteSet<String>> {
     observation_contract! {
         rules: "-";
-        collections: "access.into_complete_set*2,access.is_complete*1,access.missing*1,access.prefix*1,field.case_collided_names*1,field.collapsed_names*1,field.entries*1,field.parts*1,field.references*2,field.rels*2,type.CompleteSet*1,type.HashMap*2,type.HashSet*1,type.Observed*2";
+        collections: "access.into_complete_set*2,access.is_complete*1,access.missing*1,access.prefix*1,field.collapsed_names*1,field.entries*1,field.parts*1,field.references*2,field.rels*2,type.CompleteSet*1,type.HashMap*2,type.HashSet*1,type.Observed*2";
         scope: "package relationship targets possibly consumed by drawings; join complete per-story reference sets by owning relationship part";
         loss: "package relationship discovery incomplete; source missing or unexamined, duplicate owner identity, skipped markup, unmodeled relationship attributes, or reference budget";
         fallback: "unknown owner usage leaves every internal target of its declarations possible; incomplete package discovery withholds non-consumption entirely";
         package_loss: "independent";
     }
 
-    if !ownership_discovery_complete(pkg) || !pkg.collapsed_names.is_empty() || !pkg.case_collided_names.is_empty() {
+    if !ownership_discovery_complete(pkg) || !pkg.collapsed_names.is_empty() {
         return None;
     }
     let mut sources: HashMap<String, Option<&PartFacts>> = HashMap::new();

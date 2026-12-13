@@ -1809,3 +1809,94 @@ fn cr5_4903320480_one_sided_colliding_rels_edge_does_not_establish_ownership() {
         );
     }
 }
+
+/// CR 4903320465: an unrelated case collision between ordinary data parts (`word/foo.bin` /
+/// `word/Foo.bin`) cannot hide a relationship declaration, so `complete_internal_targets` must
+/// keep the complete inventory and keep an unreferenced tombstone `[trash]/0001.dat` as a
+/// coverage note rather than escalating it to a `CT-UNDECLARED` Error.
+#[test]
+fn cr5_4903320465_unrelated_data_collision_preserves_tombstone_coverage_note() {
+    let mut base = Doc::minimal();
+    base.set("[Content_Types].xml", content_types_xml(&[("bin", "application/octet-stream")], &[]));
+    base.set("[trash]/0001.dat", vec![0xff, 0xff, 0xff, 0xff]);
+
+    let control = validate_bytes(&base.build());
+    assert!(
+        !control.findings.iter().any(|f| f.rule == "CT-UNDECLARED"),
+        "control must not emit CT-UNDECLARED Error for unreferenced tombstone: {:?}",
+        control.findings
+    );
+    assert!(
+        control.coverage_notes.iter().any(|n| n.contains("CT-UNDECLARED:") && n.contains("[trash]/0001.dat")),
+        "control must record tombstone coverage note: {:?}",
+        control.coverage_notes
+    );
+
+    let reports = validate_cd_permutations(&base, &[("word/foo.bin", b"a".to_vec()), ("word/Foo.bin", b"b".to_vec())]);
+    assert_all_permutations_invariant(&reports, "CR 4903320465 unrelated data collision + tombstone");
+    assert!(
+        !reports[0].findings.iter().any(|f| f.rule == "CT-UNDECLARED"),
+        "unrelated data-part collision must not turn tombstone coverage note into CT-UNDECLARED Error: {:?}",
+        reports[0].findings
+    );
+    assert!(
+        reports[0].coverage_notes.iter().any(|n| n.contains("CT-UNDECLARED:") && n.contains("[trash]/0001.dat")),
+        "unrelated data-part collision must preserve tombstone coverage note: {:?}",
+        reports[0].coverage_notes
+    );
+}
+
+/// CR 4903320477: an unrelated data-part collision must not discard `possible_drawing_targets` and
+/// escalate an unused media part's `MEDIA-MAGIC` Warning into an Error, while an ambiguous
+/// (case-colliding) drawing owner still keeps all its `.rels` targets possible (`Error`).
+#[test]
+fn cr5_4903320477_unrelated_data_collision_preserves_unused_media_magic_warning() {
+    // 1. Unrelated data-part collision keeps unused media downgraded to Warning.
+    {
+        let mut base = Doc::minimal();
+        base.set("[Content_Types].xml", content_types_xml(&[("bin", "application/octet-stream"), ("png", "image/png")], &[]));
+        base.set("word/media/unused.png", b"not a png".to_vec());
+
+        let control = validate_bytes(&base.build());
+        assert!(
+            control
+                .findings
+                .iter()
+                .any(|f| f.rule == "MEDIA-MAGIC" && f.part.as_deref() == Some("word/media/unused.png") && f.severity == Severity::Warning),
+            "control must grade unused media mismatch as Warning: {:?}",
+            control.findings
+        );
+
+        let reports = validate_cd_permutations(&base, &[("word/foo.bin", b"a".to_vec()), ("word/Foo.bin", b"b".to_vec())]);
+        assert_all_permutations_invariant(&reports, "CR 4903320477 unrelated data collision + unused media");
+        assert!(
+            reports[0]
+                .findings
+                .iter()
+                .any(|f| f.rule == "MEDIA-MAGIC" && f.part.as_deref() == Some("word/media/unused.png") && f.severity == Severity::Warning),
+            "unrelated data-part collision must not escalate unused MEDIA-MAGIC Warning to Error: {:?}",
+            reports[0].findings
+        );
+    }
+
+    // 2. Ambiguous drawing owner (`word/document.xml` vs `word/Document.xml`) keeps declared targets
+    // possible so `word/media/declared.png` retains `Error` in both archive orders.
+    {
+        let mut base = Doc::minimal();
+        base.remove("word/document.xml");
+        base.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
+        base.set_doc_rels(&rel("rImg", "image", "media/declared.png"));
+        base.set("word/media/declared.png", b"not a png".to_vec());
+        let plain_doc = document_xml("<w:p/>");
+        let reports = validate_cd_permutations(&base, &[("word/document.xml", plain_doc.clone()), ("word/Document.xml", plain_doc)]);
+        assert_all_permutations_invariant(&reports, "CR 4903320477 ambiguous drawing owner keeps targets possible");
+        assert!(
+            reports[0]
+                .findings
+                .iter()
+                .any(|f| f.rule == "MEDIA-MAGIC" && f.part.as_deref() == Some("word/media/declared.png") && f.severity == Severity::Error),
+            "ambiguous drawing owner must keep declared target possible (MEDIA-MAGIC Error): {:?}",
+            reports[0].findings
+        );
+    }
+}
