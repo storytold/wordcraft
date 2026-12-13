@@ -2171,6 +2171,43 @@ fn fld_ends_beyond_nested_skipped_begins_are_still_unbalanced() {
     assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
 }
 
+/// A nested mc:AlternateContent starts each alternative from the incoming open count and can lower it: an outer
+/// begin closed by an end in both inner alternatives leaves nothing open, so the visible end after the block is
+/// extra whichever branch is chosen.
+#[test]
+fn fld_end_after_nested_block_that_closes_the_outer_begin_in_every_alternative_is_unbalanced() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent><mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"begin\"/>",
+        "<mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"end\"/></mc:Choice>",
+        "<mc:Fallback><w:fldChar w:fldCharType=\"end\"/></mc:Fallback>",
+        "</mc:AlternateContent></mc:Choice><mc:Fallback><w:t/></mc:Fallback></mc:AlternateContent></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+}
+
+/// When only one inner alternative closes the outer begin, the other leaves it open, so the end after the block
+/// stays excused (no FLD-UNBALANCED; the verdict is Incomplete, not Fail).
+#[test]
+fn fld_end_after_nested_block_that_closes_the_outer_begin_in_one_alternative_is_excused() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        "<w:p><w:r><mc:AlternateContent><mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"begin\"/>",
+        "<mc:AlternateContent>",
+        "<mc:Choice Requires=\"w\"><w:fldChar w:fldCharType=\"end\"/></mc:Choice>",
+        "<mc:Fallback><w:t/></mc:Fallback>",
+        "</mc:AlternateContent></mc:Choice><mc:Fallback><w:t/></mc:Fallback></mc:AlternateContent></w:r>",
+        "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>",
+    ));
+    let report = validate(&d);
+    assert!(!has(&report, "FLD-UNBALANCED"), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+}
+
 /// A field complete inside each branch of an mc:AlternateContent (a text box with a page number, say) leaves no
 /// begin open when its branch closes, so it cannot excuse a stray field end after the block.
 #[test]

@@ -1531,7 +1531,7 @@ fn open_attributes<'a>(e: &'a BytesStart<'_>, out: &mut PartScan) -> Option<Vec<
 fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.alt_stack*1,field.frames*1,type.Vec*1";
+        collections: "field.alt_stack*2,field.frames*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1545,6 +1545,7 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
     if is_alt {
         state.alt_depth += 1;
         state.alt_seq += 1;
+        let fld_in = state.alt_stack.last().filter(|outer| outer.branch != 0).map_or(0, |outer| outer.fld_open);
         state.alt_stack.push(AltCtx {
             seq: state.alt_seq,
             branch: 0,
@@ -1557,7 +1558,8 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
             in_pending_fallback: false,
             pending_dml_findings: Vec::new(),
             fld_open: 0,
-            fld_max_open: 0,
+            fld_in,
+            fld_max_open: None,
         });
         if !state.alt_noted {
             acc.note(format!("{part} contains mc:AlternateContent; its contents were skipped"));
@@ -1596,7 +1598,7 @@ fn exit_alt(state: &mut State, part: &str, out: &mut PartScan, acc: &mut Acc) {
     let Some(closed) = state.alt_stack.pop() else {
         return;
     };
-    hand_out_fld_begins(state, closed.fld_max_open);
+    hand_out_fld_begins(state, closed.fld_max_open.unwrap_or(closed.fld_in));
     if closed.pending_dml_findings.is_empty() {
         return;
     }
@@ -2827,12 +2829,16 @@ struct AltCtx {
     /// `mc:Fallback`, deferred until this block closes (or handed to the nearest pending outer
     /// block when nested) so `Error` requires selection proven at block close.
     pending_dml_findings: Vec<String>,
-    /// `w:fldChar` begins (or ones of unreadable type) seen in the current branch and not yet closed by an end in
-    /// that branch.
+    /// `w:fldChar` begins (or ones of unreadable type) open in the current branch: those it inherits from
+    /// `fld_in`, plus its own, minus the ends that close one.
     fld_open: u32,
-    /// The largest `fld_open` any closed branch of this block left: only one branch is ever used, so this is how
-    /// many begins the block can leave open, handed outward when the block closes.
-    fld_max_open: u32,
+    /// The open count this block starts with: the enclosing branch's `fld_open` when nested inside one, else 0.
+    /// Every branch starts from it, and a block with no branch leaves it unchanged.
+    fld_in: u32,
+    /// The largest `fld_open` any closed branch of this block left (`None` before the first closes): only one
+    /// branch is ever used, so this is the open count the block leaves, handed outward when the block closes. It
+    /// can be lower than `fld_in` when every branch holds an end.
+    fld_max_open: Option<u32>,
 }
 
 /// The `w14:paraId` / `w14:textId` family (MS-DOCX §2.6.2.3 and
@@ -2943,6 +2949,7 @@ fn assign_alt_branch(
     }
     let ctx = state.alt_stack.last_mut()?;
     let prev = (ctx.branch, ctx.in_selected_branch, ctx.in_pending_fallback);
+    ctx.fld_open = ctx.fld_in;
     state.alt_branch_seq += 1;
     ctx.branch = state.alt_branch_seq | if unresolved { BRANCH_UNKNOWN } else { 0 };
     if id.local == "Choice" {
@@ -3455,12 +3462,12 @@ fn close_fld_branch(state: &mut State, prev: Option<(u32, bool, bool)>) {
         return;
     };
     let open = std::mem::take(&mut ctx.fld_open);
-    ctx.fld_max_open = ctx.fld_max_open.max(open);
+    ctx.fld_max_open = Some(ctx.fld_max_open.map_or(open, |max| max.max(open)));
 }
 
-/// Hand the field begins a closed `mc:AlternateContent` block can leave open outward: to the enclosing block's
-/// branch when the block is nested inside another skipped branch, otherwise to `State::fld_alt_begins`, where
-/// each may excuse one later depth-0 end.
+/// Hand the open count a closed `mc:AlternateContent` block leaves outward: to the enclosing block's branch when
+/// the block is nested inside another skipped branch (replacing its count, which the block started from and may
+/// have lowered), otherwise to `State::fld_alt_begins`, where each may excuse one later depth-0 end.
 fn hand_out_fld_begins(state: &mut State, open: u32) {
     observation_contract! {
         rules: "-";
@@ -3472,7 +3479,7 @@ fn hand_out_fld_begins(state: &mut State, open: u32) {
     }
 
     match state.alt_stack.last_mut().filter(|outer| outer.branch != 0) {
-        Some(outer) => outer.fld_open = outer.fld_open.saturating_add(open),
+        Some(outer) => outer.fld_open = open,
         None => state.fld_alt_begins = state.fld_alt_begins.saturating_add(open),
     }
 }
