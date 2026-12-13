@@ -228,6 +228,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
         package_loss: "independent";
     }
 
+    let mut profile_uncertain = false;
     if !pkg.roots_ambiguous {
         match package::entry_point_profile(pkg) {
             Resolution::Ambiguous(_) => {
@@ -245,7 +246,14 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
                 acc.set_incomplete();
                 return;
             }
-            Resolution::One(package::EntryPointProfile::Transitional) | Resolution::Absent | Resolution::Unknown(_) => {}
+            Resolution::Unknown(reason) => {
+                if reason == package::ENTRY_POINT_PROFILE_UNCERTAIN {
+                    acc.note(format!("{reason}; package profile could not be confirmed as Transitional; story checks were skipped"));
+                    acc.set_incomplete();
+                    profile_uncertain = true;
+                }
+            }
+            Resolution::One(package::EntryPointProfile::Transitional) | Resolution::Absent => {}
         }
         if !owner_roots_supported(pkg, acc) {
             return;
@@ -255,7 +263,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
     let xml = check_xml(pkg, acc);
     check_rels(pkg, &xml, acc);
     check_content_part_types(pkg, &xml.content_parts(), acc);
-    if !pkg.roots_ambiguous {
+    if !pkg.roots_ambiguous && !profile_uncertain {
         check_story(pkg, &xml, acc);
         check_note_pr(pkg, &xml, acc);
     }
@@ -9564,6 +9572,80 @@ mod budget_tests {
                 report.coverage_notes
             );
         }
+    }
+
+    /// Issue #10756 (site 4): raw central-directory truncation must prevent `entry_point_profile` from
+    /// certifying `One(Transitional)` or `One(Strict)` when an unexamined `_rels/.rels` twin could
+    /// declare the opposing profile, and `check_document` must note the uncertain agreement.
+    #[test]
+    fn issue_10756_site4_entry_point_profile_directory_truncated() {
+        let transitional_rels = package_rels();
+        let strict_rels = rels(
+            r#"<Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/>"#,
+        );
+        for swap in [false, true] {
+            let (first, second) = if swap { (&strict_rels, &transitional_rels) } else { (&transitional_rels, &strict_rels) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", content_types()),
+                    ("_rels/.rels", first.clone()),
+                    ("word/document.xml", document()),
+                    ("word/_rels/document.xml.rels", doc_rels()),
+                    ("_rels/.xels", second.clone()),
+                ]),
+                b"_rels/.xels",
+                b"_rels/.rels",
+            );
+            let limits = Limits { entries: 4, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
+            assert!(
+                matches!(package::entry_point_profile(&pkg), Resolution::Unknown("entry-point profile agreement was not fully examined")),
+                "swap={swap}: expected Unknown(entry-point profile agreement was not fully examined)"
+            );
+
+            let report = validate_bytes_limited(&zip, limits);
+            assert_eq!(report.verdict, Verdict::Incomplete, "swap={swap}: {report:?}");
+            assert!(
+                report.coverage_notes.iter().any(|n| n.contains("entry-point profile agreement was not fully examined")),
+                "swap={swap}: {:?}",
+                report.coverage_notes
+            );
+            assert!(
+                !report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")),
+                "swap={swap}: {:?}",
+                report.coverage_notes
+            );
+            assert!(!report.checks_run.contains(&"BOOKMARK-COUNT"), "swap={swap}: {:?}", report.checks_run);
+        }
+
+        // Complete-discovery controls: single Transitional and single Strict profiles behave unchanged.
+        let trans_zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", transitional_rels),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ]);
+        let mut acc = Acc::with_limits(Limits::default());
+        let trans_pkg = package::load(&trans_zip, &mut acc).unwrap();
+        assert!(matches!(package::entry_point_profile(&trans_pkg), Resolution::One(package::EntryPointProfile::Transitional)));
+        let trans_report = validate_bytes_limited(&trans_zip, Limits::default());
+        assert_eq!(trans_report.verdict, Verdict::Pass, "{trans_report:?}");
+        assert!(trans_report.coverage_notes.is_empty(), "{trans_report:?}");
+
+        let strict_zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", strict_rels),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ]);
+        let mut acc = Acc::with_limits(Limits::default());
+        let strict_pkg = package::load(&strict_zip, &mut acc).unwrap();
+        assert!(matches!(package::entry_point_profile(&strict_pkg), Resolution::One(package::EntryPointProfile::Strict)));
+        let strict_report = validate_bytes_limited(&strict_zip, Limits::default());
+        assert_eq!(strict_report.verdict, Verdict::Incomplete, "{strict_report:?}");
+        assert!(strict_report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")), "{strict_report:?}");
     }
     /// Finding 1: event and depth limits leave declaration lookups unknown, just like entry caps.
     #[test]

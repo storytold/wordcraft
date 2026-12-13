@@ -1847,6 +1847,10 @@ pub(crate) enum EntryPointProfile {
     Strict,
 }
 
+/// Reason returned by [`entry_point_profile`] when one profile is observed under incomplete
+/// entry-point discovery, so an unexamined record could declare the opposing profile.
+pub(crate) const ENTRY_POINT_PROFILE_UNCERTAIN: crate::resolution::Reason = "entry-point profile agreement was not fully examined";
+
 /// Resolve the profile across all recognized internal entry points, without choosing a target.
 /// Repeated targets cannot excuse profile disagreement: first-match scanning could manufacture
 /// a Transitional verdict for an uncertain package. The relationship loader bounds this walk.
@@ -1863,6 +1867,7 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
 
     let complete = !pkg.entries_truncated
         && !pkg.identity_incomplete
+        && !pkg.directory_truncated
         && (match content_unavailable(pkg, "_rels/.rels") {
             Resolution::One(unavailable) => !unavailable,
             Resolution::Absent => true,
@@ -1884,8 +1889,9 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
     }
     match (transitional, strict) {
         (true, true) => Resolution::Ambiguous("mixed Transitional/Strict entry points"),
-        (true, false) => Resolution::One(EntryPointProfile::Transitional),
-        (false, true) => Resolution::One(EntryPointProfile::Strict),
+        (true, false) if complete => Resolution::One(EntryPointProfile::Transitional),
+        (false, true) if complete => Resolution::One(EntryPointProfile::Strict),
+        (true, false) | (false, true) => Resolution::Unknown(ENTRY_POINT_PROFILE_UNCERTAIN),
         (false, false) => Resolution::discovered(None, complete),
     }
 }

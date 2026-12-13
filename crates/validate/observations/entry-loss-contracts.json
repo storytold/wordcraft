@@ -39,6 +39,6 @@
     "! pkg . entries_truncated && ! pkg . identity_incomplete"
   ],
   "package.rs::entry_point_profile": [
-    "! pkg . entries_truncated && ! pkg . identity_incomplete && (match content_unavailable (pkg , \"_rels/.rels\") { Resolution :: One (unavailable) => ! unavailable , Resolution :: Absent => true , Resolution :: Unknown (_) => false , Resolution :: Ambiguous (_) => false , }) && ! pkg . rels . iter () . any (| rp | rp . name . eq_ignore_ascii_case (\"_rels/.rels\") && rp . incomplete)"
+    "! pkg . entries_truncated && ! pkg . identity_incomplete && ! pkg . directory_truncated && (match content_unavailable (pkg , \"_rels/.rels\") { Resolution :: One (unavailable) => ! unavailable , Resolution :: Absent => true , Resolution :: Unknown (_) => false , Resolution :: Ambiguous (_) => false , }) && ! pkg . rels . iter () . any (| rp | rp . name . eq_ignore_ascii_case (\"_rels/.rels\") && rp . incomplete)"
   ]
 }
