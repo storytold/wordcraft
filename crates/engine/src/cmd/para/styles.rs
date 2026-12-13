@@ -2539,4 +2539,28 @@ mod tests {
         assert_eq!(body_style, "Heading2", "body follower promoted relative to Heading2: {body_style}");
         assert_eq!(header_style, "Heading4", "header follower promoted relative to Heading4: {header_style}");
     }
+
+    #[test]
+    fn select_all_end_to_end_ignores_a_style_run_on_a_clipped_textbox_line() {
+        // End-to-end counterpart to the `line_range_placed` helper tests (#10123 round-4 review).
+        // A fixed-height text box places only its first line (l0=0, l1=1) even though the paragraph
+        // wraps to five. The sole Emphasis run sits on the second, clipped line, so discovery must
+        // not report it: `styles.selectAll` returns count 0 and leaves the prior selection alone —
+        // a helper-only test would still pass if discovery stopped calling the placement gate.
+        let mut s = Session::new(wordcraft_doc::Document::from_text("anchor"));
+        let id = s.run("insert.textBox", &json!({"text": "AAAABBBBCCCC", "width": 40.0, "height": 18.0})).unwrap()["story"].as_u64().unwrap() as u32;
+        let pos = |off: usize| json!({"story": {"part": id}, "path": [0], "off": off});
+        // The only Emphasis use is on line 1 ("BBBB"), which the box clips.
+        s.run("select.range", &json!({"anchor": pos(4), "focus": pos(8)})).unwrap();
+        s.run("format.charStyle", &json!({"style": "Emphasis"})).unwrap();
+        // A visible use on line 0 would change the outcome; keep the box free of one.
+        // Now select a range in the body and remember it: with no selectable Emphasis instance,
+        // Select All must report zero and preserve this prior selection.
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 3}})).unwrap();
+        let prior = s.sel.clone();
+        let picked = s.run("styles.selectAll", &json!({"style": "Emphasis"})).unwrap();
+        assert_eq!(picked["count"], json!(0), "the only match is clipped: {picked}");
+        assert_eq!(s.sel, prior, "a zero-count Select All leaves the prior selection alone");
+        assert!(s.column.is_none(), "no column is installed for zero matches");
+    }
 }
