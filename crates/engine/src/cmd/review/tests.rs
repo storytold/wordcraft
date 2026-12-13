@@ -2459,3 +2459,68 @@ fn new_comment_keeps_comments_pane_closed_when_balloons_show() {
     inline.run("review.newComment", &json!({})).unwrap();
     assert!(inline.view.comments_pane, "Inline mode opens the Comments pane so the comment has a box");
 }
+
+/// A navigated final-section change resolves on its own: Reject restores the final section's
+/// margin without touching a paragraph-mark formatting change at the same body-end position.
+#[test]
+fn a_navigated_final_section_change_resolves_alone() {
+    use wordcraft_doc::props::PropChange;
+    use wordcraft_doc::section::SectionProps;
+    use wordcraft_doc::{CharProps, Pos, Revision, RevisionKind};
+    let mut d = Document::from_text("Same text.\nOther text.");
+    d.revisions.push(Revision::new(RevisionKind::Format, "Reviewer", ""));
+    d.revisions.push(Revision::new(RevisionKind::Format, "Reviewer", ""));
+    {
+        let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut d.body[0]) else { panic!("two paragraphs") };
+        p.mark = CharProps { bold: Some(true), fmt_change: PropChange::boxed(1, CharProps::default()), ..Default::default() };
+    }
+    d.last_section.margin_left = 144.0;
+    d.last_section.fmt_change = PropChange::boxed(0, SectionProps { margin_left: 72.0, ..Default::default() });
+    let mut s = Session::new(d);
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    // First Next Change lands on the paragraph-mark change; the second on the final section.
+    s.run("review.nextChange", &json!({})).unwrap();
+    s.run("review.nextChange", &json!({})).unwrap();
+    assert_eq!(
+        s.review_target.as_ref().and_then(|t| t.scope),
+        Some(super::changes::Scope::FinalSection),
+        "the final section is the navigated change"
+    );
+    s.run("review.reject", &json!({})).unwrap();
+    assert_eq!(s.doc.last_section.margin_left, 72.0, "reject restores the final section margin");
+    assert!(s.doc.last_section.fmt_change.is_none(), "the section record went");
+    let p = s.doc.body[0].as_para().unwrap();
+    assert!(p.mark.fmt_change.is_some(), "the paragraph-mark change stays unresolved");
+    assert_eq!(p.mark.bold, Some(true), "the paragraph-mark formatting stays");
+}
+
+/// A navigated embedded-section change resolves on its own: Reject restores the embedded
+/// section's margin without touching the paragraph-mark change at the same position.
+#[test]
+fn a_navigated_embedded_section_change_resolves_alone() {
+    use wordcraft_doc::props::PropChange;
+    use wordcraft_doc::section::SectionProps;
+    use wordcraft_doc::{CharProps, Pos, Revision, RevisionKind};
+    let mut d = Document::from_text("Same text.\nOther text.");
+    d.revisions.push(Revision::new(RevisionKind::Format, "Reviewer", ""));
+    d.revisions.push(Revision::new(RevisionKind::Format, "Reviewer", ""));
+    {
+        let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut d.body[0]) else { panic!("two paragraphs") };
+        let mut sec = SectionProps { margin_left: 144.0, ..Default::default() };
+        sec.fmt_change = PropChange::boxed(0, SectionProps { margin_left: 72.0, ..Default::default() });
+        p.section = Some(Box::new(sec));
+        let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut d.body[1]) else { panic!("two paragraphs") };
+        p.mark = CharProps { bold: Some(true), fmt_change: PropChange::boxed(1, CharProps::default()), ..Default::default() };
+    }
+    let mut s = Session::new(d);
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    s.run("review.nextChange", &json!({})).unwrap();
+    assert_eq!(s.review_target.as_ref().and_then(|t| t.scope), Some(super::changes::Scope::Section), "the embedded section is the navigated change");
+    s.run("review.reject", &json!({})).unwrap();
+    let p = s.doc.body[0].as_para().unwrap();
+    let sec = p.section.as_deref().expect("embedded section");
+    assert_eq!(sec.margin_left, 72.0, "reject restores the embedded section margin");
+    assert!(sec.fmt_change.is_none(), "the section record went");
+    let p = s.doc.body[1].as_para().unwrap();
+    assert!(p.mark.fmt_change.is_some(), "the paragraph-mark change stays unresolved");
+}

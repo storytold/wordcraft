@@ -826,13 +826,18 @@ pub fn resolve_table(t: &mut Table, accept: bool) {
 /// stay.
 pub fn resolve_row(r: &mut Row, accept: bool) {
     if let Some(ch) = r.props.fmt_change.take().filter(|_| !accept) {
+        // Grid offsets are the table's structure, not formatting: they stay, unless the
+        // snapshot itself records them. Compare's own snapshots strip the offsets (see
+        // `strip_row`), so an omitted offset (0 / None) keeps the live value; an imported
+        // `w:trPrChange` snapshot that records an offset restores it on Reject.
+        let old = ch.old;
         r.props = RowProps {
             fmt_change: None,
-            grid_before: r.props.grid_before,
-            w_before: r.props.w_before,
-            grid_after: r.props.grid_after,
-            w_after: r.props.w_after,
-            ..ch.old
+            grid_before: if old.grid_before != 0 { old.grid_before } else { r.props.grid_before },
+            w_before: if old.w_before.is_some() { old.w_before } else { r.props.w_before },
+            grid_after: if old.grid_after != 0 { old.grid_after } else { r.props.grid_after },
+            w_after: if old.w_after.is_some() { old.w_after } else { r.props.w_after },
+            ..old
         };
     }
 }
@@ -885,7 +890,23 @@ pub fn table_diff(t: &TableProps) -> Vec<Value> {
         .unwrap_or_default()
 }
 pub fn row_diff(r: &RowProps) -> Vec<Value> {
-    r.fmt_change.as_ref().map(|ch| diff(&strip_row(&ch.old), &strip_row(r))).unwrap_or_default()
+    r.fmt_change
+        .as_ref()
+        .map(|ch| {
+            // As in `resolve_row`: strip a structural offset only when the snapshot omits it
+            // (Compare's own snapshots do); an imported snapshot that records an offset change
+            // shows it.
+            let strip_for = |p: &RowProps| RowProps {
+                fmt_change: None,
+                grid_before: if ch.old.grid_before != 0 { p.grid_before } else { 0 },
+                w_before: if ch.old.w_before.is_some() { p.w_before } else { None },
+                grid_after: if ch.old.grid_after != 0 { p.grid_after } else { 0 },
+                w_after: if ch.old.w_after.is_some() { p.w_after } else { None },
+                ..p.clone()
+            };
+            diff(&strip_for(&ch.old), &strip_for(r))
+        })
+        .unwrap_or_default()
 }
 pub fn cell_diff(c: &CellProps) -> Vec<Value> {
     c.fmt_change
@@ -994,5 +1015,47 @@ mod tests {
         let mut rejected = rev;
         resolve_para_runs(&mut rejected, false);
         assert_eq!(rejected, orig);
+    }
+    #[test]
+    fn resolve_row_restores_offsets_an_imported_snapshot_records() {
+        use super::{resolve_row, row_diff};
+        use wordcraft_doc::props::{PropChange, RowProps};
+        use wordcraft_doc::table::Row;
+        // An imported w:trPrChange whose snapshot records wBefore/gridBefore: Reject restores
+        // them, and row_diff shows the width change.
+        let mut row = Row {
+            props: RowProps {
+                w_before: Some(80.0),
+                grid_before: 1,
+                fmt_change: PropChange::boxed(0, RowProps { w_before: Some(100.0), grid_before: 2, ..Default::default() }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let diff = row_diff(&row.props);
+        assert!(diff.iter().any(|d| d["prop"] == "wBefore"), "imported wBefore change is shown: {diff:?}");
+        resolve_row(&mut row, false);
+        assert_eq!(row.props.w_before, Some(100.0), "reject restores the recorded wBefore");
+        assert_eq!(row.props.grid_before, 2, "reject restores the recorded gridBefore");
+        assert!(row.props.fmt_change.is_none());
+
+        // A Compare snapshot omits the offsets: Reject keeps the live values, and row_diff
+        // shows no structural fields.
+        let mut row = Row {
+            props: RowProps {
+                w_before: Some(80.0),
+                grid_before: 1,
+                cant_split: true,
+                fmt_change: PropChange::boxed(0, RowProps { cant_split: false, ..Default::default() }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let diff = row_diff(&row.props);
+        assert!(diff.iter().all(|d| d["prop"] != "wBefore" && d["prop"] != "gridBefore"), "compare snapshot hides structural offsets: {diff:?}");
+        resolve_row(&mut row, false);
+        assert_eq!(row.props.w_before, Some(80.0), "reject keeps the live wBefore for a compare snapshot");
+        assert_eq!(row.props.grid_before, 1, "reject keeps the live gridBefore for a compare snapshot");
+        assert!(!row.props.cant_split, "reject still restores the formatting change");
     }
 }
