@@ -7,21 +7,21 @@ mod thumbs;
 
 use std::cell::{Cell, RefCell};
 
-use craft::behavior::IconId;
-use craft::theme::Variant;
+use craft::behavior::{Flow, IconId};
 use craft::theme::variant::Tone;
-use craft::ui::buttons::Button;
-use craft::ui::buttons::ControlPlace;
+use craft::theme::{CustomVariant, RadiusStep, Rgba, States, Tokens, Variant, VariantLook};
+use craft::ui::buttons::icon_button::IconButtonStyleKey;
+use craft::ui::buttons::{Button, ControlPlace, IconButton};
 use craft::ui::contract::{
     BodyCx, CollectionEvent, Commands as _, Gap, LeastWidth, Pad, Props as _, Scroll, Show as _, ShowContainer as _, Sizing, clicked,
 };
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::Notice;
-use craft::ui::primitives::HAlign;
-use craft::ui::runtime::env::{Label, with_env};
+use craft::ui::primitives::{Glyph, HAlign, IconSpec, paint_icon};
+use craft::ui::runtime::env::{Env, Label, with_env};
 use craft::ui::runtime::inspect;
-use craft::ui::style::{SurfaceKind, TypeRole};
+use craft::ui::style::{DataColor, SurfaceKind, TypeRole, UiTokens, rgba_color};
 use egui::Ui;
 use serde_json::json;
 
@@ -30,17 +30,17 @@ pub(crate) use thumbs::TemplateThumbs;
 
 /// The side menu: page id, label and icon (#1714).
 const PAGES: [(&str, &str, &str); 11] = [
-    ("home", "Home", "homeFolder"),
-    ("new", "New", "blankPage"),
-    ("open", "Open", "open"),
-    ("info", "Info", "info"),
-    ("recover", "Recover", "recover"),
-    ("save", "Save", "save"),
-    ("saveAs", "Save As", "saveAs"),
-    ("print", "Print", "print"),
-    ("export", "Export", "export"),
-    ("close", "Close", "x_circle"),
-    ("options", "Options", "options"),
+    ("home", "Home", "railHome"),
+    ("new", "New", "railNew"),
+    ("open", "Open", "railOpen"),
+    ("info", "Info", "railInfo"),
+    ("recover", "Recover", "railRecover"),
+    ("save", "Save", "railSave"),
+    ("saveAs", "Save As", "railSaveAs"),
+    ("print", "Print", "railPrint"),
+    ("export", "Export", "railExport"),
+    ("close", "Close", "railClose"),
+    ("options", "Options", "railOptions"),
 ];
 
 /// The Backstage pages' keytips, as Word's (#4960): Alt, F, then a letter. One badge per page: Word's
@@ -238,6 +238,51 @@ fn page_body(ui: &mut Ui, app: &mut WordApp, page: &str) {
     }
 }
 
+// Keep the command's focus ring and hit square, but leave its surface clear in every state.
+// SideMenu would paint a hover band across the whole target, beyond the arrow's outline.
+const BACK: CustomVariant = CustomVariant::new::<IconButtonStyleKey>("wordcraft.file-back", |tokens: &Tokens| {
+    let clear = Rgba::TRANSPARENT;
+    let ink = tokens.color.text.on_strong;
+    VariantLook::new(States::new(clear, clear, clear, clear), States::new(ink, ink, ink, ink.with_alpha(110))).radius(RadiusStep::Full)
+});
+
+/// The return arrow uses the button's current ink and a larger drawing inside its square hit area.
+#[derive(craft::ui::contract::MemoProps)]
+struct BackArrow;
+
+impl Glyph for BackArrow {
+    fn directional(&self) -> bool {
+        true
+    }
+
+    fn paint(&self, painter: &egui::Painter, tokens: &UiTokens, rect: egui::Rect, color: egui::Color32, mirrored: bool) {
+        let icon = IconSpec::svg(IconId::new(if mirrored { "railBackRtl" } else { "railBack" })).data_color(DataColor::new(color));
+        let square = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(tokens.size.icon.lg * 1.6));
+        paint_icon(painter, tokens, craft::i18n::Direction::Ltr, square, &icon);
+    }
+}
+
+fn back_button(ui: &mut Ui) {
+    // Centre the hit square on the same leading column as Home. Its sides stay inert (#3041).
+    let env = Env::of(ui);
+    let pad = &env.tokens.space.pad;
+    let icon = env.tokens.size.icon.lg;
+    let side = icon + 2.0 * pad.segment;
+    // The header contributes to the rail's intrinsic width. Claim only the icon column.
+    let width = icon + 2.0 * pad.roomy;
+    let available = ui.available_rect_before_wrap();
+    let (_, mut row) = ui.allocate_space(egui::vec2(width, side));
+    row.max.x = available.right();
+    let (column, _) = Flow::new(row, env.direction.is_rtl()).take_start(width);
+    let hit = egui::Rect::from_center_size(column.center(), egui::Vec2::splat(side));
+    let back = IconButton::command(IconSpec::glyph(&BackArrow), BackstagePageCommand::Back).variant(Variant::Custom(BACK)).show_at(ui, hit);
+    if back.enabled() && back.hovered() {
+        // The side menu's 10% hover and 18% press layers, confined to the inside of the ring.
+        let ink = env.tokens.color.text.on_strong.with_alpha(if back.held { 46 } else { 26 });
+        ui.painter().circle_filled(hit.center(), icon * 0.72, rgba_color(ink));
+    }
+}
+
 /// The side menu: Back, one button per page (the page buttons are one inspected region, from which
 /// the keytips take their rects), then About and the community link unless the user turned the
 /// community button off, as the title bar's pill does.
@@ -254,25 +299,8 @@ fn side_menu(ui: &mut Ui, band: f32, current: &str, has_document: bool, show_dis
         .scroll(Scroll::vertical())
         .header(move |ui, _| {
             ui.add_space(band);
-            // The side menu place, so the arrow reads in the rail's white ink, not a panel button's dark ink (#7707).
-            with_env(
-                ui,
-                |overrides| {
-                    overrides.values.set(ControlPlace::SideMenu);
-                },
-                |ui| {
-                    // Use a row's padding and icon column, keeping the command's accessible name.
-                    // Only the arrow and its padding take clicks, not the rest of the rail (#3041).
-                    let _ = Button::command(BackstagePageCommand::Back)
-                        .painted(Label::Empty)
-                        .icon(IconId::new("chevronLeft"))
-                        .variant(Variant::GHOST)
-                        .align(HAlign::Start)
-                        .show(ui);
-                },
-            );
+            back_button(ui);
         })
-        .header_inset(Pad::Tight)
         // The community link above About, both at the reading start, as production's bottom links: rows of the side
         // menu place too, so they read in the rail's white ink over the brand colour, not a panel button's dark ink.
         .footer(move |ui, _| {
@@ -315,7 +343,7 @@ fn footer_links(ui: &mut Ui, show_discord: bool, choice: &MenuChoice) {
             choice.discord.set(true);
         }
     }
-    if clicked(&menu_button("About", IconId::new("info")).id_salt("backstage-about").show(ui)) {
+    if clicked(&menu_button("About", IconId::new("railAbout")).id_salt("backstage-about").show(ui)) {
         choice.about.set(true);
     }
 }
