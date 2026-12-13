@@ -142,7 +142,7 @@ pub(super) fn references(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 (
                     "update",
                     "Update Generated Lists",
-                    "Update all generated lists, including caption lists for figures, tables, and equations",
+                    "Refreshes generated caption lists for Figures, Tables, and Equations, plus the Bibliography, Index, and Table of Authorities. Heading-based Tables of Contents are updated separately.",
                     "references.updateFigures",
                 ),
                 ("crossRef", "Cross-reference", "Cross-reference", "insert.crossReference"),

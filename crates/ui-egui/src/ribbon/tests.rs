@@ -79,13 +79,23 @@ fn references_ribbon_names_the_generated_list_update() {
         h.query_all(By::new().role(egui::accesskit::Role::Button).label("Update Generated Lists")).next().is_some(),
         "the Captions ribbon exposes the all-generated-lists command with an accurate label"
     );
-    let hint = h
-        .get_by_role_and_label(egui::accesskit::Role::Button, "Update Generated Lists")
-        .accesskit_node()
-        .description()
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-    assert_eq!(hint, "Update all generated lists, including caption lists for figures, tables, and equations");
+    let button_rect = {
+        let button = h.get_by_role_and_label(egui::accesskit::Role::Button, "Update Generated Lists");
+        let identity = button.accesskit_node().description().map(|s| s.to_string()).unwrap_or_default();
+        assert_eq!(identity, "References › Captions\nUpdate Generated Lists");
+        button.rect()
+    };
+    h.event(egui::Event::PointerMoved(button_rect.center()));
+    let step_dt = f64::from(h.ctx.input(|i| i.predicted_dt));
+    assert!(step_dt > 0.0, "the harness step time must be positive");
+    let frames = (craft::ui::contract::tooltip::DELAY / step_dt).ceil() as usize + 3;
+    crate::test_harness::frames(&mut h, frames);
+    assert!(
+        h.query_all(By::new().label_contains("Refreshes generated caption lists for Figures, Tables, and Equations, plus the Bibliography, Index, and Table of Authorities. Heading-based Tables of Contents are updated separately."))
+            .next()
+            .is_some(),
+        "the separate hover tooltip keeps its detail"
+    );
 }
 
 /// The names of the checked rows and buttons now shown.

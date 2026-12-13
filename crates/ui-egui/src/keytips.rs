@@ -345,7 +345,7 @@ fn controls(tab: &str) -> Vec<Control> {
             c("Bibliography", "references.bibliography"),
             c("Insert Caption", "references.caption"),
             c("Insert Table of Figures", "references.tableOfFigures"),
-            c("Update Table", "references.updateFigures"),
+            c("Update Generated Lists", "references.updateFigures"),
             c("Cross-reference", "insert.crossReference"),
             c("Mark Entry", "references.markEntry"),
             c("Insert Index", "references.index"),
