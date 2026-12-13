@@ -73,7 +73,7 @@ fn table(d: &mut Document, width: f32, rows: usize) -> &mut Table {
         row.cells[0].blocks = vec![para_block(text("Cell"))];
     }
     d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(table)).unwrap();
-    let Block::Table(table) = Arc::make_mut(&mut d.body[1]) else { unreachable!() };
+    let Block::Table(table) = Arc::make_mut(&mut d.body[1]) else { panic!("expected inserted inline table at body block 1") };
     table
 }
 
@@ -142,8 +142,8 @@ fn inline_table_goes_below_a_drawing_if_its_side_is_too_narrow_or_forbidden() {
         let mut doc = cover(wrap, side, false);
         // Leave room below the picture here so the test distinguishes the clearance decision
         // from pagination. A full-height blocked picture is covered by the DOCX replay.
-        let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { unreachable!() };
-        let InlineObject::Image { h, .. } = &mut p.objects[0] else { unreachable!() };
+        let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { panic!("expected cover paragraph at body block 0") };
+        let InlineObject::Image { h, .. } = &mut p.objects[0] else { panic!("expected cover picture in the first inline object") };
         *h = 250.0;
         table(&mut doc, width, 1);
         let l = lay(&doc);
@@ -175,7 +175,7 @@ fn inline_table_repositions_repeated_headers_and_kept_rows_together_on_the_next_
         row.props.height = Some(55.0);
         row.props.height_rule = HeightRule::Exact;
     }
-    let Block::Para(p) = Arc::make_mut(&mut table.rows[10].cells[0].blocks[0]) else { unreachable!() };
+    let Block::Para(p) = Arc::make_mut(&mut table.rows[10].cells[0].blocks[0]) else { panic!("expected fixture paragraph in row 10") };
     p.props.keep_next = Some(true);
     let l = lay(&doc);
     assert_eq!(l.pages.len(), 2);
@@ -215,8 +215,8 @@ fn inline_table_repositions_the_rest_of_a_split_row_on_the_next_page() {
 fn inline_table_uses_each_columns_own_position_on_the_same_page() {
     let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
     doc.last_section.columns.count = 2;
-    let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { unreachable!() };
-    let InlineObject::Image { w, .. } = &mut p.objects[0] else { unreachable!() };
+    let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { panic!("expected cover paragraph at body block 0") };
+    let InlineObject::Image { w, .. } = &mut p.objects[0] else { panic!("expected cover picture in the first inline object") };
     *w = 72.0;
     let table = table(&mut doc, 150.0, 18);
     for row in &mut table.rows {
@@ -244,8 +244,8 @@ fn full_width_inline_table_keeps_rows_above_a_later_drawing() {
     const ROW_HEIGHT: f32 = 20.0;
     for repeat_header in [false, true] {
         let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
-        let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { unreachable!() };
-        let InlineObject::Image { h, float, .. } = &mut p.objects[0] else { unreachable!() };
+        let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { panic!("expected cover paragraph at body block 0") };
+        let InlineObject::Image { h, float, .. } = &mut p.objects[0] else { panic!("expected cover picture in the first inline object") };
         *h = 238.0;
         float.y = 400.0;
 
@@ -323,7 +323,7 @@ fn inline_table_resumes_below_a_drawing_without_repeating_its_header() {
         row.props.height = Some(20.0);
         row.props.height_rule = HeightRule::Exact;
     }
-    let Block::Para(kept) = Arc::make_mut(&mut tbl.rows[7].cells[0].blocks[0]) else { unreachable!() };
+    let Block::Para(kept) = Arc::make_mut(&mut tbl.rows[7].cells[0].blocks[0]) else { panic!("expected fixture paragraph in row 7") };
     kept.props.keep_next = Some(true);
 
     let control = lay(&doc);
@@ -331,8 +331,8 @@ fn inline_table_resumes_below_a_drawing_without_repeating_its_header() {
     // before putting the kept row down the table needs to move both to the next fragment.
     let cut = cells(&control, 0)[7].1.bottom() + 1.0;
     let margin_top = doc.last_section.margin_top;
-    let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { unreachable!() };
-    let InlineObject::Image { h, float, .. } = &mut p.objects[0] else { unreachable!() };
+    let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { panic!("expected cover paragraph at body block 0") };
+    let InlineObject::Image { h, float, .. } = &mut p.objects[0] else { panic!("expected cover picture in the first inline object") };
     *h = 96.0;
     float.wrap = Wrap::Square;
     float.y = cut - margin_top;
@@ -355,8 +355,8 @@ fn inline_table_resumes_below_a_drawing_without_repeating_its_header() {
 fn inline_table_closes_and_reopens_merged_cell_shading_around_a_drawing_gap() {
     const MERGE_COLOR: Rgb = Rgb(213, 77, 133);
     let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
-    let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { unreachable!() };
-    let InlineObject::Image { h, float, .. } = &mut p.objects[0] else { unreachable!() };
+    let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { panic!("expected cover paragraph at body block 0") };
+    let InlineObject::Image { h, float, .. } = &mut p.objects[0] else { panic!("expected cover picture in the first inline object") };
     *h = 96.0;
     float.y = 105.0;
     let width = doc.last_section.text_width();
