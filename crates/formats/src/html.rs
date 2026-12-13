@@ -6,6 +6,9 @@ pub use craft_html::doc::{ImageLoader, PAGE_FONT, css_len_pt, decode, decode_as,
 
 use crate::{from_shared, shared_section, to_shared};
 
+mod text_breaks;
+pub use text_breaks::keep_text_breaks;
+
 pub fn import(html: &str) -> Result<Document, String> {
     from_shared(craft_html::doc::import(html))
 }

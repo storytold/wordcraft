@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use super::{select_index, settled, word};
 use crate::WordApp;
 use crate::dialogs::host::{DialogHooks, Settle, open_with};
-use crate::widgets::font_box::font_picker;
+use crate::widgets::font_box::{font_picker, name_picked_face};
 
 // ---------------------------------------------------------------------------------------------
 // Symbol
@@ -600,7 +600,8 @@ fn symbol_page(ui: &mut Ui, form: &mut SymbolForm, catalog: Option<&Arc<Catalog>
         let mut family = form.shown_font().to_string();
         let shown = family.clone();
         Field::new(word("Font:")).show(ui, |ui, _| {
-            font_picker(word("Font:"), Bind::bound(&mut family), catalog, Bind::bound(settings), &[], None).show(ui);
+            let mut out = font_picker(word("Font:"), Bind::bound(&mut family), catalog, Bind::bound(settings), &[], None).show(ui);
+            name_picked_face(&mut out, &mut family, catalog);
         });
         if family != shown {
             form.font = if family == form.text_font { String::new() } else { family.trim().to_string() };

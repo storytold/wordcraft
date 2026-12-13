@@ -454,14 +454,27 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
         }
         st.chr.overlay(&c);
     }
+    let mut numbering_changed = false;
     if let Some(pp) = para {
+        if pp.numbering.is_some() {
+            st.numbering_from_base = false;
+            numbering_changed = true;
+        }
         st.para.overlay(&pp);
+        st.para.cancel_char_indents(
+            pp.indent_left.is_some() && pp.indent_left_chars.is_none(),
+            pp.indent_right.is_some() && pp.indent_right_chars.is_none(),
+            pp.indent_first.is_some() && pp.indent_first_chars.is_none(),
+        );
     }
     if let Some(n) = next {
         st.next = Some(n);
     }
     if let Some(n) = name.filter(|n| !n.trim().is_empty()) {
         st.name = n;
+    }
+    if numbering_changed {
+        crate::cmd::fmt_revisions::recompute_inherited_numbering(Arc::make_mut(&mut s.doc.styles));
     }
     // Every paragraph's layout depends on styles: bump all revisions.
     touch_all(s);
