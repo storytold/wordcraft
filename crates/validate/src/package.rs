@@ -2167,6 +2167,8 @@ fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
 }
 
 /// Extract and record an `Override` or `Default` content type declaration from an XML element.
+/// Entries that violate the OPC content-types schema shape (unexpected/missing/unreadable attributes,
+/// invalid `Extension` token, or malformed `ContentType` media type/parameters) are not recorded.
 fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     observation_contract! {
         rules: "-";
@@ -2177,32 +2179,142 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
         package_loss: "independent";
     }
 
-    let local = e.local_name();
-    let l = local.as_ref();
-    if l != b"Override" && l != b"Default" {
-        return;
-    }
-    let key = attr_plain(e, b"PartName").or_else(|| attr_plain(e, b"Extension"));
-    let Some(key) = key else { return };
-    let Some(value) = attr_plain(e, b"ContentType") else { return };
-    let value = lowercase_media_essence(&value);
-    let key = key.trim_start_matches('/').to_ascii_lowercase();
-    let (map, dups) = if l == b"Override" { (&mut ct.overrides, &mut ct.dup_overrides) } else { (&mut ct.defaults, &mut ct.dup_defaults) };
+    let Some((is_override, key, value)) = extract_content_type_entry(e) else { return };
+    let (map, dups) = if is_override { (&mut ct.overrides, &mut ct.dup_overrides) } else { (&mut ct.defaults, &mut ct.dup_defaults) };
     if map.insert(key.clone(), value).is_some() {
         dups.insert(key);
     }
 }
 
-/// Lowercase the `type/subtype` essence of a content type while preserving any `;...` parameter text verbatim.
-fn lowercase_media_essence(raw: &str) -> String {
-    match raw.find(';') {
-        Some(semi) => {
-            let mut out = String::with_capacity(raw.len());
-            out.push_str(&raw[..semi].to_ascii_lowercase());
-            out.push_str(&raw[semi..]);
-            out
+/// Validate and normalize one `<Override>` or `<Default>` element from `[Content_Types].xml`.
+fn extract_content_type_entry(e: &BytesStart) -> Option<(bool, String, String)> {
+    let is_override = match e.local_name().as_ref() {
+        b"Override" => true,
+        b"Default" => false,
+        _ => return None,
+    };
+    let expected_key: &[u8] = if is_override { b"PartName" } else { b"Extension" };
+    let mut key: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    for attr in e.attributes() {
+        let attr = attr.ok()?;
+        if attr.key.as_namespace_binding().is_some() {
+            continue;
         }
-        None => raw.to_ascii_lowercase(),
+        let value = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()?.into_owned();
+        let slot = if attr.key.as_ref() == expected_key {
+            &mut key
+        } else if attr.key.as_ref() == b"ContentType" {
+            &mut content_type
+        } else {
+            return None;
+        };
+        if slot.replace(value).is_some() {
+            return None;
+        }
+    }
+    let key = normalize_manifest_key(is_override, &key?)?;
+    let content_type = normalize_content_type(&content_type?)?;
+    Some((is_override, key, content_type))
+}
+
+/// Validate and normalize a manifest entry key (`PartName` for `Override`, `Extension` for `Default`).
+///
+/// Extensions must be non-empty ASCII tokens in `[A-Za-z0-9_+-]` (a strict subset of OPC
+/// `ST_Extension`, excluding `;`, `.`, `/` and whitespace).
+fn normalize_manifest_key(is_override: bool, raw: &str) -> Option<String> {
+    if is_override {
+        let trimmed = raw.trim_start_matches('/');
+        (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
+    } else {
+        let valid = !raw.is_empty() && raw.as_bytes().iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+'));
+        valid.then(|| raw.to_ascii_lowercase())
+    }
+}
+
+/// Validate an OPC `ST_ContentType` value and lowercase its `type/subtype` essence while preserving
+/// any `;...` parameter text verbatim.
+fn normalize_content_type(raw: &str) -> Option<String> {
+    let (media_raw, params_raw) = match raw.find(';') {
+        Some(semi) => (&raw[..semi], Some(&raw[semi..])),
+        None => (raw, None),
+    };
+    let media = if params_raw.is_some() { media_raw.trim_end_matches(|c: char| c.is_ascii_whitespace()) } else { media_raw };
+    let (ty, subtype) = media.split_once('/')?;
+    if !is_media_token(ty) || !is_media_token(subtype) {
+        return None;
+    }
+    if let Some(params) = params_raw {
+        if !valid_media_params(params.as_bytes()) {
+            return None;
+        }
+        let mut out = String::with_capacity(raw.len());
+        out.push_str(&media_raw.to_ascii_lowercase());
+        out.push_str(params);
+        Some(out)
+    } else {
+        Some(media_raw.to_ascii_lowercase())
+    }
+}
+
+/// Whether `b` is a legal HTTP / OPC `ST_ContentType` token character.
+fn is_media_token_byte(b: u8) -> bool {
+    b.is_ascii_graphic()
+        && !matches!(b, b'(' | b')' | b'<' | b'>' | b'@' | b',' | b';' | b':' | b'\\' | b'"' | b'/' | b'[' | b']' | b'?' | b'=' | b'{' | b'}')
+}
+
+fn is_media_token(s: &str) -> bool {
+    !s.is_empty() && s.as_bytes().iter().all(|&b| is_media_token_byte(b))
+}
+
+fn skip_ascii_ws(bytes: &[u8]) -> &[u8] {
+    let start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(bytes.len());
+    &bytes[start..]
+}
+
+/// Validate one or more `; name=value` parameter segments starting at the leading `;`.
+fn valid_media_params(mut bytes: &[u8]) -> bool {
+    while !bytes.is_empty() {
+        let Some((&b';', tail)) = skip_ascii_ws(bytes).split_first() else {
+            return false;
+        };
+        let tail = skip_ascii_ws(tail);
+        let name_len = tail.iter().take_while(|&&b| is_media_token_byte(b)).count();
+        if name_len == 0 {
+            return false;
+        }
+        let Some((&b'=', val_start)) = tail[name_len..].split_first() else {
+            return false;
+        };
+        let Some(after_val) = consume_param_value(val_start) else {
+            return false;
+        };
+        bytes = after_val;
+    }
+    true
+}
+
+/// Consume a parameter value (either an HTTP token or a double-quoted string with ASCII escapes).
+fn consume_param_value(bytes: &[u8]) -> Option<&[u8]> {
+    if let Some(mut rest) = bytes.strip_prefix(b"\"") {
+        while let Some((&b, next)) = rest.split_first() {
+            match b {
+                b'"' => return Some(next),
+                b'\\' => {
+                    let (&escaped, after) = next.split_first()?;
+                    if !escaped.is_ascii() {
+                        return None;
+                    }
+                    rest = after;
+                }
+                b' ' | b'\t' | 0x21..=0x7E => rest = next,
+                _ => return None,
+            }
+        }
+        None
+    } else {
+        let len = bytes.iter().take_while(|&&b| is_media_token_byte(b)).count();
+        (len > 0).then(|| &bytes[len..])
     }
 }
 
