@@ -543,8 +543,11 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
-    let collided_root_profile =
-        if package_rels_collided && !package_rels_collapsed { collided_entry_point_profile(&entries, &rels, entries_complete) } else { None };
+    let collided_root_profile = if package_rels_collided && !package_rels_collapsed {
+        collided_entry_point_profile(&entries, &rels, entries_complete && !directory_truncated)
+    } else {
+        None
+    };
     let reachable = reachability(&rels, &case_collided_names, main_name);
     Some(Package {
         entries,
@@ -2478,19 +2481,20 @@ fn rels_entry_point_flags(rp: &RelsPart) -> (bool, bool) {
 }
 
 /// Determine whether all case-colliding `_rels/.rels` twins are complete and unanimously declare
-/// the same profile (`Strict` or `Transitional`). Any unavailable, incomplete, empty, mixed, or
-/// disagreeing twin returns `None`.
-fn collided_entry_point_profile(entries: &[Entry], rels: &[RelsPart], entries_complete: bool) -> Option<EntryPointProfile> {
+/// the same profile (`Strict` or `Transitional`). Requires complete entry and central-directory
+/// discovery (`directory_complete`), so unexamined duplicate records cannot flip profile unanimity.
+/// Any unavailable, incomplete, empty, mixed, or disagreeing twin returns `None`.
+fn collided_entry_point_profile(entries: &[Entry], rels: &[RelsPart], directory_complete: bool) -> Option<EntryPointProfile> {
     observation_contract! {
         rules: "-";
         collections: "field.incomplete*1";
         scope: "unanimous entry-point profile across complete case-colliding package relationships";
-        loss: "truncated entry discovery, unavailable or incomplete _rels/.rels twin, or profile disagreement";
+        loss: "truncated entry or central-directory discovery, unavailable or incomplete _rels/.rels twin, or profile disagreement";
         fallback: "never infer a profile unless every competing _rels/.rels twin is complete and agrees";
         package_loss: "independent";
     }
 
-    if !entries_complete || entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable) {
+    if !directory_complete || entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable) {
         return None;
     }
     let mut count = 0usize;

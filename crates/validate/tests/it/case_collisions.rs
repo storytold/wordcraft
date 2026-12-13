@@ -2374,3 +2374,49 @@ fn fix6_finding5_drawing_target_inventory_caches_owner_reference_set() {
         reports[0].findings
     );
 }
+
+/// Astra delta-6 finding 1: collided Strict profile unanimity must require directory completeness
+/// (`!directory_truncated`). With 20,002 raw central-directory records collapsing to exactly 20,000
+/// distinct reader keys (`entries_truncated == false`, `directory_truncated == true`), swapping
+/// only records 20,001 and 20,002 (exact duplicates of `_rels/.rels`, Strict vs Transitional) must
+/// not flip between the Strict gate and `XML-MALFORMED`; both orders must withhold Strict unanimity
+/// and emit `XML-MALFORMED`.
+#[test]
+fn fix7_finding1_strict_profile_requires_directory_completeness() {
+    let strict_type = "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument";
+    let trans_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+    let strict_rels = rels_xml(&format!(r#"<Relationship Id="root" Type="{strict_type}" Target="word/document.xml"/>"#));
+    let trans_rels = rels_xml(&format!(r#"<Relationship Id="root" Type="{trans_type}" Target="word/document.xml"/>"#));
+
+    let mut records: Vec<Record> = Vec::with_capacity(20_002);
+    records.push(Record::new("[Content_Types].xml", 0, content_types_xml(&[], &[])));
+    records.push(Record::new("word/document.xml", 0, b"<oops>"));
+    records.push(Record::new("_RELS/.rels", 0, &strict_rels));
+    records.push(Record::new("_rels/.rels", 0, &trans_rels));
+    for i in 0..19_996 {
+        records.push(Record::new(format!("pad{i}/"), 0, b""));
+    }
+    // Records 20,001 and 20,002: exact duplicates of `_rels/.rels` beyond the 20,000 raw-directory cap.
+    records.push(Record::new("_rels/.rels", 0, &trans_rels));
+    records.push(Record::new("_rels/.rels", 0, &strict_rels));
+    assert_eq!(records.len(), 20_002);
+
+    let strict_last_order: Vec<usize> = (0..20_002).collect();
+    let mut trans_last_order = strict_last_order.clone();
+    trans_last_order.swap(20_000, 20_001);
+
+    let strict_last = validate_bytes(&build_with_cd_order(&records, &strict_last_order));
+    let trans_last = validate_bytes(&build_with_cd_order(&records, &trans_last_order));
+
+    assert_reports_identical(&strict_last, &trans_last, "Astra delta-6 finding 1 truncated directory Strict vs Transitional last duplicate");
+    assert!(
+        !strict_last.coverage_notes.iter().any(|n| n.contains("Strict OOXML profile is unsupported")),
+        "truncated central directory must not establish unanimous Strict profile: {:?}",
+        strict_last.coverage_notes
+    );
+    assert!(
+        strict_last.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/document.xml")),
+        "must run independent XML check when central directory is truncated: {:?}",
+        strict_last.findings
+    );
+}
