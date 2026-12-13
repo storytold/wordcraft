@@ -242,27 +242,22 @@ impl Exporter<'_> {
         if self.link_target(link).is_none() {
             return;
         }
-        let (merge_y0, merge_y1) = self.links.last().map_or((y0, y1), |prev| (prev.y0.min(y0), prev.y1.max(y1)));
-        let can_merge = self.links.last().is_some_and(|prev| {
-            let (gap, gap_x0, gap_x1) = if prev.x0 <= x0 { (x0 - prev.x1, prev.x1, x0) } else { (prev.x0 - x1, x1, prev.x0) };
+        let merged = self.links.last().map(|prev| (prev.x0.min(x0), prev.y0.min(y0), prev.x1.max(x1), prev.y1.max(y1)));
+        let can_merge = self.links.last().zip(merged).is_some_and(|(prev, (mx0, my0, mx1, my1))| {
+            let gap = if prev.x0 <= x0 { x0 - prev.x1 } else { prev.x0 - x1 };
             !prev.object
                 && prev.at == self.at
                 && prev.target == link
                 && (prev.y0 - y0).abs() < 0.5
                 && gap < size
                 && self.link_run_continues(prev.tag)
-                && !self
-                    .links
-                    .iter()
-                    .rev()
-                    .take_while(|o| o.at == self.at)
-                    .any(|o| o.object && o.x1 > gap_x0 && o.x0 < gap_x1 && o.y0 < merge_y1 && o.y1 > merge_y0)
+                && !self.links.iter().rev().take_while(|o| o.at == self.at).any(|o| o.object && o.x1 > mx0 && o.x0 < mx1 && o.y0 < my1 && o.y1 > my0)
         });
-        if can_merge && let Some(prev) = self.links.last_mut() {
-            prev.x0 = prev.x0.min(x0);
-            prev.x1 = prev.x1.max(x1);
-            prev.y0 = merge_y0;
-            prev.y1 = merge_y1;
+        if can_merge && let (Some(prev), Some((mx0, my0, mx1, my1))) = (self.links.last_mut(), merged) {
+            prev.x0 = mx0;
+            prev.x1 = mx1;
+            prev.y0 = my0;
+            prev.y1 = my1;
             self.last_link = Some(self.links.len() - 1);
             return;
         }

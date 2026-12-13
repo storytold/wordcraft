@@ -4015,6 +4015,69 @@ fn pdf_rtl_text_link_keeps_intervening_object_separate_and_merges_adjacent_runs(
 }
 
 #[test]
+fn pdf_taller_text_link_does_not_expand_over_earlier_gap_object() {
+    use hayro_syntax::object::{Array, Dict, String as PdfString};
+    use wordcraft_doc::fill::Fill;
+    use wordcraft_doc::para::ShapeKind;
+    use wordcraft_doc::props::Rgb;
+
+    let rect_shape = |w, h| InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w,
+        h,
+        fill: Some(Fill::solid(Rgb(40, 100, 180))),
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story: None,
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+
+    let mut doc = Document::new();
+    let text_url = "https://example.com/text";
+    let shape_url = "https://example.com/shape";
+    let merged_url = "https://example.com/merged";
+    let raised = CharProps { size: Some(10.0), position: Some(8.5), link: Some(text_url.into()), ..Default::default() };
+    let tall = CharProps { size: Some(20.0), link: Some(text_url.into()), ..Default::default() };
+    let shape_props = CharProps { link: Some(shape_url.into()), ..Default::default() };
+
+    // 1. Raised text A + small inline shape underneath + raised text B + taller unraised text C:
+    //    A and B merge above the shape, while C must not expand the A+B rect downward over the shape.
+    let mut p_obj = Paragraph::with_text("A", raised.clone());
+    p_obj.insert_object(p_obj.len(), rect_shape(6.0, 5.0), &shape_props).unwrap();
+    p_obj.insert_text(p_obj.len(), "B", &raised).unwrap();
+    p_obj.insert_text(p_obj.len(), "C", &tall).unwrap();
+
+    // 2. Without an overlapping object, raised text + taller unraised text sharing a URL still merge.
+    let mut p_merge =
+        Paragraph::with_text("A", CharProps { size: Some(10.0), position: Some(8.5), link: Some(merged_url.into()), ..Default::default() });
+    p_merge.insert_text(p_merge.len(), "C", &CharProps { size: Some(20.0), link: Some(merged_url.into()), ..Default::default() }).unwrap();
+
+    doc.body = vec![para_block(p_obj), para_block(p_merge)];
+
+    let bytes = export(&doc, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let mut annots = Vec::new();
+    for page in pdf.pages().iter() {
+        let Some(arr) = page.raw().get::<Array>(b"Annots") else { continue };
+        for annot in arr.iter::<Dict>() {
+            let uri = annot.get::<Dict>(b"A").unwrap().get::<PdfString>(b"URI").unwrap();
+            let rect: Vec<_> = annot.get::<Array>(b"Rect").unwrap().iter::<f32>().map(f64::from).collect();
+            annots.push((String::from_utf8_lossy(uri.as_ref()).into_owned(), kurbo::Rect::new(rect[0], rect[1], rect[2], rect[3])));
+        }
+    }
+    let uris: Vec<&str> = annots.iter().map(|(u, _)| u.as_str()).collect();
+    assert_eq!(uris, [shape_url, text_url, text_url, merged_url], "taller run must not merge over earlier-gap shape: {annots:?}");
+    let shape_r = annots[0].1;
+    for (_, text_r) in &annots[1..3] {
+        let overlaps = text_r.x0 < shape_r.x1 - 0.5 && text_r.x1 > shape_r.x0 + 0.5 && text_r.y0 < shape_r.y1 - 0.5 && text_r.y1 > shape_r.y0 + 0.5;
+        assert!(!overlaps, "text link {text_r:?} overlapped earlier-gap shape {shape_r:?}");
+    }
+}
+
+#[test]
 fn only_safe_link_targets_become_annotations() {
     use hayro_syntax::object::{Array, Dict, String as PdfString};
 
