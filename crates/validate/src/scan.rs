@@ -1141,6 +1141,7 @@ enum TargetUri {
     Mc = 0,
     W15 = 1,
     W16Cid = 2,
+    W14 = 3,
 }
 
 impl TargetUri {
@@ -1149,6 +1150,7 @@ impl TargetUri {
             Self::Mc => NS_MC,
             Self::W15 => NS_W15,
             Self::W16Cid => NS_W16CID,
+            Self::W14 => NS_W14,
         }
     }
 }
@@ -1160,11 +1162,11 @@ enum NsBinding {
     /// Duplicate binding: conservatively treated as potentially matching any target URI.
     UnresolvedOpaque,
     /// Non-operative binding storing up to `URI_MATCH_MAX_BYTES + 1` raw bytes and a per-target
-    /// lazy cache (`[NS_MC, NS_W15, NS_W16CID]`), evaluated only on query and never on scope push.
-    UnresolvedRaw(Vec<u8>, [Option<bool>; 3]),
+    /// lazy cache (`[NS_MC, NS_W15, NS_W16CID, NS_W14]`), evaluated only on query and never on scope push.
+    UnresolvedRaw(Vec<u8>, [Option<bool>; 4]),
 }
 
-/// Tracks declared namespace bindings that may resolve to `NS_MC`, `NS_W15`, or `NS_W16CID` when a
+/// Tracks declared namespace bindings that may resolve to `NS_MC`, `NS_W15`, `NS_W16CID`, or `NS_W14` when a
 /// namespace is unresolved, distinguishing declared target-possible bindings from both provably
 /// foreign bindings (P3, R5-1, R5-2) and undeclared or reset prefixes (P4). Lookups are O(1) by
 /// prefix and classification runs lazily with per-binding, per-target caching.
@@ -1221,7 +1223,7 @@ impl McNsScope {
                 NsBinding::UnresolvedOpaque
             } else {
                 let cap = a.value.len().min(URI_MATCH_MAX_BYTES + 1);
-                NsBinding::UnresolvedRaw(a.value[..cap].to_vec(), [None; 3])
+                NsBinding::UnresolvedRaw(a.value[..cap].to_vec(), [None; 4])
             };
             self.bindings.entry(prefix.clone()).or_default().push(entry);
             self.undo.push((self.depth, prefix));
@@ -1463,6 +1465,9 @@ struct State {
     /// In-scope namespace declarations tracked for the bounded `AlternateContent` decision used
     /// by `skipped_alt_comment_ex` and `skipped_alt_comment_ids`.
     mc_scope: McNsScope,
+    /// Internal general entity declarations of this part's DOCTYPE subset, for bounded
+    /// namespace matching of key attributes (see [`attr_unknown_bounded`]).
+    entity_decls: BTreeMap<String, String>,
     /// Nonzero while inside an `AlternateContent` subtree whose namespace is `NS_MC` or declared
     /// MC-possible (matching `parse_comments_extended` / `parse_comments_ids`).
     comment_alt_depth: usize,
@@ -1764,7 +1769,7 @@ fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, Deco
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.entity_decls*1,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*1,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; skipped mc:AlternateContent subtree; unexamined entity replacement text; unresolvable DOCTYPE subset";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2010,6 +2015,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 let (declared, decl_texts) = parse_doctype_entities(e.as_ref(), acc.limits.facts);
                 complete_entities = declared.into_complete_set();
                 entity_decls = decl_texts;
+                state.entity_decls.clone_from(&entity_decls);
             }
             Ok(Event::GeneralRef(e)) => {
                 let outside_err = if state.frames.is_empty() {
@@ -4081,7 +4087,7 @@ fn collect_range_id(set: &mut BTreeSet<DecimalId>, cap: usize, capped: &mut bool
 fn record_comment_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, role: PartRole, part: &str) {
     observation_contract! {
         rules: "-";
-        collections: "access.invalidate*1,field.comment_defs*1,field.comment_para_ids*2,field.comment_range_end_ids*1,field.comment_range_start_ids*1,field.comment_refs*1";
+        collections: "access.invalidate*1,field.comment_defs*1,field.comment_para_ids*2,field.comment_range_end_ids*1,field.comment_range_start_ids*1,field.comment_refs*1,field.entity_decls*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unreadable w14:paraId attribute";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -4130,7 +4136,7 @@ fn record_comment_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: 
             }
         }
         "p" if id.w() && role.is_comments() => {
-            if attr_unknown(attrs, res, NS_W14, b"paraId") {
+            if attr_unknown_bounded(attrs, res, &mut state.mc_scope, &state.entity_decls, TargetUri::W14, b"paraId") {
                 state.facts.comment_para_ids.invalidate("w14:paraId attribute unreadable");
             }
             push_capped(
@@ -4856,6 +4862,38 @@ fn attr_unknown(attrs: &[Attribute], res: &NamespaceResolver, uri: &str, local: 
             && match res.resolve_attribute(a.key).0 {
                 ResolveResult::Unknown(_) => true,
                 r => ns_matches(r, uri) && crate::xml::attr_value_legacy(a).is_none(),
+            }
+    })
+}
+
+/// Like [`attr_unknown`], but an unresolved prefix counts as a possible key only when its
+/// declared in-scope binding could still expand to the target URI under bounded namespace
+/// matching ([`McNsScope::declared_unresolved_could_be`]): a same-name attribute bound through
+/// a plain internal entity to a provably foreign namespace is not a possible key, matching the
+/// literal-namespace control. Undeclared or reset prefixes stay possible (conservative).
+fn attr_unknown_bounded(
+    attrs: &[Attribute],
+    res: &NamespaceResolver,
+    mc_scope: &mut McNsScope,
+    decls: &BTreeMap<String, String>,
+    target: TargetUri,
+    local: &[u8],
+) -> bool {
+    observation_contract! {
+        rules: "COMMENTEX-LINK";
+        collections: "type.BTreeMap*1";
+        scope: "attributes of one element against in-scope namespace declarations and internal general entities";
+        loss: "undeclared or unmodelled entity; expansion depth or 512-byte work bound";
+        fallback: "return true for keys bound to target with unreadable values, uncertain/opaque unresolved bindings, or undeclared prefixes; return false for unprefixed keys, bound foreign namespaces, and provably foreign unresolved bindings";
+        package_loss: "independent";
+    }
+
+    attrs.iter().any(|a| {
+        a.key.as_namespace_binding().is_none()
+            && a.key.local_name().as_ref() == local
+            && match res.resolve_attribute(a.key).0 {
+                ResolveResult::Unknown(pfx) => mc_scope.declared_unresolved_could_be(&lossy(&pfx), target, decls).unwrap_or(true),
+                r => ns_matches(r, target.as_str()) && crate::xml::attr_value_legacy(a).is_none(),
             }
     })
 }
@@ -6894,7 +6932,7 @@ impl AuxEntities {
 pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseGuard) -> Option<CommentEx> {
     observation_contract! {
         rules: "COMMENTEX-LINK";
-        collections: "field.decls*6,parser.parse_comments_extended*1,type.Vec*1";
+        collections: "field.decls*8,parser.parse_comments_extended*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unresolved namespace or unreadable paraId key attribute; unreadable paraIdParent reference attribute; skipped mc:AlternateContent subtree (resolved MC or declared MC-possible unresolved namespace) with possible commentEx paraId key or unexamined entity; unexamined entity replacement text; unresolvable DOCTYPE subset";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set; unreadable paraIdParent withholds only that parent-reference edge while keeping the commentEx definition set usable";
@@ -6926,7 +6964,7 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
                     }
                 }
                 Some(AuxOpen::Process(id, attrs)) => {
-                    push_comment_ex(&mut out, &id, &attrs, reader.resolver(), cap);
+                    push_comment_ex(&mut out, &id, &attrs, reader.resolver(), &mut mc_scope, &entities.decls, cap);
                 }
             },
             Ok(Event::Empty(e)) => {
@@ -6942,7 +6980,7 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
                         }
                     }
                     Some(AuxOpen::Process(id, attrs)) => {
-                        push_comment_ex(&mut out, &id, &attrs, reader.resolver(), cap);
+                        push_comment_ex(&mut out, &id, &attrs, reader.resolver(), &mut mc_scope, &entities.decls, cap);
                     }
                 }
                 mc_scope.pop();
@@ -6970,10 +7008,18 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
 }
 
 /// Extract and append a `w15:commentEx` entry with paragraph and parent IDs, respecting capacity.
-fn push_comment_ex(out: &mut CommentEx, id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, cap: usize) {
+fn push_comment_ex(
+    out: &mut CommentEx,
+    id: &ElemId,
+    attrs: &[Attribute],
+    res: &NamespaceResolver,
+    mc_scope: &mut McNsScope,
+    decls: &BTreeMap<String, String>,
+    cap: usize,
+) {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*2";
+        collections: "field.entries*2,type.BTreeMap*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -6983,10 +7029,10 @@ fn push_comment_ex(out: &mut CommentEx, id: &ElemId, attrs: &[Attribute], res: &
     if !id.local_w(NS_W15) || id.local != "commentEx" {
         return;
     }
-    if attr_unknown(attrs, res, NS_W15, b"paraId") {
+    if attr_unknown_bounded(attrs, res, mc_scope, decls, TargetUri::W15, b"paraId") {
         out.unresolved = true;
     }
-    if attr_unknown(attrs, res, NS_W15, b"paraIdParent") {
+    if attr_unknown_bounded(attrs, res, mc_scope, decls, TargetUri::W15, b"paraIdParent") {
         out.parent_unresolved = true;
     }
     if let Some(para) = attr_ns_legacy(attrs, res, NS_W15, b"paraId") {
@@ -7005,7 +7051,7 @@ fn push_comment_ex(out: &mut CommentEx, id: &ElemId, attrs: &[Attribute], res: &
 pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard) -> Option<(Vec<HexId>, bool)> {
     observation_contract! {
         rules: "COMMENTEX-LINK";
-        collections: "field.decls*6,parser.parse_comments_ids*1,type.Vec*3";
+        collections: "field.decls*8,parser.parse_comments_ids*1,type.Vec*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unresolved namespace or unreadable key attribute; skipped mc:AlternateContent subtree (resolved MC or declared MC-possible unresolved namespace) with possible commentId paraId key or unexamined entity; unexamined entity replacement text; unresolvable DOCTYPE subset";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -7038,7 +7084,9 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
                     }
                 }
                 Some(AuxOpen::Process(id, attrs)) => {
-                    push_comment_id(&mut out, &mut capped, &mut guard.unresolved, &id, &attrs, reader.resolver(), cap);
+                    let push = push_comment_id(&mut out, &id, &attrs, reader.resolver(), &mut mc_scope, &entities.decls, cap);
+                    capped |= push.capped;
+                    guard.unresolved |= push.unresolved;
                 }
             },
             Ok(Event::Empty(e)) => {
@@ -7054,7 +7102,9 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
                         }
                     }
                     Some(AuxOpen::Process(id, attrs)) => {
-                        push_comment_id(&mut out, &mut capped, &mut guard.unresolved, &id, &attrs, reader.resolver(), cap);
+                        let push = push_comment_id(&mut out, &id, &attrs, reader.resolver(), &mut mc_scope, &entities.decls, cap);
+                        capped |= push.capped;
+                        guard.unresolved |= push.unresolved;
                     }
                 }
                 mc_scope.pop();
@@ -7084,35 +7134,43 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
 /// Extract and append a `w16cid:commentId/@w16cid:paraId` entry to the list, respecting capacity.
 fn push_comment_id(
     out: &mut Vec<HexId>,
-    capped: &mut bool,
-    unresolved: &mut bool,
     id: &ElemId,
     attrs: &[Attribute],
     res: &NamespaceResolver,
+    mc_scope: &mut McNsScope,
+    decls: &BTreeMap<String, String>,
     cap: usize,
-) {
+) -> CommentIdPush {
     observation_contract! {
         rules: "-";
-        collections: "type.Vec*1";
+        collections: "type.BTreeMap*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
+    let mut push = CommentIdPush { capped: false, unresolved: false };
     if !id.local_w(NS_W16CID) || id.local != "commentId" {
-        return;
+        return push;
     }
-    if attr_unknown(attrs, res, NS_W16CID, b"paraId") {
-        *unresolved = true;
+    if attr_unknown_bounded(attrs, res, mc_scope, decls, TargetUri::W16Cid, b"paraId") {
+        push.unresolved = true;
     }
     if let Some(v) = attr_ns_legacy(attrs, res, NS_W16CID, b"paraId") {
         if out.len() >= cap {
-            *capped = true;
+            push.capped = true;
         } else {
             out.push(HexId::parse(v));
         }
     }
+    push
+}
+
+/// Outcome flags from one [`push_comment_id`] call, OR-ed into the caller's running flags.
+struct CommentIdPush {
+    capped: bool,
+    unresolved: bool,
 }
 
 /// An element's attributes, or `None` when the attribute list is malformed (a duplicate or an

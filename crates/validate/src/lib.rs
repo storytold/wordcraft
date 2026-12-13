@@ -13873,4 +13873,59 @@ mod entity_spelling_8183_tests {
             );
         }
     }
+    #[test]
+    fn cr_item4_foreign_entity_spelled_key_bystander_keeps_sets_complete() {
+        // comments.xml (main scan, w14:paraId site): q:paraId bound through a plain entity to a
+        // provably foreign URI must not invalidate comment_para_ids; a genuinely missing
+        // paragraph (00000003) must still be reported.
+        let comments = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:comments [<!ENTITY suffix "x">]><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001" xmlns:q="urn:vendor:&suffix;" q:paraId="00000009"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+        );
+        let ext = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/><w15:commentEx w15:paraId="00000003"/></w15:commentsEx>"#
+        );
+        let report = doc_check(&commentex_package_with_comments(&comments, &ext, None));
+        assert!(
+            report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("00000003")),
+            "genuinely missing paragraph must still be reported beside a foreign bystander: {report:?}"
+        );
+
+        // commentsExtended (w15:paraId site): foreign q:paraId bystander must not poison the
+        // definition set; a genuinely dangling parent must still be reported.
+        let ext2 = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY suffix "x">]><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001" xmlns:q="urn:vendor:&suffix;" q:paraId="00000009"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000099"/></w15:commentsEx>"#
+        );
+        let report2 = doc_check(&commentex_package(&ext2, None));
+        assert!(
+            report2.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent 00000099")),
+            "genuinely dangling parent must still be reported beside a foreign bystander: {report2:?}"
+        );
+
+        // commentsIds (w16cid:paraId site): foreign q:paraId bystander must not poison the
+        // definition set; a commentEx with no commentsIds counterpart must still be reported.
+        let ext3 = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let cids = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w16cid:commentsIds [<!ENTITY suffix "x">]><w16cid:commentsIds xmlns:w16cid="{NS_W16CID}"><w16cid:commentId w16cid:paraId="00000001" xmlns:q="urn:vendor:&suffix;" q:paraId="00000009"/></w16cid:commentsIds>"#
+        );
+        let report3 = doc_check(&commentex_package(&ext3, Some(&cids)));
+        assert!(
+            report3.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("00000002") && f.message.contains("commentsIds")),
+            "commentEx without commentsIds counterpart must still be reported beside a foreign bystander: {report3:?}"
+        );
+    }
+
+    #[test]
+    fn cr_item5_foreign_entity_spelled_parent_bystander_not_unresolved() {
+        // q:paraIdParent bound through a plain entity to a provably foreign URI is not an
+        // unreadable w15:paraIdParent: the report must not flip to Incomplete.
+        let ext = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY suffix "x">]><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001" xmlns:q="urn:vendor:&suffix;" q:paraIdParent="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let report = doc_check(&commentex_package(&ext, None));
+        assert_ne!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(!report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{report:?}");
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("paraIdParent could not be read")), "{report:?}");
+    }
 }
