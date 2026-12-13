@@ -1078,9 +1078,57 @@ fn blank_document_from_the_file_page_with_accessibility_on() {
     h.state_mut().run("ui.backstage", json!({"value": true})).unwrap();
     h.run_steps(4);
     h.get_by_label("Back").click();
-    h.run_steps(4);
+    crate::test_harness::frames(&mut h, 4);
     assert!(!h.state().ui.backstage, "the Back button closes the File page");
+    assert!(h.state().canvas.focused(&h.ctx), "Back returns the keyboard to the document");
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Work", "Back keeps the document");
+}
+
+/// #10816: Back is a larger target than a toolbar button, centred over the leading icon
+/// of the first File row. The rest of the header is not part of the button.
+#[test]
+fn back_sits_above_the_home_icon_at_both_densities() {
+    use craft::theme::{Contrast, Mode, Size};
+    use egui::accesskit::Role;
+
+    for density in [Size::Compact, Size::Comfortable] {
+        for mode in [Mode::Light, Mode::Dark] {
+            for contrast in [Contrast::Standard, Contrast::High] {
+                let mut h = file_page(new_app(), "home");
+                let ctx = h.ctx.clone();
+                for _ in 0..4 {
+                    craft::ui::shell::embed::before_input(&ctx, |out| {
+                        let mut input = h.state_mut().frame_input(out);
+                        input.root = input.root.mode(mode).contrast(contrast).density(density);
+                        input
+                    });
+                    h.step();
+                }
+                let env = craft::ui::runtime::env::Env::of_root(&ctx);
+                let back = h.get_by_role_and_label(Role::Button, "Back").rect();
+                let home = h.get_by_role_and_label(Role::Button, "Home").rect();
+                let icon_start = home.min.x + env.tokens.space.pad.roomy;
+                let icon_center = icon_start + env.tokens.size.icon.lg * 0.5;
+                assert!(back.width().min(back.height()) > env.tokens.size.control.md, "{density:?} {mode:?} {contrast:?}: {back:?}");
+                assert!(back.max.y <= home.min.y && back.width() < home.width(), "{density:?} {mode:?} {contrast:?}: {back:?} above {home:?}");
+                assert!((back.center().x - icon_center).abs() <= 1.0, "{density:?} {mode:?} {contrast:?}: {back:?} above the icon at {icon_center}");
+            }
+        }
+    }
+}
+
+#[test]
+fn back_accepts_keyboard_focus_and_escape_restores_the_document() {
+    use egui::accesskit::Role;
+
+    let mut h = file_page(new_app(), "home");
+    h.get_by_role_and_label(Role::Button, "Back").focus();
+    crate::test_harness::frames(&mut h, 2);
+    assert!(h.get_by_role_and_label(Role::Button, "Back").is_focused());
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut h, 4);
+    assert!(!h.state().ui.backstage, "Escape leaves File");
+    assert!(h.state().canvas.focused(&h.ctx), "Escape returns the keyboard to the document");
 }
 
 /// #3041: clicking the plain sidebar background next to the back arrow must not also close
