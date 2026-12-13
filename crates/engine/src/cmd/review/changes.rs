@@ -1,3 +1,5 @@
+use wordcraft_doc::numbering::OriginalIndex;
+
 use super::{CmdError, CmdResult, InlineObject, Paragraph, Pos, Selection, Session, StoryRef, Value, fmt_revisions, json, p, pos_json, sel_result};
 
 /// Accept or reject the tracked formatting and text of `from..to` in one paragraph (not its mark).
@@ -38,13 +40,20 @@ fn resolve_runs(
 }
 
 /// What rejecting the numbering change of the paragraph at `path` would restore, if it has one.
-fn restored_numbering(s: &Session, story: StoryRef, path: &wordcraft_doc::Path) -> Option<Option<wordcraft_doc::props::NumRef>> {
+/// `index` caches the list-definition index: it is built on first use and kept for the whole
+/// command (rejecting never edits the numbering definitions).
+fn restored_numbering(
+    s: &Session,
+    story: StoryRef,
+    path: &wordcraft_doc::Path,
+    index: &mut Option<OriginalIndex>,
+) -> Option<Option<wordcraft_doc::props::NumRef>> {
     let p = s.doc.para(story, path)?;
     let nc = p.props.num_change.as_deref()?;
     // A list the paragraph's style supplies, with the direct list taken away.
     let style_has_list =
         s.doc.styles.resolve_para(&wordcraft_doc::ParaProps { numbering: None, ..p.props.clone() }).numbering.is_some_and(|n| n.num != 0);
-    fmt_revisions::restored_numbering(nc, &s.doc.numbering, style_has_list)
+    fmt_revisions::restored_numbering(nc, index.get_or_insert_with(|| s.doc.numbering.original_index()), style_has_list)
 }
 
 /// Accept or reject a revision range in one paragraph; `mark` includes its paragraph mark (and
@@ -57,8 +66,9 @@ fn resolve_para(
     (from, to): (usize, usize),
     (mark, props): (bool, bool),
     accept: bool,
+    index: &mut Option<OriginalIndex>,
 ) -> Result<Option<usize>, CmdError> {
-    let restored = if props && !accept { restored_numbering(s, story, path) } else { None };
+    let restored = if props && !accept { restored_numbering(s, story, path, index) } else { None };
     let para = s.doc.para_mut(story, path)?;
     if !resolve_runs(para, from, to, props, accept, restored)? {
         s.status =
@@ -404,6 +414,7 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     s.sel.anchor.off = offsets[0];
     s.sel.focus.off = offsets[1];
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
+    let mut index = None;
     for st in stories {
         for path in s.doc.para_paths(st).into_iter().rev() {
             // A whole-paragraph mark that resolves to removal at the end of its container takes
@@ -412,7 +423,7 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
             let is_last = s.doc.block(st, &path.with_last(path.last().saturating_add(1))).is_none();
             let trailing = is_last && s.doc.para(st, &path).is_some_and(|p| (p.mark.del.is_some() && accept) || (p.mark.ins.is_some() && !accept));
             let len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
-            let prefix_len = resolve_para(s, st, &path, (0, len), (true, true), accept)?;
+            let prefix_len = resolve_para(s, st, &path, (0, len), (true, true), accept, &mut index)?;
             if trailing && remove_trailing_para(s, st, &path)? {
                 // Selection ends in the removed paragraph go to the end of the one before it;
                 // keep that offset through any later remapping when earlier edits resolve.
@@ -1126,6 +1137,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     };
     // Moves with an end in the range: their other ends go with them.
     let moves = crate::cmd::moves::names_in(s, &a, &b, caret_mark.as_ref());
+    let mut index = None;
     for path in s.doc.paths_between(&a, &b).into_iter().rev() {
         let len = s.doc.para(a.story, &path).map(|p| p.len()).unwrap_or(0);
         let from = if path == a.path { a.off } else { 0 };
@@ -1133,7 +1145,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         // A paragraph's mark is in the selection when the selection goes on past it.
         let mark = path != b.path || caret_mark.as_ref() == Some(&path);
         let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
-        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), accept)?;
+        let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), accept, &mut index)?;
         if ranged {
             resolve_cell(s, a.story, &path, accept)?;
         }

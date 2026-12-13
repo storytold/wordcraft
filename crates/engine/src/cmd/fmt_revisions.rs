@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use wordcraft_doc::numbering::Numbering;
+use wordcraft_doc::numbering::OriginalIndex;
 use wordcraft_doc::props::VMerge;
 use wordcraft_doc::props::{CellProps, CharProps, NumChange, NumRef, ParaProps, PropChange, RowProps, TableProps};
 use wordcraft_doc::section::SectionProps;
@@ -406,25 +406,29 @@ pub fn resolve_char(c: &mut CharProps, accept: bool) {
 /// "none" original means the paragraph had no list; where its style supplies one that is a
 /// suppressed list (`num: 0`), so the style's list does not appear. Anything else must name
 /// exactly one level of one list.
-pub fn restored_numbering(nc: &NumChange, numbering: &Numbering, style_has_list: bool) -> Option<Option<NumRef>> {
+pub fn restored_numbering(nc: &NumChange, index: &OriginalIndex, style_has_list: bool) -> Option<Option<NumRef>> {
     let o = nc.original.trim();
     if o.is_empty() || o.eq_ignore_ascii_case("none") {
         return Some(style_has_list.then_some(NumRef { num: 0, level: 0 }));
     }
-    numbering.level_for_original(o).map(Some)
+    index.get(o).map(Some)
 }
 
 /// Accept or reject a paragraph's changes: its formatting change (`w:pPrChange`) and its list
 /// numbering change (`w:numberingChange`), always together, so the result never depends on
 /// which came first. When a numbering change is present it alone owns the list: a rejected
 /// paragraph gets `restored` (see [`restored_numbering`]) whatever the formatting change's old
-/// properties say about it. Returns `false` when a rejection could not restore the list because
-/// `restored` is `None`: the numbering change is then kept and the current list stays, rather
-/// than guessing a list or dropping the record (the caller says so).
+/// properties say about it. When `restored` is `None` the formatting change's old list (if the
+/// paragraph has one) is used instead, as for a paragraph without a numbering change, and the
+/// numbering change is dropped. Returns `false` only when a rejection could not restore the list
+/// because `restored` is `None` and there is no formatting change to fall back to: the numbering
+/// change is then kept and the current list stays, rather than guessing a list or dropping the
+/// record (the caller says so).
 pub fn resolve_para(p: &mut ParaProps, accept: bool, restored: Option<Option<NumRef>>) -> bool {
     let nc = p.num_change.take();
+    let had_fmt_change = p.fmt_change.is_some();
     let numbering = match (&nc, accept) {
-        (Some(_), false) => restored.unwrap_or(p.numbering),
+        (Some(_), false) => restored.unwrap_or_else(|| p.fmt_change.as_ref().map_or(p.numbering, |ch| ch.old.numbering)),
         (None, false) => p.fmt_change.as_ref().map_or(p.numbering, |ch| ch.old.numbering),
         _ => p.numbering,
     };
@@ -434,7 +438,7 @@ pub fn resolve_para(p: &mut ParaProps, accept: bool, restored: Option<Option<Num
         *p = ch.old.formatting();
     }
     p.numbering = numbering;
-    if nc.is_some() && !accept && restored.is_none() {
+    if nc.is_some() && !accept && restored.is_none() && !had_fmt_change {
         p.num_change = nc;
         return false;
     }

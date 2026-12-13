@@ -2563,6 +2563,49 @@ mod numbering_changes {
         assert!(s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.num_change.is_some());
     }
 
+    #[test]
+    fn an_unmatched_original_falls_back_to_the_formatting_changes_old_list() {
+        let (mut d, n, b) = doc_with(Some(NumRef { num: 0, level: 0 }));
+        let r = rev(&mut d, "Alice");
+        let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.props.numbering = Some(NumRef { num: n, level: 0 });
+        let old = wordcraft_doc::ParaProps { numbering: Some(NumRef { num: b, level: 0 }), ..Default::default() };
+        p.props.fmt_change = PropChange::boxed(r, old);
+        with_change(&mut d, "garbage", "Bob");
+        let mut s = Session::new(d);
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(numbering_of(&s), Some(NumRef { num: b, level: 0 }));
+        let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        assert!(p.props.fmt_change.is_none() && p.props.num_change.is_none());
+    }
+
+    #[test]
+    fn an_original_with_the_paragraphs_own_number_names_the_list() {
+        // Item 2 of the numbered list: the value in the cache is the item's number, not the start.
+        let (mut d, n, _) = doc_with(Some(NumRef { num: 0, level: 0 }));
+        with_change(&mut d, "%1:2:0:.", "Alice");
+        let mut s = Session::new(d);
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(numbering_of(&s), Some(NumRef { num: n, level: 0 }));
+        let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        assert!(p.props.num_change.is_none());
+    }
+
+    #[test]
+    fn an_original_matching_two_lists_that_differ_only_in_start_is_not_attached_to_either() {
+        let (mut d, n, _) = doc_with(Some(NumRef { num: 0, level: 0 }));
+        let second = std::sync::Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+        std::sync::Arc::make_mut(&mut d.numbering).nums.iter_mut().find(|x| x.id == second).unwrap().start_overrides = vec![(0, 2)];
+        let now = Some(NumRef { num: n, level: 0 });
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering = now;
+        with_change(&mut d, "%1:2:0:.", "Alice");
+        let mut s = Session::new(d);
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(numbering_of(&s), now);
+        let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        assert!(p.props.num_change.is_some(), "the record stays");
+    }
+
     /// One `w:pPrChange` (Alice) and one `w:numberingChange` (Bob) on a paragraph, with the
     /// revisions in either order: saved and reopened, resolving gives the same result, and the
     /// change list credits each to its own author.

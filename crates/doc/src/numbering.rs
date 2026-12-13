@@ -167,17 +167,10 @@ impl Num {
 const MAX_CHANGE_ORIGINAL: usize = 4096;
 const MAX_ORIGINAL_CANDIDATES: usize = 10_000;
 
-/// The start value of `level` of `num`, honouring the instance's start overrides.
-fn start_for(num: &Num, abs: &AbstractNum, level: u8) -> u32 {
-    if let Some((_, start)) = num.start_overrides.iter().find(|(l, _)| (*l).min(8) == level) {
-        return *start;
-    }
-    num.level(Some(abs), level).map_or(1, |l| l.start)
-}
-
 /// The `w:original` cache (ECMA-376 Part 1 §17.3.1.19) a paragraph at `level` of `num` would
-/// have written before it changed lists: one `%level:start:nfc:suffix` segment per level the
-/// label shows. `None` when the definition has none or is too long.
+/// have written before it changed lists: one `%level::nfc:suffix` segment per level the label
+/// shows (the value is left empty: it is the paragraph's own number, see [`original_key`]).
+/// `None` when the definition has none or is too long.
 fn change_original_def(num: &Num, abs: &AbstractNum, level: u8) -> Option<String> {
     let lvl = num.level(Some(abs), level)?;
     if lvl.text.len() > MAX_CHANGE_ORIGINAL {
@@ -204,13 +197,64 @@ fn change_original_def(num: &Num, abs: &AbstractNum, level: u8) -> Option<String
             j += 1;
         }
         let suffix: String = chars[i + 2..j].iter().collect();
-        out.push_str(&format!("%{k}:{}:{}:{suffix}", start_for(num, abs, (k - 1) as u8), l.format.nfc()));
+        out.push_str(&format!("%{k}::{}:{suffix}", l.format.nfc()));
         i = j;
     }
     if !complete || out.is_empty() {
-        out = format!("%{}:{}:{}:{}", level + 1, start_for(num, abs, level), lvl.format.nfc(), lvl.text);
+        out = format!("%{}::{}:{}", level + 1, lvl.format.nfc(), lvl.text);
     }
     (out.len() <= MAX_CHANGE_ORIGINAL).then_some(out)
+}
+
+/// Normalizes a `w:original` cache for comparison: trimmed, with the value dropped from every
+/// `%<level>:<value>:` segment (the value is the paragraph's own number, not a property of the
+/// list level), so two caches compare equal when level, format and suffix text agree.
+fn original_key(s: &str) -> String {
+    let s = s.trim();
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if b[i] == b'%' && b.get(i + 1).is_some_and(|c| (b'1'..=b'9').contains(c)) && b.get(i + 2) == Some(&b':') {
+            let mut j = i + 3;
+            while b.get(j).is_some_and(u8::is_ascii_digit) {
+                j += 1;
+            }
+            if b.get(j) == Some(&b':') {
+                out.push_str(&s[i..i + 3]);
+                i = j;
+                continue;
+            }
+        }
+        // Copy one whole character (the bytes checked above are ASCII).
+        let n = s[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&s[i..i + n]);
+        i += n;
+    }
+    out
+}
+
+/// Every (list, level) definition of a [`Numbering`] by its `w:original` cache, built once to
+/// resolve many `w:numberingChange` records.
+#[derive(Debug, Default)]
+pub struct OriginalIndex {
+    /// `None`: several (list, level) definitions have this cache and cannot be told apart.
+    by_key: HashMap<String, Option<NumRef>>,
+    /// The lists were too many to look through; nothing is resolved.
+    truncated: bool,
+}
+
+impl OriginalIndex {
+    /// The list level a `w:original` cache names, when exactly one level of one list has that
+    /// definition. `None` when none or several do, when the index was truncated, or when the
+    /// cache is empty or too long.
+    pub fn get(&self, original: &str) -> Option<NumRef> {
+        let original = original.trim();
+        if self.truncated || original.is_empty() || original.len() > MAX_CHANGE_ORIGINAL {
+            return None;
+        }
+        self.by_key.get(&original_key(original)).copied().flatten()
+    }
 }
 
 /// Built-in list kinds for the Bullets / Numbering / Multilevel galleries.
@@ -340,36 +384,33 @@ impl Numbering {
         }
         self.abstract_of(num)?.levels.get(level as usize)
     }
-    /// The list level a `w:numberingChange`'s `w:original` cache names, when exactly one level of
-    /// one list has that definition. `None` when none or several do (two lists with the same
-    /// look cannot be told apart), or when the lists are too many to look through.
-    pub fn level_for_original(&self, original: &str) -> Option<NumRef> {
-        let original = original.trim();
-        if original.is_empty() || original.len() > MAX_CHANGE_ORIGINAL {
-            return None;
-        }
+    /// Index of the list levels by their `w:original` cache, for resolving `w:numberingChange`
+    /// records. At most `MAX_ORIGINAL_CANDIDATES` (list, level) definitions are looked at, lists
+    /// with a missing abstract included; past that the index is truncated and resolves nothing.
+    pub fn original_index(&self) -> OriginalIndex {
+        let index = NumberingIndex::new(self);
+        let mut out = OriginalIndex::default();
         let mut seen = std::collections::HashSet::new();
-        let mut found = None;
         let mut candidates = 0usize;
         for n in &self.nums {
             if !seen.insert(n.id) {
                 continue;
             }
-            let Some(abs) = self.abstract_of(n.id) else { continue };
+            let abs = index.abstract_of(n.id);
             for level in 0..=8u8 {
                 candidates += 1;
                 if candidates > MAX_ORIGINAL_CANDIDATES {
-                    return None;
+                    out.by_key.clear();
+                    out.truncated = true;
+                    return out;
                 }
-                if change_original_def(n, abs, level).is_some_and(|c| c.trim() == original) {
-                    let nr = NumRef { num: n.id, level };
-                    if found.replace(nr).is_some() {
-                        return None;
-                    }
-                }
+                let Some(abs) = abs else { continue };
+                let Some(key) = change_original_def(n, abs, level).map(|c| original_key(&c)) else { continue };
+                let nr = NumRef { num: n.id, level };
+                out.by_key.entry(key).and_modify(|e| *e = None).or_insert(Some(nr));
             }
         }
-        found
+        out
     }
     /// Create a new list of `kind`; returns the `num` id. List ids run out only past `u32::MAX`
     /// lists, more than memory holds; then nothing is added and the id is 0, "no list".
@@ -675,6 +716,42 @@ const MAX_LABEL_BYTES: usize = 256;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_index_ignores_the_paragraphs_own_number_and_tells_lists_apart() {
+        let mut n = Numbering::default();
+        let numbered = n.add_list(ListKind::Numbered);
+        let bullet = n.add_list(ListKind::Bullet);
+        let idx = n.original_index();
+        // Item 1 and item 7 of the same level name the same list level.
+        let first = idx.get("%1:1:0:.");
+        assert_eq!(first, Some(NumRef { num: numbered, level: 0 }));
+        assert_eq!(idx.get("%1:7:0:."), first);
+        assert_eq!(idx.get("%1:3:23:\u{2022}").map(|r| r.num), Some(bullet));
+        // A different format or suffix is a different level.
+        assert_eq!(idx.get("%1:2:5:."), None);
+        assert_eq!(idx.get("%1:2:0:)"), None);
+    }
+
+    #[test]
+    fn original_index_does_not_pick_between_lists_that_differ_only_in_start() {
+        let mut n = Numbering::default();
+        n.add_list(ListKind::Numbered);
+        let second = n.add_list(ListKind::Numbered);
+        n.nums.iter_mut().find(|x| x.id == second).unwrap().start_overrides = vec![(0, 2)];
+        assert_eq!(n.original_index().get("%1:2:0:."), None);
+    }
+
+    #[test]
+    fn lists_with_a_missing_abstract_count_toward_the_candidate_cap() {
+        let mut n = Numbering::default();
+        let real = n.add_list(ListKind::Numbered);
+        assert_eq!(n.original_index().get("%1:1:0:.").map(|r| r.num), Some(real));
+        for id in 0..(MAX_ORIGINAL_CANDIDATES / 9 + 1) as u32 {
+            n.nums.push(Num { id: 1000 + id, abstract_id: 999_999, ..Default::default() });
+        }
+        assert_eq!(n.original_index().get("%1:1:0:."), None, "too many candidates: nothing is resolved");
+    }
 
     #[test]
     fn spelled_out_list_numbers_stop_after_999999() {
