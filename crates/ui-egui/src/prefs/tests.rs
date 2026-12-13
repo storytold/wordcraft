@@ -604,30 +604,54 @@ fn an_inconclusive_stat_at_the_legacy_home_keeps_the_preferred_join() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// #8954: the contracted fallback removes only the first match. Two stored `./`-spelled
-/// absolutes both contract to `~/Docs/a.docx`, but they are two documents: a tilde
-/// removal takes the first (the list is most-recent-first) and leaves the other.
+#[test]
+fn a_tilde_removal_prefers_the_expanded_components_over_a_contracted_match() {
+    let base = store_dir("recent8954components");
+    let legacy = base.join("legacy-home");
+    let current = base.join("current-home");
+    for home in [&current, &legacy] {
+        std::fs::create_dir_all(home.join("Docs")).unwrap();
+        std::fs::write(home.join("Docs").join("a.docx"), "document").unwrap();
+    }
+    let preferred = current.join("Docs").join("a.docx").to_string_lossy().into_owned();
+    let preferred_dotted = format!("{}/Docs/./a.docx", current.to_string_lossy());
+    let preferred_other_spelling = format!("{}/Docs//a.docx", current.to_string_lossy());
+    let legacy_dotted = format!("{}/Docs/./a.docx", legacy.to_string_lossy());
+    let homes = vec![current, legacy];
+
+    let mut recents = vec![legacy_dotted.clone(), preferred_dotted.clone(), preferred_other_spelling.clone()];
+    assert_eq!(super::remove_recent_entry_with(&mut recents, &preferred, &homes), 0, "absolute paths match their exact spelling");
+    assert_eq!(super::remove_recent_entry_with(&mut recents, "~/Docs/a.docx", &homes), 1);
+    assert_eq!(recents, [legacy_dotted.clone(), preferred_other_spelling]);
+
+    let mut recents = vec![legacy_dotted.clone(), preferred_dotted.clone(), preferred];
+    assert_eq!(super::remove_recent_entry_with(&mut recents, "~/Docs/a.docx", &homes), 1);
+    assert_eq!(recents, [legacy_dotted, preferred_dotted], "the exact expanded spelling wins over its component match");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #8954: if the expanded document is absent from Recent, the contracted fallback
+/// removes only the first match. Two legacy homes contain distinct documents.
 #[test]
 fn a_tilde_removal_fallback_removes_only_the_first_contracted_match() {
     let base = store_dir("recent8954firstmatch");
     let legacy = base.join("legacy-home");
+    let older = base.join("older-home");
     let current = base.join("current-home");
-    std::fs::create_dir_all(legacy.join("Docs")).unwrap();
-    std::fs::create_dir_all(current.join("Docs")).unwrap();
-    std::fs::write(legacy.join("Docs").join("a.docx"), "legacy").unwrap();
-    std::fs::write(current.join("Docs").join("a.docx"), "current").unwrap();
-    let homes = vec![current.clone(), legacy.clone()];
-    // Stored verbatim with a `./` spelling, as opening each document in-session saved it.
+    for home in [&current, &legacy, &older] {
+        std::fs::create_dir_all(home.join("Docs")).unwrap();
+        std::fs::write(home.join("Docs").join("a.docx"), "document").unwrap();
+    }
     let spelled = |home: &std::path::Path| format!("{}/Docs/./a.docx", home.to_string_lossy());
-    let first = spelled(&current);
-    let second = spelled(&legacy);
-    // Expansion yields the canonical preferred path, which string-matches neither spelling,
-    // so pass 1 removes nothing and the fallback is what runs.
+    let first = spelled(&legacy);
+    let second = spelled(&older);
+    let homes = vec![current.clone(), legacy, older];
+    // The preferred document exists but is absent from Recent.
     assert_eq!(super::expand_recent_path_with("~/Docs/a.docx", &homes), current.join("Docs").join("a.docx").to_string_lossy());
     assert!(super::recent_contracted_matches_with(&first, "~/Docs/a.docx", &homes));
     assert!(super::recent_contracted_matches_with(&second, "~/Docs/a.docx", &homes));
 
-    let mut recents = vec![first.clone(), second.clone()];
+    let mut recents = vec![first, second.clone()];
     assert_eq!(super::remove_recent_entry_with(&mut recents, "~/Docs/a.docx", &homes), 1, "one document per removal");
     assert_eq!(recents, std::slice::from_ref(&second), "only the first contracted match is gone");
     let _ = std::fs::remove_dir_all(&base);

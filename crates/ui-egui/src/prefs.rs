@@ -756,26 +756,25 @@ pub(crate) fn recent_contracted_matches_with(stored: &str, supplied: &str, homes
 }
 
 /// Removes the recent entry `supplied` denotes from `recents`, returning how many were
-/// removed. `supplied` is expanded once, before the first pass; exactly the
-/// expansion-equal entry is removed first; the contracted-form
-/// fallback runs only when that removed nothing (and `supplied` is a tilde path), so a
-/// tilde removal never takes a second document that merely shares the contracted form
-/// (#8954). The fallback likewise removes only the first contracted match: several
-/// stored spellings can contract to the same `~/...` (e.g. non-canonical `./` spellings
-/// kept verbatim from when each document was opened), and the list is most-recent-first,
-/// so the first match is the most recent of them — one document per removal, always.
-/// An absolute `supplied` behaves as it always has: identical entries only.
+/// removed. Match the supplied or expanded spelling first. For a tilde path, compare
+/// the expanded target by components before falling back to the contracted form (#8954).
+/// Each pass takes the first match in the most-recent-first list. An absolute argument
+/// matches by its exact spelling.
 pub(crate) fn remove_recent_entry_with(recents: &mut Vec<String>, supplied: &str, homes: &[std::path::PathBuf]) -> usize {
-    let before = recents.len();
     let expanded = expand_recent_path_with(supplied, homes);
-    recents.retain(|r| !recent_expansion_matches_with(r, supplied, &expanded));
-    let first_contracted = (recents.len() == before && strip_tilde_prefix(supplied).is_some())
-        .then(|| recents.iter().position(|r| recent_contracted_matches_with(r, supplied, homes)))
-        .flatten();
-    if let Some(pos) = first_contracted {
-        recents.remove(pos);
-    }
-    before - recents.len()
+    let matched = recents.iter().position(|r| recent_expansion_matches_with(r, supplied, &expanded)).or_else(|| {
+        strip_tilde_prefix(supplied)?;
+        if expanded != supplied {
+            let expanded = std::path::Path::new(&expanded);
+            if let Some(pos) = recents.iter().position(|r| same_path(std::path::Path::new(r), expanded)) {
+                return Some(pos);
+            }
+        }
+        recents.iter().position(|r| recent_contracted_matches_with(r, supplied, homes))
+    });
+    let Some(pos) = matched else { return 0 };
+    recents.remove(pos);
+    1
 }
 
 /// [`remove_recent_entry_with`] over [`home_candidates`].
