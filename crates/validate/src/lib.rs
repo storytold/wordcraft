@@ -3718,12 +3718,12 @@ fn established_role_part<'a>(
         rules: "-";
         collections: "field.content_types*1,field.incomplete*1,field.rels*2,lookup.entry_by_name*2";
         scope: "singleton selected by its owning relationships part and the target's effective content type";
-        loss: "unexamined entry identities, an incomplete relationships inventory, competing sources or declarations, or an untyped or missing target";
+        loss: "unexamined entry identities, raw central-directory record cap, an incomplete relationships inventory, competing sources or declarations, or an untyped or missing target";
         fallback: "report established absence only after complete relationship discovery; never use a typed orphan or an observed prefix to select the singleton";
         package_loss: "independent";
     }
 
-    let entries_complete = !pkg.entries_truncated && !pkg.identity_incomplete;
+    let entries_complete = !pkg.entries_truncated && !pkg.identity_incomplete && !pkg.directory_truncated;
     if !entries_complete || part_identity_competes(pkg, rels_name) {
         return Resolution::Unknown("the relationships part identity could not be established");
     }
@@ -9313,6 +9313,111 @@ mod budget_tests {
         );
         let finding = doctype_finding(&capped_hidden);
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+    }
+
+    /// Raw central-directory truncation (`directory_truncated = true` while `entries_truncated = false`
+    /// and `identity_incomplete = false`) leaves duplicate discovery incomplete, so
+    /// `established_role_part` must return unestablished and withhold `NUM-MARK-FINAL-PICTURE-BULLETS`.
+    #[test]
+    fn directory_truncated_withholds_mark_final_picture_bullets() {
+        let ct = format!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/numbering.xml" ContentType="{}"/><Override PartName="/docProps/custom.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::NUMBERING_CONTENT_TYPE,
+            package::CUSTOM_PROPERTIES_CONTENT_TYPE,
+        )
+        .into_bytes();
+        let pkg_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="{}" Target="docProps/custom.xml"/></Relationships>"#,
+            package::CUSTOM_PROPERTIES_REL,
+        )
+        .into_bytes();
+        let numbering_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rNum" Type="{}" Target="numbering.xml"/></Relationships>"#,
+            package::NUMBERING_REL,
+        )
+        .into_bytes();
+        let custom = br#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property></Properties>"#.to_vec();
+        let numbering = format!(
+            r#"<w:numbering xmlns:w="{NS_W}" xmlns:v="urn:schemas-microsoft-com:vml"><w:numPicBullet w:numPicBulletId="1"><w:pict><v:oval/></w:pict></w:numPicBullet><w:numPicBullet w:numPicBulletId="2"><w:pict><v:oval/></w:pict></w:numPicBullet></w:numbering>"#
+        )
+        .into_bytes();
+
+        // Six deduplicated entries plus a seventh raw central-directory record duplicating
+        // `docProps/custom.xml` past the `entries: 6` raw directory cap.
+        let hidden_dup_zip = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct.clone()),
+                ("_rels/.rels", pkg_rels.clone()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", numbering_rels.clone()),
+                ("word/numbering.xml", numbering.clone()),
+                ("docProps/custom.xml", custom.clone()),
+                ("docProps/xustom.xml", custom.clone()),
+            ]),
+            b"docProps/xustom.xml",
+            b"docProps/custom.xml",
+        );
+        let limits = Limits { entries: 6, ..Limits::default() };
+        let mut acc = Acc::with_limits(limits);
+        let pkg = package::load(&hidden_dup_zip, &mut acc).expect("package loads");
+        assert!(pkg.directory_truncated, "expected directory_truncated = true");
+        assert!(!pkg.entries_truncated, "expected entries_truncated = false");
+        assert!(!pkg.identity_incomplete, "expected identity_incomplete = false");
+
+        let capped = validate_bytes_limited(&hidden_dup_zip, limits);
+        assert_eq!(capped.verdict, Verdict::Incomplete, "{capped:?}");
+        assert!(
+            capped.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+            "expected central-directory truncation note: {:?}",
+            capped.coverage_notes
+        );
+        assert!(
+            !capped.findings.iter().any(|f| f.rule == "NUM-MARK-FINAL-PICTURE-BULLETS"),
+            "must not emit NUM-MARK-FINAL-PICTURE-BULLETS under directory_truncated: {capped:?}"
+        );
+        assert!(!capped.checks_run.contains(&"NUM-MARK-FINAL-PICTURE-BULLETS"), "must not mark NUM-MARK-FINAL-PICTURE-BULLETS as run: {capped:?}");
+        assert!(
+            capped.coverage_notes.iter().any(|n| n.starts_with("NUM-MARK-FINAL-PICTURE-BULLETS")),
+            "expected skip note for NUM-MARK-FINAL-PICTURE-BULLETS: {:?}",
+            capped.coverage_notes
+        );
+
+        // Control: an unrelated duplicate (`word/pad.xml`) under `entries: 7` also withholds when
+        // truncated, but reports the Error/Observed finding once discovery is complete.
+        let unrelated_dup_zip = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct),
+                ("_rels/.rels", pkg_rels),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", numbering_rels),
+                ("word/numbering.xml", numbering),
+                ("docProps/custom.xml", custom),
+                ("word/pad.xml", b"<pad/>".to_vec()),
+                ("word/xad.xml", b"<pad/>".to_vec()),
+            ]),
+            b"word/xad.xml",
+            b"word/pad.xml",
+        );
+        let capped_unrelated = validate_bytes_limited(&unrelated_dup_zip, Limits { entries: 7, ..Limits::default() });
+        assert_eq!(capped_unrelated.verdict, Verdict::Incomplete, "{capped_unrelated:?}");
+        assert!(
+            !capped_unrelated.findings.iter().any(|f| f.rule == "NUM-MARK-FINAL-PICTURE-BULLETS"),
+            "must not emit NUM-MARK-FINAL-PICTURE-BULLETS under directory_truncated: {capped_unrelated:?}"
+        );
+        assert!(
+            !capped_unrelated.checks_run.contains(&"NUM-MARK-FINAL-PICTURE-BULLETS"),
+            "must not mark NUM-MARK-FINAL-PICTURE-BULLETS as run: {capped_unrelated:?}"
+        );
+
+        let full = validate_bytes_limited(&unrelated_dup_zip, Limits::default());
+        assert_eq!(full.verdict, Verdict::Fail, "{full:?}");
+        let finding = full
+            .findings
+            .iter()
+            .find(|f| f.rule == "NUM-MARK-FINAL-PICTURE-BULLETS")
+            .unwrap_or_else(|| panic!("expected NUM-MARK-FINAL-PICTURE-BULLETS under full discovery: {full:?}"));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
     }
     /// Finding 1: event and depth limits leave declaration lookups unknown, just like entry caps.
     #[test]

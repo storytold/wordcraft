@@ -9,7 +9,7 @@
     "pkg . entries_truncated || pkg . identity_incomplete || pkg . directory_truncated"
   ],
   "lib.rs::established_role_part": [
-    "! pkg . entries_truncated && ! pkg . identity_incomplete"
+    "! pkg . entries_truncated && ! pkg . identity_incomplete && ! pkg . directory_truncated"
   ],
   "lib.rs::discovery_unavailable": [
     "pkg . entries_truncated || pkg . identity_incomplete"
