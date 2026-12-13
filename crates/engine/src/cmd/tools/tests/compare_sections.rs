@@ -3683,3 +3683,161 @@ fn shared_field_end_alone_does_not_count_as_shared_body_content() {
     // Punctuation variants: trimmed-word comparison (4905221388) must not make these share either.
     run_case("field-punct-word", "Old.", "New.", "word");
 }
+
+/// Builds a paragraph carrying only a payload-free `FieldEnd` object (no text).
+fn field_end_only_para() -> Paragraph {
+    let mut p = Paragraph::new();
+    p.insert_object(0, wordcraft_doc::para::InlineObject::FieldEnd, &CharProps::default()).unwrap();
+    p
+}
+
+/// Builds a paragraph whose text sits inside a content control tagged `tag`:
+/// ControlStart, text, ControlEnd. The ControlEnd marker is payload-free.
+fn control_wrapped_para(text: &str, tag: &str) -> Paragraph {
+    let mut p = Paragraph::new();
+    let control = wordcraft_doc::control::ContentControl { tag: tag.to_string(), ..Default::default() };
+    p.insert_object(0, wordcraft_doc::para::InlineObject::ControlStart { control: Box::new(control) }, &CharProps::default()).unwrap();
+    p.insert_text(3, text, &CharProps::default()).unwrap();
+    let end = 3 + text.len();
+    p.insert_object(end, wordcraft_doc::para::InlineObject::ControlEnd, &CharProps::default()).unwrap();
+    p
+}
+
+/// Positional-pair harness with custom paragraph builders: comparing
+/// `[orig (inline break, Old Header), Keep End]` against `[rev, empty break (New Header),
+/// Keep End]` must adopt `New Header` when the pair shares no body evidence.
+fn positional_pair_adopts_new_header(tag: &str, orig_first: Paragraph, rev_first: Paragraph, level: &str) {
+    let tmp = TempTestDir::new("wc-cmp-6321089164-positional");
+
+    let mut base = Document::new();
+    let h_old = add_hf(&mut base, false, "Old Header");
+    let h_end = add_hf(&mut base, false, "End Header");
+    let mut p_old = orig_first;
+    p_old.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_old), ..Default::default() }, ..Default::default() }));
+    base.body = vec![Arc::new(Block::Para(p_old)), text_para("Keep End")];
+    base.last_section.headers.default = Some(h_end);
+    let base_text = base.plain_text(wordcraft_doc::StoryRef::Body);
+
+    let mut rev = Document::new();
+    let rh_new = add_hf(&mut rev, false, "New Header");
+    let rh_end = add_hf(&mut rev, false, "End Header");
+    rev.body = vec![
+        Arc::new(Block::Para(rev_first)),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh_new), ..Default::default() }, ..Default::default() }),
+        text_para("Keep End"),
+    ];
+    rev.last_section.headers.default = Some(rh_end);
+    let rev_text = rev.plain_text(wordcraft_doc::StoryRef::Body);
+
+    let rev_path = tmp.path(&format!("{tag}-rev.docx"));
+    crate::io::save_path(&rev_path, &rev).unwrap();
+    let mut s = Session::new(base);
+    s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "level": level, "showIn": "new"})).unwrap();
+    let compared = s.doc.clone();
+    assert_no_dangling_or_orphaned_hf(&compared, &format!("{tag}-mem"));
+
+    let acc = resolve_and_roundtrip(&tmp, &format!("{tag}-acc"), compared.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc, &format!("{tag}-acc"));
+    assert_eq!(acc.sections().len(), 2, "{tag}: 2 sections after Accept All");
+    assert_eq!(acc.plain_text(wordcraft_doc::StoryRef::Body), rev_text, "{tag}: body after Accept All");
+    assert_part_live(&acc, acc.sections()[0].1.headers.default.expect("adopted header"), "New Header", &format!("{tag}-acc"));
+    assert_part_live(&acc, acc.last_section.headers.default.expect("end header"), "End Header", &format!("{tag}-acc"));
+
+    let rej = resolve_and_roundtrip(&tmp, &format!("{tag}-rej"), compared, false);
+    assert_no_dangling_or_orphaned_hf(&rej, &format!("{tag}-rej"));
+    assert_eq!(rej.sections().len(), 2, "{tag}: 2 sections after Reject All");
+    assert_eq!(rej.plain_text(wordcraft_doc::StoryRef::Body), base_text, "{tag}: body after Reject All");
+    assert_part_live(&rej, rej.sections()[0].1.headers.default.expect("restored header"), "Old Header", &format!("{tag}-rej"));
+    assert_part_live(&rej, rej.last_section.headers.default.expect("end header"), "End Header", &format!("{tag}-rej"));
+}
+
+#[test]
+fn punctuation_trim_preserves_combining_marks_and_symbols() {
+    // Astra delta on 9c02ddd9c (Major): trimming must strip punctuation only. Decomposed
+    // combining accents and currency symbols are part of the word, so these pairs share no
+    // word and the replacement header must be adopted.
+    for level in ["word", "character"] {
+        positional_pair_adopts_new_header(
+            &format!("combining-{level}"),
+            Paragraph::with_text("ma\u{301}", CharProps::default()),
+            Paragraph::with_text("ma\u{300}", CharProps::default()),
+            level,
+        );
+    }
+    positional_pair_adopts_new_header(
+        "currency",
+        Paragraph::with_text("\u{20ac}1", CharProps::default()),
+        Paragraph::with_text("\u{00a5}1", CharProps::default()),
+        "word",
+    );
+    // Positive direction: guillemets are punctuation, so «Shared» still shares `Shared` and
+    // the first section survives on body evidence alone.
+    deleted_tail_survivor_case(
+        "guillemet-ctrl",
+        Paragraph::with_text("\u{ab}Shared\u{bb} intro", CharProps::default()),
+        "Shared intro extended",
+        "word",
+    );
+}
+
+#[test]
+fn payload_free_end_markers_alone_do_not_claim_a_section_slot() {
+    // Astra delta on 9c02ddd9c (Major, pre-existing paths): a pair whose only content is a
+    // FieldEnd marker must not be recorded as a body match through the identical-blocks path,
+    // and a shared ControlEnd must not count as shared body evidence either.
+    let field_start_para = |text: &str, instr: &str| {
+        let mut p = Paragraph::new();
+        p.insert_object(
+            0,
+            wordcraft_doc::para::InlineObject::FieldStart { instr: instr.to_string(), locked: false, dirty: false },
+            &CharProps::default(),
+        )
+        .unwrap();
+        p.insert_text(3, text, &CharProps::default()).unwrap();
+        p
+    };
+
+    // FieldEnd alone in the paragraph carrying the original break; the revised break follows it.
+    let tmp = TempTestDir::new("wc-cmp-6321089164-endonly");
+    let mut base = Document::new();
+    let h_old = add_hf(&mut base, false, "Old Header");
+    let h_end = add_hf(&mut base, false, "End Header");
+    let mut p_break = field_end_only_para();
+    p_break.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_old), ..Default::default() }, ..Default::default() }));
+    base.body = vec![Arc::new(Block::Para(field_start_para("Old", RANGE_FIELD_INSTR_OLD))), Arc::new(Block::Para(p_break)), text_para("Keep End")];
+    base.last_section.headers.default = Some(h_end);
+    let base_text = base.plain_text(wordcraft_doc::StoryRef::Body);
+
+    let mut rev = Document::new();
+    let rh_new = add_hf(&mut rev, false, "New Header");
+    let rh_end = add_hf(&mut rev, false, "End Header");
+    rev.body = vec![
+        Arc::new(Block::Para(field_start_para("New", RANGE_FIELD_INSTR_NEW))),
+        Arc::new(Block::Para(field_end_only_para())),
+        break_para(SectionProps { headers: HeaderSet { default: Some(rh_new), ..Default::default() }, ..Default::default() }),
+        text_para("Keep End"),
+    ];
+    rev.last_section.headers.default = Some(rh_end);
+    let rev_text = rev.plain_text(wordcraft_doc::StoryRef::Body);
+
+    let rev_path = tmp.path("endonly-rev.docx");
+    crate::io::save_path(&rev_path, &rev).unwrap();
+    let mut s = Session::new(base);
+    s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "level": "word", "showIn": "new"})).unwrap();
+    let compared = s.doc.clone();
+    assert_no_dangling_or_orphaned_hf(&compared, "endonly-mem");
+
+    let acc = resolve_and_roundtrip(&tmp, "endonly-acc", compared.clone(), true);
+    assert_no_dangling_or_orphaned_hf(&acc, "endonly-acc");
+    assert_eq!(acc.plain_text(wordcraft_doc::StoryRef::Body), rev_text, "endonly: body after Accept All");
+    assert_part_live(&acc, acc.sections()[0].1.headers.default.expect("adopted header"), "New Header", "endonly-acc");
+    assert_part_live(&acc, acc.last_section.headers.default.expect("end header"), "End Header", "endonly-acc");
+
+    let rej = resolve_and_roundtrip(&tmp, "endonly-rej", compared, false);
+    assert_no_dangling_or_orphaned_hf(&rej, "endonly-rej");
+    assert_eq!(rej.plain_text(wordcraft_doc::StoryRef::Body), base_text, "endonly: body after Reject All");
+    assert_part_live(&rej, rej.sections()[0].1.headers.default.expect("restored header"), "Old Header", "endonly-rej");
+
+    // Differently tagged content controls: only the payload-free ControlEnd matches.
+    positional_pair_adopts_new_header("control-end", control_wrapped_para("Old", "old-tag"), control_wrapped_para("New", "new-tag"), "word");
+}

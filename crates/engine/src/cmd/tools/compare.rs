@@ -552,15 +552,15 @@ fn diff_blocks(
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
                         let p = word_diff(doc, pa, pb, ctx);
-                        // An Op::Same pair has equal visible-text keys by construction: a
-                        // nonempty key is exact visible-text evidence even when the objects
-                        // differ and the text has no alphanumeric word (e.g. a section-sign
-                        // paragraph). The shared-body evidence check below still gates
-                        // object-only pairs, whose visible-text key is empty.
-                        let exact_text_match = !ctx.opts.key(&pa.plain_text()).is_empty() && pa.plain_text().chars().any(|c| !c.is_whitespace());
                         if let Some(trace) = body_trace.as_deref_mut()
                             && ((pa.section.is_some() && pb.section.is_some())
-                                || exact_text_match
+                                // An Op::Same pair has equal visible-text keys by construction
+                                // (LCS matched on them), so any non-whitespace text is exact
+                                // visible-text evidence even when the objects differ and the
+                                // text has no alphanumeric word (e.g. a section-sign paragraph).
+                                // Object-only pairs (blank text) still need the shared-body
+                                // evidence check.
+                                || !pa.plain_text().trim().is_empty()
                                 || paragraphs_share_body_content(&doc.parts, ctx.opts, pa, pb, ctx.budget))
                         {
                             trace.block_matches.push((i, j));
@@ -569,7 +569,18 @@ fn diff_blocks(
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
                         if let Some(trace) = body_trace.as_deref_mut() {
-                            trace.block_matches.push((i, j));
+                            // Identical blocks are body evidence — except a pair whose only
+                            // content is payload-free end markers (field end / control end) with
+                            // blank text: those markers are identical across unrelated fields
+                            // and controls, so the pair alone must not claim a section slot.
+                            // An explicit break match on both sides still counts.
+                            let end_markers_only = !(pa.section.is_some() && pb.section.is_some())
+                                && pa.plain_text().trim().is_empty()
+                                && (!pa.objects.is_empty() || !pb.objects.is_empty())
+                                && pa.objects.iter().chain(pb.objects.iter()).all(|o| matches!(o, InlineObject::FieldEnd | InlineObject::ControlEnd));
+                            if !end_markers_only {
+                                trace.block_matches.push((i, j));
+                            }
                         }
                         let mut p = pb.clone();
                         if ctx.opts.formatting && pa.text == pb.text {
@@ -4184,10 +4195,41 @@ fn paragraphs_share_body_content(
 ) -> bool {
     let norm_word = |w: &str| -> Option<String> {
         // Compare words with surrounding punctuation stripped, so a punctuation-only edit
-        // (`Introduction` -> `Introduction.`) still shares the word; a token with no
-        // alphanumeric character (e.g. a section sign or `.`) never counts.
-        let w = w.trim_matches(|c: char| !c.is_alphanumeric());
-        if w.is_empty() {
+        // (`Introduction` -> `Introduction.`) still shares the word. Only punctuation is
+        // stripped: combining marks and symbols are part of the word (decomposed `ma\u{301}`
+        // vs `ma\u{300}` differ; `\u{20ac}1` vs `\u{00a5}1` differ). A token with no alphanumeric
+        // character (e.g. a section sign or `.`) never counts.
+        let w = w.trim_matches(|c: char| {
+            c.is_ascii_punctuation()
+                || matches!(
+                    c,
+                    '\u{00a1}'
+                        | '\u{00ab}'
+                        | '\u{00bb}'
+                        | '\u{00bf}'
+                        | '\u{2013}'
+                        | '\u{2014}'
+                        | '\u{2018}'
+                        | '\u{2019}'
+                        | '\u{201a}'
+                        | '\u{201c}'
+                        | '\u{201d}'
+                        | '\u{201e}'
+                        | '\u{2020}'
+                        | '\u{2021}'
+                        | '\u{2026}'
+                        | '\u{2039}'
+                        | '\u{203a}'
+                        | '\u{3001}'
+                        | '\u{3002}'
+                        | '\u{ff01}'
+                        | '\u{ff0c}'
+                        | '\u{ff1a}'
+                        | '\u{ff1b}'
+                        | '\u{ff1f}'
+                )
+        });
+        if w.is_empty() || !w.chars().any(char::is_alphanumeric) {
             return None;
         }
         Some(if opts.case { w.to_string() } else { w.to_lowercase() })
@@ -4198,9 +4240,10 @@ fn paragraphs_share_body_content(
     if !a_words.is_empty() && b_plain.split_whitespace().filter_map(norm_word).any(|w| a_words.contains(&w)) {
         return true;
     }
-    // Structural field-end markers are payload-free and identical across unrelated fields, so
-    // they are not body evidence; content-bearing objects (images, shapes, ...) still are.
-    let is_evidence_obj = |o: &InlineObject| o.plain_text().is_empty() && !matches!(o, InlineObject::FieldEnd);
+    // Structural end markers (field end, content-control end) are payload-free and identical
+    // across unrelated fields and controls, so they are not body evidence; content-bearing
+    // objects (images, shapes, ...) still are.
+    let is_evidence_obj = |o: &InlineObject| o.plain_text().is_empty() && !matches!(o, InlineObject::FieldEnd | InlineObject::ControlEnd);
     let a_obj_count = a.objects.iter().filter(|o| is_evidence_obj(o)).count();
     let b_obj_count = b.objects.iter().filter(|o| is_evidence_obj(o)).count();
     if a_obj_count == 0 || b_obj_count == 0 {
