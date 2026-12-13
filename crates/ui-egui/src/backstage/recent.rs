@@ -6,11 +6,12 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime};
 
 use craft::i18n::{AgeStyle, DateLength, DateStyle, DateTime, TimeZone};
+use craft::theme::{Rgba, contrast_ratio, non_text_contrast_min};
 use craft::ui::fonts::FontRef;
-use craft::ui::primitives::{ContentPainterCx, DocRun, DocText};
+use craft::ui::primitives::{ContentPainterCx, DocRun, DocText, StrokeWidth};
 use craft::ui::runtime::env::Env;
 use craft::ui::shell::RecentFile;
-use craft::ui::style::DataColor;
+use craft::ui::style::{DataColor, rgba_color};
 use egui::{Color32, Rect, Shape, Stroke, Ui, vec2};
 use wordcraft_engine::{file_access, io};
 
@@ -156,6 +157,12 @@ fn extension(file: &RecentFile) -> Option<String> {
 pub(super) fn file_icon(file: &RecentFile) -> impl Fn(&ContentPainterCx, Rect) + 'static {
     let extension = extension(file);
     move |cx, rect| {
+        // White paper needs an edge only where it blends into the panel. Keep the stroke inside the picture.
+        let style = cx.style_cx();
+        let colors = &style.tokens.color;
+        let outline = contrast_ratio(Rgba::WHITE, colors.surface.panel) < non_text_contrast_min(style.contrast());
+        let width = if outline { cx.stroke_width(StrokeWidth::Thin) } else { 0.0 };
+        let rect = rect.shrink(width * 0.5);
         let at = |x, y| rect.min + vec2(x * rect.width(), y * rect.height());
         let paper = vec![
             at(0.05, 0.0),
@@ -170,10 +177,14 @@ pub(super) fn file_icon(file: &RecentFile) -> impl Fn(&ContentPainterCx, Rect) +
             at(0.0, 0.05),
             at(0.01, 0.01),
         ];
+        let edge = outline.then(|| Shape::closed_line(paper.clone(), Stroke::new(width, rgba_color(colors.line.control_edge))));
         cx.data_shapes([
             Shape::convex_polygon(paper, Color32::WHITE, Stroke::NONE),
             Shape::convex_polygon(vec![at(0.76, 0.0), at(1.0, 0.22), at(0.76, 0.22)], Color32::from_gray(209), Stroke::NONE),
         ]);
+        if let Some(edge) = edge {
+            cx.data_shapes([edge]);
+        }
         let Some(ext) = extension.as_deref() else { return };
         let run = DocRun::new(ext, FontRef::proportional(), rect.height() * 0.32, DataColor::new(Color32::from_gray(86))).bold();
         let mut runs = [run];
