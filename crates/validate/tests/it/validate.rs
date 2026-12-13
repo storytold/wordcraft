@@ -8573,7 +8573,7 @@ fn alternate_content_coverage_note_names_skipping_checks() {
     );
     let report = validate(&doc);
     assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.findings);
-    let expected = "word/document.xml contains mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
+    let expected = "word/document.xml contains an element treated as mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
     assert!(
         report.coverage_notes.iter().any(|note| note == expected),
         "expected scoped AlternateContent coverage note, got: {:?}",
@@ -8588,7 +8588,7 @@ fn alternate_content_coverage_note_names_skipping_checks() {
 
 #[test]
 fn dml_coordinate_fallback_finding_and_alternate_content_note_agree() {
-    let expected_note = "word/document.xml contains mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
+    let expected_note = "word/document.xml contains an element treated as mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
 
     // Leading mc:Fallback carrying fractional DML geometry produces DML-COORDINATE Error findings
     // from the branch contents alongside the scoped coverage note.
@@ -8664,7 +8664,7 @@ fn entity_mc_namespace_style_num_id_and_alternate_content_note_coexist() {
 
     // The main-scan-scoped coverage note coexists with the auxiliary NUM-DANGLING finding without
     // contradicting it.
-    let expected_note = "word/styles.xml contains mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
+    let expected_note = "word/styles.xml contains an element treated as mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
     assert!(
         entity_report.coverage_notes.iter().any(|note| note == expected_note),
         "entity binding expected main-scan-scoped note, got: {:?}",
@@ -8677,4 +8677,43 @@ fn entity_mc_namespace_style_num_id_and_alternate_content_note_coexist() {
     );
     assert!(!entity_report.coverage_notes.iter().any(|note| note.contains("its contents were skipped")), "{:?}", entity_report.coverage_notes);
     assert!(!literal_report.coverage_notes.iter().any(|note| note.contains("its contents were skipped")), "{:?}", literal_report.coverage_notes);
+}
+
+#[test]
+fn unresolved_non_mc_alternate_content_note_uses_treated_as_wording() {
+    let build_doc = |x_binding: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY ns "urn:other">]><w:document xmlns:w="{W_NS}" xmlns:x="{x_binding}"><w:body><w:p><x:AlternateContent><w:r><w:t>a</w:t></w:r></x:AlternateContent></w:p></w:body></w:document>"#
+            ),
+        );
+        d
+    };
+
+    // Control with the literal non-MC URI: the resolved namespace is not MC, so no
+    // AlternateContent coverage note fires.
+    let literal_report = validate(&build_doc("urn:other"));
+    assert!(
+        !literal_report.coverage_notes.iter().any(|note| note.contains("AlternateContent")),
+        "literal non-MC URI must not emit an AlternateContent note, got: {:?}",
+        literal_report.coverage_notes
+    );
+
+    // Entity-valued xmlns:x="&ns;" leaves the namespace unresolved even though &ns; expands to
+    // non-MC "urn:other". The main scan conservatively treats x:AlternateContent as MC and emits
+    // the note with the "an element treated as mc:AlternateContent" wording.
+    let entity_report = validate(&build_doc("&ns;"));
+    let expected_note = "word/document.xml contains an element treated as mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
+    assert!(
+        entity_report.coverage_notes.iter().any(|note| note == expected_note),
+        "unresolved non-MC AlternateContent expected treated-as note, got: {:?}",
+        entity_report.coverage_notes
+    );
+    assert!(
+        !entity_report.coverage_notes.iter().any(|note| note.contains("contains mc:AlternateContent")),
+        "coverage note must not overstate unresolved non-MC element as mc:AlternateContent: {:?}",
+        entity_report.coverage_notes
+    );
 }
