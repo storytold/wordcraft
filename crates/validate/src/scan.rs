@@ -872,11 +872,14 @@ fn match_uri_slice(raw: &[u8], target: &[u8], decls: &BTreeMap<String, String>, 
         return state.note_wildcard(target);
     }
     let mut i = 0usize;
-    while let Some(&b) = raw.get(i) {
+    while i < raw.len() {
         let rem = URI_MATCH_MAX_BYTES.saturating_sub(state.work);
         if rem == 0 {
             return McMatch::Uncertain;
         }
+        let Some(&b) = raw.get(i) else {
+            break;
+        };
         match b {
             b'<' => {
                 state.work = state.work.saturating_add(1);
@@ -891,17 +894,18 @@ fn match_uri_slice(raw: &[u8], target: &[u8], decls: &BTreeMap<String, String>, 
                 i += 1;
             }
             b'\r' => {
-                let step = if raw.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
-                if step > rem {
-                    state.work = URI_MATCH_MAX_BYTES;
-                    return McMatch::Uncertain;
-                }
-                state.work = state.work.saturating_add(step);
+                // CR normalizes to a single space whether or not LF follows, so feed the space
+                // before inspecting any next byte and only consume a following LF within budget.
+                state.work = state.work.saturating_add(1);
                 match state.feed(b" ", target) {
                     McMatch::Continue => {}
                     other => return other,
                 }
-                i += step;
+                i += 1;
+                if state.work < URI_MATCH_MAX_BYTES && raw.get(i) == Some(&b'\n') {
+                    state.work = state.work.saturating_add(1);
+                    i += 1;
+                }
             }
             b'&' => {
                 // Bound the `;` search strictly to the remaining byte budget BEFORE decoding or lookup.
@@ -7754,6 +7758,39 @@ mod tests {
             let res = match_uri_slice(raw.as_bytes(), NS_MC.as_bytes(), &empty, 0, &mut state);
             assert!(res == McMatch::Uncertain, "R6-2 compatible middle 00 + over-budget ref ({code}) must return Uncertain");
             assert!(state.work <= URI_MATCH_MAX_BYTES, "R6-2 budget must stay <= 512, got {}", state.work);
+        }
+
+        // R6-3: 511-byte decimal ref for 'h' + CR at byte 512 must classify identically regardless
+        // of byte 513 (LF vs X), staying strictly within the 512-byte budget.
+        let ref_511 = format!("&#{}104;", "0".repeat(505));
+        assert_eq!(ref_511.len(), 511);
+        for (label, tail) in [("cr-lf", "\r\n"), ("cr-x", "\rX"), ("cr-only", "\r")] {
+            let input = format!("{ref_511}{tail}");
+            let mut state = UriMatchState::new();
+            let res = match_uri_slice(input.as_bytes(), NS_MC.as_bytes(), &empty, 0, &mut state);
+            assert!(res == McMatch::Foreign, "R6-3 ({label}) against NS_MC must return Foreign");
+            assert_eq!(state.work, 512, "R6-3 ({label}) work must be 512");
+            assert_eq!(state.matched, 1, "R6-3 ({label}) matched must be 1");
+        }
+        // Even against a synthetic target containing space at index 1, byte 513 (LF vs X) must NOT
+        // change classification: both must return Uncertain without inspecting byte 513.
+        for (label, tail) in [("cr-lf", "\r\n"), ("cr-x", "\rX")] {
+            let input = format!("{ref_511}{tail}");
+            let mut state = UriMatchState::new();
+            let res = match_uri_slice(input.as_bytes(), b"h x", &empty, 0, &mut state);
+            assert!(res == McMatch::Uncertain, "R6-3 ({label}) against space target must return Uncertain");
+            assert_eq!(state.work, 512, "R6-3 ({label}) against space target work must be 512");
+            assert_eq!(state.matched, 2, "R6-3 ({label}) against space target matched must be 2");
+        }
+        // Same via `&a;` with 502 leading zeroes (3 + 508 = 511 bytes before CR at byte 512).
+        let mut cr_decls = BTreeMap::new();
+        cr_decls.insert("a".to_string(), format!("&#{}104;", "0".repeat(502)));
+        for (label, input) in [("entity-crlf", b"&a;\r\n".as_slice()), ("entity-crx", b"&a;\rX".as_slice())] {
+            let mut state = UriMatchState::new();
+            let res = match_uri_slice(input, NS_MC.as_bytes(), &cr_decls, 0, &mut state);
+            assert!(res == McMatch::Foreign, "R6-3 ({label}) must return Foreign");
+            assert_eq!(state.work, 512, "R6-3 ({label}) work must be 512");
+            assert_eq!(state.matched, 1, "R6-3 ({label}) matched must be 1");
         }
     }
 }

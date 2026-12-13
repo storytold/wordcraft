@@ -13557,4 +13557,54 @@ mod entity_spelling_8183_tests {
             assert_eq!(rep.verdict, Verdict::Incomplete, "R6-2 control ({label}) must be Incomplete: {rep:?}");
         }
     }
+
+    #[test]
+    fn r7_r6_3_crlf_at_byte_512_preserves_foreign_classification() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+        // 508-byte entity replacement + 3-byte `&a;` = 511 bytes; byte 512 is CR/LF.
+        let repl_508 = format!("&#{}104;", "0".repeat(502));
+        assert_eq!(repl_508.len(), 508);
+
+        for (label, eol) in [("crlf", "\r\n"), ("cr", "\r"), ("lf", "\n")] {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY a "{repl_508}"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="&a;{eol}X"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let ex_bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let ex_rep = doc_check(&ex_bytes);
+            assert_eq!(
+                ex_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                3,
+                "R6-3 Ex ({label}) must retain all 3 warnings: {ex_rep:?}"
+            );
+            assert!(
+                !ex_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R6-3 Ex ({label}) must not report skipped definitions: {ex_rep:?}"
+            );
+            let ex_full = validate_bytes(&ex_bytes);
+            assert_eq!(ex_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(), 3, "R6-3 Ex validate_bytes ({label}): {ex_full:?}");
+
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ENTITY a "{repl_508}"><!ELEMENT c:commentsIds ANY>]><c:commentsIds xmlns:c="{NS_W16CID}"><v:AlternateContent xmlns:v="&a;{eol}X"><c:commentId c:paraId="00000004" c:durableId="00000004"></c:commentId></v:AlternateContent></c:commentsIds>"#
+            );
+            let cid_bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let cid_rep = doc_check(&cid_bytes);
+            assert_eq!(
+                cid_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                2,
+                "R6-3 CID ({label}) must retain both warnings: {cid_rep:?}"
+            );
+            assert!(
+                !cid_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R6-3 CID ({label}) must not report skipped definitions: {cid_rep:?}"
+            );
+            let cid_full = validate_bytes(&cid_bytes);
+            assert_eq!(cid_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(), 2, "R6-3 CID validate_bytes ({label}): {cid_full:?}");
+        }
+    }
 }
