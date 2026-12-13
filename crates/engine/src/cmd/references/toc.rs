@@ -2,6 +2,7 @@ use super::{
     Block, CharProps, CmdError, CmdResult, Counters, FieldCode, InlineObject, LevelSuffix, NumFormat, OBJ, Paragraph, Path, Pos, Selection, Session,
     StoryRef, TabAlign, TabLeader, TabStop, Value, delete_selection, p, page_at, page_formats, page_text, sel_result,
 };
+use std::collections::BTreeMap;
 
 /// A table-of-contents title is a heading, not document body: longer titles are rejected
 /// instead of laying out megabytes of text (#3720).
@@ -600,9 +601,22 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
     let column = |x: &wordcraft_doc::SectionProps| x.column_boxes().first().map_or(x.text_width(), |(_, w)| *w);
     let width = s.doc.sections().get(section).map_or_else(|| column(&crate::cmd::page::sect(s)), |(_, x)| column(x));
     let entries = toc_entries(s, &f);
-    for level in entries.iter().map(|e| e.level + 1).collect::<std::collections::BTreeSet<_>>() {
+    let levels = entries.iter().map(|e| e.level + 1).collect::<std::collections::BTreeSet<_>>();
+    for level in &levels {
         crate::cmd::para::ensure_builtin_style(s, &format!("TOC{level}"));
     }
+    let style_ids: BTreeMap<u8, String> = levels
+        .into_iter()
+        .map(|level| {
+            let style_id = u8::try_from(level)
+                .ok()
+                .and_then(|level| s.doc.styles.toc_level_style(level))
+                .filter(|style| style.kind == wordcraft_doc::styles::StyleKind::Paragraph)
+                .map(|style| style.id.clone())
+                .unwrap_or_else(|| format!("TOC{level}"));
+            (level, style_id)
+        })
+        .collect();
     let links: Vec<Option<String>> = if f.has('h') {
         let mut v = Vec::new();
         for e in &entries {
@@ -649,7 +663,8 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
                 (false, _) => e.text.clone(),
             };
             let props = CharProps { link, ..Default::default() };
-            let mut para = Paragraph::with_text(&text, props.clone()).styled(&format!("TOC{}", e.level + 1));
+            let style_id = style_ids.get(&(e.level + 1)).map_or_else(|| format!("TOC{}", e.level + 1), Clone::clone);
+            let mut para = Paragraph::with_text(&text, props.clone()).styled(&style_id);
             if let Some(instr) = pageref {
                 let field = InlineObject::Field { instr, result: page.clone(), locked: false, dirty: false, code: false, form: String::new() };
                 para.insert_object(para.len(), field, &props)?;

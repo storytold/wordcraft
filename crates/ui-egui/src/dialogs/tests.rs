@@ -3236,6 +3236,41 @@ fn toc_modify_previews_missing_style_until_an_edit_is_confirmed() {
     assert_eq!(session.doc.styles.resolve_para(&entry.props).space_before, 17.0);
 }
 
+#[test]
+fn toc_generation_uses_the_display_name_matched_style_identity() {
+    let mut source = app_with("Chapter\nDetail");
+    for (text, style) in [("Chapter", "Heading1"), ("Detail", "Heading3")] {
+        source.run("select.text", json!({"text": text})).unwrap();
+        source.run("para.style", json!({"style": style})).unwrap();
+    }
+    let styles = std::sync::Arc::make_mut(&mut source.session.doc.styles);
+    let mut toc3 = styles.get("TOC3").expect("built-in TOC3").clone();
+    styles.remove("TOC3");
+    toc3.id = "ContentsThree".into();
+    toc3.name = "TOC 3".into();
+    toc3.para.space_before = Some(2.0);
+    styles.upsert(toc3);
+
+    let app = WordApp::new(source.session, crate::Services::default());
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    open_named(&mut h, "toc", Json::Null);
+    press(&mut h, "Modify…");
+    set_field(&mut h, "tocStyles", "level", json!(3));
+    press(&mut h, "Modify…");
+    assert_eq!(fields_of(h.state(), "modifyStyle")["name"], "TOC 3");
+    set_field(&mut h, "modifyStyle", "before", json!(17.0));
+    press(&mut h, "OK");
+    assert_eq!(h.state().session.doc.styles.get("ContentsThree").unwrap().para.space_before, Some(17.0));
+    assert!(h.state().session.doc.styles.get("TOC3").is_none(), "do not create a duplicate canonical style");
+
+    let app = h.state_mut();
+    app.session.run("references.toc", &json!({})).unwrap();
+    let entry = app.session.doc.body.iter().filter_map(|block| block.as_para()).find(|p| p.plain_text().starts_with("Detail")).unwrap();
+    assert_eq!(entry.props.style.as_deref(), Some("ContentsThree"));
+    assert_eq!(app.session.doc.styles.resolve_para(&entry.props).space_before, 17.0);
+}
+
 // ---------------------------------------------------------------- Normal template (#4237)
 
 type Store = std::sync::Arc<wordcraft_engine::normal_template::MemoryStore>;

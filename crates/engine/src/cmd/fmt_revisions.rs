@@ -189,26 +189,41 @@ impl Recorder<'_> {
     /// a style `after` formats differently from `before` carries the style as it was.
     fn styles(&mut self, before: &[Style], after: &mut [Style]) {
         for (b, a) in before.iter().zip(after.iter_mut()) {
-            if b.id != a.id || b == &*a {
-                continue;
+            self.style(b, a);
+        }
+        if after.len() > before.len() {
+            // A command may materialize a missing built-in style and edit it in the same step.
+            // Compare appended definitions with their built-in starting point so Reject can
+            // restore the formatting the user saw before opening Modify Style.
+            let builtins = StyleSheet::builtin();
+            for a in after.iter_mut().skip(before.len()) {
+                if let Some(b) = builtins.get(&a.id) {
+                    self.style(b, a);
+                }
             }
-            // A later property edit by the same author remains one style change, even when the
-            // first command changed only run properties and the next only paragraph properties.
-            let command_rid = self.rid;
-            let prior_style_rid =
-                [b.para_change.as_ref().map(|ch| ch.rev), b.chr_change.as_ref().map(|ch| ch.rev)].into_iter().flatten().find(|rev| self.own(*rev));
-            if let Some(rev) = prior_style_rid {
-                self.rid = Some(rev);
-            }
-            if let Some(Replacement(want)) = self.change_values(b.para.formatting(), a.para.formatting(), &b.para_change, &a.para_change) {
-                a.para_change = want;
-            }
-            if let Some(Replacement(want)) = self.change_values(b.chr.formatting(), a.chr.formatting(), &b.chr_change, &a.chr_change) {
-                a.chr_change = want;
-            }
-            if prior_style_rid.is_some() {
-                self.rid = command_rid;
-            }
+        }
+    }
+
+    fn style(&mut self, b: &Style, a: &mut Style) {
+        if b.id != a.id || b == &*a {
+            return;
+        }
+        // A later property edit by the same author remains one style change, even when the
+        // first command changed only run properties and the next only paragraph properties.
+        let command_rid = self.rid;
+        let prior_style_rid =
+            [b.para_change.as_ref().map(|ch| ch.rev), b.chr_change.as_ref().map(|ch| ch.rev)].into_iter().flatten().find(|rev| self.own(*rev));
+        if let Some(rev) = prior_style_rid {
+            self.rid = Some(rev);
+        }
+        if let Some(Replacement(want)) = self.change_values(b.para.formatting(), a.para.formatting(), &b.para_change, &a.para_change) {
+            a.para_change = want;
+        }
+        if let Some(Replacement(want)) = self.change_values(b.chr.formatting(), a.chr.formatting(), &b.chr_change, &a.chr_change) {
+            a.chr_change = want;
+        }
+        if prior_style_rid.is_some() {
+            self.rid = command_rid;
         }
     }
 }

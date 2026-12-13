@@ -192,7 +192,7 @@ pub(crate) fn open_modify_child(app: &mut WordApp, id: &str, parent: DialogId) -
 
 fn toc_level_form(styles: &StyleSheet, level: u64) -> Option<ModifyStyleForm> {
     let id = format!("TOC{level}");
-    if let Some(style) = styles.get(&id).or_else(|| styles.find(&format!("TOC {level}"))) {
+    if let Some(style) = u8::try_from(level).ok().and_then(|level| styles.toc_level_style(level)) {
         if style.kind != StyleKind::Paragraph {
             return None;
         }

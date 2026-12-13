@@ -814,6 +814,15 @@ impl StyleSheet {
     pub fn find(&self, name_or_id: &str) -> Option<&Style> {
         self.get(name_or_id).or_else(|| self.styles.iter().find(|s| s.name.eq_ignore_ascii_case(name_or_id)))
     }
+    /// Resolve a TOC level's style the same way the Modify Style picker does: prefer its
+    /// canonical id, then the localized/display-name form used by imported documents.
+    pub fn toc_level_style(&self, level: u8) -> Option<&Style> {
+        if !(1..=9).contains(&level) {
+            return None;
+        }
+        let id = format!("TOC{level}");
+        self.get(&id).or_else(|| self.find(&format!("TOC {level}")))
+    }
     /// Adds a missing built-in and its dependencies, preserving the document's own styles.
     pub fn ensure_builtin(&mut self, id: &str) -> bool {
         if self.get(id).is_some() {
