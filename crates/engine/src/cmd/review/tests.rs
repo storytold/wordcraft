@@ -3299,7 +3299,8 @@ fn accept_all_exits_header_editing_when_only_inactive_variant_references_it() {
         assert_eq!(s.hf_return, None, "first_slot={first_slot}");
         assert_eq!(s.hf_section, None, "first_slot={first_slot}");
 
-        // Control: with the variant active, a surviving page displays the header, so it stays open.
+        // Control: with the variant active, the surviving section is eligible to display the
+        // header on that variant's pages, so it stays open.
         let (doc_on, on_id) = build_doc(first_slot, true);
         let mut s_on = Session::new(doc_on);
         s_on.sel = crate::Selection::caret(Pos::body(3, 2));
