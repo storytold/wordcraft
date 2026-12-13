@@ -129,16 +129,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
             style_nums.extend(st.para.numbering.map(|n| n.num).filter(|n| *n != 0));
         }
     }
-    let mapped = s.doc.adopt_lists_with(&revised.numbering, &mut new, &style_nums, &maps.num);
-    for (src, dst) in mapped {
-        if dst == 0 {
-            continue;
-        }
-        maps.num.entry(src).or_insert(dst);
-        if let (Some(src_abs), Some(dst_abs)) = (revised.numbering.abstract_of(src), s.doc.numbering.abstract_of(dst)) {
-            maps.abs.entry(src_abs.id).or_insert(dst_abs.id);
-        }
-    }
+    adopt_and_record_lists(&mut s.doc, &revised.numbering, &mut new, &style_nums, &mut maps);
     s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Insert, author.clone(), date.clone()));
     let ins = (s.doc.revisions.len() - 1) as u32;
     s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, author.clone(), date.clone()));
@@ -160,7 +151,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         };
         let out = diff_blocks(&mut s.doc, &old, &new, &mut ctx, 0);
         if compare_notes {
-            diff_notes(&mut s.doc, &revised, &mut raw_media, &mut media_map, &notes, &mut ctx);
+            diff_notes(&mut s.doc, &revised, &mut raw_media, &mut media_map, &notes, &mut maps, &mut ctx);
         }
         (out, ctx.changes)
     };
@@ -281,6 +272,27 @@ fn register_shared_numbering(doc: &wordcraft_doc::numbering::Numbering, revised:
     }
 }
 
+/// Adopt lists referenced by `blocks` and `extra` from `revised` into `doc`, recording the
+/// resulting num and abstract mappings in `maps`.
+fn adopt_and_record_lists(
+    doc: &mut Document,
+    revised: &wordcraft_doc::numbering::Numbering,
+    blocks: &mut [Arc<Block>],
+    extra: &std::collections::BTreeSet<u32>,
+    maps: &mut NumberingMaps,
+) {
+    let mapped = doc.adopt_lists_with(revised, blocks, extra, &maps.num);
+    for (src, dst) in mapped {
+        if dst == 0 {
+            continue;
+        }
+        maps.num.entry(src).or_insert(dst);
+        if let (Some(src_abs), Some(dst_abs)) = (revised.abstract_of(src), doc.numbering.abstract_of(dst)) {
+            maps.abs.entry(src_abs.id).or_insert(dst_abs.id);
+        }
+    }
+}
+
 /// Paired, inserted, and deleted footnote/endnote IDs resolved by [`prepare_notes`].
 struct NotePlan {
     paired: Vec<(u32, u32)>,
@@ -350,12 +362,14 @@ fn diff_notes(
     raw_media: &mut BTreeMap<String, Arc<Vec<u8>>>,
     media_map: &mut BTreeMap<String, String>,
     notes: &NotePlan,
+    maps: &mut NumberingMaps,
     ctx: &mut DiffCtx<'_>,
 ) {
     for &(orig_id, rev_id) in &notes.paired {
         let orig_blocks = doc.parts.get(&orig_id).map(|p| p.blocks.clone()).unwrap_or_default();
         let rev_blocks_raw = revised.parts.get(&rev_id).map(|p| p.blocks.clone()).unwrap_or_default();
-        let rev_blocks = adopt_revised_blocks(doc, revised, raw_media, media_map, &rev_blocks_raw);
+        let mut rev_blocks = adopt_revised_blocks(doc, revised, raw_media, media_map, &rev_blocks_raw);
+        adopt_and_record_lists(doc, &revised.numbering, &mut rev_blocks, &std::collections::BTreeSet::new(), maps);
         let note_out = diff_blocks(doc, &orig_blocks, &rev_blocks, ctx, 0);
         if let Some(part) = doc.parts.get_mut(&orig_id) {
             part.blocks = note_out;

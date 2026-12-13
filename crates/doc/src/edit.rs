@@ -1842,6 +1842,13 @@ impl Document {
         for n in &self.numbering.nums {
             ids.insert(n.id);
         }
+        for nr in
+            [self.styles.default_para.numbering, self.styles.default_para.fmt_change.as_ref().and_then(|c| c.old.numbering)].into_iter().flatten()
+        {
+            if nr.num != 0 {
+                ids.insert(nr.num);
+            }
+        }
         for st in &self.styles.styles {
             for nr in
                 [st.para.numbering, st.para_change.as_ref().and_then(|c| c.old.numbering), st.para.fmt_change.as_ref().and_then(|c| c.old.numbering)]
@@ -1902,6 +1909,10 @@ impl Document {
         // A list here is taken by one list of `src` at most, so two lists there keep counting
         // apart here. Those of the same id go first, so a list both have keeps its own.
         let mut taken = std::collections::BTreeSet::new();
+        // Distinct source abstracts keep distinct destination abstracts (Counters keys by abstract
+        // ID), while lists sharing one source abstract continue sharing one destination abstract.
+        let mut abs_map: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut taken_abs = std::collections::BTreeSet::new();
         let mut used_nums = self.referenced_num_ids();
         let mut used_abs: std::collections::BTreeSet<u32> =
             self.numbering.abstracts.iter().map(|a| a.id).chain(self.numbering.nums.iter().map(|n| n.abstract_id)).collect();
@@ -1911,6 +1922,10 @@ impl Document {
             }
             if to != 0 {
                 used_nums.insert(to);
+                if let (Some(src_abs), Some(dst_abs)) = (src.abstract_of(from), self.numbering.abstract_of(to)) {
+                    abs_map.entry(src_abs.id).or_insert(dst_abs.id);
+                    taken_abs.insert(dst_abs.id);
+                }
             }
             taken.insert(to);
         }
@@ -1928,7 +1943,13 @@ impl Document {
                     m.start_overrides == n.start_overrides
                         && m.level_overrides == n.level_overrides
                         && match (abs, self.numbering.abstracts.iter().find(|a| a.id == m.abstract_id)) {
-                            (Some(x), Some(y)) => same_abs(x, y),
+                            (Some(x), Some(y)) => {
+                                let abs_ok = match abs_map.get(&x.id) {
+                                    Some(&mapped) => y.id == mapped,
+                                    None => !taken_abs.contains(&y.id),
+                                };
+                                abs_ok && same_abs(x, y)
+                            }
                             (None, None) => true,
                             _ => false,
                         }
@@ -1938,6 +1959,10 @@ impl Document {
                 if let Some(here) = here {
                     map.insert(id, here);
                     taken.insert(here);
+                    if let (Some(a), Some(m)) = (abs, self.numbering.num(here)) {
+                        abs_map.entry(a.id).or_insert(m.abstract_id);
+                        taken_abs.insert(m.abstract_id);
+                    }
                     continue;
                 }
                 if same_id {
@@ -1949,7 +1974,7 @@ impl Document {
                     map.insert(id, 0);
                     continue;
                 };
-                let existing_abs = self.numbering.abstracts.iter().find(|b| same_abs(a, b)).map(|b| b.id);
+                let existing_abs = abs_map.get(&a.id).copied();
                 let abstract_id = existing_abs.or_else(|| crate::parts::free_id(used_abs.last().copied(), used_abs.iter().copied(), 0));
                 let fresh = crate::parts::free_id(used_nums.last().copied(), used_nums.iter().copied(), 1);
                 // Every id taken: no list rather than another's.
@@ -1961,6 +1986,8 @@ impl Document {
                 if existing_abs.is_none() {
                     numbering.abstracts.push(crate::numbering::AbstractNum { id: abstract_id, ..a.clone() });
                     used_abs.insert(abstract_id);
+                    abs_map.insert(a.id, abstract_id);
+                    taken_abs.insert(abstract_id);
                 }
                 numbering.nums.push(crate::numbering::Num { id: fresh, abstract_id, ..n.clone() });
                 used_nums.insert(fresh);

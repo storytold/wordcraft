@@ -3742,3 +3742,56 @@ fn compare_style_numbering_failed_import_and_missing_base_cache() {
     let _ = std::fs::remove_file(orig_path);
     let _ = std::fs::remove_file(rev_path);
 }
+
+#[test]
+fn compare_paired_note_numbering_is_remapped_and_cannot_bind_to_imported_style_list() {
+    use wordcraft_doc::numbering::ListKind;
+    use wordcraft_doc::props::{NumRef, ParaProps};
+    use wordcraft_doc::{PartKind, Style, StyleKind};
+
+    let tmp = TempTestDir::new("wc-compare-paired-note-num");
+
+    // Original: empty numbering and an unnumbered footnote.
+    let mut orig_s = Session::new(Document::from_text("Body"));
+    orig_s.run("caret.set", &json!({"pos": Pos::body(0, "Body".len())})).unwrap();
+    orig_s.run("references.footnote", &json!({"text": "Note text"})).unwrap();
+    let orig_fn = orig_s.doc.parts.iter().find(|(_, p)| p.kind == PartKind::Footnote).map(|(&id, _)| id).unwrap();
+    let orig_path = tmp.path("orig.json");
+    std::fs::write(&orig_path, serde_json::to_vec(&orig_s.doc).unwrap()).unwrap();
+
+    // Revised: same-text paired footnote with undefined num 1 + revised-only style S with valid num 2.
+    let mut rev_s = Session::new(Document::from_text("Body"));
+    rev_s.run("caret.set", &json!({"pos": Pos::body(0, "Body".len())})).unwrap();
+    rev_s.run("references.footnote", &json!({"text": "Note text"})).unwrap();
+    let rev_fn = rev_s.doc.parts.iter().find(|(_, p)| p.kind == PartKind::Footnote).map(|(&id, _)| id).unwrap();
+    let rev_style_num = {
+        let n = Arc::make_mut(&mut rev_s.doc.numbering);
+        let first = n.add_list(ListKind::Bullet);
+        let second = n.add_list(ListKind::Numbered);
+        n.nums.retain(|m| m.id == second);
+        assert_ne!(first, second);
+        second
+    };
+    if let Some(part) = rev_s.doc.parts.get_mut(&rev_fn)
+        && let Some(Block::Para(p)) = part.blocks.get_mut(0).map(Arc::make_mut)
+    {
+        p.props.numbering = Some(NumRef { num: 1, level: 0 }); // undefined in revised
+    }
+    Arc::make_mut(&mut rev_s.doc.styles).styles.push(Style {
+        id: "RevStyle".into(),
+        name: "RevStyle".into(),
+        kind: StyleKind::Paragraph,
+        para: ParaProps { numbering: Some(NumRef { num: rev_style_num, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    let rev_path = tmp.path("rev.json");
+    std::fs::write(&rev_path, serde_json::to_vec(&rev_s.doc).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy(), "formatting": false})).unwrap();
+
+    let style_num = s.doc.styles.get("RevStyle").and_then(|st| st.para.numbering).map(|n| n.num).expect("RevStyle imported");
+    assert_ne!(style_num, 0);
+    let note_num = s.doc.parts.get(&orig_fn).and_then(|p| p.blocks[0].as_para()).and_then(|p| p.props.numbering).map(|n| n.num);
+    assert_eq!(note_num, Some(0), "undefined paired-note num 1 must remap to 0 rather than binding to RevStyle's list {style_num}");
+}

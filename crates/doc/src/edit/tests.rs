@@ -1907,3 +1907,46 @@ fn adopt_lists_with_reserves_undefined_num_and_dangling_abstract_ids() {
     assert_ne!(allocated_abs, 0, "must not allocate dangling abstract_id 0");
     assert!(here.numbering.abstract_of(7).is_none(), "Num 7 must stay dangling");
 }
+
+#[test]
+fn adopt_lists_with_reserves_default_para_numbering_and_preserves_distinct_abstract_counters() {
+    use crate::numbering::{Counters, ListKind, Num, Numbering};
+
+    // Undefined num1 in styles.default_para.numbering must be reserved.
+    let mut here = doc(&["orig"]);
+    Arc::make_mut(&mut here.styles).default_para.numbering = Some(crate::props::NumRef { num: 1, level: 0 });
+    assert!(here.referenced_num_ids().contains(&1));
+    let mut src = Numbering::default();
+    let s_num = src.add_list(ListKind::Numbered);
+    let map = here.adopt_lists_with(&src, &mut [], &std::collections::BTreeSet::from([s_num]), &BTreeMap::new());
+    assert_ne!(map[&s_num], 1, "must not allocate default_para's undefined num 1");
+
+    // Distinct source abstracts with identical properties stay separate destination abstracts so
+    // Counters keeps independent state (`1., 1.`), while two nums sharing one source abstract
+    // continue sharing one destination abstract.
+    let mut here = doc(&["orig"]);
+    let orig_num1 = Arc::make_mut(&mut here.numbering).add_list(ListKind::Numbered);
+    let mut src = Numbering::default();
+    let rev_num1 = src.add_list(ListKind::Numbered); // abs 0 (shared with orig_num1)
+    let rev_num2 = src.add_list(ListKind::Numbered); // abs 1 (distinct source abstract)
+    let rev_abs1 = src.num(rev_num2).unwrap().abstract_id;
+    let rev_num3 = rev_num2 + 1;
+    src.nums.push(Num { id: rev_num3, abstract_id: rev_abs1, start_overrides: Vec::new(), level_overrides: Vec::new() });
+
+    let reserved = BTreeMap::from([(rev_num1, orig_num1)]);
+    let extra = std::collections::BTreeSet::from([rev_num2, rev_num3]);
+    let map = here.adopt_lists_with(&src, &mut [], &extra, &reserved);
+    let dst1 = orig_num1;
+    let dst2 = map[&rev_num2];
+    let dst3 = map[&rev_num3];
+    let dst_abs1 = here.numbering.num(dst1).unwrap().abstract_id;
+    let dst_abs2 = here.numbering.num(dst2).unwrap().abstract_id;
+    let dst_abs3 = here.numbering.num(dst3).unwrap().abstract_id;
+    assert_ne!(dst_abs1, dst_abs2, "distinct source abstracts must keep separate destination abstracts");
+    assert_eq!(dst_abs2, dst_abs3, "lists sharing one source abstract must keep sharing one destination abstract");
+
+    let mut counters = Counters::default();
+    assert_eq!(counters.next_label(&here.numbering, dst1, 0).map(|(l, _)| l), Some("1.".into()));
+    assert_eq!(counters.next_label(&here.numbering, dst2, 0).map(|(l, _)| l), Some("1.".into()));
+    assert_eq!(counters.next_label(&here.numbering, dst3, 0).map(|(l, _)| l), Some("2.".into()));
+}
