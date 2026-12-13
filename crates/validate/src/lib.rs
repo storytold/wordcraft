@@ -827,6 +827,7 @@ struct PartScanStatus {
     syntax_complete: bool,
     xml_parsed_complete: bool,
     unexamined_content: bool,
+    skipped_alt_content: bool,
     note_role_known: bool,
     references_complete: bool,
     drawing_refs_complete: bool,
@@ -838,6 +839,7 @@ struct PartFacts {
     syntax: Completeness,
     xml_parsed_complete: bool,
     unexamined_content: bool,
+    skipped_alt_content: bool,
     references: Observed<Vec<RefFact>>,
     drawing_refs_complete: bool,
     content: Observed<Vec<RelId>>,
@@ -865,6 +867,7 @@ impl PartFacts {
             syntax,
             xml_parsed_complete: status.xml_parsed_complete,
             unexamined_content: status.unexamined_content,
+            skipped_alt_content: status.skipped_alt_content,
             facts,
             references: Observed::with_status(
                 Vec::new(),
@@ -1040,6 +1043,21 @@ fn xml_part_unexamined_content(xml: &XmlScan, entry: &package::Entry) -> bool {
     xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.unexamined_content)
 }
 
+/// Whether the main XML scan skipped an `mc:AlternateContent` (or unresolved-namespace
+/// `AlternateContent`) subtree in this part.
+fn xml_part_skipped_alt(xml: &XmlScan, entry: &package::Entry) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.parts*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; skipped mc:AlternateContent subtree";
+        fallback: "mark extracted definition sets incomplete while retaining readable siblings for directional checks";
+        package_loss: "independent";
+    }
+
+    xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.skipped_alt_content)
+}
+
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
@@ -1164,6 +1182,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
                     syntax_complete: scanned.syntax_complete,
                     xml_parsed_complete: scanned.xml_parsed_complete,
                     unexamined_content: scanned.unexamined_content,
+                    skipped_alt_content: scanned.skipped_alt_content,
                     note_role_known: !role.conflicting(),
                     references_complete,
                     drawing_refs_complete,
@@ -3682,6 +3701,7 @@ fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
     };
     let identity_unresolved = guard.has_unresolved_identity() || ext.unresolved;
     let unexamined_entity = guard.has_unexamined_entity() || xml_part_unexamined_content(xml, entry);
+    let skipped_alt = guard.has_skipped_alt() || xml_part_skipped_alt(xml, entry);
     if identity_unresolved {
         acc.note(format!(
             "{name} has a commentEx element whose namespace or identifier is not resolved; commentEx definition absence was not checked"
@@ -3690,7 +3710,10 @@ fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
     if unexamined_entity {
         acc.note(format!("{name} has an unexamined entity reference in content; commentEx definition absence was not checked"));
     }
-    if identity_unresolved || unexamined_entity {
+    if skipped_alt {
+        acc.note(format!("{name} contains mc:AlternateContent whose definitions were skipped; commentEx definition absence was not checked"));
+    }
+    if identity_unresolved || unexamined_entity || skipped_alt {
         acc.set_incomplete();
         ext.unresolved = true;
     }
@@ -3736,6 +3759,7 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
     let (ids, capped) = parsed?;
     let identity_unresolved = guard.has_unresolved_identity();
     let unexamined_entity = guard.has_unexamined_entity() || xml_part_unexamined_content(xml, entry);
+    let skipped_alt = guard.has_skipped_alt() || xml_part_skipped_alt(xml, entry);
     if identity_unresolved {
         acc.note(format!(
             "{name} has a commentId element whose namespace or identifier is not resolved; commentsIds definition absence was not checked"
@@ -3744,7 +3768,10 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
     if unexamined_entity {
         acc.note(format!("{name} has an unexamined entity reference in content; commentsIds definition absence was not checked"));
     }
-    if identity_unresolved || unexamined_entity {
+    if skipped_alt {
+        acc.note(format!("{name} contains mc:AlternateContent whose definitions were skipped; commentsIds definition absence was not checked"));
+    }
+    if identity_unresolved || unexamined_entity || skipped_alt {
         acc.set_incomplete();
     }
     if capped {
@@ -3753,7 +3780,7 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         ));
         acc.set_incomplete();
     }
-    Some((entry.name.clone(), ids, !capped && !(identity_unresolved || unexamined_entity)))
+    Some((entry.name.clone(), ids, !capped && !(identity_unresolved || unexamined_entity || skipped_alt)))
 }
 
 /// Report custom XML item-properties schema references missing from settings.xml as coverage.
@@ -12005,5 +12032,85 @@ mod entity_spelling_8183_tests {
         assert!(key_rep.findings.iter().any(|f| f.message.contains("00000003") && f.message.contains("comments.xml")), "{key_rep:?}");
         assert!(key_rep.findings.iter().any(|f| f.message.contains("00000003") && f.message.contains("commentsIds")), "{key_rep:?}");
         assert_eq!(key_rep.verdict, Verdict::Incomplete, "{key_rep:?}");
+    }
+
+    #[test]
+    fn r3_m3_skipped_alternate_content_withholds_counterpart_and_keeps_siblings() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+
+        // Direction 1: commentsExtended puts ID 1 in mc:AlternateContent/mc:Fallback (both literal and &entry;).
+        for (label, fallback_body) in [("literal", r#"<e:commentEx e:paraId="00000001"/>"#), ("entity", "&entry;")] {
+            let ext_alt = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY entry '<e:commentEx e:paraId="00000001"/>'>]><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:unused"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback>{fallback_body}</mc:Fallback></mc:AlternateContent></e:commentsEx>"#
+            );
+            let bytes = commentex_package_with_comments(&comments_1, &ext_alt, Some(&cids_only_1));
+            let rep = doc_check(&bytes);
+            assert!(
+                !rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+                "ext AlternateContent ({label}) must not manufacture COMMENTEX-LINK: {rep:?}"
+            );
+            assert_eq!(rep.verdict, Verdict::Incomplete, "ext AlternateContent ({label}) must be Incomplete: {rep:?}");
+            let full = validate_bytes(&bytes);
+            assert!(
+                !full.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+                "full validation ext AlternateContent ({label}) must not manufacture COMMENTEX-LINK: {full:?}"
+            );
+            // Direct aux call must return zero entries AND unresolved = true for both spellings.
+            let mut guard = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            let parsed = scan::parse_comments_extended(&ext_alt, 100, &mut guard).expect("valid XML");
+            assert!(parsed.entries.is_empty(), "direct ext AlternateContent ({label}) entries must be empty");
+            assert!(guard.unresolved(), "direct ext AlternateContent ({label}) must set guard.unresolved()");
+        }
+
+        // Direction 1 with readable sibling outside mc:AlternateContent: proven warnings for ID 3 survive, no false ID 1 warning.
+        let ext_alt_sibling = format!(
+            r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:unused"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback><e:commentEx e:paraId="00000001"/></mc:Fallback></mc:AlternateContent><e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+        );
+        let rep_ext_sib = doc_check(&commentex_package_with_comments(&comments_1, &ext_alt_sibling, Some(&cids_only_1)));
+        let ext_sib_links: Vec<_> = rep_ext_sib.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(ext_sib_links.len(), 2, "readable sibling ID 3 must retain both proven warnings: {rep_ext_sib:?}");
+        assert!(!ext_sib_links.iter().any(|f| f.message.contains("00000001")), "{rep_ext_sib:?}");
+        assert_eq!(rep_ext_sib.verdict, Verdict::Incomplete, "{rep_ext_sib:?}");
+
+        // Direction 2 (reverse): commentsIds puts ID 1 in mc:AlternateContent/mc:Fallback (both literal and &entry;).
+        for (label, fallback_body) in [("literal", r#"<c:commentId c:paraId="00000001" c:durableId="00000001"/>"#), ("entity", "&entry;")] {
+            let cids_alt = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY entry '<c:commentId c:paraId="00000001" c:durableId="00000001"/>'>]><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{NS_MC}" xmlns:u="urn:unused"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback>{fallback_body}</mc:Fallback></mc:AlternateContent></c:commentsIds>"#
+            );
+            let bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_alt));
+            let rep = doc_check(&bytes);
+            assert!(
+                !rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+                "ids AlternateContent ({label}) must not manufacture COMMENTEX-LINK: {rep:?}"
+            );
+            assert_eq!(rep.verdict, Verdict::Incomplete, "ids AlternateContent ({label}) must be Incomplete: {rep:?}");
+            let full = validate_bytes(&bytes);
+            assert!(
+                !full.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+                "full validation ids AlternateContent ({label}) must not manufacture COMMENTEX-LINK: {full:?}"
+            );
+            // Direct aux call must return zero entries AND unresolved = true for both spellings.
+            let mut guard = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+            let (ids, _) = scan::parse_comments_ids(&cids_alt, 100, &mut guard).expect("valid XML");
+            assert!(ids.is_empty(), "direct ids AlternateContent ({label}) entries must be empty");
+            assert!(guard.unresolved(), "direct ids AlternateContent ({label}) must set guard.unresolved()");
+        }
+
+        // Direction 2 with readable sibling outside mc:AlternateContent: proven warning for ID 4 survives, no false ID 1 warning.
+        let cids_alt_sibling = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{NS_MC}" xmlns:u="urn:unused"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback><c:commentId c:paraId="00000001" c:durableId="00000001"/></mc:Fallback></mc:AlternateContent><c:commentId c:paraId="00000004" c:durableId="00000004"/></c:commentsIds>"#
+        );
+        let rep_cids_sib = doc_check(&commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_alt_sibling)));
+        let cids_sib_links: Vec<_> = rep_cids_sib.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(cids_sib_links.len(), 1, "readable sibling ID 4 must retain its proven warning: {rep_cids_sib:?}");
+        assert!(cids_sib_links[0].message.contains("00000004"), "{rep_cids_sib:?}");
+        assert!(!cids_sib_links.iter().any(|f| f.message.contains("00000001")), "{rep_cids_sib:?}");
+        assert_eq!(rep_cids_sib.verdict, Verdict::Incomplete, "{rep_cids_sib:?}");
     }
 }
