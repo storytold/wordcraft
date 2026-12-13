@@ -630,8 +630,25 @@ fn cr8303_altchunk_exclusion_requires_complete_role_targets_under_custom_entry_l
 #[test]
 fn cr8303_cr1_byte_skipped_settings_part_marks_compat_unreadable() {
     const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-    let limits = Limits { part_bytes: 512, ..Limits::default() };
+    // The cap must sit above the largest [Content_Types].xml fixture (measured: 560 bytes with one
+    // settings Override, 692 with two) so the manifest is read, and below the oversized settings body
+    // (measured: 957 bytes) so that body alone is byte-skipped.
+    let limits = Limits { part_bytes: 800, ..Limits::default() };
     let oversized_settings = format!(r#"<?xml version="1.0"?><w:settings {NS}><!-- {} --></w:settings>"#, "x".repeat(600));
+    let assert_manifest_read = |raw: &[u8], max_manifest: usize, label: &str| {
+        let wide = package::load(raw, &mut Acc::with_limits(Limits::default())).unwrap();
+        let manifest_len = wide.entries.iter().find(|e| e.name == "[Content_Types].xml").and_then(|e| e.bytes.as_ref()).map(Vec::len).unwrap();
+        assert!(manifest_len <= max_manifest, "{label}: manifest fixture is {manifest_len} bytes, over the {max_manifest} cap");
+        let capped = package::load(raw, &mut Acc::with_limits(limits)).unwrap();
+        let manifest = capped.entries.iter().find(|e| e.name == "[Content_Types].xml").unwrap();
+        assert!(!manifest.content_unavailable && manifest.bytes.is_some(), "{label}: manifest must be read under the cap");
+        assert!(!capped.content_types.incomplete, "{label}: content types must not be incomplete from a byte-skipped manifest");
+        assert_eq!(
+            capped.content_types.of("word/settings.xml"),
+            Some(common::CT_SETTINGS),
+            "{label}: settings Override must be read from the manifest"
+        );
+    };
     let small_off_settings = format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#);
     let small_on_settings = format!(r#"<?xml version="1.0"?><w:settings {NS}><w:compat><w:uiCompat97to2003/></w:compat></w:settings>"#);
 
@@ -640,6 +657,7 @@ fn cr8303_cr1_byte_skipped_settings_part_marks_compat_unreadable() {
     d_skipped.add_with_override("word/settings.xml", common::CT_SETTINGS, oversized_settings.clone());
     d_skipped.set_doc_rels(&format!(r#"<Relationship Id="rS" Type="{REL_NS}/settings" Target="settings.xml"/>"#));
     let raw_skipped = d_skipped.build();
+    assert_manifest_read(&raw_skipped, 800, "skipped");
     let mut load_acc = Acc::with_limits(limits);
     let pkg_skipped = package::load(&raw_skipped, &mut load_acc).unwrap();
     let entry = pkg_skipped.entries.iter().find(|e| e.name == "word/settings.xml").unwrap();
@@ -662,6 +680,7 @@ fn cr8303_cr1_byte_skipped_settings_part_marks_compat_unreadable() {
         r#"<Relationship Id="rS1" Type="{REL_NS}/settings" Target="settings.xml"/><Relationship Id="rS2" Type="{REL_NS}/settings" Target="settings2.xml"/>"#
     ));
     let raw_on = d_on.build();
+    assert_manifest_read(&raw_on, 800, "on");
     let pkg_on = package::load(&raw_on, &mut Acc::with_limits(limits)).unwrap();
     let xml_on = check_xml(&pkg_on, &mut Acc::with_limits(limits));
     assert!(matches!(xml_on.compat, Compat::On), "readable On settings must still take precedence over unreadable settings");
@@ -671,6 +690,7 @@ fn cr8303_cr1_byte_skipped_settings_part_marks_compat_unreadable() {
     d_off.add_with_override("word/settings.xml", common::CT_SETTINGS, small_off_settings);
     d_off.set_doc_rels(&format!(r#"<Relationship Id="rS" Type="{REL_NS}/settings" Target="settings.xml"/>"#));
     let raw_off = d_off.build();
+    assert_manifest_read(&raw_off, 800, "off");
     let pkg_off = package::load(&raw_off, &mut Acc::with_limits(limits)).unwrap();
     let xml_off = check_xml(&pkg_off, &mut Acc::with_limits(limits));
     assert!(matches!(xml_off.compat, Compat::Off), "readable settings without flag must stay Compat::Off");
@@ -964,6 +984,9 @@ fn cr8303_cr9_dtd_defaulted_external_settings_rel_excluded_from_discovery_loss()
                 ("word/header1.xml".to_string(), hdr.clone()),
                 ("word/_rels/header1.xml.rels".to_string(), dtd_rels(mode)),
                 ("pad/trailing.bin".to_string(), vec![0u8; 4]),
+                // The settings target exists in the unexamined suffix (a name absent from the reader's
+                // complete inventory is missing, not omitted, and is not discovery loss).
+                ("word/missing_settings.xml".to_string(), format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes()),
             ],
         }
         .build();
@@ -1037,6 +1060,33 @@ fn cr8303_cr10_settings_discovery_uses_name_index_without_linear_scans() {
         0,
         "settings_discovery_incomplete must not invoke entry_by_name linear scans even when unexamined"
     );
+
+    // Relationship-target evidence alone: the main `.rels` sidecar stays before the cap and the suffix
+    // settings target has no settings content-type Override, so neither the suffix content-type check
+    // nor a hidden sidecar can answer; only the settings relationship's target lookup can.
+    let target_only = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), common::content_types_xml(&[("bin", "application/octet-stream")], &[])),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            (
+                "word/_rels/document.xml.rels".to_string(),
+                common::rels_xml(&format!(r#"<Relationship Id="rS" Type="{REL_NS}/settings" Target="settings_suffix.xml"/>"#)),
+            ),
+            ("word/settings_suffix.xml".to_string(), format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes()),
+        ],
+    }
+    .build();
+    let pkg_target = package::load(&target_only, &mut Acc::with_limits(Limits { entries: 4, ..Limits::default() })).unwrap();
+    assert!(pkg_target.entries_truncated, "fixture must truncate the entry list");
+    assert!(pkg_target.content_types.overrides_for(common::CT_SETTINGS).next().is_none(), "no settings Override may supply evidence");
+    assert!(
+        pkg_target.indexed_parts("word/_rels/document.xml.rels").iter().all(|p| p.entry_index.is_some()),
+        "main sidecar must stay before the cap"
+    );
+    ENTRY_BY_NAME_CALLS.with(|c| c.set(0));
+    assert!(package::settings_discovery_incomplete(&pkg_target), "suffix settings relationship target alone -> discovery incomplete");
+    assert_eq!(ENTRY_BY_NAME_CALLS.with(std::cell::Cell::get), 0, "relationship-target lookup must not invoke entry_by_name linear scans");
 }
 
 /// PR #8303 CR fix item 6 (MAJOR): DOCTYPE grading for the main document part must use the
@@ -1743,7 +1793,7 @@ fn cr8303_cr2_r10_has_unexamined_body_does_not_rescan_case_variant_bucket() {
     assert!(!package::settings_discovery_incomplete(&pkg_loaded), "all-loaded case-variant settings targets must report complete discovery");
     assert_eq!(ENTRY_BY_NAME_CALLS.with(std::cell::Cell::get), 0, "must not call entry_by_name");
     let loaded_visits = NAME_INDEX_VARIANT_VISITS.with(std::cell::Cell::get);
-    assert_eq!(loaded_visits, N, "all-loaded collision must inspect at most 1 variant per settings link ({N}), not N*N; got {loaded_visits}");
+    assert!(loaded_visits <= N, "all-loaded collision must inspect at most 1 variant per settings link ({N}), not N*N; got {loaded_visits}");
 
     // 2. Straddling collision with main sidecar LOADED: N-1 loaded variants + main sidecar before
     //    entry limit, and 1 competing case-variant spelling past the entry limit.
@@ -1837,4 +1887,104 @@ fn cr8303_cr2_r2_skipped_exemption_loss_note_is_scoped_to_affected_tier() {
         "coverage note must not claim a completed XML scan was not fully examined as XML: {:?}",
         report.coverage_notes
     );
+}
+
+const CR6_REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const CR6_OPC_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+fn cr6_rels(prolog: &str, root_attrs: &str, children: &str) -> Vec<u8> {
+    format!(r#"<?xml version="1.0"?>{prolog}<Relationships xmlns="{CR6_OPC_NS}"{root_attrs}>{children}</Relationships>"#).into_bytes()
+}
+
+/// PR #8303 CR fix round 6, item D: a settings Override naming a part that exists nowhere (not in
+/// the loaded prefix, not in the reader's suffix name inventory) is missing, not omitted, so unrelated
+/// padding past the entry cap must not report discovery incomplete. A real suffix body still does,
+/// even when its Override is superseded.
+#[test]
+fn cr8303_cr6_d_nonexistent_settings_target_is_not_discovery_loss() {
+    let build = |overrides: &[(&str, &str)], suffix_settings: bool| {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), common::content_types_xml(&[("bin", "application/octet-stream")], overrides)),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), common::rels_xml("")),
+        ];
+        // Loaded filler keeps the manifest's declaration count within the entry cap.
+        entries.extend((0..4).map(|i| (format!("word/a{i}.bin"), vec![0u8; 4])));
+        entries.push(("pad/p1.bin".to_string(), vec![0u8; 4]));
+        entries.push(("pad/p2.bin".to_string(), vec![0u8; 4]));
+        if suffix_settings {
+            entries.push(("word/settings.xml".to_string(), format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes()));
+        }
+        Doc { entries }.build()
+    };
+    let load = |raw: &[u8]| package::load(raw, &mut Acc::with_limits(Limits { entries: 8, ..Limits::default() })).unwrap();
+
+    let missing = load(&build(&[("/word/settings_gone.xml", common::CT_SETTINGS)], false));
+    assert!(missing.entries_truncated);
+    assert!(!package::settings_discovery_incomplete(&missing), "nonexistent Override target + padding is not discovery loss");
+
+    // The settings Override is NOT the effective (last) one, so `settings_in_entry_suffix` cannot decide; the
+    // inventory-backed `has_unexamined_body` lookup over the empty index bucket is the only evidence.
+    let present = load(&build(&[("/word/settings.xml", common::CT_SETTINGS), ("/word/settings.xml", "application/xml")], true));
+    assert!(package::settings_discovery_incomplete(&present), "suffix body behind a superseded settings Override is discovery loss");
+    let gone = load(&build(&[("/word/settings_gone.xml", common::CT_SETTINGS), ("/word/settings_gone.xml", "application/xml")], false));
+    assert!(!package::settings_discovery_incomplete(&gone), "the same shape without a suffix body is not discovery loss");
+}
+
+/// PR #8303 CR fix round 6, item E: a loaded sidecar of a REACHED part may point (through a suffix
+/// sidecar the entry cap hid) at a loaded settings body, so discovery is incomplete; unrelated
+/// padding past the cap stays complete.
+#[test]
+fn cr8303_cr6_e_reached_part_sidecar_beyond_cap_is_discovery_loss() {
+    let header_rels = common::rels_xml(&format!(r#"<Relationship Id="rS" Type="{CR6_REL_NS}/settings" Target="settings.xml"/>"#));
+    // `loaded`: the header sidecar sits inside the cap but is itself incomplete (control).
+    let build = |hidden_sidecar: bool, loaded_incomplete: bool| {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), common::content_types_xml(&[], &[("/word/header1.xml", common::CT_HEADER)])),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            (
+                "word/_rels/document.xml.rels".to_string(),
+                common::rels_xml(&format!(r#"<Relationship Id="rH" Type="{CR6_REL_NS}/header" Target="header1.xml"/>"#)),
+            ),
+            ("word/header1.xml".to_string(), format!(r#"<?xml version="1.0"?><w:hdr {NS}/>"#).into_bytes()),
+            ("word/settings.xml".to_string(), format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes()),
+        ];
+        if loaded_incomplete {
+            entries.push(("word/_rels/header1.xml.rels".to_string(), cr6_rels("<!DOCTYPE Relationships [<!ELEMENT Relationships ANY>]>", "", "")));
+            entries.push(("pad/extra.bin".to_string(), vec![0u8; 4]));
+        }
+        entries.push(if hidden_sidecar {
+            ("word/_rels/header1.xml.rels".to_string(), header_rels.clone())
+        } else {
+            ("pad/unrelated.bin".to_string(), vec![0u8; 4])
+        });
+        Doc { entries }.build()
+    };
+    let load = |raw: &[u8]| package::load(raw, &mut Acc::with_limits(Limits { entries: 6, ..Limits::default() })).unwrap();
+
+    let hidden = load(&build(true, false));
+    assert!(hidden.entries_truncated);
+    assert!(package::settings_discovery_incomplete(&hidden), "sidecar of a reached header beyond the cap is discovery loss");
+    let report = validate_bytes_limited(&build(true, false), Limits { entries: 6, ..Limits::default() });
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("settings part discovery was incomplete")),
+        "expected the discovery-specific coverage note: {:?}",
+        report.coverage_notes
+    );
+    let hidden_limits = Limits { entries: 6, ..Limits::default() };
+    let compat = |pkg: &Package| check_xml(pkg, &mut Acc::with_limits(hidden_limits)).compat;
+    assert!(matches!(compat(&hidden), Compat::DiscoveryIncomplete), "hidden sidecar must resolve to Compat::DiscoveryIncomplete");
+
+    let padding = load(&build(false, false));
+    assert!(padding.entries_truncated);
+    assert!(!package::settings_discovery_incomplete(&padding), "unrelated padding beyond the cap stays complete");
+
+    // Control: a loaded header sidecar that is itself incomplete also withholds settings discovery.
+    let loaded = package::load(&build(false, true), &mut Acc::with_limits(Limits { entries: 7, ..Limits::default() })).unwrap();
+    assert!(loaded.entries_truncated && loaded.rels.iter().any(|r| r.name == "word/_rels/header1.xml.rels" && r.incomplete));
+    assert!(package::settings_discovery_incomplete(&loaded), "loaded incomplete sidecar of a reached part is discovery loss");
+    assert!(matches!(check_xml(&loaded, &mut Acc::with_limits(hidden_limits)).compat, Compat::DiscoveryIncomplete));
+    assert!(matches!(compat(&padding), Compat::Off), "unrelated padding resolves to Compat::Off");
 }

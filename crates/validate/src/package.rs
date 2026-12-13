@@ -562,6 +562,9 @@ pub(crate) struct Package {
     settings_in_entry_suffix: bool,
     /// Lowercased `.rels` entry names lying past `limits.entries` in the reader's name table.
     suffix_rels: Option<CompleteSet<String>>,
+    /// Lowercased, leading-slash-trimmed names of every non-directory entry past `limits.entries`
+    /// in the reader's name table; `None` when that inventory cannot be proven complete.
+    suffix_names: Option<CompleteSet<String>>,
     pub rels: Vec<RelsPart>,
     /// Case-insensitive index of `rels` by part name, built once at load time.
     rels_index: HashMap<String, RelIndices>,
@@ -968,6 +971,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let package_rels_collapsed = collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
     let package_rels_reader_collapsed = reader_collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
     let suffix_rels = suffix_rels_set(&zip, limit);
+    let suffix_names = suffix_names_set(&zip, limit);
     let root_in_entry_suffix = suffix_rels.as_ref().is_none_or(|names| !names.missing(&"_rels/.rels".to_string()));
     let root_variants = name_index.get("_rels/.rels").map_or(&[][..], Vec::as_slice);
     let package_rels_duplicated =
@@ -1025,6 +1029,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         content_types_present,
         settings_in_entry_suffix,
         suffix_rels,
+        suffix_names,
         rels,
         rels_index,
         main,
@@ -1153,9 +1158,20 @@ impl Package {
     /// Relies on `build_name_index`'s prefix-then-suffix insertion order so checking the last variant
     /// is O(1) regardless of how many case-variant spellings share the folded key.
     fn has_unexamined_body(&self, name: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "access.missing*1";
+            scope: "one canonical part name against the loaded name index and the reader's complete suffix name inventory";
+            loss: "suffix inventory unavailable treated as potentially present";
+            fallback: "an absent name is missing, not omitted; an unknown inventory keeps the part potentially unexamined";
+            package_loss: "independent";
+        }
+
         let parts = self.indexed_parts(name);
         match parts.last() {
-            None => true,
+            // No stored variant is indexed: the part is unexamined only when the reader's complete
+            // suffix name inventory (or its absence) cannot rule the name out.
+            None => self.suffix_names.as_ref().is_none_or(|names| !names.missing(&name.trim_start_matches('/').to_ascii_lowercase())),
             Some(last) => {
                 #[cfg(test)]
                 crate::resolution_tests::record_name_index_variant_visit();
@@ -1213,7 +1229,7 @@ impl Package {
 pub(crate) fn settings_discovery_incomplete(pkg: &Package) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*4,field.entries*1,field.incomplete*2,field.rels*5";
+        collections: "field.content_types*4,field.entries*1,field.incomplete*3,field.reachable*2,field.rels*6";
         scope: "package settings-part discovery sources under archive truncation or unexamined duplicates";
         loss: "entry cap or unexamined reader-collapsed duplicates leaving settings discovery incomplete";
         fallback: "report discovery incompleteness only when a missing discovery source or unexamined duplicate can supply or alter a settings part";
@@ -1234,6 +1250,11 @@ pub(crate) fn settings_discovery_incomplete(pkg: &Package) -> bool {
                 let want = rels_part_name(m);
                 pkg.rels_in_entry_suffix(&want) || pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case(&want) && rp.incomplete)
             })
+            || pkg.reachable.iter().any(|part| pkg.rels_in_entry_suffix(&rels_part_name(part)))
+            || pkg
+                .rels
+                .iter()
+                .any(|rp| rp.incomplete && crate::rels_owner_name(&rp.name).is_some_and(|owner| pkg.reachable.contains(&owner.to_ascii_lowercase())))
             || pkg.rels.iter().any(|rp| {
                 rp.rels.iter().any(|r| {
                     !r.is_effective_external()
@@ -2672,6 +2693,28 @@ pub(crate) fn content_unavailable(pkg: &Package, name: &str) -> Resolution<bool>
         Resolution::Unknown(reason) => Resolution::Unknown(reason),
         Resolution::Ambiguous(reason) => Resolution::Ambiguous(reason),
     }
+}
+
+/// Lowercased, slash-trimmed names of every non-directory archive entry past `limit`.
+fn suffix_names_set(zip: &zip::ZipArchive<Cursor<&[u8]>>, limit: usize) -> Option<CompleteSet<String>> {
+    observation_contract! {
+        rules: "-";
+        collections: "access.into_complete_set*1,type.CompleteSet*1,type.HashSet*1,type.Observed*1";
+        scope: "lowercased entry names beyond the entry body budget";
+        loss: "none; built from the reader's complete decoded name table";
+        fallback: "positive presence indicates an unexamined entry in the suffix";
+        package_loss: "independent";
+    }
+
+    let names: HashSet<String> = zip
+        .file_names()
+        .skip(limit)
+        .filter_map(|name| {
+            let trimmed = name.trim_start_matches('/');
+            (!trimmed.ends_with(['/', '\\'])).then(|| trimmed.to_ascii_lowercase())
+        })
+        .collect();
+    Observed::complete(names).into_complete_set()
 }
 
 /// Lowercased `.rels` part names whose archive entries lie past `limit`.
