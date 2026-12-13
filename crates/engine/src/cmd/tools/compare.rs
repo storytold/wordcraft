@@ -2085,6 +2085,7 @@ fn map_byte_offsets(a: &str, b: &str, opts: &CompareOptions) -> Vec<usize> {
     // own, so it maps character by character onto the other side's leading whitespace.
     let lead = |s: &str| if opts.white_space { 0 } else { s.len() - s.trim_start().len() };
     let (lead_a, lead_b) = (lead(a), lead(b));
+    let key_chars: Vec<char> = key_a.chars().collect();
     (0..=a.len())
         .map(|byte_a| {
             if byte_a < lead_a {
@@ -2092,7 +2093,17 @@ fn map_byte_offsets(a: &str, b: &str, opts: &CompareOptions) -> Vec<usize> {
                 return b.char_indices().nth(n).map_or(lead_b, |(i, _)| i.min(lead_b));
             }
             let k = offsets_a.partition_point(|&off| off < byte_a);
-            offsets_b.get(k).copied().unwrap_or(b.len()).min(b.len())
+            let next_b = offsets_b.get(k).copied().unwrap_or(b.len()).min(b.len());
+            // A byte inside a run of interior white space that the key collapsed to one space maps
+            // character by character into the other side's run, not onto the following letter.
+            if !opts.white_space && k > 0 && offsets_a.get(k) != Some(&byte_a) && key_chars.get(k - 1) == Some(&' ') {
+                if let (Some(&ws_a), Some(&ws_b)) = (offsets_a.get(k - 1), offsets_b.get(k - 1)) {
+                    let n = a.get(ws_a..byte_a).map_or(0, |s| s.chars().count());
+                    let tail = b.get(ws_b..next_b).unwrap_or_default();
+                    return tail.char_indices().nth(n).map_or(next_b, |(i, _)| ws_b + i);
+                }
+            }
+            next_b
         })
         .collect()
 }
@@ -2313,5 +2324,15 @@ mod tests {
         assert_eq!(m[3], 2, "first retained character still maps to the first retained character");
         // Text without leading white space keeps the normalized mapping at offset zero.
         assert_eq!(map_byte_offsets("foo", "  foo", &opts)[0], 2);
+    }
+
+    #[test]
+    fn collapsed_interior_whitespace_maps_inside_the_other_sides_whitespace() {
+        let opts = CompareOptions { case: false, white_space: false, formatting: true, characters: false };
+        // The second tab of the original lands on the revised side's second tab, not on "b",
+        // so Reject restores that tab's own formatting.
+        let m = map_byte_offsets("a\t\tb", "A\t\tB", &opts);
+        assert!(m[2] > m[1] && m[2] < m[3], "second tab mapped outside the revised white space: {m:?}");
+        assert_eq!(m[3], 3, "the following letter still maps to its own start");
     }
 }
