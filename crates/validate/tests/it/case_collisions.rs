@@ -6,6 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::common::*;
+use crate::raw_zip::{self, Record};
 use wordcraft_validate::{Report, Severity, Verdict, validate_bytes};
 
 fn rel(id: &str, kind: &str, target: &str) -> String {
@@ -17,30 +18,26 @@ fn rel(id: &str, kind: &str, target: &str) -> String {
     format!(r#"<Relationship Id="{id}" Type="{ns}/{kind}" Target="{target}"/>"#)
 }
 
-fn finding_multiset(report: &Report) -> Vec<(&'static str, Option<String>, String)> {
-    let mut items: Vec<_> = report.findings.iter().map(|f| (f.rule, f.part.clone(), f.message.clone())).collect();
-    items.sort();
-    items
-}
-
 fn sorted_notes(report: &Report) -> Vec<String> {
     let mut notes = report.coverage_notes.clone();
     notes.sort();
     notes
 }
 
+fn assert_reports_identical(a: &Report, b: &Report, label: &str) {
+    assert_eq!(a.verdict, b.verdict, "{label}: verdict depends on ZIP entry order\n  a: {a:?}\n  b: {b:?}");
+    assert_eq!(
+        &*a.findings, &*b.findings,
+        "{label}: findings (rule/severity/evidence/part/message) depend on ZIP entry order\n  a: {:#?}\n  b: {:#?}",
+        a.findings, b.findings
+    );
+    assert_eq!(a.checks_run, b.checks_run, "{label}: checks_run depends on ZIP entry order");
+    assert_eq!(sorted_notes(a), sorted_notes(b), "{label}: coverage notes depend on ZIP entry order");
+}
+
 fn assert_order_invariant(forward: &Report, reverse: &Report, label: &str) {
     assert_eq!(forward.verdict, Verdict::Fail, "{label}: expected Fail (forward): {forward:?}");
-    assert_eq!(reverse.verdict, Verdict::Fail, "{label}: expected Fail (reverse): {reverse:?}");
-    assert_eq!(
-        finding_multiset(forward),
-        finding_multiset(reverse),
-        "{label}: finding set depends on ZIP entry order\n  forward: {:#?}\n  reverse: {:#?}",
-        forward.findings,
-        reverse.findings
-    );
-    assert_eq!(forward.checks_run, reverse.checks_run, "{label}: checks_run depends on ZIP entry order");
-    assert_eq!(sorted_notes(forward), sorted_notes(reverse), "{label}: coverage notes depend on ZIP entry order");
+    assert_reports_identical(forward, reverse, label);
     assert!(
         forward.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION" && f.severity == Severity::Error),
         "{label}: missing PKG-CASE-COLLISION: {forward:?}"
@@ -50,6 +47,111 @@ fn assert_order_invariant(forward: &Report, reverse: &Report, label: &str) {
         "{label}: missing case-collision coverage note: {:?}",
         forward.coverage_notes
     );
+}
+
+fn assert_all_permutations_invariant(reports: &[Report], label: &str) {
+    assert!(reports.len() >= 2, "{label}: need at least 2 permutations");
+    for (idx, other) in reports.iter().enumerate().skip(1) {
+        assert_order_invariant(&reports[0], other, &format!("{label} (perm 0 vs {idx})"));
+    }
+}
+
+/// Build a stored ZIP keeping local headers, offsets, and payloads fixed in `records` order while
+/// emitting central-directory headers in `cd_order`.
+fn build_with_cd_order(records: &[Record], cd_order: &[usize]) -> Vec<u8> {
+    assert_eq!(records.len(), cd_order.len());
+    let mut out = Vec::new();
+    let mut locals: Vec<(u32, u32, u32)> = Vec::with_capacity(records.len());
+    for r in records {
+        let offset = u32::try_from(out.len()).unwrap();
+        let size = u32::try_from(r.body.len()).unwrap();
+        let crc = raw_zip::crc32(&r.body);
+        let n = u16::try_from(r.name.len()).unwrap();
+        let e = u16::try_from(r.extra.len()).unwrap();
+        out.extend(0x04034b50u32.to_le_bytes());
+        for value in [20u16, r.flags, 0, 0, 0] {
+            out.extend(value.to_le_bytes());
+        }
+        for value in [crc, size, size] {
+            out.extend(value.to_le_bytes());
+        }
+        for value in [n, e] {
+            out.extend(value.to_le_bytes());
+        }
+        out.extend(&r.name);
+        out.extend(&r.extra);
+        out.extend(&r.body);
+        locals.push((offset, size, crc));
+    }
+    let cd_offset = u32::try_from(out.len()).unwrap();
+    let mut central = Vec::new();
+    for &idx in cd_order {
+        let r = &records[idx];
+        let (offset, size, crc) = locals[idx];
+        let n = u16::try_from(r.name.len()).unwrap();
+        let e = u16::try_from(r.extra.len()).unwrap();
+        central.extend(0x02014b50u32.to_le_bytes());
+        for value in [20u16, 20, r.flags, 0, 0, 0] {
+            central.extend(value.to_le_bytes());
+        }
+        for value in [crc, size, size] {
+            central.extend(value.to_le_bytes());
+        }
+        for value in [n, e, 0, 0, 0] {
+            central.extend(value.to_le_bytes());
+        }
+        central.extend(0u32.to_le_bytes());
+        central.extend(offset.to_le_bytes());
+        central.extend(&r.name);
+        central.extend(&r.extra);
+    }
+    let cd_size = u32::try_from(central.len()).unwrap();
+    out.extend(central);
+    out.extend(0x06054b50u32.to_le_bytes());
+    let count = u16::try_from(records.len()).unwrap();
+    for value in [0u16, 0, count, count] {
+        out.extend(value.to_le_bytes());
+    }
+    for value in [cd_size, cd_offset] {
+        out.extend(value.to_le_bytes());
+    }
+    out.extend(0u16.to_le_bytes());
+    out
+}
+
+fn permutations(items: &[usize]) -> Vec<Vec<usize>> {
+    if items.len() <= 1 {
+        return vec![items.to_vec()];
+    }
+    let mut out = Vec::new();
+    for (i, &first) in items.iter().enumerate() {
+        let mut rest = items.to_vec();
+        rest.remove(i);
+        for mut tail in permutations(&rest) {
+            tail.insert(0, first);
+            out.push(tail);
+        }
+    }
+    out
+}
+
+/// Validate every central-directory permutation of `extra` appended to `base`, keeping local
+/// headers, offsets, and payloads fixed.
+fn validate_cd_permutations(base: &Doc, extra: &[(&str, Vec<u8>)]) -> Vec<Report> {
+    let mut records: Vec<Record> = base.entries.iter().map(|(name, body)| Record::new(name.as_str(), 0, body)).collect();
+    let prefix_len = records.len();
+    for (name, body) in extra {
+        records.push(Record::new(*name, 0, body));
+    }
+    let extra_indices: Vec<usize> = (prefix_len..records.len()).collect();
+    permutations(&extra_indices)
+        .into_iter()
+        .map(|perm| {
+            let mut order: Vec<usize> = (0..prefix_len).collect();
+            order.extend(perm);
+            validate_bytes(&build_with_cd_order(&records, &order))
+        })
+        .collect()
 }
 
 fn build_with_pair(base: &Doc, first: (&str, Vec<u8>), second: (&str, Vec<u8>), reverse: bool) -> Vec<u8> {
@@ -139,7 +241,8 @@ fn colliding_footnotes_note_pr_and_positive_findings_are_entry_order_independent
     assert_order_invariant(&f1, &r1, "footnotes NOTE-PR");
     assert!(!f1.findings.iter().any(|f| matches!(f.rule, "NOTE-PR-LISTING" | "NOTE-PR-DANGLING")), "{f1:?}");
 
-    // 2. Positive duplicate NOTE-DUP inside one twin (tests xml.parts scan-layer determinism for both spellings).
+    // 2. Positive duplicate NOTE-DUP inside one twin (tests xml.parts scan-layer determinism and
+    // pins that ASCII-first spelling `word/Footnotes.xml` is the retained spelling).
     let mut dup_base = Doc::minimal();
     dup_base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES)]));
     dup_base.set_doc_rels(&rel("rFn", "footnotes", "footnotes.xml"));
@@ -148,10 +251,15 @@ fn colliding_footnotes_note_pr_and_positive_findings_are_entry_order_independent
     let f2 = validate_bytes(&build_with_pair(&dup_base, ("word/footnotes.xml", dup_notes.clone()), ("word/Footnotes.xml", empty.clone()), false));
     let r2 = validate_bytes(&build_with_pair(&dup_base, ("word/footnotes.xml", dup_notes.clone()), ("word/Footnotes.xml", empty.clone()), true));
     assert_order_invariant(&f2, &r2, "footnotes NOTE-DUP in lowercase twin");
+    assert!(!f2.findings.iter().any(|f| f.rule == "NOTE-DUP"), "ASCII-first empty `word/Footnotes.xml` wins retention over lowercase twin: {f2:?}");
 
     let f2b = validate_bytes(&build_with_pair(&dup_base, ("word/Footnotes.xml", dup_notes.clone()), ("word/footnotes.xml", empty.clone()), false));
     let r2b = validate_bytes(&build_with_pair(&dup_base, ("word/Footnotes.xml", dup_notes), ("word/footnotes.xml", empty.clone()), true));
     assert_order_invariant(&f2b, &r2b, "footnotes NOTE-DUP in uppercase twin");
+    assert!(
+        f2b.findings.iter().any(|f| f.rule == "NOTE-DUP" && f.part.as_deref() == Some("word/Footnotes.xml")),
+        "ASCII-first `word/Footnotes.xml` must retain NOTE-DUP in both orders: {f2b:?}"
+    );
 
     // 3. Positive streaming finding XML-MALFORMED in one twin must survive in both orders.
     let malformed = format!(r#"<w:footnotes {NS}><w:footnote w:id="1"><w:p>"#).into_bytes();
@@ -262,15 +370,16 @@ fn supporting_part_case_collisions_are_entry_order_independent() {
 fn colliding_document_rels_is_entry_order_independent() {
     let mut base = Doc::minimal();
     base.remove("word/_rels/document.xml.rels");
-    base.set_document(r#"<w:p><w:r><w:footnoteReference w:id="1"/></w:r><w:hyperlink r:id="rLink"><w:r><w:t>x</w:t></w:r></w:hyperlink></w:p>"#);
-    base.add_with_override(
-        "word/footnotes.xml",
-        CT_FOOTNOTES,
-        format!(r#"<w:footnotes {NS}><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#),
+    base.set_document(
+        r#"<w:p><w:r><w:footnoteReference w:id="1"/></w:r><w:hyperlink r:id="rLink"><w:r><w:t>x</w:t></w:r></w:hyperlink></w:p><w:sectPr><w:headerReference w:type="default" r:id="rHdr"/></w:sectPr>"#,
     );
+    base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES), ("/word/header1.xml", CT_HEADER)]));
+    base.set("word/footnotes.xml", format!(r#"<w:footnotes {NS}><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#));
+    base.set("word/header1.xml", format!(r#"<w:hdr {NS}><w:p/></w:hdr>"#));
 
     let populated_rels = rels_xml(
         &(rel("rFn", "footnotes", "footnotes.xml")
+            + &rel("rHdr", "header", "header1.xml")
             + r#"<Relationship Id="rLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/>"#),
     );
     let empty_rels = rels_xml("");
@@ -285,7 +394,7 @@ fn colliding_document_rels_is_entry_order_independent() {
         validate_bytes(&build_with_pair(&base, ("word/_rels/document.xml.rels", populated_rels), ("word/_rels/Document.xml.rels", empty_rels), true));
 
     assert_order_invariant(&f, &r, "document.xml.rels collision");
-    assert!(!f.findings.iter().any(|x| matches!(x.rule, "REF-NOTE" | "REL-REF-MISSING")), "{f:?}");
+    assert!(!f.findings.iter().any(|x| matches!(x.rule, "REF-NOTE" | "REL-REF-MISSING" | "REF-HEADER")), "{f:?}");
 }
 
 /// Control: the same package WITHOUT the case twin keeps producing REF-NOTE exactly as before,
@@ -390,5 +499,483 @@ fn package_metadata_and_comments_ids_case_collisions_are_entry_order_independent
         assert!(report.findings.iter().any(|x| x.rule == "PKG-DUP-ENTRY"), "{report:?}");
         assert!(!report.findings.iter().any(|x| x.rule == "REF-NOTE"), "{report:?}");
         assert!(!report.checks_run.contains(&"REF-NOTE"), "{report:?}");
+    }
+}
+
+/// Blocker 1a: a case-colliding main twin with an unexpected root (`<other/>`) must not veto
+/// independent document checks (`REL-DANGLING`, `REL-TYPED`) depending on archive order.
+#[test]
+fn blocker1a_collided_main_root_gate_keeps_independent_checks() {
+    let mut base = Doc::minimal();
+    base.remove("word/document.xml");
+    base.set_doc_rels(&rel("rImg", "image", "media/lost.png"));
+
+    let valid_main = document_xml("<w:p/>");
+    let foreign_main = b"<other/>".to_vec();
+    let reports = validate_cd_permutations(&base, &[("word/document.xml", valid_main), ("word/Document.xml", foreign_main)]);
+
+    assert_all_permutations_invariant(&reports, "Blocker 1a main root gate");
+    assert!(reports[0].findings.iter().any(|f| f.rule == "REL-DANGLING"), "expected REL-DANGLING: {:?}", reports[0]);
+    assert!(reports[0].findings.iter().any(|f| f.rule == "REL-TYPED"), "expected REL-TYPED: {:?}", reports[0]);
+    assert!(
+        reports[0].coverage_notes.iter().any(|n| n.contains("owner root word/document.xml has case-colliding entries")),
+        "expected collided owner-root coverage note: {:?}",
+        reports[0].coverage_notes
+    );
+}
+
+/// Blocker 1b: an unreadable main twin (`0xFF`) alongside a readable main twin referencing a
+/// missing footnote must withhold `REF-NOTE` and omit it from `checks_run` in both archive orders.
+#[test]
+fn blocker1b_collided_main_readability_gate_withholds_ref_note() {
+    let mut base = Doc::minimal();
+    base.remove("word/document.xml");
+    base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES)]));
+    base.set("word/footnotes.xml", format!(r#"<w:footnotes {NS}><w:footnote w:id="8"><w:p/></w:footnote></w:footnotes>"#));
+    base.set_doc_rels(&rel("rFn", "footnotes", "footnotes.xml"));
+
+    let unreadable_main = vec![0xFF];
+    let readable_main = document_xml(r#"<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#);
+    let reports = validate_cd_permutations(&base, &[("word/document.xml", unreadable_main), ("word/Document.xml", readable_main)]);
+
+    assert_all_permutations_invariant(&reports, "Blocker 1b main readability gate");
+    assert!(
+        reports[0].findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/document.xml")),
+        "expected XML-MALFORMED on unreadable main: {:?}",
+        reports[0]
+    );
+    assert!(!reports[0].findings.iter().any(|f| f.rule == "REF-NOTE"), "REF-NOTE must be withheld: {:?}", reports[0]);
+    assert!(!reports[0].checks_run.contains(&"REF-NOTE"), "REF-NOTE must not be in checks_run: {:?}", reports[0].checks_run);
+}
+
+/// Major 2: first-match main spelling must not leak into `CT-MAIN-TYPE` part/message, `REF-HEADER`
+/// message, or the missing-relationships coverage note.
+#[test]
+fn major2_collided_main_diagnostic_spelling_is_stable() {
+    // 1. Mistyped main + missing document rels + header reference rH in uppercase main.
+    {
+        let mut base = Doc::minimal();
+        base.remove("word/document.xml");
+        base.remove("word/_rels/document.xml.rels");
+        let ct = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{CT_STYLES}"/></Types>"#
+        )
+        .into_bytes();
+        base.set("[Content_Types].xml", ct);
+
+        let lower_main = document_xml("<w:p/>");
+        let upper_main = document_xml(r#"<w:p/><w:sectPr><w:headerReference w:type="default" r:id="rH"/></w:sectPr>"#);
+        let reports = validate_cd_permutations(&base, &[("word/document.xml", lower_main), ("word/Document.xml", upper_main)]);
+
+        assert_all_permutations_invariant(&reports, "Major 2 mistyped collided main + REF-HEADER");
+        let ct_finding = reports[0].findings.iter().find(|f| f.rule == "CT-MAIN-TYPE").expect("expected CT-MAIN-TYPE");
+        assert_eq!(ct_finding.part.as_deref(), Some("word/document.xml"));
+        assert!(ct_finding.message.contains("word/document.xml"), "{ct_finding:?}");
+        let hdr_finding = reports[0].findings.iter().find(|f| f.rule == "REF-HEADER").expect("expected REF-HEADER");
+        assert_eq!(hdr_finding.part.as_deref(), Some("word/Document.xml"));
+        assert!(hdr_finding.message.contains("the main part word/document.xml"), "{hdr_finding:?}");
+        assert!(
+            reports[0].coverage_notes.iter().any(|n| n.contains("the main part word/document.xml has no relationships part")),
+            "{:?}",
+            reports[0].coverage_notes
+        );
+    }
+
+    // 2. Identical correctly-typed mains + missing document rels: note spelling stays stable.
+    {
+        let mut base = Doc::minimal();
+        base.remove("word/document.xml");
+        base.remove("word/_rels/document.xml.rels");
+        let doc = document_xml("<w:p/>");
+        let reports = validate_cd_permutations(&base, &[("word/document.xml", doc.clone()), ("word/Document.xml", doc)]);
+
+        assert_all_permutations_invariant(&reports, "Major 2 identical collided mains missing rels note");
+        assert!(
+            reports[0].coverage_notes.iter().any(|n| n.contains("the main part word/document.xml has no relationships part")),
+            "{:?}",
+            reports[0].coverage_notes
+        );
+    }
+}
+
+/// Major 3: exact duplicates inside a case-colliding group must produce identical reports across
+/// all six central-directory permutations, for both retained facts (`NOTE-DUP`) and streaming
+/// checks (`XML-MALFORMED`).
+#[test]
+fn major3_exact_duplicates_inside_case_group_all_six_permutations() {
+    let fn_xml = |ids: &[u32]| -> Vec<u8> {
+        let items: String = ids.iter().map(|id| format!(r#"<w:footnote w:id="{id}"><w:p/></w:footnote>"#)).collect();
+        format!(r#"<w:footnotes {NS}>{items}</w:footnotes>"#).into_bytes()
+    };
+
+    // 1. Lowercase [2] + two exact uppercase [1, 1] and [3] across all 6 permutations.
+    {
+        let mut base = Doc::minimal();
+        base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES)]));
+        base.set_doc_rels(&rel("rFn", "footnotes", "footnotes.xml"));
+        let reports = validate_cd_permutations(
+            &base,
+            &[("word/footnotes.xml", fn_xml(&[2])), ("word/Footnotes.xml", fn_xml(&[1, 1])), ("word/Footnotes.xml", fn_xml(&[3]))],
+        );
+        assert_eq!(reports.len(), 6);
+        assert_all_permutations_invariant(&reports, "Major 3 exact dup inside case group (NOTE-DUP)");
+        assert!(reports[0].findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{:?}", reports[0]);
+        assert!(!reports[0].findings.iter().any(|f| f.rule == "NOTE-DUP"), "arbitrary survivor NOTE-DUP must not leak: {:?}", reports[0]);
+        assert!(
+            reports[0].coverage_notes.iter().any(|n| n.contains("exact-duplicate case-colliding record for word/Footnotes.xml")),
+            "{:?}",
+            reports[0].coverage_notes
+        );
+    }
+
+    // 2. Streaming check: one exact uppercase twin is malformed XML and the other is well-formed.
+    {
+        let mut base = Doc::minimal();
+        base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES)]));
+        base.set_doc_rels(&rel("rFn", "footnotes", "footnotes.xml"));
+        let malformed = format!(r#"<w:footnotes {NS}><w:footnote w:id="1"><w:p>"#).into_bytes();
+        let reports = validate_cd_permutations(
+            &base,
+            &[("word/footnotes.xml", fn_xml(&[2])), ("word/Footnotes.xml", malformed), ("word/Footnotes.xml", fn_xml(&[3]))],
+        );
+        assert_eq!(reports.len(), 6);
+        assert_all_permutations_invariant(&reports, "Major 3 exact dup inside case group (streaming XML-MALFORMED)");
+        assert!(!reports[0].findings.iter().any(|f| f.rule == "XML-MALFORMED"), "arbitrary survivor XML-MALFORMED must not leak: {:?}", reports[0]);
+    }
+}
+
+/// Major 4: when the case-collision set is empty, equal normalized names (leading-slash twins)
+/// must retain exact base last-wins behavior for both `record_part_facts` (`NOTE-DUP`) and
+/// relationship reachability/ownership (`XML-MALFORMED` severity).
+#[test]
+fn major4_non_colliding_equal_normalized_names_match_base() {
+    // 1. `word/footnotes.xml` [2] followed by `/word/footnotes.xml` [1, 1]: no case collision ->
+    // base reports PKG-DUP-ENTRY + count disagreement + NOTE-DUP (last-wins).
+    {
+        let mut base = Doc::minimal();
+        base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES)]));
+        base.set_doc_rels(&rel("rFn", "footnotes", "footnotes.xml"));
+        let mut records: Vec<Record> = base.entries.iter().map(|(n, b)| Record::new(n.as_str(), 0, b)).collect();
+        records.push(Record::new("word/footnotes.xml", 0, format!(r#"<w:footnotes {NS}><w:footnote w:id="2"><w:p/></w:footnote></w:footnotes>"#)));
+        records.push(Record::new(
+            "/word/footnotes.xml",
+            0,
+            format!(r#"<w:footnotes {NS}><w:footnote w:id="1"><w:p/></w:footnote><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#),
+        ));
+        let order: Vec<usize> = (0..records.len()).collect();
+        let report = validate_bytes(&build_with_cd_order(&records, &order));
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert!(!report.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "{report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{report:?}");
+        assert!(
+            report.findings.iter().any(|f| f.rule == "NOTE-DUP" && f.part.as_deref() == Some("word/footnotes.xml")),
+            "non-colliding leading-slash duplicate must preserve base last-wins NOTE-DUP: {report:?}"
+        );
+    }
+
+    // 2. Equal-normalized relationship keys without case collision (`word/_rels/document.xml.rels`
+    // targeting `a.xml`, followed by `/word/_rels/document.xml.rels` targeting `b.xml`):
+    // base last-wins reachability does NOT reach `a.xml`, so malformed `a.xml` stays Warning.
+    {
+        let mut base = Doc::minimal();
+        base.remove("word/_rels/document.xml.rels");
+        base.set("word/a.xml", "<broken>");
+        base.set("word/b.xml", "<ok/>");
+        let mut records: Vec<Record> = base.entries.iter().map(|(n, b)| Record::new(n.as_str(), 0, b)).collect();
+        let rels_a = rels_xml(&rel("rA", "header", "a.xml"));
+        let rels_b = rels_xml(&rel("rB", "header", "b.xml"));
+        records.push(Record::new("word/_rels/document.xml.rels", 0, &rels_a));
+        records.push(Record::new("/word/_rels/document.xml.rels", 0, &rels_b));
+
+        let order_a_first: Vec<usize> = (0..records.len()).collect();
+        let report_a_first = validate_bytes(&build_with_cd_order(&records, &order_a_first));
+        let mal_a = report_a_first
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/a.xml"))
+            .expect("expected XML-MALFORMED on word/a.xml");
+        assert_eq!(
+            mal_a.severity,
+            Severity::Warning,
+            "base last-wins reachability leaves a.xml unreached (Warning) when /word/_rels/document.xml.rels is last: {report_a_first:?}"
+        );
+
+        let mut order_b_first: Vec<usize> = (0..records.len() - 2).collect();
+        order_b_first.push(records.len() - 1);
+        order_b_first.push(records.len() - 2);
+        let report_b_first = validate_bytes(&build_with_cd_order(&records, &order_b_first));
+        let mal_a2 = report_b_first
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/a.xml"))
+            .expect("expected XML-MALFORMED on word/a.xml");
+        assert_eq!(
+            mal_a2.severity,
+            Severity::Error,
+            "base last-wins reachability reaches a.xml (Error) when word/_rels/document.xml.rels is last: {report_b_first:?}"
+        );
+    }
+}
+
+/// Major 5: a case-colliding document relationships part must not set `roots_ambiguous` or
+/// suppress independent package-wide positive findings (`ID-BOOKMARK-DUP`) from the unique main.
+#[test]
+fn major5_collided_document_rels_preserves_independent_positives() {
+    let mut base = Doc::minimal();
+    base.remove("word/_rels/document.xml.rels");
+    base.set_document(
+        r#"<w:p><w:bookmarkStart w:id="5" w:name="b1"/><w:bookmarkEnd w:id="5"/><w:bookmarkStart w:id="5" w:name="b2"/><w:bookmarkEnd w:id="5"/></w:p>"#,
+    );
+    let empty_rels = rels_xml("");
+    let reports =
+        validate_cd_permutations(&base, &[("word/_rels/document.xml.rels", empty_rels.clone()), ("word/_rels/Document.xml.rels", empty_rels)]);
+
+    assert_all_permutations_invariant(&reports, "Major 5 collided document rels keeps ID-BOOKMARK-DUP");
+    assert!(
+        reports[0].findings.iter().any(|f| f.rule == "ID-BOOKMARK-DUP"),
+        "independent ID-BOOKMARK-DUP from unique main must survive document.xml.rels collision: {:?}",
+        reports[0]
+    );
+}
+
+/// Major 6: when `[Content_Types].xml` has an unreadable case-colliding twin (`0xFF`), manifest
+/// availability must be consistently ambiguous in both archive orders (no order-dependent
+/// `CT-*` credits in `checks_run` or missing-relationships note).
+#[test]
+fn major6_collided_manifest_availability_is_order_independent() {
+    let mut base = Doc::minimal();
+    base.remove("[Content_Types].xml");
+    base.remove("word/_rels/document.xml.rels");
+
+    let valid_ct = content_types_xml(&[], &[]);
+    let unreadable_ct = vec![0xFF];
+    let reports = validate_cd_permutations(&base, &[("[Content_Types].xml", valid_ct), ("[content_types].xml", unreadable_ct)]);
+
+    assert_all_permutations_invariant(&reports, "Major 6 collided manifest availability");
+    assert!(
+        reports[0].findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("[content_types].xml")),
+        "expected XML-MALFORMED on [content_types].xml: {:?}",
+        reports[0]
+    );
+    for rule in ["CT-UNDECLARED", "CT-MAIN-TYPE", "CT-DUP-MAIN", "CT-DUP-DEFAULT", "CT-DUP-OVERRIDE"] {
+        assert!(!reports[0].checks_run.contains(&rule), "{rule} must not be credited when manifest is case-collided: {:?}", reports[0].checks_run);
+    }
+    assert!(
+        !reports[0].coverage_notes.iter().any(|n| n.contains("has no relationships part; typed targets were not checked")),
+        "missing-relationships note must not depend on manifest readability: {:?}",
+        reports[0].coverage_notes
+    );
+}
+
+/// Major 7a: the 200k pooled story-facts budget must be consumed in canonical order for collided
+/// footnotes twins so neither `NOTE-DUP` nor the pooled-loss coverage note flips with archive order.
+#[test]
+fn major7a_pooled_facts_budget_is_order_independent() {
+    let mut base = Doc::minimal();
+    base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES)]));
+    base.set_doc_rels(&rel("rFn", "footnotes", "footnotes.xml"));
+
+    let mut body = String::with_capacity(2_600_000);
+    body.push_str(&format!(r#"<w:footnotes {NS}>"#));
+    for i in 0..100_000u32 {
+        use std::fmt::Write as _;
+        let _ = write!(body, r#"<w:footnote w:id="{i}"/>"#);
+    }
+    let mut lower = body.clone();
+    lower.push_str("</w:footnotes>");
+    let mut upper = body;
+    upper.push_str(r#"<w:footnote w:id="0"/></w:footnotes>"#);
+
+    let reports = validate_cd_permutations(&base, &[("word/footnotes.xml", lower.into_bytes()), ("word/Footnotes.xml", upper.into_bytes())]);
+
+    assert_all_permutations_invariant(&reports, "Major 7a pooled story facts budget");
+    assert!(
+        reports[0].findings.iter().any(|f| f.rule == "NOTE-DUP" && f.part.as_deref() == Some("word/Footnotes.xml")),
+        "ASCII-first word/Footnotes.xml must retain NOTE-DUP in both orders: {:?}",
+        reports[0].findings
+    );
+    assert!(
+        reports[0].coverage_notes.iter().any(|n| n.contains("pooled story facts exceeded") && n.contains("word/footnotes.xml")),
+        "pooled-loss note must name word/footnotes.xml in both orders: {:?}",
+        reports[0].coverage_notes
+    );
+}
+
+/// Major 7b: the 200k ownership-graph step budget must traverse collided `.rels` twins in
+/// canonical order so retained memberships and `REF-NOTE` do not flip with archive order.
+#[test]
+fn major7b_ownership_graph_budget_is_order_independent() {
+    let mut base = Doc::minimal();
+    base.set(
+        "[Content_Types].xml",
+        content_types_xml(
+            &[],
+            &[
+                ("/word/footnotes.xml", CT_FOOTNOTES),
+                ("/word/h.xml", CT_HEADER),
+                ("/word/z.xml", CT_HEADER),
+                ("/word/c0.xml", CT_HEADER),
+                ("/word/c1.xml", CT_HEADER),
+                ("/word/c2.xml", CT_HEADER),
+                ("/word/c3.xml", CT_HEADER),
+                ("/word/c4.xml", CT_HEADER),
+            ],
+        ),
+    );
+    base.set_doc_rels(&(rel("rFn", "footnotes", "footnotes.xml") + &rel("rH", "header", "h.xml")));
+    base.set("word/footnotes.xml", format!(r#"<w:footnotes {NS}><w:footnote w:id="8"><w:p/></w:footnote></w:footnotes>"#));
+    base.set("word/h.xml", format!(r#"<w:hdr {NS}><w:p/></w:hdr>"#));
+    base.set("word/z.xml", format!(r#"<w:hdr {NS}><w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:hdr>"#));
+    for k in 0..5usize {
+        base.set(&format!("word/c{k}.xml"), format!(r#"<w:hdr {NS}><w:p/></w:hdr>"#));
+        let next = (k + 1) % 5;
+        let mut rels = String::with_capacity(20_000 * 110);
+        for j in 0..20_000u32 {
+            use std::fmt::Write as _;
+            let _ = write!(
+                rels,
+                r#"<Relationship Id="r{j}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="c{next}.xml"/>"#
+            );
+        }
+        base.set(&format!("word/_rels/c{k}.xml.rels"), rels_xml(&rels));
+    }
+
+    let z_rels = rels_xml(&rel("rZ", "header", "z.xml"));
+    let cycle_rels = rels_xml(&rel("rC", "header", "c0.xml"));
+
+    // Orientation 1: lowercase `h.xml.rels` -> `z.xml`, uppercase `H.xml.rels` -> cycle.
+    // Canonical sort puts `H` then `h`, so LIFO pops `z.xml` first and reports REF-NOTE in both orders.
+    let reports = validate_cd_permutations(&base, &[("word/_rels/h.xml.rels", z_rels.clone()), ("word/_rels/H.xml.rels", cycle_rels.clone())]);
+    assert_all_permutations_invariant(&reports, "Major 7b ownership graph budget (z in lowercase)");
+    assert!(
+        reports[0].coverage_notes.iter().any(|n| n.contains("ownership graph memberships are incomplete")),
+        "expected graph budget exhaustion note: {:?}",
+        reports[0].coverage_notes
+    );
+    assert!(
+        reports[0].findings.iter().any(|f| f.rule == "REF-NOTE" && f.part.as_deref() == Some("word/z.xml")),
+        "expected deterministic REF-NOTE on word/z.xml in both orders: {:?}",
+        reports[0].findings
+    );
+
+    // Orientation 2: uppercase `H.xml.rels` -> `z.xml`, lowercase `h.xml.rels` -> cycle.
+    // Canonical sort puts `H` then `h`, so LIFO exhausts the budget on the cycle first in both orders.
+    let reports_swapped = validate_cd_permutations(&base, &[("word/_rels/H.xml.rels", z_rels), ("word/_rels/h.xml.rels", cycle_rels)]);
+    assert_all_permutations_invariant(&reports_swapped, "Major 7b ownership graph budget (z in uppercase)");
+    assert!(
+        !reports_swapped[0].findings.iter().any(|f| f.rule == "REF-NOTE"),
+        "expected deterministic exhaustion before word/z.xml in both orders: {:?}",
+        reports_swapped[0].findings
+    );
+}
+
+/// Major 7c: the 5,000 per-rule finding cap must drop the exact same overflow `REL-DANGLING`
+/// findings across archive orders when colliding orphan `.rels` twins exceed the cap together.
+#[test]
+fn major7c_finding_cap_is_order_independent() {
+    let base = Doc::minimal();
+    let mut children = String::with_capacity(2_501 * 120);
+    for i in 0..=2_500u32 {
+        use std::fmt::Write as _;
+        let _ = write!(
+            children,
+            r#"<Relationship Id="r{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="missing_{i}.png"/>"#
+        );
+    }
+    let rels = rels_xml(&children);
+    let reports = validate_cd_permutations(&base, &[("word/_rels/a.xml.rels", rels.clone()), ("word/_rels/A.xml.rels", rels)]);
+
+    assert_all_permutations_invariant(&reports, "Major 7c REL-DANGLING finding cap");
+    let dangling: Vec<_> = reports[0].findings.iter().filter(|f| f.rule == "REL-DANGLING").collect();
+    assert_eq!(dangling.len(), 5_000, "expected capped 5,000 REL-DANGLING findings");
+    assert_eq!(dangling.iter().filter(|f| f.part.as_deref() == Some("word/_rels/A.xml.rels")).count(), 2_501);
+    assert_eq!(dangling.iter().filter(|f| f.part.as_deref() == Some("word/_rels/a.xml.rels")).count(), 2_499);
+}
+
+/// Minor 1: an unreadable named case-colliding record (e.g., unsupported compression method) must
+/// report a stable part name without an archive-index `entry N` prefix.
+#[test]
+fn minor1_unreadable_collided_entry_note_has_no_archive_index() {
+    let mut base = Doc::minimal();
+    base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES)]));
+    base.set_doc_rels(&rel("rFn", "footnotes", "footnotes.xml"));
+    let body = format!(r#"<w:footnotes {NS}/>"#).into_bytes();
+
+    let f_bytes = claim_entry_method(
+        &build_with_pair(&base, ("word/footnotes.xml", body.clone()), ("word/Footnotes.xml", body.clone()), false),
+        "word/Footnotes.xml",
+        12,
+    );
+    let r_bytes = claim_entry_method(
+        &build_with_pair(&base, ("word/footnotes.xml", body.clone()), ("word/Footnotes.xml", body), true),
+        "word/Footnotes.xml",
+        12,
+    );
+    let f = validate_bytes(&f_bytes);
+    let r = validate_bytes(&r_bytes);
+
+    assert_order_invariant(&f, &r, "Minor 1 unreadable collided entry note");
+    assert!(
+        f.coverage_notes.iter().any(|n| n == "part word/Footnotes.xml could not be read from the archive and was not checked"),
+        "expected stable part-named unreadable note: {:?}",
+        f.coverage_notes
+    );
+    assert!(
+        !f.coverage_notes.iter().any(|n| n.contains("entry ") && n.contains("word/Footnotes.xml")),
+        "unreadable note for collided part must not include archive index: {:?}",
+        f.coverage_notes
+    );
+}
+
+/// Minor 2: verify `checks_run` separately for sole-obligation skips (`REF-NOTE`, `REF-STYLE`,
+/// `NUM-DANGLING`) vs partial coverage (colliding footnotes alongside active non-colliding
+/// endnotes).
+#[test]
+fn minor2_checks_run_sole_obligation_vs_partial_coverage() {
+    // 1. Sole ambiguous styles source: `REF-STYLE` records execution in `checks_run` (matching
+    // base), emits no `REF-STYLE` findings, and records an ambiguity coverage note.
+    {
+        let mut base = Doc::minimal();
+        base.set_document(r#"<w:p><w:pPr><w:pStyle w:val="CustomStyle"/></w:pPr></w:p>"#);
+        base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/styles.xml", CT_STYLES)]));
+        base.set_doc_rels(&rel("rSty", "styles", "styles.xml"));
+        let empty = format!(r#"<w:styles {NS}/>"#).into_bytes();
+        let reports = validate_cd_permutations(&base, &[("word/styles.xml", empty.clone()), ("word/Styles.xml", empty)]);
+        assert_all_permutations_invariant(&reports, "Minor 2 sole ambiguous styles");
+        assert!(reports[0].checks_run.contains(&"REF-STYLE"));
+        assert!(!reports[0].findings.iter().any(|f| f.rule == "REF-STYLE"));
+        assert!(reports[0].coverage_notes.iter().any(|n| n.contains("ambiguous styles selection")));
+    }
+
+    // 2. Sole ambiguous numbering source: `NUM-DANGLING` records execution in `checks_run`
+    // (matching base), emits no `NUM-DANGLING` findings, and records an ambiguity coverage note.
+    {
+        let mut base = Doc::minimal();
+        base.set_document(r#"<w:p><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:p>"#);
+        base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/numbering.xml", CT_NUMBERING)]));
+        base.set_doc_rels(&rel("rNum", "numbering", "numbering.xml"));
+        let empty = format!(r#"<w:numbering {NS}/>"#).into_bytes();
+        let reports = validate_cd_permutations(&base, &[("word/numbering.xml", empty.clone()), ("word/Numbering.xml", empty)]);
+        assert_all_permutations_invariant(&reports, "Minor 2 sole ambiguous numbering");
+        assert!(reports[0].checks_run.contains(&"NUM-DANGLING"));
+        assert!(!reports[0].findings.iter().any(|f| f.rule == "NUM-DANGLING"));
+        assert!(reports[0].coverage_notes.iter().any(|n| n.contains("ambiguous numbering selection")));
+    }
+
+    // 3. Partial coverage for `REF-NOTE`: colliding footnotes alongside an active non-colliding
+    // endnotes source still credits `REF-NOTE` in `checks_run` (independent active scope
+    // completed) while withholding footnote absence findings in both orders.
+    {
+        let mut base = Doc::minimal();
+        base.set_document(r#"<w:p><w:r><w:footnoteReference w:id="1"/><w:endnoteReference w:id="2"/></w:r></w:p>"#);
+        base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/footnotes.xml", CT_FOOTNOTES), ("/word/endnotes.xml", CT_ENDNOTES)]));
+        base.set("word/endnotes.xml", format!(r#"<w:endnotes {NS}><w:endnote w:id="2"><w:p/></w:endnote></w:endnotes>"#));
+        base.set_doc_rels(&(rel("rFn", "footnotes", "footnotes.xml") + &rel("rEn", "endnotes", "endnotes.xml")));
+        let pop = format!(r#"<w:footnotes {NS}><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#).into_bytes();
+        let empty = format!(r#"<w:footnotes {NS}/>"#).into_bytes();
+        let reports = validate_cd_permutations(&base, &[("word/footnotes.xml", pop), ("word/Footnotes.xml", empty)]);
+        assert_all_permutations_invariant(&reports, "Minor 2 partial coverage REF-NOTE");
+        assert!(reports[0].checks_run.contains(&"REF-NOTE"), "active non-colliding endnotes must keep REF-NOTE in checks_run");
+        assert!(!reports[0].findings.iter().any(|f| f.rule == "REF-NOTE"), "colliding footnotes must not emit REF-NOTE: {:?}", reports[0]);
     }
 }
