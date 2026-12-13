@@ -5923,3 +5923,92 @@ fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
     assert!(runs.iter().any(|(t, ins, del)| t.contains("会议改到周") && ins.is_none() && del.is_none()));
     assert!(runs.iter().any(|(t, ins, del)| t.contains("下午。") && ins.is_none() && del.is_none()));
 }
+
+/// Single-pass run formatting on matched table cells must handle misaligned run boundaries
+/// (including multibyte UTF-8 text and partial unchanged overlaps) and many alternating runs in
+/// both directions, reporting one change and round-tripping both Accept All and Reject All to
+/// the exact revised and original bodies.
+#[test]
+fn compare_matched_table_cell_misaligned_and_alternating_runs_both_directions() {
+    use wordcraft_doc::Run;
+    use wordcraft_doc::table::{Cell, Row, Table};
+
+    let cell_doc = |p: Paragraph| -> Document {
+        let table = Table {
+            grid: vec![100.0],
+            rows: vec![Row { cells: vec![Cell { blocks: vec![para_block(p)], ..Default::default() }], ..Default::default() }],
+            ..Default::default()
+        };
+        let mut d = Document::new();
+        d.body = vec![Arc::new(Block::Table(table)), para_block(Paragraph::new())];
+        d
+    };
+
+    // 1. Misaligned run boundaries on multibyte text (2-char runs in A vs 3-char runs in B),
+    // with some overlapping slices identical and others differing.
+    let chars: Vec<char> = "éàü中文字αβγδXY".chars().collect();
+    let text: String = chars.iter().collect();
+    let mut pa = Paragraph::new();
+    pa.text = text.clone();
+    for (idx, chunk) in chars.chunks(2).enumerate() {
+        let len: usize = chunk.iter().map(|c| c.len_utf8()).sum();
+        pa.runs.push(Run { len, props: CharProps { bold: Some(idx % 2 == 0), italic: Some(idx % 3 == 0), ..Default::default() } });
+    }
+    let mut pb = Paragraph::new();
+    pb.text = text;
+    for (idx, chunk) in chars.chunks(3).enumerate() {
+        let len: usize = chunk.iter().map(|c| c.len_utf8()).sum();
+        pb.runs
+            .push(Run { len, props: CharProps { bold: Some(idx % 2 == 0), italic: Some(idx == 0), strike: Some(idx == 2), ..Default::default() } });
+    }
+    let doc_a = cell_doc(pa);
+    let doc_b = cell_doc(pb);
+
+    for (label, orig, rev) in [("misaligned_ab", &doc_a, &doc_b), ("misaligned_ba", &doc_b, &doc_a)] {
+        let (s, res) = compare_saved_json(label, orig.clone(), rev, json!({}));
+        assert_eq!(res["changes"].as_u64(), Some(1), "{label}: expected one change");
+
+        let mut accept = Session::new(s.doc.clone());
+        accept.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(accept.doc.body, rev.body, "{label}: Accept All must match revised body");
+
+        let mut reject = Session::new(s.doc.clone());
+        reject.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(reject.doc.body, orig.body, "{label}: Reject All must match original body");
+    }
+
+    // 2. Many alternating-bold 1-char runs with italic flipped across the whole cell.
+    let alternating = |n: usize, italic: bool| -> Document {
+        let mut p = Paragraph::new();
+        p.text = "x".repeat(n);
+        p.runs = (0..n).map(|i| Run { len: 1, props: CharProps { bold: Some(i % 2 == 0), italic: Some(italic), ..Default::default() } }).collect();
+        cell_doc(p)
+    };
+    let n = 250;
+    let alt_a = alternating(n, false);
+    let alt_b = alternating(n, true);
+
+    let (_, same_res) = compare_saved_json("alt_aa", alt_a.clone(), &alt_a, json!({}));
+    assert_eq!(same_res["changes"].as_u64(), Some(0));
+
+    for (label, orig, rev, orig_italic) in [("alt_ab", &alt_a, &alt_b, false), ("alt_ba", &alt_b, &alt_a, true)] {
+        let (s, res) = compare_saved_json(label, orig.clone(), rev, json!({}));
+        assert_eq!(res["changes"].as_u64(), Some(1), "{label}: expected one change");
+
+        let cell_para = s.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks[0].as_para().unwrap();
+        assert_eq!(cell_para.runs.len(), n);
+        for (i, run) in cell_para.runs.iter().enumerate() {
+            let old = &run.props.fmt_change.as_ref().expect("every run should record its original props").old;
+            assert_eq!(old.bold, Some(i % 2 == 0));
+            assert_eq!(old.italic, Some(orig_italic));
+        }
+
+        let mut accept = Session::new(s.doc.clone());
+        accept.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(accept.doc.body, rev.body, "{label}: Accept All must match revised body");
+
+        let mut reject = Session::new(s.doc.clone());
+        reject.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(reject.doc.body, orig.body, "{label}: Reject All must match original body");
+    }
+}

@@ -18,7 +18,7 @@ use wordcraft_doc::props::{CellProps, CharProps, NumRef, ParaProps, PropChange, 
 use wordcraft_doc::section::SectionProps;
 use wordcraft_doc::styles::{Style, StyleSheet};
 use wordcraft_doc::table::{Cell, Row, Table};
-use wordcraft_doc::{Block, Blocks, Document, Paragraph, Path, Revision, RevisionKind, StoryRef};
+use wordcraft_doc::{Block, Blocks, Document, Paragraph, Path, Revision, RevisionKind, Run, StoryRef};
 
 use crate::Session;
 
@@ -167,8 +167,8 @@ impl Recorder<'_> {
         if runs.is_empty() && mark.is_none() && props.is_none() && section.is_none() {
             return;
         }
-        for (from, to, want) in runs {
-            let _ = a.format(from, to, &|c| c.fmt_change = want.clone());
+        if !runs.is_empty() {
+            apply_run_fmt_changes(a, runs);
         }
         if let Some(Replacement(m)) = mark {
             a.mark.fmt_change = m;
@@ -263,6 +263,65 @@ impl Recorder<'_> {
             }
         }
     }
+}
+
+/// Apply sorted, non-overlapping `(from, to, want)` `fmt_change` replacements to `a.runs` in a
+/// single forward pass, splitting runs at overlap boundaries. The caller normalizes and touches
+/// `a` once afterward.
+fn apply_run_fmt_changes(a: &mut Paragraph, replacements: Vec<(usize, usize, Slot<CharProps>)>) {
+    let text = a.text.as_str();
+    let text_len = text.len();
+    let mut out = Vec::with_capacity(a.runs.len() + replacements.len());
+    let mut rep = replacements
+        .into_iter()
+        .filter(|(from, to, _)| *from < *to && *to <= text_len && text.is_char_boundary(*from) && text.is_char_boundary(*to))
+        .peekable();
+    let mut start = 0usize;
+
+    'runs: for mut r in a.runs.drain(..) {
+        let rs = start;
+        let re = start.saturating_add(r.len);
+        start = re;
+        if r.len == 0 {
+            continue;
+        }
+        while rep.peek().is_some_and(|(_, to, _)| *to <= rs) {
+            rep.next();
+        }
+        if rep.peek().is_none_or(|(from, _, _)| *from >= re) {
+            out.push(r);
+            continue;
+        }
+        let mut pos = rs;
+        while let Some((from, to)) = rep.peek().map(|(f, t, _)| (*f, *t)) {
+            if from >= re {
+                break;
+            }
+            if to <= pos {
+                rep.next();
+                continue;
+            }
+            if from > pos {
+                out.push(Run { len: from - pos, props: r.props.clone() });
+                pos = from;
+            }
+            let seg_end = to.min(re);
+            let want = if to <= re { rep.next().and_then(|(_, _, w)| w) } else { rep.peek().and_then(|(_, _, w)| w.clone()) };
+            if seg_end == re {
+                r.props.fmt_change = want;
+                out.push(Run { len: seg_end - pos, props: r.props });
+                continue 'runs;
+            }
+            let mut props = r.props.clone();
+            props.fmt_change = want;
+            out.push(Run { len: seg_end - pos, props });
+            pos = seg_end;
+        }
+        if pos < re {
+            out.push(Run { len: re - pos, props: r.props });
+        }
+    }
+    a.runs = out;
 }
 
 /// The formatting-comparison strips: what isn't formatting in these properties. A row's grid
@@ -838,4 +897,102 @@ pub fn cell_diff(c: &CellProps) -> Vec<Value> {
             )
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_run_fmt_changes, compare_formatting, resolve_char};
+    use wordcraft_doc::props::{CharProps, PropChange};
+    use wordcraft_doc::{Paragraph, Run};
+
+    fn resolve_para_runs(p: &mut Paragraph, accept: bool) {
+        for r in &mut p.runs {
+            resolve_char(&mut r.props, accept);
+        }
+        p.normalize();
+    }
+
+    #[test]
+    fn apply_run_fmt_changes_splits_misaligned_and_multi_run_intervals() {
+        // Multibyte UTF-8 text: 3 runs of 2 chars each: "éà" (4B), "中文" (6B), "αβ" (4B).
+        let text = "éà中文αβ";
+        let mut p = Paragraph::new();
+        p.text = text.to_string();
+        let r0 = CharProps { bold: Some(true), ..Default::default() };
+        let r1 = CharProps { italic: Some(true), ..Default::default() };
+        let r2 = CharProps { strike: Some(true), fmt_change: PropChange::boxed(0, CharProps::default()), ..Default::default() };
+        p.runs = vec![
+            Run { len: "éà".len(), props: r0.clone() },
+            Run { len: "中文".len(), props: r1.clone() },
+            Run { len: "αβ".len(), props: r2.clone() },
+        ];
+
+        // Replace from mid-run-0 ("à", byte 2) across all of run-1 ("中文") into mid-run-2 ("α", byte 12),
+        // then clear fmt_change on the trailing "β" (bytes 12..14), plus an invalid mid-char interval ignored.
+        let want = PropChange::boxed(1, CharProps { small_caps: Some(true), ..Default::default() });
+        let b_mid0 = "é".len();
+        let b_mid2 = "éà中文α".len();
+        let b_end = text.len();
+        apply_run_fmt_changes(
+            &mut p,
+            vec![
+                (1, 3, PropChange::boxed(9, CharProps::default())), // mid-UTF-8 boundaries: skipped
+                (b_mid0, b_mid2, want.clone()),
+                (b_mid2, b_end, None),
+                (b_end, b_end + 4, PropChange::boxed(9, CharProps::default())), // out of bounds: skipped
+            ],
+        );
+        p.normalize();
+
+        let spans: Vec<(&str, Option<bool>, Option<bool>, Option<bool>, Option<u32>)> = p
+            .run_ranges()
+            .map(|(range, props)| (&p.text[range], props.bold, props.italic, props.strike, props.fmt_change.as_ref().map(|c| c.rev)))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![
+                ("é", Some(true), None, None, None),
+                ("à", Some(true), None, None, Some(1)),
+                ("中文", None, Some(true), None, Some(1)),
+                ("α", None, None, Some(true), Some(1)),
+                ("β", None, None, Some(true), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn compare_formatting_splits_single_revised_run_against_multiple_original_runs() {
+        // Original splits "abcdefghij" across 5 runs; revised has 1 uniform run.
+        let base = CharProps { bold: Some(false), italic: Some(false), ..Default::default() };
+        let bold = CharProps { bold: Some(true), italic: Some(false), ..Default::default() };
+        let italic = CharProps { bold: Some(false), italic: Some(true), ..Default::default() };
+
+        let mut orig = Paragraph::new();
+        orig.text = "abcdefghij".to_string();
+        orig.runs = vec![
+            Run { len: 2, props: base.clone() },
+            Run { len: 2, props: bold.clone() },
+            Run { len: 2, props: base.clone() },
+            Run { len: 2, props: italic.clone() },
+            Run { len: 2, props: base.clone() },
+        ];
+        orig.mark = base.clone();
+
+        let rev_orig = Paragraph::with_text("abcdefghij", base.clone());
+        let mut rev = rev_orig.clone();
+        let mut revisions = Vec::new();
+        compare_formatting(&orig, &mut rev, &mut revisions, "Comparer", "2026-01-01T00:00:00Z");
+
+        let ranges: Vec<(&str, Option<&CharProps>)> =
+            rev.run_ranges().map(|(r, c)| (&rev.text[r], c.fmt_change.as_ref().map(|ch| &ch.old))).collect();
+        assert_eq!(ranges, vec![("ab", None), ("cd", Some(&bold)), ("ef", None), ("gh", Some(&italic)), ("ij", None)]);
+
+        let mut accepted = rev.clone();
+        resolve_para_runs(&mut accepted, true);
+        assert_eq!(accepted, rev_orig);
+
+        let mut rejected = rev;
+        resolve_para_runs(&mut rejected, false);
+        assert_eq!(rejected, orig);
+    }
 }
