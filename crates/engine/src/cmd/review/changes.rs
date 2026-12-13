@@ -222,15 +222,25 @@ fn is_target(c: &Change, t: &ReviewTarget) -> bool {
 /// section of the paragraph at `path`, or the document's final section when `final_section`.
 /// Only the section's own `fmt_change` is resolved; a paragraph-mark change at the same
 /// position is a different change and stays. Returns whether it was still there.
-fn resolve_section_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, final_section: bool, accept: bool) -> Result<bool, CmdError> {
+fn resolve_section_scope(
+    s: &mut Session,
+    story: StoryRef,
+    path: &wordcraft_doc::Path,
+    final_section: bool,
+    rev: u32,
+    accept: bool,
+) -> Result<bool, CmdError> {
+    // The target names one revision: a section change from a different revision at the same
+    // place (an Undo restored another author's record there, say) is not the navigated
+    // change and must not be resolved in its name.
     if final_section {
-        if s.doc.last_section.fmt_change.is_none() {
+        if s.doc.last_section.fmt_change.as_ref().map(|ch| ch.rev) != Some(rev) {
             return Ok(false);
         }
         fmt_revisions::resolve_section(&mut s.doc.last_section, accept);
         return Ok(true);
     }
-    if s.doc.para(story, path).and_then(|p| p.section.as_deref()).and_then(|sec| sec.fmt_change.as_ref()).is_none() {
+    if s.doc.para(story, path).and_then(|p| p.section.as_deref()).and_then(|sec| sec.fmt_change.as_ref()).map(|ch| ch.rev) != Some(rev) {
         return Ok(false);
     }
     let para = s.doc.para_mut(story, path)?;
@@ -1103,8 +1113,8 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
             // A table's, row's or cell's change: that one, not the cell's others nor tracked text
             // that starts there too.
             None => match t.scope {
-                Some(Scope::Section) => resolve_section_scope(s, t.sel.anchor.story, &t.sel.anchor.path, false, accept)?,
-                Some(Scope::FinalSection) => resolve_section_scope(s, t.sel.anchor.story, &t.sel.anchor.path, true, accept)?,
+                Some(Scope::Section) => resolve_section_scope(s, t.sel.anchor.story, &t.sel.anchor.path, false, t.rev, accept)?,
+                Some(Scope::FinalSection) => resolve_section_scope(s, t.sel.anchor.story, &t.sel.anchor.path, true, t.rev, accept)?,
                 Some(scope) => resolve_scope(s, t.sel.anchor.story, &t.sel.anchor.path, scope, accept)?,
                 None => false,
             },
