@@ -2,7 +2,7 @@
 use super::lay;
 use crate::{Arc, Block, DocLayout, Document, Path, Placed, Rect, StoryRef};
 use wordcraft_doc::para::{Anchor, Float, InlineObject, LINE_BREAK, ShapeKind, Wrap, WrapText};
-use wordcraft_doc::props::{HeightRule, LineSpacing};
+use wordcraft_doc::props::{HeightRule, LineSpacing, TableFloat};
 use wordcraft_doc::wrap::WrapPolygon;
 use wordcraft_doc::{Paragraph, PartKind, Table, para_block};
 
@@ -241,4 +241,78 @@ fn inline_table_uses_each_columns_own_position_on_the_same_page() {
     let (page, x, y) = paragraph(&l, 2);
     assert_eq!(page, 0);
     assert!(x > column_boundary && y >= right.bottom() - EPS);
+}
+
+#[test]
+fn full_width_inline_table_keeps_rows_above_a_later_drawing() {
+    const ROW_HEIGHT: f32 = 20.0;
+    for repeat_header in [false, true] {
+        let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
+        let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { unreachable!() };
+        let InlineObject::Image { h, float, .. } = &mut p.objects[0] else { unreachable!() };
+        *h = 238.0;
+        float.y = 400.0;
+
+        let width = doc.last_section.text_width();
+        let table = table(&mut doc, width, 30);
+        table.rows[0].props.header = repeat_header;
+        for row in &mut table.rows {
+            row.props.height = Some(ROW_HEIGHT);
+            row.props.height_rule = HeightRule::Exact;
+        }
+        let l = lay(&doc);
+        assert_eq!(l.pages.len(), 2);
+        let first = cells(&l, 0);
+        let second = cells(&l, 1);
+        let picture = drawing(&l);
+        assert!(first.len() >= 15, "leading rows fit above the drawing: {first:?}");
+        assert_eq!(first[0].0, 0);
+        let last = first.last().unwrap().1;
+        assert!(last.bottom() <= picture.y + EPS && picture.y - last.bottom() < last.h + 1.0);
+        assert!(l.pages[0].body.bottom() - picture.bottom() < ROW_HEIGHT);
+        if repeat_header {
+            assert_eq!(second[0].0, 0, "the repeated header follows the column or page break");
+        }
+        let body = first.iter().chain(second.iter().skip(usize::from(repeat_header))).map(|(row, _)| *row);
+        assert!(body.eq(0..30), "each body row remains in order");
+        let (page, _, y) = paragraph(&l, 2);
+        assert_eq!(page, 1);
+        assert!(y >= second.last().unwrap().1.bottom() - EPS);
+    }
+}
+
+#[test]
+fn inline_table_fits_the_remainder_of_a_side_span_beside_a_footer_table() {
+    let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
+    let mut anchored = Table::new(1, 1, 75.0);
+    anchored.props.style = None;
+    anchored.props.width = Some(75.0);
+    anchored.props.fixed = true;
+    anchored.props.float = Some(TableFloat { x: 260.0, y: 36.0, h_rel: Anchor::Page, v_rel: Anchor::Page, ..Default::default() });
+    anchored.rows[0].props.height = Some(120.0);
+    anchored.rows[0].props.height_rule = HeightRule::Exact;
+    anchored.rows[0].cells[0].blocks = vec![para_block(text("Footer table"))];
+    let footer = doc.add_part(PartKind::Footer, vec![para_block(text("Footer")), Arc::new(Block::Table(anchored))]);
+    doc.last_section.footers.default = Some(footer);
+    table(&mut doc, 150.0, 1);
+
+    let l = lay(&doc);
+    assert_eq!(l.pages.len(), 1);
+    let page = &l.pages[0];
+    let obstacle = page
+        .footer
+        .iter()
+        .find_map(|item| match item {
+            Placed::Cell { story: StoryRef::Part(id), rect, .. } if *id == footer => Some(*rect),
+            _ => None,
+        })
+        .expect("page-anchored footer table crossing the body");
+    let pic_right = drawing(&l).right() + GAP;
+    let cell = cells(&l, 0)[0].1;
+    assert!(obstacle.x > pic_right && obstacle.x < pic_right + cell.w);
+    assert!(obstacle.y < cell.bottom() && obstacle.bottom() > cell.y);
+    assert!(cell.x >= obstacle.right() - EPS && cell.right() <= page.body.right() + EPS);
+    let (page, _, y) = paragraph(&l, 2);
+    assert_eq!(page, 0);
+    assert!(y >= cell.bottom() - EPS);
 }

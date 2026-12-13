@@ -1385,7 +1385,8 @@ fn row_spans(
 
 /// Spans clear for the whole height of a block. The block supplies its own required width.
 pub(crate) fn block_spans(exclusions: &[Exclusion], height: f32, bounds: (f32, f32)) -> Result<VecDeque<(f32, f32)>, f32> {
-    wrap_spans(exclusions, (0.0, height, height), bounds, None)
+    // Unlike a text line, a table fragment can end where another table starts.
+    wrap_spans(exclusions, (0.0, height, height.next_down()), bounds, None)
 }
 
 fn wrap_spans(
