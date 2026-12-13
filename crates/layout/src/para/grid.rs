@@ -29,6 +29,17 @@ impl Grid {
     pub fn key(&self) -> (u32, u32, u32, bool) {
         (self.line.map_or(0, f32::to_bits), self.chars.map_or(0, f32::to_bits), self.font_size.to_bits(), self.snap_all)
     }
+    /// The advance of an East Asian character of `size` points on the character grid: its size
+    /// plus the grid's adjustment, the pitch less the default size (`w:charSpace` is space added
+    /// to each character, ECMA-376 §17.6.5). At the default size that is the pitch; larger and
+    /// smaller text keeps its own size, so 22 pt text on a 15.8 pt grid for 16 pt advances
+    /// 21.8 pt and 12 pt text 11.8 pt, as WPS lays them out. `None` without a character grid.
+    pub fn advance(&self, size: f32) -> Option<f32> {
+        let pitch = self.chars?;
+        let size = if size.is_finite() && size > 0.0 { size } else { self.font_size };
+        let adv = size + pitch - self.font_size;
+        Some(if adv.is_finite() { adv.clamp(0.0, 1e4) } else { pitch })
+    }
     /// `h` rounded up to whole line pitches (unchanged without a line grid).
     pub fn snap_height(&self, h: f32) -> f32 {
         match self.line {
@@ -47,9 +58,13 @@ pub fn is_east_asian(c: char) -> bool {
         | 0xFE30..=0xFE4F | 0xFF01..=0xFF60 | 0xFFE0..=0xFFE6 | 0x20000..=0x3FFFF)
 }
 
-/// Character grid: East Asian characters (all text with `snapToChars`) take whole cells of the
-/// pitch, the glyph centred in them. A character at the default size takes one cell, a larger one
-/// as many as its size needs; Latin text stays proportional unless everything snaps.
+/// Character grid (`linesAndChars`): East Asian characters (with those `w:hint="eastAsia"` puts
+/// in the East Asian font) advance by their size (scaled by
+/// `w:w`) plus the grid's adjustment ([`Grid::advance`]: one pitch at the default size) plus their
+/// character spacing, the glyph centred in its advance; Latin text stays proportional. When
+/// everything snaps (`snapToChars`) all text takes whole cells: an East Asian character as many
+/// as its size fills (WPS: on a 15.8 pt pitch 8–14 pt take one cell, 16–30 pt two, 36 pt three;
+/// on an 18 pt pitch 36 pt takes two), other text as many as its advance fills.
 pub(super) fn snap_chars(b: &mut Builder, text: &str, grid: &Grid) {
     let Some(pitch) = grid.chars else { return };
     let base = grid.font_size.max(1.0);
@@ -58,13 +73,25 @@ pub(super) fn snap_chars(b: &mut Builder, text: &str, grid: &Grid) {
             continue;
         }
         let Some(ch) = text.get(c.start..).and_then(|t| t.chars().next()) else { continue };
-        let east_asian = is_east_asian(ch);
+        let st = b.styles.get(c.style as usize);
+        // Characters `w:hint="eastAsia"` sets in the East Asian font count as East Asian text (WPS:
+        // hinted “ ” — … · advance 15.8 pt on a 15.8 pt grid for 16 pt, as ideographs do, and take
+        // their cells under `snapToChars`).
+        let east_asian = is_east_asian(ch) || (st.is_some_and(|st| st.rc.hint_ea) && hint_ambiguous(ch));
         if !(east_asian || (grid.snap_all && c.kind == ClKind::Text)) {
             continue;
         }
-        let size = b.styles.get(c.style as usize).map_or(base, |st| st.size);
-        let cells = if east_asian { (size / base).round() } else { (c.adv / pitch - 0.01).ceil() }.clamp(1.0, 64.0);
-        let adv = cells * pitch;
+        let adv = if grid.snap_all {
+            let fill = if east_asian { st.map_or(base, |st| st.size) } else { c.adv };
+            let cells = (fill / pitch - 0.01).ceil();
+            cells.clamp(1.0, 64.0) * pitch
+        } else {
+            // Character scaling (`w:w`) scales the size the grid adds its adjustment to, and
+            // character spacing (`w:spacing`) comes on top (WPS: 16 pt at 50% advances 7.8 pt on a
+            // 15.79 pt grid, 16 pt with 2 pt spacing 17.78 pt).
+            let (size, spacing) = st.map_or((base, 0.0), |st| (st.size * st.rc.scale / 100.0, st.rc.spacing));
+            grid.advance(size).map_or(pitch, |a| (a + spacing).max(0.0))
+        };
         let shift = (adv - c.adv) / 2.0;
         for g in b.glyphs.get_mut(c.g0 as usize..c.g1 as usize).into_iter().flatten() {
             g.dx += shift;
@@ -193,4 +220,18 @@ impl Exclusion {
 /// fullwidth forms, and Hangul.
 pub(super) fn east_asian(c: char) -> bool {
     crate::kinsoku::is_east_asian(c) || matches!(u32::from(c), 0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF)
+}
+
+/// Characters Word sets in the East Asian font under `w:hint="eastAsia"` whatever the run's
+/// language (ECMA-376 §17.3.2.26, block table in [MS-OI29500] §2.1.88): some Latin-1 signs,
+/// spacing modifiers and combining marks, Greek, Cyrillic, U+2000–27BF (general punctuation
+/// through dingbats: curly quotes, dashes, arrows, box drawing, circled numbers, shapes), CJK
+/// radicals, the private use area and the Latin ligatures. The rows that also depend on a Chinese
+/// run language (accented Latin letters for pinyin) are not applied.
+pub(super) fn hint_ambiguous(c: char) -> bool {
+    matches!(u32::from(c),
+        0x00A1 | 0x00A4 | 0x00A7..=0x00A8 | 0x00AA | 0x00AD | 0x00AF | 0x00B0..=0x00B4
+        | 0x00B6..=0x00BA | 0x00BC..=0x00BF | 0x00D7 | 0x00F7
+        | 0x02B0..=0x03CF | 0x0400..=0x04FF | 0x2000..=0x27BF | 0x2E80..=0x2EFF
+        | 0xE000..=0xF8FF | 0xFB00..=0xFB1C)
 }
