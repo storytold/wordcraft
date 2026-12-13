@@ -1785,16 +1785,38 @@ fn standalone_trailing(bytes: &[u8], footer: usize, limits: crate::Limits, walks
         rules: "-";
         collections: "-";
         scope: "one whole-slice load of the trailing archive, charged to the scan's shared load allowance";
-        loss: "a trailing comment holding an EOCD signature start other than a lone record declaring the footer's own directory, a directory larger than the entry budget, or an exhausted load allowance";
+        loss: "a trailing comment holding an EOCD signature start other than a lone record declaring the footer's own directory, a candidate starting inside such a comment, a directory larger than the entry budget, or an exhausted load allowance";
         fallback: "withhold certification; the caller reports the candidate boundary unresolved";
         package_loss: "independent";
     }
 
     let comment = u16_at(bytes, footer + 20).unwrap_or(0);
-    if eocd_start_in(bytes, footer + 22, bytes.len()) && !duplicate_pointer_comment(bytes, footer, comment) {
+    if (eocd_start_in(bytes, footer + 22, bytes.len()) && !duplicate_pointer_comment(bytes, footer, comment))
+        || in_enclosing_eocd_comment(bytes, footer)
+    {
         return None;
     }
     walks.load_trailing(bytes, footer, limits)
+}
+
+/// Whether `footer` starts inside an earlier EOCD record's in-bounds comment span
+/// `[g + 22, g + 22 + comment_g)` that holds an EOCD signature start and is not a
+/// duplicate-pointer comment. Only offsets within `[footer.saturating_sub(22 + 0xFFFF), footer)`
+/// can reach `footer` with a 16-bit comment length, so the scan is bounded.
+fn in_enclosing_eocd_comment(bytes: &[u8], footer: usize) -> bool {
+    let Some(hi) = footer.checked_sub(22) else {
+        return false;
+    };
+    let lo = footer.saturating_sub(22 + usize::from(u16::MAX));
+    (lo..=hi).any(|g| {
+        u32_at(bytes, g) == Some(0x0605_4B50)
+            && u16_at(bytes, g + 20).is_some_and(|comment| {
+                let start = g + 22;
+                start.checked_add(usize::from(comment)).is_some_and(|end| {
+                    end > footer && end <= bytes.len() && eocd_start_in(bytes, start, end) && !duplicate_pointer_comment(bytes, g, comment)
+                })
+            })
+    })
 }
 
 /// Whether `[start, end)` holds the start of a 22-byte EOCD record: its

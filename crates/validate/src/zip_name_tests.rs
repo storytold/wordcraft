@@ -245,6 +245,44 @@ mod trailing_budget {
         assert_eq!(standalone_trailing(&second, footer, limits, &mut walks), None);
     }
 
+    /// A footer copy preceded or followed by padding bytes in the outer footer's comment is not a
+    /// duplicate pointer: neither the inner copy nor the outer footer may certify a trailing slice,
+    /// and an end-to-end concatenated pair must stay unresolved rather than firing PKG-CONCATENATED.
+    #[test]
+    fn padded_duplicate_footer_in_trailing_comment_withholds_certification() {
+        let ordinary = Doc::minimal().build();
+        let limits = Limits::default();
+        let outer = ordinary.len() - 22;
+        let copy = ordinary[outer..].to_vec();
+
+        // Unpadded control: both the inner copy and end-to-end split certify through the exemption.
+        let unpadded = with_comment(ordinary.clone(), &copy);
+        let mut walks = FooterWalks::new(limits.entries);
+        assert_eq!(standalone_trailing(&unpadded, ordinary.len(), limits, &mut walks), Some(true));
+        let control = validate_bytes_limited(&[ordinary.as_slice(), unpadded.as_slice()].concat(), limits);
+        assert!(concatenated(&control), "{control:?}");
+        assert_eq!(control.verdict, Verdict::Fail, "{control:?}");
+
+        // Pad-before(1), pad-before(2), and pad-after(1): direct standalone_trailing on both the
+        // inner copy and outer footer must withhold certification.
+        for (label, before, after) in [("pad-before(1)", 1usize, 0usize), ("pad-before(2)", 2, 0), ("pad-after(1)", 0, 1)] {
+            let comment = [vec![b'x'; before], copy.clone(), vec![b'y'; after]].concat();
+            let second = with_comment(ordinary.clone(), &comment);
+            let inner = ordinary.len() + before;
+            let mut walks = FooterWalks::new(limits.entries);
+            assert_eq!(standalone_trailing(&second, inner, limits, &mut walks), None, "{label} inner");
+            let mut walks = FooterWalks::new(limits.entries);
+            assert_eq!(standalone_trailing(&second, outer, limits, &mut walks), None, "{label} outer");
+
+            // End-to-end concatenated pair: Incomplete + boundary note + no findings.
+            let report = validate_bytes_limited(&[ordinary.as_slice(), second.as_slice()].concat(), limits);
+            assert!(!concatenated(&report), "{label}: {report:?}");
+            assert!(report.findings.is_empty(), "{label}: {report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.contains(NOTE)), "{label}: {report:?}");
+            assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+        }
+    }
+
     /// A chain of full-count footer copies in the trailing archive's comment: a copy whose
     /// own declared comment holds an EOCD signature start is withheld before any load, so
     /// most copies never reach one, and the candidates that do load cannot certify (the
