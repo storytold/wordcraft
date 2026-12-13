@@ -105,8 +105,9 @@ pub struct ContractSession {
     next_token: RefCell<u64>,
     clock_ms: RefCell<u64>,
     texts: TextStore,
-    /// Journal entries [`ContractSession::sync_texts`] could not decode.
-    text_errors: RefCell<Vec<(u64, String)>>,
+    /// Journal entries [`ContractSession::sync_texts`] could not decode, once per version: a
+    /// reconnect replays the whole journal, and the same entry must not be reported again.
+    text_errors: RefCell<BTreeMap<u64, String>>,
 }
 
 impl ContractSession {
@@ -126,7 +127,7 @@ impl ContractSession {
             next_token: RefCell::new(0),
             clock_ms: RefCell::new(0),
             texts,
-            text_errors: RefCell::new(Vec::new()),
+            text_errors: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -207,7 +208,9 @@ impl ContractSession {
         let deliveries = self.with_session(|inner| inner.sync_crdt()).map_err(map_refusal)?;
         for delivery in &deliveries {
             if let Err(error) = self.texts.ingest(&delivery.update) {
-                self.text_errors.borrow_mut().push((delivery.version, error.to_string()));
+                // The relay's journal position identifies the entry: a reconnect replays it with
+                // the same version, so recording by version reports each skipped entry once.
+                self.text_errors.borrow_mut().entry(delivery.version).or_insert_with(|| error.to_string());
             }
         }
         Ok(deliveries)
@@ -215,9 +218,9 @@ impl ContractSession {
 
     /// The journal entries [`ContractSession::sync_texts`] could not decode, oldest first: the
     /// version and why. They are skipped rather than retried, and no later entry is withheld
-    /// because of them.
+    /// because of them. A reconnect replays the whole journal, but each entry is reported once.
     pub fn text_errors(&self) -> Vec<(u64, String)> {
-        self.text_errors.borrow().clone()
+        self.text_errors.borrow().iter().map(|(version, error)| (*version, error.clone())).collect()
     }
 
     fn queue(&self, edit: Edit, scope: &LiveScope) -> Body {
@@ -568,5 +571,27 @@ mod tests {
         assert_eq!(errors.len(), 1, "the skipped entry is reported");
         assert_eq!(errors[0].0, 1, "and named by its version");
         assert!(bob.text_errors().len() == 1, "a second read does not duplicate the report");
+    }
+
+    #[test]
+    fn a_replayed_incompatible_entry_is_reported_once_across_reconnects() {
+        let base = document("hello");
+        let relay = MockRelay::new(base.clone());
+        let attach = |peer: &str| {
+            let client = relay.connect(peer);
+            ContractSession::new(DocSession::attach(peer, Role::Editor, base.clone(), Box::new(client)).expect("the replica joins"), "doc")
+        };
+        let ann = attach("ann");
+        let bob = attach("bob");
+        ann.with_session(|session| session.submit_crdt(vec![7, 0, 0, 0])).expect("the incompatible entry is sequenced");
+        let text = TextId::new("body:0");
+        bob.create_text(&text);
+        bob.sync_texts().expect("the journal is taken");
+        assert_eq!(bob.text_errors().len(), 1, "the skipped entry is reported");
+
+        bob.with_session(|session| session.reconnect(Box::new(relay.connect("bob"))).expect("the replica rejoins"));
+        let replay = bob.sync_texts().expect("the reconnect replays the whole journal");
+        assert!(!replay.is_empty(), "the reconnect did replay the entry");
+        assert_eq!(bob.text_errors().len(), 1, "the same journal entry is not reported a second time");
     }
 }

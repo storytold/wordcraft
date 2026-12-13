@@ -76,6 +76,9 @@ impl DocSession {
     pub fn attach(peer: &str, role: Role, doc: Document, mut transport: Box<dyn Session>) -> Result<DocSession, Refusal> {
         let join = transport.join(role, None)?;
         let ids = IdMap::bind(&doc, join.replica);
+        // The base file's comment and part ids are in circulation even before the journal replays:
+        // a late joiner that replays only a removal must not hand out an id the base already used.
+        let (comment_seq, part_seq) = seed_counters(&doc);
         let base = doc.clone();
         let mut session = DocSession {
             doc,
@@ -87,8 +90,8 @@ impl DocSession {
             cabinet_etag: None,
             crdt_version: join.crdt_version,
             crdt_pending: join.crdt_replay,
-            comment_seq: 0,
-            part_seq: 0,
+            comment_seq,
+            part_seq,
             transport,
         };
         session.apply(&join.replay)?;
@@ -643,6 +646,16 @@ impl std::fmt::Debug for DocSession {
             .field("blocks", &self.doc.body.len())
             .finish()
     }
+}
+
+/// The next comment and part ids above the ones the base document already holds.
+///
+/// The journals of a late joiner may only remove a base comment, never insert it, so the counters
+/// must start above the base file's ids rather than at zero.
+fn seed_counters(doc: &Document) -> (u32, u32) {
+    let comment = doc.comments.keys().next_back().copied().map_or(0, |id| id.saturating_add(1));
+    let part = doc.parts.keys().next_back().copied().map_or(1, |id| id.saturating_add(1));
+    (comment, part)
 }
 
 #[cfg(test)]

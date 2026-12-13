@@ -194,6 +194,9 @@ impl Session for MockClient {
         if !room.role_of(&self.peer).may_edit() {
             return Err(Refusal::new(RefusalCode::ReadOnly, "a viewer reads and does not write"));
         }
+        if !room.is_current_handle(&self.peer, &self.session) {
+            return Err(Refusal::new(RefusalCode::Lease, "this handle's cabinet session no longer speaks for the peer"));
+        }
         if !room.holds_lease(&self.peer) {
             return Err(Refusal::new(RefusalCode::Lease, "another cabinet session holds this document"));
         }
@@ -216,6 +219,9 @@ impl Session for MockClient {
         if !room.role_of(&self.peer).may_edit() {
             return Err(Refusal::new(RefusalCode::ReadOnly, "a viewer reads and does not write"));
         }
+        if !room.is_current_handle(&self.peer, &self.session) {
+            return Err(Refusal::new(RefusalCode::Lease, "this handle's cabinet session no longer speaks for the peer"));
+        }
         if !room.holds_lease(&self.peer) {
             return Err(Refusal::new(RefusalCode::Lease, "another cabinet session holds this document"));
         }
@@ -235,6 +241,9 @@ impl Session for MockClient {
             return Err(Refusal::new(RefusalCode::Resync, "the peer has not joined a session"));
         }
         let mut room = lock(&self.room)?;
+        if !room.is_current_handle(&self.peer, &self.session) {
+            return Err(Refusal::new(RefusalCode::Lease, "this handle's cabinet session no longer speaks for the peer"));
+        }
         room.touch_lease(&self.peer);
         room.presence.insert(self.peer.clone(), at);
         Ok(())
@@ -257,6 +266,9 @@ impl Session for MockClient {
         if !role.may_commit() {
             let detail = if role.may_edit() { "an editor writes but does not commit" } else { "a viewer does not commit" };
             return Err(CommitRefusal::new(CommitRefusalCode::ReadOnly, detail));
+        }
+        if !room.is_current_handle(&self.peer, &self.session) {
+            return Err(CommitRefusal::new(CommitRefusalCode::Lease, "this handle's cabinet session no longer speaks for the peer"));
         }
         if !room.holds_lease(&self.peer) {
             return Err(CommitRefusal::new(CommitRefusalCode::Lease, "another cabinet session holds this document"));
@@ -367,6 +379,11 @@ struct Room {
     recovered: BTreeMap<String, Vec<Recovered>>,
     /// The cabinet session each peer's token names.
     sessions: BTreeMap<String, String>,
+    /// The last version that put each comment and part id into circulation or took it out, the
+    /// base document's at version 0. A peer whose base predates that version has not replayed the
+    /// id's history and must not mint it again.
+    comment_ids: BTreeMap<u32, u64>,
+    part_ids: BTreeMap<u32, u64>,
     /// The session that holds the document's lease, and when it was last seen (the room's clock).
     lease: Option<(String, u64)>,
     /// Seconds of silence after which another cabinet session may take the lease.
@@ -380,9 +397,15 @@ struct Room {
 
 impl Room {
     fn new(doc: Document, ids: IdMap) -> Room {
+        // The base file's ids are in circulation even before the first edit: a removed base comment
+        // must not be handed out again either.
+        let comment_ids = doc.comments.keys().map(|id| (*id, 0)).collect();
+        let part_ids = doc.parts.keys().map(|id| (*id, 0)).collect();
         Room {
             doc,
             ids,
+            comment_ids,
+            part_ids,
             head: 0,
             journal: Vec::new(),
             crdt_head: 0,
@@ -398,6 +421,14 @@ impl Room {
             clock: 0,
             cabinet_etag: None,
         }
+    }
+
+    /// Whether `session` is the handle the room currently names for `peer`.
+    ///
+    /// A replacement owner in another cabinet session rebinds the peer name on a successful join;
+    /// the previous handle keeps the same peer name but no longer speaks for it.
+    fn is_current_handle(&self, peer: &str, session: &str) -> bool {
+        self.sessions.get(peer).is_some_and(|current| current == session)
     }
 
     /// Whether the peer's cabinet session may write and commit right now.
@@ -474,6 +505,23 @@ impl Room {
         self.roles.iter().map(|(id, role)| Peer { id: id.clone(), role: *role, at: self.presence.get(id).cloned().flatten() }).collect()
     }
 
+    /// The comment and part ids a removal takes out of circulation, as `(comment, part)`, read from
+    /// the room's document before the edit lands. A thread takes its root and every reply.
+    fn removed_comment_ids(&self, edit: &Edit) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        let mut frontier = match edit {
+            Edit::RemoveComment { id, .. } => vec![*id],
+            Edit::RemoveCommentThread { id, .. } => vec![*id],
+            _ => return out,
+        };
+        while let Some(id) = frontier.pop() {
+            let Some(comment) = self.doc.comments.get(&id) else { continue };
+            out.push((id, comment.part));
+            frontier.extend(self.doc.comments.iter().filter(|(_, other)| other.parent == Some(id)).map(|(child, _)| *child));
+        }
+        out
+    }
+
     fn submit(&mut self, peer: &str, edit: Edit, base: u64) -> Result<Accepted, Refusal> {
         // A block that a structural edit removed is gone, not stale: the text the edit carried
         // comes back to its author through `Recovered`, and the block is never resurrected under
@@ -523,12 +571,32 @@ impl Room {
                 return Err(Refusal::new(RefusalCode::Stale, format!("{scope:?} changed after version {base}")));
             }
         }
+        // A comment or part id may not be minted over history the author has not replayed: a peer
+        // whose base predates the last use of an id (a creation it never saw, or a removal it has
+        // not taken) is refused, rather than minting another comment's identity. A restore built
+        // at or after the removal has seen it and is allowed (the per-user undo of a removal).
+        let minted_comment_ids = edit.minted_comment_ids();
+        for (comment, part) in &minted_comment_ids {
+            let behind_comment = self.comment_ids.get(comment).is_some_and(|used| *used > base);
+            let behind_part = self.part_ids.get(part).is_some_and(|used| *used > base);
+            if behind_comment || behind_part {
+                return Err(Refusal::new(
+                    RefusalCode::BadRequest,
+                    format!("the comment id {comment} or part {part} was used after version {base}; sync before minting a new one"),
+                ));
+            }
+        }
+        let removed_comment_ids = self.removed_comment_ids(&edit);
         match apply(&mut self.doc, &mut self.ids, &edit) {
             Ok(_) => {
                 self.head = self.head.saturating_add(1);
                 let version = self.head;
                 for scope in scopes {
                     self.locks.insert(scope, version);
+                }
+                for (comment, part) in minted_comment_ids.into_iter().chain(removed_comment_ids) {
+                    self.comment_ids.insert(comment, version);
+                    self.part_ids.insert(part, version);
                 }
                 self.journal.push(Delivery { version, author: peer.to_owned(), edit });
                 Ok(Accepted { version })
@@ -898,6 +966,23 @@ mod review_round_tests {
         assert_eq!(refused.code, RefusalCode::Lease);
         assert_eq!(relay.roles().get("alice"), Some(&Role::Editor), "the refused handle joined nothing");
         alice.submit(Edit::InsertText { block: one, at: 0, text: "A".into() }, 0).expect("the original handle still holds the lease and writes");
+    }
+
+    #[test]
+    fn a_takeover_rebinds_writes_to_the_new_handle() {
+        let base = document(&["one"]);
+        let ids = IdMap::bind(&base, 0);
+        let one = ids.id_at(0).expect("an id");
+        let relay = MockRelay::new(base);
+        let mut first = relay.connect_in("alice", "cabinet-a");
+        first.join(Role::Owner, None).expect("the first owner takes the lease");
+        // An owner of another cabinet session takes the document; the peer name now belongs to the
+        // replacement handle, and the original one must not keep writing through it.
+        let mut second = relay.connect_in("alice", "cabinet-b");
+        second.join(Role::Owner, None).expect("the replacement owner takes the lease");
+        let refused = first.submit(Edit::InsertText { block: one, at: 0, text: "A".into() }, 0).expect_err("the old handle was rebound");
+        assert_eq!(refused.code, RefusalCode::Lease);
+        second.submit(Edit::InsertText { block: one, at: 0, text: "B".into() }, 0).expect("the replacement writes");
     }
 
     #[test]

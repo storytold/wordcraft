@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use wordcraft_collab_adapter::contract::ContractSession;
 use wordcraft_collab_adapter::edit::{Edit, EditError, FormatPatch, apply};
-use wordcraft_collab_adapter::ids::{BlockId, IdMap, block_node_paths};
+use wordcraft_collab_adapter::ids::{BlockId, IdMap, block_node_paths, row_paths};
 use wordcraft_collab_adapter::relay::MockRelay;
 use wordcraft_collab_adapter::seam::{CommitRefusalCode, RefusalCode, Role, Session};
 use wordcraft_collab_adapter::session::{CommentDraft, DocSession};
@@ -431,6 +431,56 @@ fn a_removed_row_returns_with_its_content_through_its_inverse() {
     assert_eq!(table_of(&alice.doc).rows.len(), 2);
     assert_eq!(cell_text(&alice.doc, 1, 0), "C");
     assert_eq!(cell_text(&alice.doc, 1, 1), "D");
+    assert_eq!(alice.text(), bob.text());
+    assert_eq!(body_text(&relay.document().expect("the relay document")), body_text(&alice.doc));
+}
+
+/// Undoing a row removal that repaired a vertical merge restores the row and the flag, and does
+/// not overwrite text a peer acknowledged in the row that survived.
+#[test]
+fn restoring_a_repaired_row_keeps_a_peer_edit_in_the_surviving_cell() {
+    let mut base = Document::new();
+    base.body.clear();
+    let mut table = Table::new(3, 1, 200.0);
+    table.rows[0].cells[0] = Cell::with_text("A");
+    table.rows[1].cells[0] = Cell::with_text("B");
+    table.rows[2].cells[0] = Cell::with_text("C");
+    table.rows[0].cells[0].props.vmerge = wordcraft_doc::props::VMerge::Restart;
+    table.rows[1].cells[0].props.vmerge = wordcraft_doc::props::VMerge::Continue;
+    table.rows[2].cells[0].props.vmerge = wordcraft_doc::props::VMerge::Continue;
+    base.body.push(Arc::new(Block::Table(table.clone())));
+    let seed = IdMap::bind(&base, 0);
+    let table_id = seed.id_for(&[0]).expect("the table");
+    let removed = table.rows[0].clone();
+    let removed_ids: Vec<BlockId> = row_paths(&removed)
+        .into_iter()
+        .map(|relative| {
+            let mut path = vec![0u32, 0];
+            path.extend(relative);
+            seed.id_for(&path).expect("every node of the row has an id")
+        })
+        .collect();
+    let surviving = seed.id_for(&[0, 1, 0, 0]).expect("the surviving row's paragraph");
+
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Owner, &base);
+    let mut bob = attach(&relay, "bob", Role::Editor, &base);
+
+    alice.submit(Edit::RemoveRow { table: table_id, index: 0 }).expect("alice removes the first row");
+    bob.sync().expect("bob takes the removal");
+    bob.submit(Edit::InsertText { block: surviving, at: 1, text: "!".into() }).expect("bob types in the surviving cell");
+    alice.sync().expect("alice takes bob's acknowledged text");
+
+    // The inverse the removal produced: the row back, and only the repaired flag, not the table.
+    let restore =
+        Edit::RestoreRow { table: table_id, index: 0, row: removed, ids: removed_ids, merges: vec![(0, wordcraft_doc::props::VMerge::Continue)] };
+    alice.submit(restore).expect("the undo built after bob's edit lands");
+    bob.sync().expect("bob takes the undo");
+
+    let restored = bob.doc.table(StoryRef::Body, &Path(vec![0])).expect("the table");
+    assert_eq!(restored.rows[1].cells[0].blocks.iter().filter_map(|block| block.as_para()).map(Paragraph::plain_text).collect::<String>(), "B!");
+    assert_eq!(restored.rows[0].cells[0].props.vmerge, wordcraft_doc::props::VMerge::Restart);
+    assert_eq!(restored.rows[1].cells[0].props.vmerge, wordcraft_doc::props::VMerge::Continue);
     assert_eq!(alice.text(), bob.text());
     assert_eq!(body_text(&relay.document().expect("the relay document")), body_text(&alice.doc));
 }
@@ -1007,4 +1057,66 @@ fn a_comment_created_after_a_replay_does_not_take_a_removed_id() {
     assert!(second > first, "the replayed removed id was not handed out again: {first} then {second}");
     alice.sync().expect("alice takes bob's comment");
     assert_eq!(alice.doc.comments.len(), 1, "the room holds one comment, under a new id");
+}
+
+/// A peer whose next operation is a submission has not replayed the removal: its own document still
+/// has no comment, so it must not be able to mint the id the room already sequenced and removed.
+#[test]
+fn a_peer_that_has_not_replayed_a_removed_comment_cannot_reuse_its_id() {
+    let base = document(&["hello world", "second"]);
+    let seed = IdMap::bind(&base, 0);
+    let first = seed.id_at(0).expect("the first paragraph");
+    let second = seed.id_at(1).expect("the second paragraph");
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Owner, &base);
+    let mut bob = attach(&relay, "bob", Role::Owner, &base);
+    let draft = || CommentDraft { author: "alice", initials: "A", date: "2026-12-08T00:00:00Z" };
+
+    let id = alice.add_comment(first, 0, 5, "why?", draft()).expect("alice comments");
+    alice.remove_comment(id).expect("alice removes it");
+    // Bob is still at version 0: his replica holds no comment and would mint the same id.
+    let refused = bob.add_comment(second, 0, 3, "stale?", draft()).expect_err("the room keeps the removed id out of circulation");
+    assert_eq!(refused.code, RefusalCode::BadRequest, "the stale submission names an id the room already sequenced");
+    bob.sync().expect("bob catches up to the creation and the removal");
+    let fresh = bob.add_comment(second, 0, 3, "fresh?", draft()).expect("a fresh id lands");
+    assert!(fresh > id, "the removed comment's id was not handed out again: {id} then {fresh}");
+    alice.sync().expect("alice takes bob's comment");
+    assert_eq!(alice.doc.comments.len(), 1, "only bob's comment remains");
+}
+
+/// A late joiner replays only the removal of a comment the base file already held. Its counters must
+/// start above the base file's ids, or it would mint the removed comment's id and part again.
+#[test]
+fn a_late_joiner_does_not_mint_a_base_documents_removed_comment_id() {
+    let mut base = document(&["hello world"]);
+    let mut seed_ids = IdMap::bind(&base, 0);
+    let block = seed_ids.id_at(0).expect("the paragraph");
+    let comment = wordcraft_doc::Comment {
+        part: 1,
+        author: "seed".into(),
+        initials: "S".into(),
+        date: "2026-12-07T00:00:00Z".into(),
+        date_utc: Some("2026-12-07T00:00:00Z".into()),
+        ..wordcraft_doc::Comment::default()
+    };
+    let blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("base comment", CharProps::default()))];
+    let minted = seed_ids.allocate_many(1).expect("room for the comment paragraph");
+    let anchors = vec![
+        wordcraft_collab_adapter::edit::CommentAnchor { block, at: 0, end: false },
+        wordcraft_collab_adapter::edit::CommentAnchor { block, at: 5, end: true },
+    ];
+    apply(&mut base, &mut seed_ids, &Edit::InsertComment { id: 0, comment: Box::new(comment), blocks: Box::new(blocks), ids: minted, anchors })
+        .expect("the base file holds comment 0");
+    assert!(base.comments.contains_key(&0) && base.parts.contains_key(&1));
+
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Owner, &base);
+    alice.remove_comment(0).expect("alice removes the base comment");
+    // Carol's base file still holds comment 0; the journal she replays holds only its removal.
+    let mut carol = attach(&relay, "carol", Role::Owner, &base);
+    assert!(!carol.doc.comments.contains_key(&0), "the removal replayed");
+    let draft = || CommentDraft { author: "carol", initials: "C", date: "2026-12-08T00:01:00Z" };
+    let fresh = carol.add_comment(block, 0, 5, "new", draft()).expect("a comment above the base id lands");
+    assert!(fresh > 0, "the base document's removed comment id was not handed out again: {fresh}");
+    assert!(carol.doc.comments.get(&fresh).is_some_and(|comment| comment.part > 1), "the base comment's part id is not reused");
 }
