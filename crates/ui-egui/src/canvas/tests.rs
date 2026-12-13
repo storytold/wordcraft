@@ -4206,12 +4206,15 @@ fn format_painter_click_or_drag_delivered_in_one_frame_paints_the_target() {
             if drag { (page_to_screen(h.state_mut(), c0.page, c0.x - 8.0, c0.top + c0.height / 2.0).expect("on screen"), end) } else { (at, at) };
         h.event(Event::PointerMoved(from));
         h.app_frame();
-        // Press, (move,) release: all queued before the next frame runs.
-        h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
-        if drag {
-            h.event(Event::PointerMoved(to));
+        // Press, (move,) release: all delivered in a single raw-input frame.
+        {
+            let events = &mut h.input_mut().events;
+            events.push(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+            if drag {
+                events.push(Event::PointerMoved(to));
+            }
+            events.push(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
         }
-        h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
         for _ in 0..4 {
             h.app_frame();
         }
