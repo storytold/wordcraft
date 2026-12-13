@@ -681,3 +681,68 @@ fn cr8303_cr1_byte_skipped_settings_part_marks_compat_unreadable() {
         report_off.coverage_notes
     );
 }
+
+/// PR #8303 CR fix item 2: skipped `w:contentPart` candidate loss (pooled or per-part) must be
+/// tracked separately from general owner consumption incompleteness and applied only to `.rels`
+/// bodies where skipped `text/xml` candidates can qualify. A sibling `.rels` body targeting
+/// `image/png` must preserve its `CT-MISMATCH` finding in every XML/rels body order while the
+/// affected `text/xml` pairing remains withheld.
+#[test]
+fn cr8303_cr2_skipped_candidate_loss_preserves_png_ct_mismatch_in_both_orders() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let ct = common::content_types_xml(
+        &[("png", "image/png")],
+        &[("/word/header1.xml", common::CT_HEADER), ("/word/text0.xml", "text/xml"), ("/word/text1.xml", "text/xml")],
+    );
+    let skipped = |ids: &[&str]| -> String {
+        let refs: String = ids.iter().map(|id| format!(r#"<w:contentPart r:id="{id}"/>"#)).collect();
+        format!(
+            r#"<mc:AlternateContent><mc:Choice Requires="w99"><w:p><w:r>{refs}</w:r></w:p></mc:Choice><mc:Fallback><w:p/></mc:Fallback></mc:AlternateContent>"#
+        )
+    };
+    let header_xml = format!(r#"<?xml version="1.0"?><w:hdr {NS}>{}</w:hdr>"#, skipped(&["rS0", "rS1"])).into_bytes();
+    let header_rels = common::rels_xml(&format!(
+        r#"<Relationship Id="rS0" Type="{REL_NS}/customXml" Target="text0.xml"/><Relationship Id="rS1" Type="{REL_NS}/customXml" Target="text1.xml"/>"#
+    ));
+    let doc_xml = common::document_xml(&skipped(&["rC"]));
+    let text_rels = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{REL_NS}/customXml" Target="text1.xml"/>"#));
+    let png_rels = common::rels_xml(&format!(r#"<Relationship Id="rC" Type="{REL_NS}/customXml" Target="media/pic.png"/>"#));
+    let limits = Limits { facts: 2, ..Limits::default() };
+
+    for header_first in [true, false] {
+        for text_rels_first in [true, false] {
+            let mut entries = vec![
+                ("[Content_Types].xml".to_string(), ct.clone()),
+                ("_rels/.rels".to_string(), common::package_rels_xml()),
+                ("word/text0.xml".to_string(), b"<root/>".to_vec()),
+                ("word/text1.xml".to_string(), b"<root/>".to_vec()),
+                ("word/media/pic.png".to_string(), b"\x89PNG\r\n\x1a\n".to_vec()),
+                ("word/_rels/header1.xml.rels".to_string(), header_rels.clone()),
+            ];
+            let owners = [("word/header1.xml".to_string(), header_xml.clone()), ("word/document.xml".to_string(), doc_xml.clone())];
+            if header_first {
+                entries.extend(owners);
+            } else {
+                entries.extend(owners.into_iter().rev());
+            }
+            let doc_rels_pair =
+                [("word/_rels/document.xml.rels".to_string(), text_rels.clone()), ("WORD/_RELS/DOCUMENT.XML.RELS".to_string(), png_rels.clone())];
+            if text_rels_first {
+                entries.extend(doc_rels_pair);
+            } else {
+                entries.extend(doc_rels_pair.into_iter().rev());
+            }
+
+            let report = validate_bytes_limited(&Doc { entries }.build(), limits);
+            let ct_mismatches: Vec<_> = report.findings.iter().filter(|f| f.rule == "CT-MISMATCH").collect();
+            assert!(
+                ct_mismatches.iter().any(|f| f.part.as_deref() == Some("word/media/pic.png")),
+                "header_first={header_first} text_rels_first={text_rels_first}: PNG CT-MISMATCH must be preserved: {report:?}"
+            );
+            assert!(
+                !ct_mismatches.iter().any(|f| f.part.as_deref() == Some("word/text1.xml")),
+                "header_first={header_first} text_rels_first={text_rels_first}: affected text/xml pairing must remain withheld/exempt: {report:?}"
+            );
+        }
+    }
+}
