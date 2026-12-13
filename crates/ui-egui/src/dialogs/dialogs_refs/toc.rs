@@ -331,7 +331,7 @@ impl WordForm for TocStylesForm {
             }
         }
         if Button::new(Label::from(tl!("Modify…").to_string())).show(ui).clicked() {
-            asks.push(Asks::Open("modifyStyle".to_string(), json!({"style": format!("TOC{}", self.level.max(1))})));
+            asks.push(Asks::Open("modifyStyle".to_string(), json!({"tocLevel": self.level.clamp(1, 9)})));
         }
         true
     }

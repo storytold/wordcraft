@@ -2,6 +2,7 @@ use super::{
     Block, CharProps, CmdError, CmdResult, Counters, FieldCode, InlineObject, LevelSuffix, NumFormat, OBJ, Paragraph, Path, Pos, Selection, Session,
     StoryRef, TabAlign, TabLeader, TabStop, Value, delete_selection, p, page_at, page_formats, page_text, sel_result,
 };
+use std::collections::{BTreeMap, HashSet};
 
 /// A table-of-contents title is a heading, not document body: longer titles are rejected
 /// instead of laying out megabytes of text (#3720).
@@ -104,6 +105,7 @@ pub(super) fn heading_style_level(p: &Paragraph) -> Option<u8> {
 /// in the `\o` range, paragraphs with an outline level (`\u`), styles listed in `\t`, and TC
 /// fields (`\f`, levels `\l`).
 fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
+    let toc_style_ids = toc_entry_style_ids(&s.doc.styles);
     let o = f.has('o').then(|| f.arg('o').and_then(level_range).unwrap_or((1, 9)));
     let max = o.map(|r| r.1).unwrap_or(9);
     let styles: Vec<(String, u8)> = f
@@ -140,7 +142,7 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
                 LevelSuffix::Nothing => label,
             });
         let style = p.props.style.as_deref().unwrap_or("Normal");
-        if style.starts_with("TOC") {
+        if toc_style_ids.contains(style) || style.starts_with("TOC") {
             continue;
         }
         let lead = p.text.bytes().take_while(|b| *b == 0x0C).count();
@@ -185,13 +187,26 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
     v
 }
 
+fn toc_entry_style_ids(styles: &wordcraft_doc::styles::StyleSheet) -> HashSet<String> {
+    (1..=9)
+        .filter_map(|level| styles.toc_level_style(level))
+        .filter(|style| style.kind == wordcraft_doc::styles::StyleKind::Paragraph)
+        .map(|style| style.id.clone())
+        .collect()
+}
+
+fn is_toc_entry_style(ids: &HashSet<String>, id: &str) -> bool {
+    (id.starts_with("TOC") && id != "TOCHeading") || ids.contains(id)
+}
+
 /// The TOC block range in the body: the paragraph holding the TOC field and the TOC entries after
 /// it. A TOC with `\c` is a table of figures, kept by the generated lists.
 pub(super) fn toc_range(s: &Session) -> Option<(usize, usize)> {
+    let toc_style_ids = toc_entry_style_ids(&s.doc.styles);
     let start = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| toc_field(p).is_some()))?;
     let mut end = start;
     while let Some(Block::Para(p)) = s.doc.body.get(end + 1).map(|b| &**b) {
-        if p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC") && st != "TOCHeading") {
+        if p.props.style.as_deref().is_some_and(|id| is_toc_entry_style(&toc_style_ids, id)) {
             end += 1;
         } else {
             break;
@@ -307,6 +322,7 @@ fn range_toc_to_field(s: &mut Session) -> Result<(), CmdError> {
     let Some(r) = s.doc.field_ranges(StoryRef::Body).into_iter().find(|r| convertible_toc_range(s, r)) else {
         return Ok(());
     };
+    let toc_style_ids = toc_entry_style_ids(&s.doc.styles);
     let Some(after_end) = r.end.off.checked_add(OBJ.len_utf8()) else { return Ok(()) };
     let end = Pos { off: after_end, ..r.end.clone() };
     let props = s.doc.para_at(&r.start).map(|p| p.props_of_char(r.start.off).clone()).unwrap_or_default();
@@ -321,7 +337,7 @@ fn range_toc_to_field(s: &mut Session) -> Result<(), CmdError> {
         p.is_empty()
             || (p.objects.iter().all(|o| matches!(o, InlineObject::ControlEnd))
                 && p.text.chars().all(|c| c == OBJ)
-                && p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC") && st != "TOCHeading"))
+                && p.props.style.as_deref().is_some_and(|id| is_toc_entry_style(&toc_style_ids, id)))
     };
     if at.path.depth() == 0
         && i > 0
@@ -377,6 +393,7 @@ pub(super) fn cached_toc_tabs(s: &Session) -> Vec<(String, Vec<TabStop>)> {
         })
     });
     let Some(blocks) = span.and_then(|(start, end)| s.doc.body.get(start..=end)) else { return Vec::new() };
+    let toc_style_ids = toc_entry_style_ids(&s.doc.styles);
     let mut tabs: Vec<(String, Vec<TabStop>)> = Vec::new();
     for p in blocks.iter().filter_map(|b| b.as_para()) {
         let Some(style) = &p.props.style else { continue };
@@ -384,7 +401,7 @@ pub(super) fn cached_toc_tabs(s: &Session) -> Vec<(String, Vec<TabStop>)> {
         if !direct.iter().any(|t| matches!(t.align, TabAlign::Left | TabAlign::Center | TabAlign::Decimal)) {
             continue;
         }
-        if !style.starts_with("TOC") || style == "TOCHeading" || tabs.iter().any(|(id, _)| id == style) {
+        if !is_toc_entry_style(&toc_style_ids, style) || tabs.iter().any(|(id, _)| id == style) {
             continue;
         }
         tabs.push((style.clone(), direct.clone()));
@@ -600,9 +617,23 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
     let column = |x: &wordcraft_doc::SectionProps| x.column_boxes().first().map_or(x.text_width(), |(_, w)| *w);
     let width = s.doc.sections().get(section).map_or_else(|| column(&crate::cmd::page::sect(s)), |(_, x)| column(x));
     let entries = toc_entries(s, &f);
-    for level in entries.iter().map(|e| e.level + 1).collect::<std::collections::BTreeSet<_>>() {
+    let levels = entries.iter().map(|e| e.level + 1).collect::<std::collections::BTreeSet<_>>();
+    for level in &levels {
         crate::cmd::para::ensure_builtin_style(s, &format!("TOC{level}"));
     }
+    let style_ids: BTreeMap<u8, String> = levels
+        .into_iter()
+        .map(|level| {
+            let style_id = s
+                .doc
+                .styles
+                .toc_level_style(level)
+                .filter(|style| style.kind == wordcraft_doc::styles::StyleKind::Paragraph)
+                .map(|style| style.id.clone())
+                .unwrap_or_else(|| format!("TOC{level}"));
+            (level, style_id)
+        })
+        .collect();
     let links: Vec<Option<String>> = if f.has('h') {
         let mut v = Vec::new();
         for e in &entries {
@@ -649,7 +680,8 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
                 (false, _) => e.text.clone(),
             };
             let props = CharProps { link, ..Default::default() };
-            let mut para = Paragraph::with_text(&text, props.clone()).styled(&format!("TOC{}", e.level + 1));
+            let style_id = style_ids.get(&(e.level + 1)).map_or_else(|| format!("TOC{}", e.level + 1), Clone::clone);
+            let mut para = Paragraph::with_text(&text, props.clone()).styled(&style_id);
             if let Some(instr) = pageref {
                 let field = InlineObject::Field { instr, result: page.clone(), locked: false, dirty: false, code: false, form: String::new() };
                 para.insert_object(para.len(), field, &props)?;

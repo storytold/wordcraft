@@ -814,6 +814,35 @@ impl StyleSheet {
     pub fn find(&self, name_or_id: &str) -> Option<&Style> {
         self.get(name_or_id).or_else(|| self.styles.iter().find(|s| s.name.eq_ignore_ascii_case(name_or_id)))
     }
+    /// Resolve a TOC level's style candidate the same way the Modify Style picker does: prefer
+    /// its canonical id, then the display-name form used by imported documents. Callers require
+    /// a paragraph style before using it for a generated TOC entry.
+    pub fn toc_level_style(&self, level: u8) -> Option<&Style> {
+        if !(1..=9).contains(&level) {
+            return None;
+        }
+        let id = format!("TOC{level}");
+        self.get(&id).or_else(|| self.find(&format!("TOC {level}")))
+    }
+    /// Adds a missing built-in and its dependencies, preserving the document's own styles.
+    pub fn ensure_builtin(&mut self, id: &str) -> bool {
+        if self.get(id).is_some() {
+            return false;
+        }
+        let builtin = Self::builtin();
+        let mut wanted = vec![id];
+        let mut added = false;
+        while let Some(id) = wanted.pop() {
+            let Some(style) = builtin.get(id) else { continue };
+            if self.get(id).is_some() || self.find(&style.name).is_some() {
+                continue;
+            }
+            wanted.extend(style.based_on.iter().chain(&style.linked).map(String::as_str));
+            self.upsert(style.clone());
+            added = true;
+        }
+        added
+    }
     /// The Quick Styles gallery, in priority order.
     pub fn gallery(&self) -> Vec<&Style> {
         let mut v: Vec<&Style> = self.styles.iter().filter(|s| s.quick && !s.hidden && s.kind != StyleKind::Table).collect();
@@ -1068,6 +1097,29 @@ mod tests {
         let g = s.gallery();
         assert_eq!(g.first().map(|s| s.id.as_str()), Some("Normal"));
         assert!(g.iter().any(|s| s.id == "Heading1"));
+    }
+
+    #[test]
+    fn toc_level_style_prefers_canonical_id_before_display_name() {
+        let mut styles = StyleSheet::builtin();
+        let mut alias = styles.get("TOC3").expect("built-in").clone();
+        styles.remove("TOC3");
+        alias.id = "ContentsThree".into();
+        alias.name = "TOC 3".into();
+        styles.upsert(alias);
+        assert_eq!(styles.toc_level_style(3).map(|style| style.id.as_str()), Some("ContentsThree"));
+
+        let mut occupied = styles.toc_level_style(3).unwrap().clone();
+        occupied.id = "TOC3".into();
+        occupied.name = "Other".into();
+        occupied.kind = StyleKind::Table;
+        styles.upsert(occupied);
+        assert_eq!(
+            styles.toc_level_style(3).map(|style| style.id.as_str()),
+            Some("TOC3"),
+            "canonical ids take precedence even when occupied by another style kind"
+        );
+        assert!(styles.toc_level_style(0).is_none());
     }
 
     #[test]

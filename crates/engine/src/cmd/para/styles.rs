@@ -434,11 +434,12 @@ fn deserialize_strict<T: serde::de::DeserializeOwned>(section: &str, v: &Value) 
 
 /// Modify a style's character and paragraph formatting, display name or next-paragraph style.
 pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
-    let id = style_id(s, p::req_str(v, "style")?)?;
+    let style = p::req_str(v, "style")?;
     let chr: Option<CharProps> = v.get("chr").map(|c| deserialize_strict("chr", c)).transpose()?;
     let para: Option<ParaProps> = v.get("para").map(|c| deserialize_strict("para", c)).transpose()?;
     let next = p::str(v, "next").map(str::to_string);
     let name = p::str(v, "name").map(str::to_string);
+    let id = style_to_modify(s, style, v)?;
     let d = &s.doc.styles.default_chr;
     let (eff_b, eff_b_cs, eff_i, eff_i_cs) =
         s.doc.styles.chain(&id).into_iter().fold((d.bold, d.bold_cs, d.italic, d.italic_cs), |(b, b_cs, i, i_cs), st| {
@@ -479,6 +480,22 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     // Every paragraph's layout depends on styles: bump all revisions.
     touch_all(s);
     sel_result(s)
+}
+
+fn style_to_modify(s: &mut Session, style: &str, v: &Value) -> Result<String, CmdError> {
+    if p::bool(v, "createMissingTocLevel") != Some(true) {
+        return style_id(s, style);
+    }
+    if !matches!(style.as_bytes(), [b'T', b'O', b'C', b'1'..=b'9']) {
+        return Err(CmdError::Params("a missing TOC style must be TOC1 through TOC9".into()));
+    }
+    super::ensure_builtin_style(s, style);
+    s.doc
+        .styles
+        .get(style)
+        .filter(|st| st.kind == StyleKind::Paragraph)
+        .map(|st| st.id.clone())
+        .ok_or_else(|| CmdError::Params(format!("no paragraph style `{style}`")))
 }
 
 /// Update Style to Match Selection: the style takes on how the selection looks — its paragraph

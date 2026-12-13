@@ -14,6 +14,7 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FormDialog, HostedParamDia
 use craft::ui::text::{NumberField, TextField};
 use egui::{Context, Ui};
 use serde_json::{Value, json};
+use wordcraft_doc::{StyleKind, StyleSheet};
 
 use super::host::{DialogHooks, Settle, open_with, run_as_one_step};
 use super::styles::{ManageStylesDialog, label};
@@ -38,22 +39,21 @@ pub(crate) struct ModifyStyleForm {
     /// "New documents based on this template": OK also saves the style in the Normal template
     /// (`styles.setDefault`, #4237); off, the change is this document's only.
     new_documents: bool,
+    /// This form is previewing a built-in TOC style that the document has not defined yet.
+    missing_toc_level: bool,
     /// The fields as the dialog opened: OK sends only what changed since (#4237 review).
     start: Option<Box<ModifyStyleForm>>,
 }
 
 impl ModifyStyleForm {
     /// What the style resolves to now. `None` for an unknown style.
-    fn read(app: &WordApp, id: &str) -> Option<ModifyStyleForm> {
-        let st = app.session.doc.styles.get(id)?;
-        let rc = app.session.doc.styles.resolve_char(
-            if st.kind == wordcraft_doc::StyleKind::Paragraph { Some(id) } else { None },
-            &wordcraft_doc::CharProps {
-                style: if st.kind == wordcraft_doc::StyleKind::Character { Some(id.into()) } else { None },
-                ..Default::default()
-            },
+    fn read(styles: &StyleSheet, id: &str) -> Option<ModifyStyleForm> {
+        let st = styles.get(id)?;
+        let rc = styles.resolve_char(
+            if st.kind == StyleKind::Paragraph { Some(id) } else { None },
+            &wordcraft_doc::CharProps { style: if st.kind == StyleKind::Character { Some(id.into()) } else { None }, ..Default::default() },
         );
-        let rp = app.session.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: Some(id.into()), ..Default::default() });
+        let rp = styles.resolve_para(&wordcraft_doc::ParaProps { style: Some(id.into()), ..Default::default() });
         let form = ModifyStyleForm {
             id: id.into(),
             name: st.name.clone(),
@@ -68,6 +68,7 @@ impl ModifyStyleForm {
             before: f64::from(rp.space_before),
             after: f64::from(rp.space_after),
             new_documents: false,
+            missing_toc_level: false,
             start: None,
         };
         Some(ModifyStyleForm { start: Some(Box::new(form.clone())), ..form })
@@ -132,7 +133,13 @@ impl ModifyStyleForm {
         if !para.is_empty() {
             params.insert("para".into(), Value::Object(para));
         }
-        (params.len() > 1).then_some(Value::Object(params))
+        if params.len() == 1 {
+            return None;
+        }
+        if self.missing_toc_level {
+            params.insert("createMissingTocLevel".into(), Value::Bool(true));
+        }
+        Some(Value::Object(params))
     }
 }
 
@@ -152,14 +159,17 @@ pub(crate) struct ModifyStyleDialog {
     requests: Vec<Request>,
 }
 
-/// Opens New Style (`newStyle`) or Modify Style (`modifyStyle`, for `params["style"]`) over `parent`; `None` for another
-/// name and for an unknown style (TOC1–TOC9 may be absent).
+/// Opens New Style or Modify Style over `parent`. The TOC picker can pass a level to preview its missing built-in.
 pub(crate) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
     match name {
         NEW_KEY => open_new_with(app, "Normal", parent),
         MODIFY_KEY => {
-            let id = params.get("style")?.as_str()?;
-            let dialog = modify_dialog(app, id)?;
+            let form = if let Some(level) = params.get("tocLevel").and_then(Value::as_u64).filter(|level| (1..=9).contains(level)) {
+                toc_level_form(&app.session.doc.styles, level)?
+            } else {
+                ModifyStyleForm::read(&app.session.doc.styles, params.get("style")?.as_str()?)?
+            };
+            let dialog = modify_dialog(app, form);
             Some(open_with(app, parent, dialog, modify_hooks()))
         }
         _ => None,
@@ -168,27 +178,43 @@ pub(crate) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
 
 /// Opens Modify Style for the style `id`, or nothing for an unknown style.
 pub(crate) fn modify_style(app: &mut WordApp, id: &str) -> Option<DialogId> {
-    let dialog = modify_dialog(app, id)?;
+    let form = ModifyStyleForm::read(&app.session.doc.styles, id)?;
+    let dialog = modify_dialog(app, form);
     Some(open_with(app, None, dialog, modify_hooks()))
 }
 
-/// Opens Modify Style over `parent`, which stays open under it; nothing for an unknown style (TOC1–TOC9 may be absent).
+/// Opens Modify Style over `parent`, which stays open under it; nothing for an unknown style.
 pub(crate) fn open_modify_child(app: &mut WordApp, id: &str, parent: DialogId) -> Option<DialogId> {
-    let dialog = modify_dialog(app, id)?;
+    let form = ModifyStyleForm::read(&app.session.doc.styles, id)?;
+    let dialog = modify_dialog(app, form);
     Some(open_with(app, Some(parent), dialog, modify_hooks()))
 }
 
-fn modify_dialog(app: &mut WordApp, id: &str) -> Option<ModifyStyleDialog> {
-    let form = ModifyStyleForm::read(app, id)?;
+fn toc_level_form(styles: &StyleSheet, level: u64) -> Option<ModifyStyleForm> {
+    let id = format!("TOC{level}");
+    if let Some(style) = u8::try_from(level).ok().and_then(|level| styles.toc_level_style(level)) {
+        if style.kind != StyleKind::Paragraph {
+            return None;
+        }
+        return ModifyStyleForm::read(styles, &style.id);
+    }
+    let mut preview = styles.clone();
+    preview.ensure_builtin(&id);
+    let mut form = ModifyStyleForm::read(&preview, &id)?;
+    form.missing_toc_level = true;
+    Some(form)
+}
+
+fn modify_dialog(app: &mut WordApp, form: ModifyStyleForm) -> ModifyStyleDialog {
     // PLAN: assumed `WordApp::font_catalog(&self) -> Arc<Catalog>` and `WordApp::font_picker_settings(&self) -> FontPickerSettings` (ribbon-w11, rb.A5).
-    Some(ModifyStyleDialog {
+    ModifyStyleDialog {
         id: dialog_id(MODIFY_KEY),
         form,
         held: HeldAnswer::default(),
         catalog: app.font_catalog(),
         settings: app.font_picker_settings(),
         requests: Vec::new(),
-    })
+    }
 }
 
 fn modify_hooks() -> DialogHooks {
@@ -224,7 +250,12 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
         Checkbox::new(Bind::bound(&mut form.bold)).label(label(tl!("Bold"))).id_salt("bold").show(ui);
         Checkbox::new(Bind::bound(&mut form.italic)).label(label(tl!("Italic"))).id_salt("italic").show(ui);
     });
-    Checkbox::new(Bind::bound(&mut form.new_documents)).label(label(tl!("New documents based on this template"))).id_salt("newDocuments").show(ui);
+    if !form.missing_toc_level {
+        Checkbox::new(Bind::bound(&mut form.new_documents))
+            .label(label(tl!("New documents based on this template")))
+            .id_salt("newDocuments")
+            .show(ui);
+    }
 }
 
 impl StackDialog for ModifyStyleDialog {
@@ -317,7 +348,7 @@ fn modify_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
         if let Some(params) = form.edited_params(&font, &start_font) {
             commands.push(("styles.modify".to_string(), params));
         }
-        if form.new_documents {
+        if form.new_documents && !form.missing_toc_level {
             commands.push(("styles.setDefault".to_string(), json!({"style": form.id, "scope": "new"})));
         }
         let answer = if commands.is_empty() { Ok(()) } else { run_as_one_step(app, commands).map_err(label) };
@@ -401,7 +432,7 @@ mod tests {
     #[test]
     fn modify_style_saves_only_what_was_changed() {
         let a = app();
-        let mut form = ModifyStyleForm::read(&a, "Strong").expect("Strong");
+        let mut form = ModifyStyleForm::read(&a.session.doc.styles, "Strong").expect("Strong");
         form.italic = true;
         let params = form.params("Calibri");
         assert_eq!(keys(&params, "chr"), ["italic"], "{params}");
@@ -412,7 +443,7 @@ mod tests {
     fn modify_style_sets_colour_back_to_automatic() {
         let mut a = app();
         a.run("styles.modify", json!({"style": "Strong", "chr": {"color": "FF0000"}})).unwrap();
-        let mut form = ModifyStyleForm::read(&a, "Strong").expect("Strong");
+        let mut form = ModifyStyleForm::read(&a.session.doc.styles, "Strong").expect("Strong");
         form.color = "auto".into();
         a.run("styles.modify", form.params("Calibri")).unwrap();
         assert_eq!(a.session.doc.styles.get("Strong").and_then(|s| s.chr.color), Some(TextColor::Auto));
@@ -423,7 +454,7 @@ mod tests {
         let mut a = app();
         a.run("styles.modify", json!({"style": "Heading1", "chr": {"bold": true}})).unwrap();
         let font = a.session.doc.styles.get("Heading1").and_then(|s| s.chr.font.clone());
-        let mut form = ModifyStyleForm::read(&a, "Heading1").expect("Heading1");
+        let mut form = ModifyStyleForm::read(&a.session.doc.styles, "Heading1").expect("Heading1");
         form.size = 23.0;
         form.bold = false;
         form.color = "00FF00".into();
@@ -441,7 +472,7 @@ mod tests {
     #[test]
     fn modify_style_keeps_changes_made_while_it_is_open() {
         let mut a = app();
-        let mut form = ModifyStyleForm::read(&a, "Strong").expect("Strong");
+        let mut form = ModifyStyleForm::read(&a.session.doc.styles, "Strong").expect("Strong");
         form.italic = true;
         a.run("styles.modify", json!({"style": "Strong", "chr": {"size": 30.0}})).unwrap();
         a.run("styles.modify", form.params("Calibri")).unwrap();

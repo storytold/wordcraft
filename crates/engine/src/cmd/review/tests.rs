@@ -988,6 +988,47 @@ fn formatting_changes_are_accepted_and_rejected() {
     assert!(s.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
 }
 
+#[test]
+fn modifying_a_missing_toc_style_tracks_and_rejects_the_formatting() {
+    let mut s = Session::new(Document::from_text("Existing entry"));
+    s.author = "Ana".into();
+    s.doc.settings.track_changes = true;
+    s.prefs.markup.track_formatting = true;
+    let original = s.doc.styles.get("TOC3").expect("built-in TOC3").clone();
+    std::sync::Arc::make_mut(&mut s.doc.styles).remove("TOC3");
+    s.doc.body[0].as_para_mut().expect("paragraph").props.style = Some("TOC3".into());
+
+    s.run("styles.modify", &json!({"style": "TOC3", "createMissingTocLevel": true, "para": {"spaceBefore": 17.0}})).unwrap();
+    let edited = s.doc.styles.get("TOC3").expect("materialized style");
+    assert_eq!(edited.para.space_before, Some(17.0));
+    assert!(edited.para_change.is_some(), "the new style definition carries its formatting revision");
+    assert_eq!(s.doc.revisions.len(), 1);
+
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let rejected = s.doc.styles.get("TOC3").expect("style remains available to its paragraph");
+    assert_eq!(rejected.para, original.para, "Reject All restores the built-in pre-edit formatting");
+    assert!(rejected.para_change.is_none());
+    assert!(s.doc.revisions.is_empty(), "the rejected formatting revision is no longer referenced");
+}
+
+#[test]
+fn generating_a_toc_does_not_track_its_materialized_builtin_styles() {
+    let mut s = Session::new(Document::from_text("Chapter"));
+    s.run("para.style", &json!({"style": "Heading1"})).unwrap();
+    let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+    styles.remove("TOCHeading");
+    styles.remove("TOC1");
+    s.doc.settings.track_changes = true;
+    s.prefs.markup.track_formatting = true;
+    s.run("references.toc", &json!({})).unwrap();
+
+    for style in ["TOCHeading", "TOC1"] {
+        let style = s.doc.styles.get(style).expect("generated built-in style");
+        assert!(style.para_change.is_none() && style.chr_change.is_none());
+    }
+    assert!(s.doc.revisions.is_empty(), "TOC insertion is not a tracked style edit");
+}
+
 /// Clearing formatting in the Style Inspector keeps pending formatting revisions.
 #[test]
 fn inspector_clear_keeps_formatting_changes() {
