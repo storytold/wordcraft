@@ -67,7 +67,7 @@ fn paste_all_keeps_tables_in_copy_order_inside_the_cell() {
             let frag = s.clipboard.as_ref().unwrap();
             let styles = s.clipboard_styles.clone().unwrap_or_else(|| s.doc.styles.clone());
             let numbering = s.clipboard_numbering.clone().unwrap_or_else(|| s.doc.numbering.clone());
-            s.clip_history.push(frag, &frag.clipboard_text(), styles, numbering);
+            s.clip_history.push(frag, &frag.clipboard_text(), styles, numbering, Arc::new(s.doc.revisions.clone()));
         }
         s.run("edit.pasteAllClipboard", &json!({})).unwrap();
         let pasted: Vec<_> = t0(&s).rows[1].cells[col].blocks.iter().filter_map(|b| b.as_table()).map(|t| cell_text(&t.rows[0].cells[0])).collect();

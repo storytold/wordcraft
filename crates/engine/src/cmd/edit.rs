@@ -224,7 +224,8 @@ fn copy_with(s: &mut Session, whole: Option<&Path>, keep_empty_endpoint: bool) -
     if let Some(f) = &s.clipboard {
         let styles = s.clipboard_styles.clone().unwrap_or_else(|| s.doc.styles.clone());
         let numbering = s.clipboard_numbering.clone().unwrap_or_else(|| s.doc.numbering.clone());
-        s.clip_history.push(f, &s.clipboard_text, styles, numbering);
+        let revisions = s.clipboard_revisions.clone().unwrap_or_else(|| Arc::new(s.doc.revisions.clone()));
+        s.clip_history.push(f, &s.clipboard_text, styles, numbering, revisions);
     }
     Ok(r)
 }
@@ -262,6 +263,7 @@ pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResu
     s.clipboard = Some(f);
     s.clipboard_styles = Some(d.styles);
     s.clipboard_numbering = Some(s.doc.numbering.clone());
+    s.clipboard_revisions = Some(Arc::new(s.doc.revisions.clone()));
     s.clipboard_html = html;
     s.clipboard_rtf = rtf;
     Ok(r)
@@ -383,6 +385,8 @@ pub struct ClipItem {
     /// with the item stops a later copy in another document from changing its formatting.
     pub styles: Arc<StyleSheet>,
     pub numbering: Arc<Numbering>,
+    /// The revision table referenced by tracked changes in `styles`.
+    pub revisions: Arc<Vec<wordcraft_doc::Revision>>,
     /// Its plain text.
     pub text: String,
     /// Rough memory use.
@@ -431,7 +435,7 @@ impl ClipHistory {
         self.items.is_empty()
     }
 
-    pub(crate) fn push(&mut self, f: &Fragment, text: &str, styles: Arc<StyleSheet>, numbering: Arc<Numbering>) {
+    pub(crate) fn push(&mut self, f: &Fragment, text: &str, styles: Arc<StyleSheet>, numbering: Arc<Numbering>, revisions: Arc<Vec<wordcraft_doc::Revision>>) {
         // Text plus per-paragraph overhead, plus the picture bytes the fragment keeps alive.
         let paras = text.matches('\n').count().saturating_add(f.blocks.len()).saturating_add(f.parts.len()).saturating_add(1);
         let media = f.media.values().map(|m| m.len()).fold(0, usize::saturating_add);
@@ -447,7 +451,7 @@ impl ClipHistory {
         }) {
             return;
         }
-        self.items.insert(0, ClipItem { fragment: f.clone(), styles, numbering, text: text.to_string(), bytes });
+        self.items.insert(0, ClipItem { fragment: f.clone(), styles, numbering, revisions, text: text.to_string(), bytes });
         self.items.truncate(CLIP_MAX_ITEMS);
         while self.items.len() > 1 && self.items.iter().map(|i| i.bytes).sum::<usize>() > CLIP_TOTAL_BYTES {
             self.items.pop();
@@ -490,10 +494,12 @@ fn paste_clip(s: &mut Session, item: &ClipItem) -> CmdResult {
     let saved = s.clipboard.replace(item.fragment.clone());
     let saved_styles = s.clipboard_styles.replace(item.styles.clone());
     let saved_numbering = s.clipboard_numbering.replace(item.numbering.clone());
+    let saved_revisions = s.clipboard_revisions.replace(item.revisions.clone());
     let r = paste(s, &json!({}));
     s.clipboard = saved;
     s.clipboard_styles = saved_styles;
     s.clipboard_numbering = saved_numbering;
+    s.clipboard_revisions = saved_revisions;
     r
 }
 
@@ -1140,11 +1146,11 @@ mod clip_history_tests {
         alt.nums.push(wordcraft_doc::numbering::Num { id: 7, abstract_id: 1, ..Default::default() });
         let b = Arc::new(alt);
 
-        h.push(&frag, "Same", styles.clone(), a);
+        h.push(&frag, "Same", styles.clone(), a, Arc::new(Vec::new()));
         assert_eq!(h.len(), 1);
-        h.push(&frag, "Same", styles.clone(), b.clone());
+        h.push(&frag, "Same", styles.clone(), b.clone(), Arc::new(Vec::new()));
         assert_eq!(h.len(), 2, "same text with different numbering is a different formatting choice");
-        h.push(&frag, "Same", styles, b);
+        h.push(&frag, "Same", styles, b, Arc::new(Vec::new()));
         assert_eq!(h.len(), 2, "an identical copy is still deduplicated");
     }
 }

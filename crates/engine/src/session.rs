@@ -93,6 +93,9 @@ pub struct Session {
     /// The list definitions at Copy or Cut, paired with [`Self::clipboard_styles`] so imported
     /// styles keep their numbering references.
     pub(crate) clipboard_numbering: Option<Arc<wordcraft_doc::Numbering>>,
+    /// The revision table at Copy or Cut, paired with `clipboard_styles` so an imported style's
+    /// tracked change keeps its original author and date after switching documents (#10131).
+    pub(crate) clipboard_revisions: Option<Arc<Vec<wordcraft_doc::Revision>>>,
     /// A tracked cut the next paste can turn into a move (see `cmd::moves`).
     pub pending_move: Option<crate::cmd::moves::PendingMove>,
     /// Plain text mirror of the clipboard (for the system clipboard).

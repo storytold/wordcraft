@@ -489,7 +489,7 @@ fn copy_section(s: &mut Session, anchor: &Pos, focus: &Pos) -> CmdResult {
     if let Some(f) = &s.clipboard {
         let styles = s.clipboard_styles.clone().unwrap_or_else(|| s.doc.styles.clone());
         let numbering = s.clipboard_numbering.clone().unwrap_or_else(|| s.doc.numbering.clone());
-        s.clip_history.push(f, &s.clipboard_text, styles, numbering);
+        s.clip_history.push(f, &s.clipboard_text, styles, numbering, std::sync::Arc::new(s.doc.revisions.clone()));
     }
     Ok(r)
 }

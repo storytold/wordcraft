@@ -405,9 +405,32 @@ pub(crate) fn adopt_fragment_styles(s: &mut Session, frag: &mut Fragment, source
         }
     }
     if missing {
+        // #10131 review 6319107769: an imported style can carry its own tracked formatting
+        // change. Its `rev` indexes the source document's revision table, which is not the
+        // destination's. Carry the source records across and remap the references before the
+        // upsert, so Review attributes the change to the original author and date. The clipboard
+        // revision snapshot is paired with its styles/numbering snapshot at Copy or Cut.
+        let source_revisions = s.clipboard_revisions.clone();
+        let mut rev_map = BTreeMap::new();
+        if let Some(source_revisions) = &source_revisions
+            && used.iter().any(|id| {
+                source_styles.get(id).is_some_and(|st| {
+                    st.para_change.is_some() || st.chr_change.is_some()
+                })
+            })
+        {
+            // Only carry the table when a style being imported actually references it. A style
+            // with no tracked change must not grow the destination's revision table.
+            let offset = s.doc.revisions.len();
+            for (i, rev) in source_revisions.iter().enumerate() {
+                let new_rev = u32::try_from(offset.saturating_add(i)).unwrap_or(u32::MAX);
+                s.doc.revisions.push(rev.clone());
+                rev_map.insert(i as u32, new_rev);
+            }
+        }
         let mut visited = HashSet::new();
         for id in used {
-            import_style_chain(s, source_styles, &id, &num_map, &mut visited);
+            import_style_chain(s, source_styles, &id, &num_map, &mut visited, &rev_map);
         }
     }
 }
@@ -502,8 +525,22 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
     // eliets2 review 4903013915: reserve same-ID definitions before content-only matching. A
     // source snapshot can hold list A's old definition alongside list B's identical one after A
     // was redefined in the destination; content matching alone consumes B for A and restarts B.
+    // #10131 review 6318981512: reserve only *equivalent* same-ID definitions. A cross-document
+    // source can use id 1 for a decimal list while the destination's id 1 is a bullet list; an
+    // unconditional reserve would bind pasted decimal paragraphs to the unrelated bullet list.
+    // A conflicting same-ID definition goes through the normal path below and gets a fresh id.
     for a in source.abstracts.iter() {
-        if a.id != 0 && existing_abstracts.iter().any(|d| d.id == a.id) {
+        if a.id != 0
+            && existing_abstracts.iter().any(|d| {
+                d.id == a.id && {
+                    let mut probe = a.clone();
+                    probe.id = 0;
+                    let mut candidate = (*d).clone();
+                    candidate.id = 0;
+                    probe == candidate
+                }
+            })
+        {
             consumed_abs.insert(a.id);
             abstracts.insert(a.id, a.id);
         }
@@ -542,7 +579,19 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
     let mut consumed_nums: BTreeSet<u32> = BTreeSet::new();
     let mut nums = BTreeMap::new();
     for n in source.nums.iter() {
-        if n.id != 0 && existing_nums.iter().any(|d| d.id == n.id) {
+        if n.id == 0 {
+            continue;
+        }
+        // #10131 review 6318981512: compare the remapped abstract and the overrides, not just
+        // the id. A source num that points at a decimal abstract must not be reserved onto a
+        // destination num of the same id that points at a bullet abstract.
+        let remapped_abstract = abstracts.get(&n.abstract_id).copied().unwrap_or(0);
+        if existing_nums.iter().any(|d| {
+            d.id == n.id
+                && d.abstract_id == remapped_abstract
+                && d.start_overrides == n.start_overrides
+                && d.level_overrides == n.level_overrides
+        }) {
             consumed_nums.insert(n.id);
             nums.insert(n.id, n.id);
         }
@@ -597,7 +646,7 @@ fn collect_table_styles(b: &Block, out: &mut Vec<String>) {
     }
 }
 
-fn import_style_chain(s: &mut Session, source: &StyleSheet, id: &str, num_map: &BTreeMap<u32, u32>, visited: &mut HashSet<String>) {
+fn import_style_chain(s: &mut Session, source: &StyleSheet, id: &str, num_map: &BTreeMap<u32, u32>, visited: &mut HashSet<String>, rev_map: &BTreeMap<u32, u32>) {
     // Use an explicit post-order worklist instead of recursing once per missing dependency: a
     // long acyclic `based_on`/`next`/`linked` chain in a native document can otherwise exhaust
     // the thread stack. Dependencies are still inserted before the style that references them,
@@ -621,6 +670,10 @@ fn import_style_chain(s: &mut Session, source: &StyleSheet, id: &str, num_map: &
         remap_para_props(&mut st.para, num_map);
         if let Some(c) = &mut st.para_change {
             remap_para_props(&mut c.old, num_map);
+            c.rev = rev_map.get(&c.rev).copied().unwrap_or(c.rev);
+        }
+        if let Some(c) = &mut st.chr_change {
+            c.rev = rev_map.get(&c.rev).copied().unwrap_or(c.rev);
         }
         Arc::make_mut(&mut s.doc.styles).upsert(st);
     }
@@ -944,7 +997,66 @@ fn adopt(s: &mut Session, src: Document) -> Fragment {
 #[cfg(test)]
 mod numbering_tests {
     use super::*;
-    use wordcraft_doc::{Pos, StoryRef};
+    use wordcraft_doc::{Pos, Revision, RevisionKind, StoryRef};
+
+    #[test]
+    fn imported_style_revision_is_remapped_to_the_source_author() {
+        // #10131 review 6319107769: importing a style with a tracked formatting change must not
+        // resolve its `rev` against the destination's revision table. Source index 0 is Alice;
+        // destination index 0 is Bob. After the paste the style must point at Alice's record.
+        let mut source = Document::from_text("Heading\nnext");
+        source.revisions.push(Revision::new(RevisionKind::Format, "Alice", "2026-01-01T00:00:00Z"));
+        Arc::make_mut(&mut source.styles).upsert(wordcraft_doc::Style {
+            id: "TrackedHeading".into(), name: "TrackedHeading".into(), kind: StyleKind::Paragraph,
+            para_change: wordcraft_doc::props::PropChange::boxed(
+                0, ParaProps { indent_first: Some(24.0), ..Default::default() },
+            ),
+            ..Default::default()
+        });
+        source.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style =
+            Some("TrackedHeading".into());
+        let frag = source.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+
+        let mut dest = Document::from_text("target");
+        dest.revisions.push(Revision::new(RevisionKind::Format, "Bob", "2026-02-02T00:00:00Z"));
+        let mut s = Session::new(dest);
+        s.clipboard = Some(frag);
+        s.clipboard_styles = Some(source.styles.clone());
+        s.clipboard_numbering = Some(source.numbering.clone());
+        s.clipboard_revisions = Some(Arc::new(source.revisions.clone()));
+        s.sel = Selection::caret(Pos::body(0, 3));
+        s.run("edit.pasteSpecial", &json!({"as": "formatted"})).unwrap();
+
+        let imported = s.doc.styles.get("TrackedHeading").expect("the style must be imported");
+        let rev = imported.para_change.as_ref().unwrap().rev as usize;
+        assert_eq!(s.doc.revisions[rev].author, "Alice", "the imported change keeps its own author");
+        assert_ne!(rev, 0, "it must not resolve against the destination's index 0 (Bob)");
+    }
+
+    #[test]
+    fn importing_a_plain_style_does_not_duplicate_revisions() {
+        // A style without tracked changes must not grow the destination's revision table.
+        let mut source = Document::from_text("Body\nnext");
+        source.revisions.push(Revision::new(RevisionKind::Format, "Alice", "2026-01-01T00:00:00Z"));
+        Arc::make_mut(&mut source.styles).upsert(wordcraft_doc::Style {
+            id: "PlainStyle".into(), name: "PlainStyle".into(), kind: StyleKind::Paragraph,
+            ..Default::default()
+        });
+        source.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style =
+            Some("PlainStyle".into());
+        let frag = source.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+
+        let mut s = Session::new(Document::from_text("target"));
+        s.clipboard = Some(frag);
+        s.clipboard_styles = Some(source.styles.clone());
+        s.clipboard_numbering = Some(source.numbering.clone());
+        s.clipboard_revisions = Some(Arc::new(source.revisions.clone()));
+        s.sel = Selection::caret(Pos::body(0, 3));
+        s.run("edit.pasteSpecial", &json!({"as": "formatted"})).unwrap();
+
+        assert!(s.doc.styles.get("PlainStyle").is_some());
+        assert!(s.doc.revisions.is_empty(), "no revision was carried for a plain style");
+    }
 
     /// #10131 review 6318723012: a retained character-style revision on the copied paragraph
     /// mark must import its old style, or Reject All cannot restore the original formatting.
@@ -991,9 +1103,43 @@ mod numbering_tests {
         Arc::make_mut(&mut dest.numbering).nums.push(Num { id: 2, abstract_id: 2, ..Default::default() });
         let mut s = Session::new(dest);
         let map = import_numbering(&mut s, &snapshot);
-        assert_eq!(map.get(&1).copied(), Some(1), "A keeps its own (redefined) id");
+        // #10131 review 6318981512: A's snapshot definition (decimal) no longer matches the
+        // destination's redefined id 1 (bullets), so A must not be reserved onto it; it gets a
+        // fresh decimal list instead. B's unchanged id 2 is still reserved before content
+        // matching, which is the point of this regression: B must not restart at 1.
+        let a = map.get(&1).copied().unwrap();
+        assert_ne!(a, 1, "A's conflicting definition must not bind to the redefined id 1");
         assert_eq!(map.get(&2).copied(), Some(2), "B continues the unchanged destination list");
-        assert_eq!(s.doc.numbering.nums.len(), 2, "nothing new was imported");
+        assert_eq!(s.doc.numbering.nums.len(), 3, "only A's conflicting list is imported");
+        let a_abstract = s.doc.numbering.nums.iter().find(|n| n.id == a).unwrap().abstract_id;
+        let def = s.doc.numbering.abstracts.iter().find(|x| x.id == a_abstract).unwrap();
+        assert_eq!(def.nsid.as_deref(), Some("decimal"), "A keeps its pasted definition");
+    }
+
+    #[test]
+    fn cross_document_same_id_list_collision_does_not_rebind_the_pasted_paragraphs() {
+        // #10131 review 6318981512: source id 1 is decimal, destination id 1 is bullets.
+        // Reserving by id alone would bind pasted A paragraphs to the unrelated bullet list.
+        let mut source = Document::from_text("");
+        Arc::make_mut(&mut source.numbering).abstracts.push(AbstractNum {
+            id: 1, nsid: Some("decimal-list".into()), ..Default::default()
+        });
+        Arc::make_mut(&mut source.numbering).nums.push(Num { id: 1, abstract_id: 1, ..Default::default() });
+        let snapshot = source.numbering.clone();
+
+        let mut dest = Document::from_text("");
+        Arc::make_mut(&mut dest.numbering).abstracts.push(AbstractNum {
+            id: 1, nsid: Some("bullet-list".into()), ..Default::default()
+        });
+        Arc::make_mut(&mut dest.numbering).nums.push(Num { id: 1, abstract_id: 1, ..Default::default() });
+        let mut s = Session::new(dest);
+
+        let map = import_numbering(&mut s, &snapshot);
+        let mapped = map.get(&1).copied().unwrap();
+        assert_ne!(mapped, 1, "the pasted decimal list must not reuse the destination bullet id");
+        let num = s.doc.numbering.nums.iter().find(|n| n.id == mapped).unwrap();
+        let def = s.doc.numbering.abstracts.iter().find(|a| a.id == num.abstract_id).unwrap();
+        assert_eq!(def.nsid.as_deref(), Some("decimal-list"), "the pasted definition is imported intact");
     }
 
     #[test]
@@ -1177,7 +1323,7 @@ mod numbering_tests {
         assert!(s.doc.styles.get("Base").is_none());
 
         let mut visited = HashSet::new();
-        import_style_chain(&mut s, &source, "Derived", &BTreeMap::new(), &mut visited);
+        import_style_chain(&mut s, &source, "Derived", &BTreeMap::new(), &mut visited, &BTreeMap::new());
         assert!(s.doc.styles.get("Derived").is_some(), "the expanded entry must not be skipped by visited");
         assert!(s.doc.styles.get("Base").is_some(), "dependencies still arrive first");
     }

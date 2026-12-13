@@ -266,6 +266,7 @@ impl Session {
             clipboard: _,
             clipboard_styles: _,
             clipboard_numbering: _,
+            clipboard_revisions: _,
             clipboard_text: _,
             clipboard_html: _,
             clipboard_rtf: _,
