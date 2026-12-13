@@ -204,6 +204,9 @@ pub struct Session {
     /// Monotonic counter advanced by [`Session::relayout`] so background layout jobs invalidated
     /// by options, rename, or font changes cannot reinstall stale layouts.
     layout_epoch: u64,
+    /// Whether any cached layout or paragraph metrics were computed before the system font catalog
+    /// finished scanning, so [`Session::page_layout`] drops them before storing page numbers.
+    layout_provisional: bool,
     /// The word being typed, left without a spelling squiggle ([`TypedWord`]).
     typing: Option<TypedWord>,
     /// Picture edits: edited media key → original media key (Reset Picture).

@@ -310,6 +310,7 @@ impl Session {
             member: _,
             // Session-wide layout invalidation epoch (advanced by `relayout()`).
             layout_epoch: _,
+            layout_provisional: _,
             others: _,
             order: _,
             untitled_count: _,

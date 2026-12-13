@@ -153,6 +153,7 @@ impl Session {
             cache,
             layout,
             layout_epoch: 0,
+            layout_provisional: false,
             typing,
             originals,
             md_source,

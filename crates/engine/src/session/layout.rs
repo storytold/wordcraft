@@ -17,6 +17,12 @@ impl Session {
     /// page numbers stored in the document come from (#9871), since Web Layout, Draft and Outline
     /// have one continuous page. The view's own layout stays cached beside it.
     pub(crate) fn page_layout(&mut self) -> Arc<DocLayout> {
+        let db = wordcraft_fonts::FontDb::global();
+        let was_cataloged = db.is_cataloged();
+        db.ensure_catalog_ready();
+        if !was_cataloged || self.layout_provisional {
+            self.relayout();
+        }
         let (mode, read_mode) = (self.view.mode, self.view.read_mode);
         (self.view.mode, self.view.read_mode) = (ViewMode::Print, false);
         let l = self.layout();
@@ -67,6 +73,9 @@ impl Session {
             return e.5.clone();
         }
         let opts = self.layout_options(&key);
+        if !wordcraft_fonts::FontDb::global().is_cataloged() {
+            self.layout_provisional = true;
+        }
         let l = Arc::new(wordcraft_layout::layout(&self.doc, &mut self.cache, &opts));
         self.store_layout(key, l.clone());
         l
@@ -148,6 +157,7 @@ impl Session {
         }
         self.cache = done.cache;
         self.layout = [Some(done.key.into_entry(done.layout)), None];
+        self.layout_provisional = false;
         for other in &mut self.others {
             other.layout = Default::default();
             other.cache.clear();
@@ -316,6 +326,7 @@ impl Session {
     /// Invalidate the cached layout (fonts changed etc.), including any parked open documents.
     pub fn relayout(&mut self) {
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        self.layout_provisional = false;
         self.layout = Default::default();
         self.cache.clear();
         for other in &mut self.others {
@@ -542,5 +553,20 @@ mod tests {
         assert!(b_weak.upgrade().is_none(), "applying A's catalog layout must invalidate B's parked layout");
         let a_installed = session.layout();
         assert!(!a_installed.pages.is_empty());
+    }
+
+    #[test]
+    fn page_layout_waits_for_catalog_and_drops_provisional_layout() {
+        let _dict_guard = crate::custom_dict::dict_test_lock();
+        let mut session = Session::new(Document::from_text("Heading 1\rBody"));
+        let provisional = session.layout();
+        session.layout_provisional = true;
+        let epoch_before = session.layout_epoch;
+
+        let resolved = session.page_layout();
+        assert!(wordcraft_fonts::FontDb::global().is_cataloged());
+        assert!(!session.layout_provisional);
+        assert!(session.layout_epoch > epoch_before);
+        assert!(!Arc::ptr_eq(&provisional, &resolved), "provisional layout must be dropped and recomputed");
     }
 }
