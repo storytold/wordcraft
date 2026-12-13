@@ -76,16 +76,43 @@ fn new_app() -> WordApp {
     WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default())
 }
 
-/// A saved .docx (so AutoSave can cover it) in the harness.
-fn autosave_harness() -> (egui_kittest::Harness<'static, WordApp>, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("wordcraft-ui-autosave-label-{}", std::process::id()));
+/// How [`autosave_harness`] has the saved file in its window.
+#[derive(Debug, PartialEq)]
+enum Reopen {
+    /// The window that saved it.
+    No,
+    /// Opened in a fresh window, read from disk.
+    FromDisk,
+    /// Opened in a fresh window from its bytes, which only names the file.
+    FromBytes,
+}
+
+/// A saved .docx (so AutoSave can cover it), or the same file opened in a fresh window as
+/// `reopen` says, with the title bar drawn over it. `files` answers a later Save As pick.
+fn autosave_harness(
+    reopen: Reopen,
+    files: &std::sync::Arc<craft::host::ScriptedFiles>,
+) -> (egui_kittest::Harness<'static, WordApp>, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("wordcraft-ui-autosave-label-{}-{reopen:?}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("draft.docx");
-    let mut a = new_app();
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default())
+        .with_host(std::sync::Arc::new(craft::host::Host::builder(crate::APP).files(files.clone()).build()));
     a.run("text.insert", json!({"text": "Hello"})).unwrap();
     a.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
     assert!(a.autosaves(), "a saved .docx is covered by AutoSave");
+    if reopen != Reopen::No {
+        a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default())
+            .with_host(std::sync::Arc::new(craft::host::Host::builder(crate::APP).files(files.clone()).build()));
+        if reopen == Reopen::FromBytes {
+            let data = wordcraft_engine::cmd::insert::base64_encode(&std::fs::read(&path).unwrap());
+            a.execute("file.open", json!({"path": path.to_string_lossy(), "data": data})).unwrap();
+        } else {
+            a.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+        }
+        assert!(!a.autosaves(), "an opened file waits for the user's go-ahead");
+    }
     let h = harness(a);
     (h, dir)
 }
@@ -93,7 +120,8 @@ fn autosave_harness() -> (egui_kittest::Harness<'static, WordApp>, std::path::Pa
 /// #3370: clicking the AutoSave switch label toggles AutoSave on and off.
 #[test]
 fn clicking_the_autosave_label_toggles_autosave() {
-    let (mut h, dir) = autosave_harness();
+    let files = std::sync::Arc::new(craft::host::ScriptedFiles::new());
+    let (mut h, dir) = autosave_harness(Reopen::No, &files);
     assert!(h.state().autosaves());
     h.get_by_label("AutoSave").click();
     crate::test_harness::frames(&mut h, 2);
@@ -101,6 +129,35 @@ fn clicking_the_autosave_label_toggles_autosave() {
     h.get_by_label("AutoSave").click();
     crate::test_harness::frames(&mut h, 2);
     assert!(h.state().autosaves(), "and clicking it again turns it back on");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #3307: a file opened, not saved, in this window had the switch greyed out, and clicking it
+/// asked for Save As. Clicking it now turns AutoSave on for that file.
+#[test]
+fn clicking_autosave_on_an_opened_file_turns_it_on() {
+    let files = std::sync::Arc::new(craft::host::ScriptedFiles::new());
+    let (mut h, dir) = autosave_harness(Reopen::FromDisk, &files);
+    h.get_by_label("AutoSave").click();
+    crate::test_harness::frames(&mut h, 2);
+    assert!(h.state().autosaves(), "the switch turned AutoSave on");
+    assert!(h.state().dialog_host.is_empty() && h.state().file_dialog.is_none(), "without Save As");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A document opened from bytes only names its file, so the switch can't hand that file to
+/// AutoSave: it shows the block and clicking it asks for Save As, after which AutoSave is on.
+#[test]
+fn clicking_autosave_on_a_document_opened_from_bytes_asks_for_save_as() {
+    let files = std::sync::Arc::new(craft::host::ScriptedFiles::new());
+    let (mut h, dir) = autosave_harness(Reopen::FromBytes, &files);
+    assert_eq!(h.state().autosave_switch_block(), Some(crate::AutoSaveBlock::NotSavedHere));
+    let copy = dir.join("copy.docx");
+    files.queue(craft::host::Picked::Paths(vec![copy.clone()]));
+    h.get_by_label("AutoSave").click();
+    crate::test_harness::frames(&mut h, 2);
+    assert!(copy.is_file(), "Save As saved a copy");
+    assert!(h.state().autosaves(), "AutoSave covers the copy");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -247,6 +304,37 @@ fn the_status_bar_totals_are_the_word_count_dialogs_numbers() {
     assert_eq!(line(StatusCount::Words), "1 of 4 words");
     assert_eq!(line(StatusCount::Characters), "6 of 23 characters");
     assert_eq!(line(StatusCount::CharactersNoSpaces), "6 of 21 characters (no spaces)");
+}
+
+#[test]
+fn cached_status_count_words_matches_full_counts_across_edits() {
+    let mut a = new_app();
+    a.run("text.insert", json!({"text": "one two"})).unwrap();
+    assert_eq!(a.cached_status_count(StatusCount::Words), 2);
+
+    a.run("text.insert", json!({"text": " three four"})).unwrap();
+    assert_eq!(a.cached_status_count(StatusCount::Words), 4);
+    assert_eq!(a.cached_status_count(StatusCount::Words), a.cached_status_counts().words);
+    assert_eq!(a.cached_status_count(StatusCount::Characters), a.cached_status_counts().chars);
+}
+
+#[test]
+fn previews_style_gallery_reuses_arc_until_styles_change() {
+    let mut a = new_app();
+    let rev = a.session.rev();
+    let first = a.previews.style_gallery(&a.session.doc, rev);
+    let second = a.previews.style_gallery(&a.session.doc, rev);
+    assert!(std::sync::Arc::ptr_eq(&first, &second), "same rev should reuse cached style gallery Arc");
+    assert!(!first.is_empty());
+
+    a.run("text.insert", json!({"text": "changed"})).unwrap();
+    let typed = a.previews.style_gallery(&a.session.doc, a.session.rev());
+    assert!(std::sync::Arc::ptr_eq(&second, &typed), "text edit with identical style sheet reuses gallery Arc");
+
+    a.run("styles.create", json!({"name": "Stage7TestStyle", "fromSelection": false})).unwrap();
+    let updated = a.previews.style_gallery(&a.session.doc, a.session.rev());
+    assert!(!std::sync::Arc::ptr_eq(&typed, &updated), "changing styles refreshes style gallery");
+    assert!(updated.iter().any(|(_, name)| name == "Stage7TestStyle"));
 }
 
 /// The status bar's actions, through its menus by name: the count row sets the unit and is kept between
@@ -482,19 +570,42 @@ fn title_bar_controls_never_overlap_in_a_narrow_window() {
     }
 }
 
+/// Flattens nested `Shape::Vec` and replayed `Shape::PaintChunk` groups into `out`.
+fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'a egui::Shape>) {
+    fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(children) => children.iter().for_each(|c| walk(c, out)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|c| walk(&c.shape, out)),
+            other => out.push(other),
+        }
+    }
+    for clipped in shapes {
+        walk(&clipped.shape, out);
+    }
+}
+
 /// The texts the last frame painted on the row of `anchor` (its vertical middle inside theirs), each with the part of
 /// it its clip lets show.
 fn painted_on_row_of(h: &egui_kittest::Harness<'static, WordApp>, anchor: egui::Rect) -> Vec<(String, egui::Rect)> {
+    fn walk(shape: &egui::Shape, clip: egui::Rect, y: f32, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Vec(children) => children.iter().for_each(|c| walk(c, clip, y, out)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|c| walk(&c.shape, clip.intersect(c.clip_rect), y, out)),
+            egui::Shape::Text(t) => {
+                let r = shape.visual_bounding_rect().intersect(clip);
+                if r.is_positive() && r.min.y <= y && y <= r.max.y {
+                    out.push((t.galley.text().to_string(), r));
+                }
+            }
+            _ => {}
+        }
+    }
     let y = anchor.center().y;
-    h.output()
-        .shapes
-        .iter()
-        .filter_map(|c| match &c.shape {
-            egui::Shape::Text(t) => Some((t.galley.text().to_string(), c.shape.visual_bounding_rect().intersect(c.clip_rect))),
-            _ => None,
-        })
-        .filter(|(_, r)| r.is_positive() && r.min.y <= y && y <= r.max.y)
-        .collect()
+    let mut out = Vec::new();
+    for c in &h.output().shapes {
+        walk(&c.shape, c.clip_rect, y, &mut out);
+    }
+    out
 }
 
 /// #5886: the status bar's texts stop before its controls on the right; in a narrow window the ones that don't fit
@@ -550,15 +661,24 @@ fn status_fit_settles_and_resizes_without_discard_loops() {
 /// #5886: status bar controls fit is per-window and settles without repaint or discard loops across wide and narrow windows.
 #[test]
 fn status_bar_controls_width_cache_is_per_window_and_avoids_discard_loops() {
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use craft::host::{Host, InlineJobs};
+    use craft::ui::InstallSpec;
+    use craft::ui::testing::windows::FakeSystem;
     use craft_ui_test_kit::windows::Windows as Kit;
     use egui::{Pos2, Rect, ViewportId, ViewportInfo, vec2};
 
     // 1. Multi-window rendering (`Kit`): both wide (800 pt root) and narrow (400 pt child) windows
     // render together on the same egui context each frame without overwriting each other's `status_fit`.
-    let kit = Kit::new();
-    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default());
+    // Run background texture renders inline so a page-picture wake from `TextureLoader` cannot race
+    // the verification pass's `delay > Duration::ZERO` assertion.
+    let jobs = Arc::new(InlineJobs);
+    let kit = Kit::with(InstallSpec::new(craft::host::target::ShellInfo::default(), Arc::new(FakeSystem::new())).jobs(jobs.clone()));
+    let host = Host::builder(crate::APP).i18n(crate::i18n::catalogs()).lang(craft::i18n::Lang::EN).jobs(jobs).build();
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello")), crate::Services::default())
+        .with_host(Arc::new(host));
 
     let win1 = a.windows.shown();
     a.new_window();
@@ -636,13 +756,19 @@ fn status_bar_controls_width_cache_is_per_window_and_avoids_discard_loops() {
             full.drop_without_applying_deltas();
             (passes, delay)
         };
-        for _ in 0..4 {
+        // The canvas requests one repaint when its page places settle, and the next pass renders the page picture
+        // inline (`InlineJobs`) and requests one more repaint to upload it; wait for two consecutive calm passes
+        // so both the status bar and the page view are at rest before asserting the single-pass steady state.
+        let mut calm = 0;
+        for _ in 0..8 {
             let (_, delay) = run_pass(app);
             let step_ok = if expect_compact { app.chrome.status_fit.step() >= 1 } else { app.chrome.status_fit.step() == 0 };
-            if delay > Duration::ZERO && step_ok {
+            calm = if delay > Duration::ZERO && step_ok { calm + 1 } else { 0 };
+            if calm >= 2 {
                 break;
             }
         }
+        assert!(calm >= 2, "width {width}: failed to reach steady state within 8 passes");
         let settled = app.chrome.status_fit.clone();
         if expect_compact {
             assert!(settled.step() >= 1, "width {width}: settled at compact step: {settled:?}");
@@ -668,6 +794,7 @@ fn switch_track_and_knob(shapes: &[egui::epaint::ClippedShape], switch_rect: egu
     fn filled_rects(shape: &egui::Shape, inside: egui::Rect, out: &mut Vec<egui::Rect>) {
         match shape {
             egui::Shape::Vec(children) => children.iter().for_each(|c| filled_rects(c, inside, out)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|c| filled_rects(&c.shape, inside, out)),
             egui::Shape::Rect(r) if r.blur_width == 0.0 && r.fill != egui::Color32::TRANSPARENT && inside.contains_rect(r.rect) => {
                 out.push(r.rect);
             }
@@ -713,8 +840,11 @@ fn the_autosave_knob_sits_right_when_on_and_mirrors_right_to_left() {
     a.ui.language = "en".into();
     // Mark the document as saved here without touching disk (`session.dirty` stays false).
     let path = std::path::PathBuf::from("draft.docx");
+    // A save to the document's own file records both (`note_file_on_disk`): the file is read
+    // from disk, so the switch can be turned on again after it has been turned off.
     a.session.path = Some(path.clone());
-    a.autosave_path = Some(path);
+    a.autosave_path = Some(path.clone());
+    a.read_from = Some(path);
 
     let mut h = harness(a);
     // Arabic UI labels draw even when built without `CRAFT_FONTS_DIR` (embedded Arabic faces).
@@ -760,22 +890,6 @@ fn ribbon_and_chrome_buttons_have_responsive_hover_lighting_and_contrast() {
 
     fn to_color32(rgba: craft::theme::Rgba) -> egui::Color32 {
         egui::Color32::from(craft::theme::Srgba::from(rgba))
-    }
-
-    fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'a egui::Shape>) {
-        for clipped in shapes {
-            fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
-                match shape {
-                    egui::Shape::Vec(children) => {
-                        for child in children {
-                            walk(child, out);
-                        }
-                    }
-                    other => out.push(other),
-                }
-            }
-            walk(&clipped.shape, out);
-        }
     }
 
     fn find_button_fill(shapes: &[egui::epaint::ClippedShape], rect: egui::Rect) -> Option<(egui::Color32, egui::CornerRadius)> {
@@ -853,22 +967,6 @@ fn title_bar_discord_button_keeps_accent_fill_and_icon_contrast_in_wide_and_narr
 
     fn to_color32(rgba: craft::theme::Rgba) -> egui::Color32 {
         egui::Color32::from(craft::theme::Srgba::from(rgba))
-    }
-
-    fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'a egui::Shape>) {
-        for clipped in shapes {
-            fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
-                match shape {
-                    egui::Shape::Vec(children) => {
-                        for child in children {
-                            walk(child, out);
-                        }
-                    }
-                    other => out.push(other),
-                }
-            }
-            walk(&clipped.shape, out);
-        }
     }
 
     for theme in ["light", "dark"] {
@@ -967,22 +1065,6 @@ fn discord_icons_distinguish_title_bar_pill_and_ribbon_accent() {
 
     fn to_color32(rgba: craft::theme::Rgba) -> egui::Color32 {
         egui::Color32::from(craft::theme::Srgba::from(rgba))
-    }
-
-    fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'a egui::Shape>) {
-        for clipped in shapes {
-            fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
-                match shape {
-                    egui::Shape::Vec(children) => {
-                        for child in children {
-                            walk(child, out);
-                        }
-                    }
-                    other => out.push(other),
-                }
-            }
-            walk(&clipped.shape, out);
-        }
     }
 
     for theme in ["light", "dark"] {
@@ -1098,22 +1180,6 @@ fn status_bar_view_mode_toggles_and_zoom_slider_proportions() {
 
     // 2. Zoom slider thumb proportions:
     // Slider thumb is rendered as a round knob sized at glyph_md (14 pt) for ControlSize::Md.
-    fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'a egui::Shape>) {
-        for clipped in shapes {
-            fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
-                match shape {
-                    egui::Shape::Vec(children) => {
-                        for child in children {
-                            walk(child, out);
-                        }
-                    }
-                    other => out.push(other),
-                }
-            }
-            walk(&clipped.shape, out);
-        }
-    }
-
     let mut shapes = Vec::new();
     collect_shapes(&h.output().shapes, &mut shapes);
 
@@ -1125,4 +1191,356 @@ fn status_bar_view_mode_toggles_and_zoom_slider_proportions() {
         _ => false,
     });
     assert!(has_14pt_knob, "Zoom slider should paint a {glyph_md} pt thumb (ControlSize::Md) matching 14 pt IconButton icons inside {slider:?}");
+}
+
+/// The title bar's command search keeps its entries and their index between passes: building the index folds every
+/// command's labels, and an idle window repaints for its caret (#7674). New commands, or another interface language,
+/// build it again.
+#[test]
+fn the_title_bar_search_keeps_its_index_until_the_commands_or_the_language_change() {
+    struct ResetLang;
+    impl Drop for ResetLang {
+        fn drop(&mut self) {
+            crate::i18n::apply_language(crate::i18n::Lang::EN);
+        }
+    }
+    let _reset = ResetLang;
+    let index = |h: &egui_kittest::Harness<'static, WordApp>| {
+        h.state().search_cache.as_ref().map(|cache| std::sync::Arc::clone(&cache.index)).expect("the title bar's search has its index")
+    };
+
+    let mut h = harness(new_app());
+    let built = index(&h);
+    crate::test_harness::frames(&mut h, 4);
+    assert!(std::sync::Arc::ptr_eq(&built, &index(&h)), "idle passes keep the index");
+
+    let same_commands = wordcraft_engine::Registry::new(h.state().session.registry.all().to_vec());
+    h.state_mut().session.registry = std::sync::Arc::new(same_commands);
+    crate::test_harness::frames(&mut h, 1);
+    let rebuilt = index(&h);
+    assert!(!std::sync::Arc::ptr_eq(&built, &rebuilt), "a new command registry builds it again");
+
+    if crate::i18n::catalogs_embedded() {
+        h.state_mut().run("ui.language", json!({"value": "de"})).unwrap();
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(crate::i18n::current().code(), "de");
+        assert!(!std::sync::Arc::ptr_eq(&rebuilt, &index(&h)), "another interface language builds it again");
+    }
+}
+
+#[test]
+fn slot_versions_stay_stable_while_idle_or_scrolling_and_invalidate_on_changes() {
+    let mut app = new_app();
+    let tb0 = app.title_bar_slot_version().expect("title bar memoizes while closed");
+    let sb0 = app.status_bar_slot_version().expect("status bar memoizes without toast");
+    let rb0 = app.ribbon_slot_version().expect("ribbon memoizes when settled");
+    let sc0 = app.screen_bar_slot_version().expect("screen bar memoizes when closed");
+    assert_eq!(app.title_bar_slot_version(), Some(tb0));
+    assert_eq!(app.status_bar_slot_version(), Some(sb0));
+    assert_eq!(app.ribbon_slot_version(), Some(rb0));
+    assert_eq!(app.screen_bar_slot_version(), Some(sc0));
+
+    // Canvas scrolling leaves title bar and ribbon slot versions unchanged while updating status bar.
+    app.canvas.viewed_page = Some(4);
+    assert_eq!(app.title_bar_slot_version(), Some(tb0));
+    assert_eq!(app.ribbon_slot_version(), Some(rb0));
+    assert_ne!(app.status_bar_slot_version(), Some(sb0));
+
+    // Switching ribbon tab invalidates ribbon only; opening popups/keytips bypasses memoization.
+    app.run("ui.tab", json!({"tab": "Insert"})).unwrap();
+    assert_ne!(app.ribbon_slot_version(), Some(rb0));
+    app.chrome.search = true;
+    assert_eq!(app.title_bar_slot_version(), None);
+    assert_eq!(app.screen_bar_slot_version(), None);
+    app.chrome.search = false;
+    app.chrome.undo_closing = Some((vec!["Typing".into()], Default::default()));
+    assert_eq!(app.title_bar_slot_version(), None);
+    app.chrome.undo_closing = None;
+    app.keytips_active = true;
+    assert_eq!(app.ribbon_slot_version(), None);
+    assert_eq!(app.title_bar_slot_version(), None);
+
+    // Mid-word typing on the Home tab leaves title_bar and ribbon slot versions stable after the
+    // first edit makes the document dirty, while formatting changes still invalidate ribbon_slot_version.
+    app.keytips_active = false;
+    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+    app.run("text.insert", json!({"text": "a"})).unwrap();
+    let tb_dirty = app.title_bar_slot_version().expect("title bar memoizes after edit");
+    let rb_typed = app.ribbon_slot_version().expect("ribbon memoizes during Home typing");
+    app.run("text.insert", json!({"text": "b"})).unwrap();
+    assert_eq!(app.title_bar_slot_version(), Some(tb_dirty));
+    assert_eq!(app.ribbon_slot_version(), Some(rb_typed));
+    app.run("format.bold", json!({"value": true})).unwrap();
+    let rb_bold = app.ribbon_slot_version().expect("ribbon memoizes after bold");
+    assert_ne!(rb_bold, rb_typed);
+
+    // Editing a gallery pen or custom ribbon group command list invalidates ribbon_slot_version.
+    if let Some(pen) = app.session.view.draw.pens.first_mut() {
+        pen.width += 1.0;
+        let rb_pen = app.ribbon_slot_version().expect("ribbon memoizes after pen edit");
+        assert_ne!(rb_pen, rb_bold);
+    }
+    let rb_before_cmd = app.ribbon_slot_version();
+    if let Some(group) = app.session.ribbon.tabs.first_mut().and_then(|t| t.groups.first_mut()) {
+        group.commands.push("edit.paste".into());
+        assert_ne!(app.ribbon_slot_version(), rb_before_cmd);
+    }
+}
+
+#[test]
+fn status_bar_reruns_for_marks_field_codes_and_dictionary_generation_at_same_rev() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::By;
+
+    struct RemoveWord(&'static str);
+    impl Drop for RemoveWord {
+        fn drop(&mut self) {
+            wordcraft_engine::proof::remove_word(self.0);
+        }
+    }
+
+    let hidden = wordcraft_doc::CharProps { hidden: Some(true), ..Default::default() };
+    let mut doc = wordcraft_doc::Document::from_text("Visible");
+    // A short page keeps layout cheap while letting a few hidden lines or expanded fields spill onto page 2.
+    doc.last_section.page_h = 120.0;
+    doc.last_section.margin_top = 18.0;
+    doc.last_section.margin_bottom = 18.0;
+    for i in 0..8 {
+        doc.body.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&format!("Hidden line {i}"), hidden.clone())));
+    }
+    let mut app = WordApp::new(wordcraft_engine::Session::new(doc), crate::Services::default());
+    app.ui.language = "en".into();
+    for _ in 0..10 {
+        app.run("insert.field", json!({"instr": "AUTHOR \\* UPPER \\* MERGEFORMAT", "result": "x"})).unwrap();
+    }
+
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1000.0, 400.0)).build_ui_state(app_frame, app);
+    crate::test_harness::frames(&mut h, 2);
+
+    let page_button = |h: &egui_kittest::Harness<'static, WordApp>| -> String {
+        h.query_all(By::new().role(Role::Button).label_contains("Page "))
+            .next()
+            .expect("status bar page button")
+            .accesskit_node()
+            .label()
+            .expect("page button label")
+    };
+    assert_eq!(page_button(&h), "Page 1 of 1");
+
+    let rev = h.state().session.rev();
+
+    // 1. view.marks changes page count via relayout() at the same rev.
+    let sb0 = h.state().status_bar_slot_version().unwrap();
+    h.state_mut().run("view.marks", json!({"value": true})).unwrap();
+    assert_eq!(h.state().session.rev(), rev);
+    assert_ne!(h.state().status_bar_slot_version(), Some(sb0));
+    crate::test_harness::frames(&mut h, 2);
+    assert_ne!(page_button(&h), "Page 1 of 1", "status bar must rerun when view.marks changes page count");
+
+    h.state_mut().run("view.marks", json!({"value": false})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(page_button(&h), "Page 1 of 1");
+
+    // 2. prefs.marks.hidden changes page count at the same rev.
+    let sb1 = h.state().status_bar_slot_version().unwrap();
+    h.state_mut().session.prefs.marks.hidden = true;
+    assert_ne!(h.state().status_bar_slot_version(), Some(sb1));
+    crate::test_harness::frames(&mut h, 2);
+    assert_ne!(page_button(&h), "Page 1 of 1", "status bar must rerun when prefs.marks.hidden changes page count");
+
+    h.state_mut().session.prefs.marks.hidden = false;
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(page_button(&h), "Page 1 of 1");
+
+    // 3. view.fieldCodes changes page count via relayout() at the same rev.
+    let sb2 = h.state().status_bar_slot_version().unwrap();
+    h.state_mut().run("view.fieldCodes", json!({"value": true})).unwrap();
+    assert_eq!(h.state().session.rev(), rev);
+    assert_ne!(h.state().status_bar_slot_version(), Some(sb2));
+    crate::test_harness::frames(&mut h, 2);
+    assert_ne!(page_button(&h), "Page 1 of 1", "status bar must rerun when view.field_codes changes page count");
+
+    // 4. dictionary_generation() invalidates both status_bar and Review-tab ribbon versions at the same rev.
+    h.state_mut().run("ui.tab", json!({"tab": "Review"})).unwrap();
+    let sb_dict = h.state().status_bar_slot_version().unwrap();
+    let rb_dict = h.state().ribbon_slot_version().unwrap();
+    let _guard = RemoveWord("slotversionprobe42");
+    wordcraft_engine::proof::add_word("slotversionprobe42");
+    assert_eq!(h.state().session.rev(), rev);
+    assert_ne!(h.state().status_bar_slot_version(), Some(sb_dict));
+    assert_ne!(h.state().ribbon_slot_version(), Some(rb_dict));
+}
+
+#[test]
+fn ribbon_reruns_for_non_rev_state() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::By;
+
+    let mut app = new_app();
+    app.ui.language = "en".into();
+    app.run("insert.table", json!({"rows": 2, "cols": 2})).unwrap();
+    app.run("ui.tab", json!({"tab": "Table Layout"})).unwrap();
+
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(2000.0, 360.0)).build_ui_state(app_frame, app);
+    crate::test_harness::frames(&mut h, 2);
+
+    // 1. table_tool toggles Draw Table selected state and clears on Escape at the same rev.
+    let draw_toggled = |h: &egui_kittest::Harness<'static, WordApp>| -> Option<Toggled> {
+        h.query_all(By::new().role(Role::Button).label_contains("Draw"))
+            .find(|n| n.accesskit_node().label().is_some_and(|l| l.contains("Table")))
+            .expect("Draw Table ribbon button")
+            .accesskit_node()
+            .toggled()
+    };
+    assert_eq!(draw_toggled(&h), Some(Toggled::False));
+    let rev = h.state().session.rev();
+    let rb_table = h.state().ribbon_slot_version().unwrap();
+    h.state_mut().run("table.draw", json!({"on": true})).unwrap();
+    assert_eq!(h.state().session.rev(), rev);
+    assert_ne!(h.state().ribbon_slot_version(), Some(rb_table));
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(draw_toggled(&h), Some(Toggled::True), "Draw Table button must show selected");
+
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(h.state().session.rev(), rev);
+    assert_eq!(draw_toggled(&h), Some(Toggled::False), "Draw Table button must clear after Escape");
+
+    // 2. bib_style and doc.sources on References tab at the same rev.
+    h.state_mut().run("ui.tab", json!({"tab": "References"})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert!(h.query_by_label("Style: APA").is_some(), "expected initial APA style button");
+    let rb_bib = h.state().ribbon_slot_version().unwrap();
+    h.state_mut().session.bib_style = "MLA".into();
+    assert_ne!(h.state().ribbon_slot_version(), Some(rb_bib));
+    crate::test_harness::frames(&mut h, 2);
+    assert!(h.query_by_label("Style: MLA").is_some(), "ribbon must rerun to show Style: MLA");
+
+    let rb_src = h.state().ribbon_slot_version().unwrap();
+    h.state_mut().session.doc.sources.push(wordcraft_doc::Source {
+        tag: "S1".into(),
+        author: "Doe".into(),
+        title: "Book".into(),
+        ..Default::default()
+    });
+    assert_ne!(h.state().ribbon_slot_version(), Some(rb_src));
+
+    // 3. session.merge on Mailings tab at the same rev.
+    h.state_mut().run("ui.tab", json!({"tab": "Mailings"})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    let rb_merge = h.state().ribbon_slot_version().unwrap();
+    h.state_mut().session.merge.rows = vec![vec!["Alice".into()], vec!["Bob".into()]];
+    h.state_mut().session.merge.record = 1;
+    assert_ne!(h.state().ribbon_slot_version(), Some(rb_merge));
+    crate::test_harness::frames(&mut h, 2);
+    let record_val = h.get_by_role_and_label(Role::SpinButton, "Record").accesskit_node().numeric_value();
+    assert_eq!(record_val, Some(2.0), "Mailings tab must rerun to show updated record number");
+
+    // 4. session.units(), canvas.link_from, ui.nav_tab, and remembered split-button colours at the same rev.
+    let rb_units = h.state().ribbon_slot_version().unwrap();
+    h.state_mut().session.prefs.units = Some(wordcraft_geom::Unit::Centimeters);
+    assert_ne!(h.state().ribbon_slot_version(), Some(rb_units));
+
+    let rb_link = h.state().ribbon_slot_version().unwrap();
+    h.state_mut().canvas.link_from = Some(wordcraft_doc::Pos::body(0, 0));
+    assert_ne!(h.state().ribbon_slot_version(), Some(rb_link));
+
+    let rb_nav = h.state().ribbon_slot_version().unwrap();
+    h.state_mut().ui.nav_tab = "results".into();
+    assert_ne!(h.state().ribbon_slot_version(), Some(rb_nav));
+
+    let rb_fc = h.state().ribbon_slot_version().unwrap();
+    h.state_mut().canvas.last_font_color = "0070C0".into();
+    assert_ne!(h.state().ribbon_slot_version(), Some(rb_fc));
+
+    let rb_sh = h.state().ribbon_slot_version().unwrap();
+    h.state_mut().canvas.last_shading = "E97132".into();
+    assert_ne!(h.state().ribbon_slot_version(), Some(rb_sh));
+
+    let rb_hl = h.state().ribbon_slot_version().unwrap();
+    h.state_mut().canvas.last_highlight = "cyan".into();
+    assert_ne!(h.state().ribbon_slot_version(), Some(rb_hl));
+    assert_eq!(h.state().session.rev(), rev);
+}
+
+#[test]
+fn ribbon_view_tab_and_context_menu_rerun_without_closing() {
+    use egui::accesskit::{Role, Toggled};
+
+    // 1. session.windows on View tab at the same rev (using window_ui so arrange::poll doesn't overwrite test state).
+    let mut win_app = new_app();
+    win_app.ui.language = "en".into();
+    win_app.run("ui.tab", json!({"tab": "View"})).unwrap();
+    let mut wh =
+        crate::test_harness::builder().with_size(egui::vec2(2000.0, 360.0)).build_ui_state(|ui, app: &mut WordApp| app.window_ui(ui), win_app);
+    crate::test_harness::frames(&mut wh, 2);
+    let sync_toggled = |h: &egui_kittest::Harness<'static, WordApp>| -> Option<Toggled> {
+        h.get_by_role_and_label(Role::Button, "Synchronous Scrolling").accesskit_node().toggled()
+    };
+    assert_eq!(sync_toggled(&wh), Some(Toggled::False));
+    let win_rev = wh.state().session.rev();
+    let rb_win = wh.state().ribbon_slot_version().unwrap();
+    wh.state_mut().session.windows.sync_scroll = true;
+    assert_eq!(wh.state().session.rev(), win_rev);
+    assert_ne!(wh.state().ribbon_slot_version(), Some(rb_win));
+    crate::test_harness::frames(&mut wh, 2);
+    assert_eq!(sync_toggled(&wh), Some(Toggled::True), "View tab must rerun when session.windows changes");
+
+    // 2. Ribbon context menu advances ribbon_slot_version each frame (keeping MemoView's Id) and stays open across idle frames.
+    wh.state_mut().run("ui.tab", json!({"tab": "Home"})).unwrap();
+    crate::test_harness::frames(&mut wh, 2);
+    let bold_pos = wh.get_by_role_and_label(Role::Button, "Bold").rect().center();
+    click_at(&mut wh, bold_pos, egui::PointerButton::Secondary);
+    assert!(wh.query_by_label("Customize the Ribbon…").is_some(), "ribbon context menu must open");
+    assert!(wh.state().chrome.ribbon_context_menu);
+    let v_open = wh.state().ribbon_slot_version().expect("keeps MemoView mounted so Ribbon Id stays stable");
+    crate::test_harness::frames(&mut wh, 3);
+    assert!(wh.query_by_label("Customize the Ribbon…").is_some(), "ribbon context menu must stay open across idle frames");
+    assert_ne!(wh.state().ribbon_slot_version(), Some(v_open), "version advances per frame while context menu is open");
+
+    wh.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut wh, 2);
+    assert!(wh.query_by_label("Customize the Ribbon…").is_none(), "Escape closes the ribbon context menu");
+    assert!(!wh.state().chrome.ribbon_context_menu);
+    let v_closed = wh.state().ribbon_slot_version().expect("ribbon memoizes again once context menu closes");
+    crate::test_harness::frames(&mut wh, 2);
+    assert_eq!(wh.state().ribbon_slot_version(), Some(v_closed));
+}
+
+#[test]
+fn status_bar_version_tracks_layout_inputs_outside_rev_and_ignores_expired_messages() {
+    let mut app = new_app();
+    app.ui.language = "en".into();
+    let rev = app.session.rev();
+
+    // An expired message no longer holds the bar live (the field is only cleared on a document switch).
+    app.status = Some(crate::Status { text: "done".into(), until: 0.0, tone: craft::theme::variant::Tone::Neutral });
+    assert!(app.status_message().is_none());
+    let sb0 = app.status_bar_slot_version().expect("an expired status message must not keep the bar live");
+    app.status("shown now");
+    assert_eq!(app.status_bar_slot_version(), None, "a message still showing runs the bar live");
+    app.status = None;
+
+    // Layout inputs that relayout() without bumping rev: Review > Display for Review, and Read Mode sizing.
+    let changed = |app: &mut WordApp, f: &dyn Fn(&mut WordApp), what: &str| {
+        let before = app.status_bar_slot_version().unwrap();
+        f(app);
+        assert_eq!(app.session.rev(), rev);
+        assert_ne!(app.status_bar_slot_version(), Some(before), "{what}");
+    };
+    changed(&mut app, &|a| a.session.view.show_markup = !a.session.view.show_markup, "show_markup");
+    changed(&mut app, &|a| a.session.view.read_width += 10.0, "read_width");
+    changed(&mut app, &|a| a.session.view.read_height += 10.0, "read_height");
+    changed(&mut app, &|a| a.session.view.read_line_spacing = Some(1.5), "read_line_spacing");
+    changed(&mut app, &|a| a.session.view.read_column_width = Some(480.0), "read_column_width");
+    changed(&mut app, &|a| a.chrome.page_total += 1, "page_total");
+    assert_ne!(app.status_bar_slot_version(), Some(sb0));
+
+    // The ribbon shows these toggles too.
+    let rb = app.ribbon_slot_version().unwrap();
+    app.session.view.field_codes = !app.session.view.field_codes;
+    let rb1 = app.ribbon_slot_version().unwrap();
+    assert_ne!(rb1, rb, "field_codes");
+    app.session.prefs.marks.hidden = !app.session.prefs.marks.hidden;
+    assert_ne!(app.ribbon_slot_version(), Some(rb1), "prefs.marks.hidden");
 }

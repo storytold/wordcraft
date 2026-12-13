@@ -154,6 +154,18 @@ fn screen_hinting_refuses_hostile_sizes() {
     assert!(db.hinted_outline(&face, u32::MAX, 20.0).is_none_or(|o| o.elements().is_empty()));
 }
 
+#[test]
+fn bounded_outline_cache_evicts_oldest_incrementally() {
+    let mut c = BoundedCache::new(2);
+    c.insert(1u32, "a");
+    c.insert(2u32, "b");
+    c.insert(3u32, "c");
+    assert_eq!(c.len(), 2);
+    assert!(c.get(&1).is_none(), "oldest entry evicted");
+    assert_eq!(c.get(&2), Some(&"b"), "newer entry retained");
+    assert_eq!(c.get(&3), Some(&"c"));
+}
+
 /// The issue's run (#1549): Thai letters and digits, Latin letters, digits and the baht sign.
 const THAI_RUN: &str = "[D] น้ำ ค่ำ ปั้น ฝั่ง ปู่ ๑๒๓๔๕๖๗๘๙๐ ฿1,250.50";
 
@@ -470,4 +482,17 @@ fn named_instances_and_collection_members_are_capped() {
     // The face counts above are what tell the old code (a face per member) apart; the time
     // (under 0.1 s on a loaded machine) only backs up "read once", with room for a busy CI.
     assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+}
+
+#[test]
+fn missing_calibri_without_carlito_reports_the_drawn_fallback() {
+    let db = FontDb::with_font_dirs(Vec::new());
+    db.set_system_fallback(false);
+    db.faces.write().unwrap().retain(|face| !face.family.eq_ignore_ascii_case("Carlito"));
+    assert!(!db.has_family("Carlito"));
+
+    let word = crate::word::core_metric_font("Calibri").unwrap();
+    let resolved = crate::word::resolve_with_db(&db, word, false, false);
+    assert!(!crate::word::metric_compatible(word, &resolved.face.family));
+    assert!(db.has_family(&resolved.face.family), "the notice names the face actually drawn");
 }
