@@ -566,6 +566,92 @@ fn save_as_saves_in_wordcraft_when_the_system_dialog_never_shows() {
     assert!(back.plain_text(wordcraft_doc::StoryRef::Body).contains("Saved past a silent portal"));
 }
 
+/// Browse always opens a separate document, even if an Insert Object picker is waiting.
+#[test]
+#[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
+fn open_page_browse_opens_a_document_instead_of_inserting_it() {
+    use wordcraft_doc::{Document, StoryRef};
+
+    let dir = std::env::temp_dir().join(format!("wordcraft-open-pending-object-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let original = dir.join("original.docx");
+    let picked = dir.join("picked.docx");
+    let saved = wordcraft_engine::io::save_bytes("original.docx", &Document::from_text("Original file")).unwrap();
+    let new_bytes = wordcraft_engine::io::save_bytes("picked.docx", &Document::from_text("Separate document")).unwrap();
+    std::fs::write(&original, &saved).unwrap();
+    std::fs::write(&picked, &new_bytes).unwrap();
+
+    for (pending_object, cancel) in [(true, false), (true, true), (false, false)] {
+        let files = Arc::new(ScriptedFiles::held());
+        let mut app = app_with_files(&files);
+        app.open_file(original.to_str().unwrap(), None).unwrap();
+        app.run("text.insert", json!({"text": "Unsaved "})).unwrap();
+        let original_id = app.session.document_id();
+        let draft = app.session.doc.clone();
+        let caret = app.session.sel.clone();
+        if pending_object {
+            app.run("insert.object", json!({})).unwrap();
+        }
+        let mut h = file_page(app, "open");
+        h.get_by_label("Browse in WordCraft…").click();
+        h.run_steps(4);
+        let requests = files.requests();
+        assert_eq!(requests.len(), if pending_object { 2 } else { 1 });
+        let browse = requests.last().unwrap();
+        assert_eq!(browse.purpose, "document");
+        assert!(browse.fallback);
+        assert!(h.query_by_label("Continue Insert Object…").is_none());
+
+        let answer = if cancel { Picked::Cancelled } else { Picked::Paths(vec![picked.clone()]) };
+        assert!(files.answer(answer).is_some());
+        h.run_steps(4);
+        let app = h.state_mut();
+        assert!(!app.file_dialog_open());
+        assert!(files.answer(Picked::Cancelled).is_none(), "the abandoned system picker was forgotten");
+        if cancel {
+            assert!(app.ui.backstage);
+            assert_eq!(app.session.document_id(), original_id);
+        } else {
+            assert_ne!(app.session.document_id(), original_id);
+            assert_eq!(app.session.path.as_deref(), Some(picked.as_path()));
+            assert_eq!(app.session.doc.plain_text(StoryRef::Body), "Separate document");
+            app.show_document(original_id).unwrap();
+        }
+        assert_eq!(app.session.doc, draft);
+        assert_eq!(app.session.sel, caret);
+        assert!(app.session.dirty);
+        assert_eq!(std::fs::read(&original).unwrap(), saved);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The named recovery action still continues the original insertion in the same document.
+#[test]
+#[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
+fn open_page_can_continue_the_pending_object_picker() {
+    let file = std::env::temp_dir().join(format!("wordcraft-recover-object-{}.txt", std::process::id()));
+    std::fs::write(&file, "Recovered insertion").unwrap();
+    let files = Arc::new(ScriptedFiles::held());
+    let mut app = app_with_files(&files);
+    let document = app.session.document_id();
+    app.run("insert.object", json!({})).unwrap();
+    let mut h = file_page(app, "open");
+    h.get_by_label("Continue Insert Object…").click();
+    h.run_steps(4);
+    let requests = files.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].purpose, "object");
+    assert!(requests[1].fallback);
+    assert!(files.answer(Picked::Paths(vec![file.clone()])).is_some());
+    h.run_steps(4);
+    assert!(!h.state().file_dialog_open());
+    assert_eq!(h.state().session.document_id(), document);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Recovered insertion");
+    assert!(h.state().session.dirty);
+    assert!(files.answer(Picked::Cancelled).is_none());
+    std::fs::remove_file(file).unwrap();
+}
+
 /// #3535: File › Export offers WordCraft's own chooser as well, for its formats: the request
 /// asks for the fallback with the PDF type.
 #[test]
@@ -666,6 +752,55 @@ fn backstage_save_browse_native_dialog_lands_on_the_document() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!h.state().ui.backstage, "backstage closes once saved");
     assert!(h.state().has_document(), "the document stays open after Save");
+}
+
+/// The Web Browse button hands off one Save As with the document bytes. A cancelled
+/// browser request leaves the original document and its unsaved changes intact.
+#[test]
+fn backstage_web_save_as_browse_uses_the_browser_save_ticket() {
+    use craft::host::{PickId, PickKind};
+
+    let name = "Browser note.docx";
+    for cancelled in [false, true] {
+        let files = Arc::new(if cancelled { ScriptedFiles::held().in_browser() } else { ScriptedFiles::new().in_browser().saving_suggested() });
+        let mut a = app_with_files(&files);
+        a.session.doc.core.title = "Browser note".into();
+        let text = "Text saved through Browse";
+        a.run("text.insert", json!({"text": text})).unwrap();
+        let document = a.session.document_id();
+        let core_before = a.session.doc.core.clone();
+        let mut h = file_page(a, "home");
+        h.get_by_label("Save As").click();
+        h.run_steps(4);
+        h.get_by_label("Browse…").click();
+        h.run_steps(6);
+
+        let requests = files.requests();
+        assert_eq!(requests.len(), 1, "Browse starts one file request");
+        assert_eq!(requests[0].kind, PickKind::Save);
+        assert_eq!(requests[0].file_name.as_deref(), Some(name));
+        assert!(requests[0].save_as, "the host receives Save As");
+        let path = std::path::Path::new(name);
+        if cancelled {
+            assert_eq!(files.open(), 1, "the host has the outstanding save ticket");
+            assert!(files.answer_to(PickId(1), Picked::Cancelled));
+            h.run_steps(6);
+            assert!(h.state().session.dirty);
+            assert!(h.state().session.path.is_none());
+            assert_eq!(h.state().session.doc.core, core_before);
+            assert!(files.file(path).is_none());
+        } else {
+            let bytes = files.file(path).expect("Browse passes DOCX bytes to the host");
+            let saved = wordcraft_engine::io::open_bytes(name, &bytes).unwrap();
+            assert_eq!(saved.plain_text(wordcraft_doc::StoryRef::Body), text);
+            assert!(!h.state().session.dirty);
+            assert!(!h.state().ui.backstage);
+        }
+        assert_eq!(files.open(), 0);
+        assert_eq!(files.requests().len(), 1);
+        assert_eq!(h.state().session.document_id(), document);
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), text);
+    }
 }
 
 /// The Save As page's own render loop skips the status bar while Backstage is open, so a

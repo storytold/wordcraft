@@ -204,15 +204,12 @@ fn east_asian_theme_script_fonts_follow_the_theme_language() {
     crate::test_fonts();
     use wordcraft_doc::props::ThemeFont;
 
-    for (lang, script) in [("zh-CN", "Hans"), ("zh-TW", "Hant"), ("zh-Hant-CN", "Hant"), ("ja-JP", "Jpan"), ("ko-KR", "Hang")] {
+    for script in ["Hans", "Hant", "Jpan", "Hang"] {
         for (scheme, slot) in [("major", ThemeFont::MajorEastAsia), ("minor", ThemeFont::MinorEastAsia)] {
             let mut d = Document::from_text("漢A漢");
             Arc::make_mut(&mut d.styles).default_chr.font_ea = Some("宋体".into());
             para0(&mut d).format(0, 7, &|c: &mut CharProps| c.font_ea_theme = Some(slot)).unwrap();
-            let settings = format!(
-                r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:themeFontLang w:eastAsia="{lang}"/></w:settings>"#
-            );
-            d.passthrough.insert("wordcraft:settings.orig".into(), Arc::new(settings.into_bytes()));
+            d.settings.theme_ea_script = Some(script.into());
             d.passthrough.insert("wordcraft:theme.fonts".into(), Arc::new(format!("{scheme}\tface\tea\tSource Serif 4\n").into_bytes()));
             let main = gaps(&d);
             assert!(main.iter().all(|g| *g == 0.0));
@@ -221,7 +218,7 @@ fn east_asian_theme_script_fonts_follow_the_theme_language() {
                 "wordcraft:theme.fonts".into(),
                 Arc::new(format!("{scheme}\tface\tea\t\n{scheme}\tscript\t{script}\tSource Serif 4\n").into_bytes()),
             );
-            assert_eq!(gaps(&d), main, "{scheme}: {lang}/{script}");
+            assert_eq!(gaps(&d), main, "{scheme}: {script}");
 
             // A nonempty main face takes precedence over the script entry.
             d.passthrough.insert(
@@ -231,6 +228,23 @@ fn east_asian_theme_script_fonts_follow_the_theme_language() {
             assert!(gaps(&d).iter().any(|g| *g > 0.0), "{scheme}: main face wins");
         }
     }
+
+    // Changing `theme_ea_script` invalidates a reused `LayoutCache`.
+    let mut d = Document::from_text("漢A漢");
+    Arc::make_mut(&mut d.styles).default_chr.font_ea = Some("宋体".into());
+    para0(&mut d).format(0, 7, &|c: &mut CharProps| c.font_ea_theme = Some(ThemeFont::MinorEastAsia)).unwrap();
+    d.passthrough.insert("wordcraft:theme.fonts".into(), Arc::new(b"minor\tface\tea\t\nminor\tscript\tJpan\tSource Serif 4\n".to_vec()));
+    d.settings.theme_ea_script = Some("Jpan".into());
+    let mut cache = LayoutCache::new();
+    let jpan = first_para(&layout(&d, &mut cache, &LayoutOptions::default()));
+    d.settings.theme_ea_script = Some("Hans".into());
+    let hans = first_para(&layout(&d, &mut cache, &LayoutOptions::default()));
+    assert!(!Arc::ptr_eq(&jpan, &hans), "changing theme_ea_script invalidates LayoutCache");
+    let advs = |p: &ParaLayout| p.clusters.iter().map(|c| (c.adv * 100.0).round() / 100.0).collect::<Vec<f32>>();
+    let fresh_hans = first_para(&lay(&d));
+    assert_eq!(advs(&hans), advs(&fresh_hans));
+    let total = |p: &ParaLayout| p.clusters.iter().map(|c| c.adv).sum::<f32>();
+    assert!(total(&hans) > total(&jpan), "updated theme_ea_script restores autospace");
 }
 
 #[test]
