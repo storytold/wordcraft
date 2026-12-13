@@ -379,7 +379,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         let f = match zip.by_index(i) {
             Ok(f) => f,
             Err(_) => {
-                let msg = format_unreadable_note(i, name_parts.as_ref().map(|(n, _)| n.as_str()), &case_collided_names);
+                let msg = format_unreadable_note(i, name_parts.as_ref().map(|(n, _)| n.as_str()), has_case_collisions);
                 record_read_note(
                     &mut pending_read_notes,
                     has_case_collisions,
@@ -1922,22 +1922,11 @@ struct PendingReadNote {
     message: String,
 }
 
-/// Format an entry open-failure note: named entries inside a case-collision group omit their
-/// archive index so reordering central-directory records does not change note text; non-colliding
-/// entries keep the original `entry N (name)` format.
-fn format_unreadable_note(index: usize, name: Option<&str>, case_collided_names: &HashSet<String>) -> String {
-    observation_contract! {
-        rules: "-";
-        collections: "type.HashSet*1";
-        scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
-        package_loss: "independent";
-    }
-
-    if let Some(n) = name
-        && has_case_collision_name(case_collided_names, n)
-    {
+/// Format an entry open-failure note: in colliding archives, named entries omit their archive
+/// index so reordering central-directory records does not change note text; non-colliding
+/// archives keep the original `entry N (name)` format.
+fn format_unreadable_note(index: usize, name: Option<&str>, has_case_collisions: bool) -> String {
+    if has_case_collisions && let Some(n) = name {
         return format!("part {n} could not be read from the archive and was not checked");
     }
     let described = match name {

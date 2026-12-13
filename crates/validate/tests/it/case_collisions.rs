@@ -1537,3 +1537,51 @@ fn cr5_4903320484_unrelated_collision_preserves_archive_order_slash_alias_lookup
         reports[0].findings
     );
 }
+
+/// CR 4903320492: in a colliding archive, even an unrelated named unreadable entry (`word/u.xml`)
+/// must emit a stable part-named note without an order-dependent `entry {index}` prefix, while a
+/// non-colliding archive retains the original `entry {index} ({name})` text.
+#[test]
+fn cr5_4903320492_unrelated_unreadable_entry_note_is_order_independent_in_colliding_archive() {
+    let base = Doc::minimal();
+    let records: Vec<Record> = {
+        let mut r: Vec<Record> = base.entries.iter().map(|(name, body)| Record::new(name.as_str(), 0, body)).collect();
+        r.push(Record::new("A.dat", 0, b"a"));
+        r.push(Record::new("a.dat", 0, b"b"));
+        r.push(Record::new("word/u.xml", 0, b"<u/>"));
+        r
+    };
+    let prefix_len = base.entries.len();
+    let extra_indices: Vec<usize> = (prefix_len..records.len()).collect();
+    let reports: Vec<Report> = permutations(&extra_indices)
+        .into_iter()
+        .map(|perm| {
+            let mut order: Vec<usize> = (0..prefix_len).collect();
+            order.extend(perm);
+            let bytes = claim_entry_method(&build_with_cd_order(&records, &order), "word/u.xml", 12);
+            validate_bytes(&bytes)
+        })
+        .collect();
+
+    assert_all_permutations_invariant(&reports, "CR 4903320492 unrelated unreadable entry in colliding archive");
+    assert!(
+        reports[0].coverage_notes.iter().any(|n| n == "part word/u.xml could not be read from the archive and was not checked"),
+        "expected stable part-named note for word/u.xml: {:?}",
+        reports[0].coverage_notes
+    );
+    assert!(
+        !reports[0].coverage_notes.iter().any(|n| n.contains("entry ") && n.contains("word/u.xml")),
+        "colliding archive must not embed archive index in word/u.xml note: {:?}",
+        reports[0].coverage_notes
+    );
+
+    // Non-colliding control retains the indexed format `entry {index} (word/u.xml)`.
+    let mut non_colliding = Doc::minimal();
+    non_colliding.set("word/u.xml", "<u/>");
+    let control = validate_bytes(&claim_entry_method(&non_colliding.build(), "word/u.xml", 12));
+    assert!(
+        control.coverage_notes.iter().any(|n| n.starts_with("entry ") && n.contains("(word/u.xml)")),
+        "non-colliding archive must keep indexed note format: {:?}",
+        control.coverage_notes
+    );
+}
