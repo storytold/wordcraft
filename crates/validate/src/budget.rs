@@ -6,14 +6,22 @@
 //!
 //! # Construction boundaries and cost basis
 //!
-//! [`RawCandidate`] can be constructed only from two trusted parser/reader boundaries:
-//! - [`RawCandidate::from_attribute`] from `quick-xml` [`Attribute`] values (raw, unnormalized
-//!   attribute bytes before XML 1.0 normalization or reference expansion), and
-//! - [`RawCandidate::from_entry`] from the package reader's [`crate::package::Entry`] values
-//!   (stored raw part bytes).
+//! [`RawCandidate`] offers exactly two construction paths, both from raw sources:
+//! - [`RawCandidate::from_attribute`] from `quick-xml` [`Attribute`] values (the
+//!   attribute's value bytes as the reader presents them, before XML 1.0
+//!   normalization or reference expansion), and
+//! - [`RawCandidate::from_entry`] from the package reader's
+//!   [`crate::package::Entry`] values (the entry's stored bytes).
 //!
-//! No constructor accepts [`crate::xml::AttrValue`], a generic string (`&str`), or a generic byte
-//! slice (`&[u8]`).
+//! No constructor accepts [`crate::xml::AttrValue`], a generic string (`&str`),
+//! or a generic byte slice (`&[u8]`), and the charged cost is always the length
+//! of the slice a constructor was given. That is a crate-internal boundary
+//! discipline, not a provenance proof: both carrier types can be assembled by
+//! other code inside this crate, so a caller could hand a constructor a carrier
+//! whose bytes were normalized upstream, and the meter would charge those bytes
+//! as given. Type-level sealing — opaque raw values issued at XML extraction
+//! and package loading, with private construction — is future work and is not
+//! claimed here.
 //!
 //! # Call-order monotonicity and adoption requirements
 //!
@@ -32,12 +40,13 @@
 
 use quick_xml::events::attributes::Attribute;
 
-/// Single-use, unnormalized source slice for one encountered candidate.
+/// Single-use source slice for one encountered candidate.
 ///
-/// Construction is restricted to the XML reader boundary ([`Self::from_attribute`]) and the
-/// package reader boundary ([`Self::from_entry`]); normalized types such as
-/// [`crate::xml::AttrValue`], generic strings, and generic byte slices are intentionally not
-/// accepted.
+/// The only construction paths offered are [`Self::from_attribute`] and [`Self::from_entry`];
+/// normalized types such as [`crate::xml::AttrValue`], generic strings (`&str`), and generic byte
+/// slices (`&[u8]`) are intentionally not accepted. The charged cost is the length of the slice
+/// the constructor was given — see the module docs for the exact scope of that guarantee
+/// (crate-internal boundary discipline, not a provenance proof).
 ///
 /// Neither `Clone` nor `Copy` is implemented so a constructed candidate can be consumed and
 /// charged at most once.
@@ -50,10 +59,11 @@ impl<'a> RawCandidate<'a> {
         Self(attr.value.as_ref())
     }
 
-    /// Construct a candidate from a package reader [`crate::package::Entry`]'s stored raw bytes.
+    /// Construct a candidate from a package reader [`crate::package::Entry`]'s stored bytes.
     ///
     /// Returns `None` if and only if `entry.bytes` is `None` (for example, a directory or an
-    /// unreadable entry); otherwise charges the stored bytes' raw length.
+    /// unreadable entry); otherwise the returned candidate borrows the stored bytes for a
+    /// subsequent [`CandidateBudget::charge`], which is what debits their length.
     pub(crate) fn from_entry(entry: &'a crate::package::Entry) -> Option<Self> {
         observation_contract! {
             rules: "-";
@@ -140,8 +150,9 @@ impl Encounter<'_> {
 /// - Charges append strictly in **call order** with no reorder, refund, release, decrement, or
 ///   reset method, and neither `Clone` nor `Copy` is implemented so callers cannot snapshot and
 ///   roll back a budget.
-/// - Each [`RawCandidate`] is single-use and can be charged at most once, on raw unnormalized byte
-///   length from [`RawCandidate::from_attribute`] or [`RawCandidate::from_entry`] only.
+/// - Each [`RawCandidate`] is single-use and can be charged at most once, on the byte length of
+///   the slice supplied through [`RawCandidate::from_attribute`] or [`RawCandidate::from_entry`] —
+///   the only construction paths offered.
 /// - Findings can only be charged through the scoped [`Encounter`] handle returned by
 ///   [`Self::charge`].
 /// - Exhaustion is a latched, queryable state ([`Self::exhausted`]), never an error.
@@ -613,5 +624,25 @@ mod tests {
         assert_eq!(budget.candidates_charged(), 2);
         assert_eq!(budget.bytes_charged(), 11);
         assert!(!budget.exhausted());
+    }
+
+    /// Compile-time pin asserting that neither `RawCandidate` nor `CandidateBudget` implements
+    /// `Clone` — and therefore neither implements `Copy`, since `Copy` requires `Clone`.
+    ///
+    /// Uses trait-ambiguity resolution: `AmbiguousIfClone<()>` has a blanket impl for every type,
+    /// while `AmbiguousIfClone<u8>` is implemented only when `T: Clone`. Calling
+    /// `<T as AmbiguousIfClone<_>>::assert_not_clone()` resolves unambiguously to the blanket impl
+    /// iff `T` does not implement `Clone`; adding `Clone` (or `Copy`) makes the type parameter
+    /// ambiguous and fails test compilation.
+    #[test]
+    fn raw_candidate_and_budget_do_not_implement_clone_or_copy() {
+        trait AmbiguousIfClone<A> {
+            fn assert_not_clone() {}
+        }
+        impl<T: ?Sized> AmbiguousIfClone<()> for T {}
+        impl<T: Clone> AmbiguousIfClone<u8> for T {}
+
+        <RawCandidate<'_> as AmbiguousIfClone<_>>::assert_not_clone();
+        <CandidateBudget as AmbiguousIfClone<_>>::assert_not_clone();
     }
 }
