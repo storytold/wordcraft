@@ -1649,3 +1649,68 @@ fn cr5_4903320486_colliding_content_types_retains_unanimous_type_evidence() {
         );
     }
 }
+
+/// CR 4903320488: when `_rels/.rels` twins case-collide, keep root identity ambiguous but evaluate
+/// entry-point profile evidence separately: unanimous complete Strict twins must still trigger the
+/// Strict unsupported gate and skip Transitional checks, while disagreeing or unavailable twins
+/// must never infer a profile.
+#[test]
+fn cr5_4903320488_colliding_package_rels_preserves_unanimous_strict_gate() {
+    let strict_rels = rels_xml(
+        r#"<Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/>"#,
+    );
+    let strict_doc = r#"<w:document xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main"><w:body><w:p/></w:body></w:document>"#;
+
+    // 1. Unanimous complete Strict twins: must hit the Strict gate and skip Transitional checks.
+    {
+        let mut base = Doc::minimal();
+        base.remove("_rels/.rels");
+        base.set_document_raw(strict_doc);
+        base.set("word/undeclared.bin", "raw");
+        let reports = validate_cd_permutations(&base, &[("_rels/.rels", strict_rels.clone()), ("_Rels/.rels", strict_rels.clone())]);
+        assert_all_permutations_invariant(&reports, "CR 4903320488 unanimous Strict colliding _rels/.rels");
+        assert!(
+            reports[0].coverage_notes.iter().any(|n| n.contains("Strict OOXML profile is unsupported")),
+            "unanimous complete Strict twins must trigger the Strict unsupported gate: {:?}",
+            reports[0].coverage_notes
+        );
+        assert!(
+            !reports[0].checks_run.contains(&"XML-MALFORMED") && !reports[0].checks_run.contains(&"CT-UNDECLARED"),
+            "Strict gate must skip Transitional document checks: {:?}",
+            reports[0].checks_run
+        );
+        assert!(
+            !reports[0].findings.iter().any(|f| f.rule == "CT-UNDECLARED"),
+            "Strict gate must not emit Transitional CT-UNDECLARED findings: {:?}",
+            reports[0].findings
+        );
+    }
+
+    // 2. Disagreeing twins (Strict vs Transitional, and Strict vs empty): never infer Strict.
+    for other_rels in [package_rels_xml(), rels_xml("")] {
+        let mut base = Doc::minimal();
+        base.remove("_rels/.rels");
+        let reports = validate_cd_permutations(&base, &[("_rels/.rels", strict_rels.clone()), ("_Rels/.rels", other_rels)]);
+        assert_all_permutations_invariant(&reports, "CR 4903320488 disagreeing colliding _rels/.rels");
+        assert!(
+            !reports[0].coverage_notes.iter().any(|n| n.contains("Strict OOXML profile is unsupported")),
+            "disagreeing twins must not infer Strict profile: {:?}",
+            reports[0].coverage_notes
+        );
+        assert!(reports[0].checks_run.contains(&"XML-MALFORMED"), "disagreeing twins must still run independent checks: {:?}", reports[0].checks_run);
+    }
+
+    // 3. Unavailable twin (Strict vs unreadable 0xFF): never infer Strict.
+    {
+        let mut base = Doc::minimal();
+        base.remove("_rels/.rels");
+        let reports = validate_cd_permutations(&base, &[("_rels/.rels", strict_rels), ("_Rels/.rels", vec![0xFF])]);
+        assert_all_permutations_invariant(&reports, "CR 4903320488 unreadable colliding _rels/.rels twin");
+        assert!(
+            !reports[0].coverage_notes.iter().any(|n| n.contains("Strict OOXML profile is unsupported")),
+            "unreadable twin must not infer Strict profile: {:?}",
+            reports[0].coverage_notes
+        );
+        assert!(reports[0].checks_run.contains(&"XML-MALFORMED"), "unreadable twin must still run independent checks: {:?}", reports[0].checks_run);
+    }
+}

@@ -266,6 +266,8 @@ pub(crate) struct Package {
     pub glossary: Resolution<String>,
     /// Competing document roots leave owner-dependent checks without an established scope.
     pub roots_ambiguous: bool,
+    /// Unanimous entry-point profile across complete case-colliding `_rels/.rels` twins, if any.
+    collided_root_profile: Option<EntryPointProfile>,
     /// Lowercased names of parts reachable from the package root.
     pub reachable: HashSet<String>,
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
@@ -536,6 +538,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
+    let collided_root_profile = if package_rels_collided { collided_entry_point_profile(&entries, &rels, entries_complete) } else { None };
     let reachable = reachability(&rels, &case_collided_names, main_name);
     Some(Package {
         entries,
@@ -549,6 +552,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         main,
         glossary,
         roots_ambiguous,
+        collided_root_profile,
         reachable,
         xml_parts,
         entries_truncated,
@@ -2436,11 +2440,76 @@ pub(crate) fn relationship_kind(uri: &str) -> Option<&str> {
 }
 
 /// Agreement of the recognized package entry points about the document profile.
+#[derive(Clone, Copy)]
 pub(crate) enum EntryPointProfile {
     /// Every recognized entry point declares Transitional.
     Transitional,
     /// Every recognized entry point declares Strict, whose markup is unsupported.
     Strict,
+}
+
+/// Summarize Transitional/Strict internal `officeDocument` flags in one `_rels/.rels` part.
+fn rels_entry_point_flags(rp: &RelsPart) -> (bool, bool) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let mut transitional = false;
+    let mut strict = false;
+    for r in rp.rels.iter().filter(|r| !r.external && is_office_document_relationship(&r.kind)) {
+        if r.kind == "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" {
+            strict = true;
+        } else {
+            transitional = true;
+        }
+    }
+    (transitional, strict)
+}
+
+/// Determine whether all case-colliding `_rels/.rels` twins are complete and unanimously declare
+/// the same profile (`Strict` or `Transitional`). Any unavailable, incomplete, empty, mixed, or
+/// disagreeing twin returns `None`.
+fn collided_entry_point_profile(entries: &[Entry], rels: &[RelsPart], entries_complete: bool) -> Option<EntryPointProfile> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.incomplete*1";
+        scope: "unanimous entry-point profile across complete case-colliding package relationships";
+        loss: "truncated entry discovery, unavailable or incomplete _rels/.rels twin, or profile disagreement";
+        fallback: "never infer a profile unless every competing _rels/.rels twin is complete and agrees";
+        package_loss: "independent";
+    }
+
+    if !entries_complete || entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable) {
+        return None;
+    }
+    let mut count = 0usize;
+    let mut unanimous: Option<EntryPointProfile> = None;
+    for rp in rels.iter().filter(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels")) {
+        if rp.incomplete {
+            return None;
+        }
+        let profile = match rels_entry_point_flags(rp) {
+            (true, false) => EntryPointProfile::Transitional,
+            (false, true) => EntryPointProfile::Strict,
+            (true, true) | (false, false) => return None,
+        };
+        if let Some(prev) = unanimous
+            && !matches!(
+                (prev, profile),
+                (EntryPointProfile::Strict, EntryPointProfile::Strict) | (EntryPointProfile::Transitional, EntryPointProfile::Transitional)
+            )
+        {
+            return None;
+        }
+        unanimous = Some(profile);
+        count += 1;
+    }
+    (count >= 2).then_some(unanimous).flatten()
 }
 
 /// Resolve the profile across all recognized internal entry points, without choosing a target.
@@ -2450,7 +2519,7 @@ pub(crate) enum EntryPointProfile {
 pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile> {
     observation_contract! {
         rules: "-";
-        collections: "field.incomplete*1,field.rels*3,lookup.content_unavailable*1";
+        collections: "field.incomplete*1,field.rels*2,lookup.content_unavailable*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2467,21 +2536,15 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
         })
         && !pkg.rels.iter().any(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels") && rp.incomplete);
     if is_case_collided(pkg, "_rels/.rels") {
-        return Resolution::Ambiguous("case-colliding package relationships");
+        return match pkg.collided_root_profile {
+            Some(profile) => Resolution::One(profile),
+            None => Resolution::Unknown("case-colliding package relationships do not unanimously establish a profile"),
+        };
     }
     let Some(rp) = pkg.rels.iter().find(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels")) else {
         return Resolution::discovered(None, complete);
     };
-    let mut transitional = false;
-    let mut strict = false;
-    for r in rp.rels.iter().filter(|r| !r.external && is_office_document_relationship(&r.kind)) {
-        if r.kind == "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" {
-            strict = true;
-        } else {
-            transitional = true;
-        }
-    }
-    match (transitional, strict) {
+    match rels_entry_point_flags(rp) {
         (true, true) => Resolution::Ambiguous("mixed Transitional/Strict entry points"),
         (true, false) => Resolution::One(EntryPointProfile::Transitional),
         (false, true) => Resolution::One(EntryPointProfile::Strict),
