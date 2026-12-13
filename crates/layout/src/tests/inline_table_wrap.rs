@@ -167,6 +167,45 @@ fn inline_table_uses_the_tight_contour_for_its_whole_row_height() {
 }
 
 #[test]
+fn inline_table_keeps_rows_above_and_resumes_below_an_interior_contour_step() {
+    for wrap in [Wrap::Tight, Wrap::Through] {
+        let mut doc = cover(wrap, WrapText::BothSides, false);
+        let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { panic!("expected cover paragraph") };
+        let InlineObject::Image { float, .. } = &mut p.objects[0] else { panic!("expected cover picture") };
+        let points = [(0.0, 0.0), (0.5, 0.0), (0.5, 0.33), (1.0, 0.33), (1.0, 0.53), (0.5, 0.53), (0.5, 1.0), (0.0, 1.0)];
+        float.wrap_polygon = WrapPolygon::from_unit(true, &points).map(Arc::new);
+        float.dist_top = 3.0;
+        float.dist_bottom = 4.0;
+        let t = table(&mut doc, 400.0, 20);
+        for row in &mut t.rows {
+            row.props.height = Some(20.0);
+            row.props.height_rule = HeightRule::Exact;
+        }
+
+        let layout = lay(&doc);
+        assert_eq!(layout.pages.len(), 1, "{wrap:?}");
+        let picture = drawing(&layout);
+        let rows = cells(&layout, 0);
+        let widened_top = picture.y + picture.h * 0.33 - 3.0;
+        let widened_bottom = picture.y + picture.h * 0.53 + 4.0;
+        let transition = rows.iter().position(|(_, cell)| cell.y >= widened_bottom - EPS).expect("table resumes below the step");
+        let (above, below) = rows.split_at(transition);
+        let first = above.first().expect("leading rows beside the upper contour").1;
+        let last = below.last().expect("rows beside the lower contour").1;
+        assert!(rows.iter().map(|(row, _)| *row).eq(0..20));
+        assert!(above.len() >= 8, "{wrap:?}: usable leading rows stay above the wide band");
+        assert!(above.iter().all(|(_, cell)| cell.bottom() <= widened_top + EPS));
+        assert!(below.iter().all(|(_, cell)| cell.y >= widened_bottom - EPS));
+        assert!(last.bottom() < picture.bottom(), "the continuation fits before the drawing ends");
+        assert!(first.x >= picture.x + picture.w / 2.0 + GAP - EPS && first.x < picture.right());
+        assert!(rows.iter().all(|(_, cell)| (cell.x - first.x).abs() < EPS && cell.right() <= layout.pages[0].body.right() + EPS));
+        let (page, _, y) = paragraph(&layout, 2);
+        assert_eq!(page, 0);
+        assert!(y >= last.bottom() - EPS);
+    }
+}
+
+#[test]
 fn inline_table_repositions_repeated_headers_and_kept_rows_together_on_the_next_page() {
     let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
     let table = table(&mut doc, 150.0, 18);

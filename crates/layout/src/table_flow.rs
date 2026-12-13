@@ -705,6 +705,9 @@ fn float_table_x(pb: &PageBuilder, w: f32, f: &TableFloat, legacy: f32, mirror: 
     if f.h_align.is_none() { x - legacy } else { x }
 }
 
+/// Limit extra fit checks for complex contours, independently of the rectangular fallback.
+const MAX_CONTOUR_PROBES: usize = 16;
+
 struct FragmentStart {
     x: f32,
     top: f32,
@@ -751,6 +754,8 @@ fn fit_inline_fragment(
     // the side spans too: their near edge can block a position without blocking the entire span.
     let (other, body) = all.split_at(all.len() - pb.excl.len());
     let fixed = other.iter().chain(body.iter().filter(|(_, _, _, _, kind)| !drawing(*kind)));
+    let mut contour_edges = None;
+    let (mut prefix_probes, mut resume_probes) = (MAX_CONTOUR_PROBES, MAX_CONTOUR_PROBES);
     for _ in 0..64 {
         if fixed_x.is_some() && y >= bottom {
             return None;
@@ -801,19 +806,58 @@ fn fit_inline_fragment(
             all.iter().filter(|(r, ..)| reaches_column(r) && r.y > y && r.y - y >= min_height && r.y - y < height).map(|(r, ..)| r.y).collect();
         boundaries.sort_by(|a, b| b.total_cmp(a));
         boundaries.dedup();
-        if let Some((x, boundary)) = boundaries.into_iter().find_map(|boundary| fit(boundary - y).map(|x| (x, boundary))) {
+        let rectangular_prefix = boundaries.into_iter().find_map(|boundary| fit(boundary - y).map(|x| (x, boundary)));
+        // Unlike a rectangle, an outline can start blocking usable width partway down.
+        // Test its geometric edge with the same span and side rules. Leave the row-fit
+        // tolerance between the cut and the inclusive contour edge.
+        let (cuts, resumes) = contour_edges.get_or_insert_with(|| contour_fragment_edges(body, bounds));
+        let contour_prefix = cuts
+            .iter()
+            .rev()
+            .copied()
+            .filter(|&cut| cut - y >= min_height && cut - y < height && rectangular_prefix.is_none_or(|(_, end)| cut > end))
+            .take(prefix_probes)
+            .find_map(|cut| {
+                prefix_probes -= 1;
+                fit(cut - y).map(|x| (x, cut))
+            });
+        if let Some((x, boundary)) = contour_prefix.or(rectangular_prefix) {
             return Some(FragmentStart { x, top: y, bottom: boundary });
         }
 
-        // Try below the first obstruction that ends.
+        // Try the first edge that can return space. An outline can narrow within its
+        // bounding box, so a same-column continuation can fit there at its existing x.
         let areas = if fixed_x.is_some() { all.as_slice() } else { body };
-        y = areas
+        let rectangular_resume = areas
             .iter()
             .filter(|(r, _, _, _, kind)| (fixed_x.is_some() || drawing(*kind)) && hits(r, y, height))
             .map(|(r, ..)| r.bottom())
-            .reduce(f32::min)?;
+            .reduce(f32::min);
+        let contour_resume = resumes.get(resumes.partition_point(|&edge| edge <= y)).copied();
+        if let Some(edge) = contour_resume.filter(|&edge| resume_probes > 0 && rectangular_resume.is_some_and(|end| edge < end)) {
+            resume_probes -= 1;
+            y = edge;
+        } else {
+            y = rectangular_resume?;
+        }
     }
     None
+}
+
+/// Candidate ends and starts inside body contours. Header/footer contours are treated
+/// as rectangles by the span calculation, so only body exclusions supply interior edges.
+fn contour_fragment_edges(body: &[WrapArea], (left, right): (f32, f32)) -> (Vec<f32>, Vec<f32>) {
+    let (mut cuts, mut resumes): (Vec<_>, Vec<_>) = body
+        .iter()
+        .filter(|(r, ..)| r.right() > left && r.x < right)
+        .filter_map(|(r, _, contour, _, _)| contour.as_deref().map(|c| (r, c)))
+        .flat_map(|(r, c)| c.band_edges(r.y).map(move |(cut, resume)| ((cut - 0.01).max(r.y), (resume + 0.01).min(r.bottom()))))
+        .unzip();
+    cuts.sort_by(f32::total_cmp);
+    cuts.dedup();
+    resumes.sort_by(f32::total_cmp);
+    resumes.dedup();
+    (cuts, resumes)
 }
 
 /// Move `pb.y` below floating objects in the way of the table's ordinary `x0..x1` position.
