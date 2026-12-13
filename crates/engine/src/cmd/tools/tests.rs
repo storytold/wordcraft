@@ -5067,6 +5067,127 @@ fn compare_adopts_a_revised_header_image_whose_bytes_differ_under_the_same_key()
     assert_eq!(s.doc.media.get(&key).map(|b| b.as_slice()), Some(revised.as_slice()), "accepting keeps the revised picture's bytes");
 }
 
+/// #6122 review: a picture the body and a header both draw is adopted for the body first; the
+/// header still sees the revised bytes, so replacing it under the same name is a header change.
+#[test]
+fn compare_adopts_a_replaced_picture_that_the_body_and_a_header_share() {
+    let original = vec![0x89, b'P', b'N', b'G', 10, 20, 30, 40];
+    let revised = vec![0x89, b'P', b'N', b'G', 50, 60, 70, 80];
+    let logo = |key: String, text: &str| {
+        let mut p = Paragraph::with_text(text, CharProps::default());
+        let at = p.len();
+        let image = InlineObject::Image {
+            media: key,
+            w: 10.0,
+            h: 10.0,
+            alt: "logo".into(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        };
+        p.insert_object(at, image, &CharProps::default()).unwrap();
+        para_block(p)
+    };
+    let with_logo = |bytes: Vec<u8>| {
+        let mut d = Document::from_text("Body");
+        let key = d.add_media(bytes, "png");
+        d.body = vec![logo(key.clone(), "Body ")];
+        let id = d.add_part(wordcraft_doc::PartKind::Header, vec![logo(key, "Header ")]);
+        d.last_section.headers.default = Some(id);
+        d
+    };
+    let rev_file = TempDocx::new("rev-shared-logo");
+    rev_file.save(&with_logo(revised.clone()));
+    let mut s = Session::new(with_logo(original));
+    let h = s.doc.last_section.headers.default.expect("a Default header");
+    s.run("review.compare", &json!({"path": rev_file.path_str()})).unwrap();
+
+    let header_images = |doc: &Document| -> Vec<Vec<u8>> {
+        let part = doc.parts.get(&h).unwrap();
+        part.blocks
+            .iter()
+            .filter_map(|b| b.as_para())
+            .flat_map(|p| p.objects.iter())
+            .filter_map(|o| match o {
+                InlineObject::Image { media, .. } => doc.media.get(media).map(|b| b.to_vec()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(header_images(&s.doc).contains(&revised), "the header carries the revised picture beside the original");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(header_images(&s.doc), vec![revised], "accepting leaves the header with the revised picture only");
+}
+
+/// #6122 review: a pending tracked change of the revised file that sits in a header paragraph whose
+/// text is unchanged is not attributed to an entry of the result's own revision table.
+#[test]
+fn compare_revised_header_pending_change_in_unchanged_text_keeps_no_foreign_revision_id() {
+    let with_header = |tracked: bool| {
+        let mut d = Document::from_text("Body");
+        let mut p = Paragraph::with_text("Same header", CharProps::default());
+        if tracked {
+            d.revisions.push(wordcraft_doc::Revision {
+                kind: wordcraft_doc::RevisionKind::Insert,
+                author: "Reviewer".into(),
+                date: "2026-01-01T00:00:00Z".into(),
+                move_name: None,
+                date_utc: None,
+            });
+            for r in &mut p.runs {
+                r.props.ins = Some(0);
+            }
+        }
+        let id = d.add_part(wordcraft_doc::PartKind::Header, vec![para_block(p)]);
+        d.last_section.headers.default = Some(id);
+        d
+    };
+    let rev_file = TempDocx::new("rev-header-pending-change");
+    rev_file.save(&with_header(true));
+    let mut s = Session::new(with_header(false));
+    s.run("review.compare", &json!({"path": rev_file.path_str()})).unwrap();
+
+    let h = s.doc.last_section.headers.default.expect("a Default header");
+    for p in s.doc.parts.get(&h).unwrap().blocks.iter().filter_map(|b| b.as_para()) {
+        for (_, c) in p.run_ranges() {
+            for id in c.ins.iter().chain(c.del.iter()) {
+                let author = s.doc.revisions.get(*id as usize).map(|r| r.author.as_str());
+                assert_eq!(author, Some("Reviewer"), "a revision id left on the header names the revised file's own entry");
+            }
+        }
+    }
+}
+
+/// #6122 review: a list in a revised header names a list of the result with the revised
+/// definition, as one in the body does, when the two files number their lists differently.
+#[test]
+fn compare_maps_a_list_in_a_revised_header_to_the_result() {
+    use wordcraft_doc::ListKind;
+    let with_header = |first: ListKind, second: ListKind, use_second: bool| {
+        let mut d = Document::from_text("Body");
+        let a = Arc::make_mut(&mut d.numbering).add_list(first);
+        let b = Arc::make_mut(&mut d.numbering).add_list(second);
+        let mut p = Paragraph::with_text("Item", CharProps::default());
+        p.props.numbering = Some(wordcraft_doc::props::NumRef { num: if use_second { b } else { a }, level: 0 });
+        let id = d.add_part(wordcraft_doc::PartKind::Header, vec![para_block(p)]);
+        d.last_section.headers.default = Some(id);
+        d
+    };
+    let rev = with_header(ListKind::Bullet, ListKind::Numbered, true);
+    let rev_num = rev.parts.values().find_map(|p| p.blocks[0].as_para()).and_then(|p| p.props.numbering).unwrap().num;
+    let rev_text = rev.numbering.level(rev_num, 0).unwrap().text.clone();
+    let rev_file = TempDocx::new("rev-header-list");
+    rev_file.save(&rev);
+    let mut s = Session::new(with_header(ListKind::Numbered, ListKind::Bullet, false));
+    s.run("review.compare", &json!({"path": rev_file.path_str()})).unwrap();
+
+    let h = s.doc.last_section.headers.default.expect("a Default header");
+    let num = s.doc.parts.get(&h).unwrap().blocks.iter().filter_map(|b| b.as_para()).find_map(|p| p.props.numbering).expect("a list item").num;
+    let level = s.doc.numbering.level(num, 0).expect("a list of the result");
+    assert_eq!(level.text, rev_text, "the header item has the revised list's definition");
+}
+
 /// #6122 review: non-final section that changes title_page false -> true with an inserted First
 /// header preserves the original false flag in compare_hf and restores it on Reject All, selecting
 /// the original Default header again.

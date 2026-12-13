@@ -198,7 +198,6 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     if compare_notes {
         diff_notes(&mut s.doc, &revised, &mut raw_media, &mut media_map, &notes, &mut ctx);
     }
-    revised.media = raw_media;
     let body_changes = ctx.changes;
     s.doc.body = out;
     let mut changes = body_changes;
@@ -212,7 +211,17 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
             orig_eff_headers: &orig_eff_headers,
             orig_eff_footers: &orig_eff_footers,
         };
-        changes += compare_headers_and_footers(s, &revised, &snaps, &sources, rev_has_text_boxes, &run, &mut ctx);
+        // The body pass took the bytes of the media it adopted out of `raw_media`. A story that
+        // draws the same picture needs them back to be compared against the original's, and
+        // adopts through `media_map` to the key the body already got.
+        for (old_key, new_key) in &media_map {
+            if let Some(bytes) = s.doc.media.get(new_key) {
+                raw_media.entry(old_key.clone()).or_insert_with(|| bytes.clone());
+            }
+        }
+        revised.media = raw_media.clone();
+        let mut media = MediaAdoption { raw: &mut raw_media, map: &mut media_map };
+        changes += compare_headers_and_footers(s, &revised, &snaps, &sources, &mut media, &run, &mut ctx);
     }
 
     s.doc.ensure_nonempty();
@@ -552,35 +561,20 @@ fn strip_block_revisions(b: &mut Block) {
     }
 }
 
-/// Adopts the text boxes and media of `blocks` from `revised` into `doc`, returning blocks that
-/// belong to `doc`. Only the stories and media actually referenced are brought over; blocks with
-/// neither are returned as they are.
-fn adopt_hf_blocks(doc: &mut Document, revised: &Document, blocks: &[Arc<Block>], rev_has_text_boxes: bool) -> Vec<Arc<Block>> {
-    let mut todo = Vec::new();
-    if rev_has_text_boxes {
-        for b in blocks {
-            block_box_ids(b, &mut todo);
-        }
-    }
-    let mut parts = std::collections::BTreeMap::new();
-    while let Some(id) = todo.pop() {
-        if parts.contains_key(&id) {
-            continue;
-        }
-        if let Some(part) = revised.parts.get(&id).filter(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
-            for b in &part.blocks {
-                block_box_ids(b, &mut todo);
-            }
-            parts.insert(id, part.clone());
-        }
-    }
-    let blocks: Vec<Block> = blocks.iter().map(|b| (**b).clone()).collect();
-    let media = revised.media_of_blocks(&blocks);
-    if parts.is_empty() && media.is_empty() {
-        return blocks.into_iter().map(Arc::new).collect();
-    }
-    let frag = wordcraft_doc::edit::Fragment::new(blocks, parts, media);
-    doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
+/// The revised document's media still to adopt, and the keys already adopted, as the body pass
+/// and the notes use them.
+struct MediaAdoption<'a> {
+    raw: &'a mut BTreeMap<String, Arc<Vec<u8>>>,
+    map: &'a mut BTreeMap<String, String>,
+}
+
+/// Adopts the blocks of a revised header or footer into `s.doc`: its text boxes and media, and
+/// its lists as the result's. With `strip`, also drops the revision ids of the revised file,
+/// which name entries of its own revision table and not the result's.
+fn adopt_hf_blocks(doc: &mut Document, revised: &Document, media: &mut MediaAdoption<'_>, blocks: &[Arc<Block>], strip: bool) -> Vec<Arc<Block>> {
+    let mut out = adopt_blocks(doc, revised, media.raw, media.map, blocks, strip);
+    doc.adopt_lists(&revised.numbering, &mut out);
+    out
 }
 
 /// Returns true if two slices of header/footer blocks, the text boxes they reference and the
@@ -663,7 +657,7 @@ fn compare_headers_and_footers(
     revised: &Document,
     snaps: &SectionSnapshots<'_>,
     sources: &[(Option<usize>, Option<usize>)],
-    rev_has_text_boxes: bool,
+    media: &mut MediaAdoption<'_>,
     run: &CompareRun<'_>,
     ctx: &mut DiffCtx<'_>,
 ) -> usize {
@@ -791,7 +785,7 @@ fn compare_headers_and_footers(
                             pair_to_target.insert((o, r), target);
 
                             if !are_identical {
-                                let rev_blocks = adopt_hf_blocks(&mut s.doc, revised, rev_blocks_raw, rev_has_text_boxes);
+                                let rev_blocks = adopt_hf_blocks(&mut s.doc, revised, media, rev_blocks_raw, true);
                                 let before_hf = ctx.changes;
                                 let hf_out = diff_blocks(&mut s.doc, snap_blocks, &rev_blocks, ctx, 0);
                                 let hf_changes = ctx.changes.saturating_sub(before_hf);
@@ -809,7 +803,7 @@ fn compare_headers_and_footers(
                             existing_id
                         } else {
                             let rev_blocks_raw = revised.parts.get(&r).map(|p| p.blocks.as_slice()).unwrap_or(&[]);
-                            let mut rev_blocks = adopt_hf_blocks(&mut s.doc, revised, rev_blocks_raw, rev_has_text_boxes);
+                            let mut rev_blocks = adopt_hf_blocks(&mut s.doc, revised, media, rev_blocks_raw, false);
                             strip_deleted_and_mark_inserted(&mut rev_blocks, run.ins);
                             let kind = if footer { wordcraft_doc::PartKind::Footer } else { wordcraft_doc::PartKind::Header };
                             let new_id = s.doc.add_part(kind, rev_blocks);
@@ -982,9 +976,23 @@ fn adopt_revised_blocks(
     media_map: &mut BTreeMap<String, String>,
     blocks: &[Arc<Block>],
 ) -> Vec<Arc<Block>> {
+    adopt_blocks(doc, revised, raw_media, media_map, blocks, true)
+}
+
+/// `adopt_revised_blocks`, optionally keeping the revision metadata of the top-level blocks.
+fn adopt_blocks(
+    doc: &mut Document,
+    revised: &Document,
+    raw_media: &mut BTreeMap<String, Arc<Vec<u8>>>,
+    media_map: &mut BTreeMap<String, String>,
+    blocks: &[Arc<Block>],
+    strip: bool,
+) -> Vec<Arc<Block>> {
     let mut frag_blocks: Vec<Block> = blocks.iter().map(|b| (**b).clone()).collect();
     for b in &mut frag_blocks {
-        strip_block_revisions(b);
+        if strip {
+            strip_block_revisions(b);
+        }
         remap_block_media(b, &mut |k| adopt_media_key(doc, raw_media, media_map, k));
     }
     let mut parts = reachable_text_boxes(revised, blocks);
