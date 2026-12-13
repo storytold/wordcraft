@@ -104,7 +104,15 @@ fn deep_tables_from_word_keep_a_readable_recovery_snapshot_and_bound_stays_enfor
     drop(s);
 
     let mut store = Store::new(profile.0.clone()).unwrap();
-    store.scan().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        store.scan().unwrap();
+        if store.entries.contains_key(&id) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the scan never saw the saved record {id}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     assert_eq!(load_retrying(&mut store, &id).document, opened);
 
     let too_deep = profile.0.join("too-deep.json");
