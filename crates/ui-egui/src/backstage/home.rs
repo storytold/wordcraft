@@ -1,11 +1,28 @@
 //! File › Home and File › Open: the greeting with templates and recent documents, and the Open
 //! page's Browse buttons over the same recent list.
 
+use std::borrow::Cow;
+use std::path::PathBuf;
+
+use craft::behavior::{ColumnKey, ColumnWidth, IconId, Proposal, SelectionChange, keyed};
+use craft::theme::variant::Tone;
+use craft::theme::{Emphasis, Variant};
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, clicked};
-use craft::ui::runtime::env::ThemeScope;
-use craft::ui::shell::{RecentList, RecentSort, RecentView, StartAction, StartLayout, StartPlace, StartScreen, Template};
+use craft::ui::contract::overlay::Opener;
+use craft::ui::contract::{
+    ActivateOn, Bind, BodyCx, CollectionEvent, ColumnSpec, CommandSet as _, Commands as _, Gap, Props as _, Remember as _, SelectMode, Show as _,
+    ShowCollection as _, ShowContainer as _, Sizing, clicked,
+};
+use craft::ui::display::{Badge, Shade, Text};
+use craft::ui::list::{ListRow, RowEvent, ThumbAspect, ThumbPoints, ThumbSize, TrailingFace, TrailingPart};
+use craft::ui::menu::{Menu, MenuItem};
+use craft::ui::primitives::IconSpec;
+use craft::ui::runtime::env::{Env, Label, ThemeScope};
+use craft::ui::shell::{
+    RecentFile, RecentSort, RecentView, ShellWords, StartAction, StartLayout, StartPlace, StartRecentCommands, StartScreen, Template, ThumbKey,
+};
 use craft::ui::style::DataColor;
+use craft::ui::table::Table;
 use egui::{Color32, Ui};
 use serde_json::json;
 
@@ -125,31 +142,112 @@ pub(super) fn open(ui: &mut Ui, app: &mut WordApp) {
 }
 
 fn recent_list(ui: &mut Ui, app: &mut WordApp) -> Vec<StartAction> {
-    // Give the document names and page pictures more room without changing the rest of File.
+    // Only this section uses the roomier text and document pictures.
     super::Stack::new()
         .fill_width()
+        .gap(Gap::Stack)
         .theme(ThemeScope::new().density(craft::theme::Size::Comfortable))
-        .show(ui, |ui, _| recent_rows(ui, app))
+        .command_scope(StartRecentCommands::SCOPE)
+        .show(ui, |ui, cx| recent_rows(ui, cx, app))
         .inner
         .unwrap_or_default()
 }
 
-fn recent_rows(ui: &mut Ui, app: &mut WordApp) -> Vec<StartAction> {
+const NAME: ColumnKey = ColumnKey::new("name");
+const MODIFIED: ColumnKey = ColumnKey::new("modified");
+const REMOVE: TrailingPart = TrailingPart::new(0);
+
+fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<StartAction> {
     let (recent, source) = super::recent::files(ui, app);
-    let store = thumbs::store(ui.ctx());
-    let (wide, high) = thumbs::page_aspect(&app.session.region());
-    let mut list = RecentList::new(&recent);
-    if app.ui.backstage_page == "open" {
-        list = list.empty(label("Documents you open will show up here."));
+    let env = Env::of(ui);
+    let words = env.words::<ShellWords>();
+    // A single collection has a label, not a tab switcher.
+    let mut badge = Badge::new(label("Recent")).variant(Variant::look(Emphasis::Solid, Tone::Accent));
+    let gap = env.tokens.space.gap.inline;
+    let size = badge.measure_in(ui, Proposal::Ideal) + egui::vec2(2.0 * gap, gap);
+    let (_, rect) = ui.allocate_space(egui::vec2(size.x.min(ui.available_width()), size.y));
+    let _ = badge.show_at(ui, rect);
+    if recent.is_empty() {
+        let empty = if app.ui.backstage_page == "open" { label("Documents you open will show up here.") } else { words.no_recent.clone() };
+        let _ = Text::new(empty).shade(Shade::Muted).show(ui);
+        return Vec::new();
     }
-    // Do not ask for cached stand-ins in a confined frame, even while measuring rows.
-    if recent.iter().any(|file| file.note.is_some()) {
-        list = list.picture_aspect(wide, high).thumbnails(&store, &source);
-        if super::recent::wide(ui) {
-            list = list.controls(|ui, _| {
-                let _ = super::Text::new(label("Modified")).role(super::TypeRole::Caption).show(ui);
-            });
+    let mut lead = cx.keep::<Option<PathBuf>>().clone().filter(|path| recent.iter().any(|f| &f.path == path));
+    let mut actions = Vec::new();
+    while let Some((command, _)) = cx.take_command::<StartRecentCommands>() {
+        match (command, lead.as_ref()) {
+            (StartRecentCommands::Open, Some(path)) => actions.push(StartAction::OpenRecent(path.clone())),
+            (StartRecentCommands::Remove, Some(path)) => actions.push(StartAction::RemoveRecent(path.clone())),
+            (StartRecentCommands::Clear, _) => actions.push(StartAction::ClearRecent),
+            _ => {}
         }
     }
-    list.show(ui).actions
+
+    let store = thumbs::store(ui.ctx());
+    let (wide, high) = thumbs::page_aspect(&app.session.region());
+    let modified = label("Last Modified");
+    // The fitted thumbnail includes the row padding in this height. Reserve the same space while loading.
+    let row_height = ThumbSize::Custom(ThumbPoints::new(env.tokens.size.thumb.lg.round() as u16));
+    let date_width = if super::recent::wide(ui) { 5.0 } else { 4.5 };
+    let columns = vec![
+        ColumnSpec::new(NAME, label("Name"), ColumnWidth::fill(1.0)),
+        ColumnSpec::new(MODIFIED, modified.clone(), ColumnWidth::Controls(date_width)),
+    ];
+    let files = keyed(&recent, |file: &RecentFile| file.path.clone()).with_text(|file| Cow::Borrowed(file.name.as_str()));
+    let table = Table::<PathBuf>::new(label("Recent"), columns)
+        .plain_header_menu(true)
+        .select(SelectMode::Single)
+        .deletable(true)
+        .activate(ActivateOn::Click)
+        .sizing(Sizing::FillWidth)
+        .natural_height(true)
+        .show_items(ui, &files, &mut |path, icx| {
+            let Some(file) = recent.iter().find(|f| &f.path == path) else { return ListRow::new(Label::Empty) };
+            let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+            let remove = words.remove_recent.fill(&[("name", file.name.as_str())]);
+            let close = TrailingFace::Icon(IconSpec::svg(IconId::new("close")));
+            let row = ListRow::new(file.name.clone())
+                .cells(icx.cells())
+                .layer(true)
+                .detail(folder.clone())
+                .tooltip(path.display().to_string())
+                .trailing_part_revealed(REMOVE, close, remove);
+            // Without metadata, including a confined frame, do not request even a cached stand-in.
+            let Some(date) = &file.note else { return row.thumb_height(row_height).icon(IconSpec::svg(IconId::new("file"))) };
+            let key = ThumbKey::Recent(path.clone());
+            let (store, source) = (&store, &source);
+            row.cell(MODIFIED, date.clone())
+                .cell_muted(MODIFIED)
+                .accessible_name(format!("{}, {folder}, {} {date}", file.name, modified.as_str()))
+                .thumb_fit(ThumbAspect::new(wide, high))
+                .thumb(row_height, move |cx, rect| {
+                    if !store.paint_cell(cx, rect, source, &key, None) {
+                        cx.icon(rect, &IconSpec::svg(IconId::new("file")));
+                    }
+                })
+        });
+    for event in table.events {
+        match event {
+            CollectionEvent::Activate(path) => {
+                lead = Some(path.clone());
+                actions.push(StartAction::OpenRecent(path));
+            }
+            CollectionEvent::LeadMoved { key, .. } => lead = Some(key),
+            CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } if !keys.is_empty() => lead = keys.into_iter().last(),
+            CollectionEvent::Delete(paths) => actions.extend(paths.into_iter().map(StartAction::RemoveRecent)),
+            CollectionEvent::Item(path, RowEvent::Trailing { part, .. }) if part == REMOVE => actions.push(StartAction::RemoveRecent(path)),
+            _ => {}
+        }
+    }
+    // A secondary click on the header must not act on the previously selected document.
+    let on_header = Opener::context_release_at(&table.response).is_some_and(|at| table.shown.first().is_none_or(|row| at.y < row.rect.top()));
+    if lead.is_some() && !on_header {
+        let _ = Menu::context(words.recent_menu.clone(), &table.response).show(ui, |ui, _| {
+            let _ = MenuItem::command(StartRecentCommands::Open).show(ui);
+            let _ = MenuItem::command(StartRecentCommands::Remove).show(ui);
+            let _ = MenuItem::command(StartRecentCommands::Clear).show(ui);
+        });
+    }
+    *cx.keep::<Option<PathBuf>>() = lead;
+    actions
 }
