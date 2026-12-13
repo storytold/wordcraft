@@ -176,6 +176,14 @@ fn add_run_count(counts: &mut BTreeMap<String, usize>, sheet: &wordcraft_doc::St
 }
 
 fn add_para_count(counts: &mut BTreeMap<String, usize>, sheet: &wordcraft_doc::StyleSheet, id: &str) {
+    // An unstyled paragraph is the literal built-in id "Normal" even in a native document that
+    // does not store that style. Resolving it by display name would attribute those paragraphs
+    // to a custom style merely named "Normal" (#10123 round-2 review). Explicit references keep
+    // the normal id-or-name lookup in `add_count_with`.
+    if id == "Normal" && sheet.get("Normal").is_none() {
+        *counts.entry("Normal".to_string()).or_insert(0) += 1;
+        return;
+    }
     add_count_with(counts, sheet, id, false);
 }
 
