@@ -1380,8 +1380,15 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         if skipped_loss || native_loss {
             // Lost references cannot establish non-consumption; skipped and native caps matter only where qualifying targets exist.
             content_part_incomplete_owners.insert(e.name.clone());
+            let scope = if skipped_loss && native_loss {
+                "text/xml and application/inkml+xml"
+            } else if skipped_loss {
+                "text/xml"
+            } else {
+                "application/inkml+xml"
+            };
             acc.note(format!(
-                "the fact budget stopped collection of contentPart pairing exemptions in {}; its customXml pairing was not checked",
+                "the fact budget stopped collection of contentPart pairing exemptions in {}; its customXml pairing for {scope} targets was not fully checked",
                 e.name
             ));
             acc.set_incomplete();
@@ -2629,8 +2636,8 @@ impl BodyConsumption {
         Self { direct, text_xml: None, ink_ml: None }
     }
 
-    fn for_content_type(&self, ct: &str) -> &OwnerSetConsumption {
-        match ExemptionTier::for_content_type(ct) {
+    fn for_tier(&self, tier: ExemptionTier) -> &OwnerSetConsumption {
+        match tier {
             ExemptionTier::DirectOnly => &self.direct,
             ExemptionTier::TextXml => self.text_xml.as_ref().unwrap_or(&self.direct),
             ExemptionTier::InkMl => self.ink_ml.as_ref().unwrap_or(&self.direct),
@@ -2860,9 +2867,11 @@ fn mismatch_candidates<'a>(pkg: &'a Package, target: &str, kind: &str, want: &st
 }
 
 /// Whether one candidate content type on a `customXml` relationship is exempted or withheld by
-/// owner consumption evidence (recording any Incomplete coverage note once per `.rels` body).
+/// owner consumption evidence (recording any Incomplete coverage note once per `.rels` body and
+/// affected exemption scope).
 fn custom_xml_type_exempt(
-    consumption: &OwnerSetConsumption,
+    consumption: &BodyConsumption,
+    ct: &str,
     rel_id: &RelId,
     first_with_id: bool,
     rp_name: &str,
@@ -2879,22 +2888,40 @@ fn custom_xml_type_exempt(
         package_loss: "independent";
     }
 
-    match consumption {
+    let tier = ExemptionTier::for_content_type(ct);
+    let all_owners_examined_as_xml = matches!(consumption.direct, OwnerSetConsumption::Evaluated(_, false));
+    let mut record_note = || {
+        let key = match (tier, all_owners_examined_as_xml) {
+            (ExemptionTier::TextXml, true) => format!("{rp_key}:text_xml"),
+            (ExemptionTier::InkMl, true) => format!("{rp_key}:ink_ml"),
+            _ => rp_key.to_string(),
+        };
+        if skipped_consumption.insert(key) {
+            let source = rels_owner_name(rp_name).unwrap_or_else(|| rp_name.to_string());
+            let note = match (tier, all_owners_examined_as_xml) {
+                (ExemptionTier::TextXml, true) => format!(
+                    "skipped contentPart pairing exemptions in {source} were incomplete; customXml pairing absence for text/xml targets was not checked"
+                ),
+                (ExemptionTier::InkMl, true) => format!(
+                    "native contentPart pairing exemptions in {source} were incomplete; customXml pairing absence for application/inkml+xml targets was not checked"
+                ),
+                _ => format!("{source} was not fully examined as XML; contentPart pairing absence was not checked"),
+            };
+            acc.note(note);
+            acc.set_incomplete();
+        }
+    };
+
+    match consumption.for_tier(tier) {
         OwnerSetConsumption::Incomplete => {
             // Explain only an actual skipped pairing; unrelated malformed parts have no
             // consumption check to lose and must retain their existing coverage behavior.
-            if skipped_consumption.insert(rp_key.to_string()) {
-                let source = rels_owner_name(rp_name).unwrap_or_else(|| rp_name.to_string());
-                acc.note(format!("{source} was not fully examined as XML; contentPart pairing absence was not checked"));
-                acc.set_incomplete();
-            }
+            record_note();
             true
         }
         OwnerSetConsumption::Evaluated(consumed, has_incomplete) if first_with_id && !consumed.missing(rel_id) => {
-            if *has_incomplete && skipped_consumption.insert(rp_key.to_string()) {
-                let source = rels_owner_name(rp_name).unwrap_or_else(|| rp_name.to_string());
-                acc.note(format!("{source} was not fully examined as XML; contentPart pairing absence was not checked"));
-                acc.set_incomplete();
+            if *has_incomplete {
+                record_note();
             }
             true
         }
@@ -2969,15 +2996,7 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                     let bindings = bindings.get_or_insert_with(|| package::relationship_bindings(rp));
                     let first_with_id = bindings.is_first(r);
                     let consumption = consumption.get_or_insert_with(|| content_consumption(pkg, xml, rp, bindings));
-                    if custom_xml_type_exempt(
-                        consumption.for_content_type(ct),
-                        &r.id,
-                        first_with_id,
-                        &rp.name,
-                        &rp_key,
-                        &mut skipped_consumption,
-                        acc,
-                    ) {
+                    if custom_xml_type_exempt(consumption, ct, &r.id, first_with_id, &rp.name, &rp_key, &mut skipped_consumption, acc) {
                         continue;
                     }
                 }

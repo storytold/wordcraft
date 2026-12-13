@@ -1472,3 +1472,60 @@ fn cr8303_cr2_r10_has_unexamined_body_does_not_rescan_case_variant_bucket() {
         "straddling collision must detect suffix variant in O(1) on first link (1 visit, proving main sidecar did not short-circuit); got {straddle_visits}"
     );
 }
+
+/// PR #8303 CR fix round 2, Low 1 (item 2): when the XML scan completes and only skipped `text/xml`
+/// exemption IDs are lost under the fact budget while a PNG `customXml` mismatch in the same body
+/// is retained, the coverage notes must scope to the affected `text/xml` exemption evidence rather
+/// than claiming the owner was not fully examined as XML or that its `customXml` pairing was not
+/// checked at all.
+#[test]
+fn cr8303_cr2_r2_skipped_exemption_loss_note_is_scoped_to_affected_tier() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let ct = common::content_types_xml(&[("png", "image/png")], &[("/word/text0.xml", "text/xml"), ("/word/text1.xml", "text/xml")]);
+    let doc_xml = common::document_xml(
+        r#"<mc:AlternateContent><mc:Choice Requires="w99"><w:p><w:r><w:contentPart r:id="rT0"/><w:contentPart r:id="rT1"/></w:r></w:p></mc:Choice><mc:Fallback><w:p/></mc:Fallback></mc:AlternateContent>"#,
+    );
+    let doc_rels = common::rels_xml(&format!(
+        r#"<Relationship Id="rT0" Type="{REL_NS}/customXml" Target="text0.xml"/>
+           <Relationship Id="rT1" Type="{REL_NS}/customXml" Target="text1.xml"/>
+           <Relationship Id="rPng" Type="{REL_NS}/customXml" Target="media/pic.png"/>"#
+    ));
+    let raw = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), doc_xml),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels),
+            ("word/text0.xml".to_string(), b"<root/>".to_vec()),
+            ("word/text1.xml".to_string(), b"<root/>".to_vec()),
+            ("word/media/pic.png".to_string(), b"\x89PNG\r\n\x1a\n".to_vec()),
+        ],
+    }
+    .build();
+
+    let report = validate_bytes_limited(&raw, Limits { facts: 1, ..Limits::default() });
+    let ct_mismatches: Vec<_> = report.findings.iter().filter(|f| f.rule == "CT-MISMATCH").collect();
+    assert!(
+        ct_mismatches.iter().any(|f| f.part.as_deref() == Some("word/media/pic.png")),
+        "PNG CT-MISMATCH must be retained in the same body: {report:?}"
+    );
+    assert!(
+        !ct_mismatches.iter().any(|f| matches!(f.part.as_deref(), Some("word/text0.xml" | "word/text1.xml"))),
+        "affected text/xml pairings must stay withheld/exempt: {report:?}"
+    );
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("contentPart pairing") && n.contains("text/xml")),
+        "expected coverage note scoped to text/xml contentPart pairing exemptions: {:?}",
+        report.coverage_notes
+    );
+    assert!(
+        !report.coverage_notes.iter().any(|n| n.contains("its customXml pairing was not checked")),
+        "coverage note must not claim the owner's entire customXml pairing was not checked: {:?}",
+        report.coverage_notes
+    );
+    assert!(
+        !report.coverage_notes.iter().any(|n| n.contains("was not fully examined as XML")),
+        "coverage note must not claim a completed XML scan was not fully examined as XML: {:?}",
+        report.coverage_notes
+    );
+}
