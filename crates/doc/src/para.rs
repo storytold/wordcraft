@@ -288,6 +288,7 @@ impl Paragraph {
         let mut start = 0;
         let mut idx = self.runs.len();
         for (i, r) in self.runs.iter().enumerate() {
+            crate::work::steps(1);
             if off <= start {
                 idx = i;
                 break;
@@ -318,6 +319,7 @@ impl Paragraph {
         let mut end = 0usize;
         let mut out: Vec<Run> = Vec::with_capacity(self.runs.len());
         for r in self.runs.drain(..) {
+            crate::work::steps(1);
             let mut e = end.saturating_add(r.len).min(n);
             while !self.text.is_char_boundary(e) {
                 e += 1;
