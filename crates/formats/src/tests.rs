@@ -1473,4 +1473,11 @@ fn html_rows_without_a_table_read_as_a_table() {
     assert_eq!(shape(&format!("<table><tr><td><textarea></table></textarea></td></tr>{rows}</table><p>after</p>")), ["T", "after"]);
     // A self-closing textarea has no content to skip: the rows after it still get a table.
     assert_eq!(shape(&format!("<p>x</p><textarea/>{rows}<p>after</p>")), ["x", "T", "after"]);
+    // A `/` inside an unquoted attribute value does not make `<textarea>` self-closing, so the
+    // literal `</table>` inside it is skipped and the two-row table stays intact.
+    let attr_doc = crate::html::import("<table><tr><td>a<textarea data=x/></table></textarea></td></tr><tr><td>b</td></tr></table>").unwrap();
+    let attr_tables: Vec<_> = attr_doc.body.iter().filter_map(|b| b.as_table()).collect();
+    assert_eq!(attr_tables.len(), 1);
+    let row_texts: Vec<_> = attr_tables[0].rows.iter().map(|r| r.cells[0].blocks[0].as_para().unwrap().text.as_str()).collect();
+    assert_eq!(row_texts, ["a", "b"]);
 }

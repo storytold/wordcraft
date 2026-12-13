@@ -85,42 +85,64 @@ fn lex(h: &str, at: usize) -> Option<(usize, Tok)> {
     let close = b.get(at + 1) == Some(&b'/');
     let start = at + 1 + usize::from(close);
     match b.get(start) {
-        Some(b'!' | b'?') => return Some((tag_end(b, start), Tok::Comment)),
+        Some(b'!' | b'?') => return Some((scan_tag(b, start).0, Tok::Comment)),
         Some(c) if c.is_ascii_alphabetic() => {}
         _ => return Some(text(at + 1)),
     }
     let len = b[start..].iter().take_while(|c| !c.is_ascii_whitespace() && !matches!(c, b'>' | b'/')).count();
     let name = h[start..start + len].to_ascii_lowercase();
-    let mut end = tag_end(b, start + len);
-    let self_close = b[..end].ends_with(b"/>");
+    let (mut end, self_close) = scan_tag(b, start + len);
     if !close && !self_close && matches!(name.as_str(), "script" | "style" | "noscript" | "template" | "textarea") {
         let pat = format!("</{name}");
         let named = |i: usize| {
             b[i..].get(..pat.len()).is_some_and(|w| w.eq_ignore_ascii_case(pat.as_bytes()))
                 && b.get(i + pat.len()).is_none_or(|c| c.is_ascii_whitespace() || matches!(c, b'/' | b'>'))
         };
-        end = (end..b.len()).find(|&i| named(i)).map_or(b.len(), |i| tag_end(b, i));
+        end = (end..b.len()).find(|&i| named(i)).map_or(b.len(), |i| scan_tag(b, i).0);
     }
     Some((end, if close { Tok::Close(name) } else { Tok::Open(name) }))
 }
 
-/// The end just after the `>` that closes a tag, skipping `>` inside quoted attribute values (a
-/// quote opens a value only right after its `=`, so `title=don't` is not one).
-fn tag_end(b: &[u8], from: usize) -> usize {
-    let (mut quote, mut after_eq) = (None, false);
-    for (i, &c) in b.iter().enumerate().skip(from) {
-        match (quote, c) {
-            (Some(q), _) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, b'"' | b'\'') if after_eq => quote = Some(c),
-            (None, b'>') => return i + 1,
-            _ => {}
+/// The end just after the `>` that closes a tag, and whether it is self-closing (`/>` outside an
+/// attribute value). Mirrors `craft-html`'s attribute scanner so `>` inside quoted values and `/`
+/// inside unquoted values (e.g. `<textarea data=x/>`) are not mistaken for tag delimiters.
+fn scan_tag(b: &[u8], mut i: usize) -> (usize, bool) {
+    let mut self_close = false;
+    loop {
+        while matches!(b.get(i), Some(c) if c.is_ascii_whitespace() || *c == b'/') {
+            self_close = b.get(i) == Some(&b'/') && b.get(i + 1) == Some(&b'>');
+            i += 1;
         }
-        if quote.is_none() && !c.is_ascii_whitespace() {
-            after_eq = c == b'=';
+        match b.get(i) {
+            None => return (b.len(), self_close),
+            Some(b'>') => return (i + 1, self_close),
+            Some(_) => {}
+        }
+        // An attribute name runs to whitespace, `/`, `>` or `=`; a leading `=` is part of it.
+        i += 1;
+        while matches!(b.get(i), Some(c) if !c.is_ascii_whitespace() && !matches!(*c, b'/' | b'>' | b'=')) {
+            i += 1;
+        }
+        while matches!(b.get(i), Some(c) if c.is_ascii_whitespace()) {
+            i += 1;
+        }
+        if b.get(i) == Some(&b'=') {
+            i += 1;
+            while matches!(b.get(i), Some(c) if c.is_ascii_whitespace()) {
+                i += 1;
+            }
+            match b.get(i) {
+                Some(&q) if q == b'"' || q == b'\'' => {
+                    i = b[i + 1..].iter().position(|&c| c == q).map_or(b.len(), |off| i + 1 + off + 1);
+                }
+                _ => {
+                    while matches!(b.get(i), Some(c) if !c.is_ascii_whitespace() && *c != b'>') {
+                        i += 1;
+                    }
+                }
+            }
         }
     }
-    b.len()
 }
 
 /// Whether the next token that is not whitespace or a comment is a `<tr>`.
