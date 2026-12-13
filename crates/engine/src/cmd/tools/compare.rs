@@ -2071,6 +2071,17 @@ fn key_with_offsets(s: &str, opts: &CompareOptions) -> (String, Vec<usize>) {
     (key, offsets)
 }
 
+/// Maps each character in whitespace span `a_span` onto the corresponding character offset in
+/// `b_span` (clamped to `b_end`), filling every byte of each `a_span` character in one linear pass.
+fn map_ws_span(out: &mut [usize], a_span: &str, b_span: &str, b_base: usize, b_end: usize) {
+    let mut b_chars = b_span.char_indices().map(|(i, _)| b_base + i);
+    for (i, ch) in a_span.char_indices() {
+        let mapped = b_chars.next().unwrap_or(b_end);
+        let end = (i + ch.len_utf8()).min(out.len());
+        out[i..end].fill(mapped);
+    }
+}
+
 /// Maps byte offsets from `a` to `b` when their plain text matches under `opts.key`.
 fn map_byte_offsets(a: &str, b: &str, opts: &CompareOptions) -> Vec<usize> {
     if a == b {
@@ -2081,34 +2092,40 @@ fn map_byte_offsets(a: &str, b: &str, opts: &CompareOptions) -> Vec<usize> {
     if key_a != key_b || offsets_a.is_empty() || offsets_b.is_empty() {
         return (0..=a.len()).map(|off| if a.is_empty() { 0 } else { ((off as u64 * b.len() as u64) / a.len() as u64) as usize }).collect();
     }
-    // Leading whitespace that `whiteSpace: false` drops from the key has no key offsets of its
-    // own, so it maps character by character onto the other side's leading whitespace.
-    let lead = |s: &str| if opts.white_space { 0 } else { s.len() - s.trim_start().len() };
-    let (lead_a, lead_b) = (lead(a), lead(b));
-    let key_chars: Vec<char> = key_a.chars().collect();
-    (0..=a.len())
-        .map(|byte_a| {
-            if byte_a < lead_a {
-                let n = a.char_indices().take_while(|&(i, _)| i < byte_a).count();
-                return b.char_indices().nth(n).map_or(lead_b, |(i, _)| i.min(lead_b));
+    let mut out = vec![0; a.len() + 1];
+    let mut k = 0;
+    for (byte_a, slot) in out.iter_mut().enumerate() {
+        while k < offsets_a.len() && offsets_a[k] < byte_a {
+            k += 1;
+        }
+        *slot = offsets_b.get(k).copied().unwrap_or(b.len()).min(b.len());
+    }
+    if !opts.white_space {
+        // Leading whitespace that `whiteSpace: false` drops from the key has no key offsets of its
+        // own, so it maps character by character onto the other side's leading whitespace.
+        let lead_a = a.len() - a.trim_start().len();
+        let lead_b = b.len() - b.trim_start().len();
+        if let (Some(a_lead), Some(b_lead)) = (a.get(..lead_a), b.get(..lead_b)) {
+            map_ws_span(&mut out[..lead_a], a_lead, b_lead, 0, lead_b);
+        }
+        // A run of interior white space that the key collapsed to one space maps character by
+        // character into the other side's run, not onto the following letter.
+        for (idx, ch) in key_a.chars().enumerate() {
+            if ch != ' ' {
+                continue;
             }
-            let k = offsets_a.partition_point(|&off| off < byte_a);
-            let next_b = offsets_b.get(k).copied().unwrap_or(b.len()).min(b.len());
-            // A byte inside a run of interior white space that the key collapsed to one space maps
-            // character by character into the other side's run, not onto the following letter.
-            if !opts.white_space
-                && k > 0
-                && offsets_a.get(k) != Some(&byte_a)
-                && key_chars.get(k - 1) == Some(&' ')
-                && let (Some(&ws_a), Some(&ws_b)) = (offsets_a.get(k - 1), offsets_b.get(k - 1))
+            if let (Some(&ws_a), Some(&next_a), Some(&ws_b), Some(&next_b)) =
+                (offsets_a.get(idx), offsets_a.get(idx + 1), offsets_b.get(idx), offsets_b.get(idx + 1))
             {
-                let n = a.get(ws_a..byte_a).map_or(0, |s| s.chars().count());
-                let tail = b.get(ws_b..next_b).unwrap_or_default();
-                return tail.char_indices().nth(n).map_or(next_b, |(i, _)| ws_b + i);
+                let next_a = next_a.min(a.len());
+                let next_b = next_b.min(b.len());
+                if let (Some(a_ws), Some(b_ws)) = (a.get(ws_a..next_a), b.get(ws_b..next_b)) {
+                    map_ws_span(&mut out[ws_a..next_a], a_ws, b_ws, ws_b, next_b);
+                }
             }
-            next_b
-        })
-        .collect()
+        }
+    }
+    out
 }
 
 fn advance_run<'a>(runs: &[(usize, &'a CharProps)], idx: &mut usize, acc: &mut usize, byte_idx: usize, base: &'a CharProps) -> &'a CharProps {
@@ -2337,5 +2354,23 @@ mod tests {
         let m = map_byte_offsets("a\t\tb", "A\t\tB", &opts);
         assert!(m[2] > m[1] && m[2] < m[3], "second tab mapped outside the revised white space: {m:?}");
         assert_eq!(m[3], 3, "the following letter still maps to its own start");
+
+        // Extra interior whitespace on the original clamps to the start of the following letter,
+        // while multi-byte whitespace maps character by character.
+        let m = map_byte_offsets("a\u{2003}\u{2003}\u{2003}b", "A\u{2003}B", &opts);
+        assert_eq!(m[1], 1);
+        assert_eq!(m[4], 4);
+        assert_eq!(m[7], 4);
+        assert_eq!(m[10], 4);
+
+        // Long whitespace spans map linearly without quadratic prefix rescanning.
+        let n = 10_000;
+        let tabs = "\t".repeat(n);
+        let a = format!("a{tabs}b");
+        let b = format!("A{tabs}B");
+        let m = map_byte_offsets(&a, &b, &opts);
+        assert_eq!(m[1], 1);
+        assert_eq!(m[1 + n / 2], 1 + n / 2);
+        assert_eq!(m[1 + n], 1 + n);
     }
 }
