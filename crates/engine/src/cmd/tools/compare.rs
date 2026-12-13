@@ -231,11 +231,26 @@ fn clone_revised_style_for_merge(
     added.chr_change = None;
     added.para.fmt_change = None;
     added.para.num_change = None;
-    added.chr.fmt_change = None;
+    clear_char_revisions(&mut added.chr);
+    if let Some(tbl) = &mut added.table {
+        for c in [&mut tbl.header_chr, &mut tbl.band_chr, &mut tbl.first_col_chr, &mut tbl.total_chr, &mut tbl.last_col_chr, &mut tbl.col_band_chr] {
+            clear_char_revisions(c);
+        }
+        for pf in tbl.regions.values_mut() {
+            clear_char_revisions(&mut pf.chr);
+        }
+    }
     if !added.numbering_from_base {
         remap_style_numbering(doc, revised_numbering, &mut added.para.numbering, maps);
     }
     added
+}
+
+/// Clear source tracked-change metadata from a `CharProps` while preserving its formatting.
+fn clear_char_revisions(c: &mut CharProps) {
+    c.ins = None;
+    c.del = None;
+    c.fmt_change = None;
 }
 
 /// Whether numbering `id` names the same list in both documents: the instance and the abstract

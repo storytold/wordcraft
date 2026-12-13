@@ -3795,3 +3795,68 @@ fn compare_paired_note_numbering_is_remapped_and_cannot_bind_to_imported_style_l
     let note_num = s.doc.parts.get(&orig_fn).and_then(|p| p.blocks[0].as_para()).and_then(|p| p.props.numbering).map(|n| n.num);
     assert_eq!(note_num, Some(0), "undefined paired-note num 1 must remap to 0 rather than binding to RevStyle's list {style_num}");
 }
+
+#[test]
+fn compare_clears_source_revisions_in_imported_table_style_parts() {
+    use wordcraft_doc::props::{CharProps, PropChange};
+    use wordcraft_doc::styles::{PartFormat, TablePart, TableStyleParts};
+    use wordcraft_doc::{Style, StyleKind};
+
+    let tmp = TempTestDir::new("wc-compare-rev-table-style-revs");
+
+    let original = Document::from_text("Old text");
+    let orig_path = tmp.path("orig.json");
+    std::fs::write(&orig_path, serde_json::to_vec(&original).unwrap()).unwrap();
+
+    let dirty_chr = |bold: bool| CharProps {
+        bold: Some(bold),
+        ins: Some(0),
+        del: Some(0),
+        fmt_change: Some(Box::new(PropChange { rev: 0, old: CharProps { bold: Some(!bold), ..Default::default() } })),
+        ..Default::default()
+    };
+
+    let mut revised = Document::from_text("New text");
+    revised.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Format, "SourceAuthor", ""));
+    let mut parts = TableStyleParts {
+        header_chr: dirty_chr(true),
+        band_chr: dirty_chr(false),
+        first_col_chr: dirty_chr(true),
+        total_chr: dirty_chr(true),
+        last_col_chr: dirty_chr(false),
+        col_band_chr: dirty_chr(false),
+        ..Default::default()
+    };
+    parts.regions.insert(TablePart::NeCell, PartFormat { chr: dirty_chr(true), ..Default::default() });
+    Arc::make_mut(&mut revised.styles).styles.push(Style {
+        id: "RevTableStyle".into(),
+        name: "RevTableStyle".into(),
+        kind: StyleKind::Table,
+        chr: dirty_chr(false),
+        table: Some(parts),
+        ..Default::default()
+    });
+    let rev_path = tmp.path("rev.json");
+    std::fs::write(&rev_path, serde_json::to_vec(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy()})).unwrap();
+
+    let imported = s.doc.styles.get("RevTableStyle").expect("revised-only table style imported");
+    let assert_clean = |c: &CharProps, expected_bold: bool, label: &str| {
+        assert_eq!(c.bold, Some(expected_bold), "{label} formatting preserved");
+        assert!(c.ins.is_none() && c.del.is_none() && c.fmt_change.is_none(), "{label} revisions cleared: {c:?}");
+    };
+    assert_clean(&imported.chr, false, "style.chr");
+    let tbl = imported.table.as_ref().expect("table parts preserved");
+    assert_clean(&tbl.header_chr, true, "header_chr");
+    assert_clean(&tbl.band_chr, false, "band_chr");
+    assert_clean(&tbl.first_col_chr, true, "first_col_chr");
+    assert_clean(&tbl.total_chr, true, "total_chr");
+    assert_clean(&tbl.last_col_chr, false, "last_col_chr");
+    assert_clean(&tbl.col_band_chr, false, "col_band_chr");
+    assert_clean(&tbl.regions.get(&TablePart::NeCell).expect("NeCell region preserved").chr, true, "regions[NeCell].chr");
+
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert!(s.doc.revisions.is_empty(), "Accept All must not retain comparison revisions via imported table style parts");
+}
