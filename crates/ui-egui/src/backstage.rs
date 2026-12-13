@@ -14,7 +14,7 @@ use craft::ui::buttons::Button;
 use craft::ui::buttons::ControlPlace;
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::{
-    BodyCx, CollectionEvent, Commands as _, Gap, LeastWidth, Pad, Props as _, Scroll, Show as _, ShowContainer as _, Sizing, clicked,
+    BodyCx, CollectionEvent, Commands as _, Gap, LeastWidth, Pad, Props as _, Scroll, Show as _, ShowContainer as _, Sizing, clicked, pad_of,
 };
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
@@ -187,7 +187,9 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
     // menu's back button clears it. The page's own margin (production's 30 pt over its title) already reaches below a
     // title bar's height, so only what the band takes past that margin is cleared there.
     let band = cx.shell().and_then(|shell| shell.page_band()).map_or(0.0, |band| band.rect.height());
-    let page_band = (band - craft::ui::contract::pad_of(&craft::ui::runtime::env::Env::of(ui).tokens, Pad::Page)).max(0.0);
+    let env = craft::ui::runtime::env::Env::of(ui);
+    let page_pad = pad_of(&env.tokens, Pad::Page);
+    let page_band = (band - page_pad).max(0.0);
     let choice = MenuChoice::default();
     let current = app.ui.backstage_page.clone();
     let show_discord = app.ui.show_discord;
@@ -197,16 +199,11 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
     let _ = panes.show(ui, |ui, _| {
         side_menu(ui, band, &current, has_document, show_discord, &choice);
         if current == "home" {
-            // StartScreen fills and scrolls its own canvas. Keep the margin inside it so the window
-            // background doesn't frame the page. A failed open puts a notice before StartScreen,
-            // so its inset counts towards clearing the move band only when the greeting comes first.
-            let margin = if app.backstage_state.open_error.is_some() {
-                0.0
-            } else {
-                craft::ui::contract::pad_of(&craft::ui::runtime::env::Env::of(ui).tokens, Pad::PageMargin)
-            };
+            // Keep the former page top plus StartScreen's regular inset. Its new margin already
+            // supplies part of that space inside the scrolling canvas.
+            let top = band.max(page_pad) + pad_of(&env.tokens, Pad::Regular);
             let _ = Stack::new().fill().surface(SurfaceKind::Canvas).show(ui, |ui, _| {
-                ui.add_space((band - margin).max(0.0));
+                ui.add_space((top - pad_of(&env.tokens, Pad::PageMargin)).max(0.0));
                 with_env(
                     ui,
                     |overrides| {

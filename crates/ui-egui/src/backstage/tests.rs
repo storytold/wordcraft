@@ -79,17 +79,49 @@ fn opening_a_missing_recent_file_keeps_file_open_with_the_error() {
 #[test]
 fn home_open_error_clears_the_window_move_band() {
     let mut h = file_page(new_app(), "home");
+    let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
+    let pad = |tier| craft::ui::contract::pad_of(&env.tokens, tier);
+    let page = h.get_by_label("File").rect();
+    let greeting = h.get_by_label_contains("Good ").rect();
+    let top = page.top() + env.tokens.size.bar.title.max(pad(super::Pad::Page)) + pad(super::Pad::Regular);
+    assert!((greeting.top() - top).abs() <= 1.0, "the greeting keeps its page inset: {greeting:?}, expected top {top}");
     let error = "The document could not be opened.";
     h.state_mut().backstage_state.open_error = Some(error.into());
     h.run_steps(4);
-    let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
-    let margin = craft::ui::contract::pad_of(&env.tokens, super::Pad::PageMargin);
+    let margin = pad(super::Pad::PageMargin);
     let window = h.ctx.content_rect();
     let rail = h.get_by_label("Info").rect();
     let notice = h.get_by_label(error).rect();
     assert!(notice.top() >= window.top() + env.tokens.size.bar.title);
+    assert!(notice.bottom() <= h.get_by_label_contains("Good ").rect().top(), "the error precedes the greeting");
     assert!((notice.left() - rail.right() - margin).abs() <= 1.0, "only the page margin separates {rail:?} and {notice:?}");
     assert!(notice.right() <= window.right() - margin + 1.0, "the notice keeps its end margin: {notice:?}");
+}
+
+#[test]
+fn home_scrolls_past_a_long_open_error_to_recent_files() {
+    let mut app = new_app();
+    app.ui.recent = vec!["sample.docx".into()];
+    app.run("ui.backstage", json!({"value": true, "page": "home"})).unwrap();
+    let error = format!("Could not open /{}missing.docx", "folder/".repeat(300));
+    app.backstage_state.open_error = Some(error.clone());
+    let mut h = harness(app, egui::vec2(680.0, 400.0));
+    let window = h.ctx.content_rect();
+    let notice = h.get_by_label(error.as_str()).rect();
+    // AccessKit can clip the notice's bounds to the viewport.
+    assert!(notice.height() > window.height() * 0.75, "the error fills the page: {notice:?}");
+    h.event(egui::Event::PointerMoved(window.center()));
+    h.run_steps(1);
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -window.height() * 4.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Default::default(),
+        source: egui::MouseWheelSource::Unknown,
+    });
+    h.run_steps(12);
+    let row = recent_row(&h, "sample.docx").expect("Recent is reachable below the error").rect();
+    assert!(row.is_positive() && window.contains(row.center()), "the recent file scrolled into view: {row:?}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]

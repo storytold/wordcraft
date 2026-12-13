@@ -2,9 +2,8 @@
 //! page's Browse buttons over the same recent list.
 
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Pad, PadEdges, Props as _, Show as _, ShowContainer as _, clicked};
-use craft::ui::layout_components::Stack;
-use craft::ui::shell::{RecentFile, RecentList, RecentSort, RecentView, StartAction, StartLayout, StartScreen, Template};
+use craft::ui::contract::{Bind, Props as _, Show as _, clicked};
+use craft::ui::shell::{RecentFile, RecentList, RecentSort, RecentView, StartAction, StartLayout, StartPlace, StartScreen, Template};
 use craft::ui::style::DataColor;
 use egui::{Color32, Ui};
 use serde_json::json;
@@ -73,9 +72,6 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
     } else {
         "Good evening"
     };
-    if let Some(error) = &app.backstage_state.open_error {
-        let _ = Stack::new().fill_width().pad(Pad::PageMargin).pad_edges(PadEdges::Inline).show(ui, |ui, _| error_line(ui, error));
-    }
     let recent = recent_files(app);
     let cards = template_cards(&TEMPLATES[..HOME_TEMPLATES.min(TEMPLATES.len())]);
     let store = thumbs::store(&ctx);
@@ -83,7 +79,7 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
     let (wide, high) = thumbs::page_aspect(&region);
     let source = TemplateThumbs::of(app, &ctx);
     let (mut view, mut sort) = (RecentView::List, RecentSort::Opened);
-    let out = StartScreen::new(Bind::bound(&mut view), Bind::bound(&mut sort), &recent)
+    let mut screen = StartScreen::new(Bind::bound(&mut view), Bind::bound(&mut sort), &recent)
         .layout(StartLayout::Greeting)
         // The File rail beside the page has New and Open; production's Home had no second pair.
         .offers_new(false)
@@ -95,8 +91,12 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
         .picture_aspect(wide, high)
         .card_zoom(1.0)
         .page_paper(DataColor::new(Color32::WHITE))
-        .thumbnails(&store, &source)
-        .show(ui);
+        .thumbnails(&store, &source);
+    // On the greeting layout this section precedes the title and scrolls with the templates and files.
+    if let Some(error) = &app.backstage_state.open_error {
+        screen = screen.section(StartPlace::BeforeRecent, |ui, _| error_line(ui, error));
+    }
+    let out = screen.show(ui);
     run_actions(app, out.actions);
 }
 
