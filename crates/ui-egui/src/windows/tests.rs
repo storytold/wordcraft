@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use craft::automation::control::{ControlRequest, Reply};
-use craft::host::{Picked, ScriptedFiles};
+use craft::host::{Files, Picked, ScriptedFiles};
 use craft_ui_test_kit::windows::Windows as Kit;
 use egui::{ViewportCommand, ViewportEvent, ViewportId, ViewportInfo};
 use serde_json::json;
@@ -128,6 +128,37 @@ fn app(text: &str) -> WordApp {
 
 fn text(a: &WordApp) -> String {
     a.session.doc.plain_text(StoryRef::Body).trim().to_string()
+}
+
+#[test]
+fn a_reply_draft_keeps_its_target_in_another_window_on_the_same_document() {
+    let mut a = app("Shared document");
+    let doc = a.session.document_id();
+    let first = a.windows.shown();
+    let root = a.run("review.newComment", json!({"text": "Original"})).unwrap()["id"].as_u64().unwrap();
+    let reply = |a: &mut WordApp, text: &str| {
+        u32::try_from(a.run("review.reply", json!({"id": root, "text": text})).unwrap()["id"].as_u64().unwrap()).unwrap()
+    };
+    let earlier = reply(&mut a, "Earlier reply");
+    let target = reply(&mut a, "Target reply");
+    crate::panes::set_comment_draft(&mut a, target, "Target draft".into());
+
+    a.new_window();
+    assert_ne!(a.windows.shown(), first);
+    assert_eq!(a.session.document_id(), doc);
+    assert_eq!(a.canvas.comment_draft_id, Some(target));
+    assert_eq!(a.canvas.comments.editing.as_ref().unwrap().2, "Target draft");
+    a.run("review.resolveComment", json!({"id": root})).unwrap();
+
+    a.show_window(first);
+    assert_eq!(a.session.document_id(), doc);
+    assert!(a.canvas.comment_draft_id.is_none());
+    assert!(a.canvas.comments.editing.is_none());
+    let read = |id| a.session.doc.plain_text(StoryRef::Part(a.session.doc.comments[&id].part));
+    assert_eq!(read(u32::try_from(root).unwrap()), "Original");
+    assert_eq!(read(earlier), "Earlier reply");
+    assert_eq!(read(target), "Target draft");
+    assert!(a.session.doc.comments.values().all(|comment| comment.resolved));
 }
 
 #[test]
@@ -737,6 +768,34 @@ fn a_request_for_another_windows_document_is_handled_there() {
     assert_eq!(other, Some((true, "print")), "the Print page opened in the document's window");
 }
 
+#[test]
+fn finishing_a_mail_merge_dismisses_the_dialog_in_the_source_window() {
+    for (command, print) in [("mailings.finish", false), ("mailings.printDocuments", true)] {
+        let mut rig = Rig::windowless();
+        let mut a = app("Dear ");
+        a.run("mailings.recipients", json!({"csv": "Name\nAda"})).unwrap();
+        a.run("mailings.insertField", json!({"field": "Name"})).unwrap();
+        rig.frames(&mut a, 2);
+        let source = a.windows.shown();
+        let original = a.session.document_id();
+        a.run(command, json!({})).unwrap();
+        rig.frames(&mut a, 2);
+        let dialog = a.dialog_host.open_dialogs()[0].id;
+        let _ = a.dialog_host.confirm_by_id(&rig.ctx(), dialog);
+
+        rig.frames(&mut a, 4);
+        assert_ne!(a.windows.shown(), source, "{command} brings the merged document forward");
+        assert_ne!(a.session.document_id(), original);
+        assert_eq!(text(&a), "Dear Ada");
+        assert_eq!(a.ui.backstage, print, "only Merge to Printer opens Backstage");
+        if print {
+            assert_eq!(a.ui.backstage_page, "print");
+        }
+        let source_dialogs = a.window_dialog_host_mut(source).unwrap().open_dialogs();
+        assert!(source_dialogs.is_empty(), "{command} closes the source dialog");
+    }
+}
+
 /// Quitting from the Start screen's empty window asks about the documents other windows
 /// show (one an agent made and typed in).
 #[test]
@@ -992,6 +1051,69 @@ fn blank_beside_a_document() -> (Rig, WordApp, Shown, u64) {
     assert!(a.window_count() == 2 && a.session.is_untouched_blank());
     let blank = a.windows.shown();
     (rig, a, files, blank)
+}
+
+#[test]
+fn queued_save_as_stays_with_its_requesting_window() {
+    let (mut rig, app, files, second) = blank_beside_a_document();
+    let mut a = app.with_window_file_panels();
+    let first = a.windows.root_key();
+    assert_ne!(first, second);
+    assert!(a.enter_window(first));
+    a.run("file.saveAs", json!({})).unwrap();
+    assert_eq!(a.file_panel_owner(), Some(first));
+    assert!(files.pending_pick().is_none());
+    a.submit_file_panel(first);
+    assert!(files.pending_pick().is_some());
+
+    assert!(a.enter_window(second));
+    a.run("file.saveAs", json!({})).unwrap();
+    assert_eq!(a.file_panel_owner(), Some(first));
+    a.submit_file_panel(second);
+    assert!(files.answer(Picked::Cancelled).is_some());
+    rig.frames(&mut a, 2);
+    assert!(files.pending_pick().is_none(), "the second request still needs its own window");
+
+    assert!(a.enter_window(first));
+    assert_eq!(a.file_panel_owner(), Some(second));
+    a.submit_file_panel(second);
+    assert_eq!(a.file_panel_owner(), Some(second));
+    assert!(files.answer(Picked::Cancelled).is_some());
+    rig.frames(&mut a, 2);
+    assert_eq!(a.file_panel_owner(), None);
+}
+
+#[test]
+fn queued_insert_picture_answers_only_the_requesting_document() {
+    let (mut rig, app, files, second) = blank_beside_a_document();
+    let mut a = app.with_window_file_panels();
+    let first = a.windows.root_key();
+    assert_ne!(first, second);
+    assert_eq!(a.window_viewport(first), Some(ViewportId::ROOT));
+    assert!(a.window_viewport(second).is_some_and(|viewport| viewport != ViewportId::ROOT));
+
+    let picture = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 30, 30, 255])));
+    let png = wordcraft_geom::picture::encode_format(&picture, image::ImageFormat::Png).unwrap();
+    let count_objects = |a: &mut WordApp| a.session.run("arrange.selectionPane", &json!({})).unwrap().as_array().unwrap().len();
+
+    for (answer, expected) in [(Picked::Contents(vec![("picture.png".into(), png)]), 1), (Picked::Cancelled, 1)] {
+        assert!(a.enter_window(second));
+        a.run("insert.picture", json!({})).unwrap();
+        assert!(a.enter_window(first));
+        assert_eq!(a.file_panel_owner(), Some(second));
+        a.submit_file_panel(first);
+        assert!(files.pending_pick().is_none());
+        a.submit_file_panel(second);
+        assert!(files.answer(answer).is_some());
+
+        rig.frames(&mut a, 2);
+        assert_eq!(a.file_panel_owner(), None);
+        assert!(a.enter_window(first));
+        assert_eq!(text(&a), "First");
+        assert_eq!(count_objects(&mut a), 0);
+        assert!(a.enter_window(second));
+        assert_eq!(count_objects(&mut a), expected);
+    }
 }
 
 /// Each way of opening a file replaces an untouched blank document in its own window, even
@@ -1405,6 +1527,60 @@ fn windowless_root_draws_every_document_in_a_child_and_closes_exactly_the_reques
     assert!(!a.session.is_open(first_doc) && a.session.is_open(second_doc));
     assert_eq!(text(&a), "Second");
     assert_eq!(a.window_count(), 1);
+}
+
+/// #10142: releases from separate ribbon passes can share a single app command drain.
+#[test]
+fn queued_format_painter_clicks_keep_their_originating_windows() {
+    use craft::ui::runtime::commands::{CommandRef, FirePhase, FireSource, Fired};
+    use craft::ui::runtime::frame::FrameOutput;
+
+    for windowless in [false, true] {
+        let mut rig = if windowless { Rig::windowless() } else { Rig::new() };
+        let mut a = app("Bold source");
+        rig.frames(&mut a, 2);
+        let first = a.windows.shown();
+        a.run("select.text", json!({"text": "Bold"})).unwrap();
+        a.run("format.bold", json!({})).unwrap();
+        a.run("file.new", json!({})).unwrap();
+        a.run("text.insert", json!({"text": "Italic source"})).unwrap();
+        a.run("select.text", json!({"text": "Italic"})).unwrap();
+        a.run("format.italic", json!({})).unwrap();
+        rig.frames(&mut a, 2);
+        let second = a.windows.shown();
+        assert_ne!(second, first);
+        let ctx = rig.ctx();
+        let viewports = a.windows.viewports(&ctx);
+        assert_eq!(viewports.len(), 2);
+        assert_eq!(viewports.contains(&ViewportId::ROOT), !windowless);
+
+        let click = || Fired::new(CommandRef::with_params("edit.formatPainter", json!({})), FireSource::Pointer, FirePhase::Press, 0.0);
+
+        assert!(a.enter_window(first));
+        a.note_format_painter_release(&ctx, false);
+        a.focus_window(second);
+        let mut output = FrameOutput::default();
+        output.fired.push(click());
+        a.run_fired(&ctx, &output);
+        let (format, _, sticky) = a.session.painter.as_ref().expect("the first window armed the brush");
+        assert!(format.bold == Some(true) && format.italic != Some(true) && !sticky);
+        assert_eq!(a.windows.shown(), second, "the active window resumes after the queued click");
+
+        // Two releases from separate ribbon passes share one drain: the first window's ordinary click
+        // turns the armed brush off, the second window's double-click arms it sticky from its own source.
+        assert!(a.enter_window(first));
+        a.note_format_painter_release(&ctx, false);
+        assert!(a.enter_window(second));
+        a.note_format_painter_release(&ctx, true);
+        a.focus_window(first);
+        let mut output = FrameOutput::default();
+        output.fired.push(click());
+        output.fired.push(click());
+        a.run_fired(&ctx, &output);
+        let (format, _, sticky) = a.session.painter.as_ref().expect("the second release survives the shared drain");
+        assert!(format.italic == Some(true) && format.bold != Some(true) && *sticky);
+        assert_eq!(a.windows.shown(), first, "arming the detached brush does not switch the active window");
+    }
 }
 
 /// `ui.closeWindow` says so when nothing was asked: a Save prompt is already up (spec rule 4).

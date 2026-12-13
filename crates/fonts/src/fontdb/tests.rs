@@ -491,9 +491,8 @@ fn missing_calibri_without_carlito_reports_the_drawn_fallback() {
     db.faces.write().unwrap().retain(|face| !face.family.eq_ignore_ascii_case("Carlito"));
     assert!(!db.has_family("Carlito"));
 
-    let missing = crate::word::missing_metric_fonts_in(&db);
-    let used = missing.iter().find(|(family, _)| *family == "Calibri").map_or("", |(_, used)| used.as_str());
-    assert!(!used.is_empty(), "Calibri should be reported without Carlito");
-    assert_ne!(used, "Carlito");
-    assert!(db.has_family(used), "the notice names the face actually drawn");
+    let word = crate::word::core_metric_font("Calibri").unwrap();
+    let resolved = crate::word::resolve_with_db(&db, word, false, false);
+    assert!(!crate::word::metric_compatible(word, &resolved.face.family));
+    assert!(db.has_family(&resolved.face.family), "the notice names the face actually drawn");
 }

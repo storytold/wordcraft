@@ -60,6 +60,8 @@ struct App {
     native_menu: Option<craft::menu::NativeMenu>,
     /// The native panels behind the file service the app reaches through `Host::files`.
     panels: FilePanels,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    dialog_windows: Arc<DialogWindows>,
     /// Feeds the files dropped on the window into the app's intake (`Services::intake`), the one
     /// queue the OS's requests are read from.
     drops: IntakeSender,
@@ -91,7 +93,7 @@ impl App {
         if let Some(menu) = &mut self.native_menu {
             native_menu::update(menu, &mut self.app, ctx);
         }
-        self.panels.pump_with(self.app.dialog_host_mut(), frame);
+        self.pump_file_panels(frame);
         // A quit that waits for nothing (the documents are answered for) closes the root window.
         if self.app.quit_requested && !self.app.printing.busy() {
             WindowHost::of(ctx).act(egui::ViewportId::ROOT, WindowAction::Close);
@@ -107,6 +109,46 @@ impl App {
             embed::before_ui(ui.ctx(), frame);
         }
         self.app.ui(ui);
+        self.pump_file_panels(frame);
+    }
+
+    fn pump_file_panels(&mut self, frame: Option<&eframe::Frame>) {
+        #[cfg(target_os = "macos")]
+        if let Some(owner) = self.app.file_panel_owner() {
+            let window = self.app.window_viewport(owner).and_then(|viewport| self.dialog_windows.get(viewport));
+            if window.is_some() {
+                self.app.submit_file_panel(owner);
+            }
+            // The native macOS backend resolves the borrowed handle and starts the sheet
+            // during the pump. AppKit keeps the sheet and its parent for the presentation.
+            if let Some(dialogs) = self.app.window_dialog_host_mut(owner) {
+                self.panels.pump_with(dialogs, window.as_deref());
+            } else {
+                self.panels.pump_with(self.app.dialog_host_mut(), None::<&winit::window::Window>);
+            }
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(owner) = self.app.file_panel_owner() {
+            let viewport = self.app.window_viewport(owner);
+            let window = viewport.and_then(|viewport| self.dialog_windows.get(viewport));
+            let parent = x11_file_panel_parent(
+                viewport,
+                window.as_deref().filter(|&window| has_x11_file_panel_handle(window)),
+                frame.filter(|&frame| has_x11_file_panel_handle(frame)),
+            );
+            self.app.submit_file_panel(owner);
+            if let Some(dialogs) = self.app.window_dialog_host_mut(owner) {
+                match parent {
+                    X11FilePanelParent::Attached(window) => self.panels.pump_with(dialogs, Some(window)),
+                    X11FilePanelParent::Root(frame) => self.panels.pump_with(dialogs, Some(frame)),
+                    X11FilePanelParent::Unparented => self.panels.pump_with(dialogs, None::<&winit::window::Window>),
+                }
+            } else {
+                self.panels.pump_with(self.app.dialog_host_mut(), None::<&winit::window::Window>);
+            }
+            return;
+        }
         self.panels.pump_with(self.app.dialog_host_mut(), frame);
     }
 
@@ -152,16 +194,88 @@ impl eframe::App for App {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+enum X11FilePanelParent<W, F> {
+    Attached(W),
+    Root(F),
+    Unparented,
+}
+
+#[cfg(target_os = "linux")]
+fn has_x11_file_panel_handle(window: &(impl winit::raw_window_handle::HasWindowHandle + winit::raw_window_handle::HasDisplayHandle)) -> bool {
+    use winit::raw_window_handle::RawWindowHandle;
+
+    window.display_handle().is_ok()
+        && window.window_handle().is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)))
+}
+
+#[cfg(target_os = "linux")]
+fn x11_file_panel_parent<W, F>(viewport: Option<egui::ViewportId>, attached: Option<W>, root: Option<F>) -> X11FilePanelParent<W, F> {
+    match (viewport, attached, root) {
+        (Some(_), Some(window), _) => X11FilePanelParent::Attached(window),
+        (Some(egui::ViewportId::ROOT), None, Some(frame)) => X11FilePanelParent::Root(frame),
+        // A missing or detached child must not borrow another document's root window.
+        _ => X11FilePanelParent::Unparented,
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn x11_file_panels_use_only_the_requesting_window() {
+    use X11FilePanelParent::{Attached, Root, Unparented};
+    use egui::ViewportId;
+
+    let child = ViewportId::from_hash_of("second document");
+    let root_frame = Some("first document frame");
+    assert_eq!(x11_file_panel_parent(Some(child), Some("second document window"), root_frame), Attached("second document window"));
+    assert_eq!(x11_file_panel_parent(Some(child), None::<&str>, root_frame), Unparented);
+    assert_eq!(x11_file_panel_parent(None, None::<&str>, root_frame), Unparented);
+    assert_eq!(x11_file_panel_parent(Some(ViewportId::ROOT), None::<&str>, root_frame), Root("first document frame"));
+}
+
 /// Files dropped on a document window. eframe hands `raw_input_hook` only the root's and deferred
 /// viewports' input, and document windows are immediate viewports (every one under the windowless
 /// root), so their drops come through this hook. It runs first and takes the batch, so nothing reads
 /// it twice.
-struct ChildDrops(IntakeSender);
+struct ChildWindows {
+    drops: IntakeSender,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    dialogs: Arc<DialogWindows>,
+}
 
-impl eframe::ViewportHooks for ChildDrops {
+/// Native attachment identities prevent a detached window from removing its viewport's replacement.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Default)]
+struct DialogWindows(Mutex<Vec<(eframe::ViewportWindowKey, std::sync::Weak<winit::window::Window>)>>);
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl DialogWindows {
+    fn get(&self, viewport: egui::ViewportId) -> Option<Arc<winit::window::Window>> {
+        let windows = self.0.lock().ok()?;
+        windows.iter().find(|(key, _)| key.viewport_id() == viewport)?.1.upgrade()
+    }
+}
+
+impl eframe::ViewportHooks for ChildWindows {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn window_attached(&self, key: eframe::ViewportWindowKey, window: std::sync::Weak<winit::window::Window>) {
+        if let Ok(mut windows) = self.dialogs.0.lock() {
+            windows.retain(|(attached, _)| attached.viewport_id() != key.viewport_id());
+            windows.push((key, window));
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn window_detached(&self, key: eframe::ViewportWindowKey) {
+        if let Ok(mut windows) = self.dialogs.0.lock() {
+            windows.retain(|(attached, _)| *attached != key);
+        }
+    }
+
     fn raw_input(&self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         if raw.viewport_id != egui::ViewportId::ROOT && !raw.dropped_files.is_empty() {
-            self.0.dropped(dropped_files(raw));
+            self.drops.dropped(dropped_files(raw));
             raw.dropped_files.clear();
         }
     }
@@ -177,7 +291,7 @@ fn dropped_files(raw: &egui::RawInput) -> Vec<DroppedFile> {
             let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             // A file without a path (the web) carries its bytes; one that cannot be read is dropped as empty.
             let bytes = if path.is_none() { file.bytes().ok().map(std::sync::Arc::from) } else { None };
-            DroppedFile { path, name, bytes }
+            DroppedFile { path, name, bytes, handle: None }
         })
         .collect()
 }
@@ -731,7 +845,13 @@ fn main() -> eframe::Result {
     // Registered before the event loop starts, so it catches the Finder event that launched us as
     // well as later ones. Lives until the event loop returns.
     let drops = intake.sender();
-    options.viewport_hooks = Some(Arc::new(ChildDrops(drops.clone())));
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let dialog_windows = Arc::new(DialogWindows::default());
+    options.viewport_hooks = Some(Arc::new(ChildWindows {
+        drops: drops.clone(),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        dialogs: dialog_windows.clone(),
+    }));
     #[cfg(target_os = "macos")]
     let _apple_events = craft::platform::open::apple_events::install(sender);
     #[cfg(not(target_os = "macos"))]
@@ -799,9 +919,11 @@ fn main() -> eframe::Result {
         // The system region picks the new document's paper, the units and the decimal
         // separator (#838).
         let region = region::system();
-        let doc = if sample { wordcraft_engine::sample::sample_document() } else { wordcraft_engine::blank_document(&region) };
+        // A blank document is made below, once the preferences and the Normal template are in.
+        let doc = if sample { wordcraft_engine::sample::sample_document() } else { wordcraft_engine::doc::Document::new() };
         let mut session = Session::new(doc);
         session.system_region = region;
+        session.normal_store = prefs::normal_store();
         // The custom dictionary's words (#40) count as loaded settings.
         if prefs::enabled()
             && let Some(path) = prefs::user_dict_path()
@@ -843,10 +965,11 @@ fn main() -> eframe::Result {
                 wordcraft_engine::packs::use_font_store(true);
             }
         }
-        // A region chosen in File › Options replaces the system's for the first blank
-        // document too (#838).
-        if !sample && app.session.prefs.region.is_some() {
-            let doc = app.session.blank_document();
+        // The first blank document, like every other: the Normal template's formatting
+        // (#4237), on the paper of the region chosen in File › Options, else the system's
+        // (#838), in the saved proofing language.
+        if !sample {
+            let doc = app.session.normal_document();
             app.replace_startup_document(doc);
         }
         app.tell_about_font_downloads();
@@ -858,10 +981,11 @@ fn main() -> eframe::Result {
                 log::warn!("local recovery unavailable: {e}");
             }
         }
-        // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI agents)
-        // names WordCraft, the agent link serves them and publishes where, so `wordcraft-cli mcp`
-        // finds the window. `--control` runs its own server for the whole run instead. Allow
-        // Agent Control off (File › Options › Agents) refuses both. A Nightly window serves none.
+        // Agents in the open window: while the person lets them in (File › Options › Agents › Let
+        // AI agents use this window; with the suite's AI-MCP flag, the ArtCraft Launcher's switch),
+        // the agent link serves them and publishes where, so `wordcraft-cli mcp` finds the window.
+        // `--control` runs its own server for the whole run instead. Allow Agent Control off
+        // refuses both. A Nightly window serves none.
         let mut control_server = None;
         if !nightly {
             let settings_dir = wordcraft_control_key::settings_dir();
@@ -870,7 +994,7 @@ fn main() -> eframe::Result {
             if let Some(dir) = &settings_dir {
                 craft::automation::agents::remove_stale_connection(dir);
             }
-            let allow = settings.lock().get().integrations.allow_agent_control;
+            let allow = settings.lock().get().integrations.agents.allow_agent_control;
             let launched = match control.port {
                 Some(port) if !allow => {
                     complain(format_args!("File › Options › Agents › Allow Agent Control is off: not listening on port {port}"));
@@ -920,11 +1044,17 @@ fn main() -> eframe::Result {
                 );
             noticed_in_window.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        #[cfg(target_os = "macos")]
+        let app = app.with_window_file_panels();
+        #[cfg(target_os = "linux")]
+        let app = if x11 { app.with_window_file_panels() } else { app };
         Ok(Box::new(App {
             #[cfg(target_os = "macos")]
             native_menu: native_menu::install(&ctx, &app),
             app,
             panels,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            dialog_windows,
             drops,
             settings,
             spool,
@@ -1145,6 +1275,8 @@ mod smoke {
                     native_menu: None,
                     app,
                     panels,
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    dialog_windows: Arc::new(DialogWindows::default()),
                     drops,
                     settings,
                     spool,
@@ -1218,7 +1350,7 @@ mod smoke {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("dropped.txt");
         std::fs::write(&path, "Dropped words").unwrap();
-        run.sender.dropped(vec![DroppedFile { path: Some(path), name: "dropped.txt".into(), bytes: None }]);
+        run.sender.dropped(vec![DroppedFile { path: Some(path), name: "dropped.txt".into(), bytes: None, handle: None }]);
         run.settle();
         assert!(run.app.app.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Dropped words"), "the dropped file opened");
         let _ = std::fs::remove_dir_all(dir);
@@ -1230,8 +1362,8 @@ mod smoke {
         assert!(run.app.app.dialog_host_mut().shows_modal(), "the Save Changes prompt shows");
 
         let tree = run.frames.tree();
-        // The framework words the answer as the platform does: "Don't Save" on macOS, "No" elsewhere.
-        let dont_save = if cfg!(target_os = "macos") { "Don't Save" } else { "No" };
+        // The framework words the answer "Don't Save" on every OS (craft-libs 92ed66b43).
+        let dont_save = "Don't Save";
         // A button is named by the label inside it (`labelled_by`) as often as by its own name, and the label's own
         // node is no button: the testing module's `name` and `is_interactive` read it as the fixture's `by_label` does.
         let button = tree

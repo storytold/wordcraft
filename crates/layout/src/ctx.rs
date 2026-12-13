@@ -221,11 +221,11 @@ pub(crate) fn picture_outline(
 }
 
 impl Ctx<'_> {
-    /// The outline Tight and Through wrapping follow around `o` (see [`contour::wrap_outline`]);
-    /// pictures' are worked out once per picture and crop.
-    pub(crate) fn wrap_outline(&mut self, o: &InlineObject) -> Option<Arc<Vec<(f32, f32)>>> {
+    /// The outline Tight and Through wrapping follow around `o` drawn in a frame of `size` (see
+    /// [`contour::wrap_outline`]); pictures' are worked out once per picture and crop.
+    pub(crate) fn wrap_outline(&mut self, o: &InlineObject, size: (f32, f32)) -> Option<Arc<Vec<(f32, f32)>>> {
         let (doc, cache, alphas) = (self.doc, &mut *self.cache, &mut self.alphas);
-        contour::wrap_outline(o, |media, crop| {
+        contour::wrap_outline(o, size, |media, crop| {
             let bytes = doc.media.get(media)?;
             let key = (media.to_string(), Arc::as_ptr(bytes) as usize, bytes.len(), crop.map(f32::to_bits));
             picture_outline(&mut cache.outlines, alphas, key, bytes, crop)
@@ -506,6 +506,7 @@ impl Ctx<'_> {
             fit: self.boxes.inside(),
             fitted: if fitted.is_empty() { 0 } else { hash_of(&format!("{fitted:?}")) },
             hide_deleted: self.hide_deleted,
+            section_end: p.section.is_some(),
             sref: if self.fields.styleref.is_some() && styleref::has_styleref(p) { self.fields.styleref_key(p) } else { 0 },
             typing: self.opts.typing_word.filter(|t| t.rev == p.rev).map(|t| (t.start, t.end)),
             joined: self.joined.filter(|j| j.rev == p.rev).map(Joining::key),

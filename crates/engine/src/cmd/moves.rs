@@ -296,5 +296,7 @@ mod tests {
         let k = kinds(&mut s);
         assert!(k.iter().any(|(k, m)| k == "moveTo" && m == "move1"), "{k:?}");
         assert!(k.iter().any(|(k, m)| k == "moveFrom" && m == "move1"), "{k:?}");
+        // And nothing else: no insertion or deletion recorded beside the move.
+        assert!(k.iter().all(|(k, m)| matches!(k.as_str(), "moveTo" | "moveFrom") && m == "move1"), "{k:?}");
     }
 }

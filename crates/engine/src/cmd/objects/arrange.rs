@@ -24,8 +24,22 @@ pub(super) fn bounds(s: &mut Session, v: &Value) -> CmdResult {
     // A size not given stays as it is: a move must not give a level line (0 high) a height.
     let w = p::f32(v, "width").map_or(w0, |w| w.clamp(min, MAX_OFFSET));
     let h = p::f32(v, "height").map_or(h0, |h| h.clamp(min, MAX_OFFSET));
-    if (w, h) != (w0, h0) {
-        with_obj(s, |o| o.set_size(w, h))?;
+    // A size given sets that side outright, in place of a share of the page or a margin (#6770),
+    // even one equal to the object's own size, which the share hid.
+    let shared = obj.frame().map_or((false, false), |(_, _, f)| (f.rel_w.is_some(), f.rel_h.is_some()));
+    let (set_w, set_h) = (p::f32(v, "width").is_some() && shared.0, p::f32(v, "height").is_some() && shared.1);
+    if (w, h) != (w0, h0) || set_w || set_h {
+        with_obj(s, |o| {
+            o.set_size(w, h);
+            if let Some(f) = o.float_mut() {
+                if set_w {
+                    f.rel_w = None;
+                }
+                if set_h {
+                    f.rel_h = None;
+                }
+            }
+        })?;
     }
     let pos = match (to, in_text) {
         (Some((x, y)), _) => move_object(s, pos, p::u64(v, "page"), x, y, (w, h))?,

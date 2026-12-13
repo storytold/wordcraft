@@ -50,14 +50,13 @@ fn assignable(binding: &Binding) -> bool {
     chord.mods.cmd || chord.mods.ctrl || chord.mods.alt || chord.is_function_key()
 }
 
+fn tab_with(def: &CommandDef, linked_tab: impl FnOnce(&str) -> Option<&'static str>) -> &str {
+    def.paths.first().and_then(|path| path.first()).map(String::as_str).or_else(|| linked_tab(&def.command.id)).unwrap_or_default()
+}
+
 /// The ribbon tab a command lives on, in English (the first part of its path).
 fn tab(def: &CommandDef) -> &str {
-    def.paths
-        .first()
-        .and_then(|path| path.first())
-        .map(String::as_str)
-        .or_else(|| crate::app::command_board::linked_command_tab(&def.command.id))
-        .unwrap_or_default()
+    tab_with(def, crate::app::command_board::linked_command_tab)
 }
 
 /// Tabs that come up with the selection or a view, besides the engine's contextual ones; they share one Categories entry.
@@ -95,10 +94,11 @@ const TAB_FILTERS: [fn(&CommandDef) -> bool; TABS.len()] = [
 /// Categories as Word lists them: the ribbon tabs (not the framework's menu and panel ids), the contextual tabs, the
 /// rest, then All Commands.
 fn areas() -> Vec<Area> {
-    let mut areas: Vec<Area> = TABS.iter().copied().zip(TAB_FILTERS).map(|(name, rows)| Area::new(name, tl!(name), rows)).collect();
-    areas.push(Area::new("Contextual Tabs", tl!("Contextual Tabs"), in_context_tab));
-    areas.push(Area::new("Other", tl!("Other"), in_no_tab));
-    areas.push(Area::new("All Commands", tl!("All Commands"), |_| true));
+    // The shortcuts dialog translates each category label when it draws the list.
+    let mut areas: Vec<Area> = TABS.iter().copied().zip(TAB_FILTERS).map(|(name, rows)| Area::new(name, name, rows)).collect();
+    areas.push(Area::new("Contextual Tabs", "Contextual Tabs", in_context_tab));
+    areas.push(Area::new("Other", "Other", in_no_tab));
+    areas.push(Area::new("All Commands", "All Commands", |_| true));
     areas
 }
 
@@ -330,6 +330,52 @@ mod tests {
         assert_eq!(areas.last().map(|a| a.id), Some("All Commands"), "All Commands comes last");
     }
 
+    /// #8090 item 3: the pseudo locale adds a pair of markers per translation.
+    #[test]
+    fn customize_keyboard_translates_visible_categories_once() {
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+        h.ctx.add_glyph_rasterizer(egui::GlyphRasterizer::new("wordcraft::customize_keyboard::pseudo_markers", |request| {
+            matches!(request.cluster, "⟦" | "⟧").then(|| egui::RasterizedGlyph {
+                bitmap: egui::GlyphBitmap {
+                    image: egui::ColorImage::new([1, 1], vec![egui::Color32::WHITE]),
+                    offset_px: egui::Vec2::ZERO,
+                    is_color: false,
+                },
+                advance_px: request.font_size_px.max(1.0),
+            })
+        }));
+        h.state_mut().ui.language = "pseudo".into();
+        super::open(h.state_mut(), KEY, &json!({}), None).expect("dialog opens");
+        h.run_steps(3);
+        crate::i18n::apply_language(crate::i18n::Lang::EN);
+
+        let list = h.get_by_role_and_label(Role::List, "⟦Categories:⟧").rect();
+        let home_labels: Vec<_> = h
+            .query_all_by_label_contains("Home")
+            .filter(|node| !node.accesskit_node().is_hidden() && node.accesskit_node().bounding_box().is_some())
+            .filter(|node| list.contains_rect(node.rect()))
+            .filter_map(|node| node.accesskit_node().label())
+            .collect();
+        assert!(home_labels.iter().any(|label| label == "⟦Home⟧"), "{home_labels:?}");
+        assert!(!home_labels.iter().any(|label| label == "⟦⟦Home⟧⟧"), "{home_labels:?}");
+    }
+
+    /// #9401 / #9183: a linked edit command's fallback tab comes from the registry location, so moving
+    /// `edit.copy` to another tab in the registry moves its Customize Keyboard category too.
+    #[test]
+    fn linked_command_tab_follows_the_registry_location() {
+        use craft::keymap::{CommandDef, Scope};
+        use wordcraft_engine::{CommandSpec, Registry};
+
+        let copy = CommandDef::new(CommandRef::new("edit.copy"), "Copy", Scope::app());
+        let builtin = wordcraft_engine::cmd::registry();
+        assert_eq!(super::tab_with(&copy, |id| crate::app::command_board::linked_command_tab_in(id, &builtin)), "Home");
+
+        let moved_spec = builtin.get("edit.copy").expect("edit.copy in registry");
+        let moved = Registry::new(vec![CommandSpec { location: "Review › Clipboard", ..*moved_spec }]);
+        assert_eq!(super::tab_with(&copy, |id| crate::app::command_board::linked_command_tab_in(id, &moved)), "Review");
+    }
+
     /// #7971: under another language, and for the SmartArt tab that shows as "Diagram Design", commands still land
     /// under their tab (the catalog keeps English paths; only the display is translated).
     #[test]
@@ -380,6 +426,44 @@ mod tests {
         let catalog = a.catalog().expect("catalog");
         let bold = catalog.defs().iter().find(|def| def.command == CommandRef::new("format.bold")).expect("format.bold");
         assert_eq!(bold.paths.first().and_then(|p| p.first()).map(String::as_str), Some("Home"));
+    }
+
+    /// The shortcut capture field has a name and reports the combination it records.
+    #[test]
+    fn shortcut_capture_exposes_its_name_and_current_value() {
+        use craft::ui::dialog::StackDialog;
+
+        use super::CustomizeKeyboardDialog;
+
+        let mut a = app();
+        super::open(&mut a, KEY, &json!({}), None).expect("dialog opens");
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(800.0, 600.0)).build_eframe(|_| a);
+        h.run_steps(2);
+
+        let id = dialog_id(KEY);
+        assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.id == id), "customizeKeyboard is open");
+
+        let ctx = h.ctx.clone();
+        h.state_mut().dialog_host.set_json_field(&ctx, id, "command", json!("format.bold")).unwrap();
+        h.run_steps(2);
+
+        let input = h.get_by_role_and_label(Role::Button, "New shortcut: None");
+        assert_eq!(input.value().as_deref(), Some(""));
+        input.click();
+        h.run_steps(2);
+
+        let rec = h.get_by_role_and_label(Role::Button, "New shortcut: press keys");
+        assert!(rec.is_focused(), "recorder is focused before F7");
+
+        // F6 is intercepted as pane-move by craft-libs' input hook ahead of the recorder; F7 exercises
+        // the real click -> focus -> key_press -> capture path inside WordApp.
+        h.key_press(egui::Key::F7);
+        h.run_steps(2);
+
+        let fields = h.state().dialog_host.get_by_id::<CustomizeKeyboardDialog>(id).and_then(|d| d.json_fields()).unwrap();
+        assert_eq!(fields["pressed"], "F7", "recorder exposed the captured shortcut in fields");
+        let captured = h.get_by_role_and_label(Role::Button, "New shortcut: F7");
+        assert_eq!(captured.value().as_deref(), Some("F7"));
     }
 
     #[test]

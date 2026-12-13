@@ -491,30 +491,47 @@ mod tests {
         assert!(h.state().session.undo_depth() > depth, "the stroke ran table.draw");
     }
 
+    fn focus_font_size(h: &mut egui_kittest::Harness<'static, WordApp>) {
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Font Size").focus();
+        crate::test_harness::frames(h, 2);
+        assert!(h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Font Size").is_focused(), "the ribbon field has the keyboard");
+    }
+
+    fn assert_list_close_returns_focus_to_page(h: &mut egui_kittest::Harness<'static, WordApp>) {
+        let caret = h.state().session.sel.focus.clone();
+        let button = h.get_by_label("Choose item").rect().center();
+        click_at(h, button);
+        assert!(popup_open(h.state()), "the list is open");
+        assert_eq!(h.state().session.sel.focus, caret, "the list button leaves the caret in place");
+        h.key_press(egui::Key::Escape);
+        crate::test_harness::frames(h, 2);
+        assert!(!popup_open(h.state()), "Escape closes the list");
+        assert!(page_focused(h), "Escape gives the keyboard back to the page");
+
+        click_at(h, button);
+        assert!(popup_open(h.state()), "the list opens again");
+        let row = h.get_by_role_and_label(egui::accesskit::Role::MenuItem, "B").rect().center();
+        click_at(h, row);
+        assert!(!popup_open(h.state()), "the pick closes the list");
+        assert!(page_focused(h), "the pick gives the keyboard back to the page");
+    }
+
     /// #7862 and #8407: closing the list returns focus to the page even when a ribbon field held it
     /// before the list opened. Clicking the list button still leaves the caret in place.
     #[test]
     fn closing_the_list_returns_focus_to_the_page_from_a_ribbon_field() {
         let mut h = dropdown_harness();
-        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Font Size").focus();
-        crate::test_harness::frames(&mut h, 2);
-        assert!(h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Font Size").is_focused(), "the ribbon field has the keyboard");
-        let caret = h.state().session.sel.focus.clone();
-        let button = h.get_by_label("Choose item").rect().center();
-        click_at(&mut h, button);
-        assert!(popup_open(h.state()), "the list is open");
-        assert_eq!(h.state().session.sel.focus, caret, "the list button leaves the caret in place");
-        h.key_press(egui::Key::Escape);
-        crate::test_harness::frames(&mut h, 2);
-        assert!(!popup_open(h.state()), "Escape closes the list");
-        assert!(page_focused(&h), "Escape gives the keyboard back to the page");
+        focus_font_size(&mut h);
+        assert_list_close_returns_focus_to_page(&mut h);
+    }
 
-        click_at(&mut h, button);
-        assert!(popup_open(h.state()), "the list opens again");
-        let row = h.get_by_role_and_label(egui::accesskit::Role::MenuItem, "B").rect().center();
-        click_at(&mut h, row);
-        assert!(!popup_open(h.state()), "the pick closes the list");
-        assert!(page_focused(&h), "the pick gives the keyboard back to the page");
+    fn check_box_is_ticked(h: &egui_kittest::Harness<'static, WordApp>) -> bool {
+        h.state()
+            .session
+            .doc
+            .control_ranges(wordcraft_doc::StoryRef::Body)
+            .iter()
+            .any(|r| matches!(r.control.kind, ControlKind::CheckBox { checked: true, .. }))
     }
 
     /// #7862: a click on a check box control ticks it and leaves the keyboard with the page.
@@ -526,14 +543,90 @@ mod tests {
         focus_page(&mut h);
         let tick = h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Check box").rect().center();
         click_at(&mut h, tick);
-        let ticked = h
-            .state()
-            .session
-            .doc
-            .control_ranges(wordcraft_doc::StoryRef::Body)
-            .iter()
-            .any(|r| matches!(r.control.kind, ControlKind::CheckBox { checked: true, .. }));
-        assert!(ticked, "the click ticks the box");
+        assert!(check_box_is_ticked(&h), "the click ticks the box");
         assert!(page_focused(&h), "the page keeps the keyboard");
+    }
+
+    /// Verifies that a real key reaches the document after the control's popup closes.
+    fn end_key_reaches_page(h: &mut egui_kittest::Harness<'static, WordApp>) {
+        assert!(page_focused(h), "the page has the keyboard");
+        let end = h.state().session.doc.end_of(wordcraft_doc::StoryRef::Body);
+        assert_ne!(h.state().session.sel.focus, end, "the trailing text leaves room for the caret to move");
+        h.key_press(egui::Key::End);
+        crate::test_harness::frames(h, 2);
+        assert_eq!(h.state().session.sel.focus, end, "the next key moves the document caret");
+    }
+
+    /// #9420: the list also returns the keyboard when the page already had it before opening.
+    #[test]
+    fn closing_the_list_returns_focus_to_the_already_focused_page() {
+        for choose_item in [false, true] {
+            let mut h = dropdown_harness();
+            focus_page(&mut h);
+            let story = wordcraft_doc::StoryRef::Body;
+            let original = h.state().session.doc.plain_text(story);
+            let caret_before = h.state().session.sel.focus.clone();
+            let button = h.get_by_label("Choose item").rect().center();
+            click_at(&mut h, button);
+            assert!(popup_open(h.state()), "the list is open");
+            assert_eq!(h.state().session.sel.focus, caret_before, "opening the list leaves the caret in place");
+
+            if choose_item {
+                let row = h.get_by_role_and_label(egui::accesskit::Role::MenuItem, "B").rect().center();
+                click_at(&mut h, row);
+                assert_eq!(h.state().session.doc.plain_text(story), "Btail text", "the pick changes the list value");
+            } else {
+                h.key_press(egui::Key::Escape);
+                crate::test_harness::frames(&mut h, 2);
+                assert_eq!(h.state().session.doc.plain_text(story), original, "Escape keeps the list value");
+            }
+
+            assert!(!popup_open(h.state()), "the list is closed");
+            end_key_reaches_page(&mut h);
+        }
+    }
+
+    /// #9384: the calendar uses a popover and gives the document the keyboard after a pick.
+    #[test]
+    fn closing_the_calendar_returns_focus_to_the_page_from_a_ribbon_field() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        app.run("text.insert", json!({"text": "tail text"})).unwrap();
+        app.run("caret.docStart", json!({})).unwrap();
+        app.run("developer.datePicker", json!({"date": "2000-01-15", "format": "yyyy-MM-dd"})).unwrap();
+        let mut h = harness(app);
+        focus_font_size(&mut h);
+        let story = wordcraft_doc::StoryRef::Body;
+        let opener = h.get_by_label("Choose item").rect().center();
+        click_at(&mut h, opener);
+        assert!(popup_open(h.state()), "the calendar is open");
+        assert_eq!(h.state().session.doc.plain_text(story), "2000-01-15tail text", "the date starts at the fixture value");
+        let today_button = h.get_by_label("Today").rect().center();
+        let text_for_today = || {
+            let (year, month, day) = today();
+            format!("{year:04}-{month:02}-{day:02}tail text")
+        };
+        // The button uses the date of its click frame, which can cross local midnight.
+        let before_click = text_for_today();
+        click_at(&mut h, today_button);
+        let after_click = text_for_today();
+        assert!(!popup_open(h.state()), "picking Today closes the calendar");
+        let text = h.state().session.doc.plain_text(story);
+        assert_ne!(text, "2000-01-15tail text", "the pick changes the date");
+        assert!(text == before_click || text == after_click, "Today picked {text:?}; expected {before_click:?} or {after_click:?}");
+        end_key_reaches_page(&mut h);
+    }
+
+    /// #9384: the check box also takes the keyboard from a ribbon field.
+    #[test]
+    fn ticking_a_check_box_returns_focus_to_the_page_from_a_ribbon_field() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        app.run("developer.checkBox", json!({})).unwrap();
+        let mut h = harness(app);
+        focus_font_size(&mut h);
+        assert!(!check_box_is_ticked(&h), "the box starts unchecked");
+        let tick = h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Check box").rect().center();
+        click_at(&mut h, tick);
+        assert!(check_box_is_ticked(&h), "the click ticks the box");
+        assert!(page_focused(&h), "the click gives the keyboard back to the page");
     }
 }

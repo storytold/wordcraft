@@ -13,6 +13,22 @@ impl Session {
         self.layout_with(typing)
     }
 
+    /// [`Session::layout`] as Print Layout lays the document out, whatever view is showing: where
+    /// page numbers stored in the document come from (#9871), since Web Layout, Draft and Outline
+    /// have one continuous page. The view's own layout stays cached beside it.
+    pub(crate) fn page_layout(&mut self) -> Arc<DocLayout> {
+        let (mode, read_mode) = (self.view.mode, self.view.read_mode);
+        (self.view.mode, self.view.read_mode) = (ViewMode::Print, false);
+        let l = self.layout();
+        (self.view.mode, self.view.read_mode) = (mode, read_mode);
+        l
+    }
+
+    /// Most recently computed layout for the current document revision, if any.
+    pub(crate) fn cached_layout(&self) -> Option<&DocLayout> {
+        self.layout.iter().flatten().find(|e| e.0.0 == self.rev).map(|e| &*e.5)
+    }
+
     fn revision_layout_options(&self) -> LayoutOptions {
         LayoutOptions {
             hide_deleted: !self.view.show_markup,
@@ -27,8 +43,9 @@ impl Session {
         self.revision_layout_options().hides_deleted(story)
     }
 
-    /// [`Session::layout`] with `typing` as the word being typed.
-    fn layout_with(&mut self, typing: Option<wordcraft_layout::TypingWord>) -> Arc<DocLayout> {
+    /// The view's options [`Session::layout`] lays the pages out with: the view, and the width
+    /// and height of the page the continuous views lay out on.
+    pub(crate) fn view_layout_options(&self) -> LayoutOptions {
         let mode = if self.view.read_mode { ViewMode::Read } else { self.view.mode };
         let width = match mode {
             ViewMode::Read => self.view.read_width,
@@ -36,6 +53,11 @@ impl Session {
             _ => DRAFT_WIDTH,
         };
         let height = if self.view.read_mode { self.view.read_height } else { 0.0 };
+        LayoutOptions { view: mode, web_width: width, read_height: height, ..LayoutOptions::default() }
+    }
+    /// [`Session::layout`] with `typing` as the word being typed.
+    fn layout_with(&mut self, typing: Option<wordcraft_layout::TypingWord>) -> Arc<DocLayout> {
+        let LayoutOptions { view: mode, web_width: width, read_height: height, .. } = self.view_layout_options();
         let spacing = if self.view.read_mode { self.view.read_line_spacing.map(f32::to_bits) } else { None };
         // Deletions in balloons depend on the view (the Comments pane, Read Mode, side by side), so
         // a view change that moves them in or out of the text lays it out again.
@@ -156,6 +178,8 @@ impl Session {
         copy.column = self.column.clone();
         copy.widened = self.widened.clone();
         copy.view = self.view.clone();
+        copy.page_hint = self.page_hint;
+        copy.hf_section = self.hf_section;
         copy.prefs = self.prefs.clone();
         copy.path = self.path.clone();
         copy.file_name = self.file_name.clone();

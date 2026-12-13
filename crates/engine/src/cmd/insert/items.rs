@@ -1,5 +1,5 @@
 use super::PartKind;
-use super::header_footer::hf_part;
+use super::header_footer::shown_or_create_hf_part;
 use super::{
     Align, Block, CharProps, CmdError, CmdResult, InlineObject, Paragraph, Rgb, Selection, Session, StoryRef, TabAlign, TabStop, TextColor, Value,
     delete_selection, json, p, para_block, sel_result, type_text, type_text_with_lang,
@@ -85,7 +85,7 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
         return sel_result(s);
     }
     let header = position == "top";
-    let id = hf_part(s, header);
+    let id = shown_or_create_hf_part(s, header);
     let story = StoryRef::Part(id);
     let style = if header { "Header" } else { "Footer" };
     let mut para = page_number_paragraph(style, align, x_of_y)?;
@@ -340,6 +340,13 @@ pub fn format_date_parts_in(fmt: &str, lang: Option<&str>, y: i64, m: usize, d: 
             i += 5;
             continue;
         }
+        // `A/P` or `a/p` (any case) is the same day-period token as `am/pm`: Word displays the
+        // Windows default, usually AM or PM, not a single letter.
+        if chars.get(i..i + 3).is_some_and(|w| w.iter().collect::<String>().eq_ignore_ascii_case("a/p")) {
+            out.push_str(if hh < 12 { "AM" } else { "PM" });
+            i += 3;
+            continue;
+        }
         let mut n = 1;
         while chars.get(i + n) == Some(&c) {
             n += 1;
@@ -363,7 +370,7 @@ pub fn format_date_parts_in(fmt: &str, lang: Option<&str>, y: i64, m: usize, d: 
             ('m', _) => out.push_str(&mm.to_string()),
             ('s', 2..) => out.push_str(&format!("{ss:02}")),
             ('s', _) => out.push_str(&ss.to_string()),
-            // Bare `a`/`A` is literal; AM/PM is the `am/pm` token (#3488).
+            // Bare `a`/`A` is literal; AM/PM is the `am/pm` or `A/P` token (#3488, #8384).
             _ => {
                 for _ in 0..n {
                     out.push(c);
@@ -458,7 +465,7 @@ pub(super) fn cover_page(s: &mut Session, v: &Value) -> CmdResult {
     let mut date = Paragraph::with_text(&format_date("MMMM d, yyyy"), CharProps::default());
     date.insert_text(date.len(), "\u{000C}", &CharProps::default())?;
     blocks.push(Block::Para(date));
-    let frag = wordcraft_doc::edit::Fragment { blocks, ..Default::default() };
+    let frag = wordcraft_doc::edit::Fragment::new(blocks, Default::default(), Default::default());
     let start = s.doc.start_of(StoryRef::Body);
     let at = s.doc.split_paragraph(&start)?;
     let _ = at;

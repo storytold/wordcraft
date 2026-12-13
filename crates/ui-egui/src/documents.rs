@@ -26,6 +26,7 @@ pub(crate) struct Parked {
     /// The comment panel's selection and the comment and reply text typed in this document and not
     /// yet written to it.
     pub(crate) comments: craft::review::ui::CommentsPanelState,
+    pub(crate) comment_draft_id: Option<u32>,
 }
 
 impl WordApp {
@@ -110,6 +111,7 @@ impl WordApp {
             autosave_choice: self.autosave_choice.take(),
             read_from: self.read_from.take(),
             comments: std::mem::take(&mut self.canvas.comments),
+            comment_draft_id: self.canvas.comment_draft_id.take(),
         };
         if self.session.is_open(from) {
             self.parked.insert(from, leaving);
@@ -121,6 +123,7 @@ impl WordApp {
         self.autosave_choice = back.autosave_choice;
         self.read_from = back.read_from;
         self.canvas.comments = back.comments;
+        self.canvas.comment_draft_id = back.comment_draft_id;
         let session = &self.session;
         self.parked.retain(|d, _| session.is_open(*d));
         seen

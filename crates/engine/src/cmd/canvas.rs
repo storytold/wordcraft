@@ -363,8 +363,10 @@ fn copy_member(s: &mut Session, pos: &Pos, index: usize) -> CmdResult {
         return Err(CmdError::Failed("the member vanished".into()));
     }
     let text = f.clipboard_text();
-    let r = super::edit::copy_result(s, &f, &text)?;
-    s.clip_history.push(&f, &text);
+    let r = super::edit::copy_result(s, f, text)?;
+    if let Some(f) = &s.clipboard {
+        s.clip_history.push(f, &s.clipboard_text);
+    }
     Ok(r)
 }
 
