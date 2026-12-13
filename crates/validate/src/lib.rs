@@ -630,6 +630,10 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
     }
 
     if !pkg.content_types_present {
+        // The altChunk exclusion note does not depend on the manifest (see
+        // `note_altchunk_embedded`), so it is recorded even on this bail path. This is a
+        // coverage note only: `CT-DUP-MAIN` does not run here.
+        note_altchunk_embedded(pkg, acc);
         return;
     }
     // The manifest is present but its content could not be read: no declaration is known, so no
@@ -640,6 +644,8 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
         Resolution::Unknown(_) => true,
         Resolution::Ambiguous(_) => true,
     } {
+        // Same manifest-independent note as the missing-manifest path above.
+        note_altchunk_embedded(pkg, acc);
         return;
     }
     acc.ran("CT-UNDECLARED");
@@ -732,24 +738,39 @@ fn is_main_typed(pkg: &Package, name: &str) -> bool {
     pkg.content_types.of(name).is_some_and(package::is_main_content_type)
 }
 
-/// `CT-DUP-MAIN`: at most one part may carry the main-document content type (ECMA-376 Part 1
-/// §11.3.10). Every main-typed part other than the one the package's `officeDocument` relationship
-/// reaches is reported. An untargeted ordinary document beside an established ordinary main is
-/// inert and appears in coverage instead of findings.
-fn check_dup_main(pkg: &Package, acc: &mut Acc) {
+/// Note every part the loader excludes from XML examination as a package embedded through an
+/// altChunk relationship, and return the main-typed parts that are not so excluded (the
+/// collection `check_dup_main` then adjudicates).
+///
+/// The manifest supplies types to parts but is itself package metadata. A whole package embedded
+/// through an altChunk is content, not a second main document or an XML part: the XML classifier
+/// excludes it (never the part an officeDocument relationship selects), and its contents are not
+/// examined. Every such excluded part with an XML content type is noted, main-typed or not.
+///
+/// The loader's exclusion is manifest-independent — it rests on relationship-discovery
+/// completeness only — so this note is recorded independently of the manifest-dependent checks:
+/// `check_content_types` calls this helper on its missing-manifest and
+/// manifest-content-unavailable bail paths as well as through `check_dup_main` on the normal
+/// path. Two parity limits are known and accepted (issue #10768):
+///
+/// - The Strict/mixed profile gates and the unsupported-owner-root early returns in
+///   `check_document` end the run Incomplete with their own explanatory note before any
+///   content-types checks run, so excluded altChunk parts get no per-part note on those
+///   paths — a known parity limit; nothing is silently passed because the run is Incomplete.
+/// - An aFChunk-targeted ZIP with no XML role (e.g. typed `application/octet-stream`, no
+///   `.rels` suffix, not main-typed) is excluded by the loader but takes no note, because
+///   the note covers parts withheld from XML examination and such a part would never
+///   qualify for XML examination — an intentional scope difference.
+fn note_altchunk_embedded<'a>(pkg: &'a Package, acc: &mut Acc) -> Vec<&'a str> {
     observation_contract! {
         rules: "CT-DUP-MAIN";
-        collections: "access.missing*1,field.bytes*1,field.content_types*3,field.entries*1,type.Vec*2";
-        scope: "main-typed OPC parts; inert classification requires a selected ordinary main and complete internal target discovery";
+        collections: "field.bytes*1,field.content_types*1,field.entries*1,type.Vec*3";
+        scope: "altChunk-embedded OPC parts excluded from XML examination, plus the main-typed parts left for CT-DUP-MAIN";
         loss: "selection unavailable or ambiguous; incomplete content-type or relationship discovery";
-        fallback: "retain proven cardinality findings when inertness cannot be established";
+        fallback: "note only parts proven embedded and excluded; collect main-typed parts for the caller";
         package_loss: "independent";
     }
 
-    // The manifest supplies types to parts but is itself package metadata. A whole package embedded
-    // through an altChunk is content, not a second main document or an XML part: the XML classifier
-    // excludes it (never the part an officeDocument relationship selects), and its contents are not
-    // examined. Every such excluded part with an XML content type is noted, main-typed or not.
     let alt_chunks = relationship_targets(pkg, "aFChunk");
     let mut main_typed: Vec<&str> = Vec::new();
     for e in pkg.entries.iter().filter(|e| !e.is_dir && !e.name.eq_ignore_ascii_case("[Content_Types].xml")) {
@@ -768,6 +789,24 @@ fn check_dup_main(pkg: &Package, acc: &mut Acc) {
             main_typed.push(name);
         }
     }
+    main_typed
+}
+
+/// `CT-DUP-MAIN`: at most one part may carry the main-document content type (ECMA-376 Part 1
+/// §11.3.10). Every main-typed part other than the one the package's `officeDocument` relationship
+/// reaches is reported. An untargeted ordinary document beside an established ordinary main is
+/// inert and appears in coverage instead of findings.
+fn check_dup_main(pkg: &Package, acc: &mut Acc) {
+    observation_contract! {
+        rules: "CT-DUP-MAIN";
+        collections: "access.missing*1,field.content_types*2";
+        scope: "main-typed OPC parts; inert classification requires a selected ordinary main and complete internal target discovery";
+        loss: "selection unavailable or ambiguous; incomplete content-type or relationship discovery";
+        fallback: "retain proven cardinality findings when inertness cannot be established";
+        package_loss: "independent";
+    }
+
+    let main_typed = note_altchunk_embedded(pkg, acc);
     if main_typed.len() <= 1 {
         return;
     }
