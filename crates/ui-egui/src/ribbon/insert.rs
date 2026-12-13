@@ -327,7 +327,7 @@ const DEFAULT_SYMBOLS: &[(char, &str)] = &[
 
 /// A symbol's hover text: its Unicode name and code point (the code point alone, with its block, for a character
 /// not named above), then its font when it has one.
-pub(super) fn symbol_tip(glyph: &str, font: &str) -> String {
+pub(crate) fn symbol_tip(glyph: &str, font: &str) -> String {
     let mut chars = glyph.chars();
     let tip = match (chars.next(), chars.next()) {
         (Some(c), None) => {

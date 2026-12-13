@@ -643,7 +643,7 @@ fn the_shadow_style_matches_the_blur_it_replaces() {
         let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(w, h, |x, y| {
             image::Rgba([(x * 7) as u8, (y * 5) as u8, 90, if (x + y) % 3 == 0 { 255 } else { 120 }])
         }));
-        let new = picture_style(img.clone(), "shadow").unwrap().to_rgba8();
+        let new = picture_style(img.clone(), "shadow", None).unwrap().to_rgba8();
         let old = blurred_shadow(&img);
         assert_eq!(new.dimensions(), old.dimensions());
         let worst = new.pixels().zip(old.pixels()).flat_map(|(a, b)| a.0.into_iter().zip(b.0).map(|(a, b)| a.abs_diff(b))).max();
@@ -693,6 +693,104 @@ fn picture_styles_and_borders_check_the_size_they_draw() {
     }
     assert_eq!(s.doc.media.len(), media, "nothing was drawn");
     assert_eq!(grown(u32::MAX, 1, 1), None);
+}
+
+/// #6444: a border or a frame style goes around a picture with a transparent background and does
+/// not fill it. The clear pixels stay clear.
+#[test]
+fn picture_borders_and_frames_keep_a_transparent_background() {
+    // A 20 x 10 cutout: an opaque red block in the middle of clear pixels.
+    let cutout = image::RgbaImage::from_fn(20, 10, |x, y| {
+        if (8..12).contains(&x) && (3..7).contains(&y) { image::Rgba([200, 30, 30, 255]) } else { image::Rgba([0, 0, 0, 0]) }
+    });
+    let mut data = Vec::new();
+    image::DynamicImage::ImageRgba8(cutout).write_to(&mut std::io::Cursor::new(&mut data), image::ImageFormat::Png).unwrap();
+    let drawn = |id: &str, v: Value| {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("insert.picture", &json!({"data": super::super::insert::base64_encode(&data)})).unwrap();
+        s.run(id, &v).unwrap();
+        let (_, o) = selected(&s).unwrap();
+        let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+        image::load_from_memory(&s.doc.media.get(&media).cloned().unwrap()).unwrap().to_rgba8()
+    };
+    // The border is black by default, which is what filled the background.
+    let out = drawn("picture.border", json!({"width": 4}));
+    assert_eq!(out.dimensions(), (28, 18));
+    assert_eq!(out.get_pixel(0, 0).0, [0, 0, 0, 255], "the border");
+    assert_eq!(out.get_pixel(4, 4).0[3], 0, "the clear corner inside the border");
+    assert_eq!(out.get_pixel(13, 8).0, [200, 30, 30, 255], "the picture");
+    for style in ["simpleFrame", "thickFrame"] {
+        let out = drawn("picture.style", json!({"style": style}));
+        let (w, h) = out.dimensions();
+        assert_eq!(out.get_pixel(0, 0).0[3], 255, "{style}: the frame");
+        // The cutout sits in the middle with the frame around it: its corner is still clear.
+        let (bx, by) = ((w - 20) / 2, (h - 10) / 2);
+        assert_eq!(out.get_pixel(bx, by).0[3], 0, "{style}: the clear corner inside the frame");
+        assert_eq!(out.get_pixel(bx + 9, by + 4).0, [200, 30, 30, 255], "{style}: the picture");
+    }
+}
+
+/// #6444: a border on a styled picture still fills what the style cut away or added around the
+/// picture, so no gap opens between the two. Only the picture's own clear pixels stay as they are.
+#[test]
+fn a_picture_border_fills_what_the_style_leaves_clear() {
+    // A 40 x 30 red picture, whole or with a clear hole in the middle.
+    let red = |holed: bool| {
+        let img = image::RgbaImage::from_fn(40, 30, |x, y| {
+            if holed && (16..24).contains(&x) && (11..19).contains(&y) { image::Rgba([0, 0, 0, 0]) } else { image::Rgba([200, 30, 30, 255]) }
+        });
+        let mut data = Vec::new();
+        image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut data), image::ImageFormat::Png).unwrap();
+        data
+    };
+    let drawn = |data: &[u8], style: &str, border: bool| {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("insert.picture", &json!({"data": super::super::insert::base64_encode(data)})).unwrap();
+        s.run("picture.style", &json!({"style": style})).unwrap();
+        if border {
+            s.run("picture.border", &json!({"color": "2060C0", "width": 4})).unwrap();
+        }
+        let (_, o) = selected(&s).unwrap();
+        let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+        image::load_from_memory(&s.doc.media.get(&media).cloned().unwrap()).unwrap().to_rgba8()
+    };
+    for style in ["rounded", "softEdge", "shadow"] {
+        let out = drawn(&red(false), style, true);
+        // An opaque picture is drawn as it was when the border was blended under all of it, give
+        // or take rounding.
+        let alone = drawn(&red(false), style, false);
+        let mut blended = image::RgbaImage::from_pixel(alone.width() + 8, alone.height() + 8, image::Rgba([0x20, 0x60, 0xC0, 255]));
+        image::imageops::overlay(&mut blended, &alone, 4, 4);
+        assert_eq!(out.dimensions(), blended.dimensions());
+        let worst = out.pixels().zip(blended.pixels()).flat_map(|(a, b)| a.0.into_iter().zip(b.0).map(|(a, b)| a.abs_diff(b))).max();
+        assert!(worst.is_some_and(|d| d <= 2), "{style}: {worst:?} from the blended border");
+        let clear = out.enumerate_pixels().find(|(_, _, p)| p.0[3] != 255).map(|(x, y, p)| (x, y, p.0[3]));
+        assert_eq!(clear, None, "{style}: a pixel that isn't opaque, between the border and the picture");
+        assert_eq!(out.get_pixel(24, 19).0, [200, 30, 30, 255], "{style}: the picture");
+        // The hole is the picture's own: the border leaves it as the style alone draws it.
+        let (alone, bordered) = (drawn(&red(true), style, false), drawn(&red(true), style, true));
+        assert_eq!(bordered.dimensions(), out.dimensions());
+        assert_eq!(bordered.get_pixel(24, 19), alone.get_pixel(20, 15), "{style}: the hole in the picture");
+        assert!(alone.get_pixel(20, 15).0[3] < 255, "{style}: the hole is not filled");
+    }
+    // Rounded cuts the corner away whole, so the border's colour is all there is there.
+    assert_eq!(drawn(&red(false), "rounded", true).get_pixel(4, 4).0, [0x20, 0x60, 0xC0, 255]);
+    // A picture clear at its edges and corners stays clear there: the style has nothing to remove.
+    let cutout = {
+        let img = image::RgbaImage::from_fn(40, 30, |x, y| {
+            if (10..30).contains(&x) && (8..22).contains(&y) { image::Rgba([200, 30, 30, 255]) } else { image::Rgba([0, 0, 0, 0]) }
+        });
+        let mut data = Vec::new();
+        image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut data), image::ImageFormat::Png).unwrap();
+        data
+    };
+    for style in ["rounded", "softEdge"] {
+        let out = drawn(&cutout, style, true);
+        let (w, h) = out.dimensions();
+        for (x, y) in [(4, 4), (w - 5, 4), (4, h - 5), (w - 5, h - 5), (4 + 2, 4 + 15)] {
+            assert_eq!(out.get_pixel(x, y).0[3], 0, "{style}: the clear pixel at {x},{y}");
+        }
+    }
 }
 
 #[test]

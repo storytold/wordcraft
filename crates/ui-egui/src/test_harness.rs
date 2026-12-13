@@ -232,6 +232,29 @@ pub(crate) fn fixed_catalog() -> std::sync::Arc<craft::font_manager::Catalog> {
     catalog
 }
 
+/// Opens the font box labelled `label`, expands `family` and clicks its `style` row, as a user
+/// picks Avenir › Light (#8340).
+pub(crate) fn pick_font_style<S>(h: &mut egui_kittest::Harness<'_, S>, label: &str, family: &str, style: &str) {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{By, Queryable};
+    h.get_by_role_and_label(Role::ComboBox, label).click();
+    h.run_steps(1);
+    h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::ArrowDown);
+    h.run_steps(3);
+    h.get_by_label(&format!("Expand {family}")).click();
+    h.run_steps(3);
+    h.get(By::new().role(Role::TreeItem).label(style)).click();
+    h.run_steps(4);
+}
+
+/// Asserts that `font`, a font box's stored name, names `family`'s `style` face rather than the
+/// family alone (#8340).
+pub(crate) fn assert_names_face(catalog: &craft::font_manager::Catalog, font: &str, family: &str, style: &str) {
+    assert_ne!(font, family, "the pick names the face, not the family");
+    let (face, _) = catalog.resolve(font, "").unwrap_or_else(|| panic!("{font} resolves to a face"));
+    assert_eq!((face.family.as_str(), face.style.as_str()), (family, style), "{font} names the picked face");
+}
+
 /// Evaluate whether a test missing an embedded `script` face should skip under
 /// `CRAFT_FONTS_REQUIRED` (`None` / `""` skips, `"1"` fails, any other value fails naming the
 /// variable and accepted values).
