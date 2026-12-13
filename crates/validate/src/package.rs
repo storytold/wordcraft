@@ -263,8 +263,9 @@ pub(crate) struct Package {
 /// neither does a stream whose sector chain is cut short: a file truncated after its directory
 /// still opens as a compound file, but it is damage, not an encrypted package. `EncryptionInfo` is
 /// required to be complete only when it is present: a rights-managed package (IRM or a sensitivity
-/// label) carries `EncryptedPackage` without it. Any open or read error means "not known to be
-/// encrypted". The streams are walked into a sink, never
+/// label) carries `EncryptedPackage` without it. That absence only counts when the directory is
+/// whole ([`directory_is_complete`]), or a cut directory sector could have dropped the entry. Any
+/// open or read error means "not known to be encrypted". The streams are walked into a sink, never
 /// allocated, so a large encrypted package costs only its sector chain, which `craft_cfb` bounds by
 /// the input's length, and no stream-size limit can turn it into damage.
 fn is_encrypted_package(bytes: &[u8]) -> bool {
@@ -279,7 +280,17 @@ fn is_encrypted_package(bytes: &[u8]) -> bool {
     let Ok(cf) = craft_cfb::CompoundFile::open(bytes) else {
         return false;
     };
-    stream_is_complete(&cf, "EncryptedPackage") && (!cf.has_stream("EncryptionInfo") || stream_is_complete(&cf, "EncryptionInfo"))
+    directory_is_complete(&cf)
+        && stream_is_complete(&cf, "EncryptedPackage")
+        && (!cf.has_stream("EncryptionInfo") || stream_is_complete(&cf, "EncryptionInfo"))
+}
+
+/// Is the directory whole? `craft_cfb` tolerates a cut last directory sector and drops the partial
+/// entry and every entry after the cut, so a stream's absence proves nothing unless the entries
+/// (unused ones included) fill whole sectors, as an intact directory chain always does.
+fn directory_is_complete(cf: &craft_cfb::CompoundFile<'_>) -> bool {
+    let entries = (0..).take_while(|&id| cf.entry(id).is_some()).count();
+    (entries * 128).is_multiple_of(cf.sector_size())
 }
 
 /// Is `name` a root stream whose whole declared length is present in the file?
