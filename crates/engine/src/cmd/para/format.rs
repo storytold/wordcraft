@@ -18,8 +18,7 @@ pub fn cur(s: &Session) -> wordcraft_doc::resolve::ResolvedPara {
 }
 
 pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
+    for (story, path) in crate::cmd::selected_para_targets(s) {
         let para = s.doc.para_mut(story, &path)?;
         f(&mut para.props);
         para.touch();
@@ -119,8 +118,7 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
     };
     let indent = |k: &str| p::f32(&page, k).map(|x| x.clamp(-1584.0, 1584.0));
     let (left, right) = (indent("left"), indent("right"));
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
+    for (story, path) in crate::cmd::selected_para_targets(s) {
         let Some(para) = s.doc.para(story, &path) else { continue };
         let rtl = s.doc.styles.resolve_para(&para.props.clone().overlaid(&props)).bidi;
         let anchor_lock = props
@@ -174,15 +172,14 @@ pub(in crate::cmd) fn drop_direct_indents(p: &mut ParaProps) {
 }
 
 pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
-    let a = s.sel.ordered().0;
-    let paths = crate::cmd::selected_paths(s);
+    let targets = crate::cmd::selected_para_targets(s);
     let tab = s.doc.settings.default_tab.max(1.0);
-    for path in paths {
+    for (story, path) in targets {
         let (num, left) = {
-            let Some(p) = s.doc.para(a.story, &path) else { continue };
+            let Some(p) = s.doc.para(story, &path) else { continue };
             (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)
         };
-        let para = s.doc.para_mut(a.story, &path)?;
+        let para = s.doc.para_mut(story, &path)?;
         match num {
             Some(n) => {
                 let level = n.level.saturating_add(1).min(8);
@@ -202,15 +199,14 @@ pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
 }
 
 pub fn outdent(s: &mut Session, _: &Value) -> CmdResult {
-    let a = s.sel.ordered().0;
-    let paths = crate::cmd::selected_paths(s);
+    let targets = crate::cmd::selected_para_targets(s);
     let tab = s.doc.settings.default_tab.max(1.0);
-    for path in paths {
+    for (story, path) in targets {
         let (num, left) = {
-            let Some(p) = s.doc.para(a.story, &path) else { continue };
+            let Some(p) = s.doc.para(story, &path) else { continue };
             (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)
         };
-        let para = s.doc.para_mut(a.story, &path)?;
+        let para = s.doc.para_mut(story, &path)?;
         match num {
             Some(n) => {
                 let level = n.level.saturating_sub(1);

@@ -295,19 +295,46 @@ enum EmptyCellFormat {
 /// and restored: the temporary row selections would otherwise leave the last row's pending value
 /// behind for the Inspector (#10127 review).
 fn per_row(s: &mut Session, run: fn(&mut Session, &Value) -> CmdResult, v: &Value, segs: &[(Pos, Pos)], empty: EmptyCellFormat) -> CmdResult {
-    let block = s.column.take();
-    let visit_collapsed = !matches!(empty, EmptyCellFormat::Skip) && block.as_ref().is_some_and(|c| c.table_paragraphs);
+    let mut block = s.column.take();
+    let table_paragraphs = block.as_ref().is_some_and(|c| c.table_paragraphs);
+    let visit_collapsed = !matches!(empty, EmptyCellFormat::Skip) && table_paragraphs;
     let pending_before = s.pending.clone();
-    for (a, b) in segs.iter().rev() {
+    // Change Case rewrites characters and maps each row's endpoint offsets (`format.rs` maps
+    // `s.sel` through the replacement spans), so a cached stale selection would leave trailing
+    // characters from a `İ` -> `i` expansion unformatted. Track the mapped endpoints and write
+    // them back to both the selection and the block/segments (#10127 full-review finding
+    // 4901852864). Clear/Reset keep length, so they restore the original corners instead.
+    let track_mapped = matches!(empty, EmptyCellFormat::Skip);
+    let mut mapped: Vec<(Pos, Pos)> = segs.to_vec();
+    let mut last_mapped_sel: Option<Selection> = None;
+    for (idx, (a, b)) in segs.iter().enumerate().rev() {
         let (a, b) = (s.doc.clamp(a), s.doc.clamp(b));
         if a.path != b.path || (a == b && !visit_collapsed) {
             continue;
         }
         s.sel = Selection { anchor: a.clone(), focus: b.clone() };
-        if let Err(e) = run(s, v) {
+        // Clear/Reset on a cell holding only a text box must act on the cell paragraph, not the
+        // text-box text. `object_selection` suppresses the object pick only while a
+        // table-paragraph block is active; keep that guard during the inner command. An empty
+        // segment list stops `column_rows` from re-applying the command to every row
+        // (#10127 full-review finding 4901852860).
+        let guard = if table_paragraphs && !track_mapped {
+            let mut g = block.clone().unwrap();
+            g.segments.clear();
+            Some(g)
+        } else { None };
+        s.column = guard;
+        let ran = run(s, v);
+        s.column = None;
+        if let Err(e) = ran {
             s.pending = pending_before;
             s.column = block;
             return Err(e);
+        }
+        if track_mapped {
+            let (x, y) = s.sel.ordered();
+            mapped[idx] = (x.clone(), y.clone());
+            last_mapped_sel = Some(s.sel.clone());
         }
         if a == b && visit_collapsed {
             if let Ok(p) = s.doc.para_mut(a.story, &a.path) {
@@ -328,7 +355,14 @@ fn per_row(s: &mut Session, run: fn(&mut Session, &Value) -> CmdResult, v: &Valu
         }
     }
     s.pending = pending_before;
-    if let Some(c) = &block {
+    if track_mapped {
+        // Length-changing conversions update the corners; length-preserving ones keep them.
+        if let (Some(c), Some(sel)) = (block.as_mut(), last_mapped_sel) {
+            c.sel = sel;
+            c.segments = mapped;
+            s.sel = c.sel.clone();
+        }
+    } else if let Some(c) = &block {
         s.sel = c.sel.clone();
     }
     s.column = block;

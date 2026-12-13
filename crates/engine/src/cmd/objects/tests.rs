@@ -2920,3 +2920,30 @@ fn select_all_tables_does_not_pick_the_only_picture_in_a_cell() {
     assert!(s.column.as_ref().is_some_and(|c| c.table_paragraphs));
     assert!(object_selection(&s).is_none(), "the selected table, not the picture, owns the endpoints");
 }
+
+#[test]
+fn explicit_picture_pick_leaves_table_paragraph_mode() {
+    // After Select All Tables selects a one-picture cell, clicking that picture explicitly must
+    // take the pick even though the endpoints are identical. Without clearing `table_paragraphs`
+    // the guard keeps suppressing the pick and repeated clicks never select the object
+    // (#10127 full-review finding 4901852865).
+    use wordcraft_doc::{Block, Path, Pos, StoryRef, Table};
+
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let mut table = Table::new(1, 1, 100.0);
+    table.rows[0].cells[0] = wordcraft_doc::Cell::empty();
+    s.doc.body = vec![std::sync::Arc::new(Block::Table(table))];
+    let cell = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+    s.run("caret.set", &json!({"pos": cell.clone()})).unwrap();
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    s.run("insert.picture", &json!({"data": data, "width": 40})).unwrap();
+    s.run("tools.selectAllTables", &json!({})).unwrap();
+    assert!(s.column.as_ref().is_some_and(|c| c.table_paragraphs));
+    assert!(object_selection(&s).is_none(), "the table owns the pick before the explicit click");
+
+    // Simulate the explicit click: it selects the object at the same cell offset.
+    let pic = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+    super::select_object(&mut s, &pic);
+    assert!(s.column.as_ref().is_none_or(|c| !c.table_paragraphs), "explicit pick leaves table-paragraph mode");
+    assert!(object_selection(&s).is_some(), "the picture is now a primary pick");
+}

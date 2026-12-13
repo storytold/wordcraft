@@ -190,6 +190,13 @@ fn collect_fragment_styles(f: &wordcraft_doc::edit::Fragment, used: &mut BTreeSe
 pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
     let mut used = BTreeSet::new();
     let mut field_names = BTreeSet::new();
+    // The stylesheet's document defaults name styles even when no run or paragraph uses them.
+    // Native save writes `defaultChr.style` / `defaultPara.style` verbatim, so deleting their
+    // definitions leaves dangling ids (#10127 full-review finding 4901852844).
+    collect_run_props_style(Some(&s.doc.styles.default_chr), &mut used);
+    if let Some(id) = &s.doc.styles.default_para.style {
+        used.insert(id.clone());
+    }
     for story in stories(s) {
         if let Some(blocks) = s.doc.story(story) {
             walk_blocks(blocks, &mut used, &mut field_names);
@@ -265,14 +272,18 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
         // Layout resolves a numeric STYLEREF to the stylesheet definition named `heading N`
         // (or an id `HeadingN`), not to the literal id `1`. Cleanup must retain that same
         // definition or it would delete a style a saved field still targets (#10127 review).
-        if let Ok(level) = name.trim().parse::<u8>()
-            && (1..=9).contains(&level)
-        {
-            let id = styleref_index.get(&format!("heading {level}"))
-                .or_else(|| styleref_index.get(&format!("heading{level}")))
-                .cloned()
-                .unwrap_or_else(|| format!("Heading{level}"));
-            used.insert(id);
+        if let Ok(level) = name.trim().parse::<u8>() {
+            // Every successfully parsed numeric target is resolved here, before the name lookup.
+            // Layout resolves 1-9 to `heading N` and returns no target for out-of-range numbers;
+            // falling through would retain an unrelated custom style merely named `10` even when
+            // the caller explicitly approves its id (#10127 full-review finding 4901852846).
+            if (1..=9).contains(&level) {
+                let id = styleref_index.get(&format!("heading {level}"))
+                    .or_else(|| styleref_index.get(&format!("heading{level}")))
+                    .cloned()
+                    .unwrap_or_else(|| format!("Heading{level}"));
+                used.insert(id);
+            }
             continue;
         }
         // Layout lower-cases the target and looks it up by id or display name; mirror that so a
@@ -292,6 +303,13 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
     // exact ids as implicit references, as with `Hyperlink`; unrelated custom styles stay eligible.
     used.insert("Header".to_string());
     used.insert("Footer".to_string());
+    // Insert Caption / Insert Table of Contents install these exact ids when the document has no
+    // definition yet, but reuse an existing custom, non-default one. A native document can carry
+    // such a definition with no caption/TOC inserted; deleting it here would make the first
+    // inserted caption/TOC fall back to the built-in formatting. Keep the exact ids as implicit
+    // references (#10127 full-review finding 4901852850).
+    used.insert("Caption".to_string());
+    used.insert("TOCHeading".to_string());
     // `list.apply` / the Bullets and Numbering commands assign the exact `ListParagraph` id to a
     // Normal paragraph without restoring the definition. A native document with that custom style
     // but no list yet would otherwise lose it here and fall back to Normal formatting on the
@@ -321,6 +339,22 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
         }
     }
     used
+}
+
+/// Character-property style ids referenced by a style, including every conditional-format region
+/// of a table style (`headerChr`, band regions, corner regions, …). Native save writes the retained
+/// table style verbatim, so a style named only there must survive cleanup (#10127 full-review
+/// finding 4901852854). Dependencies of table styles being removed are excluded by the caller.
+fn style_char_deps(st: &wordcraft_doc::styles::Style) -> Vec<String> {
+    let mut out = vec![st.chr.style.clone(), st.para.style.clone()].into_iter().flatten().collect::<Vec<_>>();
+    if let Some(table) = &st.table {
+        for part in wordcraft_doc::styles::TablePart::ALL {
+            if let Some(id) = table.part(part).chr.style {
+                out.push(id);
+            }
+        }
+    }
+    out
 }
 
 /// Strip the linked-style twin suffix (`X Char`, `X 字符`, `X字符`) as the VBA `StripTwin` does.
@@ -481,11 +515,11 @@ fn deletion_plan(
         }
         pending.extend([st.based_on.clone(), st.next.clone(), st.linked.clone()].into_iter().flatten());
         // A retained definition can point at another style through its live character/paragraph
-        // properties even when no content uses that style. Native save writes the retained
-        // definition verbatim, so dropping the referenced style leaves a dangling id (#10127
-        // review, finding 4901600257). Only retained styles seed this pass: a style being removed
-        // must not keep its own dependencies alive.
-        pending.extend([st.chr.style.clone(), st.para.style.clone()].into_iter().flatten());
+        // properties or a table conditional-format region even when no content uses that style.
+        // Native save writes the retained definition verbatim, so dropping the referenced style
+        // leaves a dangling id (#10127 review, findings 4901600257 / 4901852854). Only retained
+        // styles seed this pass: a style being removed must not keep its own dependencies alive.
+        pending.extend(style_char_deps(st));
         // An unresolved style revision stores the pre-change properties, which can name a style
         // that nothing else references. Rejecting the revision restores those properties, so the
         // saved id must survive cleanup or the style would point at a missing definition (#10127
@@ -505,7 +539,7 @@ fn deletion_plan(
         }
         if let Some(st) = by_id.get(id.as_str()) {
             pending.extend([st.based_on.clone(), st.next.clone(), st.linked.clone()].into_iter().flatten());
-            pending.extend([st.chr.style.clone(), st.para.style.clone()].into_iter().flatten());
+            pending.extend(style_char_deps(st));
             pending.extend([
                 st.para_change.as_ref().and_then(|ch| ch.old.style.clone()),
                 st.chr_change.as_ref().and_then(|ch| ch.old.style.clone()),
@@ -790,6 +824,7 @@ mod tests {
     use serde_json::json;
     use wordcraft_doc::{BuildingBlock, Document, InlineObject, PartKind, Paragraph, Style, StyleKind, Table};
     use wordcraft_doc::props::{CharProps, ParaProps, PropChange};
+    use wordcraft_doc::styles::TableStyleParts;
     use wordcraft_doc::para::Run;
 
     fn session() -> Session {
@@ -1622,6 +1657,96 @@ mod tests {
     }
 
     #[test]
+    fn para_align_reaches_tables_in_every_story_without_touching_body_text() {
+        // `para.align` used to resolve selected paths with `sel.focus.story`, so a Select All
+        // Tables selection spanning body + header tables either aligned neither or hit the
+        // ordinary paragraph between them. Paragraph formatting must use each target's own story
+        // (#10127 full-review review 6316998207, outside-diff Major).
+        let mut s = session();
+        s.doc.body = vec![
+            Arc::new(Block::Para(Paragraph::with_text("  ordinary".into(), Default::default()))),
+            Arc::new(Block::Table(Table::new(1, 1, 100.0))),
+        ];
+        let header = s.doc.add_part(PartKind::Header, vec![Arc::new(Block::Table(Table::new(1, 1, 100.0)))]);
+        s.doc.last_section.headers.default = Some(header);
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        let r = s.run("para.alignCenter", &json!({})).unwrap();
+        assert!(r["anchor"].is_object(), "{r}");
+        let cell = Path(vec![0, 0, 0, 0]);
+        assert!(s.doc.para(StoryRef::Body, &Path(vec![1, 0, 0, 0])).is_some(), "body table cell exists");
+        assert_eq!(s.doc.para(StoryRef::Body, &Path(vec![1, 0, 0, 0])).unwrap().props.align, Some(wordcraft_doc::props::Align::Center), "body table cell is centered");
+        assert_eq!(s.doc.para(StoryRef::Part(header), &cell).unwrap().props.align, Some(wordcraft_doc::props::Align::Center), "header table cell is centered in its own story");
+        assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().props.align, None, "the ordinary paragraph between tables is untouched");
+    }
+
+    #[test]
+    fn trim_leading_spaces_refuses_a_select_all_tables_selection() {
+        // The default scope treats disjoint table targets as one live stream and would delete the
+        // spaces of an ordinary paragraph between the tables. Refuse the unsupported selection;
+        // explicit scope=all still works (#10127 full-review review 6316998207, outside-diff).
+        let mut s = session();
+        s.doc.body = vec![
+            Arc::new(Block::Table(Table::new(1, 1, 100.0))),
+            Arc::new(Block::Para(Paragraph::with_text("  body".into(), Default::default()))),
+            Arc::new(Block::Table(Table::new(1, 1, 100.0))),
+        ];
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        let err = s.run("para.trimLeadingSpaces", &json!({})).unwrap_err().to_string();
+        assert!(err.contains("Select All Tables") || err.contains("scope all"), "{err}");
+        assert_eq!(s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().text, "  body", "the intervening paragraph keeps its spaces");
+        // scope=all runs `select.all`, which clears the block and processes every paragraph as before.
+        s.run("para.trimLeadingSpaces", &json!({"scope": "all"})).unwrap();
+        assert_eq!(s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().text, "body", "scope all still trims normally");
+    }
+
+    #[test]
+    fn clear_formatting_on_a_text_box_only_cell_targets_the_cell_paragraph() {
+        // A cell whose only content is a text-box object yields a non-collapsed segment over the
+        // object marker. Taking the block for per-row formatting used to drop the table-paragraph
+        // guard, so `selected_text_box` redirected Clear/Reset to the text box's story instead of
+        // the selected cell paragraph (#10127 full-review finding 4901852860).
+        let mut s = session();
+        let mut table = Table::new(1, 1, 100.0);
+        table.rows[0].cells[0] = wordcraft_doc::Cell::empty();
+        s.doc.body = vec![Arc::new(Block::Table(table))];
+        let cell = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+        s.run("caret.set", &json!({"pos": cell.clone()})).unwrap();
+        s.run("insert.textBox", &json!({"text": "inside"})).unwrap();
+        // Give the cell paragraph's stored mark a bold flag that Clear must remove.
+        if let Ok(p) = s.doc.para_mut(StoryRef::Body, &Path(vec![0, 0, 0, 0])) {
+            p.mark.bold = Some(true);
+            p.touch();
+        }
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        assert!(s.column.as_ref().is_some_and(|c| c.table_paragraphs));
+        s.run("format.clear", &json!({})).unwrap();
+        let cell_para = s.doc.para(StoryRef::Body, &Path(vec![0, 0, 0, 0])).unwrap();
+        assert!(cell_para.mark.bold.is_none(), "Clear resets the cell paragraph, not the text-box text");
+    }
+
+    #[test]
+    fn change_case_keeps_the_mapped_selection_in_a_whole_table() {
+        // Lower-casing `İx` (3 bytes) yields `i̇x` (4 bytes). Change Case maps each row's endpoint
+        // through the replacement spans; restoring the stale block selection would leave the last
+        // character outside the selection so a following Bold misses it (#10127 full-review
+        // finding 4901852864).
+        let mut s = session();
+        let mut table = Table::new(1, 1, 100.0);
+        table.rows[0].cells[0] = wordcraft_doc::Cell::with_text("İx");
+        s.doc.body = vec![Arc::new(Block::Table(table))];
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        s.run("format.changeCase", &json!({"mode": "lower"})).unwrap();
+        let cell = Path(vec![0, 0, 0, 0]);
+        let new_len = s.doc.para(StoryRef::Body, &cell).unwrap().text.len();
+        let (a, b) = s.sel.ordered();
+        assert_eq!(a.path, cell, "selection stays in the converted cell");
+        assert_eq!(b.off, new_len, "the selection end follows the converted byte length: {new_len} vs {}", b.off);
+        s.run("format.bold", &json!({"value": true})).unwrap();
+        let p = s.doc.para(StoryRef::Body, &cell).unwrap();
+        assert!(p.runs.iter().all(|r| r.props.bold == Some(true)), "Bold covers every converted character: {:?}", p.runs);
+    }
+
+    #[test]
     fn cleanup_keeps_the_header_and_footer_definitions_for_a_later_insert() {
         let mut s = session();
         std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("CustomHF", "Custom HF", StyleKind::Paragraph));
@@ -1706,18 +1831,23 @@ mod tests {
         // broader stored-content walk (#10127 review, finding 4901600238).
         let mut s = session();
         s.doc.body = vec![Arc::new(Block::Table(Table::new(1, 1, 100.0)))];
-        // A header part holding a table, linked into the section through the command path.
+        // Link the exact header part under test to the section. `add_part` alone only stores it;
+        // `insert.editHeader` would create a *different* header on a page with none, so the table
+        // below was never actually selected and the removal assertion proved nothing
+        // (#10127 full-review finding 4901852858).
         let header = s.doc.add_part(PartKind::Header, vec![Arc::new(Block::Table(Table::new(1, 1, 100.0)))]);
-        s.run("insert.editHeader", &json!({"page": 0})).unwrap();
-        s.run("insert.closeHeader", &json!({})).unwrap();
+        s.doc.last_section.headers.default = Some(header);
         let r = s.run("tools.selectAllTables", &json!({})).unwrap();
-        assert!(r["count"].as_u64().unwrap() >= 1, "{r}");
-        // Removing the header clears its link but leaves the part stored.
-        s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+        let tables = r["tables"].as_array().unwrap();
+        assert_eq!(tables.len(), 2, "both body and header tables are selected: {r}");
+        assert!(tables.iter().any(|t| t["story"] == json!({"part": header})), "the receipt names the header by story: {r}");
+        // Removing the header clears its section link but leaves the part stored.
         s.run("insert.removeHeader", &json!({})).unwrap();
         assert!(s.doc.parts.contains_key(&header), "removeHeader keeps the stored part");
         let r = s.run("tools.selectAllTables", &json!({})).unwrap();
+        let tables = r["tables"].as_array().unwrap();
         assert_eq!(r["count"], json!(1), "the unlinked header's table is no longer selected: {r}");
+        assert!(tables.iter().all(|t| t["story"] != json!({"part": header})), "the receipt no longer names the removed header: {r}");
         assert_eq!(s.sel.anchor.story, StoryRef::Body, "focus stays in the visible body");
     }
 
@@ -1797,6 +1927,83 @@ mod tests {
         assert!(s.doc.styles.get("LiveCharFace").is_some(), "a retained style's live chr.style is a dependency");
         assert!(s.doc.styles.get("LiveParaFace").is_some(), "a retained style's live para.style is a dependency");
         assert!(s.doc.styles.get("DeadFace").is_none(), "a removed style must not keep its dependency alive");
+    }
+
+    #[test]
+    fn cleanup_keeps_styles_named_by_the_stylesheet_defaults() {
+        // Set the document defaults to custom (non-builtin, non-default) definitions so the only
+        // thing keeping them is the default-property reference (#10127 full-review finding
+        // 4901852844). Turn the built-in ones into custom stand-ins to avoid the built-in/built-in
+        // false positive seen with Hyperlink/ListParagraph.
+        let mut s = session();
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.default_chr.style = Some("DefaultFaceX".into());
+            styles.default_para.style = Some("DefaultBodyX".into());
+            styles.styles.push(Style { id: "DefaultFaceX".into(), name: "Default Face X".into(), kind: StyleKind::Character, ..Default::default() });
+            styles.styles.push(Style { id: "DefaultBodyX".into(), name: "Default Body X".into(), kind: StyleKind::Paragraph, ..Default::default() });
+        }
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("DefaultFaceX").is_some(), "defaultChr.style names this definition");
+        assert!(s.doc.styles.get("DefaultBodyX").is_some(), "defaultPara.style names this definition");
+    }
+
+    #[test]
+    fn out_of_range_numeric_styleref_does_not_keep_a_style_named_with_the_number() {
+        // A numeric target above 9 is unresolved in layout; it must not fall through to the name
+        // lookup and retain an unrelated custom style named `10` (#10127 full-review finding
+        // 4901852846).
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "x"})).unwrap();
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().objects.push(InlineObject::Field {
+            instr: "STYLEREF 10".into(), result: "10".into(), locked: false, dirty: false, code: false, form: String::new(),
+        });
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("NamedTen", "10", StyleKind::Paragraph));
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("NamedTen").is_none(), "an out-of-range numeric target is not a name lookup");
+    }
+
+    #[test]
+    fn cleanup_keeps_custom_caption_and_toc_heading_definitions() {
+        // Insert Caption / TOC reuse an existing definition. Make the built-in stand-ins custom so
+        // the implicit-id guard is the only thing keeping them (#10127 full-review finding
+        // 4901852850).
+        let mut s = session();
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            for id in ["Caption", "TOCHeading"] {
+                if let Some(st) = styles.get_mut(id) {
+                    st.builtin = false;
+                    st.default = false;
+                } else {
+                    styles.styles.push(style(id, id, StyleKind::Paragraph));
+                }
+            }
+        }
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("Caption").is_some(), "the first inserted Caption reuses this definition");
+        assert!(s.doc.styles.get("TOCHeading").is_some(), "the first inserted TOC reuses this definition");
+    }
+
+    #[test]
+    fn cleanup_keeps_a_style_referenced_by_a_retained_table_style_region() {
+        // A retained table style's conditional header-row character formatting names a style that
+        // no body content uses. Native save writes the table style verbatim, so the dependency
+        // must survive cleanup (#10127 full-review finding 4901852854).
+        let mut s = session();
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            let mut tbl = style("RetainedTbl", "Retained Tbl", StyleKind::Table);
+            tbl.builtin = true; // built-in table styles are always retained by cleanup
+            tbl.table = Some(TableStyleParts {
+                header_chr: CharProps { style: Some("HeaderFaceX".into()), ..Default::default() },
+                ..Default::default()
+            });
+            styles.styles.push(tbl);
+            styles.styles.push(style("HeaderFaceX", "Header Face X", StyleKind::Character));
+        }
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("HeaderFaceX").is_some(), "the retained table style's header region depends on it");
     }
 
 }

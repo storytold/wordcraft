@@ -4041,6 +4041,10 @@ fn collapsed_cell_paint_scans_header_and_requires_table_paragraphs() {
     let story = StoryRef::Part(7);
     let mut doc = wordcraft_doc::Document::from_text("Body");
     doc.parts.insert(7, Part { blocks: vec![std::sync::Arc::new(Block::Table(table))], ..Default::default() });
+    // `table_segments` scans only shown stories, so an unreferenced header part is invisible to
+    // it. Link the part to the section or `selectAllTables` reports "no tables" and the test
+    // panics before reaching any painting assertion (#10127 full-review finding 4901852867).
+    doc.last_section.headers.default = Some(7);
     let mut s = wordcraft_engine::Session::new(doc);
     s.run("tools.selectAllTables", &serde_json::json!({})).unwrap();
     let segs = s.column_segments().expect("the table selection has disjoint segments").to_vec();

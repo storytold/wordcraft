@@ -198,6 +198,14 @@ pub fn min_size(o: &InlineObject) -> f32 {
 /// Select the object whose character is at `pos`.
 pub(crate) fn select_object(s: &mut Session, pos: &Pos) {
     s.sel = Selection { anchor: pos.clone(), focus: Pos { off: pos.off + wordcraft_doc::para::OBJ.len_utf8(), ..pos.clone() } };
+    // A user explicitly picking a picture/shape takes ownership of the selection away from an
+    // active `selectAllTables` block — even when its endpoints are identical (a one-picture cell
+    // has the same span). Without this, the `table_paragraphs` guard in `object_selection` would
+    // keep suppressing the pick and repeated clicks could never select the object
+    // (#10127 full-review finding 4901852865). Ordinary (non-table) selections are unaffected.
+    if let Some(c) = s.column.as_mut() {
+        c.table_paragraphs = false;
+    }
 }
 
 pub(super) fn obj_size(o: &InlineObject) -> (f32, f32) {
