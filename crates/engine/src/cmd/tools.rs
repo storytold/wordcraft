@@ -22,8 +22,8 @@ mod typing;
 pub use autocorrect::{AUTOCORRECT, AutoCap, AutoCorrectPrefs, lenient_autocorrect};
 #[cfg(test)]
 use compare::{
-    CompareOptions, MAX_SIM_WORDS, Op, RunPair, align_block_run, collapse_noise_matches, lcs_len, lcs_len_bounded, lcs_ops, sample_chars,
-    sample_words,
+    CompareOptions, MAX_SIM_WORDS, Op, RunPair, align_block_run, collapse_noise_matches, lcs_len, lcs_len_bounded, lcs_ops, mark_inserted_block,
+    sample_chars, sample_words,
 };
 pub use specs::specs;
 pub use typing::{INITIAL_CAPS_EXCEPTIONS, autocorrect, autocorrect_word, emphasis_autoformat, has_emphasis};

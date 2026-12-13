@@ -396,6 +396,21 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
                     }
                 }
             }
+            if prefix_len == Some(0) && path.last() > 0 && s.doc.para(st, &path).is_none() {
+                // The empty paragraph went away before a table (no paragraph follows it), so the
+                // table now holds its path: carets in it go to the end of the paragraph before.
+                let prev = path.with_last(path.last() - 1);
+                let end_of_prev = s.doc.para(st, &prev).map(|p| p.len());
+                if let Some(len) = end_of_prev {
+                    for (end, offset) in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().zip(&mut offsets) {
+                        if end.story == st && end.path == path {
+                            end.path = prev.clone();
+                            end.off = len;
+                            *offset = len;
+                        }
+                    }
+                }
+            }
             if let Some(prefix_len) = prefix_len {
                 remap_after_middle_paragraph(s, st, &path, prefix_len, &mut offsets);
             }

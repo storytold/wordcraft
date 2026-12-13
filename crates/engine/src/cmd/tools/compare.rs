@@ -2124,16 +2124,48 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 // `ctx.opts.formatting` is enabled so Reject All restores the original formatting;
                 // a plain-text revised side has no runs to speak of, so the original run's
                 // formatting is kept instead.
-                if !plain_revised && let Some(Tok::Text(text_b, range_b)) = tb.get(j) {
+                if !plain_revised
+                    && let Some(Tok::Text(text_b, range_b)) = tb.get(j)
+                    && text_is_source(b, text_b, range_b)
+                {
                     let runs_b = b_props.runs_in(range_b);
                     if runs_b.len() > 1 {
-                        let old_props = output_props(&mut a_props, ta.get(i), &fallback);
+                        // When the original token is also its own source text and as long, each
+                        // slice is compared with the original run at the same offset; otherwise
+                        // with the original token's first run.
+                        let runs_a = match ta.get(i) {
+                            Some(Tok::Text(text_a, range_a)) if range_a.len() == range_b.len() && text_is_source(a, text_a, range_a) => {
+                                Some(a_props.runs_in(range_a))
+                            }
+                            _ => None,
+                        };
+                        let old_first = output_props(&mut a_props, ta.get(i), &fallback);
+                        let strip = |c: &CharProps| CharProps { ins: None, del: None, fmt_change: None, ..c.clone() };
                         let mut off = 0;
+                        let (mut ia, mut a_left) = (0, runs_a.as_ref().and_then(|r| r.first()).map_or(0, |r| r.0));
                         for (len, raw_b) in runs_b {
                             let slice = text_b.get(off..off + len).unwrap_or("");
+                            let mut p_b = strip(raw_b);
+                            // The original run holding the slice's first byte; the walk then
+                            // advances past the slice.
+                            let old_props = match &runs_a {
+                                Some(ra) => ra.get(ia).map_or_else(|| old_first.clone(), |r| strip(r.1)),
+                                None => old_first.clone(),
+                            };
+                            if let Some(ra) = &runs_a {
+                                let mut left = len;
+                                while left > 0 && ia < ra.len() {
+                                    let step = left.min(a_left);
+                                    left -= step;
+                                    a_left -= step;
+                                    if a_left == 0 {
+                                        ia += 1;
+                                        a_left = ra.get(ia).map_or(0, |r| r.0);
+                                    }
+                                }
+                            }
                             off += len;
                             if !slice.is_empty() {
-                                let mut p_b = CharProps { ins: None, del: None, fmt_change: None, ..raw_b.clone() };
                                 p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
                                 let _ = p.insert_text(p.len(), slice, &p_b);
                             }
@@ -2161,7 +2193,9 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 i += 1;
             }
             Op::Ins => {
-                if let Some(Tok::Text(text_b, range_b)) = tb.get(j) {
+                if let Some(Tok::Text(text_b, range_b)) = tb.get(j)
+                    && text_is_source(b, text_b, range_b)
+                {
                     let runs_b = b_props.runs_in(range_b);
                     if runs_b.len() > 1 {
                         let mut off = 0;
@@ -2186,24 +2220,65 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     p
 }
 
+/// Whether a token's text is exactly the source bytes of `range` in `p`: false for a token that
+/// holds an object's expanded plain text, whose byte lengths are not the source run lengths.
+fn text_is_source(p: &Paragraph, text: &str, range: &std::ops::Range<usize>) -> bool {
+    text.len() == range.len() && p.text.get(range.clone()) == Some(text)
+}
+
 /// Per-run similarity LCS cell allowance.
 const MAX_RUN_SIM_BUDGET: u64 = 5_000_000;
 /// Aggregate document-wide similarity LCS cell budget across all edit runs.
 const MAX_SIM_BUDGET: u64 = 25_000_000;
 
+/// Removes the runs of `p` marked deleted (with the inline objects among them) in one pass, so
+/// the cost stays linear in the paragraph however many deletions it holds.
+fn drop_deleted_runs(p: &mut Paragraph) {
+    if !p.runs.iter().any(|r| r.props.del.is_some()) {
+        return;
+    }
+    let mut text = String::with_capacity(p.text.len());
+    let mut runs: Vec<wordcraft_doc::Run> = Vec::with_capacity(p.runs.len());
+    let mut objects = Vec::with_capacity(p.objects.len());
+    let mut src_objects = std::mem::take(&mut p.objects).into_iter();
+    let mut start = 0usize;
+    let mut first_props = None;
+    for run in &p.runs {
+        let end = (start + run.len).min(p.text.len());
+        let slice = p.text.get(start..end).unwrap_or("");
+        start = end;
+        first_props.get_or_insert_with(|| run.props.clone());
+        let n_obj = slice.matches(OBJ).count();
+        if run.props.del.is_some() {
+            src_objects.by_ref().take(n_obj).for_each(drop);
+            continue;
+        }
+        text.push_str(slice);
+        objects.extend(src_objects.by_ref().take(n_obj));
+        runs.push(wordcraft_doc::Run { len: slice.len(), props: run.props.clone() });
+    }
+    if text.is_empty()
+        && let Some(mut mark) = first_props
+    {
+        // Emptied: the mark takes the formatting of what went, keeping its own revisions, as
+        // `Paragraph::delete` does.
+        (mark.ins, mark.del, mark.fmt_change) = (p.mark.ins, p.mark.del, p.mark.fmt_change.clone());
+        p.mark = mark;
+    }
+    (p.text, p.runs, p.objects) = (text, runs, objects);
+    p.normalize();
+    p.touch();
+}
+
 /// Returns a copy of `b` with all text runs and paragraph marks marked as inserted under `ins`,
 /// clearing foreign revision metadata including paragraph-level and section formatting changes.
-fn mark_inserted_block(b: &Block, ins: u32) -> Block {
+pub(super) fn mark_inserted_block(b: &Block, ins: u32) -> Block {
     let mut out = b.clone();
     let mut todo = vec![&mut out];
     while let Some(blk) = todo.pop() {
         match blk {
             Block::Para(p) => {
-                let del_ranges: Vec<(usize, usize)> =
-                    p.run_ranges().filter(|(_, props)| props.del.is_some()).map(|(rng, _)| (rng.start, rng.end)).collect();
-                for (start, end) in del_ranges.into_iter().rev() {
-                    let _ = p.delete(start, end);
-                }
+                drop_deleted_runs(p);
                 let len = p.len();
                 let _ = p.format(0, len, &|c| {
                     c.ins = Some(ins);

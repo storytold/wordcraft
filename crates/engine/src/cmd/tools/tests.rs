@@ -216,6 +216,23 @@ fn resolving_a_selected_terminal_paragraph_puts_the_caret_before_it() {
 }
 
 #[test]
+fn reject_all_moves_a_caret_from_a_removed_empty_paragraph_before_a_table_to_the_end_of_the_previous_one() {
+    use wordcraft_doc::{Block, Paragraph, para_block};
+    let mut doc = Document::from_text("");
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Alice", ""));
+    let mut empty = Paragraph::default();
+    empty.mark.ins = Some(0);
+    let table = std::sync::Arc::new(Block::Table(wordcraft_doc::table::Table::new(1, 1, 100.0)));
+    doc.body = vec![para_block(Paragraph::with_text("Keep", Default::default())), para_block(empty), table];
+    let mut s = Session::new(doc);
+    s.sel = Selection::caret(Pos::body(1, 0));
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert!(s.doc.body.iter().any(|b| matches!(**b, Block::Table(_))));
+    assert_eq!(s.doc.plain_text(StoryRef::Body).lines().next(), Some("Keep"));
+    assert_eq!(s.sel, Selection::caret(Pos::body(0, "Keep".len())));
+}
+
+#[test]
 fn reject_all_keeps_an_empty_inserted_paragraph_between_tables() {
     // An empty paragraph between two tables is not the container's last block: removing it
     // would make the tables adjacent, and they would join into one on reopen. Reject All only
@@ -375,6 +392,83 @@ fn compare_options_ignore_case_and_white_space() {
     let _ = std::fs::remove_file(&path);
     assert_eq!(r["changes"], 1);
     assert!(s.doc.revisions.iter().any(|x| x.kind == RevisionKind::Format));
+}
+
+/// Saves `rev` as a temporary docx and compares the session's document with it.
+fn compare_with_docx(s: &mut Session, rev: &Document, tag: &str) {
+    let path = std::env::temp_dir().join(format!("wc-compare-{tag}-{}.docx", std::process::id()));
+    crate::io::save_path(&path, rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn mark_inserted_block_drops_deleted_runs_and_their_objects_in_one_pass() {
+    use wordcraft_doc::{CharProps, InlineObject, Paragraph};
+    let field = |r: &str| InlineObject::Field { instr: "X".into(), result: r.into(), locked: false, dirty: false, code: false, form: String::new() };
+    let plain = CharProps::default();
+    let deleted = CharProps { del: Some(3), ..Default::default() };
+    let mut p = Paragraph::new();
+    p.insert_text(0, "keep1 ", &plain).unwrap();
+    p.insert_object(p.len(), field("K1"), &plain).unwrap();
+    p.insert_text(p.len(), "gone1", &deleted).unwrap();
+    p.insert_object(p.len(), field("G"), &deleted).unwrap();
+    p.insert_text(p.len(), " keep2", &plain).unwrap();
+    p.insert_object(p.len(), field("K2"), &plain).unwrap();
+    p.insert_text(p.len(), "gone2", &deleted).unwrap();
+    let Block::Para(out) = mark_inserted_block(&Block::Para(p), 9) else { panic!("paragraph expected") };
+    assert_eq!(out.plain_text(), "keep1 K1 keep2K2");
+    assert_eq!(out.objects.len(), 2);
+    assert_eq!(out.text.matches(wordcraft_doc::para::OBJ).count(), 2);
+    assert!(out.run_ranges().all(|(_, c)| c.ins == Some(9) && c.del.is_none()));
+    assert_eq!(out.runs.iter().map(|r| r.len).sum::<usize>(), out.text.len());
+}
+
+#[test]
+fn compare_same_token_across_runs_records_formatting_only_where_runs_differ() {
+    // "abcd" is one token spanning two runs on both sides. The revised formatting equals the
+    // original's run for run, so no formatting change is recorded (the first run's props used to
+    // be compared with every slice).
+    let mut original = Document::from_text("abcd efgh");
+    original.format_range(&Pos::body(0, 0), &Pos::body(0, 2), &|c| c.bold = Some(true)).unwrap();
+    let mut rev = Document::from_text("abcd xyz");
+    rev.format_range(&Pos::body(0, 0), &Pos::body(0, 2), &|c| c.bold = Some(true)).unwrap();
+    let mut s = Session::new(original);
+    compare_with_docx(&mut s, &rev, "same-runs");
+    assert!(!s.doc.revisions.iter().any(|x| x.kind == RevisionKind::Format), "{:?}", s.doc.revisions);
+    // A real difference in the second run is still recorded.
+    let mut original = Document::from_text("abcd efgh");
+    original.format_range(&Pos::body(0, 0), &Pos::body(0, 2), &|c| c.bold = Some(true)).unwrap();
+    let mut rev = Document::from_text("abcd xyz");
+    rev.format_range(&Pos::body(0, 0), &Pos::body(0, 2), &|c| c.bold = Some(true)).unwrap();
+    rev.format_range(&Pos::body(0, 2), &Pos::body(0, 4), &|c| c.italic = Some(true)).unwrap();
+    let mut s = Session::new(original);
+    compare_with_docx(&mut s, &rev, "diff-runs");
+    assert!(s.doc.revisions.iter().any(|x| x.kind == RevisionKind::Format));
+}
+
+#[test]
+fn compare_token_with_an_object_expanded_to_text_is_not_sliced_by_run_lengths() {
+    use wordcraft_doc::{CharProps, InlineObject};
+    let mut rev = Document::from_text("");
+    {
+        let p = rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let plain = CharProps::default();
+        let bold = CharProps { bold: Some(true), ..Default::default() };
+        p.insert_text(0, "Total: ", &plain).unwrap();
+        let field = InlineObject::Field { instr: "X".into(), result: "12345".into(), locked: false, dirty: false, code: false, form: String::new() };
+        p.insert_object(p.len(), field, &bold).unwrap();
+        p.insert_text(p.len(), " fin", &plain).unwrap();
+    }
+    let mut s = Session::new(Document::from_text("Total: 12345 end"));
+    compare_with_docx(&mut s, &rev, "object-token");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Total: 12345 fin");
+    // Inserting the same paragraph whole keeps its text too.
+    let mut s = Session::new(Document::from_text("x"));
+    compare_with_docx(&mut s, &rev, "object-token-ins");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Total: 12345 fin");
 }
 
 #[test]
