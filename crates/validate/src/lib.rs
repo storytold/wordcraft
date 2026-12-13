@@ -830,9 +830,18 @@ struct XmlScan {
     compat: Compat,
 }
 
+/// Entry source identity for one scanned XML part.
+struct PartSource<'a> {
+    name: &'a str,
+    leading_slashes: usize,
+    collided: bool,
+}
+
 /// Per-part facts retain completeness beside each collection, rather than in a global pool.
 struct PartFacts {
     name: String,
+    leading_slashes: usize,
+    collided: bool,
     syntax: Completeness,
     references: Observed<Vec<RefFact>>,
     drawing_refs_complete: bool,
@@ -845,7 +854,7 @@ struct PartFacts {
 impl PartFacts {
     /// Create empty auxiliary observations with the exact source availability before distributing budgeted values.
     fn new(
-        name: &str,
+        source: PartSource<'_>,
         facts: scan::StoryFacts,
         syntax_complete: bool,
         note_role_known: bool,
@@ -864,7 +873,9 @@ impl PartFacts {
         let syntax = if syntax_complete { Completeness::Complete } else { Completeness::Incomplete("XML source incomplete") };
         let note_status = if note_role_known { syntax } else { Completeness::Incomplete("conflicting note role") };
         Self {
-            name: name.to_string(),
+            name: source.name.to_string(),
+            leading_slashes: source.leading_slashes,
+            collided: source.collided,
             syntax,
             facts,
             references: Observed::with_status(
@@ -877,6 +888,13 @@ impl PartFacts {
             listings: (Observed::with_status(Vec::new(), note_status), Observed::with_status(Vec::new(), note_status)),
             special_notes: Observed::with_status(Vec::new(), note_status),
         }
+    }
+
+    /// Whether an observation from `(name, leading_slashes)` belongs to this retained `PartFacts`.
+    /// Non-colliding entries match by trimmed name (preserving base slash-alias behavior);
+    /// case-colliding entries also require the retained secondary key `leading_slashes`.
+    fn matches_source(&self, name: &str, leading_slashes: usize) -> bool {
+        self.name == name && (!self.collided || self.leading_slashes == leading_slashes)
     }
 }
 impl XmlScan {
@@ -1041,17 +1059,17 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut parts = std::collections::BTreeMap::new();
     let mut fact_budget = [0usize; 14];
 
-    let mut refs: Vec<(String, Vec<RefFact>)> = Vec::new();
-    let mut content_parts: Vec<(String, Vec<RelId>)> = Vec::new();
+    let mut refs: Vec<(String, usize, Vec<RefFact>)> = Vec::new();
+    let mut content_parts: Vec<(String, usize, Vec<RelId>)> = Vec::new();
     let mut content_part_total = 0usize;
     let mut content_part_capped_any = false;
-    let mut content_part_exemptions: Vec<(String, Vec<RelId>)> = Vec::new();
+    let mut content_part_exemptions: Vec<(String, usize, Vec<RelId>)> = Vec::new();
     let mut content_part_exemptions_total = 0usize;
     let mut content_part_incomplete_owners: HashSet<String> = HashSet::new();
     let mut compat_on = false;
     let mut compat_unknown = false;
     let mut note_listings = (Vec::new(), Vec::new());
-    let mut special_notes: Vec<(String, DecimalId, bool, String)> = Vec::new();
+    let mut special_notes: Vec<(String, usize, DecimalId, bool, String)> = Vec::new();
     let mut note_incomplete_parts: HashMap<String, u8> = HashMap::new();
     let mut pooled_capped = false;
     let mut facts_pooled_part: Option<String> = None;
@@ -1094,7 +1112,15 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         append_dml_coordinate_warnings(&mut dml_coordinate_warnings, &e.name, scanned.dml_coordinate_warnings, acc.limits.findings_per_rule);
 
         *note_incomplete_parts.entry(l.clone()).or_default() |= scanned.note_loss;
-        if append_note_items(&mut note_listings, &mut special_notes, &e.name, scanned.note_listings, scanned.special_notes, acc.limits.facts) {
+        if append_note_items(
+            &mut note_listings,
+            &mut special_notes,
+            &e.name,
+            e.leading_slashes,
+            scanned.note_listings,
+            scanned.special_notes,
+            acc.limits.facts,
+        ) {
             *note_incomplete_parts.entry(l.clone()).or_default() |= scan::NOTE_ALL;
         }
         if role.is_settings() {
@@ -1130,21 +1156,20 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         record_part_facts(
             &mut parts,
             PartFacts::new(
-                &e.name,
+                PartSource { name: &e.name, leading_slashes: e.leading_slashes, collided },
                 scanned.facts,
                 scanned.syntax_complete && !collided,
                 !role.conflicting() && !collided,
                 references_complete && !collided,
                 drawing_refs_complete && !collided,
             ),
-            collided,
         );
         if scanned.content_part_capped {
             content_part_capped_any = true;
             content_part_incomplete_owners.insert(e.name.clone());
         }
         if !scanned.content_parts.is_empty()
-            && append_content_parts(&mut content_parts, &mut content_part_total, &e.name, scanned.content_parts, acc.limits.facts)
+            && append_content_parts(&mut content_parts, &mut content_part_total, &e.name, e.leading_slashes, scanned.content_parts, acc.limits.facts)
         {
             content_part_capped_any = true;
             content_part_incomplete_owners.insert(e.name.clone());
@@ -1155,6 +1180,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             &mut content_part_exemptions,
             &mut content_part_exemptions_total,
             &e.name,
+            e.leading_slashes,
             scanned.content_part_exemptions,
             acc.limits.facts,
         );
@@ -1162,6 +1188,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             &mut content_part_exemptions,
             &mut content_part_exemptions_total,
             &e.name,
+            e.leading_slashes,
             scanned.ink_content_parts,
             acc.limits.facts,
         );
@@ -1193,7 +1220,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
                 }
             } else {
                 pooled_refs += scanned.refs.len();
-                refs.push((e.name.clone(), scanned.refs));
+                refs.push((e.name.clone(), e.leading_slashes, scanned.refs));
             }
         }
         if let Some(desc) = scan::invalid_literal_char(text) {
@@ -1233,10 +1260,11 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     XmlScan { graph, parts, compat }
 }
 
-/// Retain one `PartFacts` per case-folded `PartId` in deterministic ASCII entry-name order
-/// (independent of ZIP entry order). Case-colliding parts have all collections invalidated so no
-/// absence conclusion is ever drawn from one colliding twin.
-fn record_part_facts(parts: &mut std::collections::BTreeMap<PartId, PartFacts>, mut part_facts: PartFacts, collided: bool) {
+/// Retain one `PartFacts` per case-folded `PartId` in deterministic `(name, leading_slashes)`
+/// order for case-colliding parts (independent of ZIP entry order), and base last-wins order for
+/// non-colliding parts. Case-colliding parts have all collections invalidated so no absence
+/// conclusion is ever drawn from one colliding twin.
+fn record_part_facts(parts: &mut std::collections::BTreeMap<PartId, PartFacts>, mut part_facts: PartFacts) {
     observation_contract! {
         rules: "-";
         collections: "access.invalidate*3,field.content*1,field.exemptions*1,type.BTreeMap*1";
@@ -1247,8 +1275,11 @@ fn record_part_facts(parts: &mut std::collections::BTreeMap<PartId, PartFacts>, 
     }
 
     let part_id = PartId::new(&part_facts.name);
-    if collided {
-        if !parts.get(&part_id).is_none_or(|existing| part_facts.name < existing.name) {
+    if part_facts.collided {
+        if !parts
+            .get(&part_id)
+            .is_none_or(|existing| (&part_facts.name, part_facts.leading_slashes) < (&existing.name, existing.leading_slashes))
+        {
             return;
         }
         part_facts.facts.invalidate("case-colliding part");
@@ -1302,9 +1333,9 @@ fn flush_dml_coordinate_warnings(deferred: Vec<DeferredDmlWarning>, acc: &mut Ac
 /// Attach each relationship fact collection's loss to its contributing source.
 fn store_relationship_observations(
     parts: &mut std::collections::BTreeMap<PartId, PartFacts>,
-    refs: Vec<(String, Vec<RefFact>)>,
-    content: Vec<(String, Vec<RelId>)>,
-    exemptions: Vec<(String, Vec<RelId>)>,
+    refs: Vec<(String, usize, Vec<RefFact>)>,
+    content: Vec<(String, usize, Vec<RelId>)>,
+    exemptions: Vec<(String, usize, Vec<RelId>)>,
     incomplete: HashSet<String>,
 ) {
     observation_contract! {
@@ -1316,23 +1347,23 @@ fn store_relationship_observations(
         package_loss: "independent";
     }
 
-    for (name, values) in refs {
+    for (name, slashes, values) in refs {
         if let Some(part) = parts.get_mut(&PartId::new(&name))
-            && part.name == name
+            && part.matches_source(&name, slashes)
         {
             part.references = part.references.project(|_| values);
         }
     }
-    for (name, values) in content {
+    for (name, slashes, values) in content {
         if let Some(part) = parts.get_mut(&PartId::new(&name))
-            && part.name == name
+            && part.matches_source(&name, slashes)
         {
             part.content = part.content.project(|_| values);
         }
     }
-    for (name, values) in exemptions {
+    for (name, slashes, values) in exemptions {
         if let Some(part) = parts.get_mut(&PartId::new(&name))
-            && part.name == name
+            && part.matches_source(&name, slashes)
         {
             part.exemptions = part.exemptions.project(|prev| {
                 let mut merged = prev.clone();
@@ -1352,8 +1383,8 @@ fn store_relationship_observations(
 /// Distribute the budgeted note categories back to their contributing part, retaining source loss.
 fn store_note_observations(
     parts: &mut std::collections::BTreeMap<PartId, PartFacts>,
-    note_listings: (Vec<(DecimalId, String)>, Vec<(DecimalId, String)>),
-    special_notes: Vec<(String, DecimalId, bool, String)>,
+    note_listings: (Vec<(DecimalId, String, usize)>, Vec<(DecimalId, String, usize)>),
+    special_notes: Vec<(String, usize, DecimalId, bool, String)>,
     note_incomplete_parts: HashMap<String, u8>,
     cap: usize,
 ) {
@@ -1366,23 +1397,23 @@ fn store_note_observations(
         package_loss: "independent";
     }
 
-    for (id, part) in note_listings.0 {
+    for (id, part, slashes) in note_listings.0 {
         if let Some(facts) = parts.get_mut(&PartId::new(&part))
-            && facts.name == part
+            && facts.matches_source(&part, slashes)
         {
             facts.listings.0.push_bounded((id, part), cap);
         }
     }
-    for (id, part) in note_listings.1 {
+    for (id, part, slashes) in note_listings.1 {
         if let Some(facts) = parts.get_mut(&PartId::new(&part))
-            && facts.name == part
+            && facts.matches_source(&part, slashes)
         {
             facts.listings.1.push_bounded((id, part), cap);
         }
     }
-    for (part, id, end, kind) in special_notes {
+    for (part, slashes, id, end, kind) in special_notes {
         if let Some(facts) = parts.get_mut(&PartId::new(&part))
-            && facts.name == part
+            && facts.matches_source(&part, slashes)
         {
             facts.special_notes.push_bounded((part, id, end, kind), cap);
         }
@@ -1407,9 +1438,10 @@ fn store_note_observations(
 /// accumulated collections never exceed `cap`, however many parts
 /// contribute. Returns true when any entry was discarded.
 fn append_note_items(
-    note_listings: &mut (Vec<(DecimalId, String)>, Vec<(DecimalId, String)>),
-    special_notes: &mut Vec<(String, DecimalId, bool, String)>,
+    note_listings: &mut (Vec<(DecimalId, String, usize)>, Vec<(DecimalId, String, usize)>),
+    special_notes: &mut Vec<(String, usize, DecimalId, bool, String)>,
     part: &str,
+    leading_slashes: usize,
     listings: (Vec<DecimalId>, Vec<DecimalId>),
     specials: Vec<(DecimalId, bool, String)>,
     cap: usize,
@@ -1430,14 +1462,14 @@ fn append_note_items(
     if take_f < listings.0.len() || take_e < listings.1.len() {
         capped = true;
     }
-    note_listings.0.extend(listings.0.into_iter().take(take_f).map(|id| (id, part.to_string())));
-    note_listings.1.extend(listings.1.into_iter().take(take_e).map(|id| (id, part.to_string())));
+    note_listings.0.extend(listings.0.into_iter().take(take_f).map(|id| (id, part.to_string(), leading_slashes)));
+    note_listings.1.extend(listings.1.into_iter().take(take_e).map(|id| (id, part.to_string(), leading_slashes)));
     for (id, is_end, t) in specials {
         if special_notes.len() >= cap {
             capped = true;
             break;
         }
-        special_notes.push((part.to_string(), id, is_end, t));
+        special_notes.push((part.to_string(), leading_slashes, id, is_end, t));
     }
     capped
 }
@@ -1445,7 +1477,14 @@ fn append_note_items(
 /// Append one part's contentPart validation or exemption ids under the pooled fact
 /// budget, enforcing the allowance while appending (see
 /// `append_note_items`). Returns true when any id was discarded.
-fn append_content_parts(content_parts: &mut Vec<(String, Vec<RelId>)>, total: &mut usize, part: &str, mut ids: Vec<RelId>, cap: usize) -> bool {
+fn append_content_parts(
+    content_parts: &mut Vec<(String, usize, Vec<RelId>)>,
+    total: &mut usize,
+    part: &str,
+    leading_slashes: usize,
+    mut ids: Vec<RelId>,
+    cap: usize,
+) -> bool {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*3";
@@ -1462,7 +1501,7 @@ fn append_content_parts(content_parts: &mut Vec<(String, Vec<RelId>)>, total: &m
     }
     *total += ids.len();
     if !ids.is_empty() {
-        content_parts.push((part.to_string(), ids));
+        content_parts.push((part.to_string(), leading_slashes, ids));
     }
     capped
 }

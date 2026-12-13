@@ -72,6 +72,10 @@ pub(crate) const CUSTOM_PROPERTIES_CONTENT_TYPE: &str = "application/vnd.openxml
 /// One zip entry, held once for every check.
 pub(crate) struct Entry {
     pub name: String,
+    /// Number of leading `/` bytes stripped from the ZIP reader's decoded key. Together,
+    /// `(name, leading_slashes)` is in bijection with the untrimmed reader key so distinct
+    /// slash aliases (`word/Footnotes.xml` vs `/word/Footnotes.xml`) stay distinguishable.
+    pub leading_slashes: usize,
     /// `None` when the part is a directory, too large, or could not be decompressed.
     pub bytes: Option<Vec<u8>>,
     pub is_dir: bool,
@@ -335,20 +339,20 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         // The identity is read before opening: `by_index` holds a mutable borrow of the archive for
         // the whole match, so the name must be cloned first. Both come from the same table, keyed by
         // the same index, so the recovered name can never disagree with the entry that failed.
-        let name = zip.name_for_index(i).map(|n| n.trim_start_matches('/').to_string());
+        let name_parts = zip.name_for_index(i).map(split_leading_slashes);
         let mut f = match zip.by_index(i) {
             Ok(f) => f,
             Err(_) => {
-                unreadable.push((i, name.clone()));
+                unreadable.push((i, name_parts.as_ref().map(|(n, _)| n.clone())));
                 acc.set_incomplete();
-                match name {
+                match name_parts {
                     // A directory entry: never register it as a part (the readable path skips
                     // directories too, and the unreadable path must not invent one).
-                    Some(n) if n.ends_with('/') => entries.push(blank_entry(n, true)),
+                    Some((n, slashes)) if n.ends_with('/') => entries.push(blank_entry(n, slashes, true)),
                     // Register the part as present-but-unchecked. Its content is marked unavailable,
                     // which is what makes every cross-part check that would conclude absence from it
                     // skip; the marker, not the mere registration, is the mechanism.
-                    Some(n) => entries.push(blank_entry(n, false)),
+                    Some((n, slashes)) => entries.push(blank_entry(n, slashes, false)),
                     // `name_for_index` and `by_index` index the same table and the loop is bounded
                     // by `zip.len()`, so this should be unreachable. If it happens, an entry of
                     // unknown identity exists: it could be any part, so no absence conclusion is
@@ -358,22 +362,22 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                 continue;
             }
         };
-        let name = f.name().trim_start_matches('/').to_string();
+        let (name, leading_slashes) = split_leading_slashes(f.name());
         if f.is_dir() {
-            entries.push(blank_entry(name, true));
+            entries.push(blank_entry(name, leading_slashes, true));
             continue;
         }
         let size = f.size();
         if size > limits.part_bytes {
             acc.note(format!("part {name} is larger than the {}-byte per-part limit and was not checked", limits.part_bytes));
             acc.set_incomplete();
-            entries.push(blank_entry(name, false));
+            entries.push(blank_entry(name, leading_slashes, false));
             continue;
         }
         if total.saturating_add(size) > limits.total_bytes {
             acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
             acc.set_incomplete();
-            entries.push(blank_entry(name, false));
+            entries.push(blank_entry(name, leading_slashes, false));
             continue;
         }
         let remaining_total = limits.total_bytes.saturating_sub(total);
@@ -384,17 +388,17 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                 total = total.saturating_add(buf.len() as u64);
                 acc.note(format!("part {name} decompresses past the {}-byte per-part limit and was not checked", limits.part_bytes));
                 acc.set_incomplete();
-                entries.push(blank_entry(name, false));
+                entries.push(blank_entry(name, leading_slashes, false));
             }
             Ok(_) if total.saturating_add(buf.len() as u64) > limits.total_bytes => {
                 total = total.saturating_add(buf.len() as u64);
                 acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
                 acc.set_incomplete();
-                entries.push(blank_entry(name, false));
+                entries.push(blank_entry(name, leading_slashes, false));
             }
             Ok(_) => {
                 total = total.saturating_add(buf.len() as u64);
-                entries.push(text_entry(name, buf));
+                entries.push(text_entry(name, leading_slashes, buf));
             }
             Err(_) => {
                 // Count partially decompressed bytes from corrupt streams against the package
@@ -404,7 +408,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                 // depended on it could not run. (This subsumes the old main-part special case.)
                 acc.note(format!("part {name} could not be decompressed and was not checked"));
                 acc.set_incomplete();
-                entries.push(blank_entry(name, false));
+                entries.push(blank_entry(name, leading_slashes, false));
             }
         }
     }
@@ -429,9 +433,9 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     }
     let case_collided_names = check_case_collisions(cd.as_ref(), &entries, acc);
     emit_unreadable_notes(&unreadable, Some(&case_collided_names), acc);
-    blank_exact_case_collisions(&mut entries, &collapsed_names, &case_collided_names, acc);
+    blank_exact_case_collisions(&mut entries, cd.as_ref(), &case_collided_names, acc);
     if !case_collided_names.is_empty() {
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        entries.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.leading_slashes.cmp(&b.leading_slashes)));
     }
 
     let ct_at = entries.iter().position(|e| !e.is_dir && e.name.eq_ignore_ascii_case("[Content_Types].xml"));
@@ -667,15 +671,34 @@ fn glossary_part(
     Resolution::One(first.name.clone())
 }
 
+/// Split a reader-decoded ZIP entry name into `(leading-slash-trimmed name, leading slash count)`.
+fn split_leading_slashes(raw: &str) -> (String, usize) {
+    let trimmed = raw.trim_start_matches('/');
+    (trimmed.to_string(), raw.len() - trimmed.len())
+}
+
+/// Reconstruct the reader's untrimmed decoded key from `(name, leading_slashes)`.
+fn reader_key(name: &str, leading_slashes: usize) -> String {
+    if leading_slashes == 0 {
+        return name.to_string();
+    }
+    let mut out = String::with_capacity(leading_slashes + name.len());
+    for _ in 0..leading_slashes {
+        out.push('/');
+    }
+    out.push_str(name);
+    out
+}
+
 /// A directory entry, or one whose bytes were skipped. A skipped file entry's content is
 /// unavailable (a directory has no content to be unavailable).
-fn blank_entry(name: String, is_dir: bool) -> Entry {
-    Entry { name, bytes: None, is_dir, decoded: None, decode_error: None, content_unavailable: !is_dir }
+fn blank_entry(name: String, leading_slashes: usize, is_dir: bool) -> Entry {
+    Entry { name, leading_slashes, bytes: None, is_dir, decoded: None, decode_error: None, content_unavailable: !is_dir }
 }
 
 /// A file entry whose bytes are held: text parts are decoded once, strictly. A decode failure means
 /// the content is present but unreadable, so its text is unavailable to any consumer.
-fn text_entry(name: String, bytes: Vec<u8>) -> Entry {
+fn text_entry(name: String, leading_slashes: usize, bytes: Vec<u8>) -> Entry {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
@@ -694,7 +717,7 @@ fn text_entry(name: String, bytes: Vec<u8>) -> Entry {
         (None, None)
     };
     let content_unavailable = decode_error.is_some();
-    Entry { name, bytes: Some(bytes), is_dir: false, decoded, decode_error, content_unavailable }
+    Entry { name, leading_slashes, bytes: Some(bytes), is_dir: false, decoded, decode_error, content_unavailable }
 }
 
 /// Decode a part identified as XML by its effective content type, whichever its file name (H5).
@@ -1691,32 +1714,86 @@ fn emit_unreadable_notes(unreadable: &[(usize, Option<String>)], case_collided_n
     }
 }
 
-/// Blank the reader-retained body of any entry that is both exact-duplicated (`collapsed_names`)
-/// and case-colliding (`case_collided_names`). The ZIP reader collapses exact keys in archive order
-/// before scanning, so retaining that arbitrary survivor inside a case group would let archive
-/// order flip scan findings (including streaming checks). Non-colliding exact duplicates are left
-/// untouched.
-fn blank_exact_case_collisions(entries: &mut [Entry], collapsed_names: &HashSet<String>, case_collided_names: &HashSet<String>, acc: &mut Acc) {
+/// Return the exact untrimmed reader keys `(leading_slashes, trimmed_name)` that appeared more
+/// than once in the examined central directory, meaning `zip::ZipArchive` actually collapsed
+/// competing records onto one surviving entry (distinct from slash aliases like `a.xml` vs `/a.xml`,
+/// which the reader retains separately).
+fn reader_collapsed_keys<'a>(dir: &'a CentralDirectory<'_>) -> HashSet<(usize, &'a str)> {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*1,type.HashSet*2,type.Vec*2";
+        collections: "field.decoded_names*1,type.HashMap*2,type.HashSet*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    if collapsed_names.is_empty() || case_collided_names.is_empty() {
+    let mut counts: HashMap<&'a str, usize> = HashMap::new();
+    for raw in &dir.decoded_names {
+        *counts.entry(raw.as_str()).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .filter_map(|(raw, count)| {
+            if count > 1 {
+                let trimmed = raw.trim_start_matches('/');
+                Some((raw.len() - trimmed.len(), trimmed))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Whether `(leading_slashes, trimmed_name)` is in the set of exact reader-collapsed keys.
+fn has_reader_collapse(reader_collapsed: &HashSet<(usize, &str)>, leading_slashes: usize, name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    !reader_collapsed.is_empty() && reader_collapsed.contains(&(leading_slashes, name))
+}
+
+/// Blank the reader-retained body of any entry that was both collapsed by the ZIP reader on its
+/// exact untrimmed decoded key and belongs to a case-colliding group (`case_collided_names`).
+/// Distinct reader keys that only alias after leading-slash trimming (e.g. `word/Footnotes.xml`
+/// vs `/word/Footnotes.xml`) are NOT collapsed by the reader and retain their independent bodies
+/// for streaming checks. Non-colliding exact duplicates are left untouched.
+fn blank_exact_case_collisions(entries: &mut [Entry], dir: Option<&CentralDirectory>, case_collided_names: &HashSet<String>, acc: &mut Acc) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.bytes*1,type.HashSet*1,type.Vec*2";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let Some(dir) = dir else {
+        return;
+    };
+    if case_collided_names.is_empty() {
+        return;
+    }
+    let reader_collapsed = reader_collapsed_keys(dir);
+    if reader_collapsed.is_empty() {
         return;
     }
     let mut blanked: Vec<String> = Vec::new();
     for e in entries.iter_mut().filter(|e| !e.is_dir) {
-        if collapsed_names.contains(&e.name) && has_case_collision(case_collided_names, &e.name.to_ascii_lowercase()) {
+        if has_reader_collapse(&reader_collapsed, e.leading_slashes, &e.name)
+            && has_case_collision(case_collided_names, &e.name.to_ascii_lowercase())
+        {
             e.bytes = None;
             e.decoded = None;
             e.decode_error = None;
             e.content_unavailable = true;
-            blanked.push(e.name.clone());
+            blanked.push(reader_key(&e.name, e.leading_slashes));
         }
     }
     blanked.sort();
