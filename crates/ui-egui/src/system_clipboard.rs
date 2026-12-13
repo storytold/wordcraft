@@ -39,6 +39,22 @@ pub(crate) fn handle(app: &WordApp) -> Option<ClipboardHandle> {
     app.ctx.as_ref().map(ClipboardHandle::of)
 }
 
+/// Context-local key for the synthetic-input clipboard fence (#10737).
+fn fence_key() -> egui::Id {
+    egui::Id::unique("wordcraft.synthetic_clipboard_fence")
+}
+
+/// Sets whether the running frame/command on `ctx` is fenced off the system clipboard (#10737).
+pub(crate) fn set_fenced(ctx: &egui::Context, fenced: bool) {
+    ctx.data_mut(|d| d.insert_temp(fence_key(), fenced));
+}
+
+/// Whether `ctx` is currently fenced off the system clipboard because synthetic control-channel
+/// input (or a command deferred from it) is running (#10737).
+pub fn is_fenced(ctx: &egui::Context) -> bool {
+    craft::ui::runtime::windows::WindowHost::of(ctx).injected_pass() || ctx.data(|d| d.get_temp::<bool>(fence_key()).unwrap_or(false))
+}
+
 /// The text of the `mime` flavour of the clipboard when it is there, not blank and within
 /// [`MAX_PASTE_BYTES`].
 fn read_markup(clip: &ClipboardHandle, mime: &str) -> Option<String> {
@@ -253,6 +269,19 @@ pub(crate) fn offer_or_copy_text(ctx: &egui::Context, items: &[ClipItem], plain_
     matches!(result, Ok(Written::Written))
 }
 
+/// Publish a Copy or Cut command result to the system clipboard when it came from a user gesture;
+/// programmatic control-channel `execute` calls update only WordCraft's own clipboard (#10737).
+pub(crate) fn put_command_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
+    if !has_copied_content(r) {
+        return;
+    }
+    if !app.user_origin {
+        app.clipboard_published = false;
+        return;
+    }
+    put_result(app, ctx, r);
+}
+
 /// Put what Copy or Cut returned on the system clipboard: a lone picture as an image with its
 /// HTML and text; anything else as text, HTML and RTF (equations as MathML, #816; a lone
 /// equation in the MathML formats too, #1297; formatting for other programs, #1523).
@@ -260,8 +289,15 @@ pub(crate) fn offer_or_copy_text(ctx: &egui::Context, items: &[ClipItem], plain_
 /// When `r` contains no copied content (e.g. Copy on a collapsed selection),
 /// this does nothing: it avoids overwriting external clipboard contents with
 /// previously-copied fragments or modifying the published ownership state.
+///
+/// Synthetic control-channel gestures keep the engine's internal clipboard updated
+/// without overwriting the user's system clipboard (#10737).
 pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
     if !has_copied_content(r) {
+        return;
+    }
+    if app.synthetic_clipboard_fenced(ctx) {
+        app.clipboard_published = false;
         return;
     }
     let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("");
@@ -1390,5 +1426,34 @@ mod tests {
         assert_eq!(stale_pasted.chars().count(), INPUT_TEXT_LIMIT);
         assert_eq!(stale_pasted, cut);
         assert!(!bold_at(&stale, 0));
+    }
+
+    /// #10737: while the synthetic-input fence is active, Copy and Cut update the engine clipboard
+    /// and clear `clipboard_published` without emitting `ctx.copy_text` or writing to the backend;
+    /// once cleared, normal copies publish again.
+    #[test]
+    fn synthetic_input_skips_copy_text_fallback_and_clears_published() {
+        let mut a = app_with_write_error(|| ClipboardError::Unavailable);
+        a.clipboard_published = true;
+        a.synthetic_input = true;
+        a.run("document.setText", json!({"text": "Synthetic copy"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        a.run("edit.copy", json!({})).unwrap();
+        let ctx = a.ctx.clone().unwrap();
+        assert_eq!(a.session.clipboard_text, "Synthetic copy");
+        assert!(copied_texts(&ctx).is_empty(), "fenced copy must not emit copy_text");
+        assert!(!a.clipboard_published, "fenced copy must clear clipboard_published");
+
+        a.clipboard_published = true;
+        a.run("edit.cut", json!({})).unwrap();
+        assert_eq!(a.session.clipboard_text, "Synthetic copy");
+        assert!(copied_texts(&ctx).is_empty(), "fenced cut must not emit copy_text");
+        assert!(!a.clipboard_published, "fenced cut must clear clipboard_published");
+
+        a.synthetic_input = false;
+        a.run("document.setText", json!({"text": "User copy"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        a.run("edit.copy", json!({})).unwrap();
+        assert_eq!(copied_texts(&ctx), ["User copy"], "un-fenced copy emits copy_text again");
     }
 }
