@@ -1,8 +1,11 @@
 //! Regression tests for #8181 case 3 (ported from PR #8244): an `AlternateContent` wrapper whose
 //! namespace binding is spelled through an internal-subset entity with a definite plain-text
 //! expansion is established by that expansion, not promoted to markup-compatibility.
-//! Genuinely unresolvable bindings (external, recursive, chained, or parameter-entity subsets)
+//! Genuinely unresolvable well-formed bindings (external, chained, or parameter-entity subsets)
 //! keep the unresolved treatment: the wrapper may be the MC one, so its contents are skipped.
+//! Malformed entity references in the binding attribute (recursive or undefined in a complete
+//! subset) fail the part as `XML-MALFORMED` before the wrapper is entered, so wrapped checks
+//! still do not run.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::common::{Doc, NS};
@@ -58,9 +61,8 @@ fn case3_foreign_entity_alternate_content_does_not_suppress_cell_or_hyperlink_ch
 
 #[test]
 fn case3_unresolvable_entity_bindings_keep_the_unresolved_wrapper_treatment() {
-    // Each DOCTYPE below leaves the binding genuinely unresolvable, so the wrapper may be the
-    // markup-compatibility one: its contents are skipped and the MC note is emitted, exactly as
-    // for a binding that cannot be expanded at all.
+    // Each DOCTYPE below leaves the binding unresolvable, so the wrapper must never be
+    // treated as a refuted foreign element and STRUCT-TC-NO-P must never run.
     let build = |dtd: &str, binding: &str| {
         let mut doc = Doc::minimal();
         doc.set(
@@ -71,11 +73,11 @@ fn case3_unresolvable_entity_bindings_keep_the_unresolved_wrapper_treatment() {
         );
         validate_bytes(&doc.build())
     };
-    let cases: [(&str, &str); 6] = [
+    // Well-formed unresolvable bindings keep the unresolved wrapper treatment: the MC note
+    // is emitted, STRUCT-TC-NO-P stays suppressed, and the part is not graded XML-MALFORMED.
+    let unresolved_cases: [(&str, &str); 4] = [
         // External general entity: no internal replacement text exists to establish the binding.
         (r#"<!DOCTYPE w:document [<!ENTITY ext SYSTEM "urn:external">]>"#, "&ext;"),
-        // Recursive entity: the replacement is the reference itself, never plain text.
-        (r#"<!DOCTYPE w:document [<!ENTITY loop "&loop;">]>"#, "&loop;"),
         // Chained entities: the nearest replacement is another reference, not plain text.
         (r#"<!DOCTYPE w:document [<!ENTITY inner "urn:other"><!ENTITY outer "&inner;">]>"#, "&outer;"),
         // A parameter-entity declaration leaves the subset unresolved, so even a plain general
@@ -86,13 +88,30 @@ fn case3_unresolvable_entity_bindings_keep_the_unresolved_wrapper_treatment() {
         // subset's retained declarations stay unusable -- the completeness gate, not
         // the accident of declaration order, is what withholds the binding.
         (r#"<!DOCTYPE w:document [<!ENTITY other "urn:other"><!ENTITY % pe "x">]>"#, "&other;"),
-        // Undeclared entity: nothing to expand.
-        (r#"<!DOCTYPE w:document [<!ENTITY other "urn:other">]>"#, "&missing;"),
     ];
-    for (dtd, binding) in cases {
+    for (dtd, binding) in unresolved_cases {
         let report = build(dtd, binding);
+        assert!(!has_rule(&report, "XML-MALFORMED"), "well-formed binding {binding} under {dtd} must not be XML-MALFORMED: {report:?}");
         assert!(has_mc_note(&report), "binding {binding} under {dtd} must keep the MC note: {report:?}");
         assert!(!has_rule(&report, "STRUCT-TC-NO-P"), "binding {binding} under {dtd} must keep STRUCT-TC-NO-P suppressed: {report:?}");
+    }
+
+    // Recursive and undefined entity references in an attribute value are XML 1.0
+    // well-formedness errors (XML 1.0 §4.1 WFC: Entity Declared / No Recursion). Upstream
+    // `check_attr_general_refs` (54af9afc6) grades the part XML-MALFORMED and stops scanning
+    // before the wrapper is entered, so no MC note is emitted and STRUCT-TC-NO-P still does
+    // not run.
+    let malformed_cases: [(&str, &str); 2] = [
+        // Recursive entity: self-referential replacement is a well-formedness error.
+        (r#"<!DOCTYPE w:document [<!ENTITY loop "&loop;">]>"#, "&loop;"),
+        // Undeclared entity in a complete internal subset: well-formedness error.
+        (r#"<!DOCTYPE w:document [<!ENTITY other "urn:other">]>"#, "&missing;"),
+    ];
+    for (dtd, binding) in malformed_cases {
+        let report = build(dtd, binding);
+        assert!(has_rule(&report, "XML-MALFORMED"), "malformed binding {binding} under {dtd} must report XML-MALFORMED: {report:?}");
+        assert!(!has_mc_note(&report), "malformed binding {binding} under {dtd} aborts before entering AlternateContent: {report:?}");
+        assert!(!has_rule(&report, "STRUCT-TC-NO-P"), "malformed binding {binding} under {dtd} must not run STRUCT-TC-NO-P: {report:?}");
     }
 }
 
@@ -113,14 +132,18 @@ fn case3_entity_names_are_exact_not_unicode_trimmed() {
     // The wrapper binds through `n`, whose own expansion is the MC namespace: the wrapper
     // IS the markup-compatibility one and keeps the unresolved treatment.
     let mc = build(&dtd, link_body);
+    assert!(!has_rule(&mc, "XML-MALFORMED"), "{mc:?}");
     assert!(has_mc_note(&mc), "{mc:?}");
     assert!(!has_rule(&mc, "STRUCT-TC-NO-P"), "{mc:?}");
     assert!(!has_rule(&mc, "REL-REF-MISSING"), "{mc:?}");
 
-    // With the MC declaration removed, `n` is simply undeclared: nothing establishes it,
-    // so the wrapper still keeps the unresolved treatment.
+    // With the MC declaration removed, `n` is undeclared in a complete internal subset
+    // (proving U+1680 was not trimmed into `n`): upstream `check_attr_general_refs`
+    // (54af9afc6) grades `&n;` as XML-MALFORMED and stops scanning before the wrapper is
+    // entered, so no MC note is emitted and neither wrapped check runs.
     let undeclared = build(&format!("<!DOCTYPE w:document [<!ENTITY {ogham}n 'urn:other'>]>"), link_body);
-    assert!(has_mc_note(&undeclared), "{undeclared:?}");
+    assert!(has_rule(&undeclared, "XML-MALFORMED"), "{undeclared:?}");
+    assert!(!has_mc_note(&undeclared), "{undeclared:?}");
     assert!(!has_rule(&undeclared, "STRUCT-TC-NO-P"), "{undeclared:?}");
     assert!(!has_rule(&undeclared, "REL-REF-MISSING"), "{undeclared:?}");
 
@@ -128,6 +151,7 @@ fn case3_entity_names_are_exact_not_unicode_trimmed() {
     // through IT is refuted by its own expansion.
     let foreign_body = format!(r#"<w:tbl><w:tr><w:tc><x:AlternateContent xmlns:x="&{ogham}n;"><w:p/></x:AlternateContent></w:tc></w:tr></w:tbl>"#);
     let foreign = build(&dtd, &foreign_body);
+    assert!(!has_rule(&foreign, "XML-MALFORMED"), "{foreign:?}");
     assert!(!has_mc_note(&foreign), "{foreign:?}");
     assert!(has_rule(&foreign, "STRUCT-TC-NO-P"), "{foreign:?}");
 }
