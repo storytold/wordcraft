@@ -61,6 +61,9 @@ pub(crate) const WEB_SETTINGS_CONTENT_TYPE: &str = "application/vnd.openxmlforma
 pub(crate) const PEOPLE_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.people+xml";
 /// The chart part's content type (ECMA-376 Part 1 §14.2.1).
 pub(crate) const CHART_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+/// Exact ECMA-376 Part 1 §14.2.1 chart relationship type URI for `CHART-EXTERNAL-DATA`'s
+/// incoming-relationship chart-identity fallback.
+pub(crate) const CHART_REL_TYPE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart";
 /// The plain-XML content type a custom XML item and a bibliography part require
 /// (ECMA-376 Part 1 §§15.2.5, 15.2.3).
 pub(crate) const XML_CONTENT_TYPE: &str = "application/xml";
@@ -781,8 +784,24 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart],
         {
             continue;
         }
-        if ct.of(&e.name).is_some_and(is_xml_content_type) || l.ends_with(".rels") || role_targets.contains(&l) {
+        if ct.of(&e.name).is_some_and(|c| is_xml_content_type(c) || c.eq_ignore_ascii_case(CHART_CONTENT_TYPE))
+            || l.ends_with(".rels")
+            || role_targets.contains(&l)
+        {
             set.insert(l);
+        }
+    }
+    for rp in rels {
+        for r in relationship_bindings(rp).values() {
+            if r.kind != CHART_REL_TYPE {
+                continue;
+            }
+            if let Some(target) = &r.target_abs {
+                let normalized = target.trim_start_matches('/');
+                if let Some(e) = entries.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(normalized)) {
+                    set.insert(e.name.to_ascii_lowercase());
+                }
+            }
         }
     }
     set

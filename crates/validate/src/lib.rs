@@ -223,7 +223,7 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
 fn check_document(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "-";
-        collections: "field.chart_external_data*1,field.content_parts*1";
+        collections: "field.content_parts*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -257,7 +257,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
     let xml = check_xml(pkg, acc);
     check_rels(pkg, &xml, acc);
     check_content_part_types(pkg, &xml.content_parts(), acc);
-    check_chart_external_data(pkg, &xml.chart_external_data(), acc);
+    check_chart_external_data(pkg, &xml, acc);
     if !pkg.roots_ambiguous {
         check_story(pkg, &xml, acc);
         check_note_pr(pkg, &xml, acc);
@@ -1829,12 +1829,8 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
     }
 }
 
-/// Exact ECMA-376 Part 1 §14.2.1 chart relationship type URI for `CHART-EXTERNAL-DATA`'s
-/// incoming-relationship chart-identity fallback.
-const CHART_REL_TYPE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart";
-
 /// Established chart parts (lowercased package paths), identified by declared chart content type
-/// or by a first-binding relationship with exact type URI [`CHART_REL_TYPE`] targeting the part
+/// or by a first-binding relationship with exact type URI [`package::CHART_REL_TYPE`] targeting the part
 /// (never by filename, directory, or suffix classification).
 fn chart_parts(pkg: &Package) -> HashMap<String, bool> {
     observation_contract! {
@@ -1854,7 +1850,7 @@ fn chart_parts(pkg: &Package) -> HashMap<String, bool> {
     }
     for rp in &pkg.rels {
         for r in package::relationship_bindings(rp).values() {
-            if r.kind != CHART_REL_TYPE {
+            if r.kind != package::CHART_REL_TYPE {
                 continue;
             }
             let Some(target) = &r.target_abs else { continue };
@@ -1891,7 +1887,26 @@ fn check_chart_external_data(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
 
     acc.ran("CHART-EXTERNAL-DATA");
     let charts = chart_parts(pkg);
-    for (owner, ids) in chart_external_data {
+    let mut chart_keys: Vec<&str> = charts.keys().map(String::as_str).collect();
+    chart_keys.sort_unstable();
+    for part in chart_keys {
+        let part_id = PartId::new(part);
+        if xml.parts.keys().any(|id| *id == part_id) {
+            continue;
+        }
+        let display = match package::canonical_entry(pkg, part) {
+            Resolution::One(name) => name,
+            Resolution::Absent => part.to_string(),
+            Resolution::Ambiguous(_) => part.to_string(),
+            Resolution::Unknown(_) => part.to_string(),
+        };
+        acc.note(format!("{display} was identified as a chart part but had no XML scan record; CHART-EXTERNAL-DATA did not check it"));
+        acc.set_incomplete();
+    }
+    let chart_external_data = xml.chart_external_data();
+    let max_submissions = acc.limits.findings_per_rule.saturating_add(1);
+    let mut submitted = 0usize;
+    'owners: for (owner, ids) in &chart_external_data {
         if !charts.get(&owner.to_ascii_lowercase()).copied().unwrap_or(false) {
             continue;
         }
