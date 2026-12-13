@@ -1444,6 +1444,17 @@ def replace_in_fn_self_test(mutations):
     raw_target_expected = 'fn check_rels(x: Resolution) -> bool {\n' + match_head + match_tail
     assert replace_in_fn(raw_target_src, 'r#check_rels', needle, '') == raw_target_expected
     assert replace_in_fn('macro_rules! make { ($n:ident) => { fn $n() { 0 } }; }\nmake!(other);\nfn check_rels() {\n    let a = 1;\n}\n', 'check_rels', 'let a = 1;', 'let a = 2;') == 'macro_rules! make { ($n:ident) => { fn $n() { 0 } }; }\nmake!(other);\nfn check_rels() {\n    let a = 2;\n}\n'
+    # Failed dummy probes debit their spent bytes (CONFIRM-FIX6 Major):
+    # each unused definition below emits a ~960 KB prefix before its
+    # dummy instantiation fails on the unsupported `$crate` token. Eight
+    # probes fit the cumulative expanded-size budget, so the edit below
+    # proceeds; nine exhaust it (see the error probes) and editing stops.
+    def failed_probe_source(count):
+        return ''.join(
+            'macro_rules! d' + str(i) + ' { ($x:ident) => {const _: &str=stringify!(' + '$x ' * 60000 + '$crate);};}\n'
+            for i in range(count)
+        ) + 'fn check_rels() {\n    let a = 1;\n}\n'
+    assert replace_in_fn(failed_probe_source(8), 'check_rels', 'let a = 1;', 'let a = 2;') == failed_probe_source(8).replace('let a = 1;', 'let a = 2;')
     for label, fn_call, expected_error in (
         ('NFD-spelled function with NFC target', lambda: replace_in_fn('fn cafe\u0301() {\n    let a = 1;\n}\n', 'caf\u00e9', 'let a = 1;', 'let a = 2;'), 'function name identity cannot be verified'),
         ('NFC-spelled function with NFD target', lambda: replace_in_fn('fn caf\u00e9() {\n    let a = 1;\n}\n', 'cafe\u0301', 'let a = 1;', 'let a = 2;'), 'function name identity cannot be verified'),
@@ -1452,6 +1463,8 @@ def replace_in_fn_self_test(mutations):
         ('DELTA2 Major 3 U+105C9 / U+105D2+U+0307 pair', lambda: replace_in_fn('#[cfg(any())]\nfn \U000105C9(){let _ = 1;}\nfn \U000105D2\u0307(){}\n', '\U000105C9', '1', '2'), 'function name identity cannot be verified'),
         ('DELTA2 Major 3 U+11383 / U+11382+U+113C9 pair', lambda: replace_in_fn('#[cfg(any())]\nfn \U00011383(){let _ = 1;}\nfn \U00011382\U000113C9(){}\n', '\U00011383', '1', '2'), 'function name identity cannot be verified'),
         ('empty needle', lambda: replace_in_fn('fn check_rels() { 1 }', 'check_rels', '', ''), 'empty replacement needle'),
+        ('expanded-size budget on repeated large capture (FredApps #10792)', lambda: replace_in_fn('macro_rules! big { ($s:literal) => { const X: &[&str] = &[' + ', '.join(['$s'] * 64) + ']; }; }\nbig!("' + 'a' * 65536 + '");\nfn check_rels() {\n    let a = 1;\n}\n', 'check_rels', 'let a = 1;', 'let a = 2;'), 'macro expansion budget exceeded'),
+        ('failed dummy probes exhaust the cumulative budget (CONFIRM-FIX6 Major)', lambda: replace_in_fn(failed_probe_source(9), 'check_rels', 'let a = 1;', 'let a = 2;'), 'macro expansion budget exceeded'),
     ):
         try:
             fn_call()

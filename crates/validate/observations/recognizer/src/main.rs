@@ -108,7 +108,7 @@ impl TemplateError {
 
 // No repetition, alternative arms, nested matchers, or non-ident/literal fragments.
 // Every accepted template is instantiated and parsed, including unused definitions.
-fn template_checked(mac: &Macro) -> std::result::Result<Template, TemplateError> {
+fn template_checked(mac: &Macro) -> std::result::Result<(Template, usize), (TemplateError, usize)> {
     let ts: Vec<_> = mac.tokens.clone().into_iter().collect();
     match ts.as_slice() {
         [TokenTree::Group(matcher), TokenTree::Punct(eq), TokenTree::Punct(gt), TokenTree::Group(body), rest @ ..]
@@ -123,18 +123,26 @@ fn template_checked(mac: &Macro) -> std::result::Result<Template, TemplateError>
                 matcher: strip_spans(matcher.stream()).into_iter().collect(),
                 body: strip_spans(body.stream()),
             };
-            let _ = instantiate_checked(&result, None)?;
-            Ok(result)
+            // The definition-time dummy instantiation is substitution
+            // output too (FredApps #10792). It runs in counting mode —
+            // charged through the same checked substitution but never
+            // materialized — and its spent bytes are returned on success
+            // and failure alike, so the caller debits the work a failed
+            // probe already performed instead of dropping its charges.
+            match instantiate_checked(&result, None, usize::MAX, false) {
+                (Ok(_), spent) => Ok((result, spent)),
+                (Err(e), spent) => Err((e, spent)),
+            }
         }
-        _ => Err(TemplateError::Unsupported(bad("macro definition", mac))),
+        _ => Err((TemplateError::Unsupported(bad("macro definition", mac)), 0)),
     }
 }
 
 fn template(mac: &Macro) -> Check<Template> {
-    template_checked(mac).map_err(TemplateError::into_message)
+    template_checked(mac).map(|(t, _)| t).map_err(|(e, _)| e.into_message())
 }
 
-fn instantiate_checked(template: &Template, args: Option<TokenStream>) -> std::result::Result<TokenStream, TemplateError> {
+fn match_captures(template: &Template, args: Option<TokenStream>) -> std::result::Result<HashMap<String, TokenTree>, TemplateError> {
     let mut input = args.map(|a| a.into_iter());
     let mut captures = HashMap::new();
     let mut non_ascii_capture: Option<String> = None;
@@ -197,38 +205,151 @@ fn instantiate_checked(template: &Template, args: Option<TokenStream>) -> std::r
     if input.is_some_and(|mut a| a.next().is_some()) {
         return Err(TemplateError::Unsupported("extra macro arguments".into()));
     }
-    substitute_checked(template.body.clone(), &captures)
+    Ok(captures)
+}
+
+// Instantiates a template, charging the substitution against `budget`
+// (see substitute_checked). Returns the expanded stream — empty in
+// counting mode — together with the bytes the substitution spent; the
+// spent count is returned on failure exits too, so work performed
+// before an unsupported token or a budget stop is never dropped.
+fn instantiate_checked(
+    template: &Template,
+    args: Option<TokenStream>,
+    budget: usize,
+    collect: bool,
+) -> (std::result::Result<TokenStream, TemplateError>, usize) {
+    let captures = match match_captures(template, args) {
+        Ok(captures) => captures,
+        Err(e) => return (Err(e), 0),
+    };
+    // FredApps #10792: substitution is charged a proportional budget on
+    // expanded output size (see substitute_checked), so one invocation
+    // whose body re-uses a large capture many times is rejected before
+    // the expanded bytes are allocated, not after they are copied.
+    let capture_bytes: HashMap<String, usize> = captures.iter().map(|(name, value)| (name.clone(), token_tree_bytes(value))).collect();
+    let mut budget = budget;
+    match substitute_checked(template.body.clone(), &captures, &capture_bytes, &mut budget, collect) {
+        Ok((stream, spent)) => (Ok(stream), spent),
+        Err((e, spent)) => (Err(e), spent),
+    }
 }
 
 fn instantiate(template: &Template, args: Option<TokenStream>) -> Check<TokenStream> {
-    instantiate_checked(template, args).map_err(TemplateError::into_message)
+    let (expanded, _) = instantiate_checked(template, args, MAX_MACRO_EXPANSION_BYTES, true);
+    expanded.map_err(TemplateError::into_message)
 }
 
-fn substitute_checked(stream: TokenStream, captures: &HashMap<String, TokenTree>) -> std::result::Result<TokenStream, TemplateError> {
+// Instantiates against a caller-chosen per-substitution budget and
+// returns the bytes the substitution spent (its counted output size)
+// alongside the expanded stream, so the caller can debit them against
+// a cumulative budget instead of recounting the emitted stream.
+fn instantiate_with_budget(
+    template: &Template,
+    args: Option<TokenStream>,
+    budget: usize,
+) -> std::result::Result<(TokenStream, usize), TemplateError> {
+    let (expanded, spent) = instantiate_checked(template, args, budget, true);
+    expanded.map(|stream| (stream, spent))
+}
+
+struct ByteCounter(usize);
+
+impl std::fmt::Write for ByteCounter {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0 += text.len();
+        Ok(())
+    }
+}
+
+// Byte size of a token's RAW spelling (a raw identifier keeps its `r#`
+// prefix, unlike the unrawed identity form), counted through a
+// non-allocating formatter so sizing a large literal does not copy it.
+fn token_tree_bytes(tree: &TokenTree) -> usize {
+    match tree {
+        TokenTree::Group(g) => 2 + g.stream().into_iter().map(|t| token_tree_bytes(&t)).sum::<usize>(),
+        _ => {
+            let mut counter = ByteCounter(0);
+            let _ = std::fmt::Write::write_fmt(&mut counter, format_args!("{tree}"));
+            counter.0
+        }
+    }
+}
+
+fn charge_expansion(budget: &mut usize, bytes: usize) -> std::result::Result<(), TemplateError> {
+    if bytes > *budget {
+        return Err(TemplateError::Unsupported("macro expansion budget exceeded".into()));
+    }
+    *budget -= bytes;
+    Ok(())
+}
+
+// Substitutes captures into a template body, charging every emitted
+// token's raw-spelling size against `budget` BEFORE the token is cloned
+// or copied (FredApps #10792: a proportional budget checked before
+// copying expanded tokens). With `collect` false the substitution only
+// counts: nothing is materialized. Returns the expanded stream (empty
+// when not collecting) and the bytes spent; the spent count is returned
+// on EVERY exit — success, budget exhaustion, and unsupported-token
+// errors alike — so no exit leaves its charges behind.
+fn substitute_checked(
+    stream: TokenStream,
+    captures: &HashMap<String, TokenTree>,
+    capture_bytes: &HashMap<String, usize>,
+    budget: &mut usize,
+    collect: bool,
+) -> std::result::Result<(TokenStream, usize), (TemplateError, usize)> {
+    let start = *budget;
     let mut out = TokenStream::new();
     let mut input = stream.into_iter();
     while let Some(token) = input.next() {
         match token {
             TokenTree::Punct(p) if p.as_char() == '$' => {
                 let Some(TokenTree::Ident(name)) = input.next() else {
-                    return Err(TemplateError::Unsupported("unsupported macro substitution".into()));
+                    return Err((TemplateError::Unsupported("unsupported macro substitution".into()), start - *budget));
                 };
                 let cap_name = ident(&name);
                 let Some(value) = captures.get(&cap_name) else {
                     if !cap_name.is_ascii() {
-                        return Err(TemplateError::Identity("macro capture name identity cannot be verified".into()));
+                        return Err((TemplateError::Identity("macro capture name identity cannot be verified".into()), start - *budget));
                     }
-                    return Err(TemplateError::Unsupported("unknown macro capture".into()));
+                    return Err((TemplateError::Unsupported("unknown macro capture".into()), start - *budget));
                 };
-                out.extend([value.clone()]);
+                // Charge the captured token's expanded size BEFORE
+                // cloning it into the output: a body that re-uses one
+                // large literal many times is rejected once the charges
+                // pass the budget, having allocated only a bounded
+                // prefix of the expansion.
+                if let Err(e) = charge_expansion(budget, capture_bytes.get(&cap_name).copied().unwrap_or(0)) {
+                    return Err((e, start - *budget));
+                }
+                if collect {
+                    out.extend([value.clone()]);
+                }
             }
             TokenTree::Group(g) => {
-                out.extend([TokenTree::Group(Group::new(g.delimiter(), substitute_checked(g.stream(), captures)?))]);
+                if let Err(e) = charge_expansion(budget, 2) {
+                    return Err((e, start - *budget));
+                }
+                let (inner, _) = match substitute_checked(g.stream(), captures, capture_bytes, budget, collect) {
+                    Ok(pair) => pair,
+                    Err((e, _)) => return Err((e, start - *budget)),
+                };
+                if collect {
+                    out.extend([TokenTree::Group(Group::new(g.delimiter(), inner))]);
+                }
             }
-            token => out.extend([token]),
+            token => {
+                if let Err(e) = charge_expansion(budget, token_tree_bytes(&token)) {
+                    return Err((e, start - *budget));
+                }
+                if collect {
+                    out.extend([token]);
+                }
+            }
         }
     }
-    Ok(out)
+    Ok((out, start - *budget))
 }
 
 fn derive_identity(path: &Path, names: &semantics::Names) -> Option<String> {
@@ -928,6 +1049,13 @@ impl Cache {
 const MAX_MACRO_DEPTH: usize = 32;
 const MAX_MACRO_EXPANSIONS: usize = 10_000;
 const MAX_MACRO_ITEMS: usize = 100_000;
+// Per-substitution budget on expanded output bytes, charged before tokens
+// are cloned/emitted in substitute_checked (FredApps #10792).
+const MAX_MACRO_EXPANSION_BYTES: usize = 1_048_576;
+// Cumulative expanded-output bytes across all substitutions in one
+// fn_spans request, including definition-time dummy instantiations and
+// the spent bytes of substitutions that fail partway.
+const MAX_MACRO_EXPANDED_BYTES: usize = 8_388_608;
 
 #[derive(Default)]
 struct FnSpansState {
@@ -936,6 +1064,7 @@ struct FnSpansState {
     macro_fns: Vec<String>,
     expansions: usize,
     emitted_items: usize,
+    expanded_bytes: usize,
 }
 
 // Capture names bind the items a template emits, so they carry the same
@@ -964,6 +1093,14 @@ fn reject_non_ascii_captures(stream: TokenStream) -> Check<()> {
 }
 
 impl FnSpansState {
+    fn debit_expanded(&mut self, bytes: usize) -> Check<()> {
+        self.expanded_bytes = self.expanded_bytes.saturating_add(bytes);
+        if self.expanded_bytes > MAX_MACRO_EXPANDED_BYTES {
+            return Err("macro expansion budget exceeded".into());
+        }
+        Ok(())
+    }
+
     fn handle_macro_item(&mut self, m: &ItemMacro, depth: usize) -> Check<()> {
         if let Some(name) = &m.ident {
             let path = tokens(&m.mac.path);
@@ -988,11 +1125,22 @@ impl FnSpansState {
                 }
                 reject_non_ascii_captures(m.mac.tokens.clone())?;
                 match template_checked(&m.mac) {
-                    Ok(t) => {
+                    Ok((t, dummy_spent)) => {
+                        // The definition-time dummy instantiation is
+                        // substitution output too: debit it against the
+                        // cumulative request budget.
+                        self.debit_expanded(dummy_spent)?;
                         self.templates.insert(macro_name, t);
                     }
-                    Err(TemplateError::Identity(e)) => return Err(e),
-                    Err(TemplateError::Unsupported(_)) => {}
+                    Err((TemplateError::Identity(e), _)) => return Err(e),
+                    Err((_, dummy_spent)) => {
+                        // A discarded template's dummy probe still
+                        // performed substitution work before it failed:
+                        // debit what it spent, so a probe that emits a
+                        // long prefix before an unsupported token cannot
+                        // leave its charges behind and repeat off-ledger.
+                        self.debit_expanded(dummy_spent)?;
+                    }
                 }
             } else if !path.is_ascii() {
                 return Err("non-ASCII item macro identity cannot be verified".into());
@@ -1004,7 +1152,16 @@ impl FnSpansState {
                 if self.expansions > MAX_MACRO_EXPANSIONS {
                     return Err("macro expansion budget exceeded".into());
                 }
-                let expanded = instantiate(&t, Some(m.mac.tokens.clone()))?;
+                // Charge substitution against the remaining cumulative
+                // allowance as well as the per-substitution cap, and
+                // debit the substitution's own spent count (its counted
+                // output size) rather than recounting the emitted stream.
+                let budget = MAX_MACRO_EXPANSION_BYTES.min(MAX_MACRO_EXPANDED_BYTES.saturating_sub(self.expanded_bytes));
+                let (expanded, spent) = match instantiate_with_budget(&t, Some(m.mac.tokens.clone()), budget) {
+                    Ok(pair) => pair,
+                    Err(e) => return Err(e.into_message()),
+                };
+                self.debit_expanded(spent)?;
                 self.collect_macro_fns(expanded, depth + 1)?;
             } else if !path.is_ascii() {
                 return Err("non-ASCII item macro identity cannot be verified".into());
@@ -1446,6 +1603,73 @@ mod fn_spans_tests {
         let ascii_capture = concat!("macro_rules! make { ($K:ident) => { fn $K() {} }; }\n", "make!(check_rels);\n",);
         let (_, macro_fns) = extract(ascii_capture);
         assert_eq!(macro_fns, vec!["check_rels".to_owned()]);
+    }
+
+    #[test]
+    fn macro_expansion_size_budget_rejects_oversized_substitution() {
+        // FredApps #10792 / CR 4904686217: one item whose body re-uses a
+        // ~64 KiB captured literal 64 times expands to ~4 MiB; the item
+        // and expansion counts never approach their caps, so only the
+        // expanded-size budget can reject it, before the bytes are copied.
+        let literal = format!("\"{}\"", "a".repeat(65_536));
+        let uses = vec!["$s"; 64].join(", ");
+        let oversized =
+            format!("macro_rules! big {{ ($s:literal) => {{ const X: &[&str] = &[{uses}]; }}; }}\nbig!({literal});\nfn check_rels() {{}}\n");
+        assert_eq!(fn_spans(&oversized).unwrap_err(), "macro expansion budget exceeded");
+
+        // The same template with a short literal still expands.
+        let short = format!("macro_rules! big {{ ($s:literal) => {{ const X: &[&str] = &[{uses}]; }}; }}\nbig!(\"hi\");\nfn check_rels() {{}}\n");
+        assert!(fn_spans(&short).is_ok());
+    }
+
+    #[test]
+    fn macro_expansion_size_budget_counts_raw_spelling_and_cumulative_output() {
+        // Raw spelling: 300,000 uses of a captured ident charge 3 bytes
+        // per use for `r#x` plus the comma (1.2M > 1 MiB budget) but 2
+        // bytes per use for `x`, which fits (DELTA-FIX5 Major).
+        let uses = vec!["$i"; 300_000].join(", ");
+        let template = format!("macro_rules! rep {{ ($i:ident) => {{ const X: &[u8] = &[{uses}]; }}; }}\n");
+        let raw = format!("{template}rep!(r#x);\nfn check_rels() {{}}\n");
+        assert_eq!(fn_spans(&raw).unwrap_err(), "macro expansion budget exceeded");
+        let plain = format!("{template}rep!(x);\nfn check_rels() {{}}\n");
+        assert!(fn_spans(&plain).is_ok());
+
+        // Cumulative-only: each invocation expands ~824 KB (under the
+        // per-substitution cap); nine of them fit the 8 MiB request
+        // total, eleven do not.
+        let uses = vec!["$s"; 8_000].join(", ");
+        let literal = format!("\"{}\"", "a".repeat(100));
+        let mut nine = format!("macro_rules! big {{ ($s:literal) => {{ const X: &[&str] = &[{uses}]; }}; }}\n");
+        for _ in 0..9 {
+            nine.push_str(&format!("big!({literal});\n"));
+        }
+        nine.push_str("fn check_rels() {}\n");
+        assert!(fn_spans(&nine).is_ok());
+        let mut eleven_src = format!("macro_rules! big {{ ($s:literal) => {{ const X: &[&str] = &[{uses}]; }}; }}\n");
+        for _ in 0..11 {
+            eleven_src.push_str(&format!("big!({literal});\n"));
+        }
+        eleven_src.push_str("fn check_rels() {}\n");
+        assert_eq!(fn_spans(&eleven_src).unwrap_err(), "macro expansion budget exceeded");
+    }
+
+    #[test]
+    fn failed_dummy_probes_debit_their_spent_bytes() {
+        // CONFIRM-FIX6 Major: each unused template below emits a ~960 KB
+        // prefix before its dummy instantiation fails on the unsupported
+        // `$crate` token. The spent bytes are debited even though the
+        // probe failed and the definition is discarded: eight probes fit
+        // the cumulative budget, nine exhaust it.
+        let build = |n: usize| {
+            let mut source = String::new();
+            for i in 0..n {
+                source.push_str(&format!("macro_rules! d{i} {{ ($x:ident) => {{const _: &str=stringify!({}$crate);}};}}\n", "$x ".repeat(60_000)));
+            }
+            source.push_str("fn check_rels() {}\n");
+            source
+        };
+        assert!(fn_spans(&build(8)).is_ok());
+        assert_eq!(fn_spans(&build(9)).unwrap_err(), "macro expansion budget exceeded");
     }
 
     #[test]
