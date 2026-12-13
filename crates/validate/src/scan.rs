@@ -668,9 +668,10 @@ impl AltSuppress {
         AltSuppress { depth: 0, frames: Vec::new() }
     }
 
-    /// Handle an open tag. Returns `true` while inside a subtree that must be skipped; an
-    /// `mc:AlternateContent` open tag itself is skipped.
-    fn open(&mut self, id: &ElemId, empty: bool) -> bool {
+    /// Handle an open tag using a caller-supplied `AlternateContent` classification. Returns
+    /// `true` while inside a subtree that must be skipped; an `AlternateContent` open tag itself
+    /// is skipped.
+    fn open(&mut self, is_alt: bool, empty: bool) -> bool {
         observation_contract! {
             rules: "-";
             collections: "field.frames*2";
@@ -680,7 +681,6 @@ impl AltSuppress {
             package_loss: "independent";
         }
 
-        let is_alt = is_alternate_content(id);
         if is_alt {
             if !empty {
                 self.depth += 1;
@@ -713,10 +713,9 @@ impl AltSuppress {
     }
 }
 
-/// Check whether an element identifier corresponds to `mc:AlternateContent` (or an
-/// `AlternateContent` whose namespace is unresolved, matching `scan_part`'s `enter_alt`).
+/// Check whether an element identifier corresponds to resolved `mc:AlternateContent`.
 fn is_alternate_content(id: &ElemId) -> bool {
-    id.local == "AlternateContent" && (id.ns == Some(NS_MC.as_bytes()) || id.unknown.is_some())
+    id.ns == Some(NS_MC.as_bytes()) && id.local == "AlternateContent"
 }
 
 /// The last observed direct block child of a table cell.
@@ -5397,11 +5396,25 @@ fn aux_open<'a>(
     e: &'a BytesStart<'_>,
     empty: bool,
 ) -> Option<AuxOpen<'a>> {
+    aux_open_with(guard, alt, false, res, e, empty)
+}
+
+/// Shared implementation for [`aux_open`]; only the comment parsers pass `suppress_unresolved_alt = true`
+/// so bystander parsers keep suppressing resolved `NS_MC` wrappers only.
+fn aux_open_with<'a>(
+    guard: &mut ParseGuard,
+    alt: &mut AltSuppress,
+    suppress_unresolved_alt: bool,
+    res: &'a NamespaceResolver,
+    e: &'a BytesStart<'_>,
+    empty: bool,
+) -> Option<AuxOpen<'a>> {
     if !empty && !guard.enter() {
         return Some(AuxOpen::Stop);
     }
     let id = resolve_elem(res, e.name());
-    if alt.open(&id, empty) {
+    let is_alt = is_alternate_content(&id) || (suppress_unresolved_alt && id.local == "AlternateContent" && id.unknown.is_some());
+    if alt.open(is_alt, empty) {
         return Some(AuxOpen::Skip(id));
     }
     let watched_local = guard.watch.iter().any(|&(_, local)| local == id.local);
@@ -6185,7 +6198,7 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
         match reader.read_event_into(&mut buf) {
             Err(_) => return None,
             Ok(Event::Eof) => break,
-            Ok(Event::Start(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, false) {
+            Ok(Event::Start(e)) => match aux_open_with(guard, &mut alt, true, reader.resolver(), &e, false) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Skip(id)) => {
@@ -6197,7 +6210,7 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
                     push_comment_ex(&mut out, &id, &attrs, reader.resolver(), cap);
                 }
             },
-            Ok(Event::Empty(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, true) {
+            Ok(Event::Empty(e)) => match aux_open_with(guard, &mut alt, true, reader.resolver(), &e, true) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Skip(id)) => {
@@ -6286,7 +6299,7 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
         match reader.read_event_into(&mut buf) {
             Err(_) => return None,
             Ok(Event::Eof) => break,
-            Ok(Event::Start(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, false) {
+            Ok(Event::Start(e)) => match aux_open_with(guard, &mut alt, true, reader.resolver(), &e, false) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Skip(id)) => {
@@ -6298,7 +6311,7 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
                     push_comment_id(&mut out, &mut capped, &mut guard.unresolved, &id, &attrs, reader.resolver(), cap);
                 }
             },
-            Ok(Event::Empty(e)) => match aux_open(guard, &mut alt, reader.resolver(), &e, true) {
+            Ok(Event::Empty(e)) => match aux_open_with(guard, &mut alt, true, reader.resolver(), &e, true) {
                 None => return None,
                 Some(AuxOpen::Stop) => break,
                 Some(AuxOpen::Skip(id)) => {

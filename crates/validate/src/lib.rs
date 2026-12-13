@@ -12671,4 +12671,218 @@ mod entity_spelling_8183_tests {
         assert!(cids_sib_links[0].message.contains("00000005"), "{cids_sib_rep:?}");
         assert_eq!(cids_sib_rep.verdict, Verdict::Incomplete, "{cids_sib_rep:?}");
     }
+
+    #[test]
+    fn r5_p1_bystander_dup_checks_do_not_suppress_entity_spelled_vendor_wrapper() {
+        // 1. docProps/custom.xml: P1 exact repro — duplicate property inside <v:AlternateContent>
+        // must remain PROP-DUP-NAME Fail for both literal and entity-spelled vendor URIs.
+        let custom_props_pkg = |v_uri: &str| {
+            let custom_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE cp:Properties [<!ENTITY a "urn:vendor"><!ENTITY n "&a;"><!ELEMENT cp:Properties ANY>]><cp:Properties xmlns:w="{NS_W}" xmlns:cp="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:v="{v_uri}"><cp:property name="Example" pid="2"/><v:AlternateContent><cp:property name="Example" pid="3"/></v:AlternateContent></cp:Properties>"#
+            );
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/docProps/custom.xml" ContentType="{}"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                        package::CUSTOM_PROPERTIES_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="{NS_R}/custom-properties" Target="docProps/custom.xml"/></Relationships>"#
+                    ),
+                ),
+                ("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#)),
+                ("docProps/custom.xml", custom_xml),
+            ])
+        };
+        for (label, v_uri) in [("literal", "urn:vendor"), ("single-entity", "&a;"), ("nested-entity", "&n;")] {
+            let bytes = custom_props_pkg(v_uri);
+            let doc_rep = doc_check(&bytes);
+            assert_eq!(doc_rep.verdict, Verdict::Fail, "custom props doc_check ({label}) must Fail: {doc_rep:?}");
+            assert!(
+                doc_rep.findings.iter().any(|f| f.rule == "PROP-DUP-NAME"),
+                "custom props doc_check ({label}) must report PROP-DUP-NAME: {doc_rep:?}"
+            );
+            let full_rep = validate_bytes(&bytes);
+            assert_eq!(full_rep.verdict, Verdict::Fail, "custom props validate_bytes ({label}) must Fail: {full_rep:?}");
+            assert!(
+                full_rep.findings.iter().any(|f| f.rule == "PROP-DUP-NAME"),
+                "custom props validate_bytes ({label}) must report PROP-DUP-NAME: {full_rep:?}"
+            );
+        }
+
+        // 2. word/fontTable.xml analog: duplicate font inside <v:AlternateContent> keeps FONT-DUP-NAME.
+        let font_pkg = |v_uri: &str| {
+            let fonts_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE w:fonts [<!ENTITY a "urn:vendor"><!ENTITY n "&a;"><!ELEMENT w:fonts ANY>]><w:fonts xmlns:w="{NS_W}" xmlns:v="{v_uri}"><w:font w:name="Arial"/><v:AlternateContent><w:font w:name="Arial"/></v:AlternateContent></w:fonts>"#
+            );
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/fontTable.xml" ContentType="{}"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                        package::FONT_TABLE_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                ("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#)),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rF" Type="{NS_R}/fontTable" Target="fontTable.xml"/></Relationships>"#
+                    ),
+                ),
+                ("word/fontTable.xml", fonts_xml),
+            ])
+        };
+        for (label, v_uri) in [("literal", "urn:vendor"), ("single-entity", "&a;")] {
+            let rep = doc_check(&font_pkg(v_uri));
+            assert!(rep.findings.iter().any(|f| f.rule == "FONT-DUP-NAME"), "fontTable ({label}) must report FONT-DUP-NAME: {rep:?}");
+        }
+    }
+
+    #[test]
+    fn r5_p2_bystander_definition_sets_do_not_suppress_entity_spelled_vendor_wrapper() {
+        let wml = "application/vnd.openxmlformats-officedocument.wordprocessingml.";
+
+        // 1. styles.xml: <w:style w:styleId="MyStyle"/> inside <v:AlternateContent> -> no false REF-STYLE.
+        let styles_pkg = |v_uri: &str| {
+            let styles = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE w:styles [<!ENTITY a "urn:vendor"><!ENTITY n "&a;"><!ELEMENT w:styles ANY>]><w:styles xmlns:w="{NS_W}" xmlns:v="{v_uri}"><v:AlternateContent><w:style w:type="paragraph" w:styleId="MyStyle"/></v:AlternateContent></w:styles>"#
+            );
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/styles.xml" ContentType="{wml}styles+xml"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:pPr><w:pStyle w:val="MyStyle"/></w:pPr></w:p></w:body></w:document>"#
+                    ),
+                ),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rS" Type="{NS_R}/styles" Target="styles.xml"/></Relationships>"#
+                    ),
+                ),
+                ("word/styles.xml", styles),
+            ])
+        };
+        for (label, v_uri) in [("literal", "urn:vendor"), ("single-entity", "&a;")] {
+            let rep = doc_check(&styles_pkg(v_uri));
+            assert!(!rep.findings.iter().any(|f| f.rule == "REF-STYLE"), "styles ({label}) must not manufacture REF-STYLE: {rep:?}");
+            assert_eq!(rep.verdict, Verdict::Pass, "styles ({label}): {rep:?}");
+        }
+
+        // 2. numbering.xml: <w:abstractNum w:abstractNumId="2"/> inside <v:AlternateContent> -> no false NUM-DANGLING.
+        let num_pkg = |v_uri: &str| {
+            let numbering = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE w:numbering [<!ENTITY a "urn:vendor"><!ENTITY n "&a;"><!ELEMENT w:numbering ANY>]><w:numbering xmlns:w="{NS_W}" xmlns:v="{v_uri}"><v:AlternateContent><w:abstractNum w:abstractNumId="2"/></v:AlternateContent><w:num w:numId="1"><w:abstractNumId w:val="2"/></w:num></w:numbering>"#
+            );
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/numbering.xml" ContentType="{wml}numbering+xml"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:p></w:body></w:document>"#
+                    ),
+                ),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rN" Type="{NS_R}/numbering" Target="numbering.xml"/></Relationships>"#
+                    ),
+                ),
+                ("word/numbering.xml", numbering),
+            ])
+        };
+        for (label, v_uri) in [("literal", "urn:vendor"), ("single-entity", "&a;")] {
+            let rep = doc_check(&num_pkg(v_uri));
+            assert!(!rep.findings.iter().any(|f| f.rule == "NUM-DANGLING"), "numbering ({label}) must not manufacture NUM-DANGLING: {rep:?}");
+            assert_eq!(rep.verdict, Verdict::Pass, "numbering ({label}): {rep:?}");
+        }
+
+        // 3. settings.xml: <w:attachedSchema w:val="urn:example"/> inside <v:AlternateContent> -> no false unattached note.
+        let schema_pkg = |v_uri: &str| {
+            let settings = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE w:settings [<!ENTITY a "urn:vendor"><!ENTITY n "&a;"><!ELEMENT w:settings ANY>]><w:settings xmlns:w="{NS_W}" xmlns:v="{v_uri}"><v:AlternateContent><w:attachedSchema w:val="urn:example"/></v:AlternateContent></w:settings>"#
+            );
+            let item_props = format!(
+                r#"<?xml version="1.0"?><ds:datastoreItem xmlns:ds="{NS_DS}" ds:itemID="{{00000000-0000-0000-0000-000000000001}}"><ds:schemaRefs><ds:schemaRef ds:uri="urn:example"/></ds:schemaRefs></ds:datastoreItem>"#
+            );
+            zip_parts(&[
+                (
+                    "[Content_Types].xml",
+                    format!(
+                        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/settings.xml" ContentType="{wml}settings+xml"/><Override PartName="/customXml/itemProps1.xml" ContentType="{}"/></Types>"#,
+                        package::MAIN_CONTENT_TYPE,
+                        package::CUSTOM_XML_PROPS_CONTENT_TYPE,
+                    ),
+                ),
+                (
+                    "_rels/.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                    ),
+                ),
+                ("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#)),
+                (
+                    "word/_rels/document.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rSet" Type="{NS_R}/settings" Target="settings.xml"/><Relationship Id="rCx" Type="{NS_R}/customXml" Target="../customXml/item1.xml"/></Relationships>"#
+                    ),
+                ),
+                ("word/settings.xml", settings),
+                ("customXml/item1.xml", r#"<?xml version="1.0"?><root/>"#.to_string()),
+                (
+                    "customXml/_rels/item1.xml.rels",
+                    format!(
+                        r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rP" Type="{NS_R}/customXmlProps" Target="itemProps1.xml"/></Relationships>"#
+                    ),
+                ),
+                ("customXml/itemProps1.xml", item_props),
+            ])
+        };
+        for (label, v_uri) in [("literal", "urn:vendor"), ("single-entity", "&a;")] {
+            let rep = doc_check(&schema_pkg(v_uri));
+            assert!(
+                !rep.coverage_notes.iter().any(|n| n.contains("is not attached in settings.xml")),
+                "settings ({label}) must not emit false unattached-schema note: {rep:?}"
+            );
+            assert_eq!(rep.verdict, Verdict::Pass, "settings ({label}): {rep:?}");
+        }
+    }
 }
