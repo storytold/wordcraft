@@ -545,10 +545,10 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
 
 fn main_selection_loss(package_rels_collapsed: bool, package_rels_collided: bool, main_ambiguous: bool) -> Option<&'static str> {
     match (package_rels_collapsed, package_rels_collided, main_ambiguous) {
-        (true, _, _) => Some("the package main is unproven because _rels/.rels is duplicated; the other record was not examined"),
-        (false, true, _) => Some(
+        (_, true, _) => Some(
             "the package main is unproven because _rels/.rels has case-colliding records; competing records cannot establish a unique package root",
         ),
+        (true, false, _) => Some("the package main is unproven because _rels/.rels is duplicated; the other record was not examined"),
         (false, false, true) => Some(
             "ambiguous officeDocument selection for the package: distinct official targets compete; owner-dependent document checks were skipped",
         ),
