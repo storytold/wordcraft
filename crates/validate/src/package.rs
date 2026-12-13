@@ -3108,8 +3108,7 @@ fn parse_opc_children(
                        valid_root: bool,
                        saw_depth1_relationship: bool,
                        only_external_defaults: bool| {
-        !structural_loss
-            && !(doctype_loss && (dtd_edge_risk || roots != 1 || !valid_root || (saw_depth1_relationship && !only_external_defaults)))
+        !structural_loss && !(doctype_loss && (dtd_edge_risk || roots != 1 || !valid_root || (saw_depth1_relationship && !only_external_defaults)))
     };
     loop {
         if !guard.tick() {

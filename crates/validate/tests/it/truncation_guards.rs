@@ -3938,9 +3938,7 @@ fn cr8303_cr4_ct_conflict_applies_consumption_exemption_per_type_in_both_orders(
     let ink_bytes = br#"<ink xmlns="http://www.w3.org/2003/InkML"/>"#.to_vec();
 
     // Case 1: {application/xml, exempt_ct} in both orders -> NO CT-MISMATCH, YES CT-DUP-OVERRIDE.
-    for (label, doc, exempt_ct) in
-        [("native-inkml", &native_doc, "application/inkml+xml"), ("skipped-text-xml", &skipped_doc, "text/xml")]
-    {
+    for (label, doc, exempt_ct) in [("native-inkml", &native_doc, "application/inkml+xml"), ("skipped-text-xml", &skipped_doc, "text/xml")] {
         for reversed in [false, true] {
             let overrides: &[(&str, &str)] = if reversed {
                 &[("/word/ink1.xml", exempt_ct), ("/word/ink1.xml", "application/xml")]
@@ -3968,9 +3966,7 @@ fn cr8303_cr4_ct_conflict_applies_consumption_exemption_per_type_in_both_orders(
     }
 
     // Case 2: {exempt_ct, image/png} and {application/xml, exempt_ct, image/png} -> YES CT-MISMATCH for image/png, YES CT-DUP-OVERRIDE.
-    for (label, doc, exempt_ct) in
-        [("native-inkml", &native_doc, "application/inkml+xml"), ("skipped-text-xml", &skipped_doc, "text/xml")]
-    {
+    for (label, doc, exempt_ct) in [("native-inkml", &native_doc, "application/inkml+xml"), ("skipped-text-xml", &skipped_doc, "text/xml")] {
         let orderings: Vec<Vec<(&str, &str)>> = vec![
             vec![("/word/ink1.xml", exempt_ct), ("/word/ink1.xml", "image/png")],
             vec![("/word/ink1.xml", "image/png"), ("/word/ink1.xml", exempt_ct)],

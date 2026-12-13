@@ -901,10 +901,7 @@ fn cr8303_cr8_missing_main_rels_under_padding_truncation_is_not_discovery_incomp
     }
     .build();
     let pkg_suffix = package::load(&suffix_main_rels_raw, &mut Acc::with_limits(limits)).unwrap();
-    assert!(
-        package::settings_discovery_incomplete(&pkg_suffix),
-        "main sidecar in entry suffix must mark settings discovery incomplete"
-    );
+    assert!(package::settings_discovery_incomplete(&pkg_suffix), "main sidecar in entry suffix must mark settings discovery incomplete");
 
     // 3. Control: loaded main sidecar is incomplete -> discovery incomplete.
     let incomplete_main_rels_raw = Doc {
@@ -914,10 +911,7 @@ fn cr8303_cr8_missing_main_rels_under_padding_truncation_is_not_discovery_incomp
             ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
             ("word/settings.xml".to_string(), settings),
             ("pad/p1.bin".to_string(), vec![0u8; 4]),
-            (
-                "word/_rels/document.xml.rels".to_string(),
-                common::rels_xml(r#"<u:Relationship Id="r1" Type="urn:x" Target="x.xml"/>"#),
-            ),
+            ("word/_rels/document.xml.rels".to_string(), common::rels_xml(r#"<u:Relationship Id="r1" Type="urn:x" Target="x.xml"/>"#)),
             ("pad/trailing.bin".to_string(), vec![0u8; 4]),
         ],
     }
@@ -964,11 +958,7 @@ fn cr8303_cr9_dtd_defaulted_external_settings_rel_excluded_from_discovery_loss()
         }
         .build();
         let pkg = package::load(&raw, &mut Acc::with_limits(Limits { entries: 6, ..Limits::default() })).unwrap();
-        assert_eq!(
-            package::settings_discovery_incomplete(&pkg),
-            expect_incomplete,
-            "body_loss {label}: unexpected settings_discovery_incomplete"
-        );
+        assert_eq!(package::settings_discovery_incomplete(&pkg), expect_incomplete, "body_loss {label}: unexpected settings_discovery_incomplete");
     }
 
     // Part B: unexamined-duplicate predicate (line ~798).
@@ -995,11 +985,7 @@ fn cr8303_cr9_dtd_defaulted_external_settings_rel_excluded_from_discovery_loss()
         let raw = common::replace_all(&w.finish().unwrap().into_inner(), b"word/missing_settings.xmk", b"word/missing_settings.xml");
         let pkg = package::load(&raw, &mut Acc::with_limits(Limits { entries: 7, ..Limits::default() })).unwrap();
         assert!(pkg.unexamined_reader_dups && !pkg.entries_truncated, "{label}: expected dup_loss setup");
-        assert_eq!(
-            package::settings_discovery_incomplete(&pkg),
-            expect_incomplete,
-            "dup_loss {label}: unexpected settings_discovery_incomplete"
-        );
+        assert_eq!(package::settings_discovery_incomplete(&pkg), expect_incomplete, "dup_loss {label}: unexpected settings_discovery_incomplete");
     }
 }
 
@@ -1012,10 +998,8 @@ fn cr8303_cr10_settings_discovery_uses_name_index_without_linear_scans() {
     const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     let mut overrides: Vec<(String, &str)> = Vec::new();
     let mut rel_children = String::new();
-    let mut entries = vec![
-        ("_rels/.rels".to_string(), common::package_rels_xml()),
-        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
-    ];
+    let mut entries =
+        vec![("_rels/.rels".to_string(), common::package_rels_xml()), ("word/document.xml".to_string(), common::document_xml("<w:p/>"))];
     for i in 0..25 {
         let name = format!("word/settings{i}.xml");
         overrides.push((format!("/{name}"), common::CT_SETTINGS));
@@ -1032,11 +1016,7 @@ fn cr8303_cr10_settings_discovery_uses_name_index_without_linear_scans() {
     let pkg_loaded = package::load(&raw_loaded, &mut Acc::with_limits(Limits { entries: loaded_count, ..Limits::default() })).unwrap();
     ENTRY_BY_NAME_CALLS.with(|c| c.set(0));
     assert!(!package::settings_discovery_incomplete(&pkg_loaded), "all settings targets loaded -> discovery complete");
-    assert_eq!(
-        ENTRY_BY_NAME_CALLS.with(std::cell::Cell::get),
-        0,
-        "settings_discovery_incomplete must not invoke entry_by_name linear scans"
-    );
+    assert_eq!(ENTRY_BY_NAME_CALLS.with(std::cell::Cell::get), 0, "settings_discovery_incomplete must not invoke entry_by_name linear scans");
 
     // Unexamined distinction: truncate one settings part into the suffix -> discovery incomplete, still 0 linear scans.
     let pkg_unexamined = package::load(&raw_loaded, &mut Acc::with_limits(Limits { entries: loaded_count - 2, ..Limits::default() })).unwrap();
@@ -1057,10 +1037,9 @@ fn cr8303_cr10_settings_discovery_uses_name_index_without_linear_scans() {
 fn cr8303_cr6_doctype_on_proven_main_keeps_error_under_padding_truncation() {
     const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
-    let main_with_doctype = format!(
-        r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY greeting "hello">]><w:document {NS}><w:body><w:p/></w:body></w:document>"#
-    )
-    .into_bytes();
+    let main_with_doctype =
+        format!(r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY greeting "hello">]><w:document {NS}><w:body><w:p/></w:body></w:document>"#)
+            .into_bytes();
 
     // 1. Complete, unambiguous _rels/.rels + unrelated padding past entry cap -> observed_main proven -> Error.
     let truncated_raw = Doc {
@@ -1234,10 +1213,7 @@ fn cr8303_cr11_event_budget_stop_preserves_dtd_defaulted_external_mode() {
         .build();
         let report = validate_bytes(&raw);
         let dangling: Vec<_> = report.findings.iter().filter(|f| f.rule == "REL-DANGLING").collect();
-        assert!(
-            !dangling.iter().any(|f| f.message.contains("rExt")),
-            "{label}: unresolved-mode rel rExt must not emit REL-DANGLING: {dangling:?}"
-        );
+        assert!(!dangling.iter().any(|f| f.message.contains("rExt")), "{label}: unresolved-mode rel rExt must not emit REL-DANGLING: {dangling:?}");
         assert!(
             dangling.iter().any(|f| f.message.contains("rInt")),
             "{label}: explicit Internal rel rInt must still emit REL-DANGLING: {dangling:?}"
