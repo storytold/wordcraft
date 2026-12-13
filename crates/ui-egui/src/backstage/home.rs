@@ -80,7 +80,7 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
     let store = thumbs::store(&ctx);
     let region = app.session.region();
     let (wide, high) = thumbs::page_aspect(&region);
-    let source = TemplateThumbs { region };
+    let source = TemplateThumbs::of(app, &ctx);
     let (mut view, mut sort) = (RecentView::List, RecentSort::Opened);
     let out = StartScreen::new(Bind::bound(&mut view), Bind::bound(&mut sort), &recent)
         .layout(StartLayout::Greeting)

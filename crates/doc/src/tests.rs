@@ -599,6 +599,38 @@ fn adopting_relinks_lists_in_deeply_nested_tables() {
 }
 
 #[test]
+fn adopting_a_table_keeps_the_author_of_a_merge_in_earlier_cell_formatting() {
+    use crate::props::{CellMergeChange, CellProps, MergeMark, PropChange};
+
+    let revision = |author| Revision::new(RevisionKind::Format, author, "");
+    let mut target = Document::new();
+    target.revisions.push(revision("Destination editor"));
+    let mut source = Document::new();
+    source.revisions = vec![revision("Merge editor"), revision("First formatter"), revision("Last formatter")];
+
+    let merge = CellMergeChange { rev: 0, v_merge: Some(MergeMark::Restart), v_merge_orig: None };
+    let earliest = CellProps { merge_change: Some(merge), ..Default::default() };
+    let previous = CellProps {
+        fmt_change: PropChange::boxed(1, earliest),
+        merge_change: Some(CellMergeChange { rev: 3, ..merge }), // Missing from the source revision table.
+        ..Default::default()
+    };
+    let mut table = Table::new(1, 1, 100.0);
+    table.rows[0].cells[0].props.fmt_change = PropChange::boxed(2, previous);
+    source.body = vec![Arc::new(Block::Table(table))];
+
+    let pasted = target.adopt(source);
+    let Some(Block::Table(table)) = pasted.blocks.first() else { panic!("expected the pasted table") };
+    let current = table.rows[0].cells[0].props.fmt_change.as_ref().unwrap();
+    let previous = current.old.fmt_change.as_ref().unwrap();
+    let pasted_merge = previous.old.merge_change.unwrap();
+    assert_eq!(target.revisions[pasted_merge.rev as usize].author, "Merge editor");
+    assert_eq!(pasted_merge.v_merge, merge.v_merge);
+    assert_eq!(target.revisions[previous.rev as usize].author, "First formatter");
+    assert!(current.old.merge_change.is_none(), "a missing source revision must not bind to a different change");
+}
+
+#[test]
 fn text_boxes_shown_from_deeply_nested_tables_are_kept() {
     // #1339: the paragraph walk stopped 16 tables down, so a box shown only from deeper was taken
     // for unshown and the next edit pruned its story.
