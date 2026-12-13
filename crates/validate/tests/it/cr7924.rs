@@ -868,6 +868,31 @@ fn a_content_type_declaration_without_its_key_does_not_certify_a_second_archive(
     assert_eq!(alone_default.verdict, plain.verdict, "{alone_default:?}");
 }
 
+#[test]
+fn a_content_type_declaration_without_content_type_does_not_certify_a_second_archive() {
+    let valid = valid_content_types();
+    let ordinary = Doc::minimal().build();
+    let control = validate_bytes(&[ordinary.as_slice(), ordinary.as_slice()].concat());
+    assert!(concatenated(&control), "{control:?}");
+    assert_eq!(control.verdict, Verdict::Fail, "{control:?}");
+
+    let default_without_ct = valid.replace("</Types>", r#"<Default Extension="bin"/></Types>"#);
+    let override_without_ct = valid.replace("</Types>", r#"<Override PartName="/word/unused.xml"/></Types>"#);
+    for (label, ct) in [("default without ContentType", default_without_ct), ("override without ContentType", override_without_ct)] {
+        assert_ne!(ct, valid, "{label}");
+        let bad = archive_with_content_types(&ct);
+        for (first, second) in [(&ordinary, &bad), (&bad, &ordinary)] {
+            let report = validate_bytes(&[first.as_slice(), second.as_slice()].concat());
+            assert!(!concatenated(&report), "{label}: {report:?}");
+            assert!(noted(&report), "{label}: {report:?}");
+            assert_eq!(report.verdict, Verdict::Incomplete, "{label}: {report:?}");
+        }
+        // Single-archive lenient reading is unchanged by the certification gate.
+        let alone = validate_bytes(&bad);
+        assert_eq!(alone.verdict, Verdict::Pass, "{label}: {alone:?}");
+    }
+}
+
 fn validate_as_docx(bytes: &[u8], tag: &str) -> Report {
     let path = std::env::temp_dir().join(format!("wordcraft-validate-cr7924-{}-{tag}.docx", std::process::id()));
     std::fs::write(&path, bytes).unwrap();

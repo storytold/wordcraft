@@ -3055,7 +3055,10 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     };
     ct.malformed_declaration |= malformed;
     let Some(key) = key else { return };
-    let Some(value) = attr_plain(e, b"ContentType") else { return };
+    let Some(value) = attr_plain(e, b"ContentType") else {
+        ct.malformed_declaration = true;
+        return;
+    };
     let key = key.trim_start_matches('/').to_ascii_lowercase();
     let (map, dups, malformed_keys) = if l == b"Override" {
         (&mut ct.overrides, &mut ct.dup_overrides, &mut ct.malformed_override_keys)
