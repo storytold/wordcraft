@@ -327,8 +327,8 @@ fn rels_part_established(pkg: &Package, rels_name: &str) -> bool {
         return false;
     };
     rels_name.eq_ignore_ascii_case(&rels_part_name(&owner))
-        && pkg.entries.iter().any(|entry| !entry.is_dir && entry.name.eq_ignore_ascii_case(&owner))
         && pkg.reachable.contains(&owner.to_ascii_lowercase())
+        && pkg.entries.iter().any(|entry| !entry.is_dir && entry.name.eq_ignore_ascii_case(&owner))
 }
 
 /// Whether a part is established for measured-adverse `XML-DOCTYPE` grading (#8244 Cases 1–2,
