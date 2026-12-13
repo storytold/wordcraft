@@ -2442,3 +2442,20 @@ fn a_cells_and_its_first_runs_formatting_changes_stay_apart() {
     let formats = list.as_array().unwrap().iter().filter(|c| c["kind"] == "format").count();
     assert_eq!(formats, 2, "{list}");
 }
+
+/// #10027: adding a comment keeps the Comments pane closed when balloons are shown, and opens it
+/// only as a fallback when balloons cannot display the new comment.
+#[test]
+fn new_comment_keeps_comments_pane_closed_when_balloons_show() {
+    let mut s = Session::new(Document::from_text("First word and target word."));
+    s.run("select.text", &json!({"text": "target"})).unwrap();
+    s.run("review.newComment", &json!({})).unwrap();
+    assert!(!s.view.comments_pane, "Print Layout shows balloons instead of opening the full Comments pane");
+
+    // When balloons cannot be shown (e.g. Inline revisions/comments), fall back to opening the pane.
+    let mut inline = Session::new(Document::from_text("First word and target word."));
+    inline.run("review.trackingOptions", &json!({"balloons": "inline"})).unwrap();
+    inline.run("select.text", &json!({"text": "target"})).unwrap();
+    inline.run("review.newComment", &json!({})).unwrap();
+    assert!(inline.view.comments_pane, "Inline mode opens the Comments pane so the comment has a box");
+}

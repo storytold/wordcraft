@@ -643,7 +643,7 @@ fn the_shadow_style_matches_the_blur_it_replaces() {
         let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(w, h, |x, y| {
             image::Rgba([(x * 7) as u8, (y * 5) as u8, 90, if (x + y) % 3 == 0 { 255 } else { 120 }])
         }));
-        let new = picture_style(img.clone(), "shadow").unwrap().to_rgba8();
+        let new = picture_style(img.clone(), "shadow", None).unwrap().to_rgba8();
         let old = blurred_shadow(&img);
         assert_eq!(new.dimensions(), old.dimensions());
         let worst = new.pixels().zip(old.pixels()).flat_map(|(a, b)| a.0.into_iter().zip(b.0).map(|(a, b)| a.abs_diff(b))).max();
@@ -693,6 +693,104 @@ fn picture_styles_and_borders_check_the_size_they_draw() {
     }
     assert_eq!(s.doc.media.len(), media, "nothing was drawn");
     assert_eq!(grown(u32::MAX, 1, 1), None);
+}
+
+/// #6444: a border or a frame style goes around a picture with a transparent background and does
+/// not fill it. The clear pixels stay clear.
+#[test]
+fn picture_borders_and_frames_keep_a_transparent_background() {
+    // A 20 x 10 cutout: an opaque red block in the middle of clear pixels.
+    let cutout = image::RgbaImage::from_fn(20, 10, |x, y| {
+        if (8..12).contains(&x) && (3..7).contains(&y) { image::Rgba([200, 30, 30, 255]) } else { image::Rgba([0, 0, 0, 0]) }
+    });
+    let mut data = Vec::new();
+    image::DynamicImage::ImageRgba8(cutout).write_to(&mut std::io::Cursor::new(&mut data), image::ImageFormat::Png).unwrap();
+    let drawn = |id: &str, v: Value| {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("insert.picture", &json!({"data": super::super::insert::base64_encode(&data)})).unwrap();
+        s.run(id, &v).unwrap();
+        let (_, o) = selected(&s).unwrap();
+        let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+        image::load_from_memory(&s.doc.media.get(&media).cloned().unwrap()).unwrap().to_rgba8()
+    };
+    // The border is black by default, which is what filled the background.
+    let out = drawn("picture.border", json!({"width": 4}));
+    assert_eq!(out.dimensions(), (28, 18));
+    assert_eq!(out.get_pixel(0, 0).0, [0, 0, 0, 255], "the border");
+    assert_eq!(out.get_pixel(4, 4).0[3], 0, "the clear corner inside the border");
+    assert_eq!(out.get_pixel(13, 8).0, [200, 30, 30, 255], "the picture");
+    for style in ["simpleFrame", "thickFrame"] {
+        let out = drawn("picture.style", json!({"style": style}));
+        let (w, h) = out.dimensions();
+        assert_eq!(out.get_pixel(0, 0).0[3], 255, "{style}: the frame");
+        // The cutout sits in the middle with the frame around it: its corner is still clear.
+        let (bx, by) = ((w - 20) / 2, (h - 10) / 2);
+        assert_eq!(out.get_pixel(bx, by).0[3], 0, "{style}: the clear corner inside the frame");
+        assert_eq!(out.get_pixel(bx + 9, by + 4).0, [200, 30, 30, 255], "{style}: the picture");
+    }
+}
+
+/// #6444: a border on a styled picture still fills what the style cut away or added around the
+/// picture, so no gap opens between the two. Only the picture's own clear pixels stay as they are.
+#[test]
+fn a_picture_border_fills_what_the_style_leaves_clear() {
+    // A 40 x 30 red picture, whole or with a clear hole in the middle.
+    let red = |holed: bool| {
+        let img = image::RgbaImage::from_fn(40, 30, |x, y| {
+            if holed && (16..24).contains(&x) && (11..19).contains(&y) { image::Rgba([0, 0, 0, 0]) } else { image::Rgba([200, 30, 30, 255]) }
+        });
+        let mut data = Vec::new();
+        image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut data), image::ImageFormat::Png).unwrap();
+        data
+    };
+    let drawn = |data: &[u8], style: &str, border: bool| {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("insert.picture", &json!({"data": super::super::insert::base64_encode(data)})).unwrap();
+        s.run("picture.style", &json!({"style": style})).unwrap();
+        if border {
+            s.run("picture.border", &json!({"color": "2060C0", "width": 4})).unwrap();
+        }
+        let (_, o) = selected(&s).unwrap();
+        let InlineObject::Image { media, .. } = o else { panic!("a picture") };
+        image::load_from_memory(&s.doc.media.get(&media).cloned().unwrap()).unwrap().to_rgba8()
+    };
+    for style in ["rounded", "softEdge", "shadow"] {
+        let out = drawn(&red(false), style, true);
+        // An opaque picture is drawn as it was when the border was blended under all of it, give
+        // or take rounding.
+        let alone = drawn(&red(false), style, false);
+        let mut blended = image::RgbaImage::from_pixel(alone.width() + 8, alone.height() + 8, image::Rgba([0x20, 0x60, 0xC0, 255]));
+        image::imageops::overlay(&mut blended, &alone, 4, 4);
+        assert_eq!(out.dimensions(), blended.dimensions());
+        let worst = out.pixels().zip(blended.pixels()).flat_map(|(a, b)| a.0.into_iter().zip(b.0).map(|(a, b)| a.abs_diff(b))).max();
+        assert!(worst.is_some_and(|d| d <= 2), "{style}: {worst:?} from the blended border");
+        let clear = out.enumerate_pixels().find(|(_, _, p)| p.0[3] != 255).map(|(x, y, p)| (x, y, p.0[3]));
+        assert_eq!(clear, None, "{style}: a pixel that isn't opaque, between the border and the picture");
+        assert_eq!(out.get_pixel(24, 19).0, [200, 30, 30, 255], "{style}: the picture");
+        // The hole is the picture's own: the border leaves it as the style alone draws it.
+        let (alone, bordered) = (drawn(&red(true), style, false), drawn(&red(true), style, true));
+        assert_eq!(bordered.dimensions(), out.dimensions());
+        assert_eq!(bordered.get_pixel(24, 19), alone.get_pixel(20, 15), "{style}: the hole in the picture");
+        assert!(alone.get_pixel(20, 15).0[3] < 255, "{style}: the hole is not filled");
+    }
+    // Rounded cuts the corner away whole, so the border's colour is all there is there.
+    assert_eq!(drawn(&red(false), "rounded", true).get_pixel(4, 4).0, [0x20, 0x60, 0xC0, 255]);
+    // A picture clear at its edges and corners stays clear there: the style has nothing to remove.
+    let cutout = {
+        let img = image::RgbaImage::from_fn(40, 30, |x, y| {
+            if (10..30).contains(&x) && (8..22).contains(&y) { image::Rgba([200, 30, 30, 255]) } else { image::Rgba([0, 0, 0, 0]) }
+        });
+        let mut data = Vec::new();
+        image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut data), image::ImageFormat::Png).unwrap();
+        data
+    };
+    for style in ["rounded", "softEdge"] {
+        let out = drawn(&cutout, style, true);
+        let (w, h) = out.dimensions();
+        for (x, y) in [(4, 4), (w - 5, 4), (4, h - 5), (w - 5, h - 5), (4 + 2, 4 + 15)] {
+            assert_eq!(out.get_pixel(x, y).0[3], 0, "{style}: the clear pixel at {x},{y}");
+        }
+    }
 }
 
 #[test]
@@ -2602,6 +2700,87 @@ fn size_command_uses_drawn_size_and_clears_share_even_at_own_size() {
     let resized = rect_of(&mut s, &pos);
     assert!((resized[2] - 100.0).abs() < 0.5, "{resized:?}");
     assert!((resized[3] - page_h / 2.0).abs() < 0.5, "{resized:?}");
+}
+
+/// #9932: a side a size call leaves keeps its share and its own length, not the length the share
+/// draws it at, so removing the share later gives back the size it had.
+#[test]
+fn size_command_keeps_the_own_length_of_a_side_that_keeps_its_share() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let half_page = Some(RelSize { from: SizeFrom::Page, pct: 50_000 });
+    for (params, kept) in [
+        (json!({"width": 200, "lockAspect": false}), (false, true)),
+        (json!({"height": 80, "lockAspect": false}), (true, false)),
+        (json!({"lockAspect": false}), (true, true)),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("document.setText", &json!({"text": "one"})).unwrap();
+        s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+        s.run("insert.shape", &json!({"kind": "rectangle", "width": 100, "height": 50})).unwrap();
+        s.run("arrange.bounds", &json!({"page": 0, "x": 100, "y": 150})).unwrap();
+        super::select::with_obj(&mut s, |o| {
+            if let Some(f) = o.float_mut() {
+                f.rel_w = half_page;
+                f.rel_h = half_page;
+            }
+        })
+        .unwrap();
+        s.touch();
+        s.run("shape.size", &params).unwrap();
+        let (_, o) = selected(&s).unwrap();
+        let (w, h, f) = o.frame().unwrap();
+        assert_eq!((f.rel_w.is_some(), f.rel_h.is_some()), kept, "{params}");
+        if kept.0 {
+            assert_eq!(w, 100.0, "{params}: the width keeps its own length");
+        }
+        if kept.1 {
+            assert_eq!(h, 50.0, "{params}: the height keeps its own length");
+        }
+    }
+}
+
+/// One header drawing can have two sizes. Resize must start from the copy on the selected page.
+#[test]
+fn size_command_uses_the_hinted_pages_header_frame() {
+    use wordcraft_doc::para::{RelSize, SizeFrom, Wrap};
+
+    let mut s = Session::new(wordcraft_doc::Document::from_text("First section\nSecond section"));
+    s.doc.last_section.page_w = 500.0;
+    s.doc.last_section.page_h = 650.0;
+    s.run("insert.editHeader", &json!({})).unwrap();
+    s.run("insert.shape", &json!({"kind": "rectangle", "width": 100.0, "height": 50.0})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 72.0, "y": 25.0})).unwrap();
+    with_obj(&mut s, |o| {
+        let f = o.float_mut().unwrap();
+        f.wrap = Wrap::InFrontOfText;
+        f.rel_w = Some(RelSize { from: SizeFrom::Page, pct: 25_000 });
+        f.rel_h = Some(RelSize { from: SizeFrom::Margin, pct: 12_500 });
+    })
+    .unwrap();
+    let (pos, shape) = selected(&s).unwrap();
+    let first = s.doc.last_section.clone();
+    s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(first));
+    s.doc.last_section.headers = Default::default();
+    s.doc.last_section.page_w = 600.0;
+    s.doc.last_section.page_h = 800.0;
+    s.touch();
+
+    let layout = s.layout();
+    let first = layout.object(&pos, 0).unwrap();
+    let second = layout.object(&pos, 1).unwrap();
+    assert_eq!((first.page, second.page), (0, 1));
+    assert!(second.rect.w > first.rect.w && second.rect.h > first.rect.h);
+    s.set_page_hint(second.page);
+    let frame = shape.frame().unwrap();
+    assert_eq!(drawn_frame_size(&mut s, &pos, frame), (second.rect.w, second.rect.h));
+    let unplaced = Pos::body(0, 0);
+    assert!(layout.object(&unplaced, 1).is_none());
+    assert_eq!(drawn_frame_size(&mut s, &unplaced, frame), (frame.0, frame.1));
+
+    s.run("shape.size", &json!({"scale": 50})).unwrap();
+    let size = obj_size(&selected(&s).unwrap().1);
+    assert!((size.0 - second.rect.w * 0.5).abs() < 0.01, "{size:?}");
+    assert!((size.1 - second.rect.h * 0.5).abs() < 0.01, "{size:?}");
 }
 
 /// #9830 review: in Web view a share is of the page as wide as the window, so ungrouping a

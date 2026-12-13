@@ -61,6 +61,10 @@ fn conversion_font_notes_follow_the_output_format_and_pages() {
     let stderr = convert(&input, &whole, &["--update-fields"]);
     assert!(std::fs::read(&whole).unwrap().starts_with(b"%PDF-"));
     let notes: Vec<_> = stderr.lines().filter(|line| line.contains(NOTE)).collect();
+    let strict_pdf = dir.join(".pdf");
+    let strict_stderr = convert(&input, &strict_pdf, &["--update-fields", "--strict"]);
+    assert!(std::fs::read(&strict_pdf).unwrap().starts_with(b"%PDF-"));
+    assert_eq!(strict_stderr.lines().filter(|line| line.contains(NOTE)).collect::<Vec<_>>(), notes);
     if let Some(prefix) = expected {
         assert_eq!(notes.len(), 1, "{stderr}");
         assert!(notes[0].starts_with(&prefix), "{stderr}");
