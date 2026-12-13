@@ -788,8 +788,8 @@ fn cr8303_cr3_content_consumption_deferred_and_cached_per_rels_body() {
     let evals_none = CONTENT_CONSUMPTION_EVALS.with(std::cell::Cell::get);
     assert_eq!(evals_none, 0, "empty/non-customXml/external-only rels bodies must do 0 consumption work, got {evals_none}");
 
-    // 2. Add one `.rels` body with 4 internal customXml relationships -> exactly 1 cached evaluation.
-    d.add_with_override("word/item.xml", "application/xml", "<root/>");
+    // 2. Add one `.rels` body with 4 internal customXml relationships reaching the pairing check -> exactly 1 cached evaluation.
+    d.add_with_override("word/item.xml", "text/xml", "<root/>");
     d.set_doc_rels(&format!(
         r#"<Relationship Id="r1" Type="{REL_NS}/customXml" Target="item.xml"/>
            <Relationship Id="r2" Type="{REL_NS}/customXml" Target="item.xml"/>
