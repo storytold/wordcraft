@@ -4,16 +4,15 @@
 use std::borrow::Cow;
 use std::path::PathBuf;
 
-use craft::behavior::{ColumnKey, ColumnWidth, IconId, Proposal, SelectionChange, keyed};
+use craft::behavior::{ColumnKey, ColumnWidth, Flow, IconId, Proposal, SelectionChange, keyed};
 use craft::theme::variant::Tone;
 use craft::theme::{Emphasis, Variant};
 use craft::ui::buttons::Button;
-use craft::ui::contract::overlay::Opener;
 use craft::ui::contract::{
     ActivateOn, Bind, BodyCx, CollectionEvent, ColumnSpec, CommandSet as _, Commands as _, Gap, Props as _, Remember as _, SelectMode, Show as _,
     ShowCollection as _, ShowContainer as _, Sizing, clicked,
 };
-use craft::ui::display::{Badge, Shade, Text};
+use craft::ui::display::{Badge, Elide, Shade, Text};
 use craft::ui::list::{ListRow, RowEvent, ThumbAspect, ThumbPoints, ThumbSize, TrailingFace, TrailingPart};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
@@ -182,6 +181,23 @@ const NAME: ColumnKey = ColumnKey::new("name");
 const MODIFIED: ColumnKey = ColumnKey::new("modified");
 const REMOVE: TrailingPart = TrailingPart::new(0);
 
+/// Table's built-in headers offer column actions. These two captions only describe the fixed layout.
+fn recent_headers(ui: &mut Ui, date_width: f32, modified: &Label) {
+    let env = Env::of(ui);
+    let height = env.tokens.typography.label.line_height;
+    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), height));
+    let (date, name) = Flow::new(rect, env.direction.is_rtl()).take_end(date_width);
+    for (text, cell) in [(label("Name"), name.rect()), (modified.clone(), date)] {
+        let inset = env.tokens.space.gap.inline.min(cell.width() * 0.5);
+        let caption = Text::new(text).role(super::TypeRole::Label).shade(Shade::Muted).elide(Elide::End);
+        let response = caption.show_at(ui, cell.shrink2(egui::vec2(inset, 0.0)));
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_role(egui::accesskit::Role::ColumnHeader);
+            node.clear_value();
+        });
+    }
+}
+
 fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<StartAction> {
     let (recent, source) = super::recent::files(ui, app);
     let env = Env::of(ui);
@@ -213,14 +229,15 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
     let modified = label("Last Modified");
     // The fitted thumbnail includes the row padding in this height. Reserve the same space while loading.
     let row_height = ThumbSize::Custom(ThumbPoints::new(env.tokens.size.thumb.lg.round() as u16));
-    let date_width = if super::recent::wide(ui) { 5.0 } else { 4.5 };
+    let date_width = env.tokens.size.control.md * if super::recent::wide(ui) { 5.0 } else { 4.5 };
+    recent_headers(ui, date_width, &modified);
     let columns = vec![
         ColumnSpec::new(NAME, label("Name"), ColumnWidth::fill(1.0)),
-        ColumnSpec::new(MODIFIED, modified.clone(), ColumnWidth::Controls(date_width)),
+        ColumnSpec::new(MODIFIED, modified.clone(), ColumnWidth::Fixed(date_width)),
     ];
     let files = keyed(&recent, |file: &RecentFile| file.path.clone()).with_text(|file| Cow::Borrowed(file.name.as_str()));
     let table = Table::<PathBuf>::new(label("Recent"), columns)
-        .plain_header_menu(true)
+        .header(false)
         .select(SelectMode::Single)
         .deletable(true)
         .activate(ActivateOn::Click)
@@ -264,9 +281,7 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
             _ => {}
         }
     }
-    // A secondary click on the header must not act on the previously selected document.
-    let on_header = Opener::context_release_at(&table.response).is_some_and(|at| table.shown.first().is_none_or(|row| at.y < row.rect.top()));
-    if lead.is_some() && !on_header {
+    if lead.is_some() {
         let _ = Menu::context(words.recent_menu.clone(), &table.response).show(ui, |ui, _| {
             let _ = MenuItem::command(StartRecentCommands::Open).show(ui);
             let _ = MenuItem::command(StartRecentCommands::Remove).show(ui);

@@ -1055,18 +1055,27 @@ fn home_sections_align_with_the_first_template_even_when_cards_wrap() {
 #[test]
 fn recent_columns_stay_above_long_file_names_in_both_file_pages() {
     use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT as _;
 
     let name = format!("{}notes.docx", "Quarterly planning ".repeat(12));
     for (page, width) in [("home", 1440.0), ("open", 600.0)] {
         let mut app = new_app();
         app.ui.recent = vec![format!("reports/{name}")];
         app.run("ui.backstage", json!({"value": true, "page": page})).unwrap();
-        let h = harness(app, egui::vec2(width, 960.0));
+        let mut h = harness(app, egui::vec2(width, 960.0));
         let first = h.get_by_role_and_label(Role::ColumnHeader, "Name").rect();
         let last = h.get_by_role_and_label(Role::ColumnHeader, "Last Modified").rect();
         let row = recent_row(&h, &name).expect("the full name stays accessible when clipped").rect();
         assert!(first.width() > 0.0 && last.width() > 0.0 && first.max.x <= last.min.x, "{page}: {first:?}, {last:?}");
         assert!(last.max.x <= width && last.max.y <= row.min.y, "{page}: {last:?}, {row:?}");
+        for title in ["Name", "Last Modified"] {
+            let header = h.get_by_role_and_label(Role::ColumnHeader, title);
+            assert!(!header.accesskit_node().data().supports_action(egui::accesskit::Action::Click));
+            assert!(!header.accesskit_node().data().supports_action(egui::accesskit::Action::Focus));
+            h.event(egui::Event::PointerMoved(header.rect().center()));
+            h.run_steps(2);
+            assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "{page}: {title}");
+        }
     }
 }
 
