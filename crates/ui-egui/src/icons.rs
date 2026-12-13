@@ -109,7 +109,7 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
     ("envelope", include_bytes!("../icons/envelope.svg")),
     ("equation", include_bytes!("../icons/equation.svg")),
     ("wordcraft.eraser", include_bytes!("../icons/eraser.svg")),
-    ("export", include_bytes!("../icons/export.svg")),
+    ("wordcraft.export", include_bytes!("../icons/export.svg")),
     ("wordcraft.file", include_bytes!("../icons/file.svg")),
     ("find", include_bytes!("../icons/find.svg")),
     ("finish", include_bytes!("../icons/finish.svg")),
@@ -289,7 +289,7 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
     ("smartArt", include_bytes!("../icons/smartArt.svg")),
     ("smartArtColors", include_bytes!("../icons/smartArtColors.svg")),
     ("smartArtLayouts", include_bytes!("../icons/smartArtLayouts.svg")),
-    ("sort", include_bytes!("../icons/sort.svg")),
+    ("wordcraft.sort", include_bytes!("../icons/sort.svg")),
     ("sources", include_bytes!("../icons/sources.svg")),
     ("spaceAfter", include_bytes!("../icons/spaceAfter.svg")),
     ("spaceBefore", include_bytes!("../icons/spaceBefore.svg")),
@@ -378,6 +378,7 @@ const OWN_OVER_CATALOG: &[(&str, &str)] = &[
     ("copy", "wordcraft.copy"),
     ("crop", "wordcraft.crop"),
     ("eraser", "wordcraft.eraser"),
+    ("export", "wordcraft.export"),
     ("file", "wordcraft.file"),
     ("folder", "wordcraft.folder"),
     ("info", "wordcraft.info"),
@@ -394,6 +395,7 @@ const OWN_OVER_CATALOG: &[(&str, &str)] = &[
     ("ruler", "wordcraft.ruler"),
     ("save", "wordcraft.save"),
     ("search", "wordcraft.search"),
+    ("sort", "wordcraft.sort"),
     ("split", "wordcraft.split"),
     ("undo", "wordcraft.undo"),
 ];
@@ -652,15 +654,18 @@ mod tests {
         assert_eq!(size.width(), 20.0, "icon viewBox width must be 20");
         assert_eq!(size.height(), 20.0, "icon viewBox height must be 20");
 
-        fn attr_str<'a>(tag: &'a str, name: &str) -> &'a str {
+        fn attr_value<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
             let elem = tag.split('>').next().unwrap_or(tag);
             let needle = format!("{name}=\"");
             let start = elem
                 .match_indices(&needle)
                 .find(|&(idx, _)| idx == 0 || elem.as_bytes()[idx - 1].is_ascii_whitespace())
-                .map(|(idx, _)| idx + needle.len())
-                .unwrap_or_else(|| panic!("missing {name} on {elem}"));
-            &elem[start..elem[start..].find('"').map_or(elem.len(), |i| start + i)]
+                .map(|(idx, _)| idx + needle.len())?;
+            let end = start + elem[start..].find('"')?;
+            Some(&elem[start..end])
+        }
+        fn attr_str<'a>(tag: &'a str, name: &str) -> &'a str {
+            attr_value(tag, name).unwrap_or_else(|| panic!("missing {name} on {tag}"))
         }
         let attr = |tag: &str, name: &str| -> f32 {
             let val = attr_str(tag, name);
@@ -676,14 +681,41 @@ mod tests {
         let width = attr(rect, "width");
         let height = attr(rect, "height");
         let rx = attr(rect, "rx");
+        let ry = attr_value(rect, "ry").map_or(rx, |ry| ry.parse::<f32>().expect("non-numeric capsule ry"));
         let cap_stroke = attr(rect, "stroke-width");
         let cradle = svg.split("<path").nth(1).expect("dictate.svg must contain a cradle <path>");
         let cradle_stroke = attr(cradle, "stroke-width");
         let half_strokes = (cap_stroke + cradle_stroke) / 2.0;
 
-        assert!(rx >= width / 2.0, "capsule corner radius ({rx}) must be at least half the width ({width})");
-        assert!(cap_y + height < 15.0, "capsule bottom ({}) must stay clear of the cradle bottom (15.0)", cap_y + height);
-        assert!(cap_x > 5.0 && cap_x + width < 15.0, "capsule x-span ({}..{}) must stay inside the cradle arms (5..15)", cap_x, cap_x + width);
+        // The cradle is one open polyline in the fixture: an absolute move followed by absolute lines.
+        let cradle_points: Vec<_> = attr_str(cradle, "d")
+            .trim()
+            .strip_prefix('M')
+            .expect("the cradle starts with an absolute move")
+            .split('L')
+            .map(|point| {
+                let (x, y) = point.trim().split_once(|ch: char| ch == ',' || ch.is_ascii_whitespace()).expect("a cradle vertex has two coordinates");
+                (
+                    x.parse::<f32>().expect("cradle x"),
+                    y.trim_start_matches(|ch: char| ch == ',' || ch.is_ascii_whitespace()).parse::<f32>().expect("cradle y"),
+                )
+            })
+            .collect();
+        let [first, .., last] = cradle_points.as_slice() else { panic!("the cradle needs two arms") };
+        let (left, right) = (first.0.min(last.0), first.0.max(last.0));
+        let bottom = cradle_points.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+
+        let radius = width / 2.0;
+        // SVG clamps the two corner radii independently to the rectangle's half-extents.
+        assert!(height >= width && rx >= radius, "the capsule needs vertical sides and full-width ends");
+        assert_eq!(ry.min(height / 2.0), radius, "capsule ends must be semicircular");
+        assert!(cap_y + height < bottom, "capsule bottom ({}) must stay clear of the cradle bottom ({bottom})", cap_y + height);
+        assert!(
+            cap_x > left && cap_x + width < right,
+            "capsule x-span ({}..{}) must stay inside the cradle arms ({left}..{right})",
+            cap_x,
+            cap_x + width
+        );
 
         fn dist_point_to_seg(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
             let (vx, vy) = (b.0 - a.0, b.1 - a.1);
@@ -692,15 +724,24 @@ mod tests {
             let (dx, dy) = (p.0 - (a.0 + t * vx), p.1 - (a.1 + t * vy));
             (dx * dx + dy * dy).sqrt()
         }
-        let cradle_segs = [((5.0_f32, 9.5_f32), (5.0, 11.0)), ((5.0, 11.0), (10.0, 15.0)), ((10.0, 15.0), (15.0, 11.0)), ((15.0, 11.0), (15.0, 9.5))];
-        let mut cap_points = vec![(cap_x, 9.5_f32), (cap_x + width, 9.5_f32), (cap_x + width / 2.0, cap_y + height)];
-        let (arc_cx, arc_cy, arc_r) = (cap_x + width / 2.0, cap_y + height - rx, rx);
-        for step in 0..=8 {
-            let angle = std::f32::consts::PI * (step as f32) / 8.0;
-            cap_points.push((arc_cx - arc_r * angle.cos(), arc_cy + arc_r * angle.sin()));
+        fn dist_seg_to_axis(p: (f32, f32), q: (f32, f32), top: (f32, f32), bottom: (f32, f32)) -> f32 {
+            // An interior crossing can be closer than all four endpoints. For collinear
+            // segments the endpoint distances below already catch any overlap.
+            if p.0 != q.0 && (p.0.min(q.0)..=p.0.max(q.0)).contains(&top.0) {
+                let y = p.1 + (q.1 - p.1) * ((top.0 - p.0) / (q.0 - p.0));
+                if (top.1..=bottom.1).contains(&y) {
+                    return 0.0;
+                }
+            }
+            [dist_point_to_seg(p, top, bottom), dist_point_to_seg(q, top, bottom), dist_point_to_seg(top, p, q), dist_point_to_seg(bottom, p, q)]
+                .into_iter()
+                .fold(f32::INFINITY, f32::min)
         }
-        let min_clearance =
-            cap_points.iter().flat_map(|&p| cradle_segs.iter().map(move |&(a, b)| dist_point_to_seg(p, a, b))).fold(f32::INFINITY, f32::min);
+
+        // The capsule is the center segment swept by a circle of this radius.
+        let top = (cap_x + radius, cap_y + radius);
+        let bottom = (top.0, cap_y + height - radius);
+        let min_clearance = cradle_points.windows(2).map(|s| dist_seg_to_axis(s[0], s[1], top, bottom) - radius).fold(f32::INFINITY, f32::min);
         assert!(min_clearance > half_strokes, "capsule outline clearance ({min_clearance:.2}) must exceed combined half-strokes ({half_strokes:.2})");
 
         register();

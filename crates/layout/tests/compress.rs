@@ -150,7 +150,7 @@ fn first_para(l: &DocLayout) -> Arc<ParaLayout> {
 fn doc(text: &str, mode: CharSpacing, width_em: Option<f32>) -> Document {
     let mut d = Document::from_text(text);
     d.settings.char_spacing = mode;
-    d.settings.compat_mode = 14;
+    d.settings.compat_mode = Some(14);
     let probe = first_para(&lay(&Document::from_text("x")));
     let full = probe.lines[0].right - probe.lines[0].left;
     if let Some(Block::Para(p)) = d.body.first_mut().map(Arc::make_mut) {
@@ -251,7 +251,7 @@ fn compatibility_mode_15_squeezes_justified_lines_only() {
     };
     let chars = |text: &str, align: Align, width: f32| {
         let mut d = doc(text, CharSpacing::CompressPunctuation, Some(width));
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         if let Some(Block::Para(p)) = d.body.first_mut().map(Arc::make_mut) {
             p.props.align = Some(align);
         }
@@ -333,7 +333,7 @@ fn compression_applies_on_a_character_grid() {
     let text = "“你好。”（再见）";
     let mut d = Document::from_text(text);
     d.settings.char_spacing = CharSpacing::CompressPunctuation;
-    d.settings.compat_mode = 14;
+    d.settings.compat_mode = Some(14);
     d.last_section.doc_grid = Some(DocGrid { kind: DocGridType::LinesAndChars, line_pitch: 15.6, char_space: 0 });
     let g = first_para(&lay(&d));
     let size = g.clusters.get(3).and_then(|c| g.styles.get(c.style as usize)).map_or(0.0, |s| s.size);

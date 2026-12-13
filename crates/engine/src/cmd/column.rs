@@ -246,7 +246,7 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
     }
     let text = rows.join("\n");
     let media = s.doc.media_of_blocks(&blocks);
-    let f = Fragment { blocks, parts, media };
+    let f = Fragment::new(blocks, parts, media);
     super::edit::copy_result(s, f, text)
 }
 

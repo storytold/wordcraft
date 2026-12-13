@@ -130,10 +130,11 @@ fn synthetic_session() -> Session {
     }
 
     let mut session = Session::new(doc);
-    session.run("review.trackChanges", &json!({"enabled": true})).expect("synthetic: track changes on");
+    session.run("review.trackChanges", &json!({"value": true})).expect("synthetic: track changes on");
     session.run("caret.set", &json!({"pos": {"story": "body", "path": [0], "off": 0}})).expect("synthetic: caret");
     session.run("text.insert", &json!({"text": "Tracked prefix "})).expect("synthetic: tracked insertion");
-    session.run("review.trackChanges", &json!({"enabled": false})).expect("synthetic: track changes off");
+    assert!(!session.doc.revisions.is_empty(), "synthetic: tracked insertion created no revision");
+    session.run("review.trackChanges", &json!({"value": false})).expect("synthetic: track changes off");
     session
 }
 
