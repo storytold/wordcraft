@@ -402,51 +402,25 @@ pub fn background_size(bytes: &[u8]) -> Option<(u32, u32)> {
     (w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_BACKGROUND_PIXELS).then_some((w, h))
 }
 
-/// Whether `bytes` start with a recognized image or vector signature that WordCraft does not draw.
+/// How many leading bytes [`is_svg`] reads.
+const SVG_SNIFF_BYTES: usize = 1024;
+
+/// Whether `bytes` are an SVG document: after an optional BOM and whitespace, the root `<svg`, or an
+/// XML declaration followed by `<svg`. Read as bytes, so a multi-byte character cut by the bounded
+/// read doesn't hide the root marker.
+fn is_svg(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(SVG_SNIFF_BYTES)];
+    let head = head.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(head).trim_ascii_start();
+    let lower = head.to_ascii_lowercase();
+    lower.starts_with(b"<svg") || (lower.starts_with(b"<?xml") && lower.windows(4).any(|w| w == b"<svg"))
+}
+
+/// Whether `bytes` are a picture format that WordCraft recognizes but does not draw: one the shared
+/// detector ([`detect`]) names (Netpbm, ICO, AVIF, JPEG 2000 and others), a Photoshop document
+/// (which [`inspect_raster`] reads), or SVG. A container that only shares a header with other
+/// things (gzip, OLE) is not enough.
 fn is_known_unsupported_format(bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
-        return false;
-    }
-    // GZIP-compressed metafiles (.emz / .wmz), OLE compound documents, ICO/CUR, JPEG 2000, JPEG XL,
-    // PSD, QOI, DDS, OpenEXR, Radiance HDR.
-    if bytes.starts_with(&[0x1f, 0x8b])
-        || bytes.starts_with(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
-        || (bytes.len() >= 6 && (bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) || bytes.starts_with(&[0x00, 0x00, 0x02, 0x00])))
-        || bytes.starts_with(&[0x00, 0x00, 0x00, 0x0c, 0x6a, 0x50, 0x20, 0x20])
-        || bytes.starts_with(&[0xff, 0x4f, 0xff, 0x51])
-        || bytes.starts_with(&[0xff, 0x0a])
-        || bytes.starts_with(&[0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20])
-        || bytes.starts_with(b"8BPS")
-        || bytes.starts_with(b"qoif")
-        || bytes.starts_with(b"DDS ")
-        || bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01])
-        || bytes.starts_with(b"#?RADIANCE")
-        || bytes.starts_with(b"#?RGBE")
-    {
-        return true;
-    }
-    // ISO BMFF containers (AVIF, HEIC, HEIF).
-    if bytes.len() >= 12
-        && &bytes[4..8] == b"ftyp"
-        && matches!(&bytes[8..12], b"avif" | b"avis" | b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1")
-    {
-        return true;
-    }
-    // Apple QuickDraw PICT (512-byte header followed by v2 or v1 opcode).
-    if bytes.len() >= 526 && (bytes[522..526] == [0x00, 0x11, 0x02, 0xff] || bytes[522..524] == [0x11, 0x01]) {
-        return true;
-    }
-    // SVG (with optional UTF-8 BOM and leading whitespace, or XML declaration).
-    let trimmed = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-    let head = &trimmed[..trimmed.len().min(1024)];
-    if let Ok(text) = std::str::from_utf8(head) {
-        let s = text.trim_start();
-        let lower = s.to_ascii_lowercase();
-        if lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg")) {
-            return true;
-        }
-    }
-    false
+    detect(bytes).is_some() || bytes.starts_with(b"8BPS") || is_svg(bytes)
 }
 
 /// Whether a raster picture decodes for drawing, by the rule the exporters use ([`probe`] within
@@ -551,6 +525,41 @@ mod tests {
         let codec_img = dynamic_to_codec(&dyn_img).unwrap();
         let codec_fmt = to_codec_format(format).unwrap();
         codec_encode(&codec_img, codec_fmt, &EncodeOptions::default()).unwrap()
+    }
+
+    /// A recognized picture format WordCraft doesn't draw is `UnsupportedFormat`; a part with no
+    /// picture signature, including a container that only shares a header with other things, is
+    /// `Corrupt` (#9471).
+    #[test]
+    fn drawing_check_uses_the_shared_detector_to_tell_unsupported_from_corrupt() {
+        let unsupported = |b: &[u8]| check_for_drawing(b, 100) == Err(DrawFailure::UnsupportedFormat);
+        let corrupt = |b: &[u8]| check_for_drawing(b, 100) == Err(DrawFailure::Corrupt);
+        // Netpbm (binary PPM, plain PGM, PFM), QOI, Photoshop and ICO are named by the detector.
+        assert!(unsupported(b"P6\n1 1\n255\n\x00\x00\x00"));
+        assert!(unsupported(b"P2 1 1 255 0"));
+        assert!(unsupported(b"PF\n1 1\n-1.0\n\x00\x00\x00\x00"));
+        assert!(unsupported(b"qoif\x00\x00\x00\x01\x00\x00\x00\x01\x03\x00"));
+        assert!(unsupported(b"8BPS\x00\x01"));
+        assert!(unsupported(&[0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0]));
+        // A gzip stream or an OLE compound file is not a picture just for its container header.
+        assert!(corrupt(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]));
+        assert!(corrupt(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0, 0, 0]));
+        // A "P" that isn't a Netpbm header stays corrupt.
+        assert!(corrupt(b"Pxyz"));
+        assert!(corrupt(b"P6"));
+    }
+
+    #[test]
+    fn svg_root_survives_a_window_that_splits_a_character() {
+        let unsupported = |b: &[u8]| check_for_drawing(b, 100) == Err(DrawFailure::UnsupportedFormat);
+        // A two-byte character straddling byte 1024 of a long SVG.
+        let mut split = b"<svg xmlns=\"http://www.w3.org/2000/svg\">".to_vec();
+        split.resize(1023, b' ');
+        split.extend_from_slice("é".as_bytes());
+        split.extend_from_slice(b"</svg>");
+        assert!(unsupported(&split));
+        // Other XML is not SVG.
+        assert_eq!(check_for_drawing(b"<?xml version=\"1.0\"?><html/>", 100), Err(DrawFailure::Corrupt));
     }
 
     #[test]
