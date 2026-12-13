@@ -186,6 +186,54 @@ fn encrypted_package_is_incomplete_not_corrupt() {
     assert!(report.coverage_notes.iter().any(|n| n.contains("password-protected") && n.contains("not examined")), "{:?}", report.coverage_notes);
 }
 
+/// An OLE compound file with an 8192-byte `/EncryptedPackage` stream ending in `tail`.
+fn compound_file_with_encrypted_package_tail(tail: &[u8]) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut payload = vec![0u8; 8192];
+    let start = payload.len() - tail.len();
+    payload[start..].copy_from_slice(tail);
+    let mut cf = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    cf.create_stream("/EncryptionInfo").unwrap().write_all(b"opaque").unwrap();
+    cf.create_stream("/EncryptedPackage").unwrap().write_all(&payload).unwrap();
+    cf.flush().unwrap();
+    cf.into_inner().into_inner()
+}
+
+/// A password-protected package whose ciphertext happens to end with ZIP-footer lookalikes must stay
+/// `Incomplete` with only the password note, without running the concatenated-boundary scan.
+#[test]
+fn encrypted_package_with_zip_footer_lookalikes_skips_concatenated_scan() {
+    fn eocd() -> Vec<u8> {
+        let mut e = Vec::new();
+        e.extend(0x0605_4b50u32.to_le_bytes());
+        e.extend(0u16.to_le_bytes());
+        e.extend(1u16.to_le_bytes());
+        e.extend(1u16.to_le_bytes());
+        e.extend(1u16.to_le_bytes());
+        e.extend(46u32.to_le_bytes());
+        e.extend(0u32.to_le_bytes());
+        e.extend(0u16.to_le_bytes());
+        e
+    }
+
+    let mut tail = Vec::new();
+    tail.extend(eocd());
+    tail.extend_from_slice(b"PK\x01\x02");
+    tail.extend_from_slice(&[0u8; 42]);
+    tail.extend(eocd());
+    assert_eq!(tail.len(), 90);
+
+    let bytes = compound_file_with_encrypted_package_tail(&tail);
+    assert!(bytes.ends_with(&tail), "compound file must end with the lookalike tail so the boundary scan would inspect it");
+
+    let report = validate_bytes(&bytes);
+    assert_eq!(report.verdict, Verdict::Incomplete);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("password-protected") && n.contains("not examined")), "{:?}", report.coverage_notes);
+    assert!(!report.coverage_notes.iter().any(|n| n.to_ascii_lowercase().contains("concatenated")), "{:?}", report.coverage_notes);
+    assert_eq!(report.checks_run, vec!["PKG-NOT-ZIP"]);
+}
+
 /// A compound file without `EncryptedPackage` (a legacy `.doc`, say) and a truncated header stay `PKG-NOT-ZIP`.
 #[test]
 fn compound_file_without_encrypted_package_is_not_zip() {

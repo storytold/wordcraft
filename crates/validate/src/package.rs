@@ -266,7 +266,7 @@ pub(crate) struct Package {
 
 fn open_archive<'a>(bytes: &'a [u8], inspect_boundary: bool, acc: &mut Acc) -> zip::result::ZipResult<zip::ZipArchive<Cursor<&'a [u8]>>> {
     let archive = zip::ZipArchive::new(Cursor::new(bytes));
-    if inspect_boundary {
+    if inspect_boundary && !(archive.is_err() && is_encrypted_package(bytes)) {
         check_concatenated_archives(bytes, archive.is_ok(), acc);
     }
     archive
