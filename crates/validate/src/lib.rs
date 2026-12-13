@@ -515,7 +515,8 @@ fn classify_doctype_entry(
         return Some(DoctypeRole::PackageRels);
     }
     let is_main_document = |name: &str, content_type| {
-        content_type == Some(package::MAIN_CONTENT_TYPE) && matches!(&pkg.main, Resolution::One(main) if main.eq_ignore_ascii_case(name))
+        content_type == Some(package::MAIN_CONTENT_TYPE)
+            && pkg.observed_main.as_deref().is_some_and(|main| main.eq_ignore_ascii_case(name))
     };
 
     if let Some(owner) = rels_owner.as_deref() {

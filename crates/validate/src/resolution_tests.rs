@@ -1048,3 +1048,94 @@ fn cr8303_cr10_settings_discovery_uses_name_index_without_linear_scans() {
         "settings_discovery_incomplete must not invoke entry_by_name linear scans even when unexamined"
     );
 }
+
+/// PR #8303 CR fix item 6 (MAJOR): DOCTYPE grading for the main document part must use the
+/// retained `observed_main` rather than ordinary `pkg.main` (which becomes `Unknown` when
+/// unrelated padding lies past the entry body cap), while preserving the Warning downgrade when
+/// competing or incomplete roots prevent `observed_main`.
+#[test]
+fn cr8303_cr6_doctype_on_proven_main_keeps_error_under_padding_truncation() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
+    let main_with_doctype = format!(
+        r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY greeting "hello">]><w:document {NS}><w:body><w:p/></w:body></w:document>"#
+    )
+    .into_bytes();
+
+    // 1. Complete, unambiguous _rels/.rels + unrelated padding past entry cap -> observed_main proven -> Error.
+    let truncated_raw = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), main_with_doctype.clone()),
+            ("pad/p1.bin".to_string(), vec![0u8; 4]),
+            ("pad/p2.bin".to_string(), vec![0u8; 4]),
+            ("pad/trailing.bin".to_string(), vec![0u8; 4]),
+        ],
+    }
+    .build();
+    let limits = Limits { entries: 5, ..Limits::default() };
+    let pkg = package::load(&truncated_raw, &mut Acc::with_limits(limits)).unwrap();
+    assert!(matches!(pkg.main, Resolution::Unknown(_)), "ordinary pkg.main must be Unknown under truncation");
+    assert_eq!(pkg.observed_main.as_deref(), Some("word/document.xml"), "observed_main must retain proven main");
+    let report = validate_bytes_limited(&truncated_raw, limits);
+    let f = report
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml"))
+        .expect("expected XML-DOCTYPE on word/document.xml");
+    assert_eq!(
+        (f.severity, f.evidence),
+        (Severity::Error, Evidence::ByConstruction),
+        "internal-entity DOCTYPE on proven observed_main must retain Error grade under padding truncation: {report:?}"
+    );
+
+    // 2. Control: competing roots prevent observed_main -> downgrade to Warning.
+    let competing_rels = common::rels_xml(&format!(
+        r#"<Relationship Id="r1" Type="{REL_NS}/officeDocument" Target="word/document.xml"/><Relationship Id="r2" Type="{REL_NS}/officeDocument" Target="word/other.xml"/>"#
+    ));
+    let competing_raw = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), competing_rels),
+            ("word/document.xml".to_string(), main_with_doctype.clone()),
+            ("word/other.xml".to_string(), common::document_xml("<w:p/>")),
+        ],
+    }
+    .build();
+    let report_competing = validate_bytes(&competing_raw);
+    let f_competing = report_competing
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml"))
+        .expect("expected XML-DOCTYPE on competing main");
+    assert_eq!(
+        (f_competing.severity, f_competing.evidence),
+        (Severity::Warning, Evidence::ByConstruction),
+        "competing roots preventing observed_main must keep Warning downgrade: {report_competing:?}"
+    );
+
+    // 3. Control: incomplete _rels/.rels prevents observed_main -> downgrade to Warning.
+    let incomplete_rels = common::rels_xml(&format!(
+        r#"<Relationship Id="r1" Type="{REL_NS}/officeDocument" Target="word/document.xml"/><u:Relationship Id="rU" Type="{REL_NS}/officeDocument" Target="word/other.xml"/>"#
+    ));
+    let incomplete_raw = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct),
+            ("_rels/.rels".to_string(), incomplete_rels),
+            ("word/document.xml".to_string(), main_with_doctype),
+        ],
+    }
+    .build();
+    let report_incomplete = validate_bytes(&incomplete_raw);
+    let f_incomplete = report_incomplete
+        .findings
+        .iter()
+        .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml"))
+        .expect("expected XML-DOCTYPE on main with incomplete root rels");
+    assert_eq!(
+        (f_incomplete.severity, f_incomplete.evidence),
+        (Severity::Warning, Evidence::ByConstruction),
+        "incomplete root rels preventing observed_main must keep Warning downgrade: {report_incomplete:?}"
+    );
+}
