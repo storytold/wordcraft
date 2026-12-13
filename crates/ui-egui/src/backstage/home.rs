@@ -12,8 +12,8 @@ use craft::ui::contract::{
     ActivateOn, Bind, BodyCx, CollectionEvent, ColumnSpec, CommandSet as _, Commands as _, Gap, Props as _, Remember as _, SelectMode, Show as _,
     ShowCollection as _, ShowContainer as _, Sizing, clicked,
 };
-use craft::ui::display::{Badge, Elide, Shade, Text};
-use craft::ui::list::{ListRow, RowEvent, ThumbAspect, ThumbPoints, ThumbSize, TrailingFace, TrailingPart};
+use craft::ui::display::{Badge, Elide, Picture, PictureSize, Shade, Text};
+use craft::ui::list::{LeadColumn, ListRow, RowEvent, ThumbAspect, ThumbPoints, ThumbSize, TrailingFace, TrailingPart};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::{Env, Label, ThemeScope};
@@ -224,7 +224,7 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
     }
 
     let modified = label("Last Modified");
-    // The fitted icon includes the row padding in this height.
+    // Reserve the same row height independently of the decorative file type icon.
     let row_height = ThumbSize::Custom(ThumbPoints::new(env.tokens.size.thumb.lg.round() as u16));
     let control = env.tokens.size.control.md;
     let date_width = control * if ui.available_width() >= 14.0 * control { 5.0 } else { 4.5 };
@@ -246,14 +246,17 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
             let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
             let remove = words.remove_recent.fill(&[("name", file.name.as_str())]);
             let close = TrailingFace::Icon(IconSpec::svg(IconId::new("close")));
+            // A thumbnail slot always draws a frame. The paper is the icon's own outline.
+            let icon = Picture::painter(Label::Empty, ThumbAspect::new(15, 16), super::recent::file_icon(file))
+                .extent(PictureSize::Thumb(ThumbSize::Medium));
             let row = ListRow::new(file.name.clone())
                 .cells(icx.cells())
                 .layer(true)
                 .detail(folder.clone())
                 .tooltip(path.display().to_string())
                 .trailing_part_revealed(REMOVE, close, remove)
-                .thumb_fit(ThumbAspect::new(15, 16))
-                .thumb(row_height, super::recent::file_icon(file));
+                .thumb_height(row_height)
+                .lead_column(LeadColumn::new(Label::Empty).field(icon, |_| {}));
             let Some(date) = &file.note else { return row };
             row.cell(MODIFIED, date.clone()).cell_muted(MODIFIED).accessible_name(format!("{}, {folder}, {} {date}", file.name, modified.as_str()))
         });

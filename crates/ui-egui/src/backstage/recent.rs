@@ -153,7 +153,7 @@ fn extension(file: &RecentFile) -> Option<String> {
 }
 
 /// Decorative only: the list row already speaks the full file name including its suffix.
-pub(super) fn file_icon(file: &RecentFile) -> impl FnOnce(&ContentPainterCx, Rect) + 'static {
+pub(super) fn file_icon(file: &RecentFile) -> impl Fn(&ContentPainterCx, Rect) + 'static {
     let extension = extension(file);
     move |cx, rect| {
         let at = |x, y| rect.min + vec2(x * rect.width(), y * rect.height());
@@ -171,10 +171,10 @@ pub(super) fn file_icon(file: &RecentFile) -> impl FnOnce(&ContentPainterCx, Rec
             at(0.01, 0.01),
         ];
         cx.data_shapes([
-            Shape::convex_polygon(paper, Color32::WHITE, Stroke::new(0.75, Color32::from_gray(190))),
+            Shape::convex_polygon(paper, Color32::WHITE, Stroke::NONE),
             Shape::convex_polygon(vec![at(0.76, 0.0), at(1.0, 0.22), at(0.76, 0.22)], Color32::from_gray(209), Stroke::NONE),
         ]);
-        let Some(ext) = extension else { return };
+        let Some(ext) = extension.as_deref() else { return };
         let run = DocRun::new(ext, FontRef::proportional(), rect.height() * 0.32, DataColor::new(Color32::from_gray(86))).bold();
         let mut runs = [run];
         let width = cx.layout(&DocText::new(&runs)).size().x;
