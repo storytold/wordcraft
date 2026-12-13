@@ -569,7 +569,7 @@ fn a_second_archive_with_a_malformed_relationships_part_is_not_certified_complet
 
 /// One entry `a` whose directory and local header both claim a data descriptor, with a ZIP64 compressed
 /// size of `size` (so the descriptor is looked for `size` bytes into the file) and `comment` as the archive
-/// comment. A comment makes the footer an anchor candidate, so the scan walks its directory instead of skipping it.
+/// comment. An EOCD-bearing comment triggers `overlaps_eocd`, so the scan walks its directory instead of skipping it.
 fn descriptor_claim_with(size: u64, descriptor: bool, zip64: bool, comment: &[u8]) -> Vec<u8> {
     let flags: u16 = if descriptor { 8 } else { 0 };
     let mut out = b"PK\x03\x04".to_vec();
@@ -615,8 +615,11 @@ fn descriptor_claim_with(size: u64, descriptor: bool, zip64: bool, comment: &[u8
 #[test]
 fn a_data_descriptor_far_beyond_the_file_never_overflows_the_offset_arithmetic() {
     // Run in an overflow-checked build, an offset that wraps would panic; it must only mean "no descriptor".
+    // `""` and `b"c"` are controls (a lone footer with no EOCD in its comment is skipped); the 22-byte
+    // empty-footer comment triggers `overlaps_eocd` so `verify_footer` and `descriptor_lengths` actually run.
     let end_of_space = u64::MAX - 1 - 31;
-    for comment in [&b""[..], b"c"] {
+    let eocd_comment = empty_footer();
+    for comment in [&b""[..], b"c", eocd_comment.as_slice()] {
         let control = validate_bytes(&descriptor_claim_with(3, true, true, comment));
         let huge = validate_bytes(&descriptor_claim_with(end_of_space, true, true, comment));
         assert_eq!(huge.verdict, control.verdict, "comment {comment:?}: {huge:?}");
@@ -629,10 +632,12 @@ fn a_data_descriptor_far_beyond_the_file_never_overflows_the_offset_arithmetic()
 #[test]
 fn descriptor_size_sweep_never_panics_or_passes() {
     let edges = [0u64, 1, 3, 4, 31, 32, u32::MAX as u64 - 1, u32::MAX as u64, 1 << 32, 1 << 40, 1 << 62, u64::MAX / 2];
+    let eocd_comment = empty_footer();
     for base in edges.into_iter().chain((0..64).map(|k| u64::MAX - k)) {
         for (descriptor, zip64) in [(true, true), (true, false), (false, true)] {
-            // The nonempty comment sends the footer through the directory walk.
-            for comment in [&b""[..], b"c"] {
+            // `""` and `b"c"` are controls skipped by the scan; `eocd_comment` triggers `overlaps_eocd`
+            // so the footer actually enters `verify_footer` and `descriptor_lengths`.
+            for comment in [&b""[..], b"c", eocd_comment.as_slice()] {
                 let report = validate_bytes(&descriptor_claim_with(base, descriptor, zip64, comment));
                 assert_ne!(report.verdict, Verdict::Pass, "size {base} descriptor {descriptor} zip64 {zip64} comment {comment:?}: {report:?}");
             }
