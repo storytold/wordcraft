@@ -165,6 +165,12 @@ impl Windows {
         self.list.active().map(WindowId::get)
     }
 
+    /// The overlay layer the drawn window is itself, when it has one (every window but the root's
+    /// own viewport). It takes keys as a focus scope, yet it is the window, not something over it.
+    pub(crate) fn shown_layer(&self) -> egui::Id {
+        window_container_id(self.shown)
+    }
+
     /// The key of the window drawn now: `main` for the root entry, else one of its own, so two
     /// windows never share a placement or shell key.
     pub(crate) fn window_key(&self) -> WindowKey {
@@ -275,8 +281,13 @@ impl WordApp {
         self.windows.get(key).is_some_and(|w| w.doc == document)
     }
 
-    pub(crate) fn window_dialog_host_mut(&mut self, key: u64) -> Option<&mut craft::ui::dialog::DialogHost> {
+    /// Dialogs and picker fallback UI for the window that requested the action.
+    pub fn window_dialog_host_mut(&mut self, key: u64) -> Option<&mut craft::ui::dialog::DialogHost> {
         if key == self.windows.shown() { Some(&mut self.dialog_host) } else { self.windows.get_mut(key)?.ui.as_mut().map(|ui| &mut ui.dialog_host) }
+    }
+
+    pub(crate) fn window_file_dialog_mut(&mut self, key: u64) -> Option<&mut crate::file_dialogs::PendingDialog> {
+        if key == self.windows.shown() { self.file_dialog.as_mut() } else { self.windows.get_mut(key)?.ui.as_mut()?.file_dialog.as_mut() }
     }
 
     /// Put the drawn window's state away and draw window `key`, with its document active. False

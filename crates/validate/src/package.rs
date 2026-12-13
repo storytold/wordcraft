@@ -258,8 +258,45 @@ pub(crate) struct Package {
     pub directory_truncated: bool,
 }
 
+/// Is the input a compound file holding an `EncryptedPackage` stream (a password-protected
+/// package)? A storage of that name does not count. Any open error means "not known to be encrypted". `craft_cfb` bounds its allocations.
+fn is_encrypted_package(bytes: &[u8]) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "-";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+    let Ok(cf) = craft_cfb::CompoundFile::open(bytes) else {
+        return false;
+    };
+    cf.has_stream("EncryptedPackage")
+}
+
+/// Report an input that is not a readable zip: a password-protected package is only unexamined
+/// (Incomplete), anything else is `PKG-NOT-ZIP`.
+fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
+    observation_contract! {
+        rules: "PKG-NOT-ZIP";
+        collections: "-";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+    if is_encrypted_package(bytes) {
+        acc.note("the file is password-protected (an encrypted package); its contents were not examined".to_string());
+        acc.set_incomplete();
+        return;
+    }
+    acc.add(&crate::PKG_NOT_ZIP, None, "the input is not a readable zip archive".to_string());
+}
+
 /// Load a zip into the package model. Returns `None` only when the input is not a readable zip
-/// (after a `PKG-NOT-ZIP` finding): every other problem becomes a finding or a coverage note.
+/// (after a `PKG-NOT-ZIP` finding, or a coverage note for a password-protected package): every
+/// other problem becomes a finding or a coverage note.
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
@@ -272,7 +309,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
 
     acc.ran("PKG-NOT-ZIP");
     let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else {
-        acc.add("PKG-NOT-ZIP", None, "the input is not a readable zip archive".to_string());
+        report_not_zip(bytes, acc);
         return None;
     };
     let limits = acc.limits;
@@ -393,7 +430,11 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let content_types_present = ct_at.is_some();
     // The archive suffix may hold the manifest; a prefix cannot establish its absence.
     if !content_types_present && !entries_truncated {
-        acc.add("PKG-NO-CONTENT-TYPES", None, "the package has no [Content_Types].xml part, so part content types cannot be resolved".to_string());
+        acc.add(
+            &crate::PKG_NO_CONTENT_TYPES,
+            None,
+            "the package has no [Content_Types].xml part, so part content types cannot be resolved".to_string(),
+        );
     }
     let mut content_types = ContentTypes { incomplete: !content_types_present && entries_truncated, ..ContentTypes::default() };
     let mut ct_guard = ParseGuard::new(limits.events, limits.depth);
@@ -424,7 +465,14 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     // supporting or story part with an unconventional name still has its checks run (H5). The
     // classification is content type (+xml / text/xml / the rels type) OR a recognised relationship
     // role.
-    let xml_parts = classified_xml_parts(&entries, &content_types, &rels);
+    let package_rels = rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
+    let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
+    let discovery_complete = !entries_truncated
+        && !unknown_unreadable
+        && !directory_truncated
+        && !package_rels_unavailable
+        && !package_rels.is_some_and(|rp| rp.incomplete);
+    let xml_parts = classified_xml_parts(&entries, &content_types, &rels, discovery_complete);
     for e in entries.iter_mut().filter(|e| !e.is_dir) {
         if e.decoded.is_some() || e.decode_error.is_some() || e.bytes.is_none() {
             continue;
@@ -435,7 +483,6 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     }
 
     acc.ran("PKG-NO-MAIN");
-    let package_rels = rels.iter().find(|r| r.name.eq_ignore_ascii_case("_rels/.rels"));
     let package_rels_collapsed = collapsed_names.iter().any(|name| name.eq_ignore_ascii_case("_rels/.rels"));
     let main_ambiguous = package_rels_collapsed || competing_targets(package_rels, is_office_document_relationship);
     let main_loss = match (package_rels_collapsed, main_ambiguous) {
@@ -453,11 +500,9 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         .and_then(|rp| rp.rels.iter().find(|r| !r.external && is_office_document_relationship(&r.kind)))
         .and_then(|r| r.target_abs.as_deref())
         .and_then(|t| canonical(&entries, t));
-    let package_rels_unavailable = entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case("_rels/.rels") && e.content_unavailable);
-    let discovery_complete = !entries_truncated && !unknown_unreadable && !package_rels_unavailable && !package_rels.is_some_and(|rp| rp.incomplete);
     let main = main_selection(main, package_rels_collapsed, main_ambiguous, discovery_complete);
     if matches!(main, Resolution::Absent) {
-        acc.add("PKG-NO-MAIN", None, no_main_message(package_rels));
+        acc.add(&crate::PKG_NO_MAIN, None, no_main_message(package_rels));
     }
     let main_name = match &main {
         Resolution::One(name) => Some(name.as_str()),
@@ -466,7 +511,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let glossary = if main_ambiguous {
         Resolution::Unknown("package main is ambiguous")
     } else {
-        glossary_part(&entries, &content_types, &rels, main_name, !entries_truncated && !unknown_unreadable)
+        glossary_part(&entries, &content_types, &rels, main_name, !entries_truncated && !unknown_unreadable && !directory_truncated)
     };
     let glossary_ambiguous = matches!(glossary, Resolution::Ambiguous(_));
     if let Resolution::Ambiguous(reason) = &glossary {
@@ -542,7 +587,13 @@ fn competing_targets(rp: Option<&RelsPart>, matches: impl Fn(&str) -> bool) -> b
 
 /// Select the main document's official glossary target, else the unique glossary-content-typed
 /// part. Multiple fallback candidates are unknown selection, never a ZIP-order tie-break.
-fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: Option<&str>, entries_complete: bool) -> Resolution<String> {
+pub(crate) fn glossary_part(
+    entries: &[Entry],
+    ct: &ContentTypes,
+    rels: &[RelsPart],
+    main: Option<&str>,
+    entries_complete: bool,
+) -> Resolution<String> {
     observation_contract! {
         rules: "-";
         collections: "field.incomplete*3,field.rels*1";
@@ -554,11 +605,13 @@ fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: 
 
     if let Some(main) = main {
         let want = rels_part_name(main);
-        let rp = rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want));
+        let mut matching_rels = rels.iter().filter(|r| r.name.eq_ignore_ascii_case(&want));
+        let rp = matching_rels.next();
+        let duplicate_rels = matching_rels.next().is_some();
         if competing_targets(rp, |kind| relationship_kind(kind) == Some("glossaryDocument")) {
             return Resolution::Ambiguous("distinct official targets compete");
         }
-        if rp.is_some_and(|r| r.incomplete) {
+        if duplicate_rels || rp.is_some_and(|r| r.incomplete) {
             return Resolution::Unknown("glossaryDocument relationships were not fully examined");
         }
         if let Some(rp) = rp
@@ -566,6 +619,9 @@ fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: 
             && let Some(t) = &r.target_abs
             && let Some(name) = canonical(entries, t)
         {
+            if !entries_complete {
+                return Resolution::Unknown("glossaryDocument relationships were not fully examined");
+            }
             return Resolution::One(name);
         }
     }
@@ -583,6 +639,9 @@ fn glossary_part(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], main: 
     };
     if candidates.next().is_some() {
         return Resolution::Ambiguous("multiple glossary-content-typed fallback candidates compete");
+    }
+    if !entries_complete {
+        return Resolution::Unknown("glossaryDocument candidates were not fully examined");
     }
     Resolution::One(first.name.clone())
 }
@@ -680,10 +739,10 @@ fn is_xml_relationship_kind(kind: &str) -> bool {
 /// whose effective content type is XML (`+xml` / `text/xml` / `application/xml`), a `.rels`
 /// relationship part, or a part reached through a recognised XML relationship role. Returns the
 /// lowercased names.
-fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart]) -> HashSet<String> {
+fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart], discovery_complete: bool) -> HashSet<String> {
     observation_contract! {
         rules: "-";
-        collections: "field.rels*1,type.HashSet*5";
+        collections: "field.bytes*1,field.incomplete*1,field.rels*1,type.HashSet*9";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -691,8 +750,27 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart])
     }
 
     let mut role_targets: HashSet<String> = HashSet::new();
+    let mut alt_chunk_targets: HashSet<String> = HashSet::new();
+    let mut office_document_targets: HashSet<String> = HashSet::new();
+    // An unreadable or partly examined relationships part, or an archive whose entries were not all
+    // examined (truncation, an unidentifiable unreadable entry, an unavailable `_rels/.rels`), leaves
+    // officeDocument and XML-role membership unknown, so no part may be excluded on the strength of
+    // not being the main document or not being an XML role target.
+    let exclusion_sound = discovery_complete && !rels.iter().any(|rp| rp.incomplete);
     for rp in rels {
         for r in &rp.rels {
+            if rp.name.eq_ignore_ascii_case("_rels/.rels")
+                && !r.external
+                && is_office_document_relationship(&r.kind)
+                && let Some(t) = &r.target_abs
+            {
+                office_document_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
+            }
+            if r.role.kind() == Some("aFChunk")
+                && let Some(t) = &r.target_abs
+            {
+                alt_chunk_targets.insert(t.trim_start_matches('/').to_ascii_lowercase());
+            }
             if is_xml_relationship_kind(&r.kind)
                 && let Some(t) = &r.target_abs
             {
@@ -707,11 +785,28 @@ fn classified_xml_parts(entries: &[Entry], ct: &ContentTypes, rels: &[RelsPart])
     let mut set: HashSet<String> = HashSet::from(["[content_types].xml".to_string()]);
     for e in entries.iter().filter(|e| !e.is_dir) {
         let l = e.name.to_ascii_lowercase();
+        // A whole package embedded through an altChunk is a zip whatever its `+xml` type says. A
+        // part an XML relationship role also reaches (the officeDocument target among them) stays
+        // XML-classified so `check_xml` still validates it, and so does every part while
+        // package or relationship discovery is incomplete.
+        if alt_chunk_targets.contains(&l)
+            && exclusion_sound
+            && !office_document_targets.contains(&l)
+            && !role_targets.contains(&l)
+            && e.bytes.as_deref().is_some_and(is_zip_package)
+        {
+            continue;
+        }
         if ct.of(&e.name).is_some_and(is_xml_content_type) || l.ends_with(".rels") || role_targets.contains(&l) {
             set.insert(l);
         }
     }
     set
+}
+
+/// Whether `bytes` begin with a zip local file header, the mark of an embedded package.
+pub(crate) fn is_zip_package(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04")
 }
 
 /// Whether `name` is an XML part, by the classification stored on the package (J4).
@@ -786,7 +881,7 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
     dups.sort_unstable();
     let mut collapsed_names = HashSet::new();
     for n in dups {
-        acc.add("PKG-DUP-ENTRY", None, format!("the entry {n} appears more than once in the archive"));
+        acc.add(&crate::PKG_DUP_ENTRY, None, format!("the entry {n} appears more than once in the archive"));
         acc.note(format!("duplicate records for {n}: the other record's content was not examined; dependent absence checks were skipped"));
         collapsed_names.insert(n.to_string());
     }
@@ -1452,7 +1547,7 @@ fn check_case_collisions(dir: Option<&CentralDirectory>, entries: &[Entry], acc:
     };
     collisions.sort();
     for v in collisions {
-        acc.add("PKG-CASE-COLLISION", None, format!("part names differ only by ASCII case: {}", v.join(", ")));
+        acc.add(&crate::PKG_CASE_COLLISION, None, format!("part names differ only by ASCII case: {}", v.join(", ")));
     }
 }
 
@@ -1766,6 +1861,11 @@ pub(crate) enum EntryPointProfile {
     Strict,
 }
 
+/// Reason returned by [`entry_point_profile`] when a lone Transitional entry point is observed
+/// while the raw directory held records beyond the examined entry set, so an unexamined
+/// duplicate-named record could declare Strict.
+pub(crate) const ENTRY_POINT_PROFILE_UNCERTAIN: crate::resolution::Reason = "entry-point profile agreement was not fully examined";
+
 /// Resolve the profile across all recognized internal entry points, without choosing a target.
 /// Repeated targets cannot excuse profile disagreement: first-match scanning could manufacture
 /// a Transitional verdict for an uncertain package. The relationship loader bounds this walk.
@@ -1782,6 +1882,7 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
 
     let complete = !pkg.entries_truncated
         && !pkg.identity_incomplete
+        && !pkg.directory_truncated
         && (match content_unavailable(pkg, "_rels/.rels") {
             Resolution::One(unavailable) => !unavailable,
             Resolution::Absent => true,
@@ -1803,7 +1904,9 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
     }
     match (transitional, strict) {
         (true, true) => Resolution::Ambiguous("mixed Transitional/Strict entry points"),
+        (true, false) if pkg.directory_truncated && !pkg.entries_truncated => Resolution::Unknown(ENTRY_POINT_PROFILE_UNCERTAIN),
         (true, false) => Resolution::One(EntryPointProfile::Transitional),
+        // Either completion of a lone Strict entry point (all Strict, or mixed) stops document checks.
         (false, true) => Resolution::One(EntryPointProfile::Strict),
         (false, false) => Resolution::discovered(None, complete),
     }

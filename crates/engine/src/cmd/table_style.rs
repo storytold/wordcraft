@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use wordcraft_doc::props::{Align, Border, BorderStyle, Borders, ParaProps, Rgb, TextColor, Underline, VAlign};
+use wordcraft_doc::props::{Align, Border, BorderStyle, Borders, Rgb, TextColor, Underline, VAlign};
 use wordcraft_doc::styles::{PartFormat, Style, StyleKind, TablePart, TableStyleParts, TableStyleProps};
 use wordcraft_doc::{Block, Table};
 
@@ -326,8 +326,7 @@ fn edit(st: &mut Style, v: &Value) -> Result<(), CmdError> {
         parts.band_size = n.as_u64().map(|n| n.clamp(1, 1000) as u32);
         st.table = (parts != TableStyleParts::default()).then_some(parts);
     }
-    if let Some(pp) = v.get("para") {
-        let pp: ParaProps = serde_json::from_value(pp.clone()).map_err(|e| CmdError::Params(format!("para: {e}")))?;
+    if let Some(pp) = p::props(v, "para")? {
         st.para.overlay(&pp);
         st.para.style = None;
         st.para.numbering = None;

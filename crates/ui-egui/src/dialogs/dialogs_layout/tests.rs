@@ -756,6 +756,66 @@ fn size_dialog_unchanged_ok_keeps_relative_shares_and_uses_drawn_size() {
     assert_eq!((fl.rel_w, fl.rel_h), (None, full_h), "only edited side's share is cleared");
 }
 
+/// #9930: a width set on the Size dialog through automation is applied on OK. The host sets a
+/// field by turning the form into JSON and back, so what was edited is read from the values.
+/// #9931: a side typed back to the size the dialog opened with is not sent.
+#[test]
+fn size_dialog_applies_a_side_set_through_automation_and_skips_one_typed_back() {
+    let mut a = app();
+    a.run("insert.shape", json!({"kind": "rectangle", "width": 100.0, "height": 50.0})).unwrap();
+    a.run("picture.size", json!({})).unwrap();
+    let mut f: SizeForm = form(&mut a);
+    let start = f.width;
+    f.set_width(200.0);
+    assert_eq!(f.commands().len(), 1);
+    f.set_width(start);
+    assert!(f.commands().is_empty(), "typed back to the opening width: nothing to send");
+
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    crate::test_harness::frames(&mut h, 4);
+    let ctx = h.ctx.clone();
+    let id = h.state().dialog_host.open_dialogs().first().expect("the Size dialog is open").id;
+    h.state_mut().dialog_host.set_json_field(&ctx, id, "width", json!(300.0)).unwrap();
+    let _ = h.state_mut().dialog_host.confirm_by_id(&ctx, id);
+    crate::test_harness::frames(&mut h, 3);
+    let (w, height) = selected_size(h.state());
+    assert!(w > start, "the width set through automation is applied: {w}");
+    assert_eq!(height, 50.0, "the height was not edited");
+}
+
+/// #9951 review: a width set through automation on a picture with its aspect ratio locked takes
+/// the height with it, as a typed width does.
+#[test]
+fn size_dialog_keeps_the_proportions_of_a_side_set_through_automation() {
+    let mut a = picture_app(40, 20);
+    a.run("picture.size", json!({})).unwrap();
+    let (w0, h0) = selected_size(&a);
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    crate::test_harness::frames(&mut h, 4);
+    let ctx = h.ctx.clone();
+    let id = h.state().dialog_host.open_dialogs().first().expect("the Size dialog is open").id;
+    h.state_mut().dialog_host.set_json_field(&ctx, id, "width", json!(w0 * 4.0)).unwrap();
+    let _ = h.state_mut().dialog_host.confirm_by_id(&ctx, id);
+    crate::test_harness::frames(&mut h, 3);
+    let (w, height) = selected_size(h.state());
+    assert!(w > w0, "the width is applied: {w}");
+    assert!((w / height - w0 / h0).abs() < 0.01, "the height follows in proportion: {w}×{height} from {w0}×{h0}");
+}
+
 /// Types `text` over the Size section's Height (the Scale section has one too, after it) as a user does: a click
 /// puts the caret in the field where it lands, as in a text box (egui's drag value selected all of it on the click,
 /// the framework's number field does not), so the field's text is selected first and the typing replaces it.

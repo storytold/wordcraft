@@ -139,7 +139,7 @@ pub(crate) fn results_match(app: &WordApp) -> bool {
 }
 
 fn results(app: &mut WordApp, ui: &mut Ui) {
-    let results = if results_match(app) { app.session.find.results.clone() } else { Vec::new() };
+    let results = if results_match(app) { app.session.find_results().to_vec() } else { Vec::new() };
     Text::new(format!("{} results", results.len())).show(ui);
     // Each hit with its surrounding text, the hit itself marked.
     let mut hits: Vec<Hit> = Vec::new();
