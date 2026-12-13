@@ -542,7 +542,9 @@ pub(crate) fn recompute_inherited_numbering(sheet: &mut StyleSheet) -> Vec<Strin
             }
             cur = parent.get(idx).copied().flatten();
         }
-        let next = found_num.map(|num| NumRef { num, level });
+        // Keep the inherited level with num 0 (unnumbered when resolved) if no numbered ancestor
+        // exists yet, so assigning a list to the base later still recomputes this style's level.
+        let next = Some(NumRef { num: found_num.unwrap_or(0), level });
         if let Some(st) = sheet.styles.get_mut(i)
             && st.para.numbering != next
         {

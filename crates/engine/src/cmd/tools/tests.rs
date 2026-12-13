@@ -3612,16 +3612,16 @@ fn compare_style_definition_changes() {
     assert_eq!(rej_h1.chr.size, Some(16.0));
     assert!(rej_h1.chr_change.is_none());
     assert_eq!(rej_h1.para.space_after, Some(6.0));
-    assert!(rej_h1.para.fmt_change.is_none());
+    assert!(rej_h1.para_change.is_none());
 
     // Accepting all changes keeps the revised properties and drops the revision.
     let mut accepted_s = Session::new(s.doc.clone());
     accepted_s.run("review.acceptAll", &json!({})).unwrap();
     let acc_h1 = accepted_s.doc.styles.get("Heading1").expect("Heading1 after accept");
     assert_eq!(acc_h1.chr.size, Some(24.0));
-    assert!(acc_h1.chr.fmt_change.is_none());
+    assert!(acc_h1.chr_change.is_none());
     assert_eq!(acc_h1.para.space_after, Some(18.0));
-    assert!(acc_h1.para.fmt_change.is_none());
+    assert!(acc_h1.para_change.is_none());
 
     // With formatting: false, style differences are ignored.
     let mut no_fmt_s = Session::new(Document::new());
@@ -3638,9 +3638,9 @@ fn compare_style_definition_changes() {
     assert_eq!(r_no_fmt["changes"], 0);
     let no_fmt_h1 = no_fmt_s.doc.styles.get("Heading1").expect("Heading1 exists");
     assert_eq!(no_fmt_h1.chr.size, Some(16.0));
-    assert!(no_fmt_h1.chr.fmt_change.is_none());
+    assert!(no_fmt_h1.chr_change.is_none());
     assert_eq!(no_fmt_h1.para.space_after, Some(6.0));
-    assert!(no_fmt_h1.para.fmt_change.is_none());
+    assert!(no_fmt_h1.para_change.is_none());
 
     let _ = std::fs::remove_file(orig_path);
     let _ = std::fs::remove_file(rev_path);

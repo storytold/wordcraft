@@ -638,4 +638,46 @@ mod tests {
         crate::cmd::fmt_revisions::recompute_inherited_numbering(Arc::make_mut(&mut doc.styles));
         assert_eq!(doc.styles.get("OutlineChild").unwrap().para.numbering, Some(NumRef { num: new_dst_num, level: 2 }));
     }
+
+    #[test]
+    fn copy_styles_preserves_inherited_level_with_unnumbered_destination_base() {
+        let mut src = Document::new();
+        let src_num = Arc::make_mut(&mut src.numbering).add_list(ListKind::Numbered);
+        let mut base_src = Style { id: "OutlineBase".into(), name: "Outline Base".into(), ..Default::default() };
+        base_src.para.numbering = Some(NumRef { num: src_num, level: 0 });
+        let mut child_src = Style {
+            id: "OutlineChild".into(),
+            name: "Outline Child".into(),
+            based_on: Some("OutlineBase".into()),
+            numbering_from_base: true,
+            ..Default::default()
+        };
+        child_src.para.numbering = Some(NumRef { num: src_num, level: 2 });
+        Arc::make_mut(&mut src.styles).upsert(base_src);
+        Arc::make_mut(&mut src.styles).upsert(child_src);
+
+        let mut doc = Document::new();
+        let base_dst = Style { id: "OutlineBase".into(), name: "Outline Base".into(), ..Default::default() };
+        Arc::make_mut(&mut doc.styles).upsert(base_dst);
+
+        copy_styles(&mut doc, &src, &["OutlineChild".into()]);
+
+        let child = doc.styles.get("OutlineChild").unwrap();
+        assert!(child.numbering_from_base, "copied inherited style stays inheriting");
+        assert_eq!(child.para.numbering, Some(NumRef { num: 0, level: 2 }), "keeps inherited level placeholder while base is unnumbered");
+        assert_eq!(
+            doc.styles.resolve_para(&wordcraft_doc::props::ParaProps { style: Some("OutlineChild".into()), ..Default::default() }).numbering,
+            None,
+            "resolves as unnumbered while base has no list"
+        );
+
+        let later_num = Arc::make_mut(&mut doc.numbering).add_list(ListKind::Bullet);
+        Arc::make_mut(&mut doc.styles).get_mut("OutlineBase").unwrap().para.numbering = Some(NumRef { num: later_num, level: 0 });
+        crate::cmd::fmt_revisions::recompute_inherited_numbering(Arc::make_mut(&mut doc.styles));
+        assert_eq!(
+            doc.styles.get("OutlineChild").unwrap().para.numbering,
+            Some(NumRef { num: later_num, level: 2 }),
+            "later base numbering recomputes child at its inherited level"
+        );
+    }
 }
