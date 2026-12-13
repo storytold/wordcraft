@@ -445,6 +445,12 @@ pub(crate) struct PartScan {
     /// scan, bounded so Warnings can be flushed after all XML parts without crowding out measured
     /// Errors.
     pub dml_coordinate_warnings: Vec<(DmlWarnEvidence, String)>,
+    /// XML events completed without malformation or hitting the event/depth budget (even if
+    /// unexamined content entities were encountered).
+    pub xml_parsed_complete: bool,
+    /// An unexamined general entity reference occurred in element content (so its unexpanded
+    /// replacement text may deliver elements).
+    pub unexamined_content: bool,
     /// All XML events and story facts were examined; absence joins may use this part.
     pub facts_complete: bool,
     /// XML events completed independently of individual fact/reference allocation caps.
@@ -510,12 +516,25 @@ pub(crate) struct ParseGuard {
     /// attribute, was met: it may be a definition the parse could not collect, so the collected set cannot
     /// establish an absence.
     unresolved: bool,
+    /// An unexamined general entity reference occurred in element content and could deliver watched
+    /// definition elements.
+    unexamined_entity: bool,
 }
 
 impl ParseGuard {
     /// Create a new parse guard with the given event and depth limits.
     pub(crate) fn new(max_events: usize, max_depth: usize) -> ParseGuard {
-        ParseGuard { max_events, max_depth, events: 0, depth: 0, exhausted: false, reason: None, watch: &[], unresolved: false }
+        ParseGuard {
+            max_events,
+            max_depth,
+            events: 0,
+            depth: 0,
+            exhausted: false,
+            reason: None,
+            watch: &[],
+            unresolved: false,
+            unexamined_entity: false,
+        }
     }
 
     /// Name the `(namespace_uri, local_name)` definition elements this parse collects: one of unresolved
@@ -526,9 +545,20 @@ impl ParseGuard {
         self
     }
 
-    /// Whether a watched definition element could not be collected because its namespace is unresolved.
+    /// Whether a watched definition element could not be collected because its namespace/identifier
+    /// is unresolved or unexamined content could deliver watched definitions.
     pub(crate) fn unresolved(&self) -> bool {
+        self.unresolved || self.unexamined_entity
+    }
+
+    /// Whether a watched element had an unresolved namespace or unreadable key attribute.
+    pub(crate) fn has_unresolved_identity(&self) -> bool {
         self.unresolved
+    }
+
+    /// Whether an unexamined general entity reference occurred in element content.
+    pub(crate) fn has_unexamined_entity(&self) -> bool {
+        self.unexamined_entity
     }
 
     /// Count one event; returns `false` once a budget is spent, before another event is read.
@@ -1129,6 +1159,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         fact_capped: false,
         refs_capped: false,
         dml_coordinate_warnings: Vec::new(),
+        xml_parsed_complete: false,
+        unexamined_content: false,
         facts_complete: false,
         syntax_complete: false,
     };
@@ -1359,10 +1391,12 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     // is Warning-only by calibration).
     let skipped_content = state.alt_noted;
     let unexamined_content = entity_refs.unchecked_replacement || entity_refs.unresolved_subset_content;
-    let scan_complete =
-        out.malformed.is_none() && !budget_stopped && !state.fact_capped && !state.refs_capped && !skipped_content && !unexamined_content;
+    let xml_parsed_complete = out.malformed.is_none() && !budget_stopped;
+    let scan_complete = xml_parsed_complete && !state.fact_capped && !state.refs_capped && !skipped_content && !unexamined_content;
+    out.xml_parsed_complete = xml_parsed_complete;
+    out.unexamined_content = unexamined_content;
     out.facts_complete = scan_complete;
-    out.syntax_complete = out.malformed.is_none() && !budget_stopped && !unexamined_content;
+    out.syntax_complete = xml_parsed_complete && !unexamined_content;
     if !out.syntax_complete || role.conflicting() {
         state.facts.invalidate("XML source or role incomplete");
     } else if skipped_content {
@@ -6069,8 +6103,8 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
                 guard.leave();
             }
             Ok(Event::DocType(e)) => entities.on_doctype(e.as_ref(), cap),
-            Ok(Event::GeneralRef(e)) if alt.depth == 0 && entities.ref_unexamined(e.as_ref()) => {
-                guard.unresolved = true;
+            Ok(Event::GeneralRef(e)) if alt.depth == 0 && !guard.unexamined_entity && entities.ref_unexamined(e.as_ref()) => {
+                guard.unexamined_entity = true;
             }
             _ => {}
         }
@@ -6156,8 +6190,8 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
                 guard.leave();
             }
             Ok(Event::DocType(e)) => entities.on_doctype(e.as_ref(), cap),
-            Ok(Event::GeneralRef(e)) if alt.depth == 0 && entities.ref_unexamined(e.as_ref()) => {
-                guard.unresolved = true;
+            Ok(Event::GeneralRef(e)) if alt.depth == 0 && !guard.unexamined_entity && entities.ref_unexamined(e.as_ref()) => {
+                guard.unexamined_entity = true;
             }
             _ => {}
         }

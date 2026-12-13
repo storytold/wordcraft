@@ -821,10 +821,23 @@ struct XmlScan {
     compat: Compat,
 }
 
+/// Per-part scan completion flags passed into [`PartFacts::new`].
+#[derive(Clone, Copy)]
+struct PartScanStatus {
+    syntax_complete: bool,
+    xml_parsed_complete: bool,
+    unexamined_content: bool,
+    note_role_known: bool,
+    references_complete: bool,
+    drawing_refs_complete: bool,
+}
+
 /// Per-part facts retain completeness beside each collection, rather than in a global pool.
 struct PartFacts {
     name: String,
     syntax: Completeness,
+    xml_parsed_complete: bool,
+    unexamined_content: bool,
     references: Observed<Vec<RefFact>>,
     drawing_refs_complete: bool,
     content: Observed<Vec<RelId>>,
@@ -835,14 +848,7 @@ struct PartFacts {
 }
 impl PartFacts {
     /// Create empty auxiliary observations with the exact source availability before distributing budgeted values.
-    fn new(
-        name: &str,
-        facts: scan::StoryFacts,
-        syntax_complete: bool,
-        note_role_known: bool,
-        references_complete: bool,
-        drawing_refs_complete: bool,
-    ) -> Self {
+    fn new(name: &str, facts: scan::StoryFacts, status: PartScanStatus) -> Self {
         observation_contract! {
             rules: "-";
             collections: "type.Observed*6,type.Vec*6";
@@ -852,17 +858,19 @@ impl PartFacts {
             package_loss: "independent";
         }
 
-        let syntax = if syntax_complete { Completeness::Complete } else { Completeness::Incomplete("XML source incomplete") };
-        let note_status = if note_role_known { syntax } else { Completeness::Incomplete("conflicting note role") };
+        let syntax = if status.syntax_complete { Completeness::Complete } else { Completeness::Incomplete("XML source incomplete") };
+        let note_status = if status.note_role_known { syntax } else { Completeness::Incomplete("conflicting note role") };
         Self {
             name: name.to_string(),
             syntax,
+            xml_parsed_complete: status.xml_parsed_complete,
+            unexamined_content: status.unexamined_content,
             facts,
             references: Observed::with_status(
                 Vec::new(),
-                if references_complete { Completeness::Complete } else { Completeness::Incomplete("relationship reference source or budget") },
+                if status.references_complete { Completeness::Complete } else { Completeness::Incomplete("relationship reference source or budget") },
             ),
-            drawing_refs_complete,
+            drawing_refs_complete: status.drawing_refs_complete,
             content: Observed::with_status(Vec::new(), syntax),
             exemptions: Observed::with_status(Vec::new(), syntax),
             listings: (Observed::with_status(Vec::new(), note_status), Observed::with_status(Vec::new(), note_status)),
@@ -1002,6 +1010,36 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
     !entry.content_unavailable && xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.syntax == Completeness::Complete)
 }
 
+/// Whether the part's XML source is available, well-formed, and finished within the main scan's
+/// event/depth budget so readable entries may still be extracted (even when unexamined content
+/// entities mark the extracted definition set incomplete).
+fn xml_source_readable(xml: &XmlScan, entry: &package::Entry) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.parts*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    !entry.content_unavailable && xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.xml_parsed_complete)
+}
+
+/// Whether the main XML scan observed an unexamined content entity reference in this part.
+fn xml_part_unexamined_content(xml: &XmlScan, entry: &package::Entry) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.parts*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unexamined entity replacement text; unresolvable DOCTYPE subset";
+        fallback: "mark extracted definition sets incomplete while retaining readable entries for directional checks";
+        package_loss: "independent";
+    }
+
+    xml.parts.get(&PartId::new(&entry.name)).is_some_and(|p| p.unexamined_content)
+}
+
 /// Scan all XML parts for well-formedness, undeclared prefixes, illegal characters, and extract story facts.
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
@@ -1119,7 +1157,18 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         let drawing_refs_complete = scanned.drawing_refs_complete && role.is_story() && !role.conflicting();
         parts.insert(
             PartId::new(&e.name),
-            PartFacts::new(&e.name, scanned.facts, scanned.syntax_complete, !role.conflicting(), references_complete, drawing_refs_complete),
+            PartFacts::new(
+                &e.name,
+                scanned.facts,
+                PartScanStatus {
+                    syntax_complete: scanned.syntax_complete,
+                    xml_parsed_complete: scanned.xml_parsed_complete,
+                    unexamined_content: scanned.unexamined_content,
+                    note_role_known: !role.conflicting(),
+                    references_complete,
+                    drawing_refs_complete,
+                },
+            ),
         );
         if scanned.content_part_capped {
             content_part_capped_any = true;
@@ -3611,7 +3660,7 @@ fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
     }
 
     let name = &entry.name;
-    if !xml_source_complete(xml, entry) {
+    if !xml_source_readable(xml, entry) {
         acc.note(format!("{name} was not fully examined; commentEx definition absence was not checked"));
         acc.set_incomplete();
         return None;
@@ -3631,10 +3680,17 @@ fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         acc.note(format!("{name} does not parse; comment-threading links were not checked"));
         return None;
     };
-    if guard.unresolved() || ext.unresolved {
+    let identity_unresolved = guard.has_unresolved_identity() || ext.unresolved;
+    let unexamined_entity = guard.has_unexamined_entity() || xml_part_unexamined_content(xml, entry);
+    if identity_unresolved {
         acc.note(format!(
             "{name} has a commentEx element whose namespace or identifier is not resolved; commentEx definition absence was not checked"
         ));
+    }
+    if unexamined_entity {
+        acc.note(format!("{name} has an unexamined entity reference in content; commentEx definition absence was not checked"));
+    }
+    if identity_unresolved || unexamined_entity {
         acc.set_incomplete();
         ext.unresolved = true;
     }
@@ -3664,7 +3720,7 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
     }
 
     let name = &entry.name;
-    if !xml_source_complete(xml, entry) {
+    if !xml_source_readable(xml, entry) {
         acc.note(format!("{name} was not fully examined; commentsIds definition absence was not checked"));
         acc.set_incomplete();
         return None;
@@ -3678,11 +3734,17 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         return None;
     }
     let (ids, capped) = parsed?;
-    let unresolved = guard.unresolved();
-    if unresolved {
+    let identity_unresolved = guard.has_unresolved_identity();
+    let unexamined_entity = guard.has_unexamined_entity() || xml_part_unexamined_content(xml, entry);
+    if identity_unresolved {
         acc.note(format!(
             "{name} has a commentId element whose namespace or identifier is not resolved; commentsIds definition absence was not checked"
         ));
+    }
+    if unexamined_entity {
+        acc.note(format!("{name} has an unexamined entity reference in content; commentsIds definition absence was not checked"));
+    }
+    if identity_unresolved || unexamined_entity {
         acc.set_incomplete();
     }
     if capped {
@@ -3691,7 +3753,7 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         ));
         acc.set_incomplete();
     }
-    Some((entry.name.clone(), ids, !capped && !unresolved))
+    Some((entry.name.clone(), ids, !capped && !(identity_unresolved || unexamined_entity)))
 }
 
 /// Report custom XML item-properties schema references missing from settings.xml as coverage.
@@ -11787,5 +11849,88 @@ mod entity_spelling_8183_tests {
         let ns_note =
             ns_report.coverage_notes.iter().find(|n| n.contains("STRUCT-TC-NO-P")).expect("STRUCT-TC-NO-P withholding note must be present");
         assert!(ns_note.contains("unresolved namespace"), "unresolved-namespace STRUCT-TC-NO-P note must preserve namespace reason: {ns_note}");
+    }
+
+    // ---- Round 3 regression tests (Astra delta-2 M1–M4) ----
+
+    #[test]
+    fn r3_m1_unexamined_content_preserves_readable_comment_entries() {
+        let two_para_comments = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+        );
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+
+        // Direction 1: commentsExtended has readable entry 00000003 + &entry; delivering 00000001 under <!ELEMENT>.
+        let ext_lit = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY entry '<e:commentEx e:paraId="00000001"/>'>]><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000003"/><e:commentEx e:paraId="00000001"/></e:commentsEx>"#
+        );
+        let ext_ent = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY entry '<e:commentEx e:paraId="00000001"/>'>]><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000003"/>&entry;</e:commentsEx>"#
+        );
+        let ext_lit_rep = doc_check(&commentex_package_with_comments(&two_para_comments, &ext_lit, Some(&cids_only_1)));
+        let ext_lit_links: Vec<_> = ext_lit_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(ext_lit_links.len(), 2, "literal control must earn both ID 3 warnings: {ext_lit_rep:?}");
+
+        let ext_ent_bytes = commentex_package_with_comments(&two_para_comments, &ext_ent, Some(&cids_only_1));
+        let ext_ent_rep = doc_check(&ext_ent_bytes);
+        let ext_ent_links: Vec<_> = ext_ent_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(ext_ent_links.len(), 2, "readable ID 3 must keep both proven warnings: {ext_ent_rep:?}");
+        assert!(
+            ext_ent_links.iter().any(|f| f.message.contains("00000003") && f.message.contains("comments.xml")),
+            "missing paragraph warning for ID 3 must survive: {ext_ent_rep:?}"
+        );
+        assert!(
+            ext_ent_links.iter().any(|f| f.message.contains("00000003") && f.message.contains("commentsIds")),
+            "missing commentsIds counterpart warning for ID 3 must survive: {ext_ent_rep:?}"
+        );
+        assert!(
+            !ext_ent_links.iter().any(|f| f.message.contains("00000001")),
+            "entity-delivered ID 1 must not manufacture any warning: {ext_ent_rep:?}"
+        );
+        assert_eq!(ext_ent_rep.verdict, Verdict::Incomplete, "{ext_ent_rep:?}");
+        let ext_ent_full = validate_bytes(&ext_ent_bytes);
+        let ext_ent_full_links: Vec<_> = ext_ent_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(ext_ent_full_links.len(), 2, "full validation must keep both ID 3 warnings: {ext_ent_full:?}");
+
+        // Pure markup entity without <!ELEMENT> (UncheckedReplacement) must preserve readable ID 3 identically.
+        let ext_markup = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY entry '<e:commentEx e:paraId="00000001"/>'>]><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000003"/>&entry;</e:commentsEx>"#
+        );
+        let ext_markup_rep = doc_check(&commentex_package_with_comments(&two_para_comments, &ext_markup, Some(&cids_only_1)));
+        let ext_markup_links: Vec<_> = ext_markup_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(ext_markup_links.len(), 2, "UncheckedReplacement &entry; must keep both ID 3 warnings: {ext_markup_rep:?}");
+        assert!(!ext_markup_links.iter().any(|f| f.message.contains("00000001")), "{ext_markup_rep:?}");
+        assert_eq!(ext_markup_rep.verdict, Verdict::Incomplete, "{ext_markup_rep:?}");
+
+        // Direction 2 (reverse): commentsIds has readable ID 4 + &entry; delivering ID 1; commentsExtended has only ID 1.
+        let cids_lit = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY entry '<c:commentId c:paraId="00000001" c:durableId="00000001"/>'>]><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000004" c:durableId="00000004"/><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+        let cids_ent = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY entry '<c:commentId c:paraId="00000001" c:durableId="00000001"/>'>]><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000004" c:durableId="00000004"/>&entry;</c:commentsIds>"#
+        );
+        let cids_lit_rep = doc_check(&commentex_package_with_comments(&two_para_comments, &ext_only_1, Some(&cids_lit)));
+        let cids_lit_links: Vec<_> = cids_lit_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(cids_lit_links.len(), 1, "literal control must earn ID 4 warning: {cids_lit_rep:?}");
+
+        let cids_ent_bytes = commentex_package_with_comments(&two_para_comments, &ext_only_1, Some(&cids_ent));
+        let cids_ent_rep = doc_check(&cids_ent_bytes);
+        let cids_ent_links: Vec<_> = cids_ent_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(cids_ent_links.len(), 1, "readable ID 4 must keep its proven warning: {cids_ent_rep:?}");
+        assert!(
+            cids_ent_links[0].message.contains("00000004") && cids_ent_links[0].message.contains("commentEx"),
+            "missing commentEx counterpart warning for ID 4 must survive: {cids_ent_rep:?}"
+        );
+        assert!(
+            !cids_ent_links.iter().any(|f| f.message.contains("00000001")),
+            "entity-delivered ID 1 must not manufacture any warning: {cids_ent_rep:?}"
+        );
+        assert_eq!(cids_ent_rep.verdict, Verdict::Incomplete, "{cids_ent_rep:?}");
+        let cids_ent_full = validate_bytes(&cids_ent_bytes);
+        let cids_ent_full_links: Vec<_> = cids_ent_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(cids_ent_full_links.len(), 1, "full validation must keep ID 4 warning: {cids_ent_full:?}");
     }
 }
