@@ -361,8 +361,10 @@ Tests: 67 unit and 23 conformance pass; clippy `-D warnings`, `fmt --check` and 
 
 1. The shared contract supersedes `seam::Session` once craft-libs #3235 lands (measured above); the
    adapter delegates instead of declaring.
-2. (delivered in increment 8) The `crdt.*` passthrough; what remains is the merge itself — `Texts`
-   supplies the payload and applies the journal, and the seam method bodies become delegation.
+2. (delivered) The `crdt.*` passthrough for text: increment 8 carries the bytes, and the ninth
+   increment puts `craft_live::Texts` behind the seam — `TextStore` owns the merge and the journal
+   replay, `ContractSession::submit_text`/`sync_texts` are the payload path, and the seam's own
+   `submit_crdt` stays the opaque wire form.
 3. (delivered) The cabinet commit surface and the lease behind the seam, and their app-side call
    sites. Increment 7 put `Session::commit`/`Session::lease` behind the seam. The app-side
    counterparts live on the UI branch (`feature/realtime-collaboration`): `Collab::commit` on the
@@ -441,14 +443,12 @@ opaque body, refusal mapping) are trait shapes and stay as listed.
 
 **`#7747`: replaced, not rebuilt.** Rewriting its head would move `781d6e47b` and drop the 39
 resolved review threads, while the document half is identical and that review still applies. The
-successor is a clean branch cut from `origin/main` `286aa1442` with the adapter stack plus
-`contract.rs` (`feat/collab-adapter-contract-pr`, kept locally and as a bundle in the project's
-patch set): its diff touches no `.github` file, whereas a PR from the fork line would revert the
-workflows that line kept. That branch cannot be pushed by the project's credential — adding the
-upstream workflow files needs `workflow` scope, the platform item
-`wordcraft:fork-push-workflow-scope` — so `#7747` stays open until a push with that scope lands
-the branch and the new PR replaces it. When craft-libs#8139 lands, the pin moves to the merge
-commit in its own change.
+successor is `#10743` (`feat/collab-adapter-contract-pr`): `#7747`'s head `781d6e47b` plus one
+commit — `contract.rs`, `texts.rs`, `lib.rs`, the conformance cases, this document and the
+`craft-live` pin in the crate manifest. Its diff touches no `.github` file, so the fork deploy key
+pushes it; a branch cut from `origin/main` or from the truth line carries upstream workflow edits in
+the push range and is refused (the project's STATUS log records the rule). When craft-libs#8139
+lands, the pin moves to the merge commit in its own change.
 
 ## The ninth increment: the `crdt.*` journal through `craft_live::Texts` (2026-12-12)
 
