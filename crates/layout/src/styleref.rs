@@ -201,6 +201,9 @@ impl StyleIndex {
                 label = Some(l);
                 level = n.level.min(8);
             }
+            if p.section.is_some() {
+                counters.section_break(&doc.numbering);
+            }
             let mut runs: Vec<(String, String)> = Vec::new();
             let mut off = 0usize;
             for r in &p.runs {

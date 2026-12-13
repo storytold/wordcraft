@@ -159,7 +159,7 @@ fn round9_comments_role_boundary() {
 /// Story classification requires a path from the package, including indirect paths.
 #[test]
 fn story_roles_require_package_reachability() {
-    for mode in ["direct", "transitive", "untyped", "orphan", "orphan_source", "unknown"] {
+    for mode in ["direct", "transitive", "untyped", "orphan", "orphan_source", "nested_package_rels", "unknown"] {
         let mut d = Doc::minimal();
         let payload = format!(r#"<w:hdr {NS} xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:oMath/></w:hdr>"#);
         if mode == "untyped" {
@@ -176,6 +176,8 @@ fn story_roles_require_package_reachability() {
                     d.set_doc_rels(&rel("customXml", "bridge.xml"));
                 }
             }
+            // Named like the package relationships but in a folder: no part owns it, and it is not the package's.
+            "nested_package_rels" => d.set("word/_rels/.rels", rels_xml(&rel("header", "payload.xml"))),
             "unknown" => {
                 d.set("word/_rels/document.xml.rels", br#"<?xml version="1.0" encoding="unsupported-test-encoding"?><Relationships/>"#.to_vec())
             }

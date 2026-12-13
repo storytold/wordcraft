@@ -11,6 +11,8 @@ use craft::ui::style::TypeRole;
 use craft::ui::text::{NumberField, TextField};
 
 use super::arrange::{align_menu, group_menu, rotate_menu, rotation_field, wrap_menu};
+use wordcraft_engine::cmd::objects::drawn_frame_size;
+
 use super::common::{menu_button, size_field};
 use super::shape::alt_text_group;
 use super::{WordApp, json};
@@ -140,7 +142,10 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     // The launcher opens the Size dialog: scale, Lock aspect ratio, the original size (#2573).
     row.group(RibbonGroup::new("picture.size", tl!("Size"), IconId::new("wordcraft.more").into()).launcher(CommandRef::new("picture.size")), |ui| {
         let (media, w0, h0, crop0, alt0) = match wordcraft_engine::cmd::objects::selected(&app.session) {
-            Some((_, wordcraft_doc::para::InlineObject::Image { media, w, h, alt, crop, .. })) => (media, w, h, crop, alt),
+            Some((at, wordcraft_doc::para::InlineObject::Image { media, w, h, float, alt, crop, .. })) => {
+                let (w, h) = drawn_frame_size(&mut app.session, &at, (w, h, &float));
+                (media, w, h, crop, alt)
+            }
             _ => (String::new(), 0.0, 0.0, [0.0; 4], String::new()),
         };
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
@@ -202,23 +207,25 @@ mod tests {
 
     use crate::WordApp;
 
+    /// Flattens nested `Shape::Vec` and replayed `Shape::PaintChunk` groups into `out`.
     fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'a egui::Shape>) {
-        for clipped in shapes {
-            match &clipped.shape {
-                egui::Shape::Vec(v) => {
-                    for s in v {
-                        out.push(s);
-                    }
-                }
+        fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+            match shape {
+                egui::Shape::Vec(children) => children.iter().for_each(|c| walk(c, out)),
+                egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|c| walk(&c.shape, out)),
                 other => out.push(other),
             }
         }
+        for clipped in shapes {
+            walk(&clipped.shape, out);
+        }
     }
 
-    fn button_icon_signature(shapes: &[&egui::Shape], rect: egui::Rect) -> Vec<(egui::TextureId, usize, Vec<[i32; 2]>)> {
+    fn button_icon_signature(shapes: &[&egui::Shape], rect: egui::Rect) -> Vec<(egui::TextureId, usize, Vec<[i32; 4]>)> {
         // SvgIcon paints a textured mesh (distinct from text glyphs and flat background rects).
-        // Recording its texture id, vertex count, and bounds-relative vertices distinguishes
-        // every rendered icon even when buttons share the same size or arrangement.
+        // Recording its texture id, vertex count, bounds-relative vertices and their texture
+        // coordinates (icons share packed atlas pages) distinguishes every rendered icon even when
+        // buttons share the same size or arrangement.
         let mut sig = Vec::new();
         for s in shapes {
             if let egui::Shape::Mesh(mesh) = s {
@@ -227,7 +234,14 @@ mod tests {
                     let pts = mesh
                         .vertices
                         .iter()
-                        .map(|v| [((v.pos.x - bounds.min.x) * 10.0).round() as i32, ((v.pos.y - bounds.min.y) * 10.0).round() as i32])
+                        .map(|v| {
+                            [
+                                ((v.pos.x - bounds.min.x) * 10.0).round() as i32,
+                                ((v.pos.y - bounds.min.y) * 10.0).round() as i32,
+                                (v.uv.x * 4096.0).round() as i32,
+                                (v.uv.y * 4096.0).round() as i32,
+                            ]
+                        })
                         .collect();
                     sig.push((mesh.texture_id, mesh.vertices.len(), pts));
                 }
