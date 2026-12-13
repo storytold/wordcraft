@@ -82,8 +82,14 @@ fn home_open_error_clears_the_window_move_band() {
     let error = "The document could not be opened.";
     h.state_mut().backstage_state.open_error = Some(error.into());
     h.run_steps(4);
-    let band = craft::ui::runtime::env::Env::of_root(&h.ctx).tokens.size.bar.title;
-    assert!(h.get_by_label(error).rect().top() >= h.ctx.content_rect().top() + band);
+    let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
+    let margin = craft::ui::contract::pad_of(&env.tokens, super::Pad::PageMargin);
+    let window = h.ctx.content_rect();
+    let rail = h.get_by_label("Info").rect();
+    let notice = h.get_by_label(error).rect();
+    assert!(notice.top() >= window.top() + env.tokens.size.bar.title);
+    assert!((notice.left() - rail.right() - margin).abs() <= 1.0, "only the page margin separates {rail:?} and {notice:?}");
+    assert!(notice.right() <= window.right() - margin + 1.0, "the notice keeps its end margin: {notice:?}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]

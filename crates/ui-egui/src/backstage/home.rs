@@ -2,7 +2,8 @@
 //! page's Browse buttons over the same recent list.
 
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props as _, Show as _, clicked};
+use craft::ui::contract::{Bind, Pad, PadEdges, Props as _, Show as _, ShowContainer as _, clicked};
+use craft::ui::layout_components::Stack;
 use craft::ui::shell::{RecentFile, RecentList, RecentSort, RecentView, StartAction, StartLayout, StartScreen, Template};
 use craft::ui::style::DataColor;
 use egui::{Color32, Ui};
@@ -72,8 +73,8 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
     } else {
         "Good evening"
     };
-    if let Some(error) = app.backstage_state.open_error.clone() {
-        error_line(ui, &error);
+    if let Some(error) = &app.backstage_state.open_error {
+        let _ = Stack::new().fill_width().pad(Pad::PageMargin).pad_edges(PadEdges::Inline).show(ui, |ui, _| error_line(ui, error));
     }
     let recent = recent_files(app);
     let cards = template_cards(&TEMPLATES[..HOME_TEMPLATES.min(TEMPLATES.len())]);

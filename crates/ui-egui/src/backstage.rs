@@ -192,7 +192,9 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
     let current = app.ui.backstage_page.clone();
     let show_discord = app.ui.show_discord;
     // The row starts at the reading start, so the side menu is at the right in a mirrored interface.
-    let _ = Row::new().fill().show(ui, |ui, _| {
+    let panes = Row::new().fill();
+    let panes = if current == "home" { panes.gap(Gap::None) } else { panes };
+    let _ = panes.show(ui, |ui, _| {
         side_menu(ui, band, &current, has_document, show_discord, &choice);
         if current == "home" {
             // StartScreen fills and scrolls its own canvas. Keep the margin inside it so the window
