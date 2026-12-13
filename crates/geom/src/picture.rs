@@ -407,7 +407,8 @@ const SVG_SNIFF_BYTES: usize = 1024;
 
 /// Whether `bytes` are an SVG document: after an optional BOM and permitted XML prolog content
 /// (whitespace, XML declaration / processing instructions, comments, DOCTYPE), the first element
-/// is `<svg`. Byte-based so a multi-byte character cut by the bounded read stays safe.
+/// is `<svg` (optionally namespace-prefixed, e.g. `<svg:svg`). Byte-based so a multi-byte character
+/// cut by the bounded read stays safe.
 fn is_svg(bytes: &[u8]) -> bool {
     let head = &bytes[..bytes.len().min(SVG_SNIFF_BYTES)];
     let mut rest = head.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(head);
@@ -426,9 +427,23 @@ fn is_svg(bytes: &[u8]) -> bool {
             break;
         }
     }
-    rest.len() >= 4
-        && rest[..4].eq_ignore_ascii_case(b"<svg")
-        && bytes.get(head.len() - rest.len() + 4).is_some_and(|&b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+    let Some(after_lt) = bytes[head.len() - rest.len()..].strip_prefix(b"<") else { return false };
+    let Some(end) = after_lt.iter().take(64).position(|&b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/')) else { return false };
+    let tag = &after_lt[..end];
+    let local = match tag.iter().position(|&b| b == b':') {
+        Some(colon) => {
+            let prefix = &tag[..colon];
+            if prefix.is_empty()
+                || !(prefix[0].is_ascii_alphabetic() || prefix[0] == b'_')
+                || !prefix[1..].iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                return false;
+            }
+            &tag[colon + 1..]
+        }
+        None => tag,
+    };
+    local.eq_ignore_ascii_case(b"svg")
 }
 
 fn skip_doctype(mut bytes: &[u8]) -> Option<&[u8]> {
@@ -606,13 +621,18 @@ mod tests {
         split.extend_from_slice("é".as_bytes());
         split.extend_from_slice(b"</svg>");
         assert!(unsupported(&split));
-        // Leading comments, PIs, and DOCTYPE declarations before `<svg` are still SVG.
+        // Leading comments, PIs, and DOCTYPE declarations before `<svg` are still SVG,
+        // including namespace-qualified roots like `<svg:svg>`.
         assert!(unsupported(b"<!-- logo --><svg xmlns=\"http://www.w3.org/2000/svg\"/>"));
         assert!(unsupported(b"\xef\xbb\xbf<?xml version=\"1.0\"?><!-- c --><?pi x?><!DOCTYPE svg [<!ENTITY a \"]>\">]><svg/>"));
+        assert!(unsupported(b"<svg:svg xmlns:svg=\"http://www.w3.org/2000/svg\"/>"));
+        assert!(unsupported(b"<s:svg xmlns:s=\"http://www.w3.org/2000/svg\"/>"));
         // Other XML, even with `<svg` in a comment or non-root element, is not SVG.
         assert_eq!(check_for_drawing(b"<?xml version=\"1.0\"?><html/>", 100), Err(DrawFailure::Corrupt));
         assert_eq!(check_for_drawing(b"<?xml version=\"1.0\"?><!-- <svg/> --><html/>", 100), Err(DrawFailure::Corrupt));
         assert_eq!(check_for_drawing(b"<svgx/>", 100), Err(DrawFailure::Corrupt));
+        assert_eq!(check_for_drawing(b"<svg:rect/>", 100), Err(DrawFailure::Corrupt));
+        assert_eq!(check_for_drawing(b"<:svg/>", 100), Err(DrawFailure::Corrupt));
     }
 
     #[test]
