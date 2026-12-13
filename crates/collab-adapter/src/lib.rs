@@ -11,9 +11,11 @@
 //! says why. What travels between two processes stays the shared contract's business; nothing here
 //! guesses at it.
 //!
-//! The shared contract (RFC-0020 landing order item 2, the crate beside `craft-cloud`) does not
-//! exist yet, so the trait is declared here as the seam the app writes against. When the contract
-//! lands, its trait supersedes this one and the adapter keeps its document half unchanged; see
+//! The shared contract (RFC-0020 landing order item 2) now exists as `craft-live`, pinned by the
+//! ADR-0016 §3 fork rule until storytold/craft-libs#8139 lands. [`contract::ContractSession`] is
+//! the thin `craft_live::Session` over a [`DocSession`]: submissions cross the contract and reach
+//! the same document primitives, while the seam stays the internal compatibility layer for the
+//! calls the contract does not express yet. The document half is unchanged; see
 //! `docs/collab/adapter-increment.md`.
 //!
 //! [`relay::MockRelay`] is the in-process backend the conformance cases run against: it sequences
@@ -52,17 +54,23 @@
 //! [`Session::lease`] names the cabinet session that may write and commit. [`relay::MockCabinet`]
 //! is the file store the cases commit to.
 //!
-//! The lock-free `crdt.*` half is there too: [`Session::submit_crdt`] sequences the shared layer's
-//! opaque update without a scope or a base, `Session::crdt_updates` and the join's replay hand the
-//! journal to whoever merges it, and the bytes are never decoded here. The conformance case applies
-//! them in order, backwards and twice, and compares the merged state.
+//! The lock-free `crdt.*` half is there too: the seam's [`seam::Session::submit_crdt`] still
+//! sequences the shared layer's update without a scope or a base and never decodes it, while
+//! [`contract::ContractSession::submit_text`] is the layer that knows the bytes are a
+//! [`craft_live::TextOp`]. It decodes the entry into [`texts::TextStore`] — a
+//! [`craft_live::Texts`] replica — and [`contract::ContractSession::sync_texts`] merges the
+//! relay's journal the same way. The engine's merge is idempotent and commutative, so a repeated
+//! or reordered entry leaves the state where it was.
 
+pub mod contract;
 pub mod edit;
 pub mod ids;
 pub mod relay;
 pub mod seam;
 pub mod session;
+pub mod texts;
 
+pub use contract::{ADAPTER_SCOPE, ContractSession, adapter_role, live_role};
 pub use edit::{CommentAnchor, CommentEntry, Edit, EditError, Effect, FormatPatch, Scope, TextFragment, apply};
 pub use ids::{BlockId, IdMap};
 pub use relay::{MockCabinet, MockClient, MockRelay};
@@ -70,3 +78,8 @@ pub use seam::{
     Accepted, CommitRefusal, CommitRefusalCode, Committed, CrdtDelivery, Delivery, Join, Lease, Peer, Recovered, Refusal, RefusalCode, Role, Session,
 };
 pub use session::DocSession;
+pub use texts::{TEXT_UPDATE_KIND, TextStore, TextUpdate, TextUpdateError, decode_text_update, encode_text_update};
+
+// The shared-layer text types cross the adapter's public surface, so name them here too: a caller
+// that submits a `TextOp` should not need a second `craft-live` dependency to spell its types.
+pub use craft_live::{DocumentId, ElementId, ReplicaId, TextId, TextOp, TextState};
