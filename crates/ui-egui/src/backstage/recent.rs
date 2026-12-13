@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use craft::i18n::{DateStyle, DateTime, TimeZone};
+use craft::i18n::{AgeStyle, DateLength, DateStyle, DateTime, TimeZone};
 use craft::ui::primitives::{LoadedPicture, Revision, ThumbRender, ThumbRequest, ThumbSource};
 use craft::ui::runtime::env::Env;
 use craft::ui::shell::{RecentFile, ThumbKey};
@@ -82,6 +82,7 @@ impl Details {
             let result = Arc::downgrade(&slot);
             let paths = self.paths.clone();
             let repaint = ctx.clone();
+            let viewport = ctx.viewport_id();
             let worker = std::thread::Builder::new().name("wordcraft-recent".into()).spawn(move || {
                 let mut stamps = Stamps::new();
                 for path in paths.into_iter().map(PathBuf::from) {
@@ -95,7 +96,7 @@ impl Details {
                 // Publish before waking the UI: a frame can start before this thread exits.
                 if let Some(slot) = result.upgrade() {
                     let _ = slot.set(Arc::new(stamps));
-                    repaint.request_repaint();
+                    repaint.request_repaint_of(viewport);
                 }
             });
             if worker.is_ok() {
@@ -126,19 +127,31 @@ pub(super) fn files(ui: &Ui, app: &mut crate::WordApp) -> (Vec<RecentFile>, Rece
             }
         }
     }
-    let dates = Env::of(ui).dates();
-    let spacious = wide(ui);
-    let files = paths.iter().map(|path| row(path, stamps.get(Path::new(path)), &dates, spacious)).collect();
+    let env = Env::of(ui);
+    // Keep the same subsecond precision as the file's timestamp at minute and day boundaries.
+    // The web app has no local metadata, and its target does not support SystemTime::now().
+    let now = if stamps.is_empty() { SystemTime::UNIX_EPOCH } else { SystemTime::now() };
+    let files = paths.iter().map(|path| row(path, stamps.get(Path::new(path)), &env, now)).collect();
     (files, RecentThumbs { stamps, region: app.session.region() })
 }
 
-fn row(path: &str, info: Option<&Stamp>, dates: &craft::i18n::DateFormat, spacious: bool) -> RecentFile {
+fn row(path: &str, info: Option<&Stamp>, env: &Env, now: SystemTime) -> RecentFile {
     let name = Path::new(path).file_name().map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
     let file = RecentFile::new(path, name);
     let Some(info) = info else { return file };
-    let style = if spacious { DateStyle::DATE_TIME } else { DateStyle::DATE };
-    let date = dates.format(DateTime::from_system(info.modified, TimeZone::Local), style);
-    file.size(info.size).note(date)
+    file.size(info.size).note(modified(env, info.modified, now))
+}
+
+fn modified(env: &Env, time: SystemTime, now: SystemTime) -> String {
+    let seconds = match now.duration_since(time) {
+        Ok(age) if age.as_secs() < 86_400 => age.as_secs(),
+        Err(skew) if skew.duration().as_secs() < 60 => 0,
+        _ => {
+            let short = DateStyle { date: Some(DateLength::Short), time: None };
+            return env.dates().format(DateTime::from_system(time, TimeZone::Local), short);
+        }
+    };
+    env.relative_age(seconds, AgeStyle::Short)
 }
 
 /// Only painted rows enqueue a render; the thumbnail store also caches missing pictures.
@@ -254,14 +267,32 @@ mod tests {
 
     #[test]
     fn modification_uses_the_local_clock_without_changing_last_opened() {
-        let dates = craft::i18n::DateFormat::from_tag("de-DE");
+        let env = Env::of_root(&egui::Context::default());
         let info = Stamp { modified: SystemTime::UNIX_EPOCH + Duration::from_secs(1_680_000_000), size: 42 };
         let local = DateTime::from_system(info.modified, TimeZone::Local);
-        let file = row("docs/report.docx", Some(&info), &dates, false);
+        let now = info.modified + Duration::from_secs(86_400);
+        let file = row("docs/report.docx", Some(&info), &env, now);
         assert_eq!(file.name, "report.docx");
-        assert_eq!(file.note, Some(dates.format(local, DateStyle::DATE)));
+        let date = env.dates().format(local, DateStyle { date: Some(DateLength::Short), time: None });
+        assert_eq!(file.note.as_deref(), Some(date.as_str()));
+        assert_eq!(modified(&env, info.modified, info.modified - Duration::from_secs(3600)), date);
         assert_eq!((file.opened, file.created), (None, None));
-        assert!(row("missing.docx", None, &dates, false).note.is_none());
+        assert!(row("missing.docx", None, &env, now).note.is_none());
+    }
+
+    #[test]
+    fn recent_modifications_use_the_short_forms_until_a_day_has_passed() {
+        let env = Env::of_root(&egui::Context::default());
+        let info = Stamp { modified: SystemTime::UNIX_EPOCH + Duration::from_millis(1_680_000_000_750), size: 42 };
+        let at = |age| row("notes.txt", Some(&info), &env, info.modified + Duration::from_secs(age));
+        for age in [0, 59, 60, 32 * 60, 3599, 3600, 86_399] {
+            let file = at(age);
+            assert_eq!(file.note, Some(env.relative_age(age, AgeStyle::Short)));
+            assert_eq!(file.opened, None);
+        }
+        assert_ne!(at(59).note, at(60).note);
+        assert_ne!(at(86_399).note, at(86_400).note);
+        assert_eq!(modified(&env, info.modified, info.modified - Duration::from_secs(1)), env.relative_age(0, AgeStyle::Short));
     }
 
     #[test]
