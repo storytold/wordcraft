@@ -222,7 +222,8 @@ pub(super) fn delete_cell_segments(s: &mut Session) -> Result<(), CmdError> {
     Ok(())
 }
 
-/// Copy: one paragraph per block row (formatting kept); the plain text joins rows with newlines.
+/// Copy: one paragraph per block row (formatting kept); the plain text joins the rows' clipboard
+/// text ([`Fragment::clipboard_text`]) with newlines.
 fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
     let mut blocks = Vec::new();
     let mut parts = std::collections::BTreeMap::new();
@@ -230,6 +231,9 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
     for (a, b) in segs {
         let (a, b) = (s.doc.clamp(a), s.doc.clamp(b));
         let frag = if a.path == b.path && a.story == b.story && a != b { s.doc.copy_range(&a, &b) } else { Fragment::default() };
+        // The row's text as the primary selection gets it (symbol fonts as Unicode), so Copy
+        // and the automatic publication offer the same text (#6473).
+        rows.push(frag.clipboard_text());
         // Text boxes in a row keep their stories (keyed by this document's part ids).
         parts.extend(frag.parts);
         let mut para = frag
@@ -241,7 +245,6 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
             })
             .unwrap_or_else(|| Paragraph::with_text("", CharProps::default()));
         para.section = None;
-        rows.push(row_text(s, &a, &b));
         blocks.push(Block::Para(para));
     }
     let text = rows.join("\n");

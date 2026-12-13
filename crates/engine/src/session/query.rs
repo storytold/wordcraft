@@ -363,6 +363,17 @@ impl Session {
         let (a, b) = self.sel.ordered();
         self.doc.copy_range(&a, &b).plain_text()
     }
+
+    /// The selected text as a copy puts it on the clipboard: [`Session::selected_text`]'s pieces
+    /// with symbol-font characters (Wingdings…) as their Unicode equivalents
+    /// ([`wordcraft_doc::Fragment::clipboard_text`]).
+    pub fn selected_clipboard_text(&self) -> String {
+        if let Some(segs) = self.column_segments() {
+            return segs.iter().map(|(a, b)| self.doc.copy_range(a.min(b), a.max(b)).clipboard_text()).collect::<Vec<_>>().join("\n");
+        }
+        let (a, b) = self.sel.ordered();
+        self.doc.copy_range(&a, &b).clipboard_text()
+    }
 }
 
 /// A new blank document on `region`'s paper (see [`Session::blank_document`]).
