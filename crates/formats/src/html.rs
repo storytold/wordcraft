@@ -30,9 +30,10 @@ pub fn import_on(html: &str, images: ImageLoader<'_>, page: &SectionProps) -> Re
 /// Rows copied out of a table come without it (a browser's or Excel's partial copy, the CF_HTML
 /// "fragment of a table" case): `<tr>` rows, maybe in a `<tbody>`, and no `<table>`. The reader
 /// would drop each cell into its own paragraph, so each run of bare rows (outside any real
-/// `<table>`) gets a `<table>` of its own. A run starts at a `<tr>` or a row group holding one,
-/// and ends at the first thing that is not a row, a row group, a comment or whitespace; a row left
-/// open ends at the next row or row-group tag, or the end of the input. Tags inside comments,
+/// `<table>`) gets a `<table>` of its own. A run starts at a `<tr>` whose next tag is a `<td>` or
+/// `<th>`, or at a row group whose next tag is such a `<tr>` (a row tag named in prose is not a
+/// table), and ends at the first thing that is not a row, a row group, a comment or whitespace; a
+/// row left open ends at the next row or row-group tag, or the end of the input. Tags inside comments,
 /// elements the reader skips (`<script>`, `<textarea>`, ...) and quoted attribute values are not
 /// tags, and a cell without a row stays text.
 fn wrap_bare_rows(html: &str) -> Cow<'_, str> {
@@ -41,7 +42,9 @@ fn wrap_bare_rows(html: &str) -> Cow<'_, str> {
         match &tok {
             Tok::Open(n) if n == "table" => depth += 1,
             Tok::Close(n) if n == "table" => depth = depth.saturating_sub(1),
-            Tok::Open(n) if depth == 0 && (n == "tr" || (is_group(n) && next_is_row(html, end))) => {
+            Tok::Open(n)
+                if depth == 0 && (n == "tr" && next_open(html, end).is_some_and(|(n, _)| is_cell(&n)) || is_group(n) && starts_row(html, end)) =>
+            {
                 let stop = run_end(html, at);
                 out.extend([&html[copied..at], "<table>", &html[at..stop], "</table>"]);
                 (copied, at) = (stop, stop);
@@ -145,16 +148,26 @@ fn scan_tag(b: &[u8], mut i: usize) -> (usize, bool) {
     }
 }
 
-/// Whether the next token that is not whitespace or a comment is a `<tr>`.
-fn next_is_row(h: &str, mut at: usize) -> bool {
+fn is_cell(name: &str) -> bool {
+    matches!(name, "td" | "th")
+}
+
+/// The name and end of the next token that is not whitespace or a comment, if it is an open tag.
+fn next_open(h: &str, mut at: usize) -> Option<(String, usize)> {
     while let Some((end, tok)) = lex(h, at) {
         match tok {
             Tok::Ws | Tok::Comment => at = end,
-            Tok::Open(n) => return n == "tr",
-            _ => return false,
+            Tok::Open(n) => return Some((n, end)),
+            _ => return None,
         }
     }
-    false
+    None
+}
+
+/// Whether a `<tr>` follows (skipping whitespace and comments) that is itself followed by a
+/// `<td>` or `<th>`.
+fn starts_row(h: &str, at: usize) -> bool {
+    next_open(h, at).is_some_and(|(n, end)| n == "tr" && next_open(h, end).is_some_and(|(c, _)| is_cell(&c)))
 }
 
 /// Where the run of bare rows that starts at `start` ends.

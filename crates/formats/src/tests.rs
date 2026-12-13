@@ -1481,3 +1481,21 @@ fn html_rows_without_a_table_read_as_a_table() {
     let row_texts: Vec<_> = attr_tables[0].rows.iter().map(|r| r.cells[0].blocks[0].as_para().unwrap().text.as_str()).collect();
     assert_eq!(row_texts, ["a", "b"]);
 }
+
+/// #1938: a row tag named in prose is not a partial table copy. Only a `<td>`/`<th>` after the
+/// `<tr>` makes one, so the `<code>` around the mention still closes and later text keeps its look.
+#[test]
+fn html_row_tag_in_prose_opens_no_table() {
+    let doc = crate::html::import("<div>Use <code><tr></code> to add a row.</div><p>Next</p>").unwrap();
+    assert!(doc.body.iter().all(|b| b.as_table().is_none()), "a table appeared");
+    let plain = crate::html::import("<p>Next</p>").unwrap();
+    let props = |d: &wordcraft_doc::Document| {
+        d.body.iter().filter_map(|b| b.as_para()).find(|p| p.text == "Next").map(|p| p.runs.iter().map(|r| r.props.clone()).collect::<Vec<_>>())
+    };
+    assert!(props(&doc).is_some(), "Next paragraph missing");
+    assert_eq!(props(&doc), props(&plain), "text after the mention took the look of the code span");
+    // A row group with no row, or a row with no cell, starts no table either.
+    for h in ["<p>a <tbody><tr> b</p>", "<p>a <tbody>b</p>", "<p>a <tr>b</p><p>c</p>", "<p>a <thead><tr><b>x</b></p>"] {
+        assert!(crate::html::import(h).unwrap().body.iter().all(|b| b.as_table().is_none()), "{h}");
+    }
+}
