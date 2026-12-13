@@ -292,6 +292,18 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
     // exact ids as implicit references, as with `Hyperlink`; unrelated custom styles stay eligible.
     used.insert("Header".to_string());
     used.insert("Footer".to_string());
+    // `list.apply` / the Bullets and Numbering commands assign the exact `ListParagraph` id to a
+    // Normal paragraph without restoring the definition. A native document with that custom style
+    // but no list yet would otherwise lose it here and fall back to Normal formatting on the
+    // first list created after cleanup (#10127 review, finding 4901600246).
+    used.insert("ListParagraph".to_string());
+    // Insert Footnote / Insert Endnote assign these exact ids without restoring definitions. A
+    // native document with no notes can carry custom, non-builtin definitions that cleanup would
+    // remove, leaving the first inserted note unresolved (#10127 review, finding 4901600252).
+    used.insert("FootnoteText".to_string());
+    used.insert("FootnoteReference".to_string());
+    used.insert("EndnoteText".to_string());
+    used.insert("EndnoteReference".to_string());
     // Copy Formatting and the active format painter hold a paragraph/character style that no
     // paragraph may use any more: applying the buffer later would name a deleted definition.
     collect_run_props_style(s.copied_format.as_ref().map(|(c, _)| c), &mut used);
@@ -468,6 +480,12 @@ fn deletion_plan(
             continue;
         }
         pending.extend([st.based_on.clone(), st.next.clone(), st.linked.clone()].into_iter().flatten());
+        // A retained definition can point at another style through its live character/paragraph
+        // properties even when no content uses that style. Native save writes the retained
+        // definition verbatim, so dropping the referenced style leaves a dangling id (#10127
+        // review, finding 4901600257). Only retained styles seed this pass: a style being removed
+        // must not keep its own dependencies alive.
+        pending.extend([st.chr.style.clone(), st.para.style.clone()].into_iter().flatten());
         // An unresolved style revision stores the pre-change properties, which can name a style
         // that nothing else references. Rejecting the revision restores those properties, so the
         // saved id must survive cleanup or the style would point at a missing definition (#10127
@@ -487,6 +505,7 @@ fn deletion_plan(
         }
         if let Some(st) = by_id.get(id.as_str()) {
             pending.extend([st.based_on.clone(), st.next.clone(), st.linked.clone()].into_iter().flatten());
+            pending.extend([st.chr.style.clone(), st.para.style.clone()].into_iter().flatten());
             pending.extend([
                 st.para_change.as_ref().and_then(|ch| ch.old.style.clone()),
                 st.chr_change.as_ref().and_then(|ch| ch.old.style.clone()),
@@ -643,7 +662,7 @@ fn table_segments(s: &Session) -> Vec<(Pos, Pos)> {
         }
     }
     let mut out = Vec::new();
-    for story in stories(s) {
+    for story in s.doc.shown_stories() {
         if let Some(blocks) = s.doc.story(story) {
             for (i, b) in blocks.iter().enumerate() {
                 if let Block::Table(t) = &**b {
@@ -703,7 +722,7 @@ fn table_paths(s: &Session) -> Vec<(StoryRef, Path)> {
         }
     }
     let mut out = Vec::new();
-    for story in stories(s) {
+    for story in s.doc.shown_stories() {
         if let Some(blocks) = s.doc.story(story) {
             let mut local = Vec::new();
             walk(blocks, &[], &mut local);
@@ -909,6 +928,7 @@ mod tests {
         let mut s = session();
         s.doc.body = vec![std::sync::Arc::new(Block::Table(Table::new(1, 1, 100.0)))];
         let header = s.doc.add_part(PartKind::Header, vec![std::sync::Arc::new(Block::Table(Table::new(1, 1, 100.0)))]);
+        s.doc.last_section.headers.default = Some(header);
         s.run("tools.selectAllTables", &json!({})).unwrap();
         // Character formatting walks each segment in its own story. Paragraph commands use
         // `selected_paths`, which cannot span stories, so they are not the cross-story check.
@@ -1224,6 +1244,7 @@ mod tests {
         let mut s = session();
         s.doc.body = vec![std::sync::Arc::new(Block::Table(Table::new(1, 1, 100.0)))];
         let header = s.doc.add_part(PartKind::Header, vec![std::sync::Arc::new(Block::Table(Table::new(1, 1, 100.0)))]);
+        s.doc.last_section.headers.default = Some(header);
         let r = s.run("tools.selectAllTables", &json!({})).unwrap();
         let tables = r["tables"].as_array().unwrap();
         assert_eq!(tables.len(), 2, "{r}");
@@ -1665,8 +1686,117 @@ mod tests {
         let mut table = Table::new(1, 1, 100.0);
         table.rows[0].cells[0] = wordcraft_doc::Cell::with_text("");
         s.doc.body = vec![Arc::new(Block::Table(table))];
+        // Mirror the exact endpoints selectAllTables will set. Otherwise the command moves the
+        // selection and run.rs's finalizer clears `also_selected` on its own, masking removal of
+        // the explicit clear (#10127 review 6316625873).
+        let cell = Path(vec![0, 0, 0, 0]);
+        s.sel = Selection::caret(Pos { story: StoryRef::Body, path: cell.clone(), off: 0 });
+        let before = s.sel.clone();
         s.also_selected = vec![Pos { story: StoryRef::Body, path: Path(vec![9]), off: 0 }];
         s.run("tools.selectAllTables", &json!({})).unwrap();
+        assert_eq!(s.sel, before, "endpoints stay unchanged, so only the explicit clear can drop the pick");
         assert!(s.also_selected.is_empty(), "a stale extra pick would keep drawing its outline");
     }
+
+    #[test]
+    fn select_all_tables_ignores_a_removed_headers_table() {
+        // `insert.removeHeader` clears the section link but leaves the part in `doc.parts`; the
+        // old all-parts walk still selected its table and moved focus into the removed header.
+        // Table selection must follow the stories a reader sees, while style cleanup keeps its
+        // broader stored-content walk (#10127 review, finding 4901600238).
+        let mut s = session();
+        s.doc.body = vec![Arc::new(Block::Table(Table::new(1, 1, 100.0)))];
+        // A header part holding a table, linked into the section through the command path.
+        let header = s.doc.add_part(PartKind::Header, vec![Arc::new(Block::Table(Table::new(1, 1, 100.0)))]);
+        s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+        s.run("insert.closeHeader", &json!({})).unwrap();
+        let r = s.run("tools.selectAllTables", &json!({})).unwrap();
+        assert!(r["count"].as_u64().unwrap() >= 1, "{r}");
+        // Removing the header clears its link but leaves the part stored.
+        s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+        s.run("insert.removeHeader", &json!({})).unwrap();
+        assert!(s.doc.parts.contains_key(&header), "removeHeader keeps the stored part");
+        let r = s.run("tools.selectAllTables", &json!({})).unwrap();
+        assert_eq!(r["count"], json!(1), "the unlinked header's table is no longer selected: {r}");
+        assert_eq!(s.sel.anchor.story, StoryRef::Body, "focus stays in the visible body");
+    }
+
+    #[test]
+    fn cleanup_keeps_list_paragraph_for_the_first_list_after_cleanup() {
+        // A native document can carry a custom ListParagraph style with no list yet; the Bullets
+        // and Numbering commands assign that id to a Normal paragraph without restoring the
+        // definition. Protecting the exact id keeps the first list's formatting (#10127 review,
+        // finding 4901600246).
+        let mut s = session();
+        // Make the definition custom so the explicit guard, not builtin status, keeps it.
+        if let Some(st) = std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("ListParagraph") {
+            st.builtin = false;
+            st.default = false;
+        } else {
+            std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("ListParagraph", "List Paragraph", StyleKind::Paragraph));
+        }
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("ListParagraph").is_some(), "the first list needs this definition");
+    }
+
+    #[test]
+    fn cleanup_keeps_note_styles_for_the_first_inserted_note() {
+        // Insert Footnote/Endnote assign these ids without restoring definitions; a native
+        // document with no notes can carry custom definitions that cleanup would otherwise drop
+        // (#10127 review, finding 4901600252).
+        let mut s = session();
+        // Turn the built-in definitions into custom ones so the implicit-reference guard, not
+        // the builtin default, is what keeps them.
+        for id in ["FootnoteText", "FootnoteReference", "EndnoteText", "EndnoteReference"] {
+            if let Some(st) = std::sync::Arc::make_mut(&mut s.doc.styles).get_mut(id) {
+                st.builtin = false;
+                st.default = false;
+            } else {
+                std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style(id, id, StyleKind::Paragraph));
+            }
+        }
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        for id in ["FootnoteText", "FootnoteReference", "EndnoteText", "EndnoteReference"] {
+            assert!(s.doc.styles.get(id).is_some(), "{id} must survive for the first inserted note");
+        }
+    }
+
+    #[test]
+    fn cleanup_keeps_styles_referenced_by_a_retained_definitions_live_properties() {
+        // A retained style can point at another through its live chr.style/para.style even when
+        // no content uses that style; native save writes the dangling id otherwise (#10127
+        // review, finding 4901600257). A style that is itself removed must NOT keep its own
+        // dependency alive.
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "alpha\nbeta"})).unwrap();
+        for (i, id) in [(0usize, "Retained"), (1usize, "RetainedPara")] {
+            s.doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.style = Some(id.into());
+        }
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.styles.push(Style {
+                id: "Retained".into(), name: "Retained".into(), kind: StyleKind::Paragraph,
+                chr: CharProps { style: Some("LiveCharFace".into()), ..Default::default() },
+                ..Default::default()
+            });
+            styles.styles.push(Style {
+                id: "RetainedPara".into(), name: "Retained Para".into(), kind: StyleKind::Paragraph,
+                para: ParaProps { style: Some("LiveParaFace".into()), ..Default::default() },
+                ..Default::default()
+            });
+            styles.styles.push(Style {
+                id: "RemovedOwner".into(), name: "Removed Owner".into(), kind: StyleKind::Paragraph,
+                chr: CharProps { style: Some("DeadFace".into()), ..Default::default() },
+                ..Default::default()
+            });
+            for id in ["LiveCharFace", "LiveParaFace", "DeadFace"] {
+                styles.styles.push(style(id, id, StyleKind::Character));
+            }
+        }
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("LiveCharFace").is_some(), "a retained style's live chr.style is a dependency");
+        assert!(s.doc.styles.get("LiveParaFace").is_some(), "a retained style's live para.style is a dependency");
+        assert!(s.doc.styles.get("DeadFace").is_none(), "a removed style must not keep its dependency alive");
+    }
+
 }
