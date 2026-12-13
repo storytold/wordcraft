@@ -1166,6 +1166,30 @@ mod numbering_tests {
         assert!(last2.mark.ins.is_none(), "an existing paragraph after the table must not be marked as inserted");
     }
 
+    /// #10131 review 4903216259: a paste into the middle of a paragraph splits it; the right
+    /// half carries the destination's original mark and must stay untracked.
+    #[test]
+    fn structural_heading_table_paste_in_the_middle_keeps_the_original_mark_untracked() {
+        use wordcraft_doc::{Block, table::Table};
+        let mut src = Document::from_text("Heading\nnext");
+        src.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("Heading2".into());
+        src.body.insert(1, Arc::new(Block::Table(Table::new(1, 1, 100.0))));
+        let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(2, 0));
+
+        let mut dest = Document::from_text("target");
+        dest.settings.track_changes = true;
+        let mut s = Session::new(dest);
+        s.sel = Selection::caret(Pos::body(0, 3));
+        insert_as_is(&mut s, frag).unwrap();
+
+        let tail = s.doc.body.last().unwrap().as_para().unwrap();
+        assert_eq!(tail.text, "get", "the split right half survives the paste");
+        assert!(tail.mark.ins.is_none(), "the split right half keeps the original, untracked mark");
+        let pasted = s.doc.body[1].as_para().unwrap();
+        assert_eq!(pasted.text, "Heading");
+        assert!(pasted.mark.ins.is_some(), "the inserted heading's mark must still be tracked");
+    }
+
     /// #10131 review (outside-diff paste.rs:789): a structural heading paste inserts whole
     /// paragraphs around the destination and must not reformat the destination itself.
     #[test]

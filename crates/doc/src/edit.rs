@@ -1953,7 +1953,11 @@ impl Document {
         let breaks = if structural && self.settings.track_changes && pos.story == end.story && pos.path.parent() == end.path.parent() {
             let from = if at_start || !at_end { pos.path.last() } else { pos.path.last() + 1 };
             let to = if ends_with_table {
-                end.path.last() + usize::from(!table_caret_existed)
+                // A mid-paragraph paste splits the destination: the right half after the table
+                // already exists and still carries the original mark, so it must stay outside
+                // the bound. Only the end-of-paragraph case with no following paragraph creates
+                // a fresh caret paragraph whose mark needs tracking.
+                end.path.last() + usize::from(!table_caret_existed && at_end)
             } else if at_start || at_end {
                 end.path.last() + 1
             } else {
