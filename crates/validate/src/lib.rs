@@ -3535,7 +3535,13 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         let ex_para = ext.as_ref().and_then(|(_, e)| {
             Observed::with_status(
                 e.entries.iter().map(|(p, _)| p.clone()).collect::<HashSet<_>>(),
-                if e.capped { Completeness::Incomplete("commentEx budget") } else { Completeness::Complete },
+                if e.capped {
+                    Completeness::Incomplete("commentEx budget")
+                } else if e.unresolved {
+                    Completeness::Incomplete("commentEx unresolved namespace")
+                } else {
+                    Completeness::Complete
+                },
             )
             .into_complete_set()
         });
@@ -3613,17 +3619,24 @@ fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         acc.note(format!("{name} could not be read; comment-threading links were not checked"));
         return None;
     };
-    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
+    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&["commentEx"]);
     let ext = scan::parse_comments_extended(text, cap, &mut guard);
     if guard.exhausted() {
         acc.note(format!("{name} exceeded the XML {} budget; comment-threading links were not checked", guard.budget()));
         acc.set_incomplete();
         return None;
     }
-    let Some(ext) = ext else {
+    let Some(mut ext) = ext else {
         acc.note(format!("{name} does not parse; comment-threading links were not checked"));
         return None;
     };
+    if guard.unresolved() {
+        acc.note(format!(
+            "{name} has a commentEx element whose namespace or identifier is not resolved; commentEx definition absence was not checked"
+        ));
+        acc.set_incomplete();
+        ext.unresolved = true;
+    }
     if ext.capped {
         acc.note(format!(
             "{name} exceeded the {cap}-entry budget; later commentEx entries were not recorded and commentEx definition absence was not checked"
@@ -3652,7 +3665,7 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         return None;
     }
     let text = entry.decoded.as_deref()?;
-    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
+    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&["commentId"]);
     let parsed = scan::parse_comments_ids(text, cap, &mut guard);
     if guard.exhausted() {
         acc.note(format!("{name} exceeded the XML {} budget; comment-threading links were not checked", guard.budget()));
@@ -3660,13 +3673,20 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         return None;
     }
     let (ids, capped) = parsed?;
+    let unresolved = guard.unresolved();
+    if unresolved {
+        acc.note(format!(
+            "{name} has a commentId element whose namespace or identifier is not resolved; commentsIds definition absence was not checked"
+        ));
+        acc.set_incomplete();
+    }
     if capped {
         acc.note(format!(
             "{name} exceeded the {cap}-entry budget; later paraIds were not recorded and commentsIds definition absence was not checked"
         ));
         acc.set_incomplete();
     }
-    Some((entry.name.clone(), ids, !capped))
+    Some((entry.name.clone(), ids, !capped && !unresolved))
 }
 
 /// Report custom XML item-properties schema references missing from settings.xml as coverage.
@@ -11132,5 +11152,189 @@ mod round8_fallback_contributor_tests {
             let cell = resolve_doctype_cell(DOCTYPE_CELLS, Some(role), form).unwrap();
             assert!(cell.disposition() == DoctypeDisposition::MeasuredTolerated);
         }
+    }
+}
+
+#[cfg(test)]
+mod entity_spelling_8183_tests {
+    //! Regression tests for #8183: entity spelling must not manufacture absence findings
+    //! (`COMMENTEX-LINK`, `STRUCT-TC-NO-P`) for identical expanded content.
+    use super::*;
+    use std::io::{Cursor, Write};
+
+    const NS_W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    const NS_W14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
+    const NS_W15: &str = "http://schemas.microsoft.com/office/word/2012/wordml";
+    const NS_W16CID: &str = "http://schemas.microsoft.com/office/word/2016/wordml/cid";
+    const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const NS_REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+    fn zip_parts(entries: &[(&str, String)]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, body) in entries {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn doc_check(bytes: &[u8]) -> Report {
+        let mut acc = Acc::default();
+        let pkg = package::load(bytes, &mut acc).unwrap();
+        check_document(&pkg, &mut acc);
+        acc.finish()
+    }
+
+    fn commentex_package(comments_ext: &str, comments_ids: Option<&str>) -> Vec<u8> {
+        let mut overrides = format!(
+            concat!(
+                r#"<Override PartName="/word/document.xml" ContentType="{}"/>"#,
+                r#"<Override PartName="/word/comments.xml" ContentType="{}"/>"#,
+                r#"<Override PartName="/word/commentsExtended.xml" ContentType="{}"/>"#,
+            ),
+            package::MAIN_CONTENT_TYPE,
+            package::COMMENTS_CONTENT_TYPE,
+            package::COMMENTS_EXTENDED_CONTENT_TYPE,
+        );
+        let mut rel_entries = format!(
+            concat!(
+                r#"<Relationship Id="rC" Type="{}/comments" Target="comments.xml"/>"#,
+                r#"<Relationship Id="rCE" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="commentsExtended.xml"/>"#,
+            ),
+            NS_R,
+        );
+        let mut parts: Vec<(&str, String)> = vec![
+            (
+                "_rels/.rels",
+                format!(
+                    r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                ),
+            ),
+            ("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#)),
+            (
+                "word/comments.xml",
+                format!(
+                    r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+                ),
+            ),
+            ("word/commentsExtended.xml", comments_ext.to_string()),
+        ];
+        if let Some(cids) = comments_ids {
+            overrides.push_str(&format!(r#"<Override PartName="/word/commentsIds.xml" ContentType="{}"/>"#, package::COMMENTS_IDS_CONTENT_TYPE));
+            rel_entries.push_str(
+                r#"<Relationship Id="rCID" Type="http://schemas.microsoft.com/office/2016/09/relationships/commentsIds" Target="commentsIds.xml"/>"#,
+            );
+            parts.push(("word/commentsIds.xml", cids.to_string()));
+        }
+        parts
+            .push(("word/_rels/document.xml.rels", format!(r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}">{rel_entries}</Relationships>"#)));
+        parts.push((
+            "[Content_Types].xml",
+            format!(
+                r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>{overrides}</Types>"#
+            ),
+        ));
+        zip_parts(&parts)
+    }
+
+    #[test]
+    fn case1_commentex_literal_and_negative_controls() {
+        let literal_ext = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let literal_cids = format!(
+            r#"<?xml version="1.0"?><w16cid:commentsIds xmlns:w16cid="{NS_W16CID}"><w16cid:commentId w16cid:paraId="00000001" w16cid:durableId="00000001"/><w16cid:commentId w16cid:paraId="00000002" w16cid:durableId="00000002"/></w16cid:commentsIds>"#
+        );
+
+        let literal_report = doc_check(&commentex_package(&literal_ext, None));
+        assert_eq!(literal_report.verdict, Verdict::Pass, "{literal_report:?}");
+        assert!(literal_report.findings.is_empty(), "{literal_report:?}");
+
+        let literal_with_cids = doc_check(&commentex_package(&literal_ext, Some(&literal_cids)));
+        assert_eq!(literal_with_cids.verdict, Verdict::Pass, "{literal_with_cids:?}");
+        assert!(literal_with_cids.findings.is_empty(), "{literal_with_cids:?}");
+
+        // Negative control: genuinely dangling paraIdParent (literal spelling) produces COMMENTEX-LINK.
+        let dangling_ext = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000099"/></w15:commentsEx>"#
+        );
+        let dangling_report = doc_check(&commentex_package(&dangling_ext, None));
+        let links: Vec<_> = dangling_report.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+        assert_eq!(links.len(), 1, "{dangling_report:?}");
+        assert!(links[0].message.contains("paraIdParent 00000099"), "{dangling_report:?}");
+
+        // Negative control: unrelated unresolved element beside genuinely dangling paraIdParent still reports COMMENTEX-LINK.
+        let unrelated_ext = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY yr "2012">]><w15:commentsEx xmlns:w15="{NS_W15}"><q:vendor xmlns:q="http://schemas.microsoft.com/office/word/&yr;/wordml"/><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000099"/></w15:commentsEx>"#
+        );
+        let unrelated_report = doc_check(&commentex_package(&unrelated_ext, None));
+        assert!(
+            unrelated_report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK" && f.message.contains("paraIdParent 00000099")),
+            "{unrelated_report:?}"
+        );
+    }
+
+    #[test]
+    fn case1_commentex_per_element_entity_namespace_withholds_link() {
+        let per_elem_ext = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY yr "2012">]><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx xmlns:w15="http://schemas.microsoft.com/office/word/&yr;/wordml" w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let bytes = commentex_package(&per_elem_ext, None);
+        let report = doc_check(&bytes);
+        assert!(
+            !report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+            "entity-spelled commentEx must not manufacture COMMENTEX-LINK: {report:?}"
+        );
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        let full = validate_bytes(&bytes);
+        assert!(!full.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{full:?}");
+    }
+
+    #[test]
+    fn case1_commentex_root_entity_namespace_withholds_link() {
+        let literal_cids = format!(
+            r#"<?xml version="1.0"?><w16cid:commentsIds xmlns:w16cid="{NS_W16CID}"><w16cid:commentId w16cid:paraId="00000001" w16cid:durableId="00000001"/><w16cid:commentId w16cid:paraId="00000002" w16cid:durableId="00000002"/></w16cid:commentsIds>"#
+        );
+        let root_ext = r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY yr "2012">]><w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/&yr;/wordml"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#;
+
+        let root_alone = doc_check(&commentex_package(root_ext, None));
+        assert!(!root_alone.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{root_alone:?}");
+        assert_eq!(root_alone.verdict, Verdict::Incomplete, "{root_alone:?}");
+
+        let root_with_cids = doc_check(&commentex_package(root_ext, Some(&literal_cids)));
+        assert!(
+            !root_with_cids.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+            "root-level entity-spelled commentsEx must not manufacture commentsIds COMMENTEX-LINK: {root_with_cids:?}"
+        );
+        assert_eq!(root_with_cids.verdict, Verdict::Incomplete, "{root_with_cids:?}");
+    }
+
+    #[test]
+    fn case1_comments_ids_entity_namespace_withholds_link() {
+        let literal_ext = format!(
+            r#"<?xml version="1.0"?><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="00000001"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let per_elem_cids = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w16cid:commentsIds [<!ENTITY yr "2016">]><w16cid:commentsIds xmlns:w16cid="{NS_W16CID}"><w16cid:commentId xmlns:w16cid="http://schemas.microsoft.com/office/word/&yr;/wordml/cid" w16cid:paraId="00000001" w16cid:durableId="00000001"/><w16cid:commentId w16cid:paraId="00000002" w16cid:durableId="00000002"/></w16cid:commentsIds>"#
+        );
+        let report = doc_check(&commentex_package(&literal_ext, Some(&per_elem_cids)));
+        assert!(
+            !report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+            "entity-spelled commentId must not manufacture COMMENTEX-LINK: {report:?}"
+        );
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+    }
+
+    #[test]
+    fn case1_commentex_entity_para_id_attr_withholds_link() {
+        let entity_attr_ext = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w15:commentsEx [<!ENTITY p1 "00000001">]><w15:commentsEx xmlns:w15="{NS_W15}"><w15:commentEx w15:paraId="&p1;"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001"/></w15:commentsEx>"#
+        );
+        let report = doc_check(&commentex_package(&entity_attr_ext, None));
+        assert!(
+            !report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+            "entity-spelled w15:paraId must not manufacture COMMENTEX-LINK: {report:?}"
+        );
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
     }
 }

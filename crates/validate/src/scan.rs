@@ -5224,7 +5224,7 @@ fn aux_open<'a>(
     // The identifier of a definition is a join input: one this parse cannot read (an unresolved prefix, or a value
     // spelled through an entity) is an unknown definition, never an absent one.
     guard.unresolved |= watched
-        && id.w()
+        && (id.w() || id.local_w(NS_W15) || id.local_w(NS_W16CID))
         && attrs.iter().any(|a| {
             a.key.as_namespace_binding().is_none()
                 && (matches!(res.resolve_attribute(a.key).0, ResolveResult::Unknown(_)) || crate::xml::attr_value_legacy(a).is_none())
@@ -5908,6 +5908,8 @@ pub(crate) struct CommentEx {
     pub entries: Vec<(HexId, Option<HexId>)>,
     /// The per-category budget was exhausted while parsing.
     pub capped: bool,
+    /// A `commentEx` element or attribute had an unresolved namespace or unreadable value.
+    pub unresolved: bool,
 }
 
 /// Parse a commentsExtended part. `None` when it does not parse.
