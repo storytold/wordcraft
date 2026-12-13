@@ -820,6 +820,12 @@ impl StyleSheet {
     pub fn find(&self, name_or_id: &str) -> Option<&Style> {
         self.get(name_or_id).or_else(|| self.styles.iter().find(|s| s.name.eq_ignore_ascii_case(name_or_id)))
     }
+    /// Would naming the style `id` `name` give it another style's name (in any case) or id? Not when
+    /// it only keeps its own name.
+    pub fn name_taken(&self, id: &str, name: &str) -> bool {
+        !self.get(id).is_some_and(|s| s.name.eq_ignore_ascii_case(name))
+            && self.styles.iter().any(|s| s.id != id && (s.id == name || s.name.eq_ignore_ascii_case(name)))
+    }
     /// The Quick Styles gallery, in priority order.
     pub fn gallery(&self) -> Vec<&Style> {
         let mut v: Vec<&Style> = self.styles.iter().filter(|s| s.quick && !s.hidden && s.kind != StyleKind::Table).collect();

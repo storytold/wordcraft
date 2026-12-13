@@ -442,7 +442,7 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
     // A new name can't be another style's, nor, for a table style, Normal Table's (as in
     // `table.modifyStyle`).
     if let Some(n) = name.as_deref() {
-        if s.doc.styles.find(n).is_some_and(|x| x.id != id) {
+        if s.doc.styles.name_taken(&id, n) {
             return Err(CmdError::Failed(format!("a style named `{n}` already exists")));
         }
         if s.doc.styles.get(&id).is_some_and(|x| x.kind == StyleKind::Table) {

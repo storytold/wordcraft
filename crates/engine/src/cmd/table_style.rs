@@ -156,7 +156,7 @@ fn build_modified(s: &Session, v: &Value) -> Result<Style, CmdError> {
     let id = target(s, v)?;
     let rename = p::str(v, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     if let Some(n) = &rename
-        && s.doc.styles.find(n).is_some_and(|x| x.id != id)
+        && s.doc.styles.name_taken(&id, n)
     {
         return Err(CmdError::Failed(format!("a style named `{n}` already exists")));
     }

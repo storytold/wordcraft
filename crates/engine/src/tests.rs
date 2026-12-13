@@ -18132,6 +18132,28 @@ fn a_table_style_cant_take_normal_tables_names() {
     assert!(s.doc.styles.find("Padded").is_some());
 }
 
+/// A style keeps its id when it is renamed, so a later one can have that id as its name, in
+/// another case. Renaming the first back must still see the other's name.
+#[test]
+fn a_renamed_style_cant_take_back_a_name_now_anothers() {
+    for command in ["styles.modify", "table.modifyStyle"] {
+        let mut s = s();
+        run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+        run(&mut s, "table.newStyle", json!({"name": "Mine", "apply": false}));
+        run(&mut s, command, json!({"style": "Mine", "name": "Other"}));
+        assert_eq!(s.doc.styles.get("Mine").map(|x| x.name.as_str()), Some("Other"), "{command}: the id stays");
+        // Its old name is free until another style has it.
+        run(&mut s, command, json!({"style": "Other", "name": "Mine"}));
+        run(&mut s, command, json!({"style": "Mine", "name": "Other"}));
+        run(&mut s, "table.newStyle", json!({"name": "mine", "apply": false}));
+        assert!(s.run(command, &json!({"style": "Other", "name": "Mine"})).is_err(), "{command}: another style's name");
+        let named = s.doc.styles.styles.iter().filter(|x| x.name.eq_ignore_ascii_case("mine")).count();
+        assert_eq!(named, 1, "{command}");
+        // A style may be given its own name, in another case too.
+        run(&mut s, command, json!({"style": "Other", "name": "OTHER"}));
+        assert_eq!(s.doc.styles.get("Mine").map(|x| x.name.as_str()), Some("OTHER"), "{command}");
+    }
+}
 /// #5345: a picture copied in one session and pasted into another (so its internal clipboard is
 /// out of reach) comes through the HTML Copy returns, with its bytes, not as a dropped image.
 #[test]
