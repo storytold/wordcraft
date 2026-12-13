@@ -304,7 +304,6 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     acc.ran("XML-DOCTYPE");
     let mut roles = None;
     let mut alt_chunk_targets = None;
-    let mut custom_xml_targets = None;
     let mut incomplete = None;
     for entry in pkg.entries.iter().filter(|entry| !entry.is_dir && package::is_xml_part(pkg, &entry.name)) {
         let declared = match entry.decoded.as_deref() {
@@ -315,7 +314,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             None => None,
         };
         if let Some(form) = declared {
-            let role = classify_doctype_entry(pkg, &entry.name, form, &mut roles, &mut alt_chunk_targets, &mut custom_xml_targets);
+            let role = classify_doctype_entry(pkg, &entry.name, form, &mut roles, &mut alt_chunk_targets);
             let message = format!("{} contains a DOCTYPE declaration", entry.name);
             match resolve_doctype_cell(DOCTYPE_CELLS, role, form) {
                 Some(cell) if cell.disposition() == DoctypeDisposition::MeasuredAdverse => {
@@ -470,12 +469,11 @@ fn classify_doctype_entry(
     form: scan::DoctypeForm,
     roles: &mut Option<HashMap<String, scan::PartRole>>,
     alt_chunk_targets: &mut Option<HashSet<String>>,
-    custom_xml_targets: &mut Option<HashSet<String>>,
 ) -> Option<DoctypeRole> {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*2,type.HashMap*1,type.HashSet*2";
-        scope: "form-dependent part-role classification for XML-DOCTYPE matrix lookup; preserves base precedence when an entry matches multiple roles: internal forms check diagram definition paths and canonical footnotes relationships first, external forms check XHTML altChunk relationship and content-type evidence first, and otherwise adverse roles take precedence over non-adverse roles for that form using resolved main-document ownership, part content types, customXml targets, or uniquely resolved relationships owners";
+        collections: "field.content_types*2,field.reachable_custom_xml*2,type.HashMap*1,type.HashSet*1";
+        scope: "form-dependent part-role classification for XML-DOCTYPE matrix lookup; preserves base precedence when an entry matches multiple roles: internal forms check diagram definition paths and canonical footnotes relationships first, external forms check XHTML altChunk relationship and content-type evidence first, and otherwise adverse roles take precedence over non-adverse roles for that form using resolved main-document ownership, part content types, reached customXml targets, or uniquely resolved relationships owners";
         loss: "incomplete archive discovery or non-unique relationships owner withholds observed owner roles";
         fallback: "unclassified parts, Other declaration forms, and non-unique relationships owners return None and route through XML_DOCTYPE_UNMEASURED";
         package_loss: "independent";
@@ -530,7 +528,7 @@ fn classify_doctype_entry(
         if content_type == Some(package::CHART_CONTENT_TYPE) {
             return Some(DoctypeRole::ChartRels);
         }
-        if custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(owner) {
+        if pkg.reachable_custom_xml.contains(owner) {
             return Some(DoctypeRole::CustomXmlItemRels);
         }
         match content_type {
@@ -567,7 +565,7 @@ fn classify_doctype_entry(
             return Some(role);
         }
     }
-    if custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(lower.as_str()) {
+    if pkg.reachable_custom_xml.contains(lower.as_str()) {
         return Some(DoctypeRole::CustomXmlItem);
     }
     if let Some(role) = ct_role {

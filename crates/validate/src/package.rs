@@ -477,10 +477,8 @@ pub(crate) struct Package {
     pub reachable_trimmed: HashSet<String>,
     /// Lowercased names of the non-directory entries, for single-lookup existence checks.
     pub entry_names: HashSet<String>,
-    /// Lowercased custom XML targets selected by the same rooted walk.
+    /// Lowercased internal `customXml` targets reached by the rooted reachability walk.
     pub reachable_custom_xml: HashSet<String>,
-    /// Whether the rooted reachability walk met an open frontier from truncation or duplicates.
-    pub reachable_truncated: bool,
     /// Lowercased names of parts classified as XML by the single classification shared by loading,
     /// decoding and the XML pass (J4).
     pub xml_parts: HashSet<String>,
@@ -906,9 +904,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let collapsed_names_lower = build_collapsed_names_lower(&collapsed_names);
     let rels_index = build_rels_index(&rels);
     let entry_names = entries.iter().filter(|e| !e.is_dir).map(|e| e.name.to_ascii_lowercase()).collect();
-    let (reachable, reachable_custom_xml, walk_truncated, _) =
+    let (reachable, reachable_custom_xml, _, _) =
         reachability(&rels, &reader_collapsed_names, suffix_rels.as_ref(), unexamined_reader_dups, unexamined_duplicate_names.as_ref());
-    let reachable_truncated = unnamed_entry || walk_truncated;
     Some(Package {
         entries,
         entry_index,
@@ -931,7 +928,6 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         reachable_trimmed,
         entry_names,
         reachable_custom_xml,
-        reachable_truncated,
         xml_parts,
         xml_parts_complete,
         entries_truncated,
