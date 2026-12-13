@@ -2360,6 +2360,85 @@ fn para_has_cjk(p: &Paragraph) -> bool {
     if p.objects.is_empty() { p.text.chars().any(wordcraft_fonts::is_cjk) } else { p.plain_text().chars().any(wordcraft_fonts::is_cjk) }
 }
 
+fn push_text_run(p: &mut Paragraph, slice: &str, props: CharProps) {
+    if slice.is_empty() {
+        return;
+    }
+    p.text.push_str(slice);
+    match p.runs.last_mut() {
+        Some(last) if last.props == props => last.len += slice.len(),
+        _ => p.runs.push(wordcraft_doc::para::Run { len: slice.len(), props }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_matched_multi_run_token(
+    doc: &mut Document,
+    p: &mut Paragraph,
+    text_a: &str,
+    text_b: &str,
+    runs_a: &[(usize, &CharProps)],
+    runs_b: &[(usize, &CharProps)],
+    fallback: &CharProps,
+    fallback_b: &CharProps,
+    ctx: &DiffCtx<'_>,
+) {
+    let map_a_to_b = map_byte_offsets(text_a, text_b, ctx.opts);
+    let map_b_to_a = map_byte_offsets(text_b, text_a, ctx.opts);
+    let mut splits = Vec::with_capacity(runs_a.len() + runs_b.len() + 2);
+    splits.extend([0, text_b.len()]);
+    let mut off_b = 0;
+    for &(len, _) in runs_b {
+        off_b += len;
+        if off_b < text_b.len() {
+            splits.push(off_b);
+        }
+    }
+    let mut off_a = 0;
+    for &(len, _) in runs_a {
+        off_a += len;
+        if off_a < text_a.len() {
+            let b_split = map_a_to_b.get(off_a).copied().unwrap_or(text_b.len());
+            if b_split < text_b.len() && text_b.is_char_boundary(b_split) {
+                splits.push(b_split);
+            }
+        }
+    }
+    splits.sort_unstable();
+    splits.dedup();
+    let (mut idx_a, mut acc_a, mut idx_b, mut acc_b) = (0, 0, 0, 0);
+    for w in splits.windows(2) {
+        let (b0, b1) = (w[0], w[1]);
+        let slice = text_b.get(b0..b1).unwrap_or("");
+        if slice.is_empty() {
+            continue;
+        }
+        let a0 = map_b_to_a.get(b0).copied().unwrap_or(0);
+        let old_props = advance_run(runs_a, &mut idx_a, &mut acc_a, a0, fallback).clone();
+        let props = if ctx.plain_revised {
+            old_props
+        } else {
+            let raw_b = advance_run(runs_b, &mut idx_b, &mut acc_b, b0, fallback_b);
+            let p_b = CharProps { ins: None, del: None, fmt_change: None, ..raw_b.clone() };
+            same_token_props(doc, &old_props, &p_b, ctx)
+        };
+        push_text_run(p, slice, props);
+    }
+}
+
+fn emit_deleted_runs(p: &mut Paragraph, text_a: &str, runs_a: &[(usize, &CharProps)], del: u32) {
+    let mut off = 0;
+    for &(len, raw) in runs_a {
+        let slice = text_a.get(off..off + len).unwrap_or("");
+        off += len;
+        if !slice.is_empty() {
+            let mut props = raw.clone();
+            props.del.get_or_insert(del);
+            push_text_run(p, slice, props);
+        }
+    }
+}
+
 /// Diffs two matched paragraphs either at word granularity or at character granularity according
 /// to `ctx.opts.characters`. When character-level diff is requested but either paragraph exceeds
 /// [`MAX_CHAR_DIFF`] characters, falls back to word-level diff and increments `ctx.char_fallbacks`
@@ -2441,51 +2520,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                     let runs_a = a_props.runs_in(range_a);
                     let runs_b = b_props.runs_in(range_b);
                     if runs_a.len() > 1 || runs_b.len() > 1 {
-                        let map_a_to_b = map_byte_offsets(text_a, text_b, ctx.opts);
-                        let map_b_to_a = map_byte_offsets(text_b, text_a, ctx.opts);
-                        let mut splits = Vec::with_capacity(runs_a.len() + runs_b.len() + 2);
-                        splits.extend([0, text_b.len()]);
-                        let mut off_b = 0;
-                        for &(len, _) in &runs_b {
-                            off_b += len;
-                            if off_b < text_b.len() {
-                                splits.push(off_b);
-                            }
-                        }
-                        let mut off_a = 0;
-                        for &(len, _) in &runs_a {
-                            off_a += len;
-                            if off_a < text_a.len() {
-                                let b_split = map_a_to_b.get(off_a).copied().unwrap_or(text_b.len());
-                                if b_split < text_b.len() && text_b.is_char_boundary(b_split) {
-                                    splits.push(b_split);
-                                }
-                            }
-                        }
-                        splits.sort_unstable();
-                        splits.dedup();
-                        let (mut idx_a, mut acc_a, mut idx_b, mut acc_b) = (0, 0, 0, 0);
-                        for w in splits.windows(2) {
-                            let (b0, b1) = (w[0], w[1]);
-                            let slice = text_b.get(b0..b1).unwrap_or("");
-                            if slice.is_empty() {
-                                continue;
-                            }
-                            let a0 = map_b_to_a.get(b0).copied().unwrap_or(0);
-                            let old_props = advance_run(&runs_a, &mut idx_a, &mut acc_a, a0, &fallback).clone();
-                            let props = if ctx.plain_revised {
-                                old_props
-                            } else {
-                                let raw_b = advance_run(&runs_b, &mut idx_b, &mut acc_b, b0, &fallback_b);
-                                let p_b = CharProps { ins: None, del: None, fmt_change: None, ..raw_b.clone() };
-                                same_token_props(doc, &old_props, &p_b, ctx)
-                            };
-                            p.text.push_str(slice);
-                            match p.runs.last_mut() {
-                                Some(last) if last.props == props => last.len += slice.len(),
-                                _ => p.runs.push(wordcraft_doc::para::Run { len: slice.len(), props }),
-                            }
-                        }
+                        emit_matched_multi_run_token(doc, &mut p, text_a, text_b, &runs_a, &runs_b, &fallback, &fallback_b, ctx);
                         i += 1;
                         j += 1;
                         continue;
@@ -2506,20 +2541,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 if let Some(Tok::Text(text_a, range_a)) = ta.get(i) {
                     let runs_a = a_props.runs_in(range_a);
                     if runs_a.len() > 1 {
-                        let mut off = 0;
-                        for (len, raw) in runs_a {
-                            let slice = text_a.get(off..off + len).unwrap_or("");
-                            off += len;
-                            if !slice.is_empty() {
-                                let mut props = raw.clone();
-                                props.del.get_or_insert(ctx.del);
-                                p.text.push_str(slice);
-                                match p.runs.last_mut() {
-                                    Some(last) if last.props == props => last.len += slice.len(),
-                                    _ => p.runs.push(wordcraft_doc::para::Run { len: slice.len(), props }),
-                                }
-                            }
-                        }
+                        emit_deleted_runs(&mut p, text_a, &runs_a, ctx.del);
                         i += 1;
                         continue;
                     }
