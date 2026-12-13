@@ -3202,6 +3202,30 @@ fn modify_style_displays_distributed_alignment_label() {
     assert!(left_entries.iter().all(|e| e.value().map(String::as_str) != Some("distribute")));
 }
 
+/// #5833: if `bidi` changes while Modify Style is open, visual indents and alignment convert
+/// using the current direction rather than the stale opening direction.
+#[test]
+fn modify_style_uses_current_direction_when_bidi_changes_while_open() {
+    let mut app = app_with("Hello");
+    app.run("styles.create", json!({"name": "FlipDir", "basedOn": "Normal"})).unwrap();
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+
+    let id = open_named(&mut h, "modifyStyle", json!({"style": "FlipDir"}));
+    h.state_mut().run("styles.modify", json!({"style": "FlipDir", "para": {"bidi": true}})).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().dialog_host.set_json_field(&ctx, id, "left", json!(30.0)).unwrap();
+    h.state_mut().dialog_host.set_json_field(&ctx, id, "align", json!("right")).unwrap();
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let st = h.state().session.doc.styles.get("FlipDir").unwrap();
+    assert_eq!(st.para.bidi, Some(true), "agent direction change is preserved");
+    assert_eq!(st.para.indent_right, Some(30.0), "visual Left in RTL maps to logical indentRight");
+    assert_eq!(st.para.indent_left, None, "logical indentLeft is untouched");
+    assert_eq!(st.para.align, Some(wordcraft_doc::Align::Left), "visual right in RTL maps to logical Left");
+}
+
 /// #5833: opening Modify Style and clicking OK with no edits preserves the style's own properties
 /// without saving unedited values, so derived styles continue inheriting updates from their base style.
 #[test]
