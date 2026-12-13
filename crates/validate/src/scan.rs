@@ -1617,7 +1617,9 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
             pending_dml_findings: Vec::new(),
         });
         if !state.alt_noted {
-            acc.note(format!("{part} contains mc:AlternateContent; its contents were skipped"));
+            acc.note(format!(
+                "{part} contains mc:AlternateContent; its branch contents were skipped by the reference, content-part and structure/pairing checks"
+            ));
             state.alt_noted = true;
         }
         if let Some(f) = state.frames.last_mut()

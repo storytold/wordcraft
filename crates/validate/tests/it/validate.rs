@@ -8564,3 +8564,58 @@ fn dml_coordinate_profile_branch_decision_table() {
         }
     }
 }
+
+#[test]
+fn alternate_content_coverage_note_names_skipping_checks() {
+    let mut doc = Doc::minimal();
+    doc.set_document(
+        r#"<w:p><mc:AlternateContent><mc:Choice Requires="w"><w:r><w:t>a</w:t></w:r></mc:Choice><mc:Fallback><w:r><w:t>b</w:t></w:r></mc:Fallback></mc:AlternateContent></w:p>"#,
+    );
+    let report = validate(&doc);
+    assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.findings);
+    let expected = "word/document.xml contains mc:AlternateContent; its branch contents were skipped by the reference, content-part and structure/pairing checks";
+    assert!(
+        report.coverage_notes.iter().any(|note| note == expected),
+        "expected scoped AlternateContent coverage note, got: {:?}",
+        report.coverage_notes
+    );
+    assert!(
+        !report.coverage_notes.iter().any(|note| note.contains("its contents were skipped")),
+        "coverage note must not claim contents were skipped wholesale: {:?}",
+        report.coverage_notes
+    );
+}
+
+#[test]
+fn dml_coordinate_fallback_finding_and_alternate_content_note_agree() {
+    let expected_note = "word/document.xml contains mc:AlternateContent; its branch contents were skipped by the reference, content-part and structure/pairing checks";
+
+    // Leading mc:Fallback carrying fractional DML geometry produces DML-COORDINATE Error findings
+    // from the branch contents alongside the scoped coverage note.
+    let mut leading_fallback = Doc::minimal();
+    leading_fallback.set(
+        "word/document.xml",
+        document_xml(
+            r#"<w:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:r><mc:AlternateContent><mc:Fallback><w:drawing><wp:inline><wp:extent cx="100" cy="100"/><wp:docPr id="1" name="Shape"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr><a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:arcTo wR="407.666666666667" hR="407.666666666667" stAng="0" swAng="cd4"/></a:path></a:pathLst></a:custGeom></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Fallback></mc:AlternateContent></w:r></w:p>"#,
+        ),
+    );
+    let leading_report = validate(&leading_fallback);
+    assert_eq!(leading_report.verdict, Verdict::Fail, "{:?}", leading_report.findings);
+    let leading_dml: Vec<_> =
+        leading_report.findings.iter().filter(|f| f.rule == "DML-COORDINATE" && f.part.as_deref() == Some("word/document.xml")).collect();
+    assert_eq!(leading_dml.len(), 2, "{leading_dml:?}");
+    assert!(leading_dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{leading_dml:?}");
+    assert!(leading_report.coverage_notes.iter().any(|note| note == expected_note), "{:?}", leading_report.coverage_notes);
+    assert!(!leading_report.coverage_notes.iter().any(|note| note.contains("its contents were skipped")), "{:?}", leading_report.coverage_notes);
+
+    // Calibration fixture 29 (fractional DML geometry in mc:Fallback behind a supported mc:Choice)
+    // likewise emits DML-COORDINATE findings alongside the scoped coverage note.
+    let fixture_report = validate_bytes(include_bytes!("../../corpus/calibration/29-dml-fallback-fractional.docx"));
+    assert_eq!(fixture_report.verdict, Verdict::Pass, "{:?}", fixture_report.findings);
+    let fixture_dml: Vec<_> =
+        fixture_report.findings.iter().filter(|f| f.rule == "DML-COORDINATE" && f.part.as_deref() == Some("word/document.xml")).collect();
+    assert_eq!(fixture_dml.len(), 2, "{fixture_dml:?}");
+    assert!(fixture_dml.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::Observed), "{fixture_dml:?}");
+    assert!(fixture_report.coverage_notes.iter().any(|note| note == expected_note), "{:?}", fixture_report.coverage_notes);
+    assert!(!fixture_report.coverage_notes.iter().any(|note| note.contains("its contents were skipped")), "{:?}", fixture_report.coverage_notes);
+}
