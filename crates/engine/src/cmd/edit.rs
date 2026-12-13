@@ -54,7 +54,9 @@ fn has_markdown_sel(s: &Session) -> Option<&'static str> {
     if super::canvas::selected_member(s).is_some() {
         return Some("a shape inside a drawing canvas has no Markdown form");
     }
-    if let Some((_, InlineObject::Shape { .. } | InlineObject::Group { .. })) = super::objects::object_selection(s) {
+    // Whole cells copy as a table, even when a cell's only text is one shape's.
+    let picked = if s.cell_range().is_some() { None } else { super::objects::object_selection(s) };
+    if let Some((_, InlineObject::Shape { .. } | InlineObject::Group { .. })) = picked {
         return Some("a shape, group or drawing canvas has no Markdown form");
     }
     has_sel(s)

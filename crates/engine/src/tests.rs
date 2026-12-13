@@ -2790,6 +2790,15 @@ fn copy_as_markdown_puts_the_markdown_source_on_the_clipboard() {
     let held = c.clipboard_text.clone();
     assert!(c.run("edit.copyMarkdown", &json!({})).is_err(), "copied: {:?}", c.clipboard_text);
     assert_eq!(c.clipboard_text, held);
+    // A whole cell holding only a shape covers the shape's text too, but it is a cell: it copies
+    // as a table.
+    let mut c = self::s();
+    run(&mut c, "insert.table", json!({"rows": 1, "cols": 2}));
+    run(&mut c, "insert.shape", json!({"kind": "rectangle", "width": 50, "height": 30}));
+    run(&mut c, "table.selectCell", json!({}));
+    assert!(c.cell_range().is_some() && crate::cmd::objects::object_selection(&c).is_some());
+    let md = run(&mut c, "edit.copyMarkdown", json!({}))["text"].as_str().unwrap_or_default().to_string();
+    assert!(md.contains('|'), "the cell copies as a table: {md}");
 
     // A block selection copies its rows alone, as Copy does.
     let mut s = column_doc();
