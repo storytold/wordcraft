@@ -293,6 +293,7 @@ impl<'a> OptionsModel<'a> {
             ],
             "advanced" => vec![
                 ("advanced.typingReplacesSelection", Bool(prefs.typing_replaces_selection)),
+                ("advanced.pasteAdjustsSpacing", Bool(prefs.paste_adjusts_spacing)),
                 ("advanced.insertKeyOvertype", Bool(prefs.insert_key_overtype)),
                 ("advanced.overtype", Bool(prefs.overtype)),
                 ("advanced.alignmentGuides", Bool(ui.alignment_guides)),
@@ -575,6 +576,9 @@ impl PreferencesModel for OptionsModel<'_> {
                 Some(tl!("Editing")),
                 vec![
                     b("advanced.typingReplacesSelection", tl!("Typing replaces selected text"), prefs.typing_replaces_selection),
+                    b("advanced.pasteAdjustsSpacing", tl!("Adjust spaces when pasting after punctuation"), prefs.paste_adjusts_spacing).help(tl!(
+                        "On: words pasted right after . , ; : ! or ? get the missing space in front of them. Turn it off to paste code, addresses or data exactly as copied."
+                    )),
                     b("advanced.insertKeyOvertype", tl!("Use the Insert key to switch overtype on and off"), prefs.insert_key_overtype),
                     b("advanced.overtype", tl!("Overtype (typing replaces the characters after the caret)"), prefs.overtype),
                     b("advanced.alignmentGuides", tl!("Show alignment guides when moving pictures and shapes"), app.ui.alignment_guides).help(tl!(
@@ -719,6 +723,7 @@ impl PreferencesModel for OptionsModel<'_> {
             ("accessibility.readAloudSpeed", Float(v)) => self.run("readAloud.speed", json!({"value": v})),
             ("accessibility.skipCitations", Bool(v)) => self.run("readAloud.skipCitations", json!({"value": v})),
             ("advanced.typingReplacesSelection", Bool(v)) => self.options(json!({"typingReplacesSelection": v})),
+            ("advanced.pasteAdjustsSpacing", Bool(v)) => self.options(json!({"pasteAdjustsSpacing": v})),
             ("advanced.insertKeyOvertype", Bool(v)) => self.options(json!({"insertKeyOvertype": v})),
             ("advanced.overtype", Bool(v)) => self.options(json!({"overtype": v})),
             ("advanced.alignmentGuides", Bool(v)) => self.run("ui.alignmentGuides", json!({"value": v})),
