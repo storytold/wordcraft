@@ -1891,16 +1891,18 @@ fn check_chart_external_data(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     chart_keys.sort_unstable();
     for part in chart_keys {
         let part_id = PartId::new(part);
-        if xml.parts.keys().any(|id| *id == part_id) {
-            continue;
-        }
+        let reason = match xml.parts.get(&part_id) {
+            Some(facts) if facts.syntax == Completeness::Complete => continue,
+            Some(_) => "its XML scan was incomplete; CHART-EXTERNAL-DATA did not check every c:externalData reference in it",
+            None => "had no XML scan record; CHART-EXTERNAL-DATA did not check it",
+        };
         let display = match package::canonical_entry(pkg, part) {
             Resolution::One(name) => name,
             Resolution::Absent => part.to_string(),
             Resolution::Ambiguous(_) => part.to_string(),
             Resolution::Unknown(_) => part.to_string(),
         };
-        acc.note(format!("{display} was identified as a chart part but had no XML scan record; CHART-EXTERNAL-DATA did not check it"));
+        acc.note(format!("{display} was identified as a chart part but {reason}"));
         acc.set_incomplete();
     }
     let chart_external_data = xml.chart_external_data();
@@ -8688,6 +8690,67 @@ mod budget_tests {
         let full_external = validate_bytes(&capped_external_zip);
         assert_eq!(full_external.verdict, Verdict::Fail, "{full_external:?}");
         assert_eq!(full_external.findings.iter().filter(|f| f.rule == "CHART-EXTERNAL-DATA").count(), 1, "{full_external:?}");
+    }
+
+    fn unlinked_external_chart_zip(chart_xml: &str) -> Vec<u8> {
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/charts/chart1.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::CHART_CONTENT_TYPE
+        );
+        let chart_rels =
+            rels(&format!(r#"<Relationship Id="rIdExt" Type="{NS_R}/package" Target="file:///C:/workbooks/data.xlsx" TargetMode="External"/>"#));
+        tiny_zip(&[
+            ("[Content_Types].xml", ct.into_bytes()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+            ("word/charts/chart1.xml", chart_xml.as_bytes().to_vec()),
+            ("word/charts/_rels/chart1.xml.rels", chart_rels),
+        ])
+    }
+
+    /// A chart part whose XML scan stops before `c:externalData` (duplicate attribute) still gets
+    /// a `PartFacts` record with `Completeness::Incomplete`, so `CHART-EXTERNAL-DATA` must record
+    /// coverage loss and mark the run `Incomplete` instead of passing.
+    #[test]
+    fn chart_external_data_stopped_scan_before_external_data_marks_incomplete() {
+        let chart_xml = format!(
+            r#"<?xml version="1.0"?><c:chartSpace xmlns:c="{NS_C}" xmlns:r="{NS_R}"><c:chart x="1" x="2"/><c:externalData r:id="rIdExt"/></c:chartSpace>"#
+        );
+        let report = validate_bytes(&unlinked_external_chart_zip(&chart_xml));
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(report.coverage_notes.iter().any(|n| n.contains("word/charts/chart1.xml") && n.contains("CHART-EXTERNAL-DATA")), "{report:?}");
+        assert!(!report.findings.iter().any(|f| f.rule == "CHART-EXTERNAL-DATA"), "{report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == "XML-MALFORMED"), "{report:?}");
+    }
+
+    /// When a chart part's `c:externalData` appears before a malformed element, the retained
+    /// prefix still fires `CHART-EXTERNAL-DATA` with `Verdict::Fail` while recording scan
+    /// incompleteness in coverage notes.
+    #[test]
+    fn chart_external_data_stopped_scan_retains_prefix_finding() {
+        let chart_xml = format!(
+            r#"<?xml version="1.0"?><c:chartSpace xmlns:c="{NS_C}" xmlns:r="{NS_R}"><c:externalData r:id="rIdExt"/><c:chart x="1" x="2"/></c:chartSpace>"#
+        );
+        let report = validate_bytes(&unlinked_external_chart_zip(&chart_xml));
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        assert_eq!(report.findings.iter().filter(|f| f.rule == "CHART-EXTERNAL-DATA").count(), 1, "{report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == "XML-MALFORMED"), "{report:?}");
+        assert!(report.coverage_notes.iter().any(|n| n.contains("word/charts/chart1.xml") && n.contains("CHART-EXTERNAL-DATA")), "{report:?}");
+    }
+
+    /// Well-formed control for the unlinked external-data chart: fails with exactly one
+    /// `CHART-EXTERNAL-DATA` finding and emits no chart coverage-loss note.
+    #[test]
+    fn chart_external_data_well_formed_control_has_no_coverage_note() {
+        let chart_xml = format!(
+            r#"<?xml version="1.0"?><c:chartSpace xmlns:c="{NS_C}" xmlns:r="{NS_R}"><c:chart><c:plotArea/></c:chart><c:externalData r:id="rIdExt"/></c:chartSpace>"#
+        );
+        let report = validate_bytes(&unlinked_external_chart_zip(&chart_xml));
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        assert_eq!(report.findings.iter().filter(|f| f.rule == "CHART-EXTERNAL-DATA").count(), 1, "{report:?}");
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("CHART-EXTERNAL-DATA")), "{report:?}");
     }
 
     /// The #5982 exemption is per-owner: when the MAIN part's
