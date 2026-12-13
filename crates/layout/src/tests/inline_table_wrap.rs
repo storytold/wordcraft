@@ -2,7 +2,7 @@
 use super::lay;
 use crate::{Arc, Block, DocLayout, Document, Path, Placed, Rect, StoryRef};
 use wordcraft_doc::para::{Anchor, Float, InlineObject, LINE_BREAK, ShapeKind, Wrap, WrapText};
-use wordcraft_doc::props::{HeightRule, LineSpacing, TableFloat};
+use wordcraft_doc::props::{HeightRule, LineSpacing, Rgb, TableFloat, VMerge};
 use wordcraft_doc::wrap::WrapPolygon;
 use wordcraft_doc::{Paragraph, PartKind, Table, para_block};
 
@@ -315,4 +315,83 @@ fn inline_table_fits_the_remainder_of_a_side_span_beside_a_footer_table() {
     let (page, _, y) = paragraph(&l, 2);
     assert_eq!(page, 0);
     assert!(y >= cell.bottom() - EPS);
+}
+
+#[test]
+fn inline_table_resumes_below_a_drawing_without_repeating_its_header() {
+    let mut doc = cover(Wrap::BehindText, WrapText::BothSides, false);
+    let width = doc.last_section.text_width();
+    let tbl = table(&mut doc, width, 10);
+    tbl.rows[0].props.header = true;
+    for row in &mut tbl.rows {
+        row.props.height = Some(20.0);
+        row.props.height_rule = HeightRule::Exact;
+    }
+    let Block::Para(kept) = Arc::make_mut(&mut tbl.rows[7].cells[0].blocks[0]) else { unreachable!() };
+    kept.props.keep_next = Some(true);
+
+    let control = lay(&doc);
+    // Row seven fits above the drawing by itself. Its next row needs to go below, so
+    // before putting the kept row down the table needs to move both to the next fragment.
+    let cut = cells(&control, 0)[7].1.bottom() + 1.0;
+    let margin_top = doc.last_section.margin_top;
+    let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { unreachable!() };
+    let InlineObject::Image { h, float, .. } = &mut p.objects[0] else { unreachable!() };
+    *h = 96.0;
+    float.wrap = Wrap::Square;
+    float.y = cut - margin_top;
+
+    let l = lay(&doc);
+    assert_eq!(l.pages.len(), 1, "rows fit above and below the drawing in the same column");
+    let picture = drawing(&l);
+    let cells = cells(&l, 0);
+    assert!(cells.iter().map(|(row, _)| *row).eq(0..10), "one header and each body row in order");
+    assert!(cells[6].1.bottom() <= picture.y + EPS);
+    assert!(cells[7].1.y >= picture.bottom() - EPS, "kept rows start together below the drawing");
+    assert!((cells[7].1.bottom() - cells[8].1.y).abs() < EPS);
+    assert!(cells.iter().all(|(_, cell)| (cell.x - cells[0].1.x).abs() < EPS));
+    let (page, _, y) = paragraph(&l, 2);
+    assert_eq!(page, 0);
+    assert!(y >= cells.last().unwrap().1.bottom() - EPS);
+}
+
+#[test]
+fn inline_table_closes_and_reopens_merged_cell_shading_around_a_drawing_gap() {
+    const MERGE_COLOR: Rgb = Rgb(213, 77, 133);
+    let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
+    let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { unreachable!() };
+    let InlineObject::Image { h, float, .. } = &mut p.objects[0] else { unreachable!() };
+    *h = 96.0;
+    float.y = 105.0;
+    let width = doc.last_section.text_width();
+    let mut tbl = Table::new(10, 2, width);
+    tbl.props.style = None;
+    tbl.props.width = Some(width);
+    tbl.props.fixed = true;
+    for (i, row) in tbl.rows.iter_mut().enumerate() {
+        row.props.height = Some(20.0);
+        row.props.height_rule = HeightRule::Exact;
+        row.cells[0].props.vmerge = match i {
+            2 => VMerge::Restart,
+            3..=7 => VMerge::Continue,
+            _ => VMerge::None,
+        };
+    }
+    tbl.rows[2].cells[0].props.shading = Some(MERGE_COLOR);
+    doc.insert_block(StoryRef::Body, &Path::top(1), Block::Table(tbl)).unwrap();
+
+    let l = lay(&doc);
+    assert_eq!(l.pages.len(), 1);
+    let picture = drawing(&l);
+    let fills: Vec<Rect> = l.pages[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Placed::Fill { rect, color } if *color == MERGE_COLOR => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    assert!(fills.iter().any(|rect| rect.bottom() <= picture.y + EPS && rect.h > EPS));
+    assert!(fills.iter().any(|rect| rect.y >= picture.bottom() - EPS && rect.h > EPS));
+    assert!(fills.iter().all(|rect| rect.bottom() <= picture.y + EPS || rect.y >= picture.bottom() - EPS));
 }

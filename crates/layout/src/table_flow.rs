@@ -279,6 +279,33 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         }
     }
     let repeated_height: f32 = header_rows.iter().filter_map(|i| tl.rows.get(*i)).map(|r| r.height).sum();
+    let doc = ctx.doc;
+    let kept_next_cannot_start = |ri: usize, room: f32, page_height: f32| {
+        if ri.checked_sub(1).and_then(|prev| kept.get(prev)).is_some_and(|&(end, _)| end >= ri) {
+            return false;
+        }
+        kept.get(ri).is_some_and(|&(end, height)| {
+            if end == ri {
+                return false;
+            }
+            let (Some(next), Some(laid)) = (t.rows.get(end), tl.rows.get(end)) else { return false };
+            height <= page_height + 0.01 && !row_can_start(doc, next, laid, room - height, page_height)
+        })
+    };
+    let resume_here = |ctx: &mut Ctx,
+                       pb: &PageBuilder,
+                       (boundary, x): (f32, f32),
+                       (ri, row): (usize, &table::RowLayout),
+                       remaining: f32,
+                       headers: f32| {
+        if boundary >= pb.bottom {
+            return None;
+        }
+        let top = boundary.max(pb.y);
+        let start = fit_inline_fragment(ctx, pb, &tl, remaining + headers, headers + row.height + row.edge, (top, Some(x)))?;
+        let room = pb.bottom.min(start.bottom) - start.top - headers;
+        row_can_start(ctx.doc, t.rows.get(ri)?, row, room, pb.bottom - pb.top - headers).then_some(start)
+    };
     let advance_fragment = |ctx: &mut Ctx, pb: &mut PageBuilder, (ri, row): (usize, &table::RowLayout), remaining: f32, headers: f32| {
         // A drawing can leave too little room even after a column advance. Allow the remaining
         // columns and a new page before leaving the oversized-row behavior to the row placer.
@@ -302,10 +329,10 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             advances_left -= 1;
         }
     };
-    // The page of the last body row placed, and the closing borders of its merges that run on
-    // (drawn if the next row starts a new page).
-    let last_page = std::cell::Cell::new((0u32, usize::MAX));
-    // Where the items of this table's rows on the page and column start; none before a row is placed.
+    // The preceding fragment of a merge closes at its last row. Reset this when a gap
+    // in the same column starts the next fragment, just as on a page or column break.
+    let last_region = std::cell::Cell::new(None);
+    // Where the items of this table's current fragment start; none before a body row is placed.
     let page_from = std::cell::Cell::new(None::<usize>);
     let pending_end: std::cell::RefCell<Vec<Placed>> = std::cell::RefCell::new(Vec::new());
     let pending_spans: std::cell::RefCell<Vec<(f32, f32)>> = std::cell::RefCell::new(Vec::new());
@@ -314,9 +341,10 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         let y = pb.y;
         let limit = pb.bottom.min(bottom).max(y + row.height);
         // A merged cell runs over the pages of its rows: on each its area is the rows there.
-        let starts_page = body && last_page.get() != (pb.number, pb.col);
+        let region = Some((pb.number, pb.col));
+        let starts_fragment = body && last_region.get() != region;
         if body {
-            last_page.set((pb.number, pb.col));
+            last_region.set(region);
             *pending_end.borrow_mut() = row
                 .merge
                 .end
@@ -330,12 +358,12 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             *pending_spans.borrow_mut() = row.merge.spans.iter().map(|&(mx, mw)| (x + mx, mw)).collect();
         }
         if let Some(pg) = pb.page() {
-            if starts_page {
+            if starts_fragment {
                 page_from.set(Some(pg.items.len()));
             }
             // Continuing shading and pictures go under the row's content and borders.
             // The merge's opening border still goes above the row.
-            let top = if starts_page { row.merge.top.as_slice() } else { &[] };
+            let top = if starts_fragment { row.merge.top.as_slice() } else { &[] };
             let is_background = |it: &&Placed| matches!(it, Placed::Fill { .. } | Placed::Clip { .. });
             let backgrounds = top.iter().filter(is_background);
             let rules = top.iter().filter(|it| !is_background(it));
@@ -359,13 +387,13 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         pb.y += row.height;
         pb.content_bottom = pb.content_bottom.max(pb.y);
     };
-    // The page ends here: close the merges running on to the next one.
+    // The fragment ends here: close the merges that run on.
     let close_merges = |pb: &mut PageBuilder| {
         let end = std::mem::take(&mut *pending_end.borrow_mut());
         let spans = std::mem::take(&mut *pending_spans.borrow_mut());
         let bottom = pb.y;
         if let Some(pg) = pb.page() {
-            // Only the merged cells' areas end with the last row on the page (#9191).
+            // Only merged cell areas end with the last row of this fragment (#9191).
             for it in pg.items.iter_mut().skip(page_from.get().unwrap_or(usize::MAX)) {
                 if let Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } = it
                     && in_spans(&spans, rect)
@@ -378,6 +406,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             pg.items.extend(end);
         }
         page_from.set(None);
+        last_region.set(None);
     };
     // Measured in Word: an at-least row's minimum height is reserved, not split. Where less room
     // than that is left on a page that already holds something, the row starts the next page
@@ -397,7 +426,13 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         let room = pb.bottom.min(fragment_bottom) - pb.y - repeated_height;
         let splittable = !t.rows.get(first).is_some_and(|r| r.props.cant_split);
         if row.height + row.edge > room + 0.01 && (short_of_min(first, room) || !(splittable && split_keeping_nested(ctx.doc, row, room).is_some())) {
-            (x, fragment_bottom) = advance_fragment(ctx, pb, (first, row), bound(remaining) - repeated_height, repeated_height);
+            let height = bound(remaining) - repeated_height;
+            if let Some(start) = resume_here(ctx, pb, (fragment_bottom, x), (first, row), height, repeated_height) {
+                pb.y = start.top;
+                fragment_bottom = start.bottom;
+            } else {
+                (x, fragment_bottom) = advance_fragment(ctx, pb, (first, row), height, repeated_height);
+            }
         }
     }
     // For the move-on rule, the table's own header rows at the top of a page leave it empty.
@@ -441,15 +476,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 && !pb.web
                 && (obstructed || (!pb.at_top() && !fresh))
                 && rest.is_none()
-                && ri.checked_sub(1).and_then(|prev| kept.get(prev)).is_none_or(|&(end, _)| end < ri)
-                && kept.get(ri).is_some_and(|&(end, height)| {
-                    if end == ri {
-                        return false;
-                    }
-                    let (Some(next), Some(laid)) = (t.rows.get(end), tl.rows.get(end)) else { return false };
-                    let page_height = pb.bottom - body_top - repeated_height;
-                    height <= page_height + 0.01 && !row_can_start(ctx.doc, next, laid, bottom - pb.y - height, page_height)
-                });
+                && kept_next_cannot_start(ri, bottom - pb.y, pb.bottom - body_top - repeated_height);
             // A row another row follows needs room for the border below it too (measured in Word).
             if pb.y + cur.height + cur.edge <= bottom + 0.01 && !defer_kept {
                 break;
@@ -476,17 +503,29 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                     rest = Some(b);
                 }
                 // Like Word, a row that does not fit on an empty page, or under the header rows
-                // repeated there, can run into the bottom margin. An earlier fragment
-                // boundary is an obstruction, so the row continues in the next region instead.
+                // repeated there, can run into the bottom margin. A drawing boundary requires
+                // another fragment before the rest of the row can be placed.
                 None if !obstructed && (pb.at_top() || fresh) => break,
                 None => {}
+            }
+            let next = rest.as_ref().unwrap_or(row);
+            let height = bound(remaining - f64::from(row.height) + f64::from(next.height));
+            // Keep the table's x in this column. Close and reopen merges around the gap without
+            // repeating the header unless the table actually moves to another region.
+            if let Some(start) = resume_here(ctx, pb, (fragment_bottom, x), (ri, next), height, 0.0)
+                && (rest.is_some()
+                    || !kept_next_cannot_start(ri, pb.bottom.min(start.bottom) - start.top, pb.bottom - body_top - repeated_height))
+            {
+                close_merges(pb);
+                pb.y = start.top;
+                fragment_bottom = start.bottom;
+                fresh = false;
+                continue;
             }
             close_merges(pb);
             // Size and position the next fragment with its repeated headers, before drawing them.
             let repeat = ri >= header_rows.len() && ctx.header_repeats.saturating_add(header_cost) <= header_cap;
             let headers = if repeat { repeated_height } else { 0.0 };
-            let next = rest.as_ref().unwrap_or(row);
-            let height = bound(remaining - f64::from(row.height) + f64::from(next.height));
             (x, fragment_bottom) = advance_fragment(ctx, pb, (ri, next), height, headers);
             if repeat {
                 ctx.header_repeats = ctx.header_repeats.saturating_add(header_cost);
@@ -623,12 +662,32 @@ fn float_table_x(pb: &PageBuilder, w: f32, f: &TableFloat, legacy: f32, mirror: 
     if f.h_align.is_none() { x - legacy } else { x }
 }
 
+struct FragmentStart {
+    x: f32,
+    top: f32,
+    bottom: f32,
+}
+
 /// Place a fragment beside body drawings, returning its x and a lower boundary if a later
 /// obstruction shortens it. All rows and repeated headers in the fragment share this x.
 fn inline_fragment(ctx: &mut Ctx, pb: &mut PageBuilder, table: &table::TableLayout, remaining: f32, first: f32) -> Option<(f32, f32)> {
+    let start = fit_inline_fragment(ctx, pb, table, remaining, first, (pb.y, None))?;
+    pb.y = start.top;
+    Some((start.x, start.bottom))
+}
+
+/// Find space from a proposed start. Continuing in the same region requires the existing x.
+fn fit_inline_fragment(
+    ctx: &mut Ctx,
+    pb: &PageBuilder,
+    table: &table::TableLayout,
+    remaining: f32,
+    first: f32,
+    (mut y, fixed_x): (f32, Option<f32>),
+) -> Option<FragmentStart> {
     let left = pb.col_x();
     let right = left + pb.col_w();
-    let preferred = left + table.x;
+    let preferred = fixed_x.unwrap_or(left + table.x);
     // The ordinary position can have a legacy outdent or extend past the column. A new position
     // selected to fit beside the drawing must fit inside the column itself.
     let bounds = (left.min(preferred), right.max(preferred + table.width));
@@ -637,7 +696,7 @@ fn inline_fragment(ctx: &mut Ctx, pb: &mut PageBuilder, table: &table::TableLayo
     let reaches_column = |r: &Rect| r.right() > bounds.0 && r.x < bounds.1;
     let hits = |r: &Rect, y: f32, height: f32| reaches_column(r) && r.bottom() > y && r.y < y + height;
     let drawing = |kind: AreaKind| matches!(kind, AreaKind::Object | AreaKind::Tight);
-    if !pb.excl.iter().any(|(r, _, _, _, kind)| drawing(*kind) && hits(r, pb.y, height_at(pb.y))) {
+    if fixed_x.is_none() && !pb.excl.iter().any(|(r, _, _, _, kind)| drawing(*kind) && hits(r, y, height_at(y))) {
         return None;
     }
 
@@ -647,8 +706,10 @@ fn inline_fragment(ctx: &mut Ctx, pb: &mut PageBuilder, table: &table::TableLayo
     // the side spans too: their near edge can block a position without blocking the entire span.
     let (other, body) = all.split_at(all.len() - pb.excl.len());
     let fixed = other.iter().chain(body.iter().filter(|(_, _, _, _, kind)| !drawing(*kind)));
-    let mut y = pb.y;
     for _ in 0..64 {
+        if fixed_x.is_some() && y >= bottom {
+            return None;
+        }
         let height = height_at(y);
         let fixed_blocks = |height: f32| {
             fixed.clone().any(|(r, top_bottom, ..)| {
@@ -664,12 +725,15 @@ fn inline_fragment(ctx: &mut Ctx, pb: &mut PageBuilder, table: &table::TableLayo
         }
         exclusions.extend(rel_exclusions(body, 0.0, y, 0.0));
         let fit = |height: f32| {
-            if fixed_blocks(height) {
+            if fixed_x.is_none() && fixed_blocks(height) {
                 return None;
             }
             let spans = block_spans(&exclusions, height, bounds).ok()?;
             if spans.iter().any(|&(a, b)| a <= preferred && preferred + table.width <= b) {
                 return Some(preferred);
+            }
+            if fixed_x.is_some() {
+                return None;
             }
             spans
                 .into_iter()
@@ -681,14 +745,13 @@ fn inline_fragment(ctx: &mut Ctx, pb: &mut PageBuilder, table: &table::TableLayo
                 .min_by(|a, b| (a - preferred).abs().total_cmp(&(b - preferred).abs()))
         };
         if let Some(x) = fit(height) {
-            pb.y = y;
-            return Some((x, f32::INFINITY));
+            return Some(FragmentStart { x, top: y, bottom: f32::INFINITY });
         }
 
         // If a lower obstruction rules out the whole band, keep the largest usable prefix
         // above it. The row placer treats that boundary like the end of a column.
         let min_height = first.min(height);
-        if fixed_blocks(min_height) {
+        if fixed_x.is_none() && fixed_blocks(min_height) {
             return None;
         }
         let mut boundaries: Vec<f32> = all
@@ -699,14 +762,14 @@ fn inline_fragment(ctx: &mut Ctx, pb: &mut PageBuilder, table: &table::TableLayo
         boundaries.sort_by(|a, b| b.total_cmp(a));
         boundaries.dedup();
         if let Some((x, boundary)) = boundaries.into_iter().find_map(|boundary| fit(boundary - y).map(|x| (x, boundary))) {
-            pb.y = y;
-            return Some((x, boundary));
+            return Some(FragmentStart { x, top: y, bottom: boundary });
         }
 
-        // The start itself has no side span. Try below the first drawing that ends.
-        y = body
+        // Try below the first obstruction that ends.
+        let areas = if fixed_x.is_some() { all.as_slice() } else { body };
+        y = areas
             .iter()
-            .filter(|(r, _, _, _, kind)| drawing(*kind) && hits(r, y, height))
+            .filter(|(r, _, _, _, kind)| (fixed_x.is_some() || drawing(*kind)) && hits(r, y, height))
             .map(|(r, ..)| r.bottom())
             .reduce(f32::min)?;
     }
