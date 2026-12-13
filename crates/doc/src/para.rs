@@ -558,6 +558,25 @@ impl Paragraph {
         self.touch();
     }
 
+    /// Append text slices, each with its own props, at the end in one pass and normalize once
+    /// (U+FFFC is dropped, as in [`Self::insert_text`]).
+    pub fn append_text_runs<'a>(&mut self, slices: impl IntoIterator<Item = (&'a str, CharProps)>) {
+        for (s, props) in slices {
+            let start = self.text.len();
+            if s.contains(OBJ) {
+                self.text.extend(s.chars().filter(|c| *c != OBJ));
+            } else {
+                self.text.push_str(s);
+            }
+            let len = self.text.len() - start;
+            if len > 0 {
+                self.runs.push(Run { len, props });
+            }
+        }
+        self.normalize();
+        self.touch();
+    }
+
     /// Previous caret stop before `off` (0 at start): a grapheme boundary that doesn't split a
     /// complex-script syllable ([`crate::cluster`]).
     pub fn prev_boundary(&self, off: usize) -> usize {

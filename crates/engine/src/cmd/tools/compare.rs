@@ -2081,10 +2081,15 @@ fn map_byte_offsets(a: &str, b: &str, opts: &CompareOptions) -> Vec<usize> {
     if key_a != key_b || offsets_a.is_empty() || offsets_b.is_empty() {
         return (0..=a.len()).map(|off| if a.is_empty() { 0 } else { ((off as u64 * b.len() as u64) / a.len() as u64) as usize }).collect();
     }
+    // Leading whitespace that `whiteSpace: false` drops from the key has no key offsets of its
+    // own, so it maps character by character onto the other side's leading whitespace.
+    let lead = |s: &str| if opts.white_space { 0 } else { s.len() - s.trim_start().len() };
+    let (lead_a, lead_b) = (lead(a), lead(b));
     (0..=a.len())
         .map(|byte_a| {
-            if byte_a == 0 {
-                return 0;
+            if byte_a < lead_a {
+                let n = a.char_indices().take_while(|&(i, _)| i < byte_a).count();
+                return b.char_indices().nth(n).map_or(lead_b, |(i, _)| i.min(lead_b));
             }
             let k = offsets_a.partition_point(|&off| off < byte_a);
             offsets_b.get(k).copied().unwrap_or(b.len()).min(b.len())
@@ -2236,6 +2241,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                         splits.sort_unstable();
                         splits.dedup();
                         let (mut idx_a, mut acc_a, mut idx_b, mut acc_b) = (0, 0, 0, 0);
+                        let mut slices = Vec::with_capacity(splits.len());
                         for w in splits.windows(2) {
                             let (b0, b1) = (w[0], w[1]);
                             let slice = text_b.get(b0..b1).unwrap_or("");
@@ -2251,8 +2257,9 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                                 p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
                                 p_b
                             };
-                            let _ = p.insert_text(p.len(), slice, &props);
+                            slices.push((slice, props));
                         }
+                        p.append_text_runs(slices);
                         i += 1;
                         j += 1;
                         continue;
@@ -2290,4 +2297,21 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         }
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropped_leading_whitespace_maps_onto_the_other_sides_whitespace() {
+        let opts = CompareOptions { case: true, white_space: false, formatting: true, characters: false };
+        // An interior byte of the original's leading white space lands inside the revised side's
+        // leading white space, not on its first retained character.
+        let m = map_byte_offsets("   foo", "  foo", &opts);
+        assert!(m[1] < 2, "interior leading space mapped past the revised white space: {m:?}");
+        assert_eq!(m[3], 2, "first retained character still maps to the first retained character");
+        // Text without leading white space keeps the normalized mapping at offset zero.
+        assert_eq!(map_byte_offsets("foo", "  foo", &opts)[0], 2);
+    }
 }
