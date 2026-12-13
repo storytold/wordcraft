@@ -569,9 +569,15 @@ fn import_style_chain(s: &mut Session, source: &StyleSheet, id: &str, num_map: &
                 continue;
             }
             let Some(mut st) = source.get(&current).cloned() else { continue };
-            remap_para_props(&mut st.para, num_map);
-            if let Some(c) = &mut st.para_change {
-                remap_para_props(&mut c.old, num_map);
+            // An empty map means the two sides already share numbering (import_numbering
+            // returns empty when source numbering is the destination's Arc). remap_num maps
+            // every non-zero ref it cannot find to 0, so remapping against an empty map would
+            // zero the style's valid numbering references (#10122 review by @eliets2).
+            if !num_map.is_empty() {
+                remap_para_props(&mut st.para, num_map);
+                if let Some(c) = &mut st.para_change {
+                    remap_para_props(&mut c.old, num_map);
+                }
             }
             Arc::make_mut(&mut s.doc.styles).upsert(st);
             visited.insert(current);
@@ -1003,6 +1009,40 @@ mod numbering_tests {
         let second_label = counters.next_label(numbering, second, 0).expect("label").0;
         assert_eq!(first_labels, ["1.", "2.", "3."]);
         assert_eq!(second_label, "1.", "the second list restarts at 1, not 4");
+    }
+
+    /// #10122 review (@eliets2): an empty numbering map means both sides already share the
+    /// numbering, so importing a style chain must leave its numbering references alone.
+    /// `remap_num` maps every non-zero ref it cannot find to 0, which previously zeroed them.
+    #[test]
+    fn import_style_chain_with_empty_numbering_map_keeps_style_numbering() {
+        let mut source = StyleSheet::default();
+        source.styles.push(wordcraft_doc::Style {
+            id: "ListStyle".into(),
+            name: "ListStyle".into(),
+            kind: StyleKind::Paragraph,
+            para: ParaProps {
+                numbering: Some(NumRef { num: 5, level: 0 }),
+                fmt_change: wordcraft_doc::props::PropChange::boxed(1, ParaProps {
+                    numbering: Some(NumRef { num: 7, level: 1 }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let mut s = Session::new(Document::from_text("Dest"));
+        let mut visited = HashSet::new();
+        import_style_chain(&mut s, &source, "ListStyle", &BTreeMap::new(), &mut visited);
+
+        let st = s.doc.styles.get("ListStyle").expect("style imported");
+        assert_eq!(st.para.numbering, Some(NumRef { num: 5, level: 0 }), "style numbering survives an empty map");
+        assert_eq!(
+            st.para.fmt_change.as_ref().map(|c| c.old.numbering),
+            Some(Some(NumRef { num: 7, level: 1 })),
+            "format-change old numbering survives an empty map"
+        );
     }
 
     #[test]
