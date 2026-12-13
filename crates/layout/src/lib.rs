@@ -20,6 +20,10 @@ fn test_fonts() {
     assert!(wordcraft_fonts::FontDb::init_test_fonts(), "layout tests must initialize fixed fonts before any global font lookup");
 }
 
+/// Serializes tests that inspect or change which families are present in the shared font database.
+#[cfg(test)]
+pub(crate) static FONT_DB_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub mod balloons;
 mod contour;
 pub mod display;
