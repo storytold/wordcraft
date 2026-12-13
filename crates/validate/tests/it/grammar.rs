@@ -1656,6 +1656,8 @@ fn ordinary_output_stays_byte_identical_on_astras_two_differential_packages() {
     // two `w:tblGrid` children (one carrying unresolved-prefix `u:val`, one carrying unreadable `w:val`),
     // a dangling relationship ID (`r:embed="rIdMissing"`), an unmatched field end (`w:fldCharType="end"`),
     // and an undeclared element prefix (`nope:x`).
+    // Tracks upstream/main 7374341f4 behavior since the merge: REL-REF-MISSING is no longer emitted
+    // for this footer, and the unexpanded-entity coverage note is emitted alongside the DTD note.
     let mut d2 = Doc::minimal();
     d2.add_with_override(
         "word/footer1.xml",
@@ -1684,13 +1686,15 @@ fn ordinary_output_stays_byte_identical_on_astras_two_differential_packages() {
         ord_findings_2,
         vec![
             r#"{"rule":"FLD-UNBALANCED","severity":"Error","evidence":"ByConstruction","part":"word/footer1.xml","message":"word/footer1.xml has 1 w:fldChar end(s) with no open begin"}"#,
-            r#"{"rule":"REL-REF-MISSING","severity":"Error","evidence":"Inferred","part":"word/footer1.xml","message":"the r:embed value rIdMissing in word/footer1.xml does not resolve to a relationship in that part's .rels"}"#,
             r#"{"rule":"XML-DOCTYPE","severity":"Error","evidence":"ByConstruction","part":"word/footer1.xml","message":"word/footer1.xml contains a DOCTYPE declaration; see corpus/EVIDENCE.md for measured outcomes"}"#,
             r#"{"rule":"XML-UNDECLARED-PREFIX","severity":"Corrupt","evidence":"ByConstruction","part":"word/footer1.xml","message":"the namespace prefix `nope` used in word/footer1.xml is not declared"}"#,
         ]
     );
     let ord_notes_2: Vec<&String> = r2.coverage_notes.iter().filter(|n| !n.starts_with("DTD present in ")).collect();
-    assert!(ord_notes_2.is_empty(), "{:?}", r2.coverage_notes);
+    assert_eq!(
+        ord_notes_2,
+        vec!["word/footer1.xml uses a named entity reference whose replacement text contains markup or references and was not expanded"]
+    );
     let too_many_2 = rule_findings(&r2, "GRAMMAR-CHILD-TOO-MANY");
     assert_eq!(too_many_2.len(), 1, "{too_many_2:?}");
     assert!(
@@ -1698,7 +1702,13 @@ fn ordinary_output_stays_byte_identical_on_astras_two_differential_packages() {
         "{:?}",
         too_many_2[0]
     );
-    assert_eq!(r2.coverage_notes, vec!["DTD present in word/footer1.xml; grammar checks are incomplete here"]);
+    assert_eq!(
+        r2.coverage_notes,
+        vec![
+            "word/footer1.xml uses a named entity reference whose replacement text contains markup or references and was not expanded",
+            "DTD present in word/footer1.xml; grammar checks are incomplete here",
+        ]
+    );
 
     // Non-DOCTYPE control (does not exercise changed grammar paths): zero grammar notes and exact ordinary output.
     let mut d3 = Doc::minimal();
