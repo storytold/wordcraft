@@ -33,6 +33,7 @@ pub(crate) use empty::empty_state;
 mod balloons;
 mod caret;
 mod column_ruler;
+mod comment_mark;
 pub(crate) mod context_menu;
 #[cfg(test)]
 pub(crate) use context_menu::issue_heading;
@@ -284,6 +285,8 @@ pub struct CanvasState {
     /// The paired browser paste arrived and was dropped in the same frame as Mod+Shift+V, before
     /// `run_fired` runs in the next frame.
     pub(crate) paste_event_consumed_same_frame: bool,
+    /// Mod+Shift+V was pressed in this frame, before `run_fired` runs in the next frame (#8547).
+    pub(crate) mod_shift_v_pressed: bool,
 }
 
 type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
@@ -511,6 +514,7 @@ impl Default for CanvasState {
             paste_wait_since: None,
             paste_event_follows_chord: cfg!(target_arch = "wasm32"),
             paste_event_consumed_same_frame: false,
+            mod_shift_v_pressed: false,
         }
     }
 }
@@ -917,6 +921,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             body_view = Some(body.view);
             // Canvas controls take their presses first, then the tool host runs, then the caret shows over them.
             TextMarks::over(body.pages).areas(&areas).show_at(ui, body.rect);
+            comment_mark::show(app, ui, layout, body);
             gridlines::show(app, ui, layout, body);
             hf_boundary::show(app, ui, layout, body);
             crate::content_controls::show(app, ui, layout, body);
