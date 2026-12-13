@@ -545,6 +545,20 @@ fn remap_para_props(p: &mut ParaProps, map: &BTreeMap<u32, u32>) {
 /// definition is still present and unchanged. Compare definitions (ignoring ids) instead, so a
 /// same-document paste keeps its list and only genuinely conflicting cross-document definitions
 /// get fresh ids.
+// #10131 review 4903771213: compare numbering definitions by reference, ignoring only the id.
+// The old `clone` + set-id-to-zero copied every candidate (millions of Level records in large
+// documents) just to compare two definitions; these helpers borrow both sides instead.
+fn abstract_eq_ignoring_id(a: &AbstractNum, b: &AbstractNum) -> bool {
+    a.name == b.name && a.levels == b.levels && a.nsid == b.nsid && a.tmpl == b.tmpl
+        && a.multi_level_type == b.multi_level_type
+        && a.restart_after_section_break == b.restart_after_section_break
+}
+
+fn num_eq_ignoring_id(a: &Num, b: &Num) -> bool {
+    a.abstract_id == b.abstract_id && a.start_overrides == b.start_overrides
+        && a.level_overrides == b.level_overrides
+}
+
 fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u32> {
     if Arc::ptr_eq(source, &s.doc.numbering) {
         return BTreeMap::new();
@@ -572,13 +586,7 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
     // abstract 1 can consume destination abstract 0 and orphan the source's own abstract 0.
     for a in source.abstracts.iter() {
         if existing_abstracts.iter().any(|d| {
-                d.id == a.id && {
-                    let mut probe = a.clone();
-                    probe.id = 0;
-                    let mut candidate = (*d).clone();
-                    candidate.id = 0;
-                    probe == candidate
-                }
+                d.id == a.id && abstract_eq_ignoring_id(a, d)
             })
         {
             consumed_abs.insert(a.id);
@@ -589,13 +597,8 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
         if abstracts.contains_key(&a.id) {
             continue;
         }
-        let probe = AbstractNum { id: 0, ..a.clone() };
         let reused = existing_abstracts.iter().find(|d| {
-            !consumed_abs.contains(&d.id) && {
-                let mut d = (*d).clone();
-                d.id = 0;
-                d == probe
-            }
+            !consumed_abs.contains(&d.id) && abstract_eq_ignoring_id(a, d)
         });
         if let Some(existing) = reused {
             consumed_abs.insert(existing.id);
@@ -641,13 +644,10 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
             continue;
         }
         let abstract_id = abstracts.get(&n.abstract_id).copied().unwrap_or(0);
-        let probe = Num { id: 0, abstract_id, ..n.clone() };
+        let probe = Num { id: 0, abstract_id, ..Default::default() };
         let reused = existing_nums.iter().find(|d| {
-            !consumed_nums.contains(&d.id) && {
-                let mut d = (*d).clone();
-                d.id = 0;
-                d == probe
-            }
+            !consumed_nums.contains(&d.id) && num_eq_ignoring_id(&probe, d)
+                && d.start_overrides == n.start_overrides && d.level_overrides == n.level_overrides
         });
         if let Some(existing) = reused {
             consumed_nums.insert(existing.id);
