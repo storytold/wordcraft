@@ -17,8 +17,33 @@ pub fn cur(s: &Session) -> wordcraft_doc::resolve::ResolvedPara {
     s.doc.styles.resolve_para(&props)
 }
 
+/// Paragraph-property writes cover the paragraph mark as well as its text. A style column can
+/// reach paragraphs in every story, including ones inside a locked content control, so preflight
+/// all targets before the first mutation and refuse the whole command if any is locked
+/// (#10123 round-2 review). Reapply applies the same rule.
+fn check_fmt_unlocked(s: &Session, targets: &[Pos]) -> Result<(), CmdError> {
+    let mut locked_by_story: std::collections::HashMap<wordcraft_doc::StoryRef, Vec<(Pos, Pos)>> =
+        std::collections::HashMap::new();
+    for at in targets {
+        let locked = locked_by_story.entry(at.story).or_insert_with(|| {
+            s.doc.control_ranges(at.story).into_iter()
+                .filter(|r| !r.control.lock.can_edit())
+                .map(|r| (r.content_start(), r.end.clone()))
+                .collect()
+        });
+        if locked.iter().any(|(cs, end)| {
+            cs.path == at.path || (cs.path < at.path && at.path <= end.path)
+        }) {
+            return Err(CmdError::Disabled("paragraph formatting: a selected paragraph is inside a locked content control".into()));
+        }
+    }
+    Ok(())
+}
+
 pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
-    for at in crate::cmd::selected_positions(s) {
+    let targets = crate::cmd::selected_positions(s);
+    check_fmt_unlocked(s, &targets)?;
+    for at in targets {
         let para = s.doc.para_mut(at.story, &at.path)?;
         f(&mut para.props);
         para.touch();
@@ -33,7 +58,9 @@ pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
 /// caret paragraph's direction would align it to the wrong visual side (#10123 post-push review).
 /// This mirrors `set_props`, which resolves direction per paragraph with `resolve_para`.
 fn align_in_each_direction(s: &mut Session, edge: impl Fn(&wordcraft_doc::resolve::ResolvedPara) -> Align) -> CmdResult {
-    for at in crate::cmd::selected_positions(s) {
+    let targets = crate::cmd::selected_positions(s);
+    check_fmt_unlocked(s, &targets)?;
+    for at in targets {
         let Some(para) = s.doc.para(at.story, &at.path) else { continue };
         let resolved = s.doc.styles.resolve_para(&para.props);
         let logical = edge(&resolved);

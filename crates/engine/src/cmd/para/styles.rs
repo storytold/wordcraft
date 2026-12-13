@@ -368,13 +368,16 @@ fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool)
     // here would wrongly resolve a custom paragraph style merely *named* "Normal" and report
     // unstyled paragraphs as uses of it (#10123 review). Keep name-or-ID lookup for explicit
     // style references, but use the exact literal id for the implicit default.
-    let default_id = "Normal".to_string();
     let linked_chars = if kind == StyleKind::Paragraph { linked_character_style_ids(s, id) } else { Vec::new() };
     let mut stories: Vec<StoryRef> = vec![StoryRef::Body];
     // Keep discovery order in `stories` for Select All, but check membership in a set: a page can
     // place thousands of notes, and rescanning the vector for every one of them is quadratic
     // (#10123 review).
     let mut seen: std::collections::HashSet<StoryRef> = [StoryRef::Body].into_iter().collect();
+    // Admitting a part story from one placed line is not enough: a fixed-height text box can
+    // clip later paragraphs. Select All must require a placed paragraph at the matched path so
+    // it never installs a caret on a paragraph with no geometry. Reapply is document-wide.
+    let mut placed_paras: std::collections::HashSet<(StoryRef, Path)> = std::collections::HashSet::new();
     if visible_only {
         // Select All moves the caret, so only stories layout actually places this revision may
         // be selected. A stored first-page header whose "Different First Page" is now off is
@@ -404,8 +407,9 @@ fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool)
             // Scan all three lists so a style used only in a visible box is still selectable
             // (#10123 review). `add_part` keeps the part-existence and dedup checks.
             for placed in page.header.iter().chain(page.footer.iter()).chain(page.items.iter()) {
-                if let wordcraft_layout::Placed::Lines { story, .. } = placed {
+                if let wordcraft_layout::Placed::Lines { story, path, .. } = placed {
                     add_part(*story);
+                    placed_paras.insert((*story, path.clone()));
                 }
             }
         }
@@ -418,7 +422,6 @@ fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool)
     // it calls this with `visible_only = false` and still reaches hidden instances (#10123 review).
     let hidden_body: Vec<bool> = if visible_only
         && s.view.mode == wordcraft_layout::ViewMode::Outline
-        && !s.view.outline.collapsed.is_empty()
     {
         let levels = wordcraft_layout::outline::levels(&s.doc);
         wordcraft_layout::outline::hidden(&levels, &s.view.outline.view())
@@ -429,6 +432,12 @@ fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool)
         for path in s.doc.para_paths(story) {
             if story == StoryRef::Body
                 && hidden_body.get(path.0.first().copied().unwrap_or(0) as usize).copied().unwrap_or(false)
+            {
+                continue;
+            }
+            if visible_only
+                && matches!(story, StoryRef::Part(_))
+                && !placed_paras.contains(&(story, path.clone()))
             {
                 continue;
             }
@@ -446,7 +455,13 @@ fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool)
                 }
                 continue;
             }
-            let para_matches = canonical_style_id(s, p.props.style.as_deref().unwrap_or(&default_id)) == id;
+            // Absent `props.style` means the literal built-in id "Normal"; a custom style merely
+            // *named* "Normal" in a document without that id must not steal those paragraphs
+            // (#10123 round-2 review). Explicit references still resolve id or display name.
+            let para_matches = match p.props.style.as_deref() {
+                None => id == "Normal",
+                Some(stored) => canonical_style_id(s, stored) == id,
+            };
             if para_matches {
                 out.push(StyleInstance {
                     story, path: path.clone(), from: 0, to: p.len() + 1,
@@ -2014,14 +2029,27 @@ mod tests {
         assert!(s.why_disabled("edit.copy").is_none(), "the mark is still copyable");
         s.run("edit.copy", &json!({})).unwrap();
 
+        // Character-style runs do not select the paragraph mark, so this column really is
+        // text-only and Cut must stay available (#10123 round-2 review).
         let mut text_only = Session::new(wordcraft_doc::Document::from_text("One\nTwo"));
         for block in [0, 1] {
-            text_only.doc.para_mut(StoryRef::Body, &Path::top(block)).unwrap().props.style = Some("Heading1".into());
+            text_only.sel = Selection::caret(Pos::body(block, 0));
+            text_only.run("select.range", &json!({"anchor": {"block": block, "off": 0}, "focus": {"block": block, "off": 3}})).unwrap();
+            text_only.run("format.charStyle", &json!({"style": "Emphasis"})).unwrap();
         }
-        text_only.touch();
-        text_only.run("styles.selectAll", &json!({"style": "Heading1"})).unwrap();
+        text_only.run("styles.selectAll", &json!({"style": "Emphasis"})).unwrap();
         assert!(text_only.why_disabled("edit.cut").is_none(), "text-only style columns still cut");
         text_only.run("edit.cut", &json!({})).unwrap();
+
+        // Two nonempty paragraph-style instances select their marks too; column deletion would
+        // leave two empty paragraphs behind, so Cut must refuse (#10123 round-2 review).
+        let mut marks = Session::new(wordcraft_doc::Document::from_text("One\nTwo"));
+        for block in [0, 1] {
+            marks.doc.para_mut(StoryRef::Body, &Path::top(block)).unwrap().props.style = Some("Heading1".into());
+        }
+        marks.touch();
+        marks.run("styles.selectAll", &json!({"style": "Heading1"})).unwrap();
+        assert!(marks.why_disabled("edit.cut").is_some(), "a mark-bearing nonempty column must refuse Cut");
     }
 
     #[test]
@@ -2038,6 +2066,13 @@ mod tests {
 
         let reapplied = s.run("styles.reapply", &json!({"style": "Normal"})).unwrap();
         assert_eq!(reapplied["count"], json!(1), "Reapply still visits hidden instances: {reapplied}");
+
+        // Show Level clears `collapsed`, but layout still hides the Normal paragraph. The filter
+        // must not depend on a nonempty collapsed list (#10123 round-2 review).
+        s.view.outline.collapsed.clear();
+        s.view.outline.show_level = 1;
+        let shown = s.run("styles.selectAll", &json!({"style": "Normal"})).unwrap();
+        assert_eq!(shown["count"], json!(0), "Show Level hidden instance must not be selected: {shown}");
     }
 
     #[test]
@@ -2046,8 +2081,9 @@ mod tests {
         // instance is in a cell shaded that one cell and left the other paragraphs untouched
         // (#10123 review). Classify the whole active column instead.
         let mut s = Session::new(wordcraft_doc::Document::from_text("Outside"));
-        s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+        s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
         let cell = Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 0 };
+        let other_cell = Pos { story: StoryRef::Body, path: Path(vec![1, 0, 1, 0]), off: 0 };
         let body = Pos::body(0, 0);
         assert!(cell.path.cell().is_some(), "the fixture needs a real table cell");
 
@@ -2070,5 +2106,51 @@ mod tests {
             cells: None,
         });
         assert!(super::super::shades_cells(&s), "a cell-only column still shades cells");
+
+        // Two instances in different cells of one table still cannot be written by the
+        // primary-only cell writer (#10123 round-2 review).
+        s.column = Some(crate::ColumnBlock {
+            sel: s.sel.clone(),
+            anchor_x: STYLE_COLUMN_X,
+            focus_x: STYLE_COLUMN_X,
+            segments: vec![(cell.clone(), cell.clone()), (other_cell.clone(), other_cell)],
+            cells: None,
+        });
+        assert!(!super::super::shades_cells(&s), "two cells in one table use paragraph shading");
+    }
+
+    #[test]
+    fn shading_a_style_column_with_a_selected_mark_uses_paragraph_shading() {
+        // The primary selection ends at the text length while the column still covers the mark,
+        // so the primary-only "has a next paragraph" heuristic must not pick character shading
+        // (#10123 round-2 review).
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Alpha\nBeta"));
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+        s.touch();
+        s.run("styles.selectAll", &json!({"style": "Heading1"})).unwrap();
+        assert!(!super::super::shades_text(&s), "a selected paragraph mark means paragraph shading");
+    }
+
+    #[test]
+    fn implicit_normal_is_not_a_custom_style_named_normal() {
+        // Native documents can lack the built-in Normal style while carrying a custom style
+        // whose display name is "Normal" (#10123 round-2 review).
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Unstyled"));
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.remove("Normal");
+            styles.upsert(Style {
+                id: "CustomNorm".into(),
+                name: "Normal".into(),
+                kind: StyleKind::Paragraph,
+                ..Default::default()
+            });
+        }
+        s.touch();
+        let counts = crate::cmd::para::lists::style_use_counts(&s);
+        assert_eq!(counts.get("Normal").copied(), Some(1), "unstyled paragraph is literal Normal: {counts:?}");
+        assert_eq!(counts.get("CustomNorm").copied(), None, "custom style named Normal must not steal it: {counts:?}");
+        let picked = s.run("styles.selectAll", &json!({"style": "CustomNorm"})).unwrap();
+        assert_eq!(picked["count"], json!(0), "the custom style has no instances: {picked}");
     }
 }

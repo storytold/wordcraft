@@ -86,7 +86,14 @@ fn has_cuttable(s: &Session) -> Option<&'static str> {
             // column Cut skips the mark, so it would otherwise delete only part of the reported
             // selection. Text-only columns have no such segment and stay cuttable (#10123 review).
             segs.iter().any(|(a, b)| {
-                a.story == b.story && a.path == b.path && s.doc.clamp(a) == s.doc.clamp(b)
+                if a.story != b.story || a.path != b.path {
+                    return false;
+                }
+                // `to = len + 1` marks a selected paragraph mark. Inspect the original endpoint
+                // before clamping: a nonempty instance with its mark selected is just as
+                // undeletable by column delete as an empty one (#10123 round-2 review).
+                s.doc.para(a.story, &a.path).is_some_and(|p| b.off > p.len())
+                    || s.doc.clamp(a) == s.doc.clamp(b)
             })
         })
     {

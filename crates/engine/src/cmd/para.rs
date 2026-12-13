@@ -331,6 +331,17 @@ pub fn shades_text(s: &Session) -> bool {
     if super::objects::object_selection(s).is_some() {
         return false;
     }
+    // A style Select All instance can cover the paragraph mark even though the primary `sel`
+    // stops at the text length. The primary-only heuristic below would then see a following
+    // paragraph and call whole-paragraph text shading; inspect the original column endpoints
+    // first (#10123 round-2 review). Partial character-style runs never carry a mark.
+    if styles::is_style_column(s)
+        && s.column_segments().is_some_and(|segs| {
+            segs.iter().any(|(_, b)| s.doc.para(b.story, &b.path).is_some_and(|p| b.off > p.len()))
+        })
+    {
+        return false;
+    }
     let last = s.doc.next_para(a.story, &a.path).is_none_or(|q| q.parent() != a.path.parent());
     !(last && a.off == 0 && b.off >= p.len())
 }
@@ -347,12 +358,16 @@ pub fn shades_cells(s: &Session) -> bool {
         // shade it while paragraphs outside the table never reach the formatter. Classify the
         // active column instead: only a column wholly inside one table shades its cells (#10123
         // review). A mixed selection of whole paragraphs uses paragraph shading.
+        // Identity includes the story and the cell coordinates: a body table and a header table
+        // can share a path, and two instances in different cells of one table still cannot be
+        // written by the primary-only cell writer. Only a column wholly inside one cell/table of
+        // one story can use cell shading (#10123 round-2 review).
         let cells: Vec<_> = crate::cmd::selected_positions(s)
             .into_iter()
-            .map(|p| p.path.cell().map(|(table, _, _)| table))
+            .map(|p| p.path.cell().map(|(table, row, col)| (p.story, table, row, col)))
             .collect();
-        let Some(Some(table)) = cells.first() else { return false };
-        return cells.iter().all(|c| c.as_ref() == Some(table));
+        let Some(Some(first)) = cells.first() else { return false };
+        return cells.iter().all(|c| c.as_ref() == Some(first));
     }
     super::table::in_one_table(s)
 }
