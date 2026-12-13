@@ -27,16 +27,23 @@ struct ElsewhereContext {
     blocks_before: Option<std::collections::BTreeMap<String, Fragment>>,
     default_language_before: Option<String>,
     pending_application_change_before: bool,
+    /// The tracked move the command would have dropped, put back when it fails.
+    move_before: Option<crate::cmd::moves::PendingMove>,
 }
 
 impl Session {
     fn leave_math_for_command(&mut self, id: &str) {
+        self.math_left = false;
         if self.math.is_some()
-            && (id.starts_with("text.") || id.starts_with("caret.") || id.starts_with("select.") || id.starts_with("edit.paste"))
+            && (id.starts_with("text.")
+                || id.starts_with("caret.")
+                || id.starts_with("select.")
+                || (id.starts_with("edit.paste") && id != "edit.pasteFormat"))
             && let Some(m) = self.math.take()
         {
             let off = m.at.off + wordcraft_doc::para::OBJ.len_utf8();
             self.sel = Selection::caret(Pos { off, ..m.at });
+            self.math_left = true;
         }
     }
 
@@ -55,9 +62,12 @@ impl Session {
 
     /// A navigated style change is for the Accept or Reject that follows: a command that edits
     /// or moves the selection forgets it.
-    fn forget_review_style(&mut self, id: &str, mutates: bool) {
-        if (mutates && !matches!(id, "review.accept" | "review.reject")) || id.starts_with("caret.") || id.starts_with("select.") {
-            self.review_style = None;
+    fn forget_review_target(&mut self, id: &str, mutates: bool) {
+        if (mutates && !matches!(id, "review.accept" | "review.reject" | "review.acceptAndNext" | "review.rejectAndNext"))
+            || id.starts_with("caret.")
+            || id.starts_with("select.")
+        {
+            self.review_target = None;
         }
     }
 
@@ -70,7 +80,35 @@ impl Session {
         {
             crate::cmd::md_source::before_command(self, id, mutates)?;
         }
-        self.run_command(id, params)
+        // Formatting Backspace carried over is for typing where the character was deleted: a
+        // caret the front end moved itself (a click elsewhere) has left it behind (#6518).
+        self.drop_stale_carried();
+        self.drop_stale_pronoun();
+        let carried_before = self.pending_at.clone().map(|at| (self.pending.clone(), at));
+        // The formatting waiting at the caret is not part of the document snapshot a failed
+        // command is rolled back to: put it back here, so a refused edit (a Backspace into a
+        // locked content control) leaves it as it was.
+        let document_before = self.document_id;
+        let waiting_before = (self.pending.clone(), self.pending_at.clone());
+        let sel_before = self.sel.clone();
+        let result = self.run_command(id, params);
+        // A command that moves the selection (a caret or select command, Next Comment, Find…)
+        // ends the change Next / Previous Change selected, unless it is that navigation or the
+        // Accept or Reject that follows it, which set or end it themselves.
+        if self.sel != sel_before
+            && !matches!(
+                id,
+                "review.nextChange" | "review.previousChange" | "review.accept" | "review.reject" | "review.acceptAndNext" | "review.rejectAndNext"
+            )
+        {
+            self.review_target = None;
+        }
+        if result.is_ok() {
+            self.settle_carried(carried_before);
+        } else if self.document_id == document_before {
+            (self.pending, self.pending_at) = waiting_before;
+        }
+        result
     }
 
     /// Dispatches `id` through the command registry with transactional rollback on failure,
@@ -94,7 +132,7 @@ impl Session {
         let ime_text_join = self.ime_text_join.take();
         let reg = self.registry.clone();
         let Some(spec) = reg.get(id) else { return Err(CmdError::Unknown(id.to_string())) };
-        self.forget_review_style(id, spec.mutates);
+        self.forget_review_target(id, spec.mutates);
         let join = join
             || (equation_join && matches!(id, "equation.type" | "equation.backspace"))
             || (id == "text.insert" && ime_text_join.as_ref().is_some_and(|sel| sel == &self.sel));
@@ -105,26 +143,9 @@ impl Session {
         let guard = if spec.mutates { crate::cmd::protect::check_before(self, id, params)? } else { false };
         // Quick Parts aren't part of the document, so a refused edit puts them back itself (the Spike).
         let blocks_before = guard.then(|| self.building_blocks.clone());
-        if spec.mutates && self.doc.settings.protection.as_deref() == Some("trackedChanges") {
-            self.doc.settings.track_changes = true;
-        }
-        // Macro recording and Repeat.
-        let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat")
-            && (spec.mutates || id.starts_with("caret.") || id.starts_with("select."));
-        // A password never lands in a recorded macro or Repeat.
-        let kept = || {
-            let mut p = params.clone();
-            if let Some(m) = p.as_object_mut() {
-                m.remove("password");
-            }
-            p
-        };
-        if record && let Some((_, steps)) = self.recording.as_mut() {
-            steps.push((id.to_string(), kept()));
-        }
-        if spec.mutates && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat") {
-            self.last_command = Some((id.to_string(), kept()));
-        }
+        let forced_tracking = spec.mutates && self.doc.settings.protection.as_deref() == Some("trackedChanges") && !self.doc.settings.track_changes;
+        self.doc.settings.track_changes |= forced_tracking;
+        self.note_for_macro_and_repeat(id, spec.mutates, params);
         // Typing, caret movement and selection outside the equation commands leave the equation.
         self.leave_math_for_command(id);
         // The undo stacks are snapshotted whole, not as a length: commands run nested commands,
@@ -133,7 +154,9 @@ impl Session {
         // Commands may leave an equation (a whole-body replacement) even after they fail; put
         // the editing session back with the document.
         let math_before = spec.mutates.then(|| self.math.clone());
-        let before_doc: Option<RunSnapshot> = if spec.mutates {
+        // A header or footer edit can take its saved body selection before the protection check.
+        let hf_return_before = spec.mutates.then(|| self.hf_return.clone()).flatten();
+        let mut before_doc: Option<RunSnapshot> = if spec.mutates {
             Some((
                 self.doc.clone(),
                 self.sel.clone(),
@@ -196,7 +219,9 @@ impl Session {
         } else if spec.id.starts_with("caret.") {
             self.typing_open = false;
         }
-        // Only the paste right after a tracked cut makes it a move.
+        // Only the paste right after a tracked cut makes it a move. A command that fails
+        // changed nothing, so the move it would have dropped is put back (below).
+        let move_before = self.pending_move.clone();
         if (spec.mutates || matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo")) && !matches!(id, "edit.cut" | "edit.paste" | "edit.pasteSpecial")
         {
             self.pending_move = None;
@@ -205,14 +230,20 @@ impl Session {
         // A rejected command must not persist a new proofing default, including a rejection
         // by the protected-region check after its handler has succeeded. Undo stays document-only.
         let default_language_before = self.prefs.default_language.clone();
+        // Set As Default queues its template change; the outermost command writes the queue below,
+        // only if it succeeds. A nested command that succeeds hands its queue up to the command
+        // that ran it, so a macro failing after a Set As Default leaves the template alone.
+        let template_before = std::mem::take(&mut self.pending_template);
         let run = spec.run;
         let mutates = spec.mutates;
         let ime_caret_before = self.current_ime_caret_state();
         let rev_before = self.rev;
+        self.run_depth = self.run_depth.saturating_add(1);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match crate::cmd::canvas::member_command(self, id, params) {
             Some(r) => r,
             None => crate::cmd::column::dispatch(self, id, mutates, run, params),
         }));
+        self.run_depth = self.run_depth.saturating_sub(1);
         let mut result = match result {
             Ok(r) => r,
             Err(p) => {
@@ -220,19 +251,38 @@ impl Session {
                 Err(CmdError::Failed(format!("{id} panicked: {msg}")))
             }
         };
-        if self.document_id != home || (result.is_err() && self.order.iter().any(|d| *d >= mark)) {
-            return self.finish_elsewhere(
-                ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before },
-                result,
-            );
-        }
+        let elsewhere = self.document_id != home || (result.is_err() && self.order.iter().any(|d| *d >= mark));
         // Restrict Editing: outside the exceptions nothing may change.
-        if result.is_ok()
+        if !elsewhere
+            && result.is_ok()
             && guard
             && let Some((before, ..)) = &before_doc
             && !crate::cmd::protect::outside_unchanged(before, &self.doc, &self.author)
         {
             result = Err(CmdError::Disabled(format!("{id}: only the editable regions of this protected document can change")));
+        }
+        // The undo baseline includes enforced tracking for a successful command.
+        // When the command fails, restore the document's original tracking setting.
+        if forced_tracking
+            && result.is_err()
+            && let Some((doc, ..)) = &mut before_doc
+        {
+            doc.settings.track_changes = false;
+        }
+        if elsewhere {
+            // No Set As Default switches documents: whatever it queued is dropped.
+            self.pending_template = template_before;
+            return self.finish_elsewhere(
+                ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before, move_before },
+                result,
+            );
+        }
+        // The Normal template is written only now that the command has succeeded and passed the
+        // post-check; a failed write fails the command, which then rolls the document back. A
+        // nested command's queue goes to the command that ran it. Reading and merging the stored
+        // template is input-driven, so it runs under the same panic guard as the command.
+        if let Err(e) = self.settle_template(id, template_before, result.is_ok()) {
+            result = Err(e);
         }
         match &result {
             Ok(_) => self.finish_success(SuccessContext {
@@ -276,6 +326,7 @@ impl Session {
                 if let Some((d, s, h, r, t, ev, c)) = before_doc {
                     self.doc = d;
                     self.sel = s;
+                    self.hf_return = hf_return_before;
                     self.history = h;
                     self.redo = r;
                     self.typing_open = t;
@@ -287,6 +338,9 @@ impl Session {
                         self.join_anchor = false;
                     }
                 }
+                // The command failed, so the tracked move it would have dropped is still there:
+                // the paste after it is a move, as it was before the command.
+                self.pending_move = move_before;
                 if let Some(dirty) = dirty_before {
                     self.dirty = dirty;
                 }
@@ -300,6 +354,61 @@ impl Session {
             }
         }
         result
+    }
+
+    /// Macro recording and Repeat: notes the command for both, with no password.
+    fn note_for_macro_and_repeat(&mut self, id: &str, mutates: bool, params: &Value) {
+        // Macro recording and Repeat.
+        // Set As Default and Reset change the Normal template, not the document: Repeat or a macro
+        // replaying one would rewrite the person's defaults unasked (#4237 review).
+        let template_command = id.ends_with(".setDefault") || id == "defaults.reset";
+        let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat")
+            && !template_command
+            && (mutates || id.starts_with("caret.") || id.starts_with("select."));
+        // A password never lands in a recorded macro or Repeat.
+        let kept = || {
+            let mut p = params.clone();
+            if let Some(m) = p.as_object_mut() {
+                m.remove("password");
+            }
+            p
+        };
+        if record && let Some((_, steps)) = self.recording.as_mut() {
+            steps.push((id.to_string(), kept()));
+        }
+        if mutates && !template_command && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat") {
+            self.last_command = Some((id.to_string(), kept()));
+        }
+    }
+
+    /// After a command: restores the queue it started with (`before`), then, if it succeeded,
+    /// hands its queued Normal template change up to the command that ran it or, at the outermost
+    /// command, writes it (#4237). A failed command's queue is dropped.
+    fn settle_template(&mut self, id: &str, before: Vec<crate::cmd::defaults::TemplateEdit>, succeeded: bool) -> Result<(), CmdError> {
+        let template = std::mem::replace(&mut self.pending_template, before);
+        if !succeeded || template.is_empty() {
+            return Ok(());
+        }
+        if self.run_depth > 0 {
+            self.pending_template.extend(template);
+            return Ok(());
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::cmd::defaults::commit_template(self, template)))
+            .unwrap_or_else(|_| Err(CmdError::Failed(format!("{id}: the Normal template could not be updated"))))
+    }
+
+    /// After a command, formatting Backspace carried over stays only where typing would use it
+    /// (#6518). One the command left alone is dropped if the caret is elsewhere now (a paste,
+    /// Find, Go To); one it changed (Bold, a hyperlink's end) is for the caret it left.
+    fn settle_carried(&mut self, before: Option<(Option<CharProps>, Pos)>) {
+        if let Some((pending, at)) = before
+            && self.pending_at.as_ref() == Some(&at)
+            && self.pending != pending
+        {
+            self.pending_at = Some(self.sel.focus.clone());
+        }
+        self.drop_stale_carried();
+        self.drop_stale_pronoun();
     }
 
     fn finish_success(&mut self, context: SuccessContext<'_>) {
@@ -402,6 +511,10 @@ impl Session {
         }
         if sel_before.focus.story == StoryRef::Body && self.in_header_footer() {
             self.hf_return = Some(sel_before.clone());
+        } else if sel_before.focus.story != StoryRef::Body && !self.in_header_footer() {
+            // Back in the body: a header or footer entered next starts its own return position
+            // and section, so a stale one cannot steer its section commands.
+            self.hf_section = None;
         }
         // A selection command that moves the insertion point ends the typing group, like
         // caret movement: typing, Select, typing are two undo steps (#419).
@@ -415,7 +528,32 @@ impl Session {
         crate::cmd::outline::after_command(self, sel_before, self.rev != rev_before);
         // Extra selected objects last until something else is edited or selected; formatting
         // them keeps them selected, as in Word.
-        if !matches!(id, "select.addObject" | "arrange.ungroup" | "shape.fill" | "shape.effects") && (spec.mutates || self.sel != *sel_before) {
+        let keeps_multi_select = matches!(id, "select.addObject" | "arrange.ungroup")
+            || (self.sel == *sel_before
+                && matches!(
+                    id,
+                    "shape.fill"
+                        | "shape.effects"
+                        | "shape.outline"
+                        | "shape.size"
+                        | "shape.rotation"
+                        | "picture.size"
+                        | "picture.reset"
+                        | "picture.corrections"
+                        | "picture.color"
+                        | "picture.iconColor"
+                        | "picture.effects"
+                        | "picture.transparency"
+                        | "picture.removeBackground"
+                        | "picture.compress"
+                        | "picture.style"
+                        | "picture.border"
+                        | "arrange.rotate"
+                        | "arrange.rotation"
+                        | "shape.alignText"
+                        | "shape.textDirection"
+                ));
+        if !keeps_multi_select && (spec.mutates || self.sel != *sel_before) {
             self.also_selected.clear();
         }
         // A canvas member stays picked while its canvas does and nothing else is selected.
@@ -437,7 +575,8 @@ impl Session {
     /// as it was (opening a document is no edit to undo there). Failed: the documents the command opened close again and the first document is
     /// active and as it was.
     fn finish_elsewhere(&mut self, context: ElsewhereContext, result: Result<Value, CmdError>) -> Result<Value, CmdError> {
-        let ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before } = context;
+        let ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before, move_before } =
+            context;
         // Another document is a state change the input method has to see, never an IME edit.
         self.ime_edit_outcome = ImeEditOutcome::default();
         match &result {
@@ -469,6 +608,9 @@ impl Session {
                         self.undo_evicted = ev;
                         self.column = c;
                     }
+                    // The command failed, so the tracked move it would have dropped is still
+                    // there: the paste after it is a move, as it was before the command.
+                    self.pending_move = move_before;
                 }
                 if let Some(b) = blocks_before {
                     self.building_blocks = b;

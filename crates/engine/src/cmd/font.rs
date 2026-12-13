@@ -186,6 +186,17 @@ pub fn missing_fonts(doc: &Document, layout: &DocLayout) -> Vec<MissingFont> {
     out.into_values().collect()
 }
 
+/// Core Word fonts that actually need a non-metric substitute in a first-page PNG.
+pub fn first_page_metric_font_notices(s: &Session, markup: bool) -> Vec<(&'static str, String)> {
+    let layout = s.export_layout_with(markup);
+    output_metric_font_notices(layout.pages.get(..1).unwrap_or(&[]))
+}
+
+/// Non-metric core font substitutions on the rendered pages supplied by the exporter.
+pub fn output_metric_font_notices(pages: &[wordcraft_layout::Page]) -> Vec<(&'static str, String)> {
+    DocLayout::metric_font_notices_on(pages).into_iter().map(|(core, face)| (core, face.family.clone())).collect()
+}
+
 /// A font name as [`missing_fonts`] lists it: as layout records it (at most 256 characters),
 /// trimmed.
 fn shown_name(font: &str) -> &str {

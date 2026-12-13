@@ -1,0 +1,27 @@
+[package]
+name = "wordcraft-validate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Structural integrity validation for WordCraft OOXML (.docx) packages"
+
+[lints]
+workspace = true
+
+[dependencies]
+zip = { workspace = true }
+quick-xml = { workspace = true }
+serde = { workspace = true }
+craft-image-codecs = { workspace = true }
+craft-tiff = { workspace = true }
+craft-cfb = { workspace = true }
+craft-xml = { workspace = true }
+png = "0.18"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = { workspace = true }
+
+[dev-dependencies]
+cfb = { workspace = true }
+serde_json = { workspace = true }
+zip = { workspace = true }
