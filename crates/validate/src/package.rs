@@ -550,7 +550,8 @@ pub(crate) struct Package {
     /// Case-insensitive index of non-directory entries in `entries`, built once at load time.
     entry_index: HashMap<String, EntrySlot>,
     /// Canonical case-insensitive index from lowercased part name to every stored case-variant
-    /// (in reader offset order), including boundary-straddling variants past `limits.entries`.
+    /// in prefix-then-suffix reader offset order (all loaded `entry_index: Some(_)` variants precede
+    /// any boundary-straddling `entry_index: None` suffix variants).
     pub name_index: HashMap<String, Vec<IndexedPart>>,
     /// Decoded, leading-slash-trimmed names with unexamined competing records.
     pub collapsed_names: HashSet<String>,
@@ -1149,9 +1150,18 @@ impl Package {
     }
 
     /// Whether `name` has no loaded entry body in `self.entries`, or has an unexamined suffix variant.
+    /// Relies on `build_name_index`'s prefix-then-suffix insertion order so checking the last variant
+    /// is O(1) regardless of how many case-variant spellings share the folded key.
     fn has_unexamined_body(&self, name: &str) -> bool {
         let parts = self.indexed_parts(name);
-        parts.is_empty() || parts.iter().any(|part| part.entry_index.is_none())
+        match parts.last() {
+            None => true,
+            Some(last) => {
+                #[cfg(test)]
+                crate::resolution_tests::record_name_index_variant_visit();
+                last.entry_index.is_none()
+            }
+        }
     }
 
     /// Whether any `.rels` entry matching `name` (case-insensitive) lies in the unexamined entry suffix.
@@ -2403,6 +2413,10 @@ fn build_name_index(entries: &[Entry], zip: &zip::ZipArchive<Cursor<&[u8]>>, lim
     }
     let mut straddling: Vec<Vec<String>> = Vec::new();
     for variants in index.values() {
+        debug_assert!(
+            variants.windows(2).all(|w| w[0].entry_index.is_some() || w[1].entry_index.is_none()),
+            "name_index buckets must keep loaded prefix variants before suffix variants"
+        );
         let has_prefix = variants.iter().any(|v| v.offset < limit);
         let has_suffix = variants.iter().any(|v| v.offset >= limit);
         if has_prefix && has_suffix {

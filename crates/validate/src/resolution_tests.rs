@@ -751,6 +751,7 @@ thread_local! {
     static CONTENT_CONSUMPTION_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ENTRY_BY_NAME_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CONFLICT_TYPE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NAME_INDEX_VARIANT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn record_content_consumption_eval() {
@@ -763,6 +764,10 @@ pub(super) fn record_entry_by_name_call() {
 
 pub(super) fn record_conflict_type_visit() {
     CONFLICT_TYPE_VISITS.with(|c| c.set(c.get() + 1));
+}
+
+pub(super) fn record_name_index_variant_visit() {
+    NAME_INDEX_VARIANT_VISITS.with(|c| c.set(c.get() + 1));
 }
 
 /// PR #8303 CR fix item 3 (PERF): `check_typed_content` must defer and cache `content_consumption`
@@ -1374,5 +1379,96 @@ fn cr8303_cr2_r4_conflict_content_types_do_not_scale_quadratically() {
         exempt_visits <= 3 * N,
         "all-exempt conflict candidate visits must stay bounded by 3*N (<= {}), not N*(N+2); got {exempt_visits}",
         3 * N
+    );
+}
+
+/// PR #8303 CR fix round 2, Minor 1 (item 10 PERF): `has_unexamined_body` must check one folded
+/// key in O(1) via `build_name_index`'s prefix-then-suffix order rather than scanning every
+/// case-variant spelling per settings link. Exercises both an all-loaded collision and a
+/// boundary-straddling collision with the main `.rels` sidecar loaded.
+#[test]
+fn cr8303_cr2_r10_has_unexamined_body_does_not_rescan_case_variant_bucket() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const N: usize = 64;
+    let variant_name = |mask: usize| -> String {
+        let base = b"abcdefghijk";
+        let mut s = String::from("word/");
+        for (bit, &ch) in base.iter().enumerate() {
+            let c = if (mask >> bit) & 1 == 1 { ch.to_ascii_uppercase() } else { ch };
+            s.push(char::from(c));
+        }
+        s.push_str(".xml");
+        s
+    };
+
+    let rel_children: String = (0..N)
+        .map(|i| format!(r#"<Relationship Id="rS{i}" Type="{REL_NS}/settings" Target="abcdefghijk.xml"/>"#))
+        .collect();
+    let settings_body = format!(r#"<?xml version="1.0"?><w:settings {NS}/>"#).into_bytes();
+    let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
+
+    // 1. All-loaded collision: N loaded ASCII case variants + main sidecar loaded + padding suffix.
+    let mut entries_loaded = vec![
+        ("[Content_Types].xml".to_string(), ct.clone()),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), common::rels_xml(&rel_children)),
+    ];
+    for i in 0..N {
+        entries_loaded.push((variant_name(i), settings_body.clone()));
+    }
+    let loaded_limit = entries_loaded.len();
+    entries_loaded.push(("pad/trailing.bin".to_string(), vec![0u8; 4]));
+
+    let raw_loaded = Doc { entries: entries_loaded }.build();
+    let pkg_loaded = package::load(&raw_loaded, &mut Acc::with_limits(Limits { entries: loaded_limit, ..Limits::default() })).unwrap();
+    let loaded_bucket = pkg_loaded.indexed_parts("word/abcdefghijk.xml");
+    assert_eq!(loaded_bucket.len(), N);
+    assert!(loaded_bucket.iter().all(|p| p.entry_index.is_some()), "all variants must be loaded");
+
+    ENTRY_BY_NAME_CALLS.with(|c| c.set(0));
+    NAME_INDEX_VARIANT_VISITS.with(|c| c.set(0));
+    assert!(!package::settings_discovery_incomplete(&pkg_loaded), "all-loaded case-variant settings targets must report complete discovery");
+    assert_eq!(ENTRY_BY_NAME_CALLS.with(std::cell::Cell::get), 0, "must not call entry_by_name");
+    let loaded_visits = NAME_INDEX_VARIANT_VISITS.with(std::cell::Cell::get);
+    assert_eq!(
+        loaded_visits, N,
+        "all-loaded collision must inspect at most 1 variant per settings link ({N}), not N*N; got {loaded_visits}"
+    );
+
+    // 2. Straddling collision with main sidecar LOADED: N-1 loaded variants + main sidecar before
+    //    entry limit, and 1 competing case-variant spelling past the entry limit.
+    let mut entries_straddle = vec![
+        ("[Content_Types].xml".to_string(), ct),
+        ("_rels/.rels".to_string(), common::package_rels_xml()),
+        ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), common::rels_xml(&rel_children)),
+    ];
+    for i in 0..(N - 1) {
+        entries_straddle.push((variant_name(i), settings_body.clone()));
+    }
+    let straddle_limit = entries_straddle.len();
+    entries_straddle.push((variant_name(N - 1), settings_body));
+
+    let raw_straddle = Doc { entries: entries_straddle }.build();
+    let pkg_straddle = package::load(&raw_straddle, &mut Acc::with_limits(Limits { entries: straddle_limit, ..Limits::default() })).unwrap();
+    let straddle_bucket = pkg_straddle.indexed_parts("word/abcdefghijk.xml");
+    assert_eq!(straddle_bucket.len(), N);
+    assert!(
+        straddle_bucket[..N - 1].iter().all(|p| p.entry_index.is_some()) && straddle_bucket[N - 1].entry_index.is_none(),
+        "build_name_index must preserve prefix-then-suffix order within a folded key"
+    );
+
+    ENTRY_BY_NAME_CALLS.with(|c| c.set(0));
+    NAME_INDEX_VARIANT_VISITS.with(|c| c.set(0));
+    assert!(
+        package::settings_discovery_incomplete(&pkg_straddle),
+        "straddling case-variant collision with loaded main sidecar must report incomplete discovery"
+    );
+    assert_eq!(ENTRY_BY_NAME_CALLS.with(std::cell::Cell::get), 0, "must not call entry_by_name");
+    let straddle_visits = NAME_INDEX_VARIANT_VISITS.with(std::cell::Cell::get);
+    assert_eq!(
+        straddle_visits, 1,
+        "straddling collision must detect suffix variant in O(1) on first link (1 visit, proving main sidecar did not short-circuit); got {straddle_visits}"
     );
 }
