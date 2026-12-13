@@ -12064,6 +12064,226 @@ mod budget_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Compress `plain` into a raw DEFLATE bitstream at `level` (0..=9) via `zip::ZipWriter`.
+    fn deflate_raw_at_level(plain: &[u8], level: i64) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).compression_level(Some(level));
+            zw.start_file("entry.bin", opts).unwrap();
+            std::io::Write::write_all(&mut zw, plain).unwrap();
+            zw.finish().unwrap();
+        }
+        let mut arc = zip::ZipArchive::new(std::io::Cursor::new(cursor.into_inner())).unwrap();
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut arc.by_index_raw(0).unwrap(), &mut raw).unwrap();
+        raw
+    }
+
+    /// Produce a corrupt-final-block raw DEFLATE stream at `level` (0, 1, 6, or 9):
+    /// level 0 emits RFC 1951 stored blocks terminated by invalid block `0x07` (`BTYPE=11`);
+    /// compressed levels append a corrupt block or flip a late byte in the final compressed block
+    /// so `zlib-rs` fails with `ErrorKind::InvalidInput` inside the final 8 KiB input chunk.
+    fn corrupt_final_block_deflate(plain: &[u8], level: i64) -> Vec<u8> {
+        if level == 0 {
+            return deflate_stored_blocks(plain, true);
+        }
+        let raw = deflate_raw_at_level(plain, level);
+        assert!(raw.len() > 64, "compressed stream unexpectedly short: {}", raw.len());
+        // Flip a 4-byte window stepping backward from the end of the final block until `zlib-rs`
+        // reports a genuine bitstream error (`InvalidInput`) during decompression.
+        let mut candidate = raw.clone();
+        for back in (4..=raw.len().min(4096)).step_by(4) {
+            let pos = raw.len() - back;
+            candidate[pos..pos + 4].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+            let probe = raw_zip_entries(&[("p.bin", 8, 0, plain.len() as u32, &candidate)]);
+            let mut arc = zip::ZipArchive::new(std::io::Cursor::new(&probe)).unwrap();
+            let mut f = arc.by_index(0).unwrap();
+            let mut sink = vec![0u8; 2 * 1024 * 1024];
+            loop {
+                match std::io::Read::read(&mut f, &mut sink) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => return candidate,
+                    Err(_) => break,
+                }
+            }
+            candidate[pos..pos + 4].copy_from_slice(&raw[pos..pos + 4]);
+        }
+        panic!("failed to induce InvalidInput in final block for level {level} (raw_len={})", raw.len());
+    }
+
+    /// Compute the exact partial byte count charged by `std::io::Read::take(read_cap + 1).read_to_end`
+    /// with `Vec::with_capacity(declared.min(read_cap).min(1 << 20))` on the given ZIP entry.
+    fn read_to_end_oracle_charged(zip_bytes: &[u8], entry_index: usize, read_cap: u64) -> u64 {
+        let mut arc = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
+        let f = arc.by_index(entry_index).unwrap();
+        let start_cap = usize::try_from(f.size().min(read_cap).min(1 << 20)).unwrap_or(1 << 20);
+        let mut buf = Vec::with_capacity(start_cap);
+        let err = std::io::Read::read_to_end(&mut std::io::Read::take(f, read_cap.saturating_add(1)), &mut buf)
+            .expect_err("oracle entry must fail decompression");
+        assert!(
+            !(err.kind() == std::io::ErrorKind::InvalidData && err.to_string() == "Invalid checksum"),
+            "oracle must exercise non-checksum decompression error, got: {err}"
+        );
+        buf.len() as u64
+    }
+
+    /// B2 (Fix Round 3) regression: corrupt-final-block DEFLATE streams larger than the 256 KiB
+    /// fast-path scratch across compression levels 0, 1, 6, and 9 and mismatched `declared_size`
+    /// headers (`0`, `31`, `4097`, true length) must charge the exact `std::io::Read::read_to_end`
+    /// partial byte count on both sides of the `total_bytes` admission threshold for a trailing
+    /// `MEDIA-MAGIC`-failing part, under both reduced limits and default 512 MiB limits.
+    #[test]
+    fn large_corrupt_deflate_matches_read_to_end_admission_boundary() {
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        )
+        .into_bytes();
+        let pkg_rels = package_rels();
+        let doc_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/bullet.png"/></Relationships>"#.as_bytes().to_vec();
+        let doc = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId1"/></w:drawing></w:r></w:p></w:body></w:document>"#
+        )
+        .into_bytes();
+        let meta_bytes = (ct.len() + pkg_rels.len() + doc_rels.len() + doc.len()) as u64;
+
+        // Valid deflated 9 MiB zero-filled PNG (only ~9 KiB compressed) so `base_charged + bullet_len`
+        // always exceeds `payload_len` while keeping test archives small and fast.
+        let bullet_plain = vec![0u8; 9_000_000];
+        let bullet_crc = test_crc32(&bullet_plain);
+        let bullet_len = bullet_plain.len() as u64;
+        let bullet_deflated = deflate_raw_at_level(&bullet_plain, 1);
+
+        let dir = std::env::temp_dir().join(format!("wc-validate-b2-large-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let level_specs: &[(i64, usize)] = &[(0, 4_000_000), (1, 12_000_000), (6, 12_000_000), (9, 12_000_000)];
+        let part_cap: u64 = 32 * 1024 * 1024;
+        let mut saw_gt_1mib_regime = false;
+
+        for &(level, payload_len) in level_specs {
+            let mut plain = vec![0u8; payload_len];
+            plain[..4].copy_from_slice(b"\x89PNG");
+            let corrupt_stream = corrupt_final_block_deflate(&plain, level);
+
+            for &declared in &[0u32, 31, 4097, payload_len as u32] {
+                let pkg = raw_zip_entries(&[
+                    ("[Content_Types].xml", 0, test_crc32(&ct), ct.len() as u32, &ct),
+                    ("_rels/.rels", 0, test_crc32(&pkg_rels), pkg_rels.len() as u32, &pkg_rels),
+                    ("word/_rels/document.xml.rels", 0, test_crc32(&doc_rels), doc_rels.len() as u32, &doc_rels),
+                    ("word/document.xml", 0, test_crc32(&doc), doc.len() as u32, &doc),
+                    ("word/sample.bin", 8, 0, declared, &corrupt_stream),
+                    ("word/media/bullet.png", 8, bullet_crc, bullet_len as u32, &bullet_deflated),
+                ]);
+
+                let base_charged = read_to_end_oracle_charged(&pkg, 4, part_cap);
+                assert!(
+                    base_charged > 256 * 1024 && base_charged < payload_len as u64,
+                    "level={level} declared={declared}: expected 256 KiB < base_charged < {payload_len}, got {base_charged}"
+                );
+                if (payload_len as u64).saturating_sub(base_charged) > 1024 * 1024 {
+                    saw_gt_1mib_regime = true;
+                }
+
+                // Admit side: `total_bytes = meta + base_charged + bullet_len` -> admits bullet.png -> Fail + MEDIA-MAGIC.
+                let admit_total = meta_bytes + base_charged + bullet_len;
+                let admit_limits = Limits { part_bytes: part_cap, total_bytes: admit_total, ..Limits::default() };
+                assert_eq!(read_to_end_oracle_charged(&pkg, 4, part_cap.min(admit_total - meta_bytes)), base_charged);
+                let r_admit = assert_path_matches_bytes(&dir, &format!("l{level}-d{declared}-admit"), &pkg, admit_limits);
+                assert_eq!(r_admit.verdict, Verdict::Fail, "level={level} declared={declared} admit: {r_admit:?}");
+                assert!(
+                    r_admit.findings.iter().any(|f| f.rule == "MEDIA-MAGIC" && f.part.as_deref() == Some("word/media/bullet.png")),
+                    "level={level} declared={declared} admit: {r_admit:?}"
+                );
+                assert_eq!(
+                    r_admit.coverage_notes,
+                    vec!["part word/sample.bin could not be decompressed and was not checked".to_string()],
+                    "level={level} declared={declared} admit"
+                );
+
+                // Skip side: 1 byte tighter (`admit_total - 1`) -> skips bullet.png -> Incomplete, 0 findings, 2 exact notes.
+                let skip_total = admit_total - 1;
+                let skip_limits = Limits { part_bytes: part_cap, total_bytes: skip_total, ..Limits::default() };
+                assert_eq!(read_to_end_oracle_charged(&pkg, 4, part_cap.min(skip_total - meta_bytes)), base_charged);
+                let r_skip = assert_path_matches_bytes(&dir, &format!("l{level}-d{declared}-skip"), &pkg, skip_limits);
+                assert_eq!(r_skip.verdict, Verdict::Incomplete, "level={level} declared={declared} skip: {r_skip:?}");
+                assert!(r_skip.findings.is_empty(), "level={level} declared={declared} skip: {r_skip:?}");
+                assert_eq!(
+                    r_skip.coverage_notes,
+                    vec![
+                        "part word/sample.bin could not be decompressed and was not checked".to_string(),
+                        format!("part word/media/bullet.png would take the package past the {skip_total}-byte total limit and was not checked"),
+                    ],
+                    "level={level} declared={declared} skip"
+                );
+            }
+        }
+        assert!(saw_gt_1mib_regime, "expected at least one corrupt stream to fail in the >1 MiB max_read_size discard regime");
+
+        // Default-limits (512 MiB total / 256 MiB part) check covering the >1 MiB `max_read_size` regime
+        // using deflated zero-filled budget fillers + 256 MiB bullet.png.
+        let mut def_plain = vec![0u8; 24_000_000];
+        def_plain[..4].copy_from_slice(b"\x89PNG");
+        let def_corrupt = corrupt_final_block_deflate(&def_plain, 9);
+        let def_probe = raw_zip_entries(&[("word/sample.bin", 8, 0, def_plain.len() as u32, &def_corrupt)]);
+        let def_limits = Limits::default();
+        let def_charged = read_to_end_oracle_charged(&def_probe, 0, def_limits.part_bytes);
+        assert!(
+            def_plain.len() as u64 - def_charged > 1024 * 1024,
+            "default-limits level-9 case should discard >1 MiB on failing read; charged={def_charged}"
+        );
+        let big_png_len: usize = 256 * 1024 * 1024;
+        let big_png_plain = vec![0u8; big_png_len];
+        let big_png_crc = test_crc32(&big_png_plain);
+        let big_png_deflated = deflate_raw_at_level(&big_png_plain, 1);
+        drop(big_png_plain);
+
+        let exact_budget_total = def_limits.total_bytes - meta_bytes - def_charged - (big_png_len as u64);
+        let make_default_pkg = |budget_total: u64| {
+            let b1_len = (budget_total / 2) as usize;
+            let b2_len = (budget_total - b1_len as u64) as usize;
+            let b1_plain = vec![0u8; b1_len];
+            let b1_crc = test_crc32(&b1_plain);
+            let b1_def = deflate_raw_at_level(&b1_plain, 1);
+            drop(b1_plain);
+            let b2_plain = vec![0u8; b2_len];
+            let b2_crc = test_crc32(&b2_plain);
+            let b2_def = deflate_raw_at_level(&b2_plain, 1);
+            drop(b2_plain);
+            raw_zip_entries(&[
+                ("[Content_Types].xml", 0, test_crc32(&ct), ct.len() as u32, &ct),
+                ("_rels/.rels", 0, test_crc32(&pkg_rels), pkg_rels.len() as u32, &pkg_rels),
+                ("word/_rels/document.xml.rels", 0, test_crc32(&doc_rels), doc_rels.len() as u32, &doc_rels),
+                ("word/document.xml", 0, test_crc32(&doc), doc.len() as u32, &doc),
+                ("word/sample.bin", 8, 0, def_plain.len() as u32, &def_corrupt),
+                ("word/budget1.bin", 8, b1_crc, b1_len as u32, &b1_def),
+                ("word/budget2.bin", 8, b2_crc, b2_len as u32, &b2_def),
+                ("word/media/bullet.png", 8, big_png_crc, big_png_len as u32, &big_png_deflated),
+            ])
+        };
+
+        let def_admit_pkg = make_default_pkg(exact_budget_total);
+        let r_def_admit = assert_path_matches_bytes(&dir, "default-limits-admit", &def_admit_pkg, def_limits);
+        assert_eq!(r_def_admit.verdict, Verdict::Fail, "{r_def_admit:?}");
+        assert!(r_def_admit.findings.iter().any(|f| f.rule == "MEDIA-MAGIC"), "{r_def_admit:?}");
+
+        let def_skip_pkg = make_default_pkg(exact_budget_total + 1);
+        let r_def_skip = assert_path_matches_bytes(&dir, "default-limits-skip", &def_skip_pkg, def_limits);
+        assert_eq!(r_def_skip.verdict, Verdict::Incomplete, "{r_def_skip:?}");
+        assert!(r_def_skip.findings.is_empty(), "{r_def_skip:?}");
+        assert_eq!(
+            r_def_skip.coverage_notes,
+            vec![
+                "part word/sample.bin could not be decompressed and was not checked".to_string(),
+                format!("part word/media/bullet.png would take the package past the {}-byte total limit and was not checked", def_limits.total_bytes),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// B3 regression: backward file search must find a CDFH signature at offset 0 even when it
     /// straddles the first 64 KiB window boundary (file lengths 131,091..=131,093).
     #[test]
