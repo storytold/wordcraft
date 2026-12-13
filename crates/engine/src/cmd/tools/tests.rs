@@ -1931,6 +1931,96 @@ fn compare_inserted_table_cell_paragraph_mark_drops_a_foreign_del() {
     assert!(matches!(s.doc.body.get(1).map(|b| &**b), Some(Block::Table(_))), "accepting keeps the inserted table");
 }
 
+/// Review finding on #6141: a whole paragraph tracked as deleted in the revised file keeps its
+/// mark deletion, so Accept All removes it instead of leaving an empty paragraph.
+#[test]
+fn compare_revised_deleted_paragraph_leaves_no_empty_paragraph_on_accept() {
+    use wordcraft_doc::{Revision, RevisionKind};
+    let mut rev = Document::from_text("Keep start.\nGone line.\nKeep end.");
+    rev.revisions.push(Revision { kind: RevisionKind::Delete, author: "Other".into(), date: String::new(), date_utc: None, move_name: None });
+    if let Some(Block::Para(p)) = rev.body.get_mut(1).map(Arc::make_mut) {
+        for r in &mut p.runs {
+            r.props.del = Some(0);
+        }
+        p.mark.del = Some(0);
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-6141-delpara-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let mut s = Session::new(Document::from_text("Keep start.\nGone line.\nKeep end."));
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(s.doc.body[1].as_para().unwrap().mark.del.is_some(), "the deleted paragraph's mark is tracked as deleted");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Keep start.\nKeep end.");
+    assert_eq!(s.doc.body.len(), 2, "no empty paragraph is left behind");
+}
+
+/// Review finding on #6141: inside an edited table cell, text the revised file tracks as deleted
+/// stays deleted instead of coming back as live text.
+#[test]
+fn compare_edited_cell_keeps_revised_deleted_text_deleted() {
+    use wordcraft_doc::{Revision, RevisionKind};
+    let cell_doc = |revised: bool| -> Document {
+        let mut d = Document::new();
+        let mut p = Paragraph::with_text("Keep ", CharProps::default());
+        let del = if revised { Some(0) } else { None };
+        let at = p.len();
+        p.insert_text(at, "Gone", &CharProps { del, ..Default::default() }).unwrap();
+        let at = p.len();
+        p.insert_text(at, if revised { " there" } else { " here" }, &CharProps::default()).unwrap();
+        let mut t = wordcraft_doc::table::Table::new(1, 1, 200.0);
+        t.rows[0].cells[0].blocks = vec![Arc::new(Block::Para(p))];
+        d.body = vec![Arc::new(Block::Table(t)), Arc::new(Block::Para(Paragraph::new()))];
+        if revised {
+            d.revisions.push(Revision { kind: RevisionKind::Delete, author: "Other".into(), date: String::new(), date_utc: None, move_name: None });
+        }
+        d
+    };
+    let path = std::env::temp_dir().join(format!("wc-compare-6141-celldel-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &cell_doc(true)).unwrap();
+    let mut s = Session::new(cell_doc(false));
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let t = s.doc.body[0].as_table().unwrap();
+    let text = t.rows[0].cells[0].blocks[0].as_para().unwrap().plain_text();
+    assert!(!text.contains("Gone"), "the deleted word does not come back as live text: {text:?}");
+    assert!(text.starts_with("Keep") && text.ends_with("there"), "the rest of the cell reads as the revised text: {text:?}");
+}
+
+/// Review finding on #6141: a column resize combined with a change inside the cells diffs the cells
+/// in place on the revised grid, instead of replacing the whole table.
+#[test]
+fn compare_width_change_with_bold_in_cells_keeps_one_table() {
+    let make = |w0: f32, bold: bool| -> Document {
+        let mut d = Document::new();
+        let mut t = wordcraft_doc::table::Table::new(2, 2, 200.0);
+        t.grid = vec![w0, 200.0 - w0];
+        for (r, row) in t.rows.iter_mut().enumerate() {
+            for (c, cell) in row.cells.iter_mut().enumerate() {
+                let props = CharProps { bold: (bold && r == 0).then_some(true), ..Default::default() };
+                cell.blocks = vec![Arc::new(Block::Para(Paragraph::with_text(&format!("r{r}c{c}"), props)))];
+            }
+        }
+        d.body = vec![Arc::new(Block::Table(t)), Arc::new(Block::Para(Paragraph::new()))];
+        d
+    };
+    let path = std::env::temp_dir().join(format!("wc-compare-6141-width-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &make(140.0, true)).unwrap();
+    let mut s = Session::new(make(100.0, false));
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let tables = |s: &Session| s.doc.body.iter().filter(|b| matches!(&***b, Block::Table(_))).count();
+    assert_eq!(tables(&s), 1, "one table, not a delete+insert of the whole table");
+    let hdr = s.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks[0].as_para().unwrap();
+    assert!(hdr.runs.iter().any(|r| r.props.fmt_change.is_some()), "the bold change is tracked in place");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(tables(&s), 1, "Accept All leaves a single table");
+    let t = s.doc.body[0].as_table().unwrap();
+    assert!(t.grid[0] > 130.0, "the revised grid is kept");
+    assert_eq!(t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).bold, Some(true));
+}
+
 #[test]
 fn macros_record_and_run() {
     let mut s = Session::new(Document::new());

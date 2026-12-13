@@ -2017,6 +2017,17 @@ fn diff_tables(ctx: &mut CompareCtx<'_>, out: &mut Vec<Arc<Block>>, a: &Arc<Bloc
         out.push(Arc::new(Block::Table(tbl)));
         return;
     }
+    if !same_grid(&ta.grid, &tb.grid)
+        && same_cell_structure(ta, tb)
+        && ta.rows.len() <= MAX_ROWS
+        && depth < wordcraft_doc::table::MAX_TABLE_DEPTH
+        && ctx.opts.key(&block_text(a, depth)) == ctx.opts.key(&block_text(b, depth))
+        && let Some(tbl) = table_diff(ctx, ta, tb, depth, ctx.opts.formatting && !ctx.plain_revised, true)
+    {
+        // Resized columns plus edits inside the cells: diff the cells in place on the revised grid.
+        out.push(Arc::new(Block::Table(tbl)));
+        return;
+    }
     out.push(Arc::new(mark_block(
         a,
         &|c| {
@@ -2028,6 +2039,23 @@ fn diff_tables(ctx: &mut CompareCtx<'_>, out: &mut Vec<Arc<Block>>, a: &Arc<Bloc
     )));
     out.push(Arc::new(mark_inserted_block(b, ctx.ins)));
     *ctx.changes += 1;
+}
+
+/// Whether two tables have the same column count, controls, row/cell counts, spans and vertical
+/// merges, ignoring column widths.
+fn same_cell_structure(a: &Table, b: &Table) -> bool {
+    a.grid.len() == b.grid.len()
+        && a.controls == b.controls
+        && a.rows.len() == b.rows.len()
+        && a.rows.iter().zip(&b.rows).all(|(ra, rb)| {
+            ra.controls == rb.controls
+                && ra.cells.len() == rb.cells.len()
+                && ra
+                    .cells
+                    .iter()
+                    .zip(&rb.cells)
+                    .all(|(ca, cb)| ca.controls == cb.controls && ca.span() == cb.span() && ca.props.vmerge == cb.props.vmerge)
+        })
 }
 
 /// Whether two tables with media differences have compatible grid widths, controls, row/cell
@@ -2085,9 +2113,12 @@ fn carry_revised_deletions(pb: &Paragraph, del: u32) -> (Paragraph, bool) {
     p.props.fmt_change = None;
     p.props.num_change = None;
     p.mark.ins = None;
-    p.mark.del = None;
+    // A paragraph tracked as deleted in the revised file keeps its mark deletion too, or Accept
+    // All would leave an empty paragraph behind.
+    let mark_del = p.mark.del.is_some();
+    p.mark.del = mark_del.then_some(del);
     p.mark.fmt_change = None;
-    let mut has_del = false;
+    let mut has_del = mark_del;
     for r in &mut p.runs {
         r.props.ins = None;
         if r.props.del.is_some() {
@@ -3057,6 +3088,14 @@ impl<'a> SideProps<'a> {
         }
     }
 
+    /// Whether the source run a token came from is tracked as deleted.
+    fn is_deleted(&mut self, t: &Tok<'_>) -> bool {
+        let off = match t {
+            Tok::Text(_, range) | Tok::Obj(_, range) => range.start,
+        };
+        self.run_props(off).del.is_some()
+    }
+
     /// The formatting of the source run a token came from: the run holding the token's first
     /// byte, with the revision metadata stripped. `ins`, `del` and `fmt_change` are indices into
     /// the *source* document's own revision table, and the rebuilt paragraph lives in the result
@@ -3205,6 +3244,12 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                     let mut p_b = output_props(&mut b_props, tb.get(j), &fallback_b);
                     p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
                     p_b
+                };
+                // A matched token whose revised run is tracked as deleted stays deleted.
+                let props = if !plain_revised && tb.get(j).is_some_and(|t| b_props.is_deleted(t)) {
+                    CharProps { del: Some(ctx.del), ..props }
+                } else {
+                    props
                 };
                 put(&mut p, tb.get(j), &props);
                 i += 1;
