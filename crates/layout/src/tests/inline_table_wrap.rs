@@ -94,9 +94,7 @@ fn paragraph(l: &DocLayout, block: u32) -> (usize, f32, f32) {
         .enumerate()
         .find_map(|(page, layout)| {
             layout.items.iter().find_map(|item| match item {
-                Placed::Lines { story: StoryRef::Body, path, para, x, y, l0, .. } if path.0 == [block] => {
-                    Some((page, x + para.lines[*l0].left, *y))
-                }
+                Placed::Lines { story: StoryRef::Body, path, para, x, y, l0, .. } if path.0 == [block] => Some((page, x + para.lines[*l0].left, *y)),
                 _ => None,
             })
         })
@@ -138,11 +136,9 @@ fn inline_table_and_following_paragraph_use_the_space_beside_a_square_body_drawi
 
 #[test]
 fn inline_table_goes_below_a_drawing_if_its_side_is_too_narrow_or_forbidden() {
-    for (wrap, side, width) in [
-        (Wrap::Square, WrapText::BothSides, 360.0),
-        (Wrap::Square, WrapText::Left, 150.0),
-        (Wrap::TopAndBottom, WrapText::BothSides, 150.0),
-    ] {
+    for (wrap, side, width) in
+        [(Wrap::Square, WrapText::BothSides, 360.0), (Wrap::Square, WrapText::Left, 150.0), (Wrap::TopAndBottom, WrapText::BothSides, 150.0)]
+    {
         let mut doc = cover(wrap, side, false);
         // Leave room below the picture here so the test distinguishes the clearance decision
         // from pagination. A full-height blocked picture is covered by the DOCX replay.

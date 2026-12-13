@@ -247,16 +247,13 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let inline = t.props.float.is_none() && !pb.web;
     let mut remaining: f64 = tl.rows.iter().map(|r| f64::from(r.height)).sum();
     let bound = |remaining: f64| remaining as f32 + tl.rows.last().map_or(0.0, |r| r.edge);
-    let (mut x, mut fragment_bottom) = if inline {
-        inline_fragment(ctx, pb, &tl, bound(remaining), tl.rows.first().map_or(0.0, |r| r.height + r.edge))
-    } else {
-        None
-    }
-    .unwrap_or_else(|| {
-        let x = pb.col_x() + tl.x;
-        below_floats(ctx, pb, x, x + tl.width);
-        (x, f32::INFINITY)
-    });
+    let (mut x, mut fragment_bottom) =
+        if inline { inline_fragment(ctx, pb, &tl, bound(remaining), tl.rows.first().map_or(0.0, |r| r.height + r.edge)) } else { None }
+            .unwrap_or_else(|| {
+                let x = pb.col_x() + tl.x;
+                below_floats(ctx, pb, x, x + tl.width);
+                (x, f32::INFINITY)
+            });
     let header_rows: Vec<usize> = (0..t.rows.len()).take_while(|r| t.rows.get(*r).is_some_and(|row| row.props.header)).collect();
     // What one more repeat of the header rows costs (see `MAX_HEADER_ITEMS`; the items repeated
     // so far are counted in the whole layout).
@@ -292,20 +289,16 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             height <= page_height + 0.01 && !row_can_start(doc, next, laid, room - height, page_height)
         })
     };
-    let resume_here = |ctx: &mut Ctx,
-                       pb: &PageBuilder,
-                       (boundary, x): (f32, f32),
-                       (ri, row): (usize, &table::RowLayout),
-                       remaining: f32,
-                       headers: f32| {
-        if boundary >= pb.bottom {
-            return None;
-        }
-        let top = boundary.max(pb.y);
-        let start = fit_inline_fragment(ctx, pb, &tl, remaining + headers, headers + row.height + row.edge, (top, Some(x)))?;
-        let room = pb.bottom.min(start.bottom) - start.top - headers;
-        row_can_start(ctx.doc, t.rows.get(ri)?, row, room, pb.bottom - pb.top - headers).then_some(start)
-    };
+    let resume_here =
+        |ctx: &mut Ctx, pb: &PageBuilder, (boundary, x): (f32, f32), (ri, row): (usize, &table::RowLayout), remaining: f32, headers: f32| {
+            if boundary >= pb.bottom {
+                return None;
+            }
+            let top = boundary.max(pb.y);
+            let start = fit_inline_fragment(ctx, pb, &tl, remaining + headers, headers + row.height + row.edge, (top, Some(x)))?;
+            let room = pb.bottom.min(start.bottom) - start.top - headers;
+            row_can_start(ctx.doc, t.rows.get(ri)?, row, room, pb.bottom - pb.top - headers).then_some(start)
+        };
     let advance_fragment = |ctx: &mut Ctx, pb: &mut PageBuilder, (ri, row): (usize, &table::RowLayout), remaining: f32, headers: f32| {
         // A drawing can leave too little room even after a column advance. Allow the remaining
         // columns and a new page before leaving the oversized-row behavior to the row placer.
@@ -313,17 +306,10 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         loop {
             pb.advance(block, body_top);
             let top = pb.y;
-            let (x, bottom) = if inline {
-                inline_fragment(ctx, pb, &tl, remaining + headers, headers + row.height + row.edge)
-            } else {
-                None
-            }
-            .unwrap_or_else(|| (pb.col_x() + tl.x, f32::INFINITY));
+            let (x, bottom) = if inline { inline_fragment(ctx, pb, &tl, remaining + headers, headers + row.height + row.edge) } else { None }
+                .unwrap_or_else(|| (pb.col_x() + tl.x, f32::INFINITY));
             let room = pb.bottom.min(bottom) - pb.y - headers;
-            if advances_left == 0
-                || pb.y <= top
-                || t.rows.get(ri).is_some_and(|r| row_can_start(ctx.doc, r, row, room, pb.bottom - top - headers))
-            {
+            if advances_left == 0 || pb.y <= top || t.rows.get(ri).is_some_and(|r| row_can_start(ctx.doc, r, row, room, pb.bottom - top - headers)) {
                 return (x, bottom);
             }
             advances_left -= 1;
@@ -513,8 +499,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             // Keep the table's x in this column. Close and reopen merges around the gap without
             // repeating the header unless the table actually moves to another region.
             if let Some(start) = resume_here(ctx, pb, (fragment_bottom, x), (ri, next), height, 0.0)
-                && (rest.is_some()
-                    || !kept_next_cannot_start(ri, pb.bottom.min(start.bottom) - start.top, pb.bottom - body_top - repeated_height))
+                && (rest.is_some() || !kept_next_cannot_start(ri, pb.bottom.min(start.bottom) - start.top, pb.bottom - body_top - repeated_height))
             {
                 close_merges(pb);
                 pb.y = start.top;
@@ -712,9 +697,7 @@ fn fit_inline_fragment(
         }
         let height = height_at(y);
         let fixed_blocks = |height: f32| {
-            fixed.clone().any(|(r, top_bottom, ..)| {
-                hits(r, y, height) && (*top_bottom || (r.right() > preferred && r.x < preferred + table.width))
-            })
+            fixed.clone().any(|(r, top_bottom, ..)| hits(r, y, height) && (*top_bottom || (r.right() > preferred && r.x < preferred + table.width)))
         };
         // Fixed head and foot areas cut rectangular holes in a side span. Preserve the
         // drawing's own contour and wrap side for the areas from the body.
@@ -754,11 +737,8 @@ fn fit_inline_fragment(
         if fixed_x.is_none() && fixed_blocks(min_height) {
             return None;
         }
-        let mut boundaries: Vec<f32> = all
-            .iter()
-            .filter(|(r, ..)| reaches_column(r) && r.y > y && r.y - y >= min_height && r.y - y < height)
-            .map(|(r, ..)| r.y)
-            .collect();
+        let mut boundaries: Vec<f32> =
+            all.iter().filter(|(r, ..)| reaches_column(r) && r.y > y && r.y - y >= min_height && r.y - y < height).map(|(r, ..)| r.y).collect();
         boundaries.sort_by(|a, b| b.total_cmp(a));
         boundaries.dedup();
         if let Some((x, boundary)) = boundaries.into_iter().find_map(|boundary| fit(boundary - y).map(|x| (x, boundary))) {
