@@ -268,6 +268,30 @@ fn fit_tables(b: Block, room: usize, out: &mut Vec<Block>) {
     }
 }
 
+/// The blocks actually inserted at `pos`: tables fitted to the destination depth. Both the
+/// structural-heading decision and the tracked-break bounds must use these effective blocks, not
+/// the raw clipboard tail (#10131 review findings 4901301185 / outside-diff paste override).
+fn fitted_fragment_blocks(frag: &Fragment, pos: &Pos) -> Vec<Block> {
+    let room = crate::table::MAX_TABLE_DEPTH.saturating_sub(pos.path.depth());
+    let mut blocks = Vec::with_capacity(frag.blocks.len());
+    for b in frag.blocks.iter().cloned() {
+        fit_tables(b, room, &mut blocks);
+    }
+    blocks
+}
+
+/// Whether the fragment ends in a table once fitted and its trailing endpoint placeholder is
+/// dropped. `insert_heading_fragment` removes that placeholder and returns the caret in the
+/// original destination paragraph, so deriving the bound from the raw tail can include an
+/// original paragraph mark and let Reject All join two originals (#10131 finding 4901301185).
+fn fragment_ends_with_table_at(frag: &Fragment, pos: &Pos) -> bool {
+    let mut blocks = fitted_fragment_blocks(frag, pos);
+    if frag.trailing_endpoint_is_placeholder && blocks.len() > 1 && matches!(blocks.last(), Some(Block::Para(p)) if p.is_empty()) {
+        blocks.pop();
+    }
+    matches!(blocks.last(), Some(Block::Table(_)))
+}
+
 /// Nesting limit when following text boxes inside text boxes.
 const MAX_BOX_DEPTH: usize = 8;
 /// Most text box stories one paste may create (hostile documents can fan out).
@@ -1901,15 +1925,17 @@ impl Document {
     /// callers keep their existing API; the paste command uses these bounds so a paste at the
     /// start or end of a paragraph does not leave the new break untracked or mark the original
     /// paragraph by mistake.
-    pub fn insert_fragment_with_breaks(&mut self, pos: &Pos, frag: &Fragment) -> Result<(Pos, Option<(usize, usize)>)> {
-        let structural = frag.includes_paragraph_boundary && structural_heading(self, &frag.blocks);
+    pub fn insert_fragment_with_breaks(&mut self, pos: &Pos, frag: &Fragment) -> Result<(Pos, Option<(usize, usize)>, bool)> {
+        // Decide structural from the fitted blocks and the real placeholder flag, so a copy that
+        // ends in an empty endpoint cannot make a plain merge look structural (#10131 review).
+        let structural = frag.includes_paragraph_boundary
+            && structural_heading(self, &fitted_fragment_blocks(frag, pos), frag.trailing_endpoint_is_placeholder);
         let target_len = self.para(pos.story, &pos.path).map_or(0, Paragraph::len);
         let at_start = pos.off == 0;
         let at_end = pos.off >= target_len;
         // A fragment that ends in a table reports the paragraph *after* the table as its caret.
-        // That paragraph can be the destination's original paragraph, so its mark must stay out
-        // of the inserted-break range; only the pasted blocks own new marks.
-        let ends_with_table = matches!(frag.blocks.last(), Some(Block::Table(_)));
+        // Derive this from the effective (fitted, placeholder-dropped) blocks, not the raw tail.
+        let ends_with_table = fragment_ends_with_table_at(frag, pos);
         let end = self.insert_fragment(pos, frag)?;
         let breaks = if structural && self.settings.track_changes && pos.story == end.story && pos.path.parent() == end.path.parent() {
             let from = if at_start || !at_end { pos.path.last() } else { pos.path.last() + 1 };
@@ -1924,7 +1950,7 @@ impl Document {
         } else {
             None
         };
-        Ok((end, breaks))
+        Ok((end, breaks, structural))
     }
 
     fn insert_fragment_with<F>(&mut self, pos: &Pos, frag: &Fragment, add_part: &mut F) -> Result<Pos>
@@ -1965,7 +1991,7 @@ impl Document {
         // that paragraph's style. Keep heading-bearing fragments as whole paragraphs, splitting
         // the destination in the middle so both halves keep their own style (#1199). Ordinary
         // inline text, pictures and text boxes keep the existing merge behaviour.
-        if frag.includes_paragraph_boundary && structural_heading(self, &blocks) {
+        if frag.includes_paragraph_boundary && structural_heading(self, &blocks, frag.trailing_endpoint_is_placeholder) {
             return self.insert_heading_fragment(pos, blocks, frag.trailing_endpoint_is_placeholder);
         }
         budget.alloc.warn();
@@ -2188,9 +2214,11 @@ fn fragment_has_heading(doc: &Document, blocks: &[Block]) -> bool {
 /// It carries the paragraph break for an ordinary paste, not a structural heading the user chose;
 /// counting it would split an inline paste into three paragraphs. A single empty heading (a real
 /// empty numbered section copied by `nav.copy`) still counts as structural.
-fn structural_heading(doc: &Document, blocks: &[Block]) -> bool {
+fn structural_heading(doc: &Document, blocks: &[Block], drop_trailing_placeholder: bool) -> bool {
     let mut scanned = blocks;
-    if blocks.len() > 1 && matches!(blocks.last(), Some(Block::Para(p)) if p.is_empty()) {
+    // Only a flagged endpoint placeholder may be dropped: a selected empty heading copied by
+    // `nav.copy` also ends at offset 0 but is not a placeholder and must stay structural.
+    if drop_trailing_placeholder && blocks.len() > 1 && matches!(blocks.last(), Some(Block::Para(p)) if p.is_empty()) {
         scanned = &blocks[..blocks.len() - 1];
     }
     fragment_has_heading(doc, scanned)

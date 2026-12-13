@@ -1711,7 +1711,8 @@ fn tracked_heading_paste_at_boundaries_tracks_the_new_break_only() {
         let mut d = doc(&["target"]);
         d.settings.track_changes = true;
         let at = Pos::body(0, if at_start { 0 } else { 6 });
-        let (end, breaks) = d.insert_fragment_with_breaks(&at, &frag).unwrap();
+        let (end, breaks, structural) = d.insert_fragment_with_breaks(&at, &frag).unwrap();
+        assert!(structural, "the heading fragment is a structural paste");
         let (from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
         for i in from..to {
             if let Ok(p) = d.para_mut(StoryRef::Body, &Path::top(i)) {
@@ -1750,7 +1751,8 @@ fn tracked_heading_table_paste_at_start_keeps_the_original_mark_untracked() {
 
     let mut d = doc(&["target", "next"]);
     d.settings.track_changes = true;
-    let (end, breaks) = d.insert_fragment_with_breaks(&Pos::body(0, 0), &frag).unwrap();
+    let (end, breaks, structural) = d.insert_fragment_with_breaks(&Pos::body(0, 0), &frag).unwrap();
+    assert!(structural, "the heading-table fragment is a structural paste");
     let (from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
     assert_eq!((from, to), (0, 2), "only the pasted heading and table are new");
     for i in from..to {
@@ -1762,6 +1764,33 @@ fn tracked_heading_table_paste_at_start_keeps_the_original_mark_untracked() {
     assert_eq!(d.para(StoryRef::Body, &Path::top(0)).unwrap().mark.ins, Some(1));
     assert_eq!(d.para(StoryRef::Body, &Path::top(2)).unwrap().mark.ins, None, "original target mark stays untracked");
     assert_eq!(end.path.last(), 2);
+}
+
+/// #10131 review finding 4901301185: an ordinary copy from a heading through a table to the next
+/// paragraph's offset 0 records an empty endpoint placeholder. `insert_heading_fragment` drops it
+/// and returns the caret in the original destination, so the table-ending bound must be derived
+/// from the effective blocks (placeholder removed) — not the raw tail, which still shows a Para.
+#[test]
+fn tracked_heading_table_with_endpoint_placeholder_keeps_the_original_mark_untracked() {
+    let mut src = doc(&["Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let mut frag = Fragment {
+        blocks: vec![
+            Block::Para(src.para(StoryRef::Body, &Path::top(0)).unwrap().clone()),
+            Block::Table(Table::new(1, 1, 100.0)),
+            Block::Para(Paragraph::new()),
+        ],
+        includes_paragraph_boundary: true,
+        ..Default::default()
+    };
+    frag.trailing_endpoint_is_placeholder = true;
+
+    let mut d = doc(&["target", "next"]);
+    d.settings.track_changes = true;
+    let (_end, breaks, structural) = d.insert_fragment_with_breaks(&Pos::body(0, 0), &frag).unwrap();
+    assert!(structural, "the heading-table fragment is structural even with a trailing placeholder");
+    let (from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
+    assert_eq!(to, 2, "the destination's original paragraph mark must stay out of the inserted bounds");
 }
 
 /// An empty heading copied as the endpoint of a normal range carries the paragraph break for an

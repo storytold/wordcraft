@@ -546,29 +546,72 @@ fn splits_control(s: &Session, container: &[u32], first: usize, end: usize) -> b
 /// avoids). Match a `BookmarkStart` to its `BookmarkEnd` by name and refuse when exactly one of
 /// them falls inside the removed blocks. Both markers inside is fine: the bookmark is removed
 /// whole. An already-unpaired marker is not our concern here.
-fn splits_bookmark(s: &Session, container: &[u32], first: usize, end: usize) -> bool {
-    use std::collections::HashMap;
-    let mut starts: HashMap<String, Vec<bool>> = HashMap::new();
-    let mut ends: HashMap<String, Vec<bool>> = HashMap::new();
-    for path in s.doc.para_paths(StoryRef::Body) {
-        let Some(para) = s.doc.para(StoryRef::Body, &path) else { continue };
-        let removed = marker_in_blocks(&path, container, first, end);
-        for (_, obj) in para.objects_with_offsets() {
-            match obj {
-                wordcraft_doc::InlineObject::BookmarkStart { name } => starts.entry(name.clone()).or_default().push(removed),
-                wordcraft_doc::InlineObject::BookmarkEnd { name } => ends.entry(name.clone()).or_default().push(removed),
-                _ => {}
+/// Collect bookmark markers from every paragraph reachable in `bl`, descending tables to the
+/// editor's supported depth. `para_paths` stops at `PARA_WALK_DEPTH` (16), but editing supports
+/// `MAX_TABLE_DEPTH` (18), so a bookmark end in a depth-17 cell would otherwise be missed by the
+/// Delete Section preflight (#10131 review finding 4901301210).
+fn bookmark_markers_at_depth(
+    bl: &wordcraft_doc::Blocks,
+    prefix: &mut Vec<u32>,
+    depth: usize,
+    out: &mut Vec<(wordcraft_doc::Path, wordcraft_doc::InlineObject)>,
+) {
+    if depth > wordcraft_doc::table::MAX_TABLE_DEPTH {
+        return;
+    }
+    for (i, block) in bl.iter().enumerate() {
+        prefix.push(i as u32);
+        match &**block {
+            Block::Para(p) => {
+                for (_, obj) in p.objects_with_offsets() {
+                    if matches!(obj, wordcraft_doc::InlineObject::BookmarkStart { .. } | wordcraft_doc::InlineObject::BookmarkEnd { .. }) {
+                        out.push((Path(prefix.clone()), obj.clone()));
+                    }
+                }
+            }
+            Block::Table(t) => {
+                for (r, row) in t.rows.iter().enumerate() {
+                    for (c, cell) in row.cells.iter().enumerate() {
+                        prefix.push(r as u32);
+                        prefix.push(c as u32);
+                        bookmark_markers_at_depth(&cell.blocks, prefix, depth + 1, out);
+                        prefix.pop();
+                        prefix.pop();
+                    }
+                }
             }
         }
+        prefix.pop();
     }
-    // Pair markers by document order: the nth start of a name closes with the nth end. A
-    // cross product would flag a document that happens to hold two complete same-named pairs
-    // (one inside, one outside) even though no individual bookmark is split.
-    starts.iter().any(|(name, start_flags)| {
-        ends.get(name).is_some_and(|end_flags| {
-            start_flags.iter().zip(end_flags).any(|(start, finish)| start != finish)
-        })
-    })
+}
+
+fn splits_bookmark(s: &Session, container: &[u32], first: usize, end: usize) -> bool {
+    use std::collections::HashMap;
+    let mut markers = Vec::new();
+    if let Some(bl) = s.doc.story(StoryRef::Body) {
+        bookmark_markers_at_depth(bl, &mut Vec::new(), 0, &mut markers);
+    }
+    // Pair endpoints in document order, the same way Go To resolves a bookmark: a start closes
+    // with the next same-named end *after* it. A standalone end that precedes any start is not a
+    // pair and must not be zipped onto a later start (#10131 review finding 4901301215).
+    // `Vec<bool>` is the stack of unclosed starts per name, holding their `removed` flag.
+    let mut open: HashMap<String, Vec<bool>> = HashMap::new();
+    let mut split = false;
+    for (path, obj) in markers {
+        let removed = marker_in_blocks(&path, container, first, end);
+        match obj {
+            wordcraft_doc::InlineObject::BookmarkStart { name } => open.entry(name).or_default().push(removed),
+            wordcraft_doc::InlineObject::BookmarkEnd { name } => {
+                // Match the nearest preceding start of this name; a lone end with no start
+                // before it is standalone and pairs with nothing.
+                if let Some(start_removed) = open.get_mut(&name).and_then(|v| v.pop()) {
+                    split |= start_removed != removed;
+                }
+            }
+            _ => {}
+        }
+    }
+    split
 }
 
 /// Preflight a whole-block removal while the document and clipboard are still untouched. A
@@ -668,12 +711,32 @@ fn remove(s: &mut Session, v: &Value) -> CmdResult {
     let container = path.parent().to_vec();
     let first = path.last();
     check_section_deletion(s, &container, first, end, "deleting")?;
-    for i in (first..end).rev() {
-        let mut p = Path(container.clone());
-        p.0.push(i as u32);
-        s.doc.remove_block(StoryRef::Body, &p)?;
+    // #10131 review finding 4901301219: drain the whole section before repairing the container.
+    // Removing one block at a time makes a table temporarily last, which inserts a blank
+    // terminator that survives even after the table and heading are gone (Intro → H1 → Table →
+    // Tail left Intro plus a stray blank). Only repair when the surviving container is empty or
+    // ends in a table; a surviving paragraph such as Intro already satisfies the invariant.
+    {
+        let blocks_mut = s.doc.container_mut(StoryRef::Body, &path)?;
+        let to = end.min(blocks_mut.len());
+        if first < to {
+            blocks_mut.drain(first..to);
+        }
     }
     s.doc.ensure_nonempty();
+    let left = s.doc.container(StoryRef::Body, &Path(container.clone())).map(Vec::len).unwrap_or(0);
+    // A story/container must end in a paragraph. After draining a section, add a terminator only
+    // when the survivor is empty or ends in a table. A surviving plain paragraph such as Intro
+    // already satisfies the invariant — adding another leaves a stray blank (#10131 finding 674).
+    if left == 0 || {
+        let mut tail = Path(container.clone());
+        tail.0.push((left - 1) as u32);
+        matches!(s.doc.block(StoryRef::Body, &tail), Some(Block::Table(_)))
+    } {
+        let mut tail = Path(container.clone());
+        tail.0.push(left as u32);
+        s.doc.insert_block(StoryRef::Body, &tail, Block::Para(Paragraph::new()))?;
+    }
     let left = s.doc.container(StoryRef::Body, &Path(container.clone())).map(Vec::len).unwrap_or(0);
     let at = if first < left { first } else { left.saturating_sub(1) };
     let mut back = Path(container);
@@ -965,6 +1028,70 @@ mod tests {
         assert_eq!(s.doc.bookmarks().len(), 1, "the bookmark start is still there");
         assert!(s.run("nav.move", &json!({"path": [2], "before": [5]})).is_err(), "move uses the same preflight");
         assert_eq!(texts(&s), before, "a refused move must leave the document untouched");
+    }
+
+    #[test]
+    fn deleting_a_section_splitting_a_bookmark_in_a_deep_table_is_refused() {
+        // #10131 review finding 4901301210: a bookmark end in a depth-17 table cell (editing
+        // supports 18) was invisible to `para_paths`, which stops at 16, so Delete Section
+        // removed the table and orphaned the start in the preceding heading.
+        use std::sync::Arc;
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("document.setText", &json!({"text": "First\nSec\nTail"})).unwrap();
+        // Two level-1 sections: First[0] (kept) and Sec[1] with Tail[2] + the deep table (removed).
+        for block in [0usize, 1] {
+            s.run("select.range", &json!({"anchor": {"block": block, "off": 0}, "focus": {"block": block, "off": 0}})).unwrap();
+            s.run("para.heading1", &json!({})).unwrap();
+        }
+        // Nest a one-cell table 17 deep; put the bookmark end in the deepest cell paragraph,
+        // which lies in the Sec section being deleted.
+        let mut table = Table::new(1, 1, 100.0);
+        if let Some(cell) = table.rows.get_mut(0).and_then(|r| r.cells.get_mut(0)) {
+            let props = CharProps::default();
+            if let Block::Para(p) = Arc::make_mut(&mut cell.blocks[0]) {
+                p.insert_object(p.len(), InlineObject::BookmarkEnd { name: "deep".into() }, &props).unwrap();
+            }
+        }
+        for _ in 1..17 {
+            let mut outer = Table::new(1, 1, 100.0);
+            if let Some(cell) = outer.rows.get_mut(0).and_then(|r| r.cells.get_mut(0)) {
+                cell.blocks.insert(0, Arc::new(Block::Table(table)));
+            }
+            table = outer;
+        }
+        s.doc.insert_block(StoryRef::Body, &Path::top(3), Block::Table(table)).unwrap();
+        let hprops = CharProps::default();
+        let head = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        head.insert_object(head.len(), InlineObject::BookmarkStart { name: "deep".into() }, &hprops).unwrap();
+        let before = s.doc.clone();
+        assert!(s.run("nav.remove", &json!({"path": [1]})).is_err(), "the depth-17 bookmark end must be seen");
+        assert_eq!(s.doc, before, "a refused delete leaves the document untouched");
+    }
+
+    #[test]
+    fn deleting_a_section_with_only_the_end_of_a_go_to_bookmark_is_refused() {
+        // #10131 review finding 4901301215: a standalone end in the preface, then start X in
+        // section A and the matching end X in section B. Go To pairs A's start with B's end;
+        // deleting B must be refused because B holds only that pair's end. Pairing by name zip
+        // wrongly matched A's start with the earlier standalone end and let the delete through.
+        let mut s = two_sections();
+        s.run("document.setText", &json!({"text": "Preface\nOne\none text\nTwo\ntwo text"})).unwrap();
+        for (i, l) in [(1u8, 1u8), (3, 1)] {
+            s.run("select.range", &json!({"anchor": {"block": i, "off": 0}, "focus": {"block": i, "off": 0}})).unwrap();
+            s.run(&format!("para.heading{}", l), &json!({})).unwrap();
+        }
+        let props = CharProps::default();
+        let put = |s: &mut Session, block, mark: InlineObject| {
+            let p = s.doc.para_mut(StoryRef::Body, &Path::top(block)).unwrap();
+            let at = p.len();
+            p.insert_object(at, mark, &props).unwrap();
+        };
+        put(&mut s, 0, InlineObject::BookmarkEnd { name: "X".into() });
+        put(&mut s, 1, InlineObject::BookmarkStart { name: "X".into() });
+        put(&mut s, 3, InlineObject::BookmarkEnd { name: "X".into() });
+        let before = texts(&s);
+        assert!(s.run("nav.remove", &json!({"path": [3]})).is_err(), "B holds only the Go To bookmark end");
+        assert_eq!(texts(&s), before, "the refused delete leaves the document untouched");
     }
 
     #[test]
@@ -1327,6 +1454,21 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_final_heading_section_ending_in_a_table_adds_no_blank_paragraph() {
+        // #10131 review finding 4901301219: Intro → H1 → Table → Tail. Deleting the final H1
+        // section used to remove blocks one by one; the table was temporarily last so a blank
+        // terminator was inserted and survived, leaving Intro plus a stray empty paragraph.
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("document.setText", &json!({"text": "Intro\nH1\nTail"})).unwrap();
+        s.doc.insert_block(StoryRef::Body, &Path::top(2), Block::Table(Table::new(1, 1, 100.0))).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 1, "off": 0}})).unwrap();
+        s.run("para.heading1", &json!({})).unwrap();
+        // Intro[0] H1[1] Table[2] Tail[3]; the H1 section is blocks 1..end (through Tail).
+        s.run("nav.remove", &json!({"path": [1]})).unwrap();
+        assert_eq!(texts(&s), ["Intro"], "a surviving plain paragraph needs no extra terminator");
+    }
+
+    #[test]
     fn selecting_copying_and_cutting_a_whole_section() {
         let mut s = two_sections();
         let sel = s.run("nav.select", &json!({"path": [0]})).unwrap();
@@ -1451,7 +1593,9 @@ mod tests {
         s.touch();
         let before = levels(&s);
 
-        let err = s.run("nav.demote", &json!({"path": [0]})).unwrap_err().to_string();
+        // #10131 review Nitpick: call `step` directly instead of `Session::run`, so the
+        // dispatcher's rollback cannot hide an edit made before the preflight refuses.
+        let err = super::step(&mut s, &json!({"path": [0]}), false).unwrap_err().to_string();
         assert!(err.contains("list level"), "{err}");
         assert_eq!(levels(&s), before, "no heading may be shifted before the whole section passes preflight");
     }

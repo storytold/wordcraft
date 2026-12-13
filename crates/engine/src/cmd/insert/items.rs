@@ -479,9 +479,18 @@ pub(super) fn cover_page(s: &mut Session, v: &Value) -> CmdResult {
 /// margin need), unless a paragraph in it has a drop cap for None to take away.
 pub(super) fn drop_cap_off(s: &Session) -> Option<&'static str> {
     let why = drop_cap_selection_off(s)?;
-    let has_cap = crate::cmd::selected_positions(s)
-        .iter()
-        .any(|at| s.doc.para(at.story, &at.path).is_some_and(|p| p.props.drop_cap.is_some()));
+    // #10131 review finding 4901301203: `insert.dropCap` does not match the `format.`/`para.`
+    // column-per-row dispatch prefixes, so a column selection is collapsed to its first segment
+    // before the handler runs. For a column, check only that dispatched paragraph — checking a
+    // later capped segment could enable a removal that clears only the first and misses the cap.
+    // An ordinary range selection is edited in full, so keep checking every selected paragraph.
+    let positions = crate::cmd::selected_positions(s);
+    let mut targets: Box<dyn Iterator<Item = _>> = if s.column.is_some() {
+        Box::new(positions.into_iter().take(1))
+    } else {
+        Box::new(positions.into_iter())
+    };
+    let has_cap = targets.any(|at| s.doc.para(at.story, &at.path).is_some_and(|p| p.props.drop_cap.is_some()));
     (!has_cap).then_some(why)
 }
 
@@ -690,6 +699,33 @@ mod date_time_locale_tests {
             let names = |lang| format_date_parts_in("MMMM MMM", Some(lang), 2026, month, 1, (12, 0, 0), 0);
             assert_eq!(names("de-AT"), names("de-DE"));
         }
+    }
+
+    /// #10131 review finding 4901301203: the drop-cap removal availability must be judged on the
+    /// paragraph the command actually edits. Column dispatch collapses `insert.dropCap` to its
+    /// first segment, so a cap on a later segment must not enable a removal that would miss it.
+    #[test]
+    fn drop_cap_removal_checks_only_the_dispatched_first_segment() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        // First segment starts with a space (so Drop Cap setup is refused), second has the cap.
+        s.run("document.setText", &json!({"text": " leading\nHas cap"})).unwrap();
+        let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+        p.props.drop_cap = Some(3);
+        p.touch();
+        // Build a two-segment column selection spanning both paragraphs.
+        let segs = vec![
+            (wordcraft_doc::Pos::body(0, 0), wordcraft_doc::Pos::body(0, 8)),
+            (wordcraft_doc::Pos::body(1, 0), wordcraft_doc::Pos::body(1, 7)),
+        ];
+        s.column = Some(crate::doc_state::ColumnBlock {
+            sel: Selection { anchor: segs[0].0.clone(), focus: segs[1].1.clone() },
+            anchor_x: 0.0,
+            focus_x: 100.0,
+            segments: segs,
+            cells: None,
+        });
+        // The command dispatches to the first (uncapped) paragraph; removal is not available.
+        assert!(super::drop_cap_off(&s).is_some(), "a cap only on a later column segment must not enable removal");
     }
 
     /// A pt-BR dynamic field keeps its result after DOCX round-trip and refresh.

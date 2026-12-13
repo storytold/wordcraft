@@ -780,9 +780,13 @@ pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError>
         }
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
-    let (end, structural_breaks) = s.doc.insert_fragment_with_breaks(&at, &frag)?;
-    // The first of several pasted paragraphs brings its paragraph mark and formatting.
-    if frag.blocks.len() > 1
+    let (end, structural_breaks, structural) = s.doc.insert_fragment_with_breaks(&at, &frag)?;
+    // #10131 review (outside-diff paste.rs:789): a structural heading paste inserts whole
+    // paragraphs around the destination; the first pasted paragraph does not replace the
+    // original's properties. Apply the multi-block overwrite only to an ordinary inline merge.
+    // `structural_breaks` is None off Track Changes, so it cannot stand in for this signal.
+    if !structural
+        && frag.blocks.len() > 1
         && let Some(Block::Para(first)) = frag.blocks.first()
     {
         let p = s.doc.para_mut(at.story, &at.path)?;
@@ -794,7 +798,12 @@ pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError>
         }
         p.touch();
     }
-    if track && let Some(before) = before_props {
+    // Structural insertion does not reformat an existing paragraph, so recording its style
+    // against the destination's old props would invent a revision Reject All would misapply.
+    if track
+        && !structural
+        && let Some(before) = before_props
+    {
         crate::cmd::fmt_revisions::record_para_props(s, at.story, &at.path, &before)?;
     }
     // The paragraph marks the paste added are inserted too, so rejecting it joins the
@@ -987,5 +996,30 @@ mod numbering_tests {
         let mut para = ParaProps { numbering: Some(NumRef { num: 1, level: 0 }), ..Default::default() };
         remap_para_props(&mut para, &BTreeMap::new());
         assert_eq!(para.numbering.map(|n| n.num), Some(1));
+    }
+
+    /// #10131 review (outside-diff paste.rs:789): a structural heading paste inserts whole
+    /// paragraphs around the destination and must not reformat the destination itself.
+    #[test]
+    fn structural_heading_paste_keeps_the_destination_style() {
+        let mut src = Document::from_text("Heading\nnext");
+        src.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("Heading2".into());
+        let frag = src.copy_range(&wordcraft_doc::Pos::body(0, 0), &wordcraft_doc::Pos::body(1, 0));
+        assert!(frag.includes_paragraph_boundary && frag.trailing_endpoint_is_placeholder);
+
+        let mut s = Session::new(Document::from_text("target"));
+        s.sel = Selection::caret(wordcraft_doc::Pos::body(0, 6));
+        insert_as_is(&mut s, frag).unwrap();
+
+        assert_eq!(
+            s.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style,
+            None,
+            "the original Normal paragraph keeps its style"
+        );
+        assert_eq!(
+            s.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().props.style.as_deref(),
+            Some("Heading2"),
+            "the pasted heading keeps its own style"
+        );
     }
 }

@@ -18,9 +18,11 @@ pub fn cur(s: &Session) -> wordcraft_doc::resolve::ResolvedPara {
 }
 
 pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
-        let para = s.doc.para_mut(story, &path)?;
+    // A disjoint style selection can span stories. Resolve every selected position with its own
+    // story; using the focus story here can format an unselected paragraph and miss a selected
+    // one (#10131 review finding 4901301197).
+    for pos in crate::cmd::selected_positions(s) {
+        let para = s.doc.para_mut(pos.story, &pos.path)?;
         f(&mut para.props);
         para.touch();
     }
