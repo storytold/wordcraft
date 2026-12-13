@@ -1029,18 +1029,26 @@ fn reader_counted_bytes(text: &str) -> &[u8] {
     text.strip_prefix('\u{feff}').unwrap_or(text).as_bytes()
 }
 
+/// XML 1.0 §2.8 production 28 requires the literal uppercase `<!DOCTYPE` keyword followed by
+/// XML whitespace (`S`). `quick_xml` accepts case-insensitive keywords and omits the separator
+/// check, delivering the same payload for malformed openers, so callers verifying a DOCTYPE
+/// declaration must check the original source at the event's byte offset.
+pub(crate) fn has_valid_doctype_opener_at(text: &str, offset: Option<usize>) -> bool {
+    let Some(bytes) = offset.and_then(|at| reader_counted_bytes(text).get(at..)) else {
+        return false;
+    };
+    matches!(bytes.strip_prefix(b"<!DOCTYPE"), Some([b' ' | b'\t' | b'\r' | b'\n', ..]))
+}
+
 /// Look for a declaration at its XML prolog position and identify its form for grading.
 pub(crate) fn doctype_in_prolog(text: &str) -> Option<DoctypeForm> {
-    let counted = reader_counted_bytes(text);
     let mut reader = quick_xml::Reader::from_str(text);
     loop {
-        let offset = reader.buffer_position() as usize;
+        let offset = usize::try_from(reader.buffer_position()).ok();
         match reader.read_event() {
             Ok(Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::Text(_)) => {}
             Ok(Event::DocType(decl)) => {
-                // The reader accepts a case-insensitive keyword. XML requires the exact keyword
-                // followed by XML whitespace.
-                if !matches!(counted.get(offset..).and_then(|s| s.strip_prefix(b"<!DOCTYPE")), Some([b' ' | b'\t' | b'\r' | b'\n', ..])) {
+                if !has_valid_doctype_opener_at(text, offset) {
                     return None;
                 }
                 let form = std::str::from_utf8(&decl).map_or(DoctypeForm::Other, doctype_form);
@@ -7611,6 +7619,27 @@ mod tests {
             "Relationships [<!ATTLIST Relationship x:meta CDATA #IMPLIED>]",
         ] {
             assert!(doctype_forbids_external_targetmode_default(accepted.as_bytes(), 16), "expected accepted: {accepted}");
+        }
+    }
+
+    #[test]
+    fn has_valid_doctype_opener_at_enforces_exact_keyword_space_and_offset() {
+        for sep in [" ", "\t", "\n", "\r", "\r\n"] {
+            let text = format!("<!-- c --><!DOCTYPE{sep}Relationships>");
+            assert!(has_valid_doctype_opener_at(&text, Some(10)), "expected valid opener for separator {sep:?}");
+        }
+        assert!(!has_valid_doctype_opener_at("<!DOCTYPE Relationships>", None));
+        assert!(!has_valid_doctype_opener_at("<!DOCTYPE Relationships>", Some(99)));
+        for bad in [
+            "<!doctype Relationships>",
+            "<!DoCtYpE Relationships>",
+            "<!DOCTYPERelationships>",
+            "<!doctypeRelationships>",
+            "<!DOCTYPE\x0cRelationships>",
+            "<!DOCTYPE\u{00A0}Relationships>",
+            "<!DOCTYPE",
+        ] {
+            assert!(!has_valid_doctype_opener_at(bad, Some(0)), "expected rejected opener: {bad:?}");
         }
     }
 

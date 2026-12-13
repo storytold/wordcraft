@@ -1466,6 +1466,147 @@ fn cr8303_cr4_r11_namespace_defaults_and_predefined_entities() {
     }
 }
 
+/// PR #8303 CR fix round 5 (item 11): `quick_xml` delivers the same DOCTYPE payload for
+/// malformed openers (`<!doctype `, `<!DoCtYpE `, `<!DOCTYPERelationships`, `<!doctypeRelationships`)
+/// as for a well-formed uppercase `<!DOCTYPE` + XML whitespace opener. Package-level loading must
+/// verify the original opener at the DOCTYPE event's source offset before using either default-mode
+/// proof (External DTD-default or Internal-absence), keeping omitted modes unresolved while
+/// preserving explicit `TargetMode="Internal"` checks and well-formed uppercase opener controls.
+#[test]
+fn cr8303_cr5_r11_malformed_doctype_opener_retains_mode_uncertainty() {
+    const OPC_REL_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    let build_doc = |prolog: &str, opener: &str, subset: &str, mode_attr: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/_rels/document.xml.rels",
+            format!(
+                r#"{prolog}{opener}Relationships [{subset}]><Relationships xmlns="{OPC_REL_NS}"><Relationship Id="only" Type="{REL_NS}/hyperlink" Target="missing.xml"{mode_attr}/></Relationships>"#
+            )
+            .into_bytes(),
+        );
+        d.build()
+    };
+
+    let prologs = [
+        ("byte0", ""),
+        ("xml-decl", r#"<?xml version="1.0"?>"#),
+        ("comment", "<!-- prolog comment -->\n"),
+        ("decl-and-comment", "<?xml version=\"1.0\"?>\r\n<!-- prolog comment -->\r\n"),
+    ];
+    let malformed_openers =
+        [("lower-space", "<!doctype "), ("mixed-space", "<!DoCtYpE "), ("upper-nospace", "<!DOCTYPE"), ("lower-nospace", "<!doctype")];
+    let internal_subsets =
+        [("element-any", "<!ELEMENT Relationships ANY>"), ("attlist-internal", "<!ATTLIST Relationship TargetMode CDATA 'Internal'>")];
+
+    let mut failures = Vec::new();
+
+    // 1. Malformed openers with Internal-absence subsets: omitted mode must stay unresolved
+    //    (Incomplete, no REL-DANGLING), while explicit TargetMode="Internal" remains checkable.
+    for (open_label, opener) in malformed_openers {
+        for (prolog_label, prolog) in prologs {
+            for (sub_label, subset) in internal_subsets {
+                let raw_omitted = build_doc(prolog, opener, subset, "");
+                let report = validate_bytes(&raw_omitted);
+                let has_dangling = report.findings.iter().any(|f| f.rule == "REL-DANGLING");
+                if report.verdict != Verdict::Incomplete || has_dangling {
+                    failures.push(format!(
+                        "internal/{open_label}/{prolog_label}/{sub_label}: expected Incomplete without REL-DANGLING; got verdict={:?}, rel_dangling={has_dangling}, findings={:?}",
+                        report.verdict, report.findings
+                    ));
+                }
+
+                let pkg = package::load(&raw_omitted, &mut Acc::default()).unwrap();
+                let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels").unwrap();
+                let rel = rp.rels.first().expect("retained link");
+                if !rel.mode_unresolved || rel.is_effective_external() {
+                    failures.push(format!(
+                        "internal-pkg/{open_label}/{prolog_label}/{sub_label}: expected mode_unresolved=true and !external; got mode_unresolved={}, dtd_defaulted_external={}",
+                        rel.mode_unresolved, rel.dtd_defaulted_external
+                    ));
+                }
+            }
+
+            // Explicit Internal on a malformed-opener body stays checkable as before.
+            let raw_explicit = build_doc(prolog, opener, "<!ELEMENT Relationships ANY>", r#" TargetMode="Internal""#);
+            let explicit = validate_bytes(&raw_explicit);
+            assert_eq!(explicit.verdict, Verdict::Fail, "explicit/{open_label}/{prolog_label}: expected Fail, got {explicit:?}");
+            assert!(
+                explicit.findings.iter().any(|f| f.rule == "REL-DANGLING" && f.severity == Severity::Error),
+                "explicit/{open_label}/{prolog_label}: expected REL-DANGLING Error, got {explicit:?}"
+            );
+
+            // 2. Malformed openers with External DTD-default subset must NOT use the External proof.
+            let raw_ext = build_doc(prolog, opener, "<!ATTLIST Relationship TargetMode CDATA 'External'>", "");
+            let pkg_ext = package::load(&raw_ext, &mut Acc::default()).unwrap();
+            let rp_ext = pkg_ext.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels").unwrap();
+            let rel_ext = rp_ext.rels.first().expect("retained link");
+            if rel_ext.dtd_defaulted_external || !rel_ext.mode_unresolved || !rp_ext.edges_incomplete {
+                failures.push(format!(
+                    "external-pkg/{open_label}/{prolog_label}: malformed opener must not establish External default; got dtd_defaulted_external={}, mode_unresolved={}, edges_incomplete={}",
+                    rel_ext.dtd_defaulted_external, rel_ext.mode_unresolved, rp_ext.edges_incomplete
+                ));
+            }
+            let report_ext = validate_bytes(&raw_ext);
+            assert_eq!(report_ext.verdict, Verdict::Incomplete, "external/{open_label}/{prolog_label}: expected Incomplete, got {report_ext:?}");
+            assert!(
+                !report_ext.findings.iter().any(|f| f.rule == "REL-DANGLING"),
+                "external/{open_label}/{prolog_label}: expected no REL-DANGLING, got {report_ext:?}"
+            );
+        }
+    }
+
+    assert!(failures.is_empty(), "malformed DOCTYPE opener cases failed:\n{}", failures.join("\n"));
+
+    // 3. Controls: well-formed uppercase `<!DOCTYPE` openers with space/tab/LF/CR/CRLF preserve
+    //    both the genuine Internal REL-DANGLING and the valid External DTD-default proof, with
+    //    and without preceding prolog content.
+    let valid_openers = [("space", "<!DOCTYPE "), ("tab", "<!DOCTYPE\t"), ("lf", "<!DOCTYPE\n"), ("cr", "<!DOCTYPE\r"), ("crlf", "<!DOCTYPE\r\n")];
+    for (open_label, opener) in valid_openers {
+        for (prolog_label, prolog) in [prologs[0], prologs[3]] {
+            for (sub_label, subset) in internal_subsets {
+                let report = validate_bytes(&build_doc(prolog, opener, subset, ""));
+                assert_eq!(report.verdict, Verdict::Fail, "valid-internal/{open_label}/{prolog_label}/{sub_label}: expected Fail, got {report:?}");
+                assert!(
+                    report.findings.iter().any(|f| f.rule == "REL-DANGLING" && f.severity == Severity::Error),
+                    "valid-internal/{open_label}/{prolog_label}/{sub_label}: expected REL-DANGLING Error, got {report:?}"
+                );
+                assert!(
+                    report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.severity == Severity::Warning),
+                    "valid-internal/{open_label}/{prolog_label}/{sub_label}: expected XML-DOCTYPE Warning, got {report:?}"
+                );
+            }
+
+            let raw_ext = build_doc(prolog, opener, "<!ATTLIST Relationship TargetMode CDATA 'External'>", "");
+            let pkg_ext = package::load(&raw_ext, &mut Acc::default()).unwrap();
+            let rp_ext = pkg_ext.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels").unwrap();
+            let rel_ext = rp_ext.rels.first().expect("retained link");
+            assert!(
+                rel_ext.dtd_defaulted_external && !rel_ext.mode_unresolved && !rp_ext.edges_incomplete,
+                "valid-external/{open_label}/{prolog_label}: expected proven External default; got dtd_defaulted_external={}, mode_unresolved={}, edges_incomplete={}",
+                rel_ext.dtd_defaulted_external,
+                rel_ext.mode_unresolved,
+                rp_ext.edges_incomplete
+            );
+            let report_ext = validate_bytes(&raw_ext);
+            assert_eq!(
+                report_ext.verdict,
+                Verdict::Incomplete,
+                "valid-external/{open_label}/{prolog_label}: expected Incomplete, got {report_ext:?}"
+            );
+            assert!(
+                !report_ext.findings.iter().any(|f| f.rule == "REL-DANGLING"),
+                "valid-external/{open_label}/{prolog_label}: expected no REL-DANGLING, got {report_ext:?}"
+            );
+            assert!(
+                report_ext.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.severity == Severity::Warning),
+                "valid-external/{open_label}/{prolog_label}: expected XML-DOCTYPE Warning, got {report_ext:?}"
+            );
+        }
+    }
+}
+
 /// PR #8303 CR fix round 2, Major 2 (item 4 PERF): repeated relationships targeting a part with
 /// many conflicting Override content types must reuse precomputed per-target summaries (special-type
 /// membership flags and deterministic per-tier mismatch representatives) rather than copying or

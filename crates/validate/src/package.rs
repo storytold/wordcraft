@@ -3247,6 +3247,7 @@ fn parse_opc_children(
                 inventory_complete: false,
             };
         }
+        let event_offset = usize::try_from(reader.buffer_position()).ok();
         let Ok(event) = reader.read_event_into(&mut buf) else {
             return OpcChildrenStatus { complete: false, edges_complete: false, retained_modes_valid: false, inventory_complete: false };
         };
@@ -3335,7 +3336,7 @@ fn parse_opc_children(
                 inventory_complete = false;
                 doctypes += 1;
                 doctype_loss |= !crate::scan::parse_doctype_entities(e.as_ref(), 4096).0.is_complete();
-                let single_prolog_doctype = doctypes == 1 && roots == 0 && depth == 0;
+                let single_prolog_doctype = doctypes == 1 && roots == 0 && depth == 0 && crate::scan::has_valid_doctype_opener_at(text, event_offset);
                 only_cdata_targetmode_external_defaults &=
                     single_prolog_doctype && crate::scan::doctype_is_only_cdata_targetmode_external_defaults(e.as_ref(), 4096);
                 doctype_targetmode_uncertain |=
