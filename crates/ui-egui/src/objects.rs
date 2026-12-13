@@ -589,7 +589,7 @@ impl ObjectGesture {
         if selected(app).is_none() {
             return Some(Self::inert());
         }
-        // Objects in table cells can be selected and resized, not moved; charts neither.
+        // Selection and resize can still work for an object that cannot be dragged.
         if fixed(app, &object) || !movable(app, &object) || size_only(app, &object) {
             return Some(Self::inert());
         }
@@ -973,8 +973,8 @@ fn grab_at(app: &WordApp, layout: &DocLayout, body: &PageBody, at: Pos2) -> Opti
     Some(member_at(app, &o, x, y, edge).unwrap_or(o))
 }
 
-/// A canvas member moves within its canvas. Floating pictures anchored in body cells can
-/// move on their own page, alongside the usual body and header/footer objects.
+/// A canvas member moves within its canvas. Body-cell pictures can also be dragged:
+/// inline pictures follow the text cursor, and floating pictures follow the page preview.
 fn movable(app: &WordApp, o: &ObjectHit) -> bool {
     selectable_story(app, o.story)
         && (o.member.is_some()
