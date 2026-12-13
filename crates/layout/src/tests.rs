@@ -4213,16 +4213,17 @@ fn crossing_turned_merge_replays_lists_and_equations_without_advancing_outer_cou
             })
             .collect()
     };
-    let find_para = |target: &[u32]| {
+    let find_item = |target: &[u32]| {
         l.pages
             .iter()
             .flat_map(|p| p.items.iter())
             .find_map(|it| match it {
-                Placed::Lines { path, para, .. } if path.0.as_slice() == target => Some(para),
+                Placed::Lines { path, para, .. } if path.0.as_slice() == target => Some((it, para)),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("missing paragraph at {target:?}"))
     };
+    let find_para = |target: &[u32]| find_item(target).1;
     let mut crossed = 0usize;
     for g in 0..groups {
         let row = g * 5;
@@ -4236,10 +4237,15 @@ fn crossing_turned_merge_replays_lists_and_equations_without_advancing_outer_cou
                 })
             })
             .unwrap_or_else(|| panic!("row {row} restart cell missing"));
-        if 200.0 > (body.bottom() - rect.y) + 0.01 {
+        let crosses = 200.0 > (body.bottom() - rect.y) + 0.01;
+        if crosses {
             crossed += 1;
         }
-        let cell_shared = find_para(&[table_block as u32, row as u32, 0, 0]);
+        let (shared_item, cell_shared) = find_item(&[table_block as u32, row as u32, 0, 0]);
+        if crosses {
+            let b = shared_item.turned_bounds().unwrap();
+            assert!((b.bottom() - body.bottom()).abs() < 2.0, "group {g} Up bottom {} vs shortened frame bottom {}", b.bottom(), body.bottom());
+        }
         let cell_local = find_para(&[table_block as u32, row as u32, 0, 1]);
         let cell_eq = find_para(&[table_block as u32, row as u32, 0, 2]);
         assert_eq!(cell_shared.label.as_ref().map(|l| l.text.as_str()), Some(format!("{}.", 3 + g).as_str()));
