@@ -1351,3 +1351,160 @@ fn round3_minor_e_package_root_collision_note_wording() {
         reports[0].coverage_notes
     );
 }
+
+/// Round-4 Major F: when exact duplicates inside the first 20,000 raw central-directory records
+/// pull a case-colliding twin past raw record 20,000 into the bounded 20,000-entry reader window,
+/// `case_collided_names` must still include it (emitting a reader-only collision coverage note
+/// without expanding `PKG-CASE-COLLISION` findings past the raw directory prefix) so dependent
+/// checks like `NOTE-PR-LISTING` cannot flip with central-directory order.
+#[test]
+fn round4_major_f_reader_visible_collision_past_raw_directory_prefix() {
+    let mut base = Doc::minimal();
+    base.set("[Content_Types].xml", content_types_xml(&[], &[("/word/settings.xml", CT_SETTINGS), ("/word/footnotes.xml", CT_FOOTNOTES)]));
+    base.set_doc_rels(&(rel("rSet", "settings", "settings.xml") + &rel("rFn", "footnotes", "footnotes.xml")));
+    assert_eq!(base.entries.len(), 4);
+
+    let fn_sep = format!(r#"<w:footnotes {NS}><w:footnote w:type="separator" w:id="1"><w:p/></w:footnote></w:footnotes>"#).into_bytes();
+    let fn_ord = format!(r#"<w:footnotes {NS}><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#).into_bytes();
+    let settings_listed = format!(r#"<w:settings {NS}><w:footnotePr><w:footnote w:id="1"/></w:footnotePr></w:settings>"#).into_bytes();
+    let settings_empty = format!(r#"<w:settings {NS}/>"#).into_bytes();
+    let expected_collision_note = "case-colliding records for word/Settings.xml, word/settings.xml: the colliding twin's content was not the selected record; dependent absence checks were skipped";
+
+    // Probe F1: fixed-suffix footnote-duplicate swap at raw records 19,998 and 19,999 with
+    // `word/settings.xml` / `word/Settings.xml` at raw records 20,000 and 20,001.
+    {
+        let mut records: Vec<Record> = base.entries.iter().map(|(n, b)| Record::new(n.as_str(), 0, b)).collect();
+        for i in 0..19_993usize {
+            records.push(Record::new(format!("d{i:05}/"), 0, b""));
+        }
+        assert_eq!(records.len(), 19_997);
+        records.push(Record::new("word/footnotes.xml", 0, &fn_sep)); // record 19,998 (idx 19,997)
+        records.push(Record::new("word/footnotes.xml", 0, &fn_ord)); // record 19,999 (idx 19,998)
+        records.push(Record::new("word/settings.xml", 0, &settings_listed)); // record 20,000 (idx 19,999)
+        records.push(Record::new("word/Settings.xml", 0, &settings_empty)); // record 20,001 (idx 20,000)
+        assert_eq!(records.len(), 20_001);
+
+        let order_a: Vec<usize> = (0..records.len()).collect();
+        let mut order_b = order_a.clone();
+        order_b.swap(19_997, 19_998);
+
+        let a = validate_bytes(&build_with_cd_order(&records, &order_a));
+        let b = validate_bytes(&build_with_cd_order(&records, &order_b));
+
+        assert_reports_identical(&a, &b, "Major F Probe F1 (footnote-duplicate swap)");
+        assert_eq!(a.coverage_notes, b.coverage_notes, "Major F Probe F1: raw coverage_notes must match");
+        assert_eq!(a.verdict, Verdict::Fail, "Major F Probe F1: expected Fail: {a:?}");
+        assert_eq!(a.findings.len(), 1, "Major F Probe F1: expected sole finding PKG-DUP-ENTRY: {:?}", a.findings);
+        assert_eq!(a.findings[0].rule, "PKG-DUP-ENTRY", "Major F Probe F1: expected PKG-DUP-ENTRY: {:?}", a.findings);
+        assert!(!a.findings.iter().any(|f| f.rule == "NOTE-PR-LISTING"), "Major F Probe F1: unexpected NOTE-PR-LISTING: {:?}", a.findings);
+        assert!(!a.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "Major F Probe F1: unexpected PKG-CASE-COLLISION: {:?}", a.findings);
+        assert!(
+            a.coverage_notes.iter().any(|n| n == expected_collision_note),
+            "Major F Probe F1: missing reader-only collision note: {:?}",
+            a.coverage_notes
+        );
+    }
+
+    // Probe F2: settings-pair swap at raw records 20,000 and 20,001, isolated from footnotes via
+    // duplicate empty directory `y/` inside the first 19,999 records.
+    {
+        let mut records: Vec<Record> = base.entries.iter().map(|(n, b)| Record::new(n.as_str(), 0, b)).collect();
+        records.push(Record::new("word/footnotes.xml", 0, &fn_sep));
+        records.push(Record::new("y/", 0, b""));
+        records.push(Record::new("y/", 0, b""));
+        for i in 0..19_992usize {
+            records.push(Record::new(format!("d{i:05}/"), 0, b""));
+        }
+        assert_eq!(records.len(), 19_999);
+        records.push(Record::new("word/settings.xml", 0, &settings_listed)); // record 20,000 (idx 19,999)
+        records.push(Record::new("word/Settings.xml", 0, &settings_empty)); // record 20,001 (idx 20,000)
+        assert_eq!(records.len(), 20_001);
+
+        let order_a: Vec<usize> = (0..records.len()).collect();
+        let mut order_b = order_a.clone();
+        order_b.swap(19_999, 20_000);
+
+        let a = validate_bytes(&build_with_cd_order(&records, &order_a));
+        let b = validate_bytes(&build_with_cd_order(&records, &order_b));
+
+        assert_reports_identical(&a, &b, "Major F Probe F2 (settings-pair swap)");
+        assert_eq!(a.coverage_notes, b.coverage_notes, "Major F Probe F2: raw coverage_notes must match");
+        assert_eq!(a.verdict, Verdict::Fail, "Major F Probe F2: expected Fail: {a:?}");
+        assert_eq!(a.findings.len(), 1, "Major F Probe F2: expected sole finding PKG-DUP-ENTRY on y/: {:?}", a.findings);
+        assert_eq!(a.findings[0].rule, "PKG-DUP-ENTRY", "Major F Probe F2: expected PKG-DUP-ENTRY: {:?}", a.findings);
+        assert!(
+            a.findings[0].part.as_deref() == Some("y/") || a.findings[0].message.contains("y/"),
+            "Major F Probe F2: expected PKG-DUP-ENTRY on y/: {:?}",
+            a.findings[0]
+        );
+        assert!(!a.findings.iter().any(|f| f.rule == "NOTE-PR-LISTING"), "Major F Probe F2: unexpected NOTE-PR-LISTING: {:?}", a.findings);
+        assert!(!a.findings.iter().any(|f| f.rule == "PKG-CASE-COLLISION"), "Major F Probe F2: unexpected PKG-CASE-COLLISION: {:?}", a.findings);
+        assert!(
+            a.coverage_notes.iter().any(|n| n == expected_collision_note),
+            "Major F Probe F2: missing reader-only collision note: {:?}",
+            a.coverage_notes
+        );
+    }
+}
+
+/// Round-4 Minor E: mixed slash-alias and case-colliding package roots (`_rels/.rels`,
+/// `/_rels/.rels`, `_RELS/.RELS`) targeting three distinct malformed parts must produce identical
+/// reports across all 6 permutations, keep all three `XML-MALFORMED` Error/Inferred findings, and
+/// emit the neutral competing-root main-selection note rather than the single-unexamined-record note.
+#[test]
+fn round4_minor_e_mixed_slash_and_case_package_roots() {
+    let ct = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+        r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+        r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+        r#"</Types>"#,
+    )
+    .as_bytes()
+    .to_vec();
+    let base = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct),
+            ("word/a.xml".to_string(), b"<broken>".to_vec()),
+            ("word/b.xml".to_string(), b"<broken>".to_vec()),
+            ("word/c.xml".to_string(), b"<broken>".to_vec()),
+        ],
+    };
+    let rels_a = rels_xml(&rel("rId1", "officeDocument", "word/a.xml"));
+    let rels_b = rels_xml(&rel("rId1", "officeDocument", "word/b.xml"));
+    let rels_c = rels_xml(&rel("rId1", "officeDocument", "word/c.xml"));
+
+    let reports = validate_cd_permutations(&base, &[("_rels/.rels", rels_a), ("/_rels/.rels", rels_b), ("_RELS/.RELS", rels_c)]);
+    assert_eq!(reports.len(), 6);
+    assert_all_permutations_invariant(&reports, "Minor E mixed slash + case 3-root");
+
+    let expected_note =
+        "the package main is unproven because _rels/.rels has case-colliding records; competing records cannot establish a unique package root";
+    let old_note = "the package main is unproven because _rels/.rels is duplicated; the other record was not examined";
+
+    for (idx, report) in reports.iter().enumerate() {
+        let mut malformed_parts: Vec<&str> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule == "XML-MALFORMED" && f.severity == Severity::Error && f.evidence == Evidence::Inferred)
+            .filter_map(|f| f.part.as_deref())
+            .collect();
+        malformed_parts.sort_unstable();
+        assert_eq!(
+            malformed_parts,
+            vec!["word/a.xml", "word/b.xml", "word/c.xml"],
+            "perm {idx}: expected three XML-MALFORMED Error/Inferred findings: {:?}",
+            report.findings
+        );
+        assert!(
+            report.coverage_notes.iter().any(|n| n == expected_note),
+            "perm {idx}: missing neutral competing-root main note: {:?}",
+            report.coverage_notes
+        );
+        assert!(
+            !report.coverage_notes.iter().any(|n| n == old_note),
+            "perm {idx}: must not emit stale duplicated-main note: {:?}",
+            report.coverage_notes
+        );
+    }
+}
