@@ -2561,4 +2561,47 @@ fn attr_plain(e: &BytesStart, name: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     include!("zip_name_tests.rs");
+
+    /// #8182 M2: `ContentTypes::of_is_xml` returns the XML flag precomputed at manifest parse time,
+    /// handling parameter-bearing `+xml`, case-insensitive `TEXT/XML` / `Application/Xml`, non-XML
+    /// types (even with `+xml` inside a parameter), Override precedence, and `incomplete` semantics.
+    #[test]
+    fn content_types_of_is_xml_uses_precomputed_flag() {
+        let manifest = r#"<?xml version="1.0"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="chart" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+XML; Charset=UTF-8"/>
+  <Default Extension="txt" ContentType="TEXT/XML"/>
+  <Default Extension="app" ContentType="Application/Xml; version=1"/>
+  <Default Extension="png" ContentType="image/png"/>
+  <Default Extension="fake" ContentType="text/plain; note=foo+xml"/>
+  <Override PartName="/word/overridden.png" ContentType="application/custom+XML; k=V"/>
+  <Override PartName="/word/overridden.txt" ContentType="application/octet-stream"/>
+</Types>"#;
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(1024, 32);
+        assert!(!parse_content_types(manifest, &mut ct, 64, &mut guard));
+        assert!(!ct.incomplete);
+
+        // Parameter-bearing +XML and TEXT/XML / Application/Xml classify as XML via the precomputed flag.
+        assert!(ct.of_is_xml("word/c1.chart"));
+        assert_eq!(ct.of("word/c1.chart"), Some("application/vnd.openxmlformats-officedocument.drawingml.chart+xml; Charset=UTF-8"));
+        assert!(ct.of_is_xml("word/note.txt"));
+        assert_eq!(ct.of("word/note.txt"), Some("text/xml"));
+        assert!(ct.of_is_xml("word/doc.app"));
+
+        // Non-XML types (including a parameter containing `+xml`) do not classify as XML.
+        assert!(!ct.of_is_xml("word/media/img.png"));
+        assert!(!ct.of_is_xml("word/data.fake"));
+        assert!(!ct.of_is_xml("word/undeclared.bin"));
+
+        // Override precedence over Default in both directions.
+        assert!(ct.of_is_xml("word/overridden.png"));
+        assert!(!ct.of_is_xml("word/overridden.txt"));
+
+        // Incomplete manifest withholds Defaults while preserving recorded Overrides (same as `of`).
+        ct.incomplete = true;
+        assert!(ct.of_is_xml("word/overridden.png"));
+        assert!(!ct.of_is_xml("word/c1.chart"));
+        assert!(!ct.of_is_xml("word/note.txt"));
+    }
 }
