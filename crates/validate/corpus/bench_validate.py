@@ -123,7 +123,8 @@ def format_markdown(results: dict, meta: dict) -> str:
     lines.append("")
     for cls in BENCH_CLASSES:
         r = results[cls]
-        lines.append(f"## Class: `{cls}` (Peak RSS: {r['peak_rss_mib']:.2f} MiB)")
+        rss_label = f"{r['peak_rss_mib']:.2f} MiB" if r["peak_rss_mib"] is not None else "n/a"
+        lines.append(f"## Class: `{cls}` (Peak RSS: {rss_label})")
         lines.append("")
         lines.append("| File | Size (B) | Median Wall (ms) | Throughput (MB/s) | Verdict | Findings | Notes |")
         lines.append("|---|---:|---:|---:|---|---:|---:|")
@@ -215,8 +216,13 @@ def main(argv=None) -> int:
         workdir = args.workdir
         os.makedirs(workdir, exist_ok=True)
     else:
-        tmp_ctx = tempfile.TemporaryDirectory(prefix="wc-validate-bench-")
-        workdir = tmp_ctx.name
+        if args.keep_workdir:
+            # mkdtemp has no finalizer: the directory and its generated inputs
+            # must survive main() returning when the user asked to keep them.
+            workdir = tempfile.mkdtemp(prefix="wc-validate-bench-")
+        else:
+            tmp_ctx = tempfile.TemporaryDirectory(prefix="wc-validate-bench-")
+            workdir = tmp_ctx.name
 
     try:
         midsize_dir = os.path.join(workdir, "midsize")
