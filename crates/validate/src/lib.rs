@@ -9362,6 +9362,387 @@ mod budget_tests {
             assert!(!report.findings.iter().any(|f| f.rule == "REL-REF-MISSING"), "{report:?}");
         }
     }
+
+    fn finding_signature(report: &Report) -> (Verdict, Vec<(&'static str, Option<&str>, Severity, Evidence, &str)>) {
+        (report.verdict, report.findings.iter().map(|f| (f.rule, f.part.as_deref(), f.severity, f.evidence, f.message.as_str())).collect())
+    }
+
+    fn content_types_with_raw_entry(entry: &str) -> Vec<u8> {
+        format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/>{entry}</Types>"#,
+            package::MAIN_CONTENT_TYPE
+        )
+        .into_bytes()
+    }
+
+    /// #8182 case 1 (T1): case-only `+XML` respelling of valid content types must yield
+    /// identical verdicts and findings (including embedded content-type text) to `+xml` controls:
+    /// no false CT-MISMATCH on settings/styles/chart, no false REL-TYPED on header, and no false
+    /// REF-HEADER when the document carries an explicit `w:headerReference`.
+    #[test]
+    fn content_type_casing_respelling_matches_lowercase_controls() {
+        let cases: &[(&str, &str, &str, &str, String)] = &[
+            (
+                "settings",
+                "word/settings.xml",
+                "settings.xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml",
+                format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"/>"#),
+            ),
+            (
+                "styles",
+                "word/styles.xml",
+                "styles.xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml",
+                format!(r#"<?xml version="1.0"?><w:styles xmlns:w="{NS_W}"/>"#),
+            ),
+            (
+                "chart",
+                "word/charts/chart1.xml",
+                "charts/chart1.xml",
+                "application/vnd.openxmlformats-officedocument.drawingml.chart+xml",
+                r#"<?xml version="1.0"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>"#.to_string(),
+            ),
+        ];
+        for (kind, part, target, ct_lower, body) in cases {
+            let ct_upper = ct_lower.replace("+xml", "+XML");
+            let run = |ct: &str| {
+                validate_bytes(&tiny_zip(&[
+                    ("[Content_Types].xml", content_types_with_override(part, ct)),
+                    ("_rels/.rels", package_rels()),
+                    ("word/document.xml", document()),
+                    ("word/_rels/document.xml.rels", rels(&format!(r#"<Relationship Id="r1" Type="{NS_R}/{kind}" Target="{target}"/>"#))),
+                    (part, body.clone().into_bytes()),
+                ]))
+            };
+            let control = run(ct_lower);
+            let upper = run(&ct_upper);
+            assert_eq!(control.verdict, Verdict::Pass, "{kind} control: {control:?}");
+            assert_eq!(finding_signature(&upper), finding_signature(&control), "{kind} +XML diverged: {upper:?}");
+        }
+
+        // Header package (without and with explicit w:headerReference): no false REL-TYPED or REF-HEADER.
+        let header_lower = "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml";
+        let header_upper = "application/vnd.openxmlformats-officedocument.wordprocessingml.header+XML";
+        let header_xml = format!(r#"<?xml version="1.0"?><w:hdr xmlns:w="{NS_W}"><w:p/></w:hdr>"#).into_bytes();
+        let header_rels = rels(&format!(r#"<Relationship Id="rHdr" Type="{NS_R}/header" Target="header1.xml"/>"#));
+        let doc_with_ref = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body><w:p/><w:sectPr><w:headerReference w:type="default" r:id="rHdr"/></w:sectPr></w:body></w:document>"#
+        )
+        .into_bytes();
+        for (label, doc_xml) in [("header-rel-only", document()), ("header-with-ref", doc_with_ref)] {
+            let run = |ct: &str| {
+                validate_bytes(&tiny_zip(&[
+                    ("[Content_Types].xml", content_types_with_override("word/header1.xml", ct)),
+                    ("_rels/.rels", package_rels()),
+                    ("word/document.xml", doc_xml.clone()),
+                    ("word/_rels/document.xml.rels", header_rels.clone()),
+                    ("word/header1.xml", header_xml.clone()),
+                ]))
+            };
+            let control = run(header_lower);
+            let upper = run(header_upper);
+            assert_eq!(control.verdict, Verdict::Pass, "{label} control: {control:?}");
+            assert_eq!(finding_signature(&upper), finding_signature(&control), "{label} +XML diverged: {upper:?}");
+        }
+
+        // Finding message text embedding a content type must also be identical across case-only respellings.
+        let mismatch_run = |ct: &str| {
+            validate_bytes(&tiny_zip(&[
+                ("[Content_Types].xml", content_types_with_override("word/styles.xml", ct)),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", rels(&format!(r#"<Relationship Id="r1" Type="{NS_R}/styles" Target="styles.xml"/>"#))),
+                ("word/styles.xml", format!(r#"<?xml version="1.0"?><w:styles xmlns:w="{NS_W}"/>"#).into_bytes()),
+            ]))
+        };
+        let mismatch_lower = mismatch_run("application/xml");
+        let mismatch_upper = mismatch_run("APPLICATION/XML");
+        assert_eq!(mismatch_lower.verdict, Verdict::Fail, "control should fail CT-MISMATCH: {mismatch_lower:?}");
+        assert_eq!(finding_signature(&mismatch_upper), finding_signature(&mismatch_lower));
+    }
+
+    /// #8182 case 2 (T2): `+XML` respelling must not erase chart's `XML-DOCTYPE` or downgrade
+    /// styles/header `XML-DOCTYPE` from `Error` to `Warning/ByConstruction`.
+    #[test]
+    fn content_type_casing_preserves_doctype_grading() {
+        let cases: &[(&str, &str, &str, &str, String)] = &[
+            (
+                "chart",
+                "word/charts/chart1.xml",
+                "charts/chart1.xml",
+                "application/vnd.openxmlformats-officedocument.drawingml.chart+xml",
+                r#"<?xml version="1.0"?><!DOCTYPE c:chartSpace [<!ENTITY x "1">]><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>"#.to_string(),
+            ),
+            (
+                "styles",
+                "word/styles.xml",
+                "styles.xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml",
+                format!(r#"<?xml version="1.0"?><!DOCTYPE w:styles [<!ENTITY x "1">]><w:styles xmlns:w="{NS_W}"/>"#),
+            ),
+            (
+                "header",
+                "word/header1.xml",
+                "header1.xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml",
+                format!(r#"<?xml version="1.0"?><!DOCTYPE w:hdr [<!ENTITY x "1">]><w:hdr xmlns:w="{NS_W}"><w:p/></w:hdr>"#),
+            ),
+        ];
+        for (kind, part, target, ct_lower, body) in cases {
+            let ct_upper = ct_lower.replace("+xml", "+XML");
+            let run = |ct: &str| {
+                validate_bytes(&tiny_zip(&[
+                    ("[Content_Types].xml", content_types_with_override(part, ct)),
+                    ("_rels/.rels", package_rels()),
+                    ("word/document.xml", document()),
+                    ("word/_rels/document.xml.rels", rels(&format!(r#"<Relationship Id="r1" Type="{NS_R}/{kind}" Target="{target}"/>"#))),
+                    (part, body.clone().into_bytes()),
+                ]))
+            };
+            let control = run(ct_lower);
+            let upper = run(&ct_upper);
+            let control_dt = control
+                .findings
+                .iter()
+                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(*part))
+                .unwrap_or_else(|| panic!("{kind} control missing XML-DOCTYPE: {control:?}"));
+            assert_eq!(control_dt.severity, Severity::Error, "{kind} control must grade Error: {control:?}");
+            assert_eq!(finding_signature(&upper), finding_signature(&control), "{kind} +XML DOCTYPE diverged: {upper:?}");
+        }
+    }
+
+    /// #8182 case 3a/3b (T3): an `Override` carrying an extra attribute (`Id` or `Extension`) is
+    /// schema-invalid and must not confer the chart role; the chart part's DOCTYPE must grade as
+    /// the no-role / unmeasured path, matching a package whose manifest omits the chart Override.
+    #[test]
+    fn schema_invalid_override_extra_attributes_do_not_confer_chart_role() {
+        let chart_ct = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+        let chart_xml =
+            br#"<?xml version="1.0"?><!DOCTYPE c:chartSpace [<!ENTITY x "1">]><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>"#
+                .to_vec();
+        let run = |extra_entry: &str| {
+            validate_bytes(&tiny_zip(&[
+                ("[Content_Types].xml", content_types_with_raw_entry(extra_entry)),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels()),
+                ("word/charts/chart1.xml", chart_xml.clone()),
+            ]))
+        };
+        let valid_control = run(&format!(r#"<Override PartName="/word/charts/chart1.xml" ContentType="{chart_ct}"/>"#));
+        let valid_dt = valid_control
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/charts/chart1.xml"))
+            .unwrap_or_else(|| panic!("valid chart control missing XML-DOCTYPE: {valid_control:?}"));
+        assert_eq!((valid_dt.severity, valid_dt.evidence), (Severity::Error, Evidence::ByConstruction));
+
+        let no_override_control = run("");
+        let no_override_dt = no_override_control
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/charts/chart1.xml"))
+            .unwrap_or_else(|| panic!("no-override control missing XML-DOCTYPE: {no_override_control:?}"));
+        assert_eq!((no_override_dt.severity, no_override_dt.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+        for (label, entry) in [
+            ("extra-Id", format!(r#"<Override PartName="/word/charts/chart1.xml" ContentType="{chart_ct}" Id="r1"/>"#)),
+            ("extra-Extension", format!(r#"<Override PartName="/word/charts/chart1.xml" ContentType="{chart_ct}" Extension="xml"/>"#)),
+        ] {
+            let report = run(&entry);
+            assert_eq!(
+                finding_signature(&report),
+                finding_signature(&no_override_control),
+                "{label} Override must not confer chart role: {report:?}"
+            );
+        }
+    }
+
+    /// #8182 case 3c (T4): a `Default` with an invalid `;bad` extension key (`Extension="chart;bad"`)
+    /// or a malformed `;bad` parameter segment in `ContentType` must not be recorded or confer roles.
+    #[test]
+    fn schema_invalid_default_semicolon_bad_does_not_confer_chart_role() {
+        let chart_ct = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+        let chart_xml =
+            br#"<?xml version="1.0"?><!DOCTYPE c:chartSpace [<!ENTITY x "1">]><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>"#
+                .to_vec();
+
+        // Faithful 3c construction that conferred the chart role on base: Default Extension="chart;bad".
+        let run_ext = |extra_entry: &str| {
+            validate_bytes(&tiny_zip(&[
+                ("[Content_Types].xml", content_types_with_raw_entry(extra_entry)),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels()),
+                ("word/charts/chart1.chart;bad", chart_xml.clone()),
+            ]))
+        };
+        let without_default = run_ext("");
+        let with_bad_ext = run_ext(&format!(r#"<Default Extension="chart;bad" ContentType="{chart_ct}"/>"#));
+        assert!(
+            !with_bad_ext.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.severity == Severity::Error),
+            "Default Extension=\"chart;bad\" must not confer chart role: {with_bad_ext:?}"
+        );
+        assert_eq!(finding_signature(&with_bad_ext), finding_signature(&without_default));
+
+        // Malformed parameter segment (`;bad`) in ContentType must also prevent recording the entry.
+        let run_ct = |extra_entry: &str| {
+            validate_bytes(&tiny_zip(&[
+                ("[Content_Types].xml", content_types_with_raw_entry(extra_entry)),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels()),
+                ("word/charts/chart1.chartbad", chart_xml.clone()),
+            ]))
+        };
+        let without_ct = run_ct("");
+        let with_bad_param = run_ct(&format!(r#"<Default Extension="chartbad" ContentType="{chart_ct};bad"/>"#));
+        assert_eq!(finding_signature(&with_bad_param), finding_signature(&without_ct));
+    }
+
+    /// #8182 case 3d (T5): `<Default Extension="unused" PartName="chartbin" .../>` must not type a
+    /// `*.chartbin` part (and must not confer the chart role), while a valid `Default` keyed by
+    /// `Extension="chartbin"` still types the part and confers the chart role.
+    #[test]
+    fn default_with_partname_attribute_does_not_type_extension_part() {
+        let chart_ct = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+        let chart_xml =
+            br#"<?xml version="1.0"?><!DOCTYPE c:chartSpace [<!ENTITY x "1">]><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>"#
+                .to_vec();
+        let run = |extra_entry: &str| {
+            validate_bytes(&tiny_zip(&[
+                ("[Content_Types].xml", content_types_with_raw_entry(extra_entry)),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels()),
+                ("word/charts/chart1.chartbin", chart_xml.clone()),
+            ]))
+        };
+
+        let without_default = run("");
+        let invalid_default = run(&format!(r#"<Default Extension="unused" PartName="chartbin" ContentType="{chart_ct}"/>"#));
+        assert_eq!(
+            finding_signature(&invalid_default),
+            finding_signature(&without_default),
+            "Default with PartName must not type *.chartbin: {invalid_default:?}"
+        );
+        assert!(
+            invalid_default.findings.iter().any(|f| f.rule == "CT-UNDECLARED" && f.part.as_deref() == Some("word/charts/chart1.chartbin")),
+            "untyped *.chartbin must report CT-UNDECLARED: {invalid_default:?}"
+        );
+
+        let valid_default = run(&format!(r#"<Default Extension="chartbin" ContentType="{chart_ct}"/>"#));
+        assert!(
+            !valid_default.findings.iter().any(|f| f.rule == "CT-UNDECLARED"),
+            "valid Default Extension=\"chartbin\" must type *.chartbin: {valid_default:?}"
+        );
+        let dt = valid_default
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/charts/chart1.chartbin"))
+            .unwrap_or_else(|| panic!("valid Default must confer chart role: {valid_default:?}"));
+        assert_eq!((dt.severity, dt.evidence), (Severity::Error, Evidence::ByConstruction));
+    }
+
+    /// #8182 identity & gating edge cases:
+    /// - valid parameters are preserved verbatim after lowercasing `type/subtype`, keep XML
+    ///   classification working (`+xml` before `;`), and never equal parameterless catalogue types;
+    /// - XML namespace declarations on `<Override>` / `<Default>` do not reject valid entries;
+    /// - malformed `ContentType` values are not recorded;
+    /// - camelCase catalogue types (`fontTable+xml`, `stylesWithEffects+xml`, etc.) match in any casing.
+    #[test]
+    fn content_type_parameters_namespace_decls_and_camelcase_catalogue_types() {
+        // 1. Parameter preservation + parameter-bearing XML detection + non-equality with catalogue type.
+        let chart_xml =
+            br#"<?xml version="1.0"?><!DOCTYPE c:chartSpace [<!ENTITY x "1">]><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>"#
+                .to_vec();
+        let param_ct = "application/vnd.openxmlformats-officedocument.drawingml.chart+XML; Charset=UTF-8";
+        let param_report = validate_bytes(&tiny_zip(&[
+            ("[Content_Types].xml", content_types_with_override("word/charts/chart1.xml", param_ct)),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", rels(&format!(r#"<Relationship Id="r1" Type="{NS_R}/chart" Target="charts/chart1.xml"/>"#))),
+            ("word/charts/chart1.xml", chart_xml),
+        ]));
+        // Type/subtype lowercased, parameter case preserved verbatim in CT-MISMATCH message:
+        let mismatch = param_report
+            .findings
+            .iter()
+            .find(|f| f.rule == "CT-MISMATCH" && f.part.as_deref() == Some("word/charts/chart1.xml"))
+            .unwrap_or_else(|| panic!("parameter-bearing content type must not match catalogue type: {param_report:?}"));
+        assert!(
+            mismatch.message.contains("application/vnd.openxmlformats-officedocument.drawingml.chart+xml; Charset=UTF-8"),
+            "parameter text must be preserved verbatim while type/subtype is lowercased: {}",
+            mismatch.message
+        );
+        // Still classified as XML (`+xml` before `;`), so DOCTYPE is scanned, but without chart role (Warning):
+        let dt = param_report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/charts/chart1.xml"))
+            .unwrap_or_else(|| panic!("parameter-bearing +xml part must remain XML-classified: {param_report:?}"));
+        assert_eq!((dt.severity, dt.evidence), (Severity::Warning, Evidence::ByConstruction));
+
+        // 2. Namespace declarations on <Override> and <Default> are allowed and do not reject valid entries.
+        let ns_types = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default xmlns:x="urn:example" Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override xmlns="http://schemas.openxmlformats.org/package/2006/content-types" PartName="/word/document.xml" ContentType="{}"/><Override xmlns:y="urn:example" PartName="/word/fontTable.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+XML"/></Types>"#,
+            package::MAIN_CONTENT_TYPE
+        )
+        .into_bytes();
+        let ns_report = validate_bytes(&tiny_zip(&[
+            ("[Content_Types].xml", ns_types),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", rels(&format!(r#"<Relationship Id="r1" Type="{NS_R}/fontTable" Target="fontTable.xml"/>"#))),
+            ("word/fontTable.xml", format!(r#"<?xml version="1.0"?><w:fonts xmlns:w="{NS_W}"/>"#).into_bytes()),
+        ]));
+        assert_eq!(ns_report.verdict, Verdict::Pass, "namespace decls + camelCase +XML fontTable must pass: {ns_report:?}");
+
+        // 3. Malformed ContentType values are not recorded (part stays undeclared).
+        for bad_ct in [
+            "application/",
+            "/xml",
+            "xml",
+            "a/b/c",
+            "application/xml;",
+            "application/xml; =v",
+            "application/xml; k=",
+            "application/xml; k=\"unterminated",
+        ] {
+            let report = validate_bytes(&tiny_zip(&[
+                ("[Content_Types].xml", content_types_with_raw_entry(&format!(r#"<Default Extension="custom" ContentType='{bad_ct}'/>"#))),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels()),
+                ("word/data.custom", b"payload".to_vec()),
+            ]));
+            assert!(
+                report.findings.iter().any(|f| f.rule == "CT-UNDECLARED" && f.part.as_deref() == Some("word/data.custom")),
+                "malformed ContentType `{bad_ct}` must not be recorded: {report:?}"
+            );
+        }
+
+        // 4. CamelCase DOCTYPE role literal (`stylesWithEffects+xml`) matches in canonical and `+XML` casing.
+        for ct in ["application/vnd.ms-word.stylesWithEffects+xml", "application/vnd.ms-word.stylesWithEffects+XML"] {
+            let report = validate_bytes(&tiny_zip(&[
+                ("[Content_Types].xml", content_types_with_override("word/stylesWithEffects.xml", ct)),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels()),
+                (
+                    "word/stylesWithEffects.xml",
+                    format!(r#"<?xml version="1.0"?><!DOCTYPE w:styles [<!ENTITY x "1">]><w:styles xmlns:w="{NS_W}"/>"#).into_bytes(),
+                ),
+            ]));
+            let dt = report
+                .findings
+                .iter()
+                .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/stylesWithEffects.xml"))
+                .unwrap_or_else(|| panic!("stylesWithEffects `{ct}` missing XML-DOCTYPE: {report:?}"));
+            assert_eq!((dt.severity, dt.evidence), (Severity::Error, Evidence::ByConstruction), "{ct}: {report:?}");
+        }
+    }
 }
 
 #[cfg(test)]
