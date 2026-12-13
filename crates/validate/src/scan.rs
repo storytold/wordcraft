@@ -920,7 +920,10 @@ fn match_uri_slice(raw: &[u8], target: &[u8], decls: &BTreeMap<String, String>, 
                         return McMatch::Uncertain;
                     };
                     if depth > 0 && ch == '&' {
-                        return McMatch::Uncertain;
+                        // A character-reference ampersand inside an entity replacement generates a
+                        // nested reference we do not model: treat the remainder of this replacement
+                        // as an opaque gap and resume after the enclosing reference.
+                        return state.note_wildcard(target);
                     }
                     let mut utf8 = [0u8; 4];
                     match state.feed(ch.encode_utf8(&mut utf8).as_bytes(), target) {
@@ -7687,5 +7690,44 @@ mod tests {
             binding_could_be_uri(over_budget_suffix.as_bytes(), NS_MC.as_bytes(), &empty),
             "over-budget suffix ref must stay Uncertain within 512 bytes"
         );
+    }
+
+    #[test]
+    fn r7_matcher_generated_ref_buffered_segment_and_crlf_bound() {
+        let mc_head = "http://schemas.openxmlformats.org/markup-compatibility/";
+
+        // R6-1: generated reference from nested numeric ampersand (`&#38;` / `&#x26;`) becomes an
+        // opaque gap so the outer literal suffix `X` still proves Foreign, while `b="2006"` (no
+        // suffix) and `b="200"` (suffix `6`) remain possible and do not interpret `b;` as literal.
+        for amp in ["&#38;", "&#x26;"] {
+            let mut decls = BTreeMap::new();
+            decls.insert("b".to_string(), "2007".to_string());
+            decls.insert("a".to_string(), format!("{amp}b;"));
+            decls.insert("c".to_string(), "&a;X".to_string());
+            assert!(
+                !binding_could_be_uri(format!("{mc_head}&a;X").as_bytes(), NS_MC.as_bytes(), &decls),
+                "R6-1 outer suffix X after generated ref ({amp}) must classify Foreign"
+            );
+            assert!(
+                !binding_could_be_uri(format!("{mc_head}&c;").as_bytes(), NS_MC.as_bytes(), &decls),
+                "R6-1 nested enclosing suffix X after generated ref ({amp}) must classify Foreign"
+            );
+            assert!(
+                !binding_could_be_uri(b"&a;X", NS_W15.as_bytes(), &decls),
+                "R6-1 skipped-key binding &a;X against NS_W15 ({amp}) must classify Foreign"
+            );
+
+            let mut decls_exact = BTreeMap::new();
+            decls_exact.insert("b".to_string(), "2006".to_string());
+            decls_exact.insert("a".to_string(), format!("{amp}b;"));
+            assert!(
+                binding_could_be_uri(format!("{mc_head}&a;").as_bytes(), NS_MC.as_bytes(), &decls_exact),
+                "R6-1 control ({amp}) with no suffix must stay possible (must not treat `b;` as literal)"
+            );
+            assert!(
+                binding_could_be_uri(format!("{mc_head}&a;6").as_bytes(), NS_MC.as_bytes(), &decls_exact),
+                "R6-1 control ({amp}) with compatible suffix `6` must stay possible"
+            );
+        }
     }
 }

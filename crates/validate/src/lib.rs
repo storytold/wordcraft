@@ -13343,4 +13343,134 @@ mod entity_spelling_8183_tests {
             assert_eq!(rep.verdict, Verdict::Incomplete, "R5-3 over-budget padded binding ({zeros} zeros) verdict: {rep:?}");
         }
     }
+
+    #[test]
+    fn r7_r6_1_nested_numeric_ampersand_does_not_hide_outer_suffix() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+        let mc_head = "http://schemas.openxmlformats.org/markup-compatibility/";
+
+        // R6-1 wrapper path: `<!ENTITY b "2007"><!ENTITY a "&#38;b;">` (and hex `&#x26;b;`) with
+        // `H&a;X` in BOTH declaration orders (ENTITY first and ELEMENT first), both Ex and CID.
+        for (label, dtd_ex, dtd_cid) in [
+            (
+                "entity-first-dec",
+                r#"<!DOCTYPE e:commentsEx [<!ENTITY b "2007"><!ENTITY a "&#38;b;"><!ELEMENT e:commentsEx ANY>]>"#,
+                r#"<!DOCTYPE c:commentsIds [<!ENTITY b "2007"><!ENTITY a "&#38;b;"><!ELEMENT c:commentsIds ANY>]>"#,
+            ),
+            (
+                "entity-first-hex",
+                r#"<!DOCTYPE e:commentsEx [<!ENTITY b "2007"><!ENTITY a "&#x26;b;"><!ELEMENT e:commentsEx ANY>]>"#,
+                r#"<!DOCTYPE c:commentsIds [<!ENTITY b "2007"><!ENTITY a "&#x26;b;"><!ELEMENT c:commentsIds ANY>]>"#,
+            ),
+            (
+                "element-first-dec",
+                r#"<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY b "2007"><!ENTITY a "&#38;b;">]>"#,
+                r#"<!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY b "2007"><!ENTITY a "&#38;b;">]>"#,
+            ),
+            (
+                "element-first-hex",
+                r#"<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY b "2007"><!ENTITY a "&#x26;b;">]>"#,
+                r#"<!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY b "2007"><!ENTITY a "&#x26;b;">]>"#,
+            ),
+        ] {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?>{dtd_ex}<e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="{mc_head}&a;X"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let mut g_ext = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            let parsed_ext = scan::parse_comments_extended(&ext_xml, 100, &mut g_ext).expect("valid XML");
+            assert_eq!(parsed_ext.entries.len(), 1, "R6-1 direct Ex ({label}) must read wrapped commentEx");
+            assert!(!g_ext.unresolved(), "R6-1 direct Ex ({label}) must not mark guard unresolved");
+
+            let ex_bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let ex_rep = doc_check(&ex_bytes);
+            assert_eq!(
+                ex_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                3,
+                "R6-1 Ex ({label}) must retain all 3 warnings: {ex_rep:?}"
+            );
+            assert!(
+                !ex_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R6-1 Ex ({label}) must not report skipped definitions: {ex_rep:?}"
+            );
+            let ex_full = validate_bytes(&ex_bytes);
+            assert_eq!(ex_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(), 3, "R6-1 Ex validate_bytes ({label}): {ex_full:?}");
+
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?>{dtd_cid}<c:commentsIds xmlns:c="{NS_W16CID}"><v:AlternateContent xmlns:v="{mc_head}&a;X"><c:commentId c:paraId="00000004" c:durableId="00000004"></c:commentId></v:AlternateContent></c:commentsIds>"#
+            );
+            let mut g_cid = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+            let (parsed_ids, _) = scan::parse_comments_ids(&cids_xml, 100, &mut g_cid).expect("valid XML");
+            assert_eq!(parsed_ids.len(), 1, "R6-1 direct CID ({label}) must read wrapped commentId");
+            assert!(!g_cid.unresolved(), "R6-1 direct CID ({label}) must not mark guard unresolved");
+
+            let cid_bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let cid_rep = doc_check(&cid_bytes);
+            assert_eq!(
+                cid_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                2,
+                "R6-1 CID ({label}) must retain both warnings: {cid_rep:?}"
+            );
+            assert!(
+                !cid_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R6-1 CID ({label}) must not report skipped definitions: {cid_rep:?}"
+            );
+            let cid_full = validate_bytes(&cid_bytes);
+            assert_eq!(cid_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(), 2, "R6-1 CID validate_bytes ({label}): {cid_full:?}");
+        }
+
+        // R6-1 skipped-key path: `xmlns:z="&a;X"` with `z:paraId` inside skipped Fallback must not
+        // withhold the counterpart edge (3 Ex / 2 CID warnings retained).
+        for (label, amp) in [("dec", "&#38;"), ("hex", "&#x26;")] {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY b "2007"><!ENTITY a "{amp}b;"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback><e:commentEx xmlns:z="&a;X" z:paraId="00000001"/></mc:Fallback></mc:AlternateContent><e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+            );
+            let ex_bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let ex_rep = doc_check(&ex_bytes);
+            assert_eq!(
+                ex_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                3,
+                "R6-1 skipped-key Ex ({label}) must retain all 3 warnings: {ex_rep:?}"
+            );
+            let ex_full = validate_bytes(&ex_bytes);
+            assert_eq!(
+                ex_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                3,
+                "R6-1 skipped-key Ex validate_bytes ({label}): {ex_full:?}"
+            );
+
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ENTITY b "2007"><!ENTITY a "{amp}b;"><!ELEMENT c:commentsIds ANY>]><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback><c:commentId xmlns:z="&a;X" z:paraId="00000001"/></mc:Fallback></mc:AlternateContent><c:commentId c:paraId="00000004" c:durableId="00000004"/></c:commentsIds>"#
+            );
+            let cid_bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let cid_rep = doc_check(&cid_bytes);
+            assert_eq!(
+                cid_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                2,
+                "R6-1 skipped-key CID ({label}) must retain both warnings: {cid_rep:?}"
+            );
+            let cid_full = validate_bytes(&cid_bytes);
+            assert_eq!(
+                cid_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                2,
+                "R6-1 skipped-key CID validate_bytes ({label}): {cid_full:?}"
+            );
+        }
+
+        // Controls that must stay conservatively suppressed (0 warnings, Incomplete):
+        // b="2006" with no suffix (generated `b;` must NOT be treated as literal), and b="200" with compatible suffix `6`.
+        for (label, b_val, suffix) in [("exact-no-suffix", "2006", ""), ("compatible-suffix-6", "200", "6")] {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY b "{b_val}"><!ENTITY a "&#38;b;"><!ELEMENT e:commentsEx ANY>]><e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="{mc_head}&a;{suffix}"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1)));
+            assert!(!rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "R6-1 control ({label}) must suppress: {rep:?}");
+            assert_eq!(rep.verdict, Verdict::Incomplete, "R6-1 control ({label}) must be Incomplete: {rep:?}");
+        }
+    }
 }
