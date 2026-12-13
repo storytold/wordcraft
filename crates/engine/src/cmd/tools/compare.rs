@@ -2096,12 +2096,15 @@ fn map_byte_offsets(a: &str, b: &str, opts: &CompareOptions) -> Vec<usize> {
             let next_b = offsets_b.get(k).copied().unwrap_or(b.len()).min(b.len());
             // A byte inside a run of interior white space that the key collapsed to one space maps
             // character by character into the other side's run, not onto the following letter.
-            if !opts.white_space && k > 0 && offsets_a.get(k) != Some(&byte_a) && key_chars.get(k - 1) == Some(&' ') {
-                if let (Some(&ws_a), Some(&ws_b)) = (offsets_a.get(k - 1), offsets_b.get(k - 1)) {
-                    let n = a.get(ws_a..byte_a).map_or(0, |s| s.chars().count());
-                    let tail = b.get(ws_b..next_b).unwrap_or_default();
-                    return tail.char_indices().nth(n).map_or(next_b, |(i, _)| ws_b + i);
-                }
+            if !opts.white_space
+                && k > 0
+                && offsets_a.get(k) != Some(&byte_a)
+                && key_chars.get(k - 1) == Some(&' ')
+                && let (Some(&ws_a), Some(&ws_b)) = (offsets_a.get(k - 1), offsets_b.get(k - 1))
+            {
+                let n = a.get(ws_a..byte_a).map_or(0, |s| s.chars().count());
+                let tail = b.get(ws_b..next_b).unwrap_or_default();
+                return tail.char_indices().nth(n).map_or(next_b, |(i, _)| ws_b + i);
             }
             next_b
         })
