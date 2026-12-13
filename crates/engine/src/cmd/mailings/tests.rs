@@ -220,7 +220,7 @@ fn merge_fields_apply_their_capitalization_switch() {
 #[test]
 fn preview_and_finish_apply_numeric_pictures_to_numeric_merge_fields() {
     let mut s = Session::new(Document::new());
-    s.run("mailings.recipients", &json!({"csv": "Cost,Precise,Label,Empty\n12.346,12.3467,Item-7,\n"})).unwrap();
+    s.run("mailings.recipients", &json!({"csv": "Cost,Precise,Label,Empty,O'Néil\n12.346,12.3467,Item-7,,Mixed\n"})).unwrap();
     for instr in [
         "MERGEFIELD Cost",
         r#"MERGEFIELD Cost \# "0.00""#,
@@ -235,6 +235,12 @@ fn preview_and_finish_apply_numeric_pictures_to_numeric_merge_fields() {
         r"MERGEFIELD Cost \#0.00net\\*Upper",
         r"MERGEFIELD Cost \#0.00net\\*Upper \* Lower",
         r"MERGEFIELD Cost \#0.00net\\\*Upper",
+        r"MERGEFIELD Cost \#0.00'net\*Upper\*tag'",
+        r"MERGEFIELD Cost \# 0.00'Net\*Upper\*Tag'\*Lower",
+        r"MERGEFIELD Cost \* Lower \#0.00'Net\*Upper\*Tag'",
+        r"MERGEFIELD Cost \#0.00'Net\*Lower\*Tag' \*Upper",
+        r"MERGEFIELD Label \#0.00'net\*Upper\*tag'",
+        r"MERGEFIELD O'Néil \* Upper \#0.00'Net\*Lower\*Tag'",
         r"MERGEFIELD Cost \# \* MERGEFORMAT",
         r#"MERGEFIELD Cost \* "literal \# 0.00""#,
         r#"MERGEFIELD Label \# "0.00""#,
@@ -245,7 +251,9 @@ fn preview_and_finish_apply_numeric_pictures_to_numeric_merge_fields() {
     }
     let expected = concat!(
         r"12.346|12.35|12.347|12.35 NET|12.35|12.35NET|12.35net|12.35\*TAG|12.35\\*TAG|12.35\*Upper|",
-        r"12.35net\\*Upper|12.35net\\*upper|12.35NET\\|12.346|12.346|Item-7||",
+        r"12.35net\\*Upper|12.35net\\*upper|12.35NET\\|",
+        r"12.35net\*Upper\*tag|12.35net\*upper\*tag|12.35net\*upper\*tag|12.35NET\*LOWER\*TAG|Item-7|MIXED|",
+        r"12.346|12.346|Item-7||",
     );
     s.run("mailings.preview", &json!({"value": true})).unwrap();
     assert_eq!(s.doc.plain_text(StoryRef::Body), expected);

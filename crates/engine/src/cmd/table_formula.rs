@@ -8,6 +8,8 @@
 //! the numbers are summed up to the next cell that holds none. A function needs its arguments:
 //! `=SUM()` is a syntax error, as it is in Word.
 
+use std::ops::Range;
+
 use wordcraft_doc::table::{MAX_COLS, MAX_ROWS};
 use wordcraft_doc::{Cell, Table};
 
@@ -162,22 +164,27 @@ fn picture_of(switch: &str) -> Option<String> {
 }
 
 /// A merge field's picture follows an unquoted `\#` switch, with or without a space.
-pub(super) fn merge_field_picture(instr: &str) -> Option<String> {
+/// Also return the bare argument's byte span so case scanning can skip its literal text.
+pub(super) fn merge_field_picture(instr: &str) -> Option<(String, Option<Range<usize>>)> {
     if !instr.contains("\\#") {
         return None;
     }
-    let mut words = super::references::field_words(instr).into_iter();
-    let (mut switch, _) = words.find(|(word, quoted)| !quoted && word.starts_with("\\#"))?;
-    let (picture, quoted) = if switch.len() > 2 {
-        (switch.split_off(2), false)
+    let mut words = super::references::field_words_with_offsets(instr);
+    let mut switch = words.find(|word| !word.quoted && word.text.starts_with("\\#"))?;
+    let argument = if switch.text.len() > 2 {
+        switch.text = switch.text.split_off(2);
+        switch.start += 2;
+        switch
     } else {
-        let (arg, quoted) = words.next()?;
-        if !quoted && arg.starts_with('\\') {
+        let argument = words.next()?;
+        if !argument.quoted && argument.text.starts_with('\\') {
             return None;
         }
-        (arg, quoted)
+        argument
     };
-    bounded_picture(if quoted { &picture } else { before_merge_format_switch(&picture) })
+    let picture = if argument.quoted { argument.text.as_str() } else { before_merge_format_switch(&argument.text) };
+    let span = (!argument.quoted).then_some(argument.start..argument.start + picture.len());
+    Some((bounded_picture(picture)?, span))
 }
 
 /// A joined general formatting switch ends an unquoted picture. Picture literals in

@@ -146,15 +146,23 @@ fn act(s: &Session, instr: &str, row: usize) -> Option<Act> {
     let t = instr.trim();
     if let Some(n) = mergefield_name(t) {
         let raw = value(s, row, &n);
-        let text = if let Some(picture) = crate::cmd::table_formula::merge_field_picture(t)
+        let picture = crate::cmd::table_formula::merge_field_picture(t);
+        let text = if let Some((picture, _)) = &picture
             && let Ok(number) = raw.trim().parse::<f64>()
             && number.is_finite()
         {
-            crate::cmd::table_formula::format_picture(number, &picture)
+            crate::cmd::table_formula::format_picture(number, picture)
         } else {
             raw
         };
-        return Some(Act::Text(wordcraft_layout::fields::apply_case_switch(t, text)));
+        let apply_case_switch = wordcraft_layout::fields::apply_case_switch;
+        let text = if let Some((_, Some(span))) = picture {
+            // The picture sits between complete switches. Apply both sides in field order.
+            apply_case_switch(&t[span.end..], apply_case_switch(&t[..span.start], text))
+        } else {
+            apply_case_switch(t, text)
+        };
+        return Some(Act::Text(text));
     }
     Some(match keyword(t).as_str() {
         "ADDRESSBLOCK" => Act::Text(address_block(s, row)),
