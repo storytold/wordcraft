@@ -1901,32 +1901,132 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
 }
 
 /// Parse `[Content_Types].xml`. Returns `true` when the declaration budget stopped it early.
+///
+/// Uses a dedicated walk (leaving `parse_opc_children` / `parse_rels` unchanged) so paired
+/// `<Override>` / `<Default>` elements are committed only when their `Event::End` establishes an
+/// empty XSD content model (no child elements, text including whitespace-only, character/entity
+/// references, or CDATA; well-formed XML comments and processing instructions are permitted).
 fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mut ParseGuard) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.incomplete*1,parser.parse_content_types*1,parser.parse_opc_children*1";
+        collections: "access.is_complete*1,field.incomplete*1,parser.parse_content_types*1,parser.parse_doctype_entities*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    let mut count = 0usize;
-    let mut capped = false;
-    let (complete, _) = parse_opc_children(text, b"Types", b"http://schemas.openxmlformats.org/package/2006/content-types", guard, |e| {
-        if !matches!(e.local_name().as_ref(), b"Default" | b"Override") {
-            return true;
+    let mut reader = XmlReader::new(text);
+    let mut buf = Vec::new();
+    let mut walk = ContentTypesWalk::default();
+    let mut complete = false;
+    loop {
+        if !guard.tick() {
+            break;
         }
-        if count >= cap {
-            capped = true;
-        } else {
-            record_content_type(e, ct);
-            count += 1;
+        let Ok(event) = reader.read_event_into(&mut buf) else { break };
+        let opens = matches!(event, Event::Start(_));
+        match event {
+            Event::Start(e) | Event::Empty(e) => {
+                if opens && !guard.enter() {
+                    break;
+                }
+                walk.on_open(reader.resolver(), &e, opens, cap, ct);
+            }
+            Event::End(_) => {
+                guard.leave();
+                if walk.depth == 2
+                    && let Some(entry) = walk.pending.take()
+                {
+                    record_content_type(entry, ct);
+                }
+                walk.depth = walk.depth.saturating_sub(1);
+            }
+            Event::Text(e) => {
+                if !e.is_empty() {
+                    walk.pending = None;
+                }
+            }
+            Event::GeneralRef(e) => {
+                walk.pending = None;
+                let defined = matches!(e.as_ref(), b"lt" | b"gt" | b"amp" | b"apos" | b"quot");
+                walk.unknown_namespace |= !defined && !e.as_ref().starts_with(b"#");
+            }
+            Event::CData(_) | Event::Decl(_) => walk.pending = None,
+            Event::Comment(e) => {
+                if !valid_xml_comment(e.as_ref()) {
+                    walk.pending = None;
+                }
+            }
+            Event::PI(e) => {
+                if !valid_xml_pi_target(e.target()) || !std::str::from_utf8(e.as_ref()).is_ok_and(|s| s.chars().all(craft_xml::is_xml_char)) {
+                    walk.pending = None;
+                }
+            }
+            Event::DocType(e) => {
+                walk.pending = None;
+                walk.unknown_namespace |= !crate::scan::parse_doctype_entities(e.as_ref(), 4096).0.is_complete();
+            }
+            Event::Eof => {
+                complete = walk.depth == 0 && !walk.unknown_namespace;
+                break;
+            }
         }
-        !capped
-    });
-    ct.incomplete |= capped || !complete;
-    capped
+        buf.clear();
+    }
+    ct.incomplete |= walk.capped || !complete;
+    walk.capped
+}
+
+#[derive(Default)]
+struct ContentTypesWalk {
+    depth: usize,
+    valid_root: bool,
+    unknown_namespace: bool,
+    count: usize,
+    capped: bool,
+    pending: Option<PendingContentType>,
+}
+
+impl ContentTypesWalk {
+    fn on_open(&mut self, res: &NamespaceResolver, e: &BytesStart, opens: bool, cap: usize, ct: &mut ContentTypes) {
+        const CT_NS: &[u8] = b"http://schemas.openxmlformats.org/package/2006/content-types";
+        let ns = crate::xml::resolve_element(res, e.name()).0;
+        let local = e.local_name();
+        self.unknown_namespace |= references_unexpanded_entity(e.attributes_raw());
+        let recognized = matches!(&ns, ResolveResult::Bound(uri) if uri.as_ref() == CT_NS);
+        self.unknown_namespace |=
+            matches!(&ns, ResolveResult::Unknown(_)) && (self.depth == 0 || (self.depth == 1 && matches!(local.as_ref(), b"Override" | b"Default")));
+        if self.depth == 0 {
+            self.valid_root = recognized && local.as_ref() == b"Types";
+        } else if self.depth == 1 && self.valid_root && recognized && matches!(local.as_ref(), b"Default" | b"Override") {
+            if self.count >= cap {
+                self.capped = true;
+            } else {
+                // Count recognized declarations at their opening event even when later rejected.
+                self.count += 1;
+                let candidate = extract_content_type_entry(e);
+                if opens {
+                    self.pending = candidate;
+                } else if let Some(entry) = candidate {
+                    record_content_type(entry, ct);
+                }
+            }
+        } else if self.depth >= 2 {
+            self.pending = None;
+        }
+        self.depth += usize::from(opens);
+    }
+}
+
+fn valid_xml_comment(raw: &[u8]) -> bool {
+    !raw.ends_with(b"-")
+        && !raw.windows(2).any(|bytes| bytes == b"--")
+        && std::str::from_utf8(raw).is_ok_and(|s| s.chars().all(craft_xml::is_xml_char))
+}
+
+fn valid_xml_pi_target(target: &[u8]) -> bool {
+    !target.eq_ignore_ascii_case(b"xml") && target.iter().all(|&b| b != b':') && std::str::from_utf8(target).is_ok_and(craft_xml::is_name)
 }
 
 /// Visit only namespace-qualified direct children of the expected OPC root container.
@@ -2177,10 +2277,15 @@ fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
     next.is_none()
 }
 
-/// Extract and record an `Override` or `Default` content type declaration from an XML element.
-/// Entries that violate the OPC content-types schema shape (unexpected/missing/unreadable attributes,
-/// invalid `Extension` token, or malformed `ContentType` media type/parameters) are not recorded.
-fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
+struct PendingContentType {
+    is_override: bool,
+    key: String,
+    entry: ContentTypeEntry,
+}
+
+/// Record a validated `Override` or `Default` content type declaration once its empty content
+/// model is established (immediately for self-closing elements, or at `Event::End` for paired ones).
+fn record_content_type(pending: PendingContentType, ct: &mut ContentTypes) {
     observation_contract! {
         rules: "-";
         collections: "field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.overrides*1";
@@ -2190,15 +2295,29 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
         package_loss: "independent";
     }
 
-    let Some((is_override, key, value)) = extract_content_type_entry(e) else { return };
-    let (map, dups) = if is_override { (&mut ct.overrides, &mut ct.dup_overrides) } else { (&mut ct.defaults, &mut ct.dup_defaults) };
-    if map.insert(key.clone(), value).is_some() {
-        dups.insert(key);
+    let (map, dups) = if pending.is_override { (&mut ct.overrides, &mut ct.dup_overrides) } else { (&mut ct.defaults, &mut ct.dup_defaults) };
+    if map.insert(pending.key.clone(), pending.entry).is_some() {
+        dups.insert(pending.key);
     }
 }
 
 /// Validate and normalize one `<Override>` or `<Default>` element from `[Content_Types].xml`.
-fn extract_content_type_entry(e: &BytesStart) -> Option<(bool, String, ContentTypeEntry)> {
+/// Enforces element QName validity, local attribute syntax (separating whitespace and trailing
+/// bytes), attribute value readability (including `xmlns` bindings), legal/unique `xmlns`
+/// declarations, exact non-namespace attribute set, key grammar, and `ST_ContentType` syntax.
+fn extract_content_type_entry(e: &BytesStart) -> Option<PendingContentType> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*1";
+        scope: "attributes on one byte-bounded [Content_Types].xml declaration element";
+        loss: "malformed names, syntax or values, illegal or duplicate bindings, or schema-invalid manifest fields";
+        fallback: "omit only the invalid declaration; valid sibling declarations remain observable";
+        package_loss: "independent";
+    }
+
+    if !valid_element_name(e.name().as_ref()) {
+        return None;
+    }
     let is_override = match e.local_name().as_ref() {
         b"Override" => true,
         b"Default" => false,
@@ -2207,26 +2326,42 @@ fn extract_content_type_entry(e: &BytesStart) -> Option<(bool, String, ContentTy
     let expected_key: &[u8] = if is_override { b"PartName" } else { b"Extension" };
     let mut key: Option<String> = None;
     let mut content_type: Option<String> = None;
-    for attr in e.attributes() {
+    let mut seen_ns = HashSet::new();
+    let mut raw = e.attributes_raw();
+    for attr in e.attributes().with_checks(false) {
         let attr = attr.ok()?;
-        if attr.key.as_namespace_binding().is_some() {
+        raw = opc_attribute_tail(raw, &attr)?;
+        let raw_key = attr.key.into_inner();
+        if !valid_qname(raw_key) || attr.value.split(|&byte| byte == b'<').nth(1).is_some() {
+            return None;
+        }
+        let value = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()?;
+        if !value.chars().all(craft_xml::is_xml_char) {
+            return None;
+        }
+        if let Some(prefix) = attr.key.as_namespace_binding() {
+            if illegal_binding(&prefix, value.as_ref()) || !seen_ns.insert(raw_key) {
+                return None;
+            }
             continue;
         }
-        let value = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()?.into_owned();
-        let slot = if attr.key.as_ref() == expected_key {
+        let slot = if raw_key == expected_key {
             &mut key
-        } else if attr.key.as_ref() == b"ContentType" {
+        } else if raw_key == b"ContentType" {
             &mut content_type
         } else {
             return None;
         };
-        if slot.replace(value).is_some() {
+        if slot.replace(value.into_owned()).is_some() {
             return None;
         }
     }
+    if !raw.iter().all(xml_space) {
+        return None;
+    }
     let key = normalize_manifest_key(is_override, &key?)?;
-    let content_type = normalize_content_type(&content_type?)?;
-    Some((is_override, key, content_type))
+    let entry = normalize_content_type(&content_type?)?;
+    Some(PendingContentType { is_override, key, entry })
 }
 
 /// Validate and normalize a manifest entry key (`PartName` for `Override`, `Extension` for `Default`).
