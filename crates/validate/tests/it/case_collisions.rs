@@ -2095,3 +2095,80 @@ fn cr5_4903320466_within_body_definition_duplicates_survive_collided_discard() {
         );
     }
 }
+
+/// Astra delta-5 finding 1: Strict profile gating must not regress non-colliding packages whose
+/// root selection is ambiguous (slash aliases or competing Strict main targets), and collided
+/// Strict twins must require `inventory_complete` (e.g. a discarded Transitional declaration
+/// missing `Id` must prevent unanimous Strict).
+#[test]
+fn fix6_finding1_strict_profile_respects_non_colliding_ambiguity_and_inventory_complete() {
+    let strict_type = "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument";
+    let trans_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+    let strict_rels = rels_xml(&format!(r#"<Relationship Id="rId1" Type="{strict_type}" Target="word/document.xml"/>"#));
+    let trans_rels = rels_xml(&format!(r#"<Relationship Id="rId1" Type="{trans_type}" Target="word/document.xml"/>"#));
+
+    // (i) Non-colliding slash aliases: Strict `_rels/.rels` + Transitional `/_rels/.rels` with
+    // malformed XML. Must emit `XML-MALFORMED` in both orders (matching previous head/base).
+    {
+        let mut base = Doc::minimal();
+        base.remove("_rels/.rels");
+        base.set("word/document.xml", "<broken>");
+        let reports = validate_cd_permutations(&base, &[("_rels/.rels", strict_rels.clone()), ("/_rels/.rels", trans_rels)]);
+        for (idx, r) in reports.iter().enumerate() {
+            assert!(
+                r.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/document.xml")),
+                "order {idx}: slash-alias Strict+Transitional _rels/.rels must not lose XML-MALFORMED: {:?}",
+                r.findings
+            );
+            assert!(
+                !r.coverage_notes.iter().any(|n| n.contains("Strict OOXML profile is unsupported")),
+                "order {idx}: slash-alias root ambiguity must not gate on Strict: {:?}",
+                r.coverage_notes
+            );
+        }
+    }
+
+    // (ii) Single `_rels/.rels` with two distinct Strict main targets, one malformed:
+    // must Fail with `XML-MALFORMED` Error (not Incomplete with zero findings).
+    {
+        let mut base = Doc::minimal();
+        base.set(
+            "_rels/.rels",
+            rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{strict_type}" Target="word/document.xml"/><Relationship Id="rId2" Type="{strict_type}" Target="word/doc2.xml"/>"#
+            )),
+        );
+        base.set("word/doc2.xml", "<broken>");
+        let r = validate_bytes(&base.build());
+        assert_eq!(r.verdict, Verdict::Fail, "two competing Strict main targets with malformed target must Fail: {:?}", r);
+        assert!(
+            r.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/doc2.xml") && f.severity == Severity::Error),
+            "expected XML-MALFORMED Error on word/doc2.xml: {:?}",
+            r.findings
+        );
+    }
+
+    // (iii) Collided Strict twins where one twin also has a discarded Transitional declaration
+    // without an `Id` attribute (`inventory_complete == false`, `incomplete == false`):
+    // must NOT establish unanimous Strict.
+    {
+        let mut base = Doc::minimal();
+        base.remove("_rels/.rels");
+        base.set("word/document.xml", "<broken>");
+        let strict_with_discarded_trans = rels_xml(&format!(
+            r#"<Relationship Id="rId1" Type="{strict_type}" Target="word/document.xml"/><Relationship Type="{trans_type}" Target="word/document.xml"/>"#
+        ));
+        let reports = validate_cd_permutations(&base, &[("_rels/.rels", strict_rels), ("_Rels/.rels", strict_with_discarded_trans)]);
+        assert_all_permutations_invariant(&reports, "Astra delta-5 finding 1 collided Strict + discarded Transitional");
+        assert!(
+            !reports[0].coverage_notes.iter().any(|n| n.contains("Strict OOXML profile is unsupported")),
+            "discarded Transitional declaration (inventory_complete=false) must not establish unanimous Strict: {:?}",
+            reports[0].coverage_notes
+        );
+        assert!(
+            reports[0].findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/document.xml")),
+            "must run independent XML check when Strict unanimity is not complete: {:?}",
+            reports[0].findings
+        );
+    }
+}

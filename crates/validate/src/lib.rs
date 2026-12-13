@@ -228,25 +228,39 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
         package_loss: "independent";
     }
 
-    match package::entry_point_profile(pkg) {
-        Resolution::Ambiguous(_) if !pkg.roots_ambiguous => {
-            acc.note(
-                "mixed Transitional/Strict officeDocument entry points leave the package profile uncertain; document checks were skipped".to_string(),
-            );
-            acc.set_incomplete();
+    if !pkg.roots_ambiguous {
+        match package::entry_point_profile(pkg) {
+            Resolution::Ambiguous(_) => {
+                acc.note(
+                    "mixed Transitional/Strict officeDocument entry points leave the package profile uncertain; document checks were skipped"
+                        .to_string(),
+                );
+                acc.set_incomplete();
+                return;
+            }
+            Resolution::One(package::EntryPointProfile::Strict) => {
+                // The XML scanner understands Transitional WML only. Running it on Strict markup would
+                // silently skip its elements and could manufacture a PASS without checking that profile.
+                acc.note("the Strict OOXML profile is unsupported; document checks require the Transitional profile".to_string());
+                acc.set_incomplete();
+                return;
+            }
+            Resolution::One(package::EntryPointProfile::Transitional) | Resolution::Absent | Resolution::Unknown(_) => {}
+        }
+        if !owner_roots_supported(pkg, acc) {
             return;
         }
-        Resolution::One(package::EntryPointProfile::Strict) => {
-            // The XML scanner understands Transitional WML only. Running it on Strict markup would
-            // silently skip its elements and could manufacture a PASS without checking that profile.
-            acc.note("the Strict OOXML profile is unsupported; document checks require the Transitional profile".to_string());
-            acc.set_incomplete();
-            return;
+    } else if package::is_case_collided(pkg, "_rels/.rels") {
+        match package::entry_point_profile(pkg) {
+            Resolution::One(package::EntryPointProfile::Strict) => {
+                // Complete unanimous Strict `_rels/.rels` twins still establish the Strict profile
+                // even though the case collision leaves root selection ambiguous.
+                acc.note("the Strict OOXML profile is unsupported; document checks require the Transitional profile".to_string());
+                acc.set_incomplete();
+                return;
+            }
+            Resolution::Ambiguous(_) | Resolution::One(package::EntryPointProfile::Transitional) | Resolution::Absent | Resolution::Unknown(_) => {}
         }
-        Resolution::Ambiguous(_) | Resolution::One(package::EntryPointProfile::Transitional) | Resolution::Absent | Resolution::Unknown(_) => {}
-    }
-    if !pkg.roots_ambiguous && !owner_roots_supported(pkg, acc) {
-        return;
     }
     check_content_types(pkg, acc);
     let xml = check_xml(pkg, acc);

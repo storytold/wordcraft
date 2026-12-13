@@ -538,7 +538,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
     }
     let roots_ambiguous = main_ambiguous || glossary_ambiguous;
-    let collided_root_profile = if package_rels_collided { collided_entry_point_profile(&entries, &rels, entries_complete) } else { None };
+    let collided_root_profile =
+        if package_rels_collided && !package_rels_collapsed { collided_entry_point_profile(&entries, &rels, entries_complete) } else { None };
     let reachable = reachability(&rels, &case_collided_names, main_name);
     Some(Package {
         entries,
@@ -2490,7 +2491,7 @@ fn collided_entry_point_profile(entries: &[Entry], rels: &[RelsPart], entries_co
     let mut count = 0usize;
     let mut unanimous: Option<EntryPointProfile> = None;
     for rp in rels.iter().filter(|rp| rp.name.eq_ignore_ascii_case("_rels/.rels")) {
-        if rp.incomplete {
+        if rp.incomplete || !rp.inventory_complete || competing_targets(Some(rp), is_office_document_relationship) {
             return None;
         }
         let profile = match rels_entry_point_flags(rp) {
