@@ -3513,7 +3513,7 @@ fn check_para_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
         package_loss: "independent";
     }
 
-    if !role.is_story() || attrs.is_empty() {
+    if !role.is_story() {
         return;
     }
     let para = attr_ns_legacy(attrs, res, NS_W14, b"paraId").map(HexId::parse);
@@ -3749,7 +3749,7 @@ fn record_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Namespa
         package_loss: "independent";
     }
 
-    if !role.is_story() || attrs.is_empty() {
+    if !role.is_story() {
         return;
     }
     if id.w() {
