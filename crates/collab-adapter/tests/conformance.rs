@@ -984,3 +984,27 @@ fn a_removed_comments_id_is_not_given_to_a_new_comment() {
     assert!(second > first, "the removed comment's id was not handed out again: {first} then {second}");
     assert_eq!(alice.doc.comments.len(), 1);
 }
+
+/// A replica that replays a comment's creation and removal still counts the id it saw: a comment it
+/// creates afterwards must not take the removed one's id, or a delayed resolution would land on it.
+#[test]
+fn a_comment_created_after_a_replay_does_not_take_a_removed_id() {
+    let base = document(&["hello world"]);
+    let seed = IdMap::bind(&base, 0);
+    let block = seed.id_at(0).expect("the paragraph");
+    let relay = MockRelay::new(base.clone());
+    let mut alice = attach(&relay, "alice", Role::Owner, &base);
+    let mut bob = attach(&relay, "bob", Role::Owner, &base);
+
+    let alice_draft = CommentDraft { author: "alice", initials: "A", date: "2026-12-08T00:00:00Z" };
+    let first = alice.add_comment(block, 0, 5, "why?", alice_draft).expect("alice comments");
+    alice.remove_comment(first).expect("alice removes it");
+    bob.sync().expect("bob replays the creation and the removal");
+    assert!(bob.doc.comments.is_empty(), "the comment is gone on the replayed replica");
+
+    let bob_draft = CommentDraft { author: "bob", initials: "B", date: "2026-12-08T00:01:00Z" };
+    let second = bob.add_comment(block, 0, 5, "again?", bob_draft).expect("bob comments");
+    assert!(second > first, "the replayed removed id was not handed out again: {first} then {second}");
+    alice.sync().expect("alice takes bob's comment");
+    assert_eq!(alice.doc.comments.len(), 1, "the room holds one comment, under a new id");
+}
