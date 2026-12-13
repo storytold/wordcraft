@@ -194,6 +194,22 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
     // The row starts at the reading start, so the side menu is at the right in a mirrored interface.
     let _ = Row::new().fill().show(ui, |ui, _| {
         side_menu(ui, band, &current, has_document, show_discord, &choice);
+        if current == "home" {
+            // StartScreen fills and scrolls its own canvas. Keep the margin inside it so the window
+            // background doesn't frame the page. Only the excess height of the move band sits outside.
+            let margin = craft::ui::contract::pad_of(&craft::ui::runtime::env::Env::of(ui).tokens, Pad::PageMargin);
+            let _ = Stack::new().fill().surface(SurfaceKind::Canvas).show(ui, |ui, _| {
+                ui.add_space((band - margin).max(0.0));
+                with_env(
+                    ui,
+                    |overrides| {
+                        overrides.values.set(craft::ui::shell::GreetingInset::PageMargin);
+                    },
+                    |ui| page_body(ui, app, &current),
+                );
+            });
+            return;
+        }
         let print = current == "print";
         // Stacked rows' spacing between a page's controls, as production's (Browse… over Browse in WordCraft…).
         // The page stands on the window's background (production's `t.ribbon`, #f9f9f9 light), not the white panel,
@@ -243,9 +259,27 @@ fn page_body(ui: &mut Ui, app: &mut WordApp, page: &str) {
 /// the keytips take their rects), then About and the community link unless the user turned the
 /// community button off, as the title bar's pill does.
 fn side_menu(ui: &mut Ui, band: f32, current: &str, has_document: bool, show_discord: bool, choice: &MenuChoice) {
+    use std::sync::{Arc, LazyLock};
+
+    use craft::theme::{ColorToken, Mode, SUITE_DEFAULT, ThemeDef, builtins};
+    use craft::ui::runtime::env::{Env, ThemeScope};
+
+    // Only the File rail uses WordCraft's soft blue under the brand ink. An accent seed alone
+    // would lighten it to contrast with the window, as for a small button.
+    static DARK_RAIL: LazyLock<Option<Arc<ThemeDef>>> = LazyLock::new(|| {
+        let mut theme = builtins().iter().find(|theme| theme.id.as_str() == SUITE_DEFAULT)?.clone();
+        theme.pins.dark.refs.insert(ColorToken::AccentStrong, ColorToken::AccentSoft);
+        Some(Arc::new(theme))
+    });
+    let mut menu = Stack::new();
+    if Env::of(ui).view().mode() == Mode::Dark
+        && let Some(theme) = DARK_RAIL.as_ref()
+    {
+        menu = menu.theme(ThemeScope::new().theme(theme.clone()));
+    }
     // At least the side menu's width and as tall as the window, About at its foot (production's 200 pt full-height
     // rail); its rows are the side menu place's (production's 38 pt rows of 14 pt names).
-    let _ = Stack::new()
+    let _ = menu
         .sizing(Sizing::FillHeight)
         .least_width(LeastWidth::SideMenu)
         .surface(SurfaceKind::Brand)
