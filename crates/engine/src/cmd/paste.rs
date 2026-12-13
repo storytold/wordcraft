@@ -554,11 +554,6 @@ fn abstract_eq_ignoring_id(a: &AbstractNum, b: &AbstractNum) -> bool {
         && a.restart_after_section_break == b.restart_after_section_break
 }
 
-fn num_eq_ignoring_id(a: &Num, b: &Num) -> bool {
-    a.abstract_id == b.abstract_id && a.start_overrides == b.start_overrides
-        && a.level_overrides == b.level_overrides
-}
-
 fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u32> {
     if Arc::ptr_eq(source, &s.doc.numbering) {
         return BTreeMap::new();
@@ -644,10 +639,15 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
             continue;
         }
         let abstract_id = abstracts.get(&n.abstract_id).copied().unwrap_or(0);
-        let probe = Num { id: 0, abstract_id, ..Default::default() };
+        // #10131 review 4903972828: compare the candidate against the *source* overrides directly.
+        // A default `probe` carries no start overrides, so `num_eq_ignoring_id(&probe, d)` rejects
+        // an equivalent destination list when the source has `start_overrides = [(0, 7)]`, making
+        // every later cross-document paste allocate a fresh id and restart the list.
         let reused = existing_nums.iter().find(|d| {
-            !consumed_nums.contains(&d.id) && num_eq_ignoring_id(&probe, d)
-                && d.start_overrides == n.start_overrides && d.level_overrides == n.level_overrides
+            !consumed_nums.contains(&d.id)
+                && d.abstract_id == abstract_id
+                && d.start_overrides == n.start_overrides
+                && d.level_overrides == n.level_overrides
         });
         if let Some(existing) = reused {
             consumed_nums.insert(existing.id);
@@ -1241,30 +1241,33 @@ mod numbering_tests {
     #[test]
     fn abstract_id_zero_is_reserved_when_its_definition_is_unchanged() {
         // #10131 review 4903771211: abstract ID 0 is valid; only num ID 0 means no list.
-        // Source has equivalent abstracts [1, 0]; destination redefines abstract 1. The old
-        // abstract 1 then tries to reuse destination abstract 0 — if abstract 0 was not reserved
-        // first, the source's own abstract 0 gets a fresh id and its paragraphs restart at 1.
+        // Source has *equivalent* abstracts 1 and 0, and the valid list is num 2 -> abstract 0.
+        // Destination redefines abstract 1. Without reserving abstract 0 first, source abstract 1
+        // consumes the destination's abstract 0, source abstract 0 is imported under a fresh id,
+        // and num 2 is remapped away from the equivalent list — restarting its counter. Asserting
+        // on num 0 would pass either way because num 0 is the sentinel; num 2 is the regression.
         let mut source = Document::from_text("");
-        for (id, nsid) in [(1u32, "old-decimal"), (0, "stable-decimal")] {
+        for id in [1u32, 0] {
             Arc::make_mut(&mut source.numbering).abstracts.push(AbstractNum {
-                id, nsid: Some(nsid.into()), ..Default::default()
+                id, nsid: Some("stable-decimal".into()), ..Default::default()
             });
-            Arc::make_mut(&mut source.numbering).nums.push(Num { id, abstract_id: id, ..Default::default() });
         }
+        Arc::make_mut(&mut source.numbering).nums.push(Num { id: 1, abstract_id: 1, ..Default::default() });
+        Arc::make_mut(&mut source.numbering).nums.push(Num { id: 2, abstract_id: 0, ..Default::default() });
         let snapshot = source.numbering.clone();
         let mut dest = Document::from_text("");
         Arc::make_mut(&mut dest.numbering).abstracts.push(AbstractNum {
             id: 0, nsid: Some("stable-decimal".into()), ..Default::default()
         });
-        Arc::make_mut(&mut dest.numbering).nums.push(Num { id: 0, abstract_id: 0, ..Default::default() });
+        Arc::make_mut(&mut dest.numbering).nums.push(Num { id: 2, abstract_id: 0, ..Default::default() });
         Arc::make_mut(&mut dest.numbering).abstracts.push(AbstractNum {
             id: 1, nsid: Some("bullet".into()), ..Default::default()
         });
         Arc::make_mut(&mut dest.numbering).nums.push(Num { id: 1, abstract_id: 1, ..Default::default() });
         let mut s = Session::new(dest);
         let map = import_numbering(&mut s, &snapshot);
-        assert_eq!(map.get(&0).copied(), Some(0),
-            "the unchanged abstract 0 must be reserved, not given a fresh id");
+        assert_eq!(map.get(&2).copied(), Some(2),
+            "a valid list using abstract 0 must keep its num ID; dropping the abstract-0 reservation reallocates it");
     }
 
     #[test]
@@ -1453,6 +1456,38 @@ mod numbering_tests {
         let id = map.get(&1).copied().unwrap();
         assert_ne!(id, u32::MAX, "{map:?}");
         assert!(s.doc.numbering.nums.iter().any(|n| n.id == id && n.start_overrides == vec![(0, 7)]));
+    }
+
+    #[test]
+    fn repeated_cross_document_paste_reuses_a_list_with_start_overrides() {
+        // #10131 review 4903972828: a source num with `start_overrides = [(0, 7)]` must reuse an
+        // equivalent destination list. Comparing a default probe (no overrides) rejected it, so
+        // each paste allocated a new id and Counters restarted the list at 7.
+        let mut source = Document::from_text("One");
+        Arc::make_mut(&mut source.numbering).abstracts.push(AbstractNum {
+            id: 1, nsid: Some("override-list".into()), ..Default::default()
+        });
+        Arc::make_mut(&mut source.numbering).nums.push(Num {
+            id: 1, abstract_id: 1, start_overrides: vec![(0, 7)], ..Default::default()
+        });
+        let snapshot = source.numbering.clone();
+
+        // The destination already owns an equivalent list under a *different* num id, so the
+        // reservation branch cannot match by id and the content-based reuse branch must run.
+        let mut dest = Document::from_text("dest");
+        Arc::make_mut(&mut dest.numbering).abstracts.push(AbstractNum {
+            id: 9, nsid: Some("override-list".into()), ..Default::default()
+        });
+        Arc::make_mut(&mut dest.numbering).nums.push(Num {
+            id: 4, abstract_id: 9, start_overrides: vec![(0, 7)], ..Default::default()
+        });
+        let mut s = Session::new(dest);
+        let first = import_numbering(&mut s, &snapshot).get(&1).copied().unwrap();
+        assert_eq!(first, 4, "the reuse branch must bind the equivalent list (num 4), not allocate a new id");
+        let second = import_numbering(&mut s, &snapshot).get(&1).copied().unwrap();
+        assert_eq!(second, first, "the equivalent list must be reused across pastes");
+        assert_eq!(s.doc.numbering.nums.iter().filter(|n| n.start_overrides == vec![(0, 7)]).count(), 1,
+            "only one start-override list exists");
     }
 
     #[test]

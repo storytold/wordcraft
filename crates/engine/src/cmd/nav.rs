@@ -799,7 +799,11 @@ fn field_markers(doc: &wordcraft_doc::Document) -> Vec<FieldMarker> {
     if let Some(bl) = doc.story(StoryRef::Body) {
         let mut raw = Vec::new();
         bookmark_markers_at_depth(bl, &mut Vec::new(), 0, &mut raw);
-        let mut id = 0;
+        // #10131 review 4903972816: reserve 0 for the unpaired-start sentinel in `field_pairs`.
+        // If real markers also started at 0, an orphan FieldEnd at document index 0 and an
+        // unpaired FieldStart could share the signature `(start_id, 0, instr)` before and after a
+        // move that pairs them, hiding the rebind. Real ids start at 1.
+        let mut id = 1;
         for (path, obj) in raw {
             let (start, instr) = match obj {
                 wordcraft_doc::InlineObject::FieldStart { instr, .. } => (true, instr),
@@ -833,6 +837,30 @@ fn field_pairs(markers: &[FieldMarker]) -> Vec<(usize, usize, String)> {
     pairs
 }
 
+/// Block order after `drain(first..end)` followed by `splice(to..to, taken)`.
+/// `to` is the landing position `move_to` already adjusted by subtracting the removed span;
+/// subtracting it here again would check a different splice (#10131 review 4903972819).
+fn field_reorder_blocks(total: usize, first: usize, end: usize, to: usize) -> Option<Vec<usize>> {
+    if first >= total || end > total { return None; }
+    let remaining: Vec<usize> = (0..first).chain(end..total).collect();
+    let insert_at = to.min(remaining.len());
+    let mut order: Vec<usize> = remaining[..insert_at].to_vec();
+    order.extend(first..end);
+    order.extend(remaining[insert_at..].iter().copied());
+    Some(order)
+}
+
+/// Precompute old-block index → new-rank once so the marker sort key is constant time.
+/// Scanning `new_order` inside `sort_by_key` re-evaluates the key on every comparison and is
+/// quadratic on large documents (#10131 review 4903972821).
+fn field_rank_table(new_order: &[usize], total: usize) -> Vec<usize> {
+    let mut rank: Vec<usize> = vec![usize::MAX; total];
+    for (r, block) in new_order.iter().enumerate() {
+        if let Some(slot) = rank.get_mut(*block) { *slot = r; }
+    }
+    rank
+}
+
 /// #10131 review 4903771199: a section carrying a standalone `FieldEnd` can move before an
 /// existing field's end and close that field early. The source-split check cannot see it
 /// because the end was unpaired before the move. Reorder the field markers the way the block
@@ -846,20 +874,11 @@ fn move_rebinds_field(doc: &wordcraft_doc::Document, container: &[u32], first: u
         return false;
     }
     let before = field_pairs(&markers);
-    // New top-level block order after drain(first..end) then splice(landing..landing, taken).
     let total = doc.story(StoryRef::Body).map(|b| b.len()).unwrap_or(0);
-    if first >= total || end > total { return false; }
-    let landing = if to > end { to - (end - first) } else { to };
-    let remaining: Vec<usize> = (0..first).chain(end..total).collect();
-    let insert_at = landing.min(remaining.len());
-    let mut new_order: Vec<usize> = remaining[..insert_at].to_vec();
-    new_order.extend(first..end);
-    new_order.extend(remaining[insert_at..].iter().copied());
+    let Some(new_order) = field_reorder_blocks(total, first, end, to) else { return false; };
+    let rank = field_rank_table(&new_order, total);
     let mut after = markers.clone();
-    after.sort_by_key(|m| {
-        let pos = new_order.iter().position(|b| *b == m.block).unwrap_or(usize::MAX);
-        (pos, m.id)
-    });
+    after.sort_by_key(|m| (rank.get(m.block).copied().unwrap_or(usize::MAX), m.id));
     before != field_pairs(&after)
 }
 
@@ -1518,6 +1537,57 @@ mod tests {
         assert_eq!(texts(&s), before, "the refused move leaves the document untouched");
         assert!(s.run("nav.move", &json!({"path": [4], "before": [2]})).is_ok(),
             "moving B after A's complete field stays allowed");
+    }
+
+    #[test]
+    fn moving_an_unpaired_field_start_before_an_orphan_end_is_refused() {
+        // #10131 review 4903972816: the first marker used to get id 0, the same value used for an
+        // unpaired start. An orphan FieldEnd (id 0) followed by an unpaired FieldStart could look
+        // like an unchanged `(start, 0, instr)` pair after a move that actually pairs them.
+        let mut s = two_sections();
+        let props = CharProps::default();
+        let put = |s: &mut Session, block, mark: InlineObject| {
+            let p = s.doc.para_mut(StoryRef::Body, &Path::top(block)).unwrap();
+            let at = p.len();
+            p.insert_object(at, mark, &props).unwrap();
+        };
+        put(&mut s, 0, InlineObject::FieldEnd); // orphan end, first marker in the document
+        put(&mut s, 4, InlineObject::FieldStart { instr: "REF X".into(), locked: false, dirty: false });
+        let before = texts(&s);
+        // Moving B (unpaired start) before A's orphan end would create a real range field.
+        assert!(s.run("nav.move", &json!({"path": [4], "before": [0]})).is_err(),
+            "the new FieldStart/FieldEnd pairing must be refused");
+        assert_eq!(texts(&s), before, "the refused move leaves the document untouched");
+        // IDs are distinct from the sentinel even with a single marker.
+        let markers = super::field_markers(&s.doc);
+        assert!(markers.iter().all(|m| m.id >= 1), "real field ids must not use the 0 sentinel");
+    }
+
+    #[test]
+    fn forward_move_lands_at_the_adjusted_position_without_re_subtracting() {
+        // #10131 review 4903972819: `move_to` passes the already-adjusted landing position.
+        // `field_reorder_blocks` must splice at `to` directly; re-subtracting the removed span
+        // would check a different block order and can reject a safe forward move.
+        let order = super::field_reorder_blocks(5, 0, 1, 4).unwrap();
+        assert_eq!(order, vec![1, 2, 3, 4, 0],
+            "block 0 lands at index 4, not index 3 from a second subtraction");
+    }
+
+    #[test]
+    fn field_marker_sort_uses_precomputed_rank() {
+        // #10131 review 4903972821: the rank table maps each old block index to its new
+        // position, so the sort key is a constant-time lookup instead of a scan of new_order.
+        let order = vec![2usize, 0, 1, 3];
+        let rank = super::field_rank_table(&order, 4);
+        assert_eq!(rank, vec![1, 2, 0, 3]);
+        let mut markers = vec![
+            super::FieldMarker { block: 0, id: 1, start: true, instr: "A".into() },
+            super::FieldMarker { block: 2, id: 2, start: false, instr: String::new() },
+            super::FieldMarker { block: 1, id: 3, start: true, instr: "B".into() },
+        ];
+        markers.sort_by_key(|m| (rank.get(m.block).copied().unwrap_or(usize::MAX), m.id));
+        assert_eq!(markers.iter().map(|m| m.id).collect::<Vec<_>>(), vec![2, 1, 3],
+            "markers follow new block order: block 2, then 0, then 1");
     }
 
     #[test]
