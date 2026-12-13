@@ -4,6 +4,7 @@ pub mod accessibility;
 pub mod canvas;
 pub mod caret;
 pub mod chart;
+pub mod cleanup_tools;
 pub mod citations;
 pub mod column;
 pub mod connectors;
@@ -70,6 +71,7 @@ pub fn registry() -> Registry {
     v.extend(edit::specs());
     v.extend(paste::specs());
     v.extend(format::specs());
+    v.extend(cleanup_tools::specs());
     v.extend(font::specs());
     v.extend(phonetic::specs());
     v.extend(para::specs());
@@ -155,6 +157,28 @@ pub fn selected_paths(s: &Session) -> Vec<wordcraft_doc::Path> {
     }
     let (a, b) = s.sel.ordered();
     s.doc.para_paths_in(&a, &b)
+}
+
+/// Paragraph targets with the story each one belongs to, for paragraph commands that must not
+/// assume every selected paragraph is in `sel.focus.story`. `tools.selectAllTables` builds a
+/// `cells: None` table-paragraph block whose segments can span several tables in body, header and
+/// footer stories; formatting must reach each selected table without touching the ordinary
+/// paragraphs between them or silently succeeding with no paths when the ranges are merged across
+/// stories (#10127 full-review review 6316998207, outside-diff, Major). Ordinary stream selection
+/// keeps the single-story path list, so callers that need only paths can still use `selected_paths`.
+pub fn selected_para_targets(s: &Session) -> Vec<(wordcraft_doc::StoryRef, wordcraft_doc::Path)> {
+    // CellRange (Select Cell/Row/Column/Table) and `tools.selectAllTables` both store their real
+    // targets in `column.segments`; keep the exact per-segment story/path pairs so paragraph
+    // commands hit the same paragraphs `selected_paths` would, without flattening them into one
+    // story (#10127 full-review review 6316998207, outside-diff Major).
+    let from_segments = s.cell_range().is_some() || s.column.as_ref().is_some_and(|c| c.table_paragraphs);
+    if from_segments
+        && let Some(segs) = s.column_segments()
+    {
+        return segs.iter().map(|(a, _)| (a.story, a.path.clone())).collect();
+    }
+    let (a, b) = s.sel.ordered();
+    s.doc.para_paths_in(&a, &b).into_iter().map(|p| (a.story, p)).collect()
 }
 
 /// What one selection deletion actually did, for IME outcome classification.

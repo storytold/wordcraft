@@ -83,10 +83,44 @@ pub(crate) fn walk(bl: &Blocks, prefix: &mut Vec<u32>, out: &mut Vec<Path>, dept
     }
 }
 
+/// Resolve a full paragraph path to a single paragraph block by direct indexing. Returns false
+/// unless every index is in range and the target block is a paragraph; a caller then knows the
+/// general range walk would produce exactly this one path.
+fn para_at_path<'a>(mut bl: &'a Blocks, path: &[u32]) -> Option<&'a Block> {
+    let mut i = 0;
+    while i < path.len() {
+        let block = bl.get(path[i] as usize)?.as_ref();
+        if i + 1 == path.len() {
+            return block.as_para().map(|_| block);
+        }
+        // A paragraph path descends into a table as [block, row, cell, block, ...].
+        let table = block.as_table()?;
+        let row = table.rows.get(*path.get(i + 1)? as usize)?;
+        let cell = row.cells.get(*path.get(i + 2)? as usize)?;
+        bl = &cell.blocks;
+        i += 3;
+    }
+    None
+}
+
 /// [`walk`] for the paragraphs from path `a` to `b` inclusive, skipping the blocks outside.
 pub(crate) fn walk_between(bl: &Blocks, prefix: &mut Vec<u32>, out: &mut Vec<Path>, depth: usize, (a, b): (&[u32], &[u32])) {
     use std::cmp::Ordering::{Greater, Less};
     if depth > PARA_WALK_DEPTH {
+        return;
+    }
+    // A collapsed range over one cell paragraph is common in per-cell commands (Clear visits one
+    // empty cell at a time). The general walk still enumerates every cell of the containing table
+    // to locate that single path, making a whole-table clear quadratic. Index directly when the
+    // two ends match and the path resolves to one paragraph; fall back to the general walk for
+    // every other range or when any index is stale (#10127 review).
+    // The shortcut must apply the same nesting limit as the recursive walk: each table level adds
+    // one depth step and three path components. Without this, a collapsed range resolves a
+    // paragraph that `para_paths`/the general walk omit, so formatting targets depend only on
+    // whether the range spans one paragraph (#10127 current-head review).
+    let within_walk_depth = a.len().saturating_sub(1) / 3 <= PARA_WALK_DEPTH;
+    if prefix.is_empty() && within_walk_depth && a == b && para_at_path(bl, a).is_some() {
+        out.push(Path(a.to_vec()));
         return;
     }
     // Where the paths starting with `q` lie against `x`: all before, all after, or either.

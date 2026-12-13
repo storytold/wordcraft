@@ -2889,3 +2889,61 @@ fn an_ungrouped_member_in_a_turned_section_in_read_mode_keeps_its_size() {
     let page_h = s.doc.last_section.page_h;
     ungroups_keeping_widths(&mut s, RelSize { from: SizeFrom::Page, pct: 2_000_000 }, (page_h * 20.0).min(wordcraft_doc::para::MAX_SHARE_LEN));
 }
+
+
+/// A one-cell table whose only content is one inline picture: Select All Tables sets endpoints
+/// spanning exactly the picture marker. That must not be read as a primary object pick — the
+/// table owns the selection. Ordinary picture selection is unchanged (#10127 review, finding
+/// 4901600264).
+#[test]
+fn select_all_tables_does_not_pick_the_only_picture_in_a_cell() {
+    use wordcraft_doc::{Block, Path, Pos, StoryRef, Table};
+
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let mut table = Table::new(1, 1, 100.0);
+    table.rows[0].cells[0] = wordcraft_doc::Cell::empty();
+    s.doc.body = vec![std::sync::Arc::new(Block::Table(table))];
+    let cell = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+    s.run("caret.set", &json!({"pos": cell.clone()})).unwrap();
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    s.run("insert.picture", &json!({"data": data, "width": 40})).unwrap();
+    // Mirror the exact endpoints Select All Tables will set: offset 0..OBJ over the single
+    // picture marker in the cell. With no table block these endpoints are a primary pick.
+    let pic = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+    s.sel = Selection {
+        anchor: pic.clone(),
+        focus: Pos { off: wordcraft_doc::para::OBJ.len_utf8(), ..pic },
+    };
+    assert!(object_selection(&s).is_some(), "the picture is a primary pick without a table block");
+
+    s.run("tools.selectAllTables", &json!({})).unwrap();
+    assert!(s.column.as_ref().is_some_and(|c| c.table_paragraphs));
+    assert!(object_selection(&s).is_none(), "the selected table, not the picture, owns the endpoints");
+}
+
+#[test]
+fn explicit_picture_pick_leaves_table_paragraph_mode() {
+    // After Select All Tables selects a one-picture cell, clicking that picture explicitly must
+    // take the pick even though the endpoints are identical. Without clearing `table_paragraphs`
+    // the guard keeps suppressing the pick and repeated clicks never select the object
+    // (#10127 full-review finding 4901852865).
+    use wordcraft_doc::{Block, Path, Pos, StoryRef, Table};
+
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let mut table = Table::new(1, 1, 100.0);
+    table.rows[0].cells[0] = wordcraft_doc::Cell::empty();
+    s.doc.body = vec![std::sync::Arc::new(Block::Table(table))];
+    let cell = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+    s.run("caret.set", &json!({"pos": cell.clone()})).unwrap();
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    s.run("insert.picture", &json!({"data": data, "width": 40})).unwrap();
+    s.run("tools.selectAllTables", &json!({})).unwrap();
+    assert!(s.column.as_ref().is_some_and(|c| c.table_paragraphs));
+    assert!(object_selection(&s).is_none(), "the table owns the pick before the explicit click");
+
+    // Simulate the explicit click: it selects the object at the same cell offset.
+    let pic = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+    super::select_object(&mut s, &pic);
+    assert!(s.column.as_ref().is_none_or(|c| !c.table_paragraphs), "explicit pick leaves table-paragraph mode");
+    assert!(object_selection(&s).is_some(), "the picture is now a primary pick");
+}

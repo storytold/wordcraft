@@ -22,7 +22,7 @@ use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 /// in (it counts only while that selection stands).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CanvasMember {
-    sel: Selection,
+    pub(crate) sel: Selection,
     pub index: usize,
 }
 

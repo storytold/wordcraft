@@ -50,6 +50,15 @@ fn check_target_edits(s: &mut Session, story: StoryRef, paths: &[Path]) -> Resul
 
 /// The paragraphs a command runs over, in document order, and the story they are in.
 fn targets(s: &Session) -> Result<(StoryRef, Vec<Path>), CmdError> {
+    // `tools.selectAllTables` stores its real targets in `column.segments` as disjoint table-cell
+    // paragraphs, some in other stories. Treating that selection as one live stream would include
+    // an ordinary paragraph between the tables and delete its leading spaces. These helpers have
+    // no story-aware target representation, so refuse that unsupported selection instead of
+    // silently editing the wrong text; explicit `scope: "all"` clears the block in `scope_all`
+    // and keeps working (#10127 full-review finding 6316998207, outside-diff).
+    if s.column.as_ref().is_some_and(|c| c.table_paragraphs) {
+        return Err(CmdError::Failed("this command does not support a Select All Tables selection; use scope all".into()));
+    }
     let (a, b) = s.sel.ordered();
     let paths = s.doc.para_paths_in(&a, &b);
     if paths.is_empty() {
