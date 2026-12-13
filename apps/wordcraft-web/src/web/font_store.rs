@@ -86,31 +86,30 @@ pub fn forget(name: &str) {
 
 /// Add every stored font to the font database (each checked like a new one; one that fails is
 /// logged and skipped), then repaint: the app lays out again when fonts change.
-pub fn load_all(ctx: egui::Context) {
-    wasm_bindgen_futures::spawn_local(async move {
-        let r: Result<(), String> = async {
-            let db = open().await?;
-            let store = db.transaction_with_str(STORE).map_err(js)?.object_store(STORE).map_err(js)?;
-            let keys = done(&store.get_all_keys().map_err(js)?).await?;
-            let values = done(&store.get_all().map_err(js)?).await?;
-            let (keys, values) = (js_sys::Array::from(&keys), js_sys::Array::from(&values));
-            for i in 0..keys.length().min(values.length()) {
-                let Some(name) = keys.get(i).as_string() else { continue };
-                let Ok(bytes) = values.get(i).dyn_into::<js_sys::Uint8Array>() else { continue };
-                if bytes.length() as usize > wordcraft_fonts::MAX_FONT_FILE_BYTES {
-                    log::warn!("stored font {name} is too large; skipped");
-                    continue;
-                }
-                if let Err(e) = wordcraft_fonts::FontDb::global().install_font(&name, &bytes.to_vec()) {
-                    log::warn!("stored font {name} skipped: {e}");
-                }
+pub async fn load_all(ctx: egui::Context) -> Result<(), String> {
+    let r: Result<(), String> = async {
+        let db = open().await?;
+        let store = db.transaction_with_str(STORE).map_err(js)?.object_store(STORE).map_err(js)?;
+        let keys = done(&store.get_all_keys().map_err(js)?).await?;
+        let values = done(&store.get_all().map_err(js)?).await?;
+        let (keys, values) = (js_sys::Array::from(&keys), js_sys::Array::from(&values));
+        for i in 0..keys.length().min(values.length()) {
+            let Some(name) = keys.get(i).as_string() else { continue };
+            let Ok(bytes) = values.get(i).dyn_into::<js_sys::Uint8Array>() else { continue };
+            if bytes.length() as usize > wordcraft_fonts::MAX_FONT_FILE_BYTES {
+                log::warn!("stored font {name} is too large; skipped");
+                continue;
             }
-            Ok(())
+            if let Err(e) = wordcraft_fonts::FontDb::global().install_font(&name, &bytes.to_vec()) {
+                log::warn!("stored font {name} skipped: {e}");
+            }
         }
-        .await;
-        if let Err(e) = r {
-            log::warn!("no stored fonts: {e}");
-        }
-        ctx.request_repaint();
-    });
+        Ok(())
+    }
+    .await;
+    if let Err(e) = &r {
+        log::warn!("no stored fonts: {e}");
+    }
+    ctx.request_repaint();
+    r
 }
