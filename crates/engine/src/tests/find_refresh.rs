@@ -373,3 +373,29 @@ fn edit_snapshot_restore_preserves_scoped_find_state() {
     assert!(s.find.results_revision.is_some());
     assert_eq!(offsets(&mut s), [(0, 1)]);
 }
+
+#[test]
+fn edit_snapshot_restore_preserves_retained_undo_metadata_after_joined_edit() {
+    let mut s = crate::Session::new(Document::from_text("cat cat"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    run(&mut s, "edit.advancedFind", json!({"text": "cat", "in": "selection"}));
+    assert_eq!(offsets(&mut s), [(0, 3)]);
+
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 4)}));
+    run(&mut s, "text.insert", json!({"text": "cat "}));
+    assert_eq!(offsets(&mut s), [(0, 3)]);
+
+    let snap = s.edit_snapshot();
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 4)}));
+    s.join_next_undo();
+    run(&mut s, "text.delete", json!({}));
+    assert!(s.find.results_selection.is_none());
+
+    s.restore(snap);
+    assert_eq!(s.find.results_selection, Some((Pos::body(0, 0), Pos::body(0, 3))));
+    assert_eq!(offsets(&mut s), [(0, 3)]);
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.find.results_selection, Some((Pos::body(0, 0), Pos::body(0, 3))));
+    assert_eq!(offsets(&mut s), [(0, 3)]);
+}

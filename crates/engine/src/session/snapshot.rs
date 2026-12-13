@@ -196,6 +196,7 @@ impl Session {
             edit_after: _,
         } = self;
         let head = if history.len() + SNAPSHOT_HEAD > MAX_UNDO { history.iter().take(SNAPSHOT_HEAD).cloned().collect() } else { Vec::new() };
+        let tail = history.last().cloned();
         EditSnapshot {
             doc: doc.clone(),
             sel: sel.clone(),
@@ -204,6 +205,7 @@ impl Session {
             history_len: history.len(),
             evicted: *undo_evicted,
             head,
+            tail,
             redo: redo.clone(),
             typing_open: *typing_open,
             join_next: *join_next,
@@ -228,6 +230,7 @@ impl Session {
             history_len,
             evicted,
             head,
+            tail,
             redo,
             typing_open,
             join_next,
@@ -252,6 +255,11 @@ impl Session {
         self.also_selected.clear();
         self.member = None;
         self.history.truncate(history_len);
+        if self.history.len() == history_len
+            && let (Some(last), Some(tail)) = (self.history.last_mut(), tail)
+        {
+            *last = tail;
+        }
         self.redo = redo;
         self.typing_open = typing_open;
         self.join_next = join_next;
