@@ -8062,7 +8062,7 @@ mod tests {
         }
         depth_decls.insert("e8".to_string(), "&#38;e9;X".to_string());
         depth_decls.insert("e8_ok".to_string(), "&#38;e9;".to_string());
-        depth_decls.insert("e9".to_string(), "2006".to_string());
+        depth_decls.insert("e9".to_string(), "2007".to_string());
         assert!(
             !binding_could_be_uri(format!("{mc_head}&e1;").as_bytes(), NS_MC.as_bytes(), &depth_decls),
             "R7-1 depth-8 generated ref still resumes at inner X -> Foreign"
