@@ -157,6 +157,25 @@ fn own_picture_fill_keeps_image() {
     assert_eq!((float.wrap, float.x, float.y), (Wrap::InFrontOfText, 72.0, 100.0));
     assert_eq!(doc.media[media].as_slice(), BLUE_PNG);
 }
+#[test]
+fn snipped_text_box_keeps_its_corner_and_story_through_save() {
+    let xml = INLINE_XML.replacen(
+        r#"<a:prstGeom prst="rect"><a:avLst/>"#,
+        r#"<a:prstGeom prst="snip1Rect"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst>"#,
+        1,
+    );
+    let doc = wordcraft_docx::read(&package(&xml)).unwrap();
+    let reopened = wordcraft_docx::read(&wordcraft_docx::write(&doc).unwrap()).unwrap();
+    for doc in [&doc, &reopened] {
+        let objects = &doc.body[0].as_para().unwrap().objects;
+        let [InlineObject::Shape { kind: ShapeKind::Snip1Rect, extra, story: Some(story), .. }] = objects.as_slice() else {
+            panic!("lost the preset or its text box");
+        };
+        assert_eq!(extra.corner, Some(25000));
+        assert!(doc.parts[story].blocks[0].as_para().unwrap().text.contains("Parent"));
+    }
+}
+
 /// A shape drawn with DrawingML's `frame` preset opens as a frame with its own border width
 /// (`adj1`), and saving writes it back as one.
 #[test]

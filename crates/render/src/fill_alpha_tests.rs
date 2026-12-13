@@ -54,6 +54,33 @@ fn path_fill_keeps_stroke_alpha() {
 }
 
 #[test]
+fn snipped_outline_and_shadow_fade_together() {
+    let shape = Draw::Shape {
+        rect: Rect::new(4.0, 4.0, 24.0, 24.0),
+        kind: ShapeKind::Snip1Rect,
+        corner: Some(25000),
+        fill: None,
+        stroke: Some(Paint::Linear {
+            p0: (4.0, 4.0),
+            p1: (4.0, 28.0),
+            stops: vec![(0.0, RED, 1.0), (0.25, RED, 1.0), (0.9, RED, 0.0), (1.0, RED, 0.0)],
+        }),
+        stroke_width: 1.0,
+        dash: vec![],
+        cap: Default::default(),
+        effects: ShapeEffects { shadow: Some(Shadow { angle: 90.0, distance: 2.0, blur: 0.0, ..Default::default() }), ..Default::default() },
+    };
+    let rendered = image(shape);
+    let at = |x: u32, y: u32| rendered.pixel(x * 4, y * 4);
+    let paper = at(0, 0);
+    assert_eq!(at(28, 4), paper, "the cut corner stays clear");
+    assert!(at(25, 7)[0] > at(28, 19)[0], "the diagonal is fully painted and the side fades");
+    assert_ne!(at(16, 6), paper, "the solid top casts a shadow");
+    assert_eq!(at(16, 28), paper, "the bottom outline disappears");
+    assert_eq!(at(16, 30), paper, "the transparent bottom casts no shadow");
+}
+
+#[test]
 fn soft_edge_has_target_alpha() {
     for kind in [ShapeKind::Rectangle, ShapeKind::Ellipse] {
         for (radius, count) in [(3.0, 3.0), (6.0, 4.0)] {
@@ -95,7 +122,7 @@ fn soft_edge_keeps_effects() {
         let mut item = soft_shape(ShapeKind::Rectangle, alpha, 6.0, ShapeEffects::default());
         if let Draw::Shape { fill, stroke, stroke_width, .. } = &mut item {
             *fill = None;
-            *stroke = Some(GREEN);
+            *stroke = Some(Paint::solid(GREEN));
             *stroke_width = 2.0;
         }
         image(item)

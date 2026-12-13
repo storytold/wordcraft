@@ -295,6 +295,16 @@ impl InlineObject {
     pub fn is_canvas(&self) -> bool {
         self.canvas_style().is_some()
     }
+    /// DrawingML preset text rectangle, before applying the story's internal margins.
+    pub fn shape_text_rect(&self, rect: wordcraft_geom::Rect) -> wordcraft_geom::Rect {
+        if let Self::Shape { kind: ShapeKind::Snip1Rect, extra, .. } = self {
+            let inset = crate::connector::corner_radius(extra.corner, rect.w, rect.h) / 2.0;
+            wordcraft_geom::Rect::new(rect.x, rect.y + inset, rect.w - inset, rect.h - inset)
+        } else {
+            rect
+        }
+    }
+
     /// The text box story this object shows, if it is a text box.
     pub fn text_box(&self) -> Option<u32> {
         match self {

@@ -211,8 +211,7 @@ pub struct ShapeExtra {
     /// The outline ends; older saved documents and absent DrawingML caps are flat.
     #[serde(skip_serializing_if = "LineCap::is_flat")]
     pub cap: LineCap,
-    /// The outline's gradient (`a:ln/a:gradFill`), kept for saving; the outline is drawn in its
-    /// main colour (the shape's `stroke`).
+    /// The outline's gradient (`a:ln/a:gradFill`). The shape's `stroke` is its fallback colour.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outline_fill: Option<crate::fill::Fill>,
     /// An ODF custom shape's geometry as read (its `draw:enhanced-geometry`, equations and

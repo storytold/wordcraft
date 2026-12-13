@@ -92,22 +92,24 @@ pub(crate) fn shape_effects(
     (kind, corner): (ShapeKind, Option<u32>),
     rect: &Rect,
     fx: &wordcraft_doc::effects::ShapeEffects,
-    (filled, stroked, sw): (bool, bool, f32),
+    (filled, stroke, sw): (bool, Option<&Paint>, f32),
 ) {
     let sw = if sw.is_finite() { sw.clamp(0.25, 200.0) } else { 0.75 };
     let silhouette = |s: &mut Surface, c: Rgb, a: f32, g: f32, dx: f32, dy: f32| {
         if filled {
-            let grow = g + if stroked { sw / 2.0 } else { 0.0 };
+            let grow = g + if stroke.is_some() { sw / 2.0 } else { 0.0 };
             if let Some(p) = shape_path(kind, &grown(rect, grow, dx, dy), corner) {
                 s.set_stroke(None);
                 s.set_fill(Some(fill(c, a)));
                 s.draw_path(&p);
             }
-        } else if sw + 2.0 * g > 0.05
+        } else if let Some(stroke) = stroke
+            && sw + 2.0 * g > 0.05
             && let Some(p) = shape_path(kind, &grown(rect, 0.0, dx, dy), corner)
         {
             s.set_fill(None);
-            s.set_stroke(Some(Stroke { paint: rgb::Color::new(c.0, c.1, c.2).into(), width: sw + 2.0 * g, opacity: norm(a), ..Default::default() }));
+            let shadow = paint_fill(&stroke.silhouette(c, a, dx, dy));
+            s.set_stroke(Some(Stroke { paint: shadow.paint, width: sw + 2.0 * g, opacity: shadow.opacity, ..Default::default() }));
             s.draw_path(&p);
         }
     };
@@ -179,6 +181,10 @@ pub(crate) fn shape_path(kind: ShapeKind, r: &Rect, corner: Option<u32>) -> Opti
             pb.line_to(x1, cy);
             pb.move_to(cx, y0);
             pb.line_to(cx, y1);
+        }
+        ShapeKind::Snip1Rect => {
+            let cut = wordcraft_doc::connector::corner_radius(corner, r.w, r.h);
+            poly(&mut pb, &[(x0, y0), (x1 - cut, y0), (x1, y0 + cut), (x1, y1), (x0, y1)])
         }
         ShapeKind::Triangle => poly(&mut pb, &[(cx, y0), (x1, y1), (x0, y1)]),
         ShapeKind::RightTriangle => poly(&mut pb, &[(x0, y0), (x1, y1), (x0, y1)]),
