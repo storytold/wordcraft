@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Run per-class single-file benchmarks for wordcraft-validate (#8122).
+
+Measures three classes in isolated subprocesses so peak RSS (ru_maxrss) is
+uncontaminated across classes:
+  1. fixtures    - committed crates/validate/corpus/calibration/*.docx
+  2. midsize     - stress corpus generated via gen_stress.py --all
+  3. large-media - generated ~150 MB media-heavy .docx via gen_large_media.py
+
+Each class reports per-class medians: wall time (ms), throughput (MB/s),
+and peak RSS (MiB), plus per-file breakdown.
+"""
+import argparse
+import glob
+import json
+import os
+import platform
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+
+
+def repo_root() -> str:
+    return os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+
+
+def run_bench_with_rss(bench_bin: str, files: list, warmup: int, iters: int, mode: str) -> dict:
+    cmd = [
+        bench_bin,
+        "--warmup",
+        str(warmup),
+        "--iters",
+        str(iters),
+        "--mode",
+        mode,
+        "--json",
+        *files,
+    ]
+    is_macos = platform.system() == "Darwin"
+    if is_macos:
+        wrapped = ["/usr/bin/time", "-l", *cmd]
+    else:
+        wrapped = ["/usr/bin/time", "-v", *cmd]
+
+    proc = subprocess.run(wrapped, capture_output=True, text=True, check=True)
+    peak_rss_bytes = None
+    if is_macos:
+        m = re.search(r"^\s*(\d+)\s+maximum resident set size", proc.stderr, re.MULTILINE)
+        if m:
+            peak_rss_bytes = int(m.group(1))
+    else:
+        m = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", proc.stderr)
+        if m:
+            peak_rss_bytes = int(m.group(1)) * 1024
+
+    data = json.loads(proc.stdout)
+    entries = data["files"]
+    wall_ms_vals = [e["median_ns"] / 1e6 for e in entries]
+    tp_vals = [e["throughput_mb_s"] for e in entries]
+    total_bytes = sum(e["bytes"] for e in entries)
+    total_wall_ms = sum(wall_ms_vals)
+
+    return {
+        "count": len(entries),
+        "total_bytes": total_bytes,
+        "median_wall_ms": statistics.median(wall_ms_vals),
+        "median_throughput_mb_s": statistics.median(tp_vals),
+        "aggregate_throughput_mb_s": (total_bytes / (total_wall_ms / 1e3) / 1e6) if total_wall_ms > 0 else 0.0,
+        "peak_rss_bytes": peak_rss_bytes,
+        "peak_rss_mib": (peak_rss_bytes / (1024 * 1024)) if peak_rss_bytes is not None else None,
+        "files": entries,
+    }
+
+
+def format_markdown(results: dict, meta: dict) -> str:
+    lines = [
+        f"# wordcraft-validate Single-File Benchmark ({meta['label']})",
+        "",
+        f"- Commit: `{meta['commit']}`",
+        f"- Mode: `{meta['mode']}`",
+        f"- Host: `{meta['host']}`",
+        "",
+        "## Per-Class Medians",
+        "",
+        "| Class | Files | Total Size | Median Wall (ms) | Median Throughput (MB/s) | Aggregate (MB/s) | Peak RSS (MiB) |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for cls in ("fixtures", "midsize", "large-media"):
+        r = results[cls]
+        rss_s = f"{r['peak_rss_mib']:.2f}" if r["peak_rss_mib"] is not None else "n/a"
+        lines.append(
+            f"| `{cls}` | {r['count']} | {r['total_bytes'] / 1e6:.2f} MB | "
+            f"{r['median_wall_ms']:.3f} | {r['median_throughput_mb_s']:.2f} | "
+            f"{r['aggregate_throughput_mb_s']:.2f} | {rss_s} |"
+        )
+    lines.append("")
+    for cls in ("fixtures", "midsize", "large-media"):
+        r = results[cls]
+        lines.append(f"## Class: `{cls}` (Peak RSS: {r['peak_rss_mib']:.2f} MiB)")
+        lines.append("")
+        lines.append("| File | Size (B) | Median Wall (ms) | Throughput (MB/s) | Verdict | Findings | Notes |")
+        lines.append("|---|---:|---:|---:|---|---:|---:|")
+        for f in r["files"]:
+            lines.append(
+                f"| `{f['name']}` | {f['bytes']:,} | {f['median_ns'] / 1e6:.3f} | "
+                f"{f['throughput_mb_s']:.2f} | `{f['verdict']}` | {f['findings']} | {f['notes']} |"
+            )
+        lines.append("")
+    return "\n".join(lines)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--bin", help="path to compiled perf_bench binary (defaults to target/release/examples/perf_bench)")
+    ap.add_argument("--workdir", help="directory to store generated midsize and large-media inputs (default: temp dir)")
+    ap.add_argument("--keep-workdir", action="store_true", help="keep generated files when using a temp dir")
+    ap.add_argument("--mode", choices=("path", "bytes"), default="path")
+    ap.add_argument("--fixtures-iters", type=int, default=15)
+    ap.add_argument("--midsize-iters", type=int, default=7)
+    ap.add_argument("--large-iters", type=int, default=3)
+    ap.add_argument("--large-mb", type=float, default=150.0)
+    ap.add_argument("--label", default="run")
+    ap.add_argument("--out-md", help="write Markdown report to this path")
+    ap.add_argument("--out-json", help="write JSON report to this path")
+    args = ap.parse_args(argv)
+
+    root = repo_root()
+    bench_bin = args.bin or os.path.join(root, "target", "release", "examples", "perf_bench")
+    if not os.path.isfile(bench_bin):
+        sys.exit(f"perf_bench binary not found at {bench_bin}; build with: cargo build --release -p wordcraft-validate --example perf_bench")
+
+    tmp_ctx = None
+    if args.workdir:
+        workdir = args.workdir
+        os.makedirs(workdir, exist_ok=True)
+    else:
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="wc-validate-bench-")
+        workdir = tmp_ctx.name
+
+    try:
+        midsize_dir = os.path.join(workdir, "midsize")
+        large_path = os.path.join(workdir, "large-media-150mb.docx")
+
+        if not (os.path.isdir(midsize_dir) and len(glob.glob(os.path.join(midsize_dir, "*.docx"))) == 10):
+            subprocess.run(
+                [sys.executable, os.path.join(root, "crates/validate/corpus/gen_stress.py"), "--all", "--outdir", midsize_dir],
+                check=True,
+            )
+        if not os.path.isfile(large_path):
+            subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(root, "crates/validate/corpus/gen_large_media.py"),
+                    "--out",
+                    large_path,
+                    "--target-mb",
+                    str(args.large_mb),
+                ],
+                check=True,
+            )
+
+        fixtures_files = sorted(glob.glob(os.path.join(root, "crates/validate/corpus/calibration/*.docx")))
+        midsize_files = sorted(glob.glob(os.path.join(midsize_dir, "*.docx")))
+        large_files = [large_path]
+
+        results = {
+            "fixtures": run_bench_with_rss(bench_bin, fixtures_files, warmup=3, iters=args.fixtures_iters, mode=args.mode),
+            "midsize": run_bench_with_rss(bench_bin, midsize_files, warmup=1, iters=args.midsize_iters, mode=args.mode),
+            "large-media": run_bench_with_rss(bench_bin, large_files, warmup=1, iters=args.large_iters, mode=args.mode),
+        }
+
+        commit = subprocess.check_output(["git", "rev-parse", "--short=12", "HEAD"], cwd=root, text=True).strip()
+        meta = {
+            "label": args.label,
+            "commit": commit,
+            "mode": args.mode,
+            "host": f"{platform.system()} {platform.machine()}",
+        }
+        md = format_markdown(results, meta)
+        print(md)
+        if args.out_md:
+            os.makedirs(os.path.dirname(os.path.abspath(args.out_md)), exist_ok=True)
+            with open(args.out_md, "w", encoding="utf-8") as f:
+                f.write(md + "\n")
+        if args.out_json:
+            os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
+            with open(args.out_json, "w", encoding="utf-8") as f:
+                json.dump({"meta": meta, "results": results}, f, indent=2)
+    finally:
+        if tmp_ctx is not None and not args.keep_workdir:
+            tmp_ctx.cleanup()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
