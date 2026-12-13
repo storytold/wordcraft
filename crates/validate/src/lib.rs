@@ -9331,6 +9331,70 @@ mod budget_tests {
         let finding = doctype_finding(&capped_hidden);
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
     }
+
+    /// Issue #10756 (site 1): raw central-directory truncation must gate `package::load`'s
+    /// `discovery_complete` so a hidden duplicate `_rels/.rels` cannot invent `PKG-NO-MAIN`
+    /// or certify a retained `officeDocument` target as `Resolution::One`.
+    #[test]
+    fn issue_10756_site1_main_selection_directory_truncated() {
+        let valid_rels = package_rels();
+        let empty_rels = rels("");
+        for swap in [false, true] {
+            let (first, second) = if swap { (&empty_rels, &valid_rels) } else { (&valid_rels, &empty_rels) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", content_types()),
+                    ("_rels/.rels", first.clone()),
+                    ("word/document.xml", document()),
+                    ("word/_rels/document.xml.rels", doc_rels()),
+                    ("_rels/.xels", second.clone()),
+                ]),
+                b"_rels/.xels",
+                b"_rels/.rels",
+            );
+            let limits = Limits { entries: 4, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
+            assert!(matches!(pkg.main, Resolution::Unknown(_)), "swap={swap}: main={:?}", pkg.main);
+
+            let report = validate_bytes_limited(&zip, limits);
+            assert_eq!(report.verdict, Verdict::Incomplete, "swap={swap}: {report:?}");
+            assert!(!report.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "swap={swap}: {report:?}");
+            assert!(
+                report.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+                "swap={swap}: {:?}",
+                report.coverage_notes
+            );
+        }
+
+        // Complete-discovery controls: unrelated duplicate under default limits keeps original One / PKG-NO-MAIN.
+        for (root_rels, expect_main) in [(valid_rels, true), (empty_rels, false)] {
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", content_types()),
+                    ("_rels/.rels", root_rels),
+                    ("word/document.xml", document()),
+                    ("word/_rels/document.xml.rels", doc_rels()),
+                    ("word/pad.xml", b"<pad/>".to_vec()),
+                    ("word/xad.xml", b"<pad/>".to_vec()),
+                ]),
+                b"word/xad.xml",
+                b"word/pad.xml",
+            );
+            let mut acc = Acc::with_limits(Limits::default());
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(!pkg.directory_truncated);
+            let report = validate_bytes_limited(&zip, Limits::default());
+            if expect_main {
+                assert_eq!(pkg.main, Resolution::One("word/document.xml".to_string()));
+                assert!(!report.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "{report:?}");
+            } else {
+                assert_eq!(pkg.main, Resolution::Absent);
+                assert!(report.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "{report:?}");
+            }
+        }
+    }
     /// Finding 1: event and depth limits leave declaration lookups unknown, just like entry caps.
     #[test]
     fn fredapps_1_xml_budget_declaration_completeness() {
