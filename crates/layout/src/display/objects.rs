@@ -70,9 +70,10 @@ pub fn graphic_draws(doc: &Document, g: &Graphic, rect: Rect, alpha: f32) -> Vec
     for (i, it) in g.items.iter().enumerate() {
         match it {
             GraphicItem::Shape { rect: r, kind, fill, stroke, stroke_width } => {
-                if (fill.is_some() && *kind != ShapeKind::Line) || stroke.is_some() {
+                let dr = inside(r);
+                if dr.w > 0.0 && dr.h > 0.0 && ((fill.is_some() && *kind != ShapeKind::Line) || stroke.is_some()) {
                     out.push(Draw::Shape {
-                        rect: inside(r),
+                        rect: dr,
                         kind: *kind,
                         fill: fill.map(Paint::solid),
                         stroke: *stroke,

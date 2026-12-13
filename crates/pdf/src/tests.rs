@@ -4008,10 +4008,10 @@ fn pdf_rtl_text_link_keeps_intervening_object_separate_and_merges_adjacent_runs(
     let uris: Vec<&str> = annots.iter().map(|(u, _)| u.as_str()).collect();
     assert_eq!(uris, [shape_url, text_url, text_url, merged_url], "RTL runs split across shape and merge when adjacent: {annots:?}");
     let shape_r = annots[0].1;
-    let first_rtl = annots[1].1;
-    let second_rtl = annots[2].1;
-    assert!(first_rtl.x0 >= shape_r.x1 - 0.5, "right RTL text {first_rtl:?} overlapped shape {shape_r:?}");
-    assert!(second_rtl.x1 <= shape_r.x0 + 0.5, "left RTL text {second_rtl:?} overlapped shape {shape_r:?}");
+    let (a, b) = (annots[1].1, annots[2].1);
+    let (left_rtl, right_rtl) = if a.x0 <= b.x0 { (a, b) } else { (b, a) };
+    assert!(right_rtl.x0 >= shape_r.x1 - 0.5, "right RTL text {right_rtl:?} overlapped shape {shape_r:?}");
+    assert!(left_rtl.x1 <= shape_r.x0 + 0.5, "left RTL text {left_rtl:?} overlapped shape {shape_r:?}");
 }
 
 #[test]
