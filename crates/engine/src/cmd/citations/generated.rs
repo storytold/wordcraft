@@ -501,7 +501,7 @@ fn rebuild_figures(s: &mut Session, list_block: usize, leader: TabLeader, kind: 
     let passes = if show_page { 2 } else { 1 };
     for pass in 0..passes {
         s.touch();
-        let l = s.layout();
+        let l = s.page_layout();
         if pass == 1 {
             for _ in 0..entries.len() {
                 s.doc.remove_block(StoryRef::Body, &Path::top(list_block + 1))?;
