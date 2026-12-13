@@ -190,7 +190,11 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             return Ok(r);
         }
         "formatted" => s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?,
-        "html" => adopt(s, import_html(&src).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?),
+        "html" => {
+            // Without an HTML flavour `src` is the text itself, which says nothing about its line feeds.
+            let text = p::str(v, "html").and(p::str(v, "text"));
+            adopt(s, import_html(&src, text).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?)
+        }
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
     insert(s, frag)?;
@@ -207,14 +211,17 @@ const BLOCKQUOTE_INDENT: f32 = 36.0;
 /// (#1270): it pastes as a Normal paragraph indented by the page's `blockquote` margins, else half
 /// an inch each side, rather than in the (centred, italic) Quote style. Opening an .html file keeps
 /// `<blockquote>` as Quote, so HTML round-trips.
-fn import_html(html: &str) -> Result<Document, String> {
+/// `text` is the plain text of the same copy: it tells the line breaks of the page from the line
+/// feeds of its source when the HTML came without the page's `white-space` (#6193).
+fn import_html(html: &str, text: Option<&str>) -> Result<Document, String> {
+    let fragment = wordcraft_formats::html::keep_text_breaks(html_fragment(html), text.unwrap_or_default());
     #[cfg(not(target_arch = "wasm32"))]
     let mut doc = {
         let images = RemoteImages::new(source_url(html));
-        wordcraft_formats::html::import_with(html_fragment(html), &|src| images.load(src))?
+        wordcraft_formats::html::import_with(&fragment, &|src| images.load(src))?
     };
     #[cfg(target_arch = "wasm32")]
-    let mut doc = wordcraft_formats::html::import(html_fragment(html))?;
+    let mut doc = wordcraft_formats::html::import(&fragment)?;
     let (left, right) = blockquote_margins(html);
     for b in &mut doc.body {
         each_para(Arc::make_mut(b), 0, &mut |p| {
@@ -339,7 +346,14 @@ fn resolve_remote_url(src: &str, base: Option<&str>) -> Option<String> {
     if src.starts_with('/') {
         return Some(format!("{authority}{src}"));
     }
-    let path = path_and_rest.split(['?', '#']).next().unwrap_or("/");
+    let path_and_query = path_and_rest.split('#').next().unwrap_or("/");
+    let path = path_and_query.split('?').next().unwrap_or("/");
+    if src.starts_with('#') {
+        return Some(format!("{authority}{path_and_query}{src}"));
+    }
+    if src.starts_with('?') {
+        return Some(format!("{authority}{path}{src}"));
+    }
     let dir = match path.rfind('/') {
         Some(i) => &path[..=i],
         None => "/",
@@ -352,6 +366,7 @@ fn resolve_remote_url(src: &str, base: Option<&str>) -> Option<String> {
 struct RemoteImages {
     agent: ureq::Agent,
     base: Option<String>,
+    started: std::time::Instant,
     left: std::cell::Cell<u64>,
     fetches: std::cell::Cell<usize>,
     cache: std::cell::RefCell<std::collections::HashMap<String, Option<Arc<Vec<u8>>>>>,
@@ -363,12 +378,14 @@ impl RemoteImages {
     const BUDGET: u64 = 128 << 20;
     const MAX_IMAGES: usize = 64;
     const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    const TOTAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
     fn new(base: Option<&str>) -> Self {
         let config = ureq::Agent::config_builder().timeout_global(Some(Self::TIMEOUT)).max_redirects(5).http_status_as_error(false).build();
         Self {
             agent: config.into(),
             base: base.map(str::to_string),
+            started: std::time::Instant::now(),
             left: std::cell::Cell::new(Self::BUDGET),
             fetches: std::cell::Cell::new(0),
             cache: Default::default(),
@@ -388,7 +405,7 @@ impl RemoteImages {
             self.charge(data.len())?;
             return Some(data);
         }
-        if self.fetches.get() >= Self::MAX_IMAGES {
+        if self.fetches.get() >= Self::MAX_IMAGES || self.started.elapsed() >= Self::TOTAL_DEADLINE {
             return None;
         }
         self.fetches.set(self.fetches.get() + 1);
@@ -406,7 +423,10 @@ impl RemoteImages {
         if !resp.status().is_success() {
             return None;
         }
-        let bytes = resp.body_mut().with_config().limit(limit).read_to_vec().ok()?;
+        let bytes = resp.body_mut().with_config().limit(limit.saturating_add(1)).read_to_vec().ok()?;
+        if bytes.len() as u64 > limit {
+            return None;
+        }
         self.charge(bytes.len())?;
         Some(bytes)
     }
@@ -429,7 +449,8 @@ pub fn rich_fragment(s: &mut Session, v: &Value) -> Option<Fragment> {
 
 fn rich_document(v: &Value) -> Option<Document> {
     let fits = |k: &str| p::str(v, k).filter(|t| !t.trim().is_empty() && t.len() <= MAX_PASTE_BYTES);
-    let doc = fits("html").and_then(|html| import_html(html).ok());
+    let text = p::str(v, "text").filter(|t| t.len() <= MAX_PASTE_BYTES);
+    let doc = fits("html").and_then(|html| import_html(html, text).ok());
     let doc = match doc.filter(has_content) {
         Some(d) => d,
         None => {
