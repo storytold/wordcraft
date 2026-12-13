@@ -2869,8 +2869,6 @@ fn pasting_dark_mode_html_without_background_clears_unreadable_text_color() {
             r#"<body style="background-color: rgb(33, 33, 33); color: rgb(255, 255, 255)"><p style="color: rgb(236, 236, 236)">Nested white</p></body>"#,
             "Nested white",
         ),
-        (r#"<span style="color: rgba(235, 235, 245, 0.6)">Muted label</span>"#, "Muted label"),
-        (r#"<span style="color: #B4B4B4">Secondary grey</span>"#, "Secondary grey"),
         (r#"<span style="background-color: rgba(255, 255, 255, 0.1); color: rgb(236, 236, 236)">Inline code</span>"#, "Inline code"),
     ] {
         let mut s = self::s();
@@ -2895,6 +2893,94 @@ fn pasting_dark_mode_html_without_background_clears_unreadable_text_color() {
     let p = s.doc.body.first().and_then(|b| b.as_para()).unwrap();
     assert_eq!(p.props_of_char(0).bold, Some(true));
     assert_eq!(p.props_of_char(9).italic, Some(true));
+}
+
+/// Muted Dark Mode greys are only cleared when the pasted content shows a dark source, such as a
+/// dark background elsewhere in the fragment; plain light-page greys such as `#999999` (2.85 on
+/// white) and Office's `#A6A6A6` (2.43) are intentional and kept (#8207 review).
+#[test]
+fn paste_grey_text_is_cleared_only_with_a_dark_source_in_the_fragment() {
+    use wordcraft_doc::{Rgb, TextColor};
+    let dark_div = r#"<div style="background-color:#1e1e1e;color:#ffffff"><p>dark</p></div>"#;
+    for grey in ["#999999", "#A6A6A6"] {
+        let mut s = self::s();
+        let html = format!(r#"<p><span style="color:{grey}">Grey</span></p>"#);
+        run(&mut s, "edit.paste", json!({"text": "Grey", "html": html}));
+        let c = s.doc.body[0].as_para().unwrap().props_of_char(0).color;
+        assert!(matches!(c, Some(TextColor::Rgb(_))), "light-page grey {grey} is kept: {c:?}");
+    }
+    // Same greys next to a dark background in the fragment: Dark Mode theme text, cleared.
+    for grey in ["#9CA3AF", "#B4B4B4", "#A9B1D6", "rgba(235, 235, 245, 0.6)"] {
+        let mut s = self::s();
+        let html = format!(r#"<p><span style="color:{grey}">Grey</span></p>{dark_div}"#);
+        run(&mut s, "edit.paste", json!({"text": "Grey\ndark", "html": html}));
+        let c = s.doc.body[0].as_para().unwrap().props_of_char(0).color;
+        assert_eq!(c, None, "dark-source grey {grey} is cleared on a white page");
+    }
+    // Whites below the 1.8 limit are cleared with or without a dark source.
+    for white in ["#FFFFFF", "#ECECEC", "#D4D4D4"] {
+        let mut s = self::s();
+        let html = format!(r#"<p><span style="color:{white}">Pale</span></p>"#);
+        run(&mut s, "edit.paste", json!({"text": "Pale", "html": html}));
+        assert_eq!(s.doc.body[0].as_para().unwrap().props_of_char(0).color, None, "{white}");
+    }
+    // Light-page grey inside a pasted table's cell on a white page is kept too.
+    let mut s = self::s();
+    run(&mut s, "edit.paste", json!({"text": "Cell", "html": r#"<table><tr><td><span style="color:#999999">Cell</span></td></tr></table>"#}));
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    let c = t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).color;
+    assert_eq!(c, Some(TextColor::Rgb(Rgb(0x99, 0x99, 0x99))));
+}
+
+/// White text on its own coloured fill keeps its colour (the fill came with the text), whether
+/// the fill is a table cell, a run shading or the pasted paragraph's own shading; black on a dark
+/// source fill is still fixed (#8207 review).
+#[test]
+fn paste_keeps_white_text_on_its_own_coloured_fill() {
+    use wordcraft_doc::{Rgb, TextColor};
+    let white = Some(TextColor::Rgb(Rgb::WHITE));
+    for fill in ["#4CAF50", "#ED7D31", "#70AD47", "#5B9BD5"] {
+        let hex = u32::from_str_radix(&fill[1..], 16).unwrap();
+        // Table header cell, pasted into the body.
+        let mut s = self::s();
+        let html = format!(r#"<table><tr><td style="background-color:{fill};color:#ffffff">Head</td></tr></table>"#);
+        run(&mut s, "edit.paste", json!({"text": "Head", "html": html}));
+        let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+        assert_eq!(t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).color, white, "cell {fill}");
+
+        // Same table pasted over the cell of an existing table (paste_cells path).
+        let mut s = self::s();
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+        let html = format!(r#"<table><tr><td style="background-color:{fill};color:#ffffff">Head</td></tr></table>"#);
+        run(&mut s, "edit.paste", json!({"text": "Head", "html": html}));
+        let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+        assert_eq!(t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).color, white, "cell overwrite {fill}");
+
+        // Run shading.
+        let mut s = self::s();
+        let html = format!(r#"<p><span style="background-color:{fill};color:#ffffff">Chip</span></p>"#);
+        run(&mut s, "edit.paste", json!({"text": "Chip", "html": html}));
+        assert_eq!(s.doc.body[0].as_para().unwrap().props_of_char(0).color, white, "run shading {fill}");
+
+        // The pasted paragraph's own shading (two blocks so the paragraph keeps its properties).
+        let mut s = self::s();
+        let html = format!(r#"<p style="background-color:{fill};color:#ffffff">one</p><p style="background-color:{fill};color:#ffffff">two</p>"#);
+        run(&mut s, "edit.paste", json!({"text": "one\ntwo", "html": html}));
+        for (i, b) in s.doc.body.iter().take(2).enumerate() {
+            let p = b.as_para().unwrap();
+            assert_eq!(p.props.shading, Some(Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)), "paragraph {i} keeps its shading");
+            assert_eq!(p.props_of_char(0).color, white, "paragraph shading {fill}");
+        }
+    }
+    // The 1.8 limit still applies to source fills: black on a near-black cell is fixed.
+    let mut s = self::s();
+    run(
+        &mut s,
+        "edit.paste",
+        json!({"text": "Hidden", "html": r#"<table><tr><td style="background-color:#111111;color:#000000">Hidden</td></tr></table>"#}),
+    );
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).color, white, "black on black fixed");
 }
 
 /// Intentional colours with adequate contrast and dark-mode text inside a preserved dark

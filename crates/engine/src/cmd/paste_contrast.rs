@@ -8,6 +8,19 @@
 //! unreadable colours to automatic (`None`, or `TextColor::Auto` when an inherited style forces
 //! an unreadable colour), while preserving intentional colours and light text over preserved dark
 //! backgrounds.
+//!
+//! Two rules decide what is unreadable, depending on where the background came from and what the
+//! pasted content shows:
+//!
+//! - A background that came from the source together with the text (run highlight or shading,
+//!   the pasted paragraph's own shading, cell fills of pasted tables, text box and shape fills in
+//!   the fragment) was chosen by the author for that text, so only [`MIN_ANY_CONTRAST`] applies.
+//!   That still fixes black on black but keeps white on a coloured fill such as `#4CAF50`.
+//! - A background supplied by the destination (page, enclosing cell, destination paragraph or
+//!   table style) gets the stricter [`MIN_NEUTRAL_CONTRAST`] for near-neutral colours only when
+//!   the pasted content shows it came from a dark source (see [`fragment_has_dark_background`]).
+//!   Without that evidence, ordinary grey text from a light page (`#999999`, `#A6A6A6`) is kept.
+//!   Dark-mode greys that arrive with no background in the clipboard may therefore stay pale.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -16,19 +29,22 @@ use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::fill::Fill;
 use wordcraft_doc::para::{InlineObject, ShapeKind, Wrap};
 use wordcraft_doc::props::{CharProps, ParaProps, Rgb, TextColor};
-use wordcraft_doc::{Block, Document, Paragraph, PartKind, Path, Pos, StoryRef, Table};
+use wordcraft_doc::{Block, Document, Paragraph, Part, PartKind, Path, Pos, StoryRef, Table};
 
 /// Maximum nesting depth followed when walking tables inside a pasted fragment.
 const MAX_DEPTH: usize = 64;
 
-/// Minimum WCAG 2 contrast ratio for any foreground colour regardless of hue.
-/// Catches white/off-white and very pale theme colours on white (e.g. `#FFFFFF` 1.00,
-/// `#ECECEC` 1.18, `#D4D4D4` 1.49, `#C9D1D9` 1.54, `#C0CAF5` 1.60) as well as black-on-black.
+/// Minimum WCAG 2 contrast ratio for any foreground colour regardless of hue, and the only limit
+/// used for backgrounds that came from the source with the text or when the fragment shows no
+/// dark source. Catches white/off-white and very pale theme colours on white (e.g. `#FFFFFF`
+/// 1.00, `#ECECEC` 1.18, `#D4D4D4` 1.49, `#C9D1D9` 1.54, `#C0CAF5` 1.60) as well as black-on-black.
 const MIN_ANY_CONTRAST: f64 = 1.8;
 
-/// Minimum WCAG 2 contrast ratio for near-neutral colours (whites, greys, low-chroma slate).
+/// Minimum WCAG 2 contrast ratio for near-neutral colours (whites, greys, low-chroma slate) on a
+/// destination-supplied background, applied only when the fragment contains a dark background.
 /// Catches muted Dark Mode text such as `#B4B4B4` (2.08), `#A9B1D6` (2.09), `#9CA3AF` (2.54)
 /// while preserving intentional saturated accents such as `#FFA500` (1.97) or `#58A6FF` (2.50).
+/// Light-page greys such as `#999999` (2.85) and `#A6A6A6` (2.43) are kept without that evidence.
 const MIN_NEUTRAL_CONTRAST: f64 = 3.0;
 
 /// Maximum RGB channel spread (`max - min`) treated as near-neutral theme text.
@@ -40,9 +56,54 @@ fn is_near_neutral(c: Rgb) -> bool {
     max - min <= NEUTRAL_CHROMA_MAX
 }
 
-fn is_unreadable(fg: Rgb, bg: Rgb) -> bool {
-    let ratio = super::accessibility::contrast_ratio(fg, bg);
-    ratio < MIN_ANY_CONTRAST || (is_near_neutral(fg) && ratio < MIN_NEUTRAL_CONTRAST)
+/// A background colour and whether it came from the pasted source together with the text.
+///
+/// Equality compares the colour only: the flag is bookkeeping for [`is_unreadable`], and the
+/// destination-document scans that share the text box code must not see flag-only differences.
+#[derive(Clone, Copy, Debug)]
+struct Bg {
+    rgb: Rgb,
+    source: bool,
+}
+
+impl PartialEq for Bg {
+    fn eq(&self, other: &Self) -> bool {
+        self.rgb == other.rgb
+    }
+}
+
+impl Bg {
+    fn dest(rgb: Rgb) -> Self {
+        Self { rgb, source: false }
+    }
+
+    fn src(rgb: Rgb) -> Self {
+        Self { rgb, source: true }
+    }
+}
+
+/// Per-paste settings shared by the normalization walkers.
+#[derive(Clone, Copy)]
+struct Ctx {
+    /// The story's automatic text colour, when it forces one (text boxes).
+    story_auto: Option<Rgb>,
+    /// The pasted content contains a dark background (see [`fragment_has_dark_background`]).
+    dark_source: bool,
+}
+
+/// A foreground is unreadable on `bg` below [`MIN_ANY_CONTRAST`], or, for near-neutral colours on
+/// a destination background when the paste shows a dark source, below [`MIN_NEUTRAL_CONTRAST`].
+fn is_unreadable(fg: Rgb, bg: Bg, dark_source: bool) -> bool {
+    let ratio = super::accessibility::contrast_ratio(fg, bg.rgb);
+    ratio < MIN_ANY_CONTRAST || (dark_source && !bg.source && is_near_neutral(fg) && ratio < MIN_NEUTRAL_CONTRAST)
+}
+
+/// Paragraph shading of `props` resolved with `table_para`. It counts as from the source when the
+/// pasted paragraph (its own properties or its style) sets it, or when `all_source` says the
+/// table style belongs to the pasted content too.
+fn para_shading(styles: &wordcraft_doc::styles::StyleSheet, props: &ParaProps, table_para: Option<&ParaProps>, all_source: bool) -> Option<Bg> {
+    let rgb = styles.resolve_para_in(props, table_para).shading?;
+    Some(Bg { rgb, source: all_source || styles.resolve_para_in(props, None).shading.is_some() })
 }
 
 fn contrasting_color(bg: Rgb) -> Rgb {
@@ -69,16 +130,16 @@ fn page_background(doc: &Document) -> Option<Rgb> {
     Some(doc.settings.page_color.unwrap_or(Rgb::WHITE))
 }
 
-/// Background behind `shape` (`Some(rgb)` for a solid/transparent fill over `backdrop`,
-/// `None` for a gradient fill or unknown backdrop).
+/// Background behind `shape` (`Some(bg)` for a solid/transparent fill over `backdrop`,
+/// `None` for a gradient fill or unknown backdrop). A shape's own fill counts as from the source.
 fn shape_background(
     fill: Option<&Fill>,
     kind: ShapeKind,
     has_soft_edge: bool,
     has_freeform: bool,
-    backdrop: Option<Rgb>,
+    backdrop: Option<Bg>,
     auto_color: Option<Rgb>,
-) -> Option<Rgb> {
+) -> Option<Bg> {
     if has_soft_edge || has_freeform || !matches!(kind, ShapeKind::TextBox | ShapeKind::Rectangle) {
         return None;
     }
@@ -94,10 +155,10 @@ fn shape_background(
             if transparency >= 100.0 {
                 if auto_color.is_some() { None } else { backdrop }
             } else if transparency <= 0.0 {
-                Some(color)
+                Some(Bg::src(color))
             } else {
                 let alpha = (1.0 - transparency / 100.0).clamp(0.0, 1.0);
-                backdrop.map(|bg| blend_over(color, bg, alpha))
+                backdrop.map(|bg| Bg::src(blend_over(color, bg.rgb, alpha)))
             }
         }
         Some(Fill::Gradient(_)) => None,
@@ -109,7 +170,7 @@ struct BoxTargets {
     /// - `None`: no visible anchor seen yet
     /// - `Some(Some(rgb))`: every visible anchor seen so far agrees on `rgb`
     /// - `Some(None)`: anchors disagreed or an anchor had an unknown/non-uniform background
-    entries: HashMap<u32, (Option<Rgb>, Option<Option<Rgb>>)>,
+    entries: HashMap<u32, (Option<Rgb>, Option<Option<Bg>>)>,
 }
 
 impl BoxTargets {
@@ -117,7 +178,7 @@ impl BoxTargets {
         Self { entries: ids.into_iter().map(|(id, auto)| (id, (auto, None))).collect() }
     }
 
-    fn record(&mut self, id: u32, bg_fn: impl FnOnce(Option<Rgb>) -> Option<Rgb>) {
+    fn record(&mut self, id: u32, bg_fn: impl FnOnce(Option<Rgb>) -> Option<Bg>) {
         let Some((auto_color, found)) = self.entries.get_mut(&id) else { return };
         let bg = bg_fn(*auto_color);
         match found {
@@ -162,17 +223,17 @@ fn blocks_have_target(blocks: &[Arc<Block>], skip_id: Option<u32>, targets: &Box
 
 #[derive(Clone, Copy)]
 struct Backdrop {
-    inline: Option<Rgb>,
-    float: Option<Rgb>,
+    inline: Option<Bg>,
+    float: Option<Bg>,
 }
 
 impl Backdrop {
-    fn same(bg: Option<Rgb>) -> Self {
+    fn same(bg: Option<Bg>) -> Self {
         Self { inline: bg, float: bg }
     }
 }
 
-fn object_backdrop(obj: &InlineObject, bg: Backdrop) -> Option<Rgb> {
+fn object_backdrop(obj: &InlineObject, bg: Backdrop) -> Option<Bg> {
     match obj.frame() {
         Some((_, _, float)) if float.wrap != Wrap::Inline => bg.float,
         _ => bg.inline,
@@ -224,7 +285,7 @@ fn find_text_boxes_in_block(
             if p.objects.is_empty() {
                 return;
             }
-            let para_bg = doc.styles.resolve_para_in(&p.props, table_para).shading.or(bg.inline);
+            let para_bg = para_shading(&doc.styles, &p.props, table_para, false).or(bg.inline);
             let para_backdrop = Backdrop { inline: para_bg, float: bg.float };
             for obj in &p.objects {
                 find_text_boxes_in_object(obj, para_backdrop, skip_id, targets);
@@ -238,7 +299,7 @@ fn find_text_boxes_in_block(
                         continue;
                     }
                     let look = look.get_or_insert_with(|| wordcraft_layout::CellLook::new(doc, t));
-                    let cell_bg = if cell.props.picture.is_some() { None } else { look.fill(ri, ci).or(bg.inline) };
+                    let cell_bg = if cell.props.picture.is_some() { None } else { look.fill(ri, ci).map(Bg::src).or(bg.inline) };
                     let t_para = look.para();
                     find_text_boxes_in_blocks(doc, &cell.blocks, Backdrop::same(cell_bg), t_para, skip_id, depth + 1, targets);
                 }
@@ -270,11 +331,11 @@ fn find_text_boxes_in_blocks(
 fn resolve_doc_text_box(
     doc: &Document,
     id: u32,
-    page: Option<Rgb>,
+    page: Option<Bg>,
     visiting: &mut HashSet<u32>,
-    cache: &mut HashMap<u32, Option<Rgb>>,
+    cache: &mut HashMap<u32, Option<Bg>>,
     budget: &mut usize,
-) -> (Option<Option<Rgb>>, bool) {
+) -> (Option<Option<Bg>>, bool) {
     if let Some(&cached) = cache.get(&id) {
         return (Some(cached), false);
     }
@@ -304,7 +365,7 @@ fn resolve_doc_text_box(
                 let parent_bg = parent_res.flatten();
                 Backdrop { inline: parent_bg, float: if parent_bg == page { page } else { None } }
             }
-            PartKind::Comment => Backdrop::same(Some(Rgb::WHITE)),
+            PartKind::Comment => Backdrop::same(Some(Bg::dest(Rgb::WHITE))),
             _ => Backdrop::same(page),
         };
         find_text_boxes_in_blocks(doc, &p.blocks, bg, None, Some(*pid), 0, &mut targets);
@@ -312,7 +373,7 @@ fn resolve_doc_text_box(
     visiting.remove(&id);
 
     let result = if chain.is_some() {
-        let mut agreed: Option<Rgb> = None;
+        let mut agreed: Option<Bg> = None;
         let mut ok = true;
         for &bid in &ids {
             let Some(bg) = targets.entries.get(&bid).and_then(|(_, f)| *f).flatten() else {
@@ -340,7 +401,12 @@ fn resolve_doc_text_box(
 }
 
 /// Effective background of `story` (`None` when the background is non-uniform or unknown).
-fn story_background(doc: &Document, story: StoryRef) -> Option<Rgb> {
+/// Always a destination background.
+fn story_background(doc: &Document, story: StoryRef) -> Option<Bg> {
+    story_background_rgb(doc, story).map(Bg::dest)
+}
+
+fn story_background_rgb(doc: &Document, story: StoryRef) -> Option<Rgb> {
     let page = page_background(doc);
     let StoryRef::Part(id) = story else { return page };
     let part = doc.parts.get(&id)?;
@@ -350,12 +416,12 @@ fn story_background(doc: &Document, story: StoryRef) -> Option<Rgb> {
     let mut visiting = HashSet::new();
     let mut cache = HashMap::new();
     let mut budget = 64;
-    resolve_doc_text_box(doc, id, page, &mut visiting, &mut cache, &mut budget).0.unwrap_or(page)
+    resolve_doc_text_box(doc, id, page.map(Bg::dest), &mut visiting, &mut cache, &mut budget).0.map(|found| found.map(|b| b.rgb)).unwrap_or(page)
 }
 
 /// Effective background enclosing `path` in `story` (cell/table shading walking outward, else story).
 /// Returns `None` if an enclosing cell carries a background picture or story background is unknown.
-fn enclosing_background(doc: &Document, story: StoryRef, path: &Path) -> Option<Rgb> {
+fn enclosing_background(doc: &Document, story: StoryRef, path: &Path) -> Option<Bg> {
     let mut cur = path.clone();
     while let Some((tp, ri, ci)) = cur.cell() {
         if let Some(t) = doc.table(story, &tp) {
@@ -365,7 +431,7 @@ fn enclosing_background(doc: &Document, story: StoryRef, path: &Path) -> Option<
                 return None;
             }
             if let Some(bg) = wordcraft_layout::cell_fill(doc, t, ri, ci) {
-                return Some(bg);
+                return Some(Bg::dest(bg));
             }
         }
         cur = tp;
@@ -391,38 +457,48 @@ fn normalize_para(
     p: &mut Paragraph,
     para_style: Option<&str>,
     table_chr: Option<&CharProps>,
-    para_bg: Option<Rgb>,
-    story_auto: Option<Rgb>,
+    para_bg: Option<Bg>,
+    ctx: Ctx,
 ) {
+    let Ctx { story_auto, dark_source } = ctx;
     let mut changed = false;
     for run in &mut p.runs {
         let rc = styles.resolve_char_in(para_style, table_chr, &run.props);
-        let Some(bg) = rc.highlight.or(rc.shading).or(para_bg) else {
+        // A highlight or shading of the run came with the text, unless only the destination
+        // table style supplies it.
+        let run_bg = rc.highlight.or(rc.shading).map(|rgb| {
+            let source = table_chr.is_none() || {
+                let own = styles.resolve_char_in(para_style, None, &run.props);
+                own.highlight.or(own.shading).is_some()
+            };
+            Bg { rgb, source }
+        });
+        let Some(bg) = run_bg.or(para_bg) else {
             continue;
         };
         if let TextColor::Rgb(fg) = rc.color
-            && is_unreadable(fg, bg)
+            && is_unreadable(fg, bg, dark_source)
         {
             let mut cleared = run.props.clone();
             cleared.color = None;
             let fallback = styles.resolve_char_in(para_style, table_chr, &cleared).color;
             let auto_drawn = story_auto.unwrap_or_else(|| wordcraft_layout::display::text_color(&TextColor::Auto, rc.shading.or(rc.highlight)));
-            let auto_color = if is_unreadable(auto_drawn, bg) { TextColor::Rgb(contrasting_color(bg)) } else { TextColor::Auto };
+            let auto_color = if is_unreadable(auto_drawn, bg, dark_source) { TextColor::Rgb(contrasting_color(bg.rgb)) } else { TextColor::Auto };
             run.props.color = match fallback {
-                TextColor::Rgb(fb) if is_unreadable(fb, bg) => Some(auto_color),
-                TextColor::Auto if is_unreadable(auto_drawn, bg) => Some(auto_color),
+                TextColor::Rgb(fb) if is_unreadable(fb, bg, dark_source) => Some(auto_color),
+                TextColor::Auto if is_unreadable(auto_drawn, bg, dark_source) => Some(auto_color),
                 _ => None,
             };
             changed = true;
         }
         if let Some(uc) = rc.underline_color
-            && is_unreadable(uc, bg)
+            && is_unreadable(uc, bg, dark_source)
         {
             let mut cleared = run.props.clone();
             cleared.underline_color = None;
             let fb = styles.resolve_char_in(para_style, table_chr, &cleared).underline_color;
             run.props.underline_color = match fb {
-                Some(fb) if is_unreadable(fb, bg) => Some(contrasting_color(bg)),
+                Some(fb) if is_unreadable(fb, bg, dark_source) => Some(contrasting_color(bg.rgb)),
                 _ => None,
             };
             changed = true;
@@ -430,10 +506,10 @@ fn normalize_para(
     }
     if let Some(bg) = para_bg
         && let Some(TextColor::Rgb(fg)) = p.mark.color
-        && is_unreadable(fg, bg)
+        && is_unreadable(fg, bg, dark_source)
     {
         let auto_drawn = story_auto.unwrap_or(Rgb::BLACK);
-        p.mark.color = if is_unreadable(auto_drawn, bg) { Some(TextColor::Rgb(contrasting_color(bg))) } else { None };
+        p.mark.color = if is_unreadable(auto_drawn, bg, dark_source) { Some(TextColor::Rgb(contrasting_color(bg.rgb))) } else { None };
         changed = true;
     }
     if changed {
@@ -441,36 +517,27 @@ fn normalize_para(
     }
 }
 
-fn normalize_blocks(
-    doc: &Document,
-    blocks: &mut [Block],
-    enclosing_bg: Option<Rgb>,
-    table_para: Option<&ParaProps>,
-    table_chr: Option<&CharProps>,
-    story_auto: Option<Rgb>,
-    depth: usize,
-) {
-    if depth > MAX_DEPTH {
-        return;
-    }
+/// Normalize blocks of a fragment text box part; `enclosing_bg` is the part's background.
+fn normalize_blocks(doc: &Document, blocks: &mut [Block], enclosing_bg: Option<Bg>, ctx: Ctx) {
     for b in blocks {
         match b {
             Block::Para(p) => {
-                let p_shading = doc.styles.resolve_para_in(&p.props, table_para).shading;
-                let para_bg = p_shading.or(enclosing_bg);
+                let para_bg = para_shading(&doc.styles, &p.props, None, false).or(enclosing_bg);
                 let style = p.props.style.clone();
-                normalize_para(&doc.styles, p, style.as_deref(), table_chr, para_bg, story_auto);
+                normalize_para(&doc.styles, p, style.as_deref(), None, para_bg, ctx);
             }
-            Block::Table(t) => normalize_table(doc, t, enclosing_bg, story_auto, depth),
+            Block::Table(t) => normalize_table(doc, t, enclosing_bg, ctx, 0),
         }
     }
 }
 
-fn normalize_table(doc: &Document, t: &mut Table, enclosing_bg: Option<Rgb>, story_auto: Option<Rgb>, depth: usize) {
+/// Normalize a table that is part of the pasted fragment: its own cell fills and table style
+/// come with the text, so they count as source backgrounds; `enclosing_bg` is what it lands on.
+fn normalize_table(doc: &Document, t: &mut Table, enclosing_bg: Option<Bg>, ctx: Ctx, depth: usize) {
     if depth > MAX_DEPTH {
         return;
     }
-    let (t_para, cell_info): (Option<ParaProps>, Vec<Vec<(Option<Rgb>, Option<CharProps>)>>) = {
+    let (t_para, cell_info): (Option<ParaProps>, Vec<Vec<(Option<Bg>, Option<CharProps>)>>) = {
         let look = wordcraft_layout::CellLook::new(doc, t);
         let t_para = look.para().cloned();
         let info = t
@@ -482,7 +549,7 @@ fn normalize_table(doc: &Document, t: &mut Table, enclosing_bg: Option<Rgb>, sto
                     .iter()
                     .enumerate()
                     .map(|(ci, cell)| {
-                        let bg = if cell.props.picture.is_some() { None } else { look.fill(ri, ci).or(enclosing_bg) };
+                        let bg = if cell.props.picture.is_some() { None } else { look.fill(ri, ci).map(Bg::src).or(enclosing_bg) };
                         (bg, look.chr(ri, ci))
                     })
                     .collect()
@@ -496,23 +563,83 @@ fn normalize_table(doc: &Document, t: &mut Table, enclosing_bg: Option<Rgb>, sto
             for cb in &mut cell.blocks {
                 match Arc::make_mut(cb) {
                     Block::Para(p) => {
-                        let p_shading = doc.styles.resolve_para_in(&p.props, t_para.as_ref()).shading;
-                        let para_bg = p_shading.or(*cell_bg);
+                        let para_bg = para_shading(&doc.styles, &p.props, t_para.as_ref(), true).or(*cell_bg);
                         let style = p.props.style.clone();
-                        normalize_para(&doc.styles, p, style.as_deref(), cell_chr.as_ref(), para_bg, story_auto);
+                        normalize_para(&doc.styles, p, style.as_deref(), cell_chr.as_ref(), para_bg, ctx);
                     }
-                    Block::Table(nested) => normalize_table(doc, nested, *cell_bg, story_auto, depth + 1),
+                    Block::Table(nested) => normalize_table(doc, nested, *cell_bg, ctx, depth + 1),
                 }
             }
         }
     }
 }
 
+/// Whether `bg` is dark: white contrasts with it at least as well as black does.
+fn is_dark(bg: Rgb) -> bool {
+    contrasting_color(bg) == Rgb::WHITE
+}
+
+fn fill_is_dark(fill: Option<&Fill>) -> bool {
+    matches!(fill.and_then(Fill::sanitized), Some(Fill::Solid { color, transparency }) if transparency < 50.0 && is_dark(color))
+}
+
+fn object_has_dark_fill(obj: &InlineObject) -> bool {
+    let mut root = Some(obj);
+    let mut pending = Vec::new();
+    while let Some(o) = root.take().or_else(|| pending.pop()) {
+        match o {
+            InlineObject::Group { children, canvas, .. } => {
+                if canvas.as_ref().is_some_and(|c| fill_is_dark(c.fill.as_ref())) {
+                    return true;
+                }
+                pending.extend(children.iter().map(|c| &c.obj));
+            }
+            InlineObject::Shape { fill, .. } if fill_is_dark(fill.as_ref()) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn block_has_dark_background(styles: &wordcraft_doc::styles::StyleSheet, block: &Block, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    match block {
+        Block::Para(p) => {
+            styles.resolve_para(&p.props).shading.is_some_and(is_dark)
+                || p.runs.iter().any(|r| {
+                    let rc = styles.resolve_char_in(p.props.style.as_deref(), None, &r.props);
+                    rc.highlight.or(rc.shading).is_some_and(is_dark)
+                })
+                || p.objects.iter().any(object_has_dark_fill)
+        }
+        Block::Table(t) => t.rows.iter().any(|row| {
+            row.cells.iter().any(|c| c.props.shading.is_some_and(is_dark) || c.blocks.iter().any(|b| block_has_dark_background(styles, b, depth + 1)))
+        }),
+    }
+}
+
+/// Whether the pasted `blocks` (and `parts`, the text box stories they show) carry a dark
+/// background: any paragraph shading, run highlight or shading, table cell fill, or text box or
+/// shape solid fill that is dark, meaning white contrasts with it at least as well as black.
+/// Such a background shows the content came from a dark source, so near-neutral text is held to
+/// [`MIN_NEUTRAL_CONTRAST`] on a destination background. A [`Fragment`] carries no page
+/// background, so there is nothing else to check.
+fn fragment_has_dark_background<'a>(
+    styles: &wordcraft_doc::styles::StyleSheet,
+    blocks: impl IntoIterator<Item = &'a Block>,
+    parts: impl IntoIterator<Item = &'a Part>,
+) -> bool {
+    let part_blocks = parts.into_iter().flat_map(|p| p.blocks.iter().map(|b| &**b));
+    blocks.into_iter().chain(part_blocks).any(|b| block_has_dark_background(styles, b, 0))
+}
+
 struct FragPartScan<'a> {
     doc: &'a Document,
     frag: &'a Fragment,
-    first_para_bg: Option<Rgb>,
-    dest_enclosing_bg: Option<Rgb>,
+    first_para_bg: Option<Bg>,
+    dest_enclosing_bg: Option<Bg>,
     table_para: Option<&'a ParaProps>,
     use_first_para_override: bool,
 }
@@ -536,8 +663,8 @@ fn resolve_frag_part_bg(
     ctx: &FragPartScan<'_>,
     id: u32,
     visiting: &mut HashSet<u32>,
-    cache: &mut HashMap<u32, Option<Rgb>>,
-) -> (Option<Option<Rgb>>, bool) {
+    cache: &mut HashMap<u32, Option<Bg>>,
+) -> (Option<Option<Bg>>, bool) {
     if let Some(&cached) = cache.get(&id) {
         return (Some(cached), false);
     }
@@ -576,7 +703,9 @@ pub(super) fn normalize_fragment(doc: &Document, at: &Pos, frag: &mut Fragment) 
     let table_para = table_style_para(doc, at);
     let table_chr = table_style_chr(doc, at);
     let dest_para = doc.para_at(at);
-    let dest_para_shading = dest_para.and_then(|p| doc.styles.resolve_para_in(&p.props, table_para.as_ref()).shading);
+    let dest_para_shading = dest_para.and_then(|p| para_shading(&doc.styles, &p.props, table_para.as_ref(), false).map(|b| Bg::dest(b.rgb)));
+    let dark_source = fragment_has_dark_background(&doc.styles, frag.blocks.iter(), frag.parts.values());
+    let ctx = Ctx { story_auto, dark_source };
     let is_dest_empty = dest_para.is_some_and(Paragraph::is_empty);
     let dest_style = dest_para.and_then(|p| p.props.style.clone());
     let frag_len = frag.blocks.len();
@@ -589,19 +718,18 @@ pub(super) fn normalize_fragment(doc: &Document, at: &Pos, frag: &mut Fragment) 
             // adopts source shading into an empty, unshaded destination. Multi-block paste adopts
             // the first paragraph's properties (`paste::insert_as_is`), matching the fallback arm.
             Block::Para(p) if idx == 0 && use_first_para_override => {
-                let src_shading = doc.styles.resolve_para(&p.props).shading;
+                let src_shading = doc.styles.resolve_para(&p.props).shading.map(Bg::src);
                 let effective_shading = if is_dest_empty && dest_para_shading.is_none() { src_shading } else { dest_para_shading };
                 let para_bg = effective_shading.or(dest_enclosing_bg);
                 first_para_bg = para_bg;
-                normalize_para(&doc.styles, p, dest_style.as_deref(), table_chr.as_ref(), para_bg, story_auto);
+                normalize_para(&doc.styles, p, dest_style.as_deref(), table_chr.as_ref(), para_bg, ctx);
             }
             Block::Para(p) => {
-                let p_shading = doc.styles.resolve_para_in(&p.props, table_para.as_ref()).shading;
-                let para_bg = p_shading.or(dest_enclosing_bg);
+                let para_bg = para_shading(&doc.styles, &p.props, table_para.as_ref(), false).or(dest_enclosing_bg);
                 let style = p.props.style.clone();
-                normalize_para(&doc.styles, p, style.as_deref(), table_chr.as_ref(), para_bg, story_auto);
+                normalize_para(&doc.styles, p, style.as_deref(), table_chr.as_ref(), para_bg, ctx);
             }
-            Block::Table(t) => normalize_table(doc, t, dest_enclosing_bg, story_auto, 0),
+            Block::Table(t) => normalize_table(doc, t, dest_enclosing_bg, ctx, 0),
         }
     }
 
@@ -629,7 +757,7 @@ pub(super) fn normalize_fragment(doc: &Document, at: &Pos, frag: &mut Fragment) 
             let Some(part) = frag.parts.get(&id) else { continue };
             let auto_color = part.body.auto_color;
             let mut unwrapped: Vec<Block> = part.blocks.iter().map(|b| (**b).clone()).collect();
-            normalize_blocks(doc, &mut unwrapped, part_bg, None, None, auto_color, 0);
+            normalize_blocks(doc, &mut unwrapped, part_bg, Ctx { story_auto: auto_color, dark_source });
             let blocks: Vec<Arc<Block>> = unwrapped.into_iter().map(Arc::new).collect();
             if let Some(part) = frag.parts.get_mut(&id) {
                 part.blocks = blocks;
@@ -639,11 +767,12 @@ pub(super) fn normalize_fragment(doc: &Document, at: &Pos, frag: &mut Fragment) 
 }
 
 /// Normalize cells (`rows x cols`) after [`super::paste_cells`] replaces pasted table cell
-/// properties with the destination table's formatting.
+/// properties with the formatting of the copied cells: a cell shading now on a pasted cell came
+/// from the source, while a fill from the destination table style or enclosing cell did not.
 pub(super) fn normalize_table_cells(doc: &mut Document, story: StoryRef, tp: &Path, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>) {
     let enclosing_bg = enclosing_background(doc, story, tp);
     let story_auto = story_auto_color(doc, story);
-    let (t_para, cell_info): (Option<ParaProps>, Vec<Vec<(Option<Rgb>, Option<CharProps>)>>) = {
+    let (t_para, cell_info): (Option<ParaProps>, Vec<Vec<(Option<Bg>, Option<CharProps>)>>) = {
         let Some(t) = doc.table(story, tp) else { return };
         let look = wordcraft_layout::CellLook::new(doc, t);
         let t_para = look.para().cloned();
@@ -656,7 +785,13 @@ pub(super) fn normalize_table_cells(doc: &mut Document, story: StoryRef, tp: &Pa
                     .get(ri)
                     .and_then(|r| r.cells.get(ci))
                     .map(|cell| {
-                        let bg = if cell.props.picture.is_some() { None } else { look.fill(ri, ci).or(enclosing_bg) };
+                        let bg = if cell.props.picture.is_some() {
+                            None
+                        } else if let Some(rgb) = cell.props.shading {
+                            Some(Bg::src(rgb))
+                        } else {
+                            look.fill(ri, ci).map(Bg::dest).or(enclosing_bg)
+                        };
                         (bg, look.chr(ri, ci))
                     })
                     .unwrap_or((None, None));
@@ -667,6 +802,18 @@ pub(super) fn normalize_table_cells(doc: &mut Document, story: StoryRef, tp: &Pa
         (t_para, info)
     };
     let styles = doc.styles.clone();
+    let dark_source = doc.table(story, tp).is_some_and(|t| {
+        rows.clone().any(|ri| {
+            t.rows.get(ri).is_some_and(|row| {
+                cols.clone().any(|ci| {
+                    row.cells
+                        .get(ci)
+                        .is_some_and(|c| c.props.shading.is_some_and(is_dark) || c.blocks.iter().any(|b| block_has_dark_background(&styles, b, 0)))
+                })
+            })
+        })
+    });
+    let ctx = Ctx { story_auto, dark_source };
     let Ok(t) = doc.table_mut(story, tp) else { return };
     for (r_idx, ri) in rows.enumerate() {
         let Some(row) = t.rows.get_mut(ri) else { break };
@@ -674,7 +821,7 @@ pub(super) fn normalize_table_cells(doc: &mut Document, story: StoryRef, tp: &Pa
             let Some(cell) = row.cells.get_mut(ci) else { break };
             let (cell_bg, cell_chr) = &cell_info[r_idx][c_idx];
             for cb in &mut cell.blocks {
-                normalize_cell_block(&styles, cb, t_para.as_ref(), cell_chr.as_ref(), *cell_bg, story_auto, 0);
+                normalize_cell_block(&styles, cb, t_para.as_ref(), cell_chr.as_ref(), *cell_bg, ctx, 0);
             }
         }
     }
@@ -685,8 +832,8 @@ fn normalize_cell_block(
     block: &mut Arc<Block>,
     t_para: Option<&ParaProps>,
     cell_chr: Option<&CharProps>,
-    cell_bg: Option<Rgb>,
-    story_auto: Option<Rgb>,
+    cell_bg: Option<Bg>,
+    ctx: Ctx,
     depth: usize,
 ) {
     if depth > MAX_DEPTH {
@@ -694,17 +841,16 @@ fn normalize_cell_block(
     }
     match Arc::make_mut(block) {
         Block::Para(p) => {
-            let p_shading = styles.resolve_para_in(&p.props, t_para).shading;
-            let para_bg = p_shading.or(cell_bg);
+            let para_bg = para_shading(styles, &p.props, t_para, false).or(cell_bg);
             let pstyle = p.props.style.clone();
-            normalize_para(styles, p, pstyle.as_deref(), cell_chr, para_bg, story_auto);
+            normalize_para(styles, p, pstyle.as_deref(), cell_chr, para_bg, ctx);
         }
         Block::Table(t) => {
             for row in &mut t.rows {
                 for cell in &mut row.cells {
-                    let nested_bg = if cell.props.picture.is_some() { None } else { cell.props.shading.or(cell_bg) };
+                    let nested_bg = if cell.props.picture.is_some() { None } else { cell.props.shading.map(Bg::src).or(cell_bg) };
                     for cb in &mut cell.blocks {
-                        normalize_cell_block(styles, cb, None, None, nested_bg, story_auto, depth + 1);
+                        normalize_cell_block(styles, cb, None, None, nested_bg, ctx, depth + 1);
                     }
                 }
             }
