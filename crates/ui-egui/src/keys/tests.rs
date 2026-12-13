@@ -437,6 +437,47 @@ fn paste_formatting_on_f4_alongside_mod_shift_v_leaves_later_paste_alone() {
     assert_eq!(body(h.state()), "source !", "a standalone paste right after F4 is not swallowed");
 }
 
+/// #8547: another Mod+Shift chord (Mod+Shift+F) bound alongside Mod+Shift+V does not fall back to
+/// plain-text paste when nothing is copied, while Mod+Shift+V itself still does.
+#[test]
+fn mod_shift_f_alongside_mod_shift_v_with_nothing_copied_does_not_paste_text() {
+    let mut h = alt_frame_app();
+    h.state_mut()
+        .session
+        .keymap_mut()
+        .insert(craft::keymap::CommandRef::new("edit.pasteFormat").key(), vec!["Mod+Shift+V".to_string(), "Mod+Shift+F".to_string()]);
+    offer(&h, vec![ClipItem::Text("zzz".into())]);
+    let chord = Modifiers { shift: true, ..mod_held() };
+    mods_frame(&mut h, chord, vec![key_event(Key::F, true, chord)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::F, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "", "Mod+Shift+F does not fall back to pasting text");
+
+    mods_frame(&mut h, chord, vec![key_event(Key::V, true, chord)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "zzz", "Mod+Shift+V still falls back to pasting text");
+}
+
+/// #8547: another Mod+Shift chord (Mod+Shift+F) bound alongside Mod+Shift+V pastes formatting
+/// without arming browser paste suppression.
+#[test]
+fn mod_shift_f_alongside_mod_shift_v_with_copied_format_leaves_later_paste_alone() {
+    let mut app = copied_bold_app();
+    app.session
+        .keymap_mut()
+        .insert(craft::keymap::CommandRef::new("edit.pasteFormat").key(), vec!["Mod+Shift+V".to_string(), "Mod+Shift+F".to_string()]);
+    let mut h = app_harness(app);
+    h.state_mut().canvas.paste_event_follows_chord = true;
+    let chord = Modifiers { shift: true, ..mod_held() };
+    mods_frame(&mut h, chord, vec![key_event(Key::F, true, chord)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::F, false, Modifiers::NONE)]);
+    assert!(is_bold(&mut h), "Mod+Shift+F pasted formatting");
+    assert!(!h.state().canvas.ignore_next_paste, "Mod+Shift+F does not arm browser paste suppression even while Mod+Shift+V is bound");
+    offer(&h, vec![ClipItem::Text("!".into())]);
+    batch_frame(&mut h, vec![egui::Event::Paste("!".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(body(h.state()), "source !", "a standalone paste right after Mod+Shift+F is not swallowed");
+}
+
 /// A delayed browser paste followed immediately by typing in the same frame after Mod+Shift+V
 /// still suppresses the paired paste before typing runs.
 #[test]
@@ -1520,4 +1561,80 @@ fn typing_with_smart_art_selected_types_into_an_item() {
     run(&mut h, "edit.undo", json!({}));
     let g = wordcraft_engine::cmd::smart_art::selected_smart_art(&h.state().session).expect("still there");
     assert_eq!(g.items[0].text, "Ada", "one undo step for the typing");
+}
+
+/// #9875: Shift+Enter breaks the line inside the paragraph; Enter alone starts a new one. In a
+/// table cell too.
+#[test]
+fn shift_enter_breaks_the_line_and_enter_starts_a_paragraph() {
+    for in_table in [false, true] {
+        let mut h = app_harness(new_app());
+        if in_table {
+            run(&mut h, "insert.table", json!({"rows": 1, "cols": 1}));
+        }
+        let story = h.state().session.sel.focus.story;
+        let paragraphs = |h: &H| h.state().session.doc.para_paths(story).len();
+        let start = paragraphs(&h);
+        batch_frame(&mut h, vec![egui::Event::Text("one".into())]);
+        batch_frame(&mut h, vec![key_event(Key::Enter, true, Modifiers::SHIFT), key_event(Key::Enter, false, Modifiers::SHIFT)]);
+        batch_frame(&mut h, vec![egui::Event::Text("two".into())]);
+        assert_eq!(paragraphs(&h), start, "table {in_table}: Shift+Enter stays in the paragraph");
+        let at = h.state().session.sel.focus.clone();
+        let text = h.state().session.doc.para(at.story, &at.path).unwrap().plain_text();
+        assert!(text.starts_with("one") && text.ends_with("two") && text.len() > "onetwo".len(), "a break between the two: {text:?}");
+        batch_frame(&mut h, vec![key_event(Key::Enter, true, Modifiers::NONE), key_event(Key::Enter, false, Modifiers::NONE)]);
+        assert_eq!(paragraphs(&h), start + 1, "table {in_table}: Enter starts a paragraph");
+    }
+}
+
+/// #10307: Ctrl+Space clears direct character formatting on Windows instead of being swallowed by
+/// the canvas's momentary Zoom In (`Cmd+Space`).
+#[test]
+fn ctrl_space_clears_formatting_on_windows() {
+    let mut h = app_harness(new_app());
+    craft::ui::testing::windows::set_os(&h.ctx, craft::host::target::Os::Windows);
+    crate::test_harness::frames(&mut h, 2);
+    batch_frame(&mut h, vec![egui::Event::Text("hello".into())]);
+    run(&mut h, "select.all", json!({}));
+    run(&mut h, "format.bold", json!({}));
+    assert!(is_bold(&mut h), "bold before Ctrl+Space");
+    let mods = Modifiers::CTRL | Modifiers::COMMAND;
+    batch_frame(&mut h, vec![key_event(Key::Space, true, mods), key_event(Key::Space, false, mods)]);
+    crate::test_harness::frames(&mut h, 2);
+    assert!(!is_bold(&mut h), "bold cleared after Ctrl+Space");
+}
+
+/// #6940: the native paste event's text reaches `fill`, so a clipboard that no longer matches it
+/// (restored by an external tool) contributes no stale rich formats.
+#[test]
+fn the_paste_event_text_guards_against_a_stale_clipboard() {
+    let mut h = app_harness(copied_bold_app());
+    run(&mut h, "select.text", json!({"text": "target"}));
+    offer(&h, vec![ClipItem::Html("<p><b>stale</b></p>".into()), ClipItem::Text("stale".into())]);
+    batch_frame(&mut h, vec![egui::Event::Paste("dictated".into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(body(h.state()), "source dictated");
+    let state = run(&mut h, "format.state", json!({}));
+    assert_ne!(state.get("bold").and_then(serde_json::Value::as_bool), Some(true), "{state}");
+}
+
+/// A browser image copy (URL as text, an `<img>` fragment and a bitmap) pasted with Ctrl+V: the paste
+/// event carries the clipboard's own text, which only detects a stale clipboard, so the picture still
+/// wins over the URL.
+#[test]
+fn ctrl_v_with_text_beside_an_image_pastes_the_picture() {
+    let url = "https://example.test/picture.png";
+    let mut h = alt_frame_app();
+    offer(
+        &h,
+        vec![
+            ClipItem::Image(std::sync::Arc::new(egui::ColorImage::from_rgba_unmultiplied([4, 4], &[200u8; 4 * 4 * 4]))),
+            ClipItem::Html(format!(r#"<img src="{url}">"#).into()),
+            ClipItem::Text(url.into()),
+        ],
+    );
+    batch_frame(&mut h, vec![egui::Event::Paste(url.into())]);
+    crate::test_harness::frame(&mut h);
+    assert_eq!(pictures(h.state_mut()), 1, "the bitmap is pasted");
+    assert!(!body(h.state()).contains(url), "the URL is not inserted as text");
 }

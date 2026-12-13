@@ -29,6 +29,7 @@ pub const CHAPTER_SEPARATORS: [&str; 5] = ["-", ".", ":", "\u{2014}", "\u{2013}"
 pub(super) fn caption(s: &mut Session, v: &Value) -> CmdResult {
     let (story, at) = caption_site(s, v);
     let text = p::str(v, "text").unwrap_or("");
+    crate::cmd::para::ensure_builtin_style(s, "Caption");
     s.doc.insert_block(story, &at, Block::Para(caption_paragraph(v, text)?))?;
     update_seq(s)?;
     let off = s.doc.para(story, &at).map_or(0, |p| p.len());
@@ -372,7 +373,7 @@ pub(crate) fn page_text(number: u32, fmt: NumFormat) -> String {
 /// "1" when no page holds it.
 pub(crate) fn page_label(s: &mut Session, pos: &Pos) -> String {
     let formats = page_formats(s);
-    let l = s.layout();
+    let l = s.page_layout();
     page_at(&l, &formats, pos).map_or_else(|| "1".into(), |(_, n, fmt)| page_text(n, fmt))
 }
 
@@ -400,7 +401,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     let marks = s.doc.bookmarks();
     for (name, pos) in marks {
         let pos = bookmark_page_pos(&s.doc, &name, pos);
-        let l = s.layout();
+        let l = s.page_layout();
         let page_info = page_at(&l, &formats, &pos).map_or((1, NumFormat::Decimal), |(_, n, fmt)| (n, fmt));
         pages.entry(name).or_insert(page_info);
     }

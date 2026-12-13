@@ -344,6 +344,65 @@ fn inline_box_that_resizes_to_fit_takes_its_texts_height() {
 /// the next page, as in Word).
 const FILLER: usize = 20;
 
+/// #5060: a warped text box inside a group (WordArt in a Word 2007 locked canvas) is drawn bent
+/// and stretched over its frame, as one on its own is, by the PDF export too (it draws the page
+/// one item at a time); without the warp its text is plain.
+#[test]
+fn a_warped_text_box_in_a_group_is_drawn_bent() {
+    use kurbo::Shape as _;
+    use wordcraft_doc::para::{Anchor, Float, GroupChild, ShapeKind, Wrap};
+    let drawn = |warp: Option<wordcraft_doc::wordart::TextWarp>| {
+        let mut d = Document::from_text("Under the group.");
+        let id = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("Wide", Default::default()))]);
+        let member = InlineObject::Shape {
+            kind: ShapeKind::TextBox,
+            w: 200.0,
+            h: 60.0,
+            fill: None,
+            stroke: None,
+            stroke_width: 0.0,
+            float: Float::default(),
+            story: Some(id),
+            effects: Default::default(),
+            freeform: None,
+            extra: wordcraft_doc::connector::ShapeExtra { warp, ..Default::default() },
+        };
+        let float = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 20.0, y: 20.0, ..Default::default() };
+        let group = InlineObject::Group {
+            w: 240.0,
+            h: 100.0,
+            float,
+            ch_w: 240.0,
+            ch_h: 100.0,
+            children: vec![GroupChild { x: 20.0, y: 20.0, obj: member }],
+            canvas: None,
+        };
+        d.insert_object(&Pos::body(0, 0), group, &Default::default()).unwrap();
+        let l = lay(&d);
+        let page = &l.pages[0];
+        let arts = |draws: Vec<crate::display::Draw>| {
+            draws
+                .into_iter()
+                .filter_map(|i| match i {
+                    crate::display::Draw::Art { path, .. } => Some(path.bounding_box()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // The page as drawn on screen, and one item at a time as the PDF export draws it.
+        let shown = crate::display::ItemDisplay::new(&d, page);
+        let opts = Default::default();
+        let per_item = page.header.iter().chain(&page.footer).chain(&page.items).flat_map(|it| shown.draws(it, &opts)).collect();
+        (arts(crate::display::page_display(&d, page, &opts)), arts(per_item))
+    };
+    let (bent, per_item) = drawn(wordcraft_doc::wordart::TextWarp::new("textChevron"));
+    let [art] = bent.as_slice() else { panic!("one bent text: {bent:?}") };
+    // Stretched over the 200 pt frame inside its 7.2 pt margins.
+    assert!((art.width() - 185.6).abs() < 2.0, "{art:?}");
+    assert_eq!(per_item, bent, "the PDF export draws it bent too");
+    assert_eq!(drawn(None), (Vec::new(), Vec::new()), "plain text without a warp");
+}
+
 /// A floating box that resizes to fit its text takes its text's height too, both where it is
 /// drawn and the room the text beside it wraps around (an OpenDocument frame without a height).
 #[test]
@@ -534,6 +593,52 @@ fn a_linked_box_on_an_even_page_splits_the_text_at_its_size_there() {
     assert_eq!(drawn_w, own_w, "drawn 90 pt wide on page 2");
     assert!(drawn > 0);
     assert_eq!(drawn, own, "the first box takes the text that fits it on page 2");
+}
+
+/// #9786: a linked box in a header sized as a share of the margin takes its part of the chain's
+/// text at the size it is drawn in the header, as a box that size by its own width does.
+#[test]
+fn a_linked_box_in_a_header_sized_by_a_share_splits_the_text_at_its_drawn_size() {
+    use wordcraft_doc::para::{Float, RelSize, SizeFrom};
+    crate::test_fonts();
+    let text = "Words that run on well past the first little box. ".repeat(12);
+    let chain = |rel: bool| {
+        let mut d = Document::from_text("one\ntwo");
+        let w = if rel { 72.0 } else { d.last_section.text_width() };
+        let rel_w = rel.then_some(RelSize { from: SizeFrom::Margin, pct: 100_000 });
+        let a = text_box_with(&mut d, 0, &text, w, 60.0, TextBody::default(), Float { rel_w, ..super::page_float(72.0, 72.0) });
+        let b = text_box_with(&mut d, 1, "", 144.0, 400.0, TextBody::default(), super::page_float(72.0, 300.0));
+        d.parts.get_mut(&a).unwrap().body.next = Some(b);
+        // Both boxes' paragraphs become the header's.
+        let blocks = std::mem::replace(&mut d.body, Document::from_text("body").body);
+        let hid = d.add_part(PartKind::Header, blocks);
+        d.last_section.headers.default = Some(hid);
+        let l = lay(&d);
+        let header = &l.pages[0].header;
+        let w = header
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Object { rect, text_box: Some(s), .. } if *s == a => Some(*rect),
+                _ => None,
+            })
+            .min_by(|p, q| (p.y, p.x).partial_cmp(&(q.y, q.x)).unwrap())
+            .unwrap()
+            .w;
+        // The lines both boxes show: fewer when the first box takes more of the text.
+        let shown: usize = header
+            .iter()
+            .filter_map(|it| match it {
+                Placed::Lines { story: StoryRef::Part(s), l0, l1, .. } if *s == a => Some(l1 - l0),
+                _ => None,
+            })
+            .sum();
+        (w, shown)
+    };
+    let (drawn_w, drawn) = chain(true);
+    let (own_w, own) = chain(false);
+    assert!((drawn_w - own_w).abs() < 0.01, "{drawn_w} {own_w}");
+    assert!(drawn > 0);
+    assert_eq!(drawn, own, "the first box takes the text that fits the width it is drawn at in the header");
 }
 
 /// #6770 review: a text box that fits its text keeps the height of its text whatever share of a
