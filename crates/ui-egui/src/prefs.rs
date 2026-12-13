@@ -490,9 +490,7 @@ pub fn import_legacy_window(bytes: &[u8], store: &mut craft::window::restore::St
 #[cfg(test)]
 mod tests;
 
-/// The user's home directories, current one first: both spellings of the home folder, so a
-/// `~/…` recent entry minted under the other one (#8954) can still be found. The first
-/// candidate is the home directory every single-home reader used.
+/// The current home and, on Windows, the legacy HOME used for older `~/…` recent entries.
 fn home_candidates() -> Vec<std::path::PathBuf> {
     home_candidates_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
 }
@@ -500,16 +498,18 @@ fn home_candidates() -> Vec<std::path::PathBuf> {
 /// `home` and `userprofile` as home candidates, in the order the engine's `home_from` reads
 /// them (#8865): `USERPROFILE` first on Windows (there `HOME` is often a mapped network
 /// drive or Git for Windows' home, not the profile folder), `HOME` first elsewhere.
-/// Empty values are skipped and duplicates dropped, preserving the order.
+/// Empty values and equivalent paths are skipped. Outside Windows, the first nonempty
+/// home is the only candidate, since the previous lookup used that same home.
 fn home_candidates_from(home: Option<std::ffi::OsString>, userprofile: Option<std::ffi::OsString>) -> Vec<std::path::PathBuf> {
     let (first, second) = if cfg!(windows) { (userprofile, home) } else { (home, userprofile) };
-    let mut candidates = Vec::new();
-    for value in [first, second] {
-        if let Some(value) = value.filter(|h| !h.is_empty()) {
-            let path = std::path::PathBuf::from(value);
-            if !candidates.contains(&path) {
-                candidates.push(path);
-            }
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for value in [first, second].into_iter().flatten().filter(|value| !value.is_empty()) {
+        let path = std::path::PathBuf::from(value);
+        if !candidates.iter().any(|home| same_path(home, &path)) {
+            candidates.push(path);
+        }
+        if !cfg!(windows) {
+            break;
         }
     }
     candidates
@@ -783,6 +783,31 @@ pub(crate) fn remove_recent_entry(recents: &mut Vec<String>, supplied: &str) -> 
     remove_recent_entry_with(recents, supplied, &home_candidates())
 }
 
+/// The last recent list and its persistent spelling. The preferences store asks for a
+/// snapshot on every frame, but checking whether a path can be contracted may involve a
+/// filesystem probe, including a mapped home drive. Recompute only when the list changes.
+#[derive(Default)]
+pub(crate) struct SavedRecentPaths {
+    input: Vec<String>,
+    output: Vec<String>,
+}
+
+impl SavedRecentPaths {
+    pub(crate) fn for_save(&mut self, paths: &[String]) -> Vec<String> {
+        self.for_save_with(paths, home_candidates)
+    }
+
+    fn for_save_with(&mut self, paths: &[String], homes: impl FnOnce() -> Vec<std::path::PathBuf>) -> Vec<String> {
+        if self.input != paths {
+            let homes = homes();
+            self.output = paths.iter().map(|path| contract_recent_path_with(path, &homes)).collect();
+            self.input = paths.to_vec();
+        }
+        self.output.clone()
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn contract_recent_path(path: &str) -> String {
     contract_recent_path_with(path, &home_candidates())
 }

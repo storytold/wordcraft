@@ -282,13 +282,12 @@ fn home_candidates_put_the_platform_home_first_and_drop_dupes_and_empties() {
 
     let os = |s: &str| Some(OsString::from(s));
     let both = super::home_candidates_from(os("/home/u"), os("/profile/u"));
-    let expected = if cfg!(windows) {
-        vec![PathBuf::from("/profile/u"), PathBuf::from("/home/u")]
-    } else {
-        vec![PathBuf::from("/home/u"), PathBuf::from("/profile/u")]
-    };
+    let expected = if cfg!(windows) { vec![PathBuf::from("/profile/u"), PathBuf::from("/home/u")] } else { vec![PathBuf::from("/home/u")] };
     assert_eq!(both, expected);
     assert_eq!(super::home_candidates_from(os("/same"), os("/same")), [PathBuf::from("/same")]);
+    if cfg!(windows) {
+        assert_eq!(super::home_candidates_from(os(r"c:\Users\Alice"), os(r"C:\users\alice")), [PathBuf::from(r"C:\users\alice")]);
+    }
     assert_eq!(super::home_candidates_from(None, os("/only")), [PathBuf::from("/only")]);
     assert_eq!(super::home_candidates_from(os("/only"), None), [PathBuf::from("/only")]);
     assert_eq!(super::home_candidates_from(Some(OsString::new()), None), Vec::<PathBuf>::new());
@@ -311,6 +310,22 @@ fn home_candidates_put_the_platform_home_first_and_drop_dupes_and_empties() {
         super::candidate_outcome(Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))),
         super::CandidateOutcome::NotFileOrMissing
     ));
+}
+
+/// Repeated preference snapshots must not resolve home paths again. A list edit must
+/// still get its own saved spelling.
+#[test]
+fn unchanged_recent_preferences_reuse_the_saved_paths() {
+    let home = std::path::PathBuf::from("/home/example");
+    let paths = vec![home.join("first.docx").to_string_lossy().into_owned()];
+    let mut saved = super::SavedRecentPaths::default();
+    assert_eq!(saved.for_save_with(&paths, || vec![home.clone()]), ["~/first.docx"]);
+    for _ in 0..2 {
+        assert_eq!(saved.for_save_with(&paths, || panic!("unchanged recent snapshot probed homes")), ["~/first.docx"]);
+    }
+    let paths = vec![home.join("second.docx").to_string_lossy().into_owned()];
+    assert_eq!(saved.for_save_with(&paths, || vec![home]), ["~/second.docx"]);
+    assert!(saved.for_save_with(&[], Vec::new).is_empty());
 }
 
 /// #8954: a `~/...` entry minted under the legacy home (the HOME-first resolution from
