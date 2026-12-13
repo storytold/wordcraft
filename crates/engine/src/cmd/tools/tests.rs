@@ -236,6 +236,35 @@ fn reject_all_keeps_an_empty_inserted_paragraph_between_tables() {
 }
 
 #[test]
+fn reject_all_removes_an_inserted_heading_immediately_before_a_table() {
+    // #10131 review finding 4902316883: structural heading paste inserts a paragraph right
+    // before an existing table. Once its text is rejected, both paragraph-removal helpers refuse
+    // because the next block is a table, so Reject All cleared the mark and left an empty heading.
+    use wordcraft_doc::{Block, Paragraph, para_block};
+    let mut doc = Document::from_text("");
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Alice", ""));
+    let table = || {
+        let mut t = wordcraft_doc::table::Table::new(1, 1, 100.0);
+        t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("cell", Default::default()))];
+        std::sync::Arc::new(Block::Table(t))
+    };
+    let mut heading = Paragraph::default();
+    heading.props.style = Some("Heading2".into());
+    heading.mark.ins = Some(0);
+    doc.body = vec![
+        para_block(Paragraph::with_text("target", Default::default())),
+        para_block(heading),
+        table(),
+        para_block(Paragraph::with_text("next", Default::default())),
+    ];
+    let mut s = Session::new(doc);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let kinds: Vec<bool> = s.doc.body.iter().map(|b| matches!(**b, Block::Table(_))).collect();
+    assert_eq!(kinds, [false, true, false], "the inserted heading before the table must be removed");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "target\ncell\nnext");
+}
+
+#[test]
 fn compare_pins_rejecting_an_inserted_section_keeps_the_next_paragraphs_style() {
     // Pins the fixed behaviour for rejecting an inserted paragraph that carries a section
     // break. This was a known limitation recorded on `mark_block` (compare.rs): `resolve`'s

@@ -484,8 +484,11 @@ pub(super) fn drop_cap_off(s: &Session) -> Option<&'static str> {
     // before the handler runs. For a column, check only that dispatched paragraph — checking a
     // later capped segment could enable a removal that clears only the first and misses the cap.
     // An ordinary range selection is edited in full, so keep checking every selected paragraph.
+    // Use `column_segments()` rather than `column.is_some()`: `select.range` can change `s.sel`
+    // without clearing a stale `s.column`, and `column_segments()` rejects that stale block, so
+    // an ordinary range is correctly treated as a range (#10131 review finding 4902316890).
     let positions = crate::cmd::selected_positions(s);
-    let mut targets: Box<dyn Iterator<Item = _>> = if s.column.is_some() {
+    let mut targets: Box<dyn Iterator<Item = _>> = if s.column_segments().is_some() {
         Box::new(positions.into_iter().take(1))
     } else {
         Box::new(positions.into_iter())
@@ -707,7 +710,8 @@ mod date_time_locale_tests {
     #[test]
     fn drop_cap_removal_checks_only_the_dispatched_first_segment() {
         let mut s = Session::new(wordcraft_doc::Document::new());
-        // First segment starts with a space (so Drop Cap setup is refused), second has the cap.
+        // The first segment starts with a space (giving a reason to disable removal) and only
+        // the second has a cap. Checking all segments would wrongly override that reason.
         s.run("document.setText", &json!({"text": " leading\nHas cap"})).unwrap();
         let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
         p.props.drop_cap = Some(3);
@@ -717,15 +721,48 @@ mod date_time_locale_tests {
             (wordcraft_doc::Pos::body(0, 0), wordcraft_doc::Pos::body(0, 8)),
             (wordcraft_doc::Pos::body(1, 0), wordcraft_doc::Pos::body(1, 7)),
         ];
+        // #10131 review finding 4902316896: keep `s.sel` in sync with the column corners, or
+        // `column_segments()` rejects the block as stale and the fixture silently tests only
+        // paragraph 0 (the assertion would pass even without the first-segment guard).
+        s.sel = Selection { anchor: segs[0].0.clone(), focus: segs[1].1.clone() };
         s.column = Some(crate::doc_state::ColumnBlock {
-            sel: Selection { anchor: segs[0].0.clone(), focus: segs[1].1.clone() },
+            sel: s.sel.clone(),
             anchor_x: 0.0,
             focus_x: 100.0,
             segments: segs,
             cells: None,
         });
+        assert_eq!(s.column_segments().map(|s| s.len()), Some(2), "the fixture must be a live two-segment column");
         // The command dispatches to the first (uncapped) paragraph; removal is not available.
         assert!(super::drop_cap_off(&s).is_some(), "a cap only on a later column segment must not enable removal");
+    }
+
+    /// #10131 review finding 4902316890: a stale `s.column` must not shrink an ordinary range
+    /// selection to its first paragraph when checking whether a drop cap can be removed.
+    #[test]
+    fn drop_cap_removal_checks_all_paragraphs_of_a_range_with_a_stale_column() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        // The first paragraph gives a reason to disable removal; the capped second paragraph
+        // is inside the ordinary range and must override it.
+        s.run("document.setText", &json!({"text": " leading\nHas cap"})).unwrap();
+        let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+        p.props.drop_cap = Some(3);
+        p.touch();
+        // `select.range` updates `s.sel` but leaves the earlier column block behind.
+        s.sel = Selection {
+            anchor: wordcraft_doc::Pos::body(0, 0),
+            focus: wordcraft_doc::Pos::body(1, 7),
+        };
+        s.column = Some(crate::doc_state::ColumnBlock {
+            sel: Selection { anchor: wordcraft_doc::Pos::body(0, 0), focus: wordcraft_doc::Pos::body(0, 8) },
+            anchor_x: 0.0,
+            focus_x: 100.0,
+            segments: vec![(wordcraft_doc::Pos::body(0, 0), wordcraft_doc::Pos::body(0, 8))],
+            cells: None,
+        });
+        assert!(s.column.is_some(), "the stale block is still attached");
+        assert!(s.column_segments().is_none(), "but it is no longer the current column");
+        assert!(super::drop_cap_off(&s).is_none(), "the capped paragraph in the range must enable removal");
     }
 
     /// A pt-BR dynamic field keeps its result after DOCX round-trip and refresh.

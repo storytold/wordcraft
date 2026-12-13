@@ -602,10 +602,16 @@ fn splits_bookmark(s: &Session, container: &[u32], first: usize, end: usize) -> 
         match obj {
             wordcraft_doc::InlineObject::BookmarkStart { name } => open.entry(name).or_default().push(removed),
             wordcraft_doc::InlineObject::BookmarkEnd { name } => {
-                // Match the nearest preceding start of this name; a lone end with no start
-                // before it is standalone and pairs with nothing.
-                if let Some(start_removed) = open.get_mut(&name).and_then(|v| v.pop()) {
-                    split |= start_removed != removed;
+                // #10131 review finding 4902316899: Go To uses the *first* same-named start and
+                // the next matching end, so every pending start of this name closes with this end.
+                // With Start X(A), Start X(B), End X(B), deleting B orphans A's start even though
+                // B's own start/end are both removed. Check all pending starts, not just pop one.
+                // A lone end with no preceding start is standalone and pairs with nothing.
+                if let Some(pending) = open.get_mut(&name) {
+                    for start_removed in pending.iter() {
+                        split |= *start_removed != removed;
+                    }
+                    pending.clear();
                 }
             }
             _ => {}
@@ -711,6 +717,18 @@ fn remove(s: &mut Session, v: &Value) -> CmdResult {
     let container = path.parent().to_vec();
     let first = path.last();
     check_section_deletion(s, &container, first, end, "deleting")?;
+    // eliets2 review `nav.rs:718`: the cut path absorbs section properties before draining, or
+    // a surviving section loses the header/footer references held by the deleted section break.
+    // Delete Section drains the same blocks and must do the same, at the original indices.
+    for i in (first..end).rev() {
+        if container.is_empty() {
+            let mut at = Path::default();
+            at.0.push(i as u32);
+            if s.doc.block(StoryRef::Body, &at).is_some_and(|b| matches!(b, Block::Para(p) if p.section.is_some())) {
+                s.doc.remove_section_break(i);
+            }
+        }
+    }
     // #10131 review finding 4901301219: drain the whole section before repairing the container.
     // Removing one block at a time makes a table temporarily last, which inserts a blank
     // terminator that survives even after the table and heading are gone (Intro → H1 → Table →
@@ -1125,6 +1143,26 @@ mod tests {
 
         assert!(s.run("nav.remove", &json!({"path": [2]})).is_ok(), "two whole pairs must not be mistaken for a split");
         assert_eq!(s.doc.bookmarks().len(), 1, "only the outside pair survives");
+    }
+
+    #[test]
+    fn removing_a_section_that_orphans_an_earlier_duplicate_bookmark_start_is_refused() {
+        // #10131 review finding 4902316899: Go To resolves from the *first* same-named start
+        // to the next matching end. With Start X(A), Start X(B), End X(B), deleting B closes
+        // A's start as well; popping only B's start left A orphaned.
+        let mut s = two_sections();
+        let props = CharProps::default();
+        let put = |s: &mut Session, block, mark: InlineObject| {
+            let p = s.doc.para_mut(StoryRef::Body, &Path::top(block)).unwrap();
+            let at = p.len();
+            p.insert_object(at, mark, &props).unwrap();
+        };
+        put(&mut s, 1, InlineObject::BookmarkStart { name: "X".into() });
+        put(&mut s, 5, InlineObject::BookmarkStart { name: "X".into() });
+        put(&mut s, 5, InlineObject::BookmarkEnd { name: "X".into() });
+        let before = texts(&s);
+        assert!(s.run("nav.remove", &json!({"path": [4]})).is_err(), "B's end also closes A's earlier start");
+        assert_eq!(texts(&s), before, "the refused delete leaves the document untouched");
     }
 
     #[test]
@@ -1635,6 +1673,23 @@ mod tests {
         let r = s.run("nav.move", &json!({"path": [2], "before": [2]})).unwrap();
         assert_eq!(r["moved"], json!(0), "{r}");
         assert_eq!(texts(&s), before, "a no-op must not be blocked by the section break");
+    }
+
+    #[test]
+    fn deleting_a_section_absorbs_its_page_section_break_into_the_following_section() {
+        // eliets2 review `nav.rs:718`: B's closing break holds the header reference that C
+        // inherits. The cut path calls remove_section_break before draining; Delete Section did
+        // not, so deleting B dropped C's header reference with the break.
+        let mut s = doc(&[
+            ("A", Some(1)), ("a text", None),
+            ("B", Some(1)), ("b text", None),
+            ("C", Some(1)), ("c text", None),
+        ]);
+        let mut bsec = SectionProps::default();
+        bsec.headers.default = Some(42);
+        s.doc.para_mut(StoryRef::Body, &Path::top(3)).unwrap().section = Some(Box::new(bsec));
+        s.run("nav.remove", &json!({"path": [2]})).unwrap();
+        assert_eq!(s.doc.last_section.headers.default, Some(42), "the surviving section keeps B's header reference");
     }
 
     #[test]

@@ -74,6 +74,27 @@ fn resolve_para(
         if crate::cmd::join_next_para(s, story, path)? {
             return Ok(Some(prefix_len));
         }
+        // #10131 review finding 4902316883: a structural heading pasted immediately before an
+        // existing table is an empty paragraph with an inserted mark once its text is rejected.
+        // Both helpers above need a following *paragraph* and refuse at a table, so the mark was
+        // merely cleared and an untracked heading was left behind. Remove the block outright,
+        // except when the previous block is also a table: that separator must survive (#5667).
+        if ins.is_some()
+            && !accept
+            && story == StoryRef::Body
+            && path.0.len() == 1
+            && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_none())
+            && matches!(
+                s.doc.block(story, &path.with_last(path.last().saturating_add(1))),
+                Some(wordcraft_doc::Block::Table(_))
+            )
+            && !path.last().checked_sub(1).is_some_and(|i| {
+                matches!(s.doc.block(story, &path.with_last(i)), Some(wordcraft_doc::Block::Table(_)))
+            })
+        {
+            s.doc.remove_block(story, path)?;
+            return Ok(Some(0));
+        }
     }
     let para = s.doc.para_mut(story, path)?;
     para.mark.ins = None;

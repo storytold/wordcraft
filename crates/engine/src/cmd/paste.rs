@@ -476,15 +476,22 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
     let existing_abstracts = s.doc.numbering.abstracts.clone();
     let existing_nums = s.doc.numbering.nums.clone();
     let mut taken_abs: BTreeSet<u32> = existing_abstracts.iter().map(|a| a.id).collect();
+    // eliets2 review `paste.rs:480`: `find` alone maps every identical source definition to the
+    // first matching destination one. Consume each matched definition so two distinct source
+    // lists already present in the destination stay independent and keep separate counters.
+    let mut consumed_abs: BTreeSet<u32> = BTreeSet::new();
     let mut abstracts = BTreeMap::new();
     for a in source.abstracts.iter() {
         let probe = AbstractNum { id: 0, ..a.clone() };
         let reused = existing_abstracts.iter().find(|d| {
-            let mut d = (*d).clone();
-            d.id = 0;
-            d == probe
+            !consumed_abs.contains(&d.id) && {
+                let mut d = (*d).clone();
+                d.id = 0;
+                d == probe
+            }
         });
         if let Some(existing) = reused {
+            consumed_abs.insert(existing.id);
             abstracts.insert(a.id, existing.id);
             continue;
         }
@@ -502,16 +509,20 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
     // clipboard snapshot (for example num 9 added while num 1 stayed unchanged). Allocate by
     // skipping every id already present, including ones this import just added.
     let mut taken: BTreeSet<u32> = existing_nums.iter().map(|n| n.id).collect();
+    let mut consumed_nums: BTreeSet<u32> = BTreeSet::new();
     let mut nums = BTreeMap::new();
     for n in source.nums.iter() {
         let abstract_id = abstracts.get(&n.abstract_id).copied().unwrap_or(0);
         let probe = Num { id: 0, abstract_id, ..n.clone() };
         let reused = existing_nums.iter().find(|d| {
-            let mut d = (*d).clone();
-            d.id = 0;
-            d == probe
+            !consumed_nums.contains(&d.id) && {
+                let mut d = (*d).clone();
+                d.id = 0;
+                d == probe
+            }
         });
         if let Some(existing) = reused {
+            consumed_nums.insert(existing.id);
             nums.insert(n.id, existing.id);
             continue;
         }
@@ -925,6 +936,32 @@ mod numbering_tests {
         let dest_first = s.doc.numbering.nums.iter().find(|n| n.id == first).unwrap().abstract_id;
         let dest_second = s.doc.numbering.nums.iter().find(|n| n.id == second).unwrap().abstract_id;
         assert_ne!(dest_first, dest_second, "Counters must not continue the first pasted list");
+    }
+
+    #[test]
+    fn identical_source_lists_reuse_each_matching_destination_list_once() {
+        // eliets2 review `paste.rs:480`: when the destination already holds two identical lists,
+        // a non-consuming `find` collapses both source lists onto the first destination id.
+        let mut source = Document::from_text("One\nTwo");
+        for id in [1, 2] {
+            Arc::make_mut(&mut source.numbering).abstracts.push(AbstractNum { id, ..Default::default() });
+            Arc::make_mut(&mut source.numbering).nums.push(Num { id, abstract_id: id, ..Default::default() });
+        }
+        let src = source.numbering.clone();
+        let mut dest = Document::from_text("dest");
+        for id in [10, 20] {
+            Arc::make_mut(&mut dest.numbering).abstracts.push(AbstractNum { id, ..Default::default() });
+            Arc::make_mut(&mut dest.numbering).nums.push(Num { id, abstract_id: id, ..Default::default() });
+        }
+        let mut s = Session::new(dest);
+        let map = import_numbering(&mut s, &src);
+        let first = map.get(&1).copied().unwrap();
+        let second = map.get(&2).copied().unwrap();
+        assert_ne!(first, second, "{map:?}");
+        let mut mapped = [first, second];
+        mapped.sort_unstable();
+        assert_eq!(mapped, [10, 20], "both existing destination lists must be consumed once");
+        assert_eq!(s.doc.numbering.nums.len(), 2, "no new list was imported");
     }
 
     #[test]

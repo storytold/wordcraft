@@ -1490,6 +1490,21 @@ fn copy_range_preserves_table_between_paragraphs() {
     assert!(matches!(&frag.blocks[2], Block::Para(p) if p.text == "Outro"));
 }
 
+/// #10131 review finding 4902316877: ending at an empty cell of a retained whole table must
+/// not flag an endpoint paragraph that was never copied. Fitting can expand the table later and
+/// `insert_heading_fragment` would then delete a real cell paragraph as a placeholder.
+#[test]
+fn copy_range_ending_in_a_retained_tables_empty_cell_has_no_endpoint_placeholder() {
+    let mut d = Document::new();
+    d.body = vec![Arc::new(Block::Table(Table::new(1, 2, 200.0)))];
+    let a = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+    let b = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 1, 0]), off: 0 };
+    let frag = d.copy_range(&a, &b);
+    assert_eq!(frag.blocks.len(), 1, "the whole table is retained as one block");
+    assert!(matches!(&frag.blocks[0], Block::Table(_)), "no endpoint paragraph was copied");
+    assert!(!frag.trailing_endpoint_is_placeholder, "an empty final cell is not a copied endpoint paragraph");
+}
+
 /// #5906: Copy range across cells inside a table preserves all traversed paragraphs in linear order.
 #[test]
 fn copy_range_linear_cross_cells_preserves_all_traversed_paragraphs() {
@@ -1639,6 +1654,7 @@ fn select_paragraph_copy_ends_at_next_paragraph_start_without_extra_pasted_parag
     src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
     let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
     assert!(frag.includes_paragraph_boundary);
+    assert!(frag.trailing_endpoint_is_placeholder, "the next paragraph's start is only a marker");
     assert_eq!(frag.blocks.len(), 2, "the endpoint block carries the paragraph mark for inline paste");
 
     let mut d = doc(&["target"]);

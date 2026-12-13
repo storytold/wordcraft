@@ -1287,9 +1287,14 @@ impl Document {
             self.para(b.story, &b.path).is_some_and(|p| b.off >= p.len() || ends_at_next_start);
         let includes_paragraph_boundary =
             ends_at_paragraph_mark && (a.path != b.path || (a.off == 0 && a.path == b.path));
+        // #10131 review finding 4902316877: a whole-table tail has no endpoint paragraph to
+        // drop. `copy_blocks` keeps the table itself, so the last copied block is a Table, not
+        // the cell paragraph the selection ended in. Fitting may later expand that table and
+        // `insert_heading_fragment` would delete a real cell paragraph as a placeholder.
+        let copied_endpoint_para = matches!(blocks.last(), Some(Block::Para(_)));
         Fragment::new(blocks, parts, media)
             .with_paragraph_boundary(includes_paragraph_boundary)
-            .with_trailing_endpoint_placeholder(ends_at_next_start && !keep_endpoint)
+            .with_trailing_endpoint_placeholder(ends_at_next_start && !keep_endpoint && copied_endpoint_para)
     }
 
     /// A copy of the block at `path` (a whole table, say) as a fragment, with its text boxes.
