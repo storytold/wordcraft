@@ -338,7 +338,7 @@ The front-of-text opt-out is retained from the earlier implementation; this patc
 
 ## Revision history
 
-> 2026-12-13 · A Keep with next paragraph (a heading) on the last line of a page, followed by the empty paragraph that closes a section whose next section starts on a new page, stays on its page. That empty paragraph stays at the bottom of a full page anyway, so it needs no room (measured in Word for a next-page break). Before, the heading moved to a page of its own with the closing paragraph, which added a page. A closing paragraph with text still takes the heading over with it (not measured in Word). `layout::tests::keep_next_section` (#3934).
+> 2026-12-13 · A Keep with next paragraph (a heading) on the last line of a page, followed by the empty paragraph that closes a section whose next section starts on a new page, stays on its page. That empty paragraph stays at the bottom of a full page anyway, so it needs no room (measured in Word for a next-page break). Before, the heading moved to a page of its own with the closing paragraph, which added a page. A closing paragraph with text, or one that keeps its lines together (which moves it to the next page first), still takes the heading over with it (not measured in Word). `layout::tests::keep_next_section` (#3934).
 
 > 2026-11-21 · When strict column balancing moves a kept paragraph between columns, it measures the paragraph again in each candidate column. A floating object that narrows one column no longer causes the paragraph to skip a later column where it fits (#6821).
 
