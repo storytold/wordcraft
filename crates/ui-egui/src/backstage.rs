@@ -196,8 +196,13 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         side_menu(ui, band, &current, has_document, show_discord, &choice);
         if current == "home" {
             // StartScreen fills and scrolls its own canvas. Keep the margin inside it so the window
-            // background doesn't frame the page. Only the excess height of the move band sits outside.
-            let margin = craft::ui::contract::pad_of(&craft::ui::runtime::env::Env::of(ui).tokens, Pad::PageMargin);
+            // background doesn't frame the page. A failed open puts a notice before StartScreen,
+            // so its inset counts towards clearing the move band only when the greeting comes first.
+            let margin = if app.backstage_state.open_error.is_some() {
+                0.0
+            } else {
+                craft::ui::contract::pad_of(&craft::ui::runtime::env::Env::of(ui).tokens, Pad::PageMargin)
+            };
             let _ = Stack::new().fill().surface(SurfaceKind::Canvas).show(ui, |ui, _| {
                 ui.add_space((band - margin).max(0.0));
                 with_env(

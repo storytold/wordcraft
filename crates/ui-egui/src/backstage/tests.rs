@@ -76,6 +76,16 @@ fn opening_a_missing_recent_file_keeps_file_open_with_the_error() {
     h.get_by_label(err.as_str());
 }
 
+#[test]
+fn home_open_error_clears_the_window_move_band() {
+    let mut h = file_page(new_app(), "home");
+    let error = "The document could not be opened.";
+    h.state_mut().backstage_state.open_error = Some(error.into());
+    h.run_steps(4);
+    let band = craft::ui::runtime::env::Env::of_root(&h.ctx).tokens.size.bar.title;
+    assert!(h.get_by_label(error).rect().top() >= h.ctx.content_rect().top() + band);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn recovery_fixture() -> (WordApp, std::path::PathBuf) {
     let root = std::env::temp_dir().join(format!(
