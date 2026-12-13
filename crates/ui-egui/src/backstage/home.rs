@@ -226,7 +226,8 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
     let modified = label("Last Modified");
     // The fitted icon includes the row padding in this height.
     let row_height = ThumbSize::Custom(ThumbPoints::new(env.tokens.size.thumb.lg.round() as u16));
-    let date_width = env.tokens.size.control.md * if super::recent::wide(ui) { 5.0 } else { 4.5 };
+    let control = env.tokens.size.control.md;
+    let date_width = control * if ui.available_width() >= 14.0 * control { 5.0 } else { 4.5 };
     recent_headers(ui, date_width, &modified);
     let columns = vec![
         ColumnSpec::new(NAME, label("Name"), ColumnWidth::fill(1.0)),

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime};
 
 use craft::i18n::{AgeStyle, DateLength, DateStyle, DateTime, TimeZone};
@@ -16,7 +16,7 @@ use wordcraft_engine::{file_access, io};
 
 type Stamps = HashMap<PathBuf, SystemTime>;
 
-/// Skip relative paths, UNC shares, symlink entries, devices and offline placeholders.
+/// Skip relative paths, UNC shares and non-regular entries. On Windows also skip reparse points and offline placeholders.
 fn stamp(path: &Path) -> Option<SystemTime> {
     if file_access::current().is_some() || !path.is_absolute() || path.to_str()?.starts_with("//") {
         return None;
@@ -42,75 +42,74 @@ fn stamp(path: &Path) -> Option<SystemTime> {
 }
 
 #[derive(Default)]
-pub(super) struct Details {
-    paths: Vec<String>,
-    stamps: Arc<Stamps>,
-    pending: Option<Arc<std::sync::OnceLock<Arc<Stamps>>>>,
+pub(crate) struct Details {
+    paths: Arc<[String]>,
+    stamps: Stamps,
+    pending: Option<mpsc::Receiver<(PathBuf, Option<SystemTime>)>>,
     next: f64,
 }
 
 impl Details {
-    fn refresh(&mut self, ctx: &egui::Context, paths: &[String]) -> Arc<Stamps> {
-        // Never take a confined frame's reads into a worker without roots, or show cached results there.
-        if cfg!(target_arch = "wasm32") || file_access::current().is_some() {
-            return Arc::default();
+    fn refresh(&mut self, ctx: &egui::Context, paths: &[String], agent_linked: bool) -> &Stamps {
+        // Agents can inspect ordinary frames too. The worker inherits no thread-local roots,
+        // and a path check followed by a separate stat would race a link replacement.
+        if paths.is_empty() || cfg!(target_arch = "wasm32") || agent_linked || file_access::current().is_some() {
+            *self = Self::default();
+            return &self.stamps;
         }
         let now = ctx.input(|i| i.time);
-        if self.paths != paths {
-            self.paths = paths.to_vec();
+        if self.paths.as_ref() != paths {
+            self.paths = paths.into();
             self.pending = None;
-            Arc::make_mut(&mut self.stamps).retain(|p, _| paths.iter().any(|name| Path::new(name) == p));
+            self.stamps.retain(|p, _| paths.iter().any(|name| Path::new(name) == p));
             self.next = now;
         }
-        if paths.is_empty() {
-            return self.stamps.clone();
-        }
         const INTERVAL: Duration = Duration::from_secs(10);
-        if let Some(ready) = self.pending.as_ref().and_then(|slot| slot.get()).cloned() {
-            self.stamps = ready;
-            self.pending = None;
-            self.next = now + INTERVAL.as_secs_f64();
+        while let Some(results) = &self.pending {
+            match results.try_recv() {
+                Ok((path, Some(time))) => {
+                    self.stamps.insert(path, time);
+                }
+                Ok((path, None)) => {
+                    self.stamps.remove(&path);
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    self.next = now + INTERVAL.as_secs_f64();
+                }
+            }
         }
         if self.pending.is_none() && now >= self.next {
             self.next = now + INTERVAL.as_secs_f64();
-            let slot = Arc::new(std::sync::OnceLock::new());
-            let result = Arc::downgrade(&slot);
-            let paths = self.paths.clone();
+            let (send, results) = mpsc::channel();
+            let list = Arc::downgrade(&self.paths);
+            let count = paths.len();
             let repaint = ctx.clone();
             let viewport = ctx.viewport_id();
             let worker = std::thread::Builder::new().name("wordcraft-recent".into()).spawn(move || {
-                let mut stamps = Stamps::new();
-                for path in paths.into_iter().map(PathBuf::from) {
-                    if result.strong_count() == 0 {
+                for i in 0..count {
+                    // Release the list before stat so replacing it cancels the remaining reads.
+                    let Some(path) = list.upgrade().map(|paths| PathBuf::from(&paths[i])) else { return };
+                    let time = stamp(&path);
+                    if send.send((path, time)).is_err() {
                         return;
                     }
-                    if let Some(info) = stamp(&path) {
-                        stamps.insert(path, info);
-                    }
-                }
-                // Publish before waking the UI: a frame can start before this thread exits.
-                if let Some(slot) = result.upgrade() {
-                    let _ = slot.set(Arc::new(stamps));
                     repaint.request_repaint_of(viewport);
                 }
             });
-            if worker.is_ok() {
-                self.pending = Some(slot);
-            }
+            self.pending = worker.ok().map(|_| results);
         }
         let wait = if self.pending.is_some() { INTERVAL } else { Duration::from_secs_f64(self.next - now) };
         ctx.request_repaint_after(wait);
-        self.stamps.clone()
+        &self.stamps
     }
-}
-
-pub(super) fn wide(ui: &Ui) -> bool {
-    ui.available_width() >= 14.0 * Env::of(ui).tokens.size.control.md
 }
 
 pub(super) fn files(ui: &Ui, app: &mut crate::WordApp) -> Vec<RecentFile> {
     let paths = &app.ui.recent[..app.ui.recent_shown().min(app.ui.recent.len())];
-    let stamps = app.backstage_state.recent.refresh(ui.ctx(), paths);
+    let agent_linked = app.agent_roots().is_some();
+    let stamps = app.recent_details.refresh(ui.ctx(), paths, agent_linked);
     let env = Env::of(ui);
     // Keep the same subsecond precision as the file's timestamp at minute and day boundaries.
     // The web app has no local metadata, and its target does not support SystemTime::now().
@@ -223,11 +222,13 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn clearing_the_list_discards_even_a_completed_pending_snapshot() {
-        let mut details = Details::default();
-        details.paths.push("old.docx".into());
-        Arc::make_mut(&mut details.stamps).insert("old.docx".into(), SystemTime::UNIX_EPOCH);
-        details.pending = Some(Arc::new(std::sync::OnceLock::from(details.stamps.clone())));
-        assert!(details.refresh(&egui::Context::default(), &[]).is_empty());
+        let mut details = Details { paths: Arc::from(["old.docx".into()]), ..Default::default() };
+        details.stamps.insert("old.docx".into(), SystemTime::UNIX_EPOCH);
+        let (send, results) = mpsc::channel();
+        send.send(("old.docx".into(), Some(SystemTime::UNIX_EPOCH))).unwrap();
+        drop(send);
+        details.pending = Some(results);
+        assert!(details.refresh(&egui::Context::default(), &[], false).is_empty());
         assert!(details.pending.is_none());
     }
 
@@ -236,11 +237,44 @@ mod tests {
         let mut details = Details::default();
         let roots = file_access::AutomationRoots::none();
         let path = "report.docx".to_string();
-        Arc::make_mut(&mut details.stamps).insert(path.clone().into(), SystemTime::UNIX_EPOCH);
+        details.stamps.insert(path.clone().into(), SystemTime::UNIX_EPOCH);
         file_access::confine(Some(&roots), || {
-            assert!(details.refresh(&egui::Context::default(), &[path]).is_empty());
+            assert!(details.refresh(&egui::Context::default(), &[path], false).is_empty());
             assert!(details.pending.is_none());
         });
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn an_agent_can_inspect_ordinary_frames_but_not_cached_or_pending_modification_times() {
+        let ctx = crate::test_harness::context();
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let path = std::env::temp_dir().join("outside.docx");
+        app.ui.recent.push(path.to_string_lossy().into_owned());
+        app.ui.recent.push("slow.docx".into());
+        let details = &mut app.recent_details;
+        details.paths = app.ui.recent.clone().into();
+        let worker = Arc::downgrade(&details.paths);
+        let (send, results) = mpsc::channel();
+        details.pending = Some(results);
+        // A second file is still pending when the first date becomes available.
+        send.send((path.clone(), Some(SystemTime::UNIX_EPOCH))).unwrap();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(files(ui, &mut app)[0].note.is_some());
+        })
+        .drop_without_applying_deltas();
+
+        send.send(("slow.docx".into(), Some(SystemTime::UNIX_EPOCH))).unwrap();
+        app = app.with_agents(crate::agents::Agents::confined_for_test());
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(file_access::current().is_none() && app.agent_roots().is_some());
+            assert!(files(ui, &mut app).iter().all(|f| f.note.is_none()));
+            assert!(app.recent_details.paths.is_empty() && app.recent_details.stamps.is_empty());
+            assert!(app.recent_details.pending.is_none());
+            assert!(worker.upgrade().is_none(), "an older worker cannot start another read");
+            assert!(send.send((path.clone(), None)).is_err(), "nor publish a late result");
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]
