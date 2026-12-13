@@ -701,6 +701,12 @@ fn stamp_bookmark_ids(doc: &mut wordcraft_doc::Document) {
 /// in document order (the same rule Go To uses). Marker names are `name\u{1}{s|e}{ordinal}` after
 /// [`stamp_bookmark_ids`], so a pair is `(original name, start id, end id)` and a rebind shows up
 /// as a changed end id for the same start id.
+///
+/// Go To closes *every* pending start of a name with the next matching end, so duplicate starts
+/// can legitimately share one end. Recording only one start per end (a FIFO `pop_front`) makes a
+/// safe move look like a rebind when two starts share an end (#10131 review 4903257512): with
+/// `Start X, Start X, End X` in A and another `End X` in B, moving A after B keeps both starts'
+/// next end unchanged, but FIFO drops the second pair. Drain all pending starts for the end.
 fn bookmark_pairs(doc: &wordcraft_doc::Document) -> Vec<(String, String, String)> {
     let mut markers = Vec::new();
     if let Some(bl) = doc.story(StoryRef::Body) {
@@ -722,8 +728,13 @@ fn bookmark_pairs(doc: &wordcraft_doc::Document) -> Vec<(String, String, String)
                 open.entry(name).or_default().push_back(endpoint);
             }
             wordcraft_doc::InlineObject::BookmarkEnd { .. } => {
-                if let Some(start) = open.get_mut(&name).and_then(|v| v.pop_front()) {
-                    pairs.push((name, start, endpoint));
+                // Go To uses the first same-named start and resolves each pending start to this
+                // next matching end, so *all* pending starts close here. Drain them instead of
+                // popping one; otherwise a preserved association is reported as a rebind.
+                if let Some(pending) = open.get_mut(&name) {
+                    for start in pending.drain(..) {
+                        pairs.push((name.clone(), start, endpoint.clone()));
+                    }
                 }
             }
             _ => {}
@@ -1385,6 +1396,54 @@ mod tests {
         assert!(!super::move_rebinds_bookmark(&s.doc, &[], 4, 6, 4), "moving B onto itself changes nothing");
         assert!(super::move_rebinds_bookmark(&s.doc, &[], 4, 6, 1), "B between A's start and end rebinds A");
         assert!(!super::move_rebinds_bookmark(&s.doc, &[], 4, 6, 2), "B after A's end leaves A's pair intact");
+    }
+
+    #[test]
+    fn bookmark_pairs_maps_every_pending_start_to_the_next_matching_end() {
+        // #10131 review 4903257512: Go To closes *every* pending same-named start with the next
+        // matching end, so two starts may legitimately share one end. A FIFO `pop_front` mapped
+        // only the first start and zipped the second onto a later end.
+        let mut s = two_sections();
+        let props = CharProps::default();
+        let put = |s: &mut Session, block, mark: InlineObject| {
+            let p = s.doc.para_mut(StoryRef::Body, &Path::top(block)).unwrap();
+            let at = p.len();
+            p.insert_object(at, mark, &props).unwrap();
+        };
+        put(&mut s, 0, InlineObject::BookmarkStart { name: "X".into() });
+        put(&mut s, 1, InlineObject::BookmarkStart { name: "X".into() });
+        put(&mut s, 1, InlineObject::BookmarkEnd { name: "X".into() });
+        put(&mut s, 5, InlineObject::BookmarkEnd { name: "X".into() });
+
+        super::stamp_bookmark_ids(&mut s.doc);
+        let pairs = super::bookmark_pairs(&s.doc);
+        assert_eq!(pairs.len(), 2, "both starts close with the first end; the trailing end is unpaired");
+        assert_eq!(pairs[0].0, "X");
+        assert_eq!(pairs[1].0, "X");
+        assert_eq!(pairs[0].2, pairs[1].2, "the two starts share the same next end");
+        assert_ne!(pairs[0].1, pairs[1].1, "the starts keep distinct identities");
+    }
+
+    #[test]
+    fn moving_a_section_after_another_is_allowed_when_two_starts_share_an_end() {
+        // #10131 review 4903257512: A holds Start X, Start X, End X and B holds a trailing End X.
+        // Moving A after B leaves both starts resolving to A's original end, so the move is safe;
+        // FIFO pairing reported a false rebind and rejected it.
+        let mut s = two_sections();
+        let props = CharProps::default();
+        let put = |s: &mut Session, block, mark: InlineObject| {
+            let p = s.doc.para_mut(StoryRef::Body, &Path::top(block)).unwrap();
+            let at = p.len();
+            p.insert_object(at, mark, &props).unwrap();
+        };
+        put(&mut s, 0, InlineObject::BookmarkStart { name: "X".into() });
+        put(&mut s, 1, InlineObject::BookmarkStart { name: "X".into() });
+        put(&mut s, 1, InlineObject::BookmarkEnd { name: "X".into() });
+        put(&mut s, 5, InlineObject::BookmarkEnd { name: "X".into() });
+        let before = texts(&s);
+        assert!(s.run("nav.move", &json!({"path": [0]})).is_ok(),
+            "both starts still reach their original next end after the move");
+        assert_eq!(texts(&s).len(), before.len(), "the move preserves every paragraph");
     }
 
     #[test]

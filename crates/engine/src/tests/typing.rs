@@ -4805,6 +4805,57 @@ fn backspace_cannot_join_into_locked_content_control() {
     assert_eq!(s.doc, before);
 }
 
+/// Type into a new equation one key at a time, as the keyboard does inside an equation; returns
+/// its linear and LaTeX forms.
+fn typed_equation(keys: &str, latex_input: bool) -> (String, String) {
+    let mut s = s();
+    run(&mut s, "insert.equation", json!({}));
+    if latex_input {
+        run(&mut s, "equation.inputFormat", json!({"format": "latex"}));
+    }
+    for c in keys.chars() {
+        run(&mut s, "equation.type", json!({"text": c.to_string()}));
+    }
+    let got = s.run("equation.get", &json!({})).unwrap();
+    (got["linear"].as_str().unwrap_or_default().to_string(), got["latex"].as_str().unwrap_or_default().to_string())
+}
+
+/// #4255: a `\name` becomes its symbol as soon as a character that can't continue it follows, as
+/// in Word; a letter or digit keeps it open. Left as `\sqrt` it stayed literal text inside the
+/// fraction, and the backslash stopped the next build-up altogether. A space that finishes a name
+/// only replaces it, so the radicand is typed after `√` instead of next to an empty radical.
+#[test]
+fn equation_names_finish_where_a_name_cannot_continue() {
+    // The report's equations: the fraction holds a radical, not the text `\sqrt(13)`.
+    for (keys, linear, latex) in
+        [("a=64\\sqrt(13)/13 ", "a=(64√13)/13", "a=\\frac{64\\sqrt{13}}{13}"), ("b=16\\sqrt(13)/13 ", "b=(16√13)/13", "b=\\frac{16\\sqrt{13}}{13}")]
+    {
+        assert_eq!(typed_equation(keys, false), (linear.to_string(), latex.to_string()), "{keys}");
+    }
+    // `\sqrt` then Space: √ to type after, not an empty radical with the radicand beside it.
+    for keys in ["\\sqrt x ", "\\sqrt (x) "] {
+        assert_eq!(typed_equation(keys, false), ("√x".to_string(), "\\sqrt{x}".to_string()), "{keys}");
+    }
+    assert_eq!(typed_equation("\\alpha+\\beta ", false).0, "α+β");
+    assert_eq!(typed_equation("\\alpha+", false).0, "α+");
+    assert_eq!(typed_equation("\\alpha ", false).0, "α");
+    // A name that is the start of a longer one waits for the next character: `\in` then `t` is
+    // `\int`, and `\in` then `fty` is `\infty`.
+    for (keys, linear) in [("\\in ", "∈"), ("\\in+", "∈+"), ("\\int ", "∫"), ("\\int+", "∫+"), ("\\infty ", "∞"), ("\\le+\\leq ", "≤+≤")]
+    {
+        assert_eq!(typed_equation(keys, false).0, linear, "{keys}");
+    }
+    // A name that isn't in the list stays as typed.
+    assert_eq!(typed_equation("\\alp+", false).0, "\\alp+");
+    // The backslash of the next name finishes the one before.
+    assert_eq!(typed_equation("\\alpha\\beta ", false).0, "αβ");
+    // A name followed by a letter or digit is still being typed.
+    assert_eq!(typed_equation("\\alphax", false).0, "\\alphax");
+    assert_eq!(typed_equation("\\alpha1", false).0, "\\alpha1");
+    // LaTeX input keeps its control words for its own parser.
+    assert_eq!(typed_equation("\\sqrt{2} ", true).0, "√2");
+}
+
 // #3693 is an additional editing shortcut, not a claim of Word's default key behaviour.
 #[test]
 fn delete_previous_sentence_respects_caret_boundaries_and_unicode() {
@@ -5132,6 +5183,61 @@ fn enter_in_a_drop_cap_paragraph_makes_a_normal_paragraph() {
         assert_eq!(second.drop_cap_distance, None, "{position}");
         assert_eq!(second.drop_cap_font, None, "{position}");
     }
+}
+
+#[test]
+fn setting_caret_to_same_position_preserves_pending_formatting() {
+    let mut s = typed("Hello ");
+    run(&mut s, "format.font", json!({"name": "JetBrains Mono"}));
+    run(&mut s, "format.size", json!({"size": 18.0}));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.font.as_deref()), Some("JetBrains Mono"));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.size), Some(18.0));
+
+    // Setting the caret to the exact same position (e.g. clicking the sheet at the caret)
+    // must not drop pending formatting (#5580).
+    let pos = s.sel.focus.clone();
+    run(&mut s, "caret.set", json!({"pos": pos}));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.font.as_deref()), Some("JetBrains Mono"));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.size), Some(18.0));
+
+    // Extending to the same focus (no-op shift extend) preserves pending formatting.
+    run(&mut s, "caret.set", json!({"pos": pos, "extend": true}));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.font.as_deref()), Some("JetBrains Mono"));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.size), Some(18.0));
+
+    // Subsequent typing takes the pending font and size across the whole inserted run.
+    typ(&mut s, "world");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    for off in 6..11 {
+        assert_eq!(p.props_of_char(off).font.as_deref(), Some("JetBrains Mono"), "char at {off} font");
+        assert_eq!(p.props_of_char(off).size, Some(18.0), "char at {off} size");
+    }
+
+    // Moving the caret away drops pending formatting.
+    run(&mut s, "format.font", json!({"name": "Georgia"}));
+    run(&mut s, "format.size", json!({"size": 24.0}));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.font.as_deref()), Some("Georgia"));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.size), Some(24.0));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+    assert!(s.pending.is_none());
+
+    // Collapsing a non-empty selection to its focus drops pending formatting.
+    run(&mut s, "format.font", json!({"name": "Georgia"}));
+    assert!(s.pending.is_some());
+    s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 5) };
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 5)}));
+    assert!(s.pending.is_none());
+
+    // No-op navigation at a document boundary (e.g. left arrow at doc start) preserves pending formatting.
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+    run(&mut s, "format.font", json!({"name": "Courier New"}));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.font.as_deref()), Some("Courier New"));
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, 0));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.font.as_deref()), Some("Courier New"));
+    run(&mut s, "caret.left", json!({"extend": true}));
+    assert_eq!(s.sel.focus, Pos::body(0, 0));
+    assert_eq!(s.pending.as_ref().and_then(|p| p.font.as_deref()), Some("Courier New"));
 }
 
 /// #8986: Up/Down step along vertical lines and Left/Right cross stacked lines (preserving
