@@ -99,6 +99,41 @@ fn user_name_field_disables_when_protection_starts() {
     assert!(!with_model(&mut a, true, |m| row_enabled(m, "general.userName")));
 }
 
+/// #2080: the settings page saves the opening preference without changing the current view.
+#[test]
+fn default_document_zoom_picker_and_restart() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = app();
+    assert!(!with_model(&mut a, true, |model| row_enabled(model, "advanced.overrideDocumentZoom")));
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "advanced"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 1000.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 4);
+    h.get_by_label("Default document zoom:").click();
+    options_frames(&mut h, 3);
+    h.get_by_label("125%").click();
+    options_frames(&mut h, 3);
+    assert_eq!(h.state().session.prefs.default_zoom, Some(wordcraft_doc::Zoom { percent: 125, fit: None }));
+    assert_eq!(h.state().session.view.zoom, 1.0);
+    h.get_by_label("Override zoom saved in documents").click();
+    options_frames(&mut h, 3);
+    with_model(h.state_mut(), true, |model| model.set("advanced.zoomPercent", PrefValue::Int(137)));
+    let saved = serde_json::to_vec(&h.state().prefs()).unwrap();
+    let mut restored = app();
+    restored.apply_prefs(serde_json::from_slice::<Prefs>(&saved).unwrap());
+    assert!(restored.session.prefs.override_document_zoom);
+    assert_eq!(restored.session.view.zoom, 1.37, "the first document uses the restored preference");
+    restored.run("file.new", json!({})).unwrap();
+    assert_eq!(restored.session.view.zoom, 1.37);
+}
+
 /// The dictionaries folder (#1063) is saved with the settings and searched again after a
 /// restart, before any document is checked.
 #[test]
