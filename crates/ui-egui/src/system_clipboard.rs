@@ -24,15 +24,15 @@ const MAX_PIXELS: usize = 50_000_000;
 /// Longest side of a copied picture bitmap on the system clipboard, in pixels.
 const MAX_BITMAP_SIDE: usize = 4_096;
 /// Most pixels in a copied picture bitmap on the system clipboard (~16 MB of RGBA).
-/// Larger pictures are downscaled for the OS bitmap (which is PNG-encoded synchronously)
-/// while Wordcraft's own clipboard keeps the original bytes.
+///
+/// Larger pictures are downscaled for the OS bitmap on every platform, because the platform
+/// encodes that bitmap synchronously on the UI thread (arboard's PNG on X11 and Windows, the
+/// Wayland offer's PNG), which froze the window for multi-megapixel photos (#7137). Wordcraft's
+/// own clipboard keeps the original bytes, and the HTML offered beside the bitmap carries the
+/// original picture where the platform publishes it (Windows, macOS, Wayland with data-control).
+/// Where it doesn't (X11, or HTML over [`MAX_PASTE_BYTES`]), other programs get only the reduced
+/// bitmap: the cost of not freezing.
 const MAX_BITMAP_PIXELS: usize = 4_000_000;
-/// Whether the platform's clipboard carries the HTML beside a copied bitmap, so a shrunk bitmap
-/// still leaves the full-size picture (in the HTML) for other programs. True on Windows and
-/// macOS. On X11 arboard owns the selection and a picture copy publishes the bitmap alone; on
-/// Wayland the HTML goes along only with a data-control compositor, which WordCraft can't tell
-/// from here, so Linux and the BSDs never shrink.
-const HTML_BESIDE_BITMAP: bool = cfg!(any(windows, target_os = "macos"));
 
 /// The commands that paste the clipboard.
 pub(crate) fn is_paste(id: &str) -> bool {
@@ -228,10 +228,12 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
         let html = s("html");
         (!html.is_empty() && html.len() <= MAX_PASTE_BYTES).then(|| ClipItem::Html(Arc::from(html)))
     };
-    // Shrink the bitmap only when the HTML (with the original picture) goes along with it, so
-    // another program or WordCraft process still gets full resolution from one of them.
-    let items: Vec<ClipItem> = match copied_image(app, shrink_bitmap(html_item().is_some())) {
-        Some(Ok(image)) => [Some(ClipItem::Image(Arc::new(image))), html_item(), item(ClipItem::Text, s("text"))].into_iter().flatten().collect(),
+    let mut reduced = false;
+    let items: Vec<ClipItem> = match copied_image(app) {
+        Some(Ok((image, shrunk))) => {
+            reduced = shrunk;
+            [Some(ClipItem::Image(Arc::new(image))), html_item(), item(ClipItem::Text, s("text"))].into_iter().flatten().collect()
+        }
         Some(Err(e)) => {
             app.status(format!("Couldn't copy the picture to the system clipboard: {e}"));
             let items: Vec<ClipItem> = [html_item(), item(ClipItem::Text, s("text"))].into_iter().flatten().collect();
@@ -250,12 +252,11 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
         }
     };
     app.clipboard_published = offer_or_copy_text(ctx, &items, s("text"));
-}
-
-/// Whether a copied bitmap may be shrunk: only when its HTML is offered and the platform
-/// publishes that HTML beside the bitmap ([`HTML_BESIDE_BITMAP`]).
-fn shrink_bitmap(html_offered: bool) -> bool {
-    html_offered && HTML_BESIDE_BITMAP
+    // The platforms add the HTML beside the bitmap best-effort, so `Written` doesn't say it is
+    // there: ask the clipboard, and say when other programs get only the reduced bitmap.
+    if reduced && app.clipboard_published && !ClipboardHandle::of(ctx).has(&[HTML]) {
+        log::warn!("clipboard: the picture's HTML wasn't published; other programs get a reduced bitmap (at most {MAX_BITMAP_PIXELS} pixels)");
+    }
 }
 
 /// RGBA8 pixels as an egui image, refused when the length doesn't match the size.
@@ -267,8 +268,8 @@ fn color_image(width: usize, height: usize, rgba: &[u8]) -> Result<egui::ColorIm
 }
 
 /// Extract the single copied image from the clipboard fragment, if that is all that was copied.
-/// With `shrink`, an oversized raster bitmap is downscaled (see [`fit_bitmap_size`]).
-fn copied_image(app: &WordApp, shrink: bool) -> Option<Result<egui::ColorImage, String>> {
+/// An oversized raster bitmap is downscaled (see [`fit_bitmap_size`]); the flag says whether it was.
+fn copied_image(app: &WordApp) -> Option<Result<(egui::ColorImage, bool), String>> {
     use wordcraft_doc::{Block, para::InlineObject};
     let fragment = app.session.clipboard.as_ref()?;
     let [Block::Para(para)] = fragment.blocks.as_slice() else { return None };
@@ -292,9 +293,12 @@ fn copied_image(app: &WordApp, shrink: bool) -> Option<Result<egui::ColorImage, 
             }];
             let doc = fragment.to_document();
             let image = wordcraft_render::render_items(&doc, &items, rect, 96.0 / 72.0, &Default::default());
-            color_image(image.width as usize, image.height as usize, &image.to_straight())
+            color_image(image.width as usize, image.height as usize, &image.to_straight()).map(|image| (image, false))
         }
-        None => decode_image(bytes, shrink),
+        None => {
+            let shrunk = wordcraft_geom::picture::dimensions(bytes).is_some_and(|(w, h)| fit_bitmap_size(w, h).is_some());
+            decode_image(bytes, true).map(|image| (image, shrunk))
+        }
     })
 }
 
@@ -618,10 +622,10 @@ mod tests {
     }
 
     #[test]
-    fn copying_and_pasting_large_jpeg_bounds_bitmap_where_html_goes_along_and_preserves_original_jpeg() {
+    fn copying_and_pasting_large_jpeg_bounds_bitmap_and_preserves_original_jpeg() {
         let mut a = app_holding(&[]);
         // 3000x2000 = 6,000,000 pixels > MAX_BITMAP_PIXELS (4,000,000): the OS bitmap is downscaled
-        // where the platform publishes the HTML beside it, and kept at full size elsewhere (Linux).
+        // on every platform (#7137), and the HTML beside it keeps the original picture.
         let rgb = vec![120u8; 3000 * 2000 * 3];
         let jpg = wordcraft_geom::picture::encode_jpeg(&rgb, 3000, 2000, 80).unwrap();
         let data = wordcraft_engine::cmd::insert::base64_encode(&jpg);
@@ -632,13 +636,9 @@ mod tests {
 
         let clip = handle(&a).unwrap();
         let image = clip.read_image().unwrap().unwrap();
-        if HTML_BESIDE_BITMAP {
-            assert!(image.width <= MAX_BITMAP_SIDE as u32 && image.height <= MAX_BITMAP_SIDE as u32);
-            assert!((image.width as usize) * (image.height as usize) <= MAX_BITMAP_PIXELS);
-            assert!(image.width < 3000 && image.height < 2000);
-        } else {
-            assert_eq!((image.width, image.height), (3000, 2000));
-        }
+        assert!(image.width <= MAX_BITMAP_SIDE as u32 && image.height <= MAX_BITMAP_SIDE as u32);
+        assert!((image.width as usize) * (image.height as usize) <= MAX_BITMAP_PIXELS);
+        assert!(image.width < 3000 && image.height < 2000);
 
         let html = clip.read(&[HTML]).unwrap().unwrap();
         assert!(String::from_utf8_lossy(&html.data).contains("<img src=\"data:image/jpeg;base64,"));
@@ -654,9 +654,10 @@ mod tests {
         assert_eq!(pasted_bytes.as_slice(), jpg.as_slice());
     }
 
-    /// Without the HTML (over the paste limit) the bitmap is the only full copy, so it is not shrunk.
+    /// Without the HTML (over the paste limit) the bitmap is still bounded: a full-size one would
+    /// be encoded on the UI thread and freeze it (#7137).
     #[test]
-    fn copying_large_jpeg_without_html_keeps_full_resolution_bitmap() {
+    fn copying_large_jpeg_without_html_still_bounds_bitmap() {
         let mut a = app_holding(&[]);
         let rgb = vec![120u8; 3000 * 2000 * 3];
         let jpg = wordcraft_geom::picture::encode_jpeg(&rgb, 3000, 2000, 80).unwrap();
@@ -670,7 +671,8 @@ mod tests {
         assert!(a.clipboard_published);
         let clip = handle(&a).unwrap();
         let image = clip.read_image().unwrap().unwrap();
-        assert_eq!((image.width, image.height), (3000, 2000));
+        assert!((image.width as usize) * (image.height as usize) <= MAX_BITMAP_PIXELS);
+        assert!(image.width < 3000 && image.height < 2000);
         assert!(clip.read(&[HTML]).unwrap().is_none());
     }
 
@@ -706,14 +708,6 @@ mod tests {
         let jpg = wordcraft_geom::picture::encode_jpeg(&rgb, 3000, 2000, 80).unwrap();
         assert_eq!(decode_image(&jpg, true).unwrap().size, [2449, 1632]);
         assert_eq!(decode_image(&jpg, false).unwrap().size, [3000, 2000]);
-    }
-
-    /// The bitmap is shrunk only where the platform publishes the HTML beside it: never without
-    /// the HTML, and never on X11 or Wayland, where the bitmap may go out alone.
-    #[test]
-    fn bitmap_is_shrunk_only_where_its_html_is_published_beside_it() {
-        assert!(!shrink_bitmap(false));
-        assert_eq!(shrink_bitmap(true), cfg!(any(windows, target_os = "macos")));
     }
 
     #[test]
