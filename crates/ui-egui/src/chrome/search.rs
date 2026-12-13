@@ -51,8 +51,11 @@ pub(crate) fn help_entries(app: &WordApp) -> Vec<HelpEntry> {
         .iter()
         .filter(|c| !crate::dialogs::NOT_IN_SEARCH.contains(&c.id))
         .map(|c| {
-            let command =
-                if c.id == "view.paperColor" { CommandRef::with_params("file.options", json!({"pane": "general"})) } else { CommandRef::new(c.id) };
+            let command = if c.id == "view.paperColor" || c.id == "view.textSmoothing" {
+                CommandRef::with_params("file.options", json!({"pane": "general"}))
+            } else {
+                CommandRef::new(c.id)
+            };
             let entry = HelpEntry::new(command, tl!(c.label).to_string()).with_english(c.label.to_string());
             match crate::app::command_board::location_path(c.location) {
                 Some(path) => entry.with_path(path.into_iter().map(|part| tl!(part).to_string())),

@@ -152,7 +152,7 @@ pub(crate) fn add(ctx: &mut Ctx, lay: &mut DocLayout) {
                 author_name(&cm.author),
                 CharProps { bold: Some(true), size: Some(9.0), color: Some(TextColor::Rgb(color)), ..Default::default() },
             );
-            let pl = ctx.para_labelled(&head, inner, None, &[], None);
+            let pl = ctx.para_labelled(&head, inner, None, &[], 0.0, None);
             let lead = pl.lines.first().map_or(0.0, |l| l.top.max(0.0));
             push_para(&mut items, (story, &[HEADER_PATH]), &pl, (0, pl.lines.len()), (x, y + lead), inner, Edges::own(&pl, 0, pl.lines.len()));
             y += pl.height + 2.0;
