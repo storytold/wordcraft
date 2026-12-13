@@ -658,3 +658,14 @@ fn a_fitted_box_keeps_its_text_height_over_a_share_of_a_height() {
     let (shared, own) = (fitted(true), fitted(false));
     assert!((shared - own).abs() < 0.01 && own < 200.0, "{shared}, not {own}");
 }
+
+#[test]
+fn right_to_left_paragraph_starts_at_the_top_of_a_turned_text_box() {
+    let mut doc = Document::from_text("before");
+    let id = text_box(&mut doc, 0, "abc", 144.0, 144.0, TextBody { vert: TextVert::Vert, ..Default::default() });
+    let pos = wordcraft_doc::Pos { story: StoryRef::Part(id), path: Path::top(0), off: 0 };
+    let baseline = lay(&doc).caret(&pos).unwrap();
+    doc.para_mut(pos.story, &pos.path).unwrap().props.bidi = Some(true);
+    let rtl = lay(&doc).caret(&pos).unwrap();
+    assert!((rtl.top - baseline.top).abs() < 0.5, "{rtl:?} vs {baseline:?}");
+}

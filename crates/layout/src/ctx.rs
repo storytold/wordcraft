@@ -36,6 +36,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) boxes: wordcraft_doc::BoxBudget,
     /// Linked text boxes (Create Link).
     pub(crate) chains: textbox::Chains,
+    /// Whether the current text frame sets its start edge by rotating the laid-out text.
+    pub(crate) vertical_text: bool,
     /// The current section's document grid (body text only: none for headers and footers).
     pub(crate) grid: para::Grid,
     /// Whether tracked deletions are left out in the story being laid out
@@ -265,6 +267,7 @@ impl Ctx<'_> {
             eq_number: 0,
             read_line_spacing: None,
             grid: para::Grid::default(),
+            vertical_text: false,
             fit_objects: false,
             fitted: &[],
             joined: false,
@@ -503,6 +506,7 @@ impl Ctx<'_> {
             eq: if eq_here > 0 { eq_number } else { 0 },
             read_spacing: if self.opts.view == ViewMode::Read { self.opts.read_line_spacing.map(f32::to_bits) } else { None },
             grid: self.grid.key(),
+            vertical_text: self.vertical_text,
             fit: self.boxes.inside(),
             fitted: if fitted.is_empty() { 0 } else { hash_of(&format!("{fitted:?}")) },
             hide_deleted: self.hide_deleted,
@@ -548,6 +552,7 @@ impl Ctx<'_> {
             eq_number,
             read_line_spacing: if self.opts.view == ViewMode::Read { self.opts.read_line_spacing } else { None },
             grid: self.grid,
+            vertical_text: self.vertical_text,
             fit_objects: self.boxes.inside(),
             fitted,
             joined,
@@ -618,6 +623,7 @@ mod tests {
             boxes: Default::default(),
             chains: Default::default(),
             grid: Default::default(),
+            vertical_text: false,
             hide_deleted: opts.hides_deleted(StoryRef::Body),
             uses_totals: false,
             track_totals: false,
