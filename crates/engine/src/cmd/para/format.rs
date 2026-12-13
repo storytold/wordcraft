@@ -158,7 +158,9 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
     };
     let indent = |k: &str| p::f32(&page, k).map(|x| x.clamp(-1584.0, 1584.0));
     let (left, right) = (indent("left"), indent("right"));
-    for at in crate::cmd::selected_positions(s) {
+    let targets = crate::cmd::selected_positions(s);
+    check_fmt_unlocked(s, &targets)?;
+    for at in targets {
         let story = at.story;
         let Some(para) = s.doc.para(story, &at.path) else { continue };
         let rtl = s.doc.styles.resolve_para(&para.props.clone().overlaid(&props)).bidi;
@@ -214,7 +216,9 @@ pub(in crate::cmd) fn drop_direct_indents(p: &mut ParaProps) {
 
 pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
     let tab = s.doc.settings.default_tab.max(1.0);
-    for at in crate::cmd::selected_positions(s) {
+    let targets = crate::cmd::selected_positions(s);
+    check_fmt_unlocked(s, &targets)?;
+    for at in targets {
         let (num, left) = {
             let Some(p) = s.doc.para(at.story, &at.path) else { continue };
             (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)
@@ -240,7 +244,9 @@ pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
 
 pub fn outdent(s: &mut Session, _: &Value) -> CmdResult {
     let tab = s.doc.settings.default_tab.max(1.0);
-    for at in crate::cmd::selected_positions(s) {
+    let targets = crate::cmd::selected_positions(s);
+    check_fmt_unlocked(s, &targets)?;
+    for at in targets {
         let (num, left) = {
             let Some(p) = s.doc.para(at.story, &at.path) else { continue };
             (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)

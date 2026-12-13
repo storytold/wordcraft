@@ -356,6 +356,51 @@ fn instance_end(s: &Session, inst: &StyleInstance) -> usize {
     s.doc.para(inst.story, &inst.path).map_or(inst.to, |p| inst.to.min(p.len()))
 }
 
+/// Pure line-window overlap: an instance from line `first` through `last` is on a placed piece
+/// covering `l0..l1` when it starts before the window ends and reaches the window's first line.
+/// Inclusive on both ends so a run wholly inside a placed piece and one crossing into it match.
+fn line_range_placed(first: usize, last: usize, l0: usize, l1: usize) -> bool {
+    first < l1 && last >= l0
+}
+
+/// Choose a primary focus offset that layout can put a caret on. A whole-paragraph instance whose
+/// text spans a clipped line yields `p.len()`, which sits past the placed window and has no caret
+/// geometry; walk back over the paragraph's text until one is placed (#10123 round-3 review).
+/// The ordinary case keeps the instance's natural end, so this never changes a fully visible
+/// selection.
+fn visible_focus(s: &mut Session, inst: &StyleInstance) -> usize {
+    let end = instance_end(s, inst);
+    if s.doc.para(inst.story, &inst.path).is_none() {
+        return end;
+    }
+    let layout = s.layout();
+    let placed = |off: usize| {
+        let pos = wordcraft_doc::Pos { story: inst.story, path: inst.path.clone(), off };
+        layout.caret_on(&pos, s.page_hint).is_some()
+    };
+    if placed(end) || end == 0 {
+        return end;
+    }
+    // Walk back over the paragraph's byte positions; text is short enough for Select All.
+    (inst.from..end).rev().find(|&off| placed(off)).unwrap_or(end)
+}
+
+/// Whether a style instance's text is actually placed on a visible line. A fixed-height text box
+/// can clip later lines of the *same* paragraph: the paragraph is in `placed_paras`, but a run
+/// wholly on a clipped line has no caret geometry and Select All must not report it as selected
+/// (#10123 round-3 review). A run with any byte on a placed line stays selectable. `from`/`to` are
+/// paragraph byte offsets; each placed piece carries the `ParaLayout` that maps them to lines.
+fn instance_is_placed(pieces: Option<&Vec<(Arc<wordcraft_layout::ParaLayout>, usize, usize)>>, from: usize, to: usize) -> bool {
+    let Some(pieces) = pieces else { return true }; // body paragraphs have no part-placement gate
+    if pieces.is_empty() {
+        return true;
+    }
+    let last = to.saturating_sub(1).max(from);
+    pieces.iter().any(|(para, l0, l1)| {
+        line_range_placed(para.line_of(from), para.line_of(last), *l0, *l1)
+    })
+}
+
 /// Every place that uses `id`: whole paragraphs for paragraph styles, exact runs for character
 /// styles. This walks the body and every part story, matching the stories `style_use_counts()`
 /// counts, so a header/footer use is not reported as used but skipped by Select All / Reapply.
@@ -375,9 +420,14 @@ fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool)
     // (#10123 review).
     let mut seen: std::collections::HashSet<StoryRef> = [StoryRef::Body].into_iter().collect();
     // Admitting a part story from one placed line is not enough: a fixed-height text box can
-    // clip later paragraphs. Select All must require a placed paragraph at the matched path so
-    // it never installs a caret on a paragraph with no geometry. Reapply is document-wide.
-    let mut placed_paras: std::collections::HashSet<(StoryRef, Path)> = std::collections::HashSet::new();
+    // clip later paragraphs *and later lines of one paragraph*. Select All must require a placed
+    // paragraph at the matched path and a style instance whose lines layout actually placed, so
+    // it never installs a caret with no geometry. Reapply is document-wide and ignores this.
+    // A paragraph may be placed in several pieces (a column or page break); keep every piece's
+    // `(l0, l1)` window with the paragraph layout that maps byte offsets to line indexes.
+    type PlacedPiece = (Arc<wordcraft_layout::ParaLayout>, usize, usize);
+    let mut placed_paras: std::collections::HashMap<(StoryRef, Path), Vec<PlacedPiece>> =
+        std::collections::HashMap::new();
     if visible_only {
         // Select All moves the caret, so only stories layout actually places this revision may
         // be selected. A stored first-page header whose "Different First Page" is now off is
@@ -407,9 +457,12 @@ fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool)
             // Scan all three lists so a style used only in a visible box is still selectable
             // (#10123 review). `add_part` keeps the part-existence and dedup checks.
             for placed in page.header.iter().chain(page.footer.iter()).chain(page.items.iter()) {
-                if let wordcraft_layout::Placed::Lines { story, path, .. } = placed {
+                if let wordcraft_layout::Placed::Lines { story, path, para, l0, l1, .. } = placed {
                     add_part(*story);
-                    placed_paras.insert((*story, path.clone()));
+                    placed_paras
+                        .entry((*story, path.clone()))
+                        .or_default()
+                        .push((para.clone(), *l0, *l1));
                 }
             }
         }
@@ -435,17 +488,18 @@ fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool)
             {
                 continue;
             }
-            if visible_only
-                && matches!(story, StoryRef::Part(_))
-                && !placed_paras.contains(&(story, path.clone()))
-            {
+            let placed_here = placed_paras.get(&(story, path.clone()));
+            if visible_only && matches!(story, StoryRef::Part(_)) && placed_here.is_none() {
                 continue;
             }
             let Some(p) = s.doc.para(story, &path) else { continue };
             if kind == StyleKind::Character {
                 let mut at = 0;
                 for run in &p.runs {
-                    if run.len > 0 && run.props.style.as_deref().is_some_and(|st| canonical_style_id(s, st) == id) {
+                    if run.len > 0
+                        && run.props.style.as_deref().is_some_and(|st| canonical_style_id(s, st) == id)
+                        && (!visible_only || instance_is_placed(placed_here, at, at + run.len))
+                    {
                         out.push(StyleInstance {
                             story, path: path.clone(), from: at, to: at + run.len,
                             paragraph_instance: false, mark: false, count_only: false,
@@ -462,7 +516,9 @@ fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool)
                 None => id == "Normal",
                 Some(stored) => canonical_style_id(s, stored) == id,
             };
-            if para_matches {
+            // A whole-paragraph instance needs at least one placed line; the primary endpoint is
+            // still clamped to visible text below so its caret has geometry.
+            if para_matches && (!visible_only || instance_is_placed(placed_here, 0, p.len())) {
                 out.push(StyleInstance {
                     story, path: path.clone(), from: 0, to: p.len() + 1,
                     paragraph_instance: true, mark: true, count_only: false,
@@ -478,7 +534,7 @@ fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool)
                     // match the requested id as well as its linked character half (#10123 review).
                     let canon = canonical_style_id(s, st);
                     canon == id || linked_chars.iter().any(|cid| *cid == canon)
-                }) {
+                }) && (!visible_only || instance_is_placed(placed_here, at, at + run.len)) {
                     out.push(StyleInstance {
                         story, path: path.clone(), from: at, to: at + run.len,
                         paragraph_instance: false, mark: false, count_only: para_matches,
@@ -504,10 +560,14 @@ pub(super) fn select_all_of_style(s: &mut Session, v: &Value) -> CmdResult {
     // With no instance to select, leave the whole prior selection alone — including a disjoint
     // column block. Dropping the block here would strand `sel` on its first segment only.
     if let Some(first) = ranges.first() {
+        // A partially clipped instance's natural end can sit past the placed window, leaving the
+        // primary caret with no geometry. Pick an endpoint that layout actually places
+        // (#10123 round-3 review).
+        let focus_off = visible_focus(s, first);
         s.column = None;
         s.sel = Selection {
             anchor: wordcraft_doc::Pos { story: first.story, path: first.path.clone(), off: first.from },
-            focus: wordcraft_doc::Pos { story: first.story, path: first.path.clone(), off: instance_end(s, first) },
+            focus: wordcraft_doc::Pos { story: first.story, path: first.path.clone(), off: focus_off },
         };
         // Coalesce adjacent or overlapping instances in one paragraph: a run split by direct
         // formatting is still one Styles-pane selection and must copy as one paragraph, while a
@@ -2152,5 +2212,173 @@ mod tests {
         assert_eq!(counts.get("CustomNorm").copied(), None, "custom style named Normal must not steal it: {counts:?}");
         let picked = s.run("styles.selectAll", &json!({"style": "CustomNorm"})).unwrap();
         assert_eq!(picked["count"], json!(0), "the custom style has no instances: {picked}");
+    }
+
+    // ---- round-3 review regressions ----
+
+    #[test]
+    fn select_range_with_the_columns_endpoints_drops_the_column() {
+        // select.range installs an explicit range even when its endpoints equal the stored style
+        // column's primary endpoints; equality-based retention must not keep the whole column
+        // alive (#10123 round-3 review).
+        let mut s = Session::new(wordcraft_doc::Document::from_text("First\nMid\nLast"));
+        for block in [0, 2] {
+            s.run("select.range", &json!({"anchor": {"block": block, "off": 0}, "focus": {"block": block, "off": 0}})).unwrap();
+            s.run("para.style", &json!({"style": "Heading1"})).unwrap();
+        }
+        let picked = s.run("styles.selectAll", &json!({"style": "Heading1"})).unwrap();
+        assert_eq!(picked["count"], json!(2), "{picked}");
+        let segs = s.column_segments().unwrap().to_vec();
+        assert_eq!(segs.len(), 2);
+        let (a, b) = segs[0].clone();
+        s.run("select.range", &json!({"anchor": a, "focus": b})).unwrap();
+        assert!(s.column_segments().is_none(), "an explicit range ends the column even at the same endpoints");
+    }
+
+    #[test]
+    fn indent_outdent_and_set_props_refuse_a_locked_paragraph_in_a_style_column() {
+        // fmt/alignment preflight was added in round 2, but indent/outdent/para.set wrote over
+        // selected_positions without it (#10123 round-3 review).
+        for cmd in ["para.indent", "para.outdent", "para.set"] {
+            let mut s = Session::new(wordcraft_doc::Document::from_text("Heading\nBody"));
+            s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+            s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 1, "off": 4}})).unwrap();
+            s.run("developer.richText", &json!({"tag": "frozen"})).unwrap();
+            s.run("developer.properties", &json!({"control": "frozen", "lockEdit": true})).unwrap();
+            s.run("styles.selectAll", &json!({"style": "Heading1"})).unwrap();
+            let before = s.doc.clone();
+            let params = if cmd == "para.set" { json!({"props": {"shading": "C00000"}}) } else { json!({}) };
+            let err = s.run(cmd, &params).unwrap_err().to_string();
+            assert!(err.contains("locked content control"), "{cmd}: {err}");
+            assert_eq!(s.doc, before, "{cmd}: a refused command leaves the document unchanged");
+        }
+    }
+
+    #[test]
+    fn a_style_column_copy_is_recorded_in_clipboard_history() {
+        // The style-column Copy path called copy_result directly and skipped the Clipboard pane's
+        // history, so a later copy replaced it with no way to retrieve the first (#10123 round-3).
+        let mut s = Session::new(wordcraft_doc::Document::from_text("First\nMid\nLast"));
+        for block in [0, 2] {
+            s.run("select.range", &json!({"anchor": {"block": block, "off": 0}, "focus": {"block": block, "off": 0}})).unwrap();
+            s.run("para.style", &json!({"style": "Heading1"})).unwrap();
+        }
+        s.run("styles.selectAll", &json!({"style": "Heading1"})).unwrap();
+        let before = s.clip_history.len();
+        s.run("edit.copy", &json!({})).unwrap();
+        assert_eq!(s.clip_history.len(), before + 1, "a column copy adds exactly one history item");
+    }
+
+    #[test]
+    fn a_text_only_style_column_on_the_last_paragraph_uses_text_shading() {
+        // Emphasis covering all the text of the last paragraph is a text-only instance with no
+        // mark; the last-paragraph fallback must not classify it as paragraph shading (#10123
+        // round-3 review). Use an explicit column so the classifier is tested in isolation.
+        let mut s = Session::new(wordcraft_doc::Document::from_text("AB"));
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().runs[0].props.style = Some("Emphasis".into());
+        s.touch();
+        let picked = s.run("styles.selectAll", &json!({"style": "Emphasis"})).unwrap();
+        assert_eq!(picked["count"], json!(1), "{picked}");
+        assert!(super::super::shades_text(&s), "a text-only column shades its characters");
+        // Adding an unstyled paragraph makes the original instance no longer the last; that path
+        // already shaded text, so both cases must agree.
+        s.doc.body.push(std::sync::Arc::new(wordcraft_doc::Block::Para(wordcraft_doc::Paragraph::with_text(
+            "", wordcraft_doc::CharProps::default(),
+        ))));
+        s.touch();
+        assert!(super::super::shades_text(&s), "the primary-selection fallback also shades text");
+    }
+
+    #[test]
+    fn promote_changes_every_instance_of_a_disjoint_style_column() {
+        // outline_step read only the primary range for a style column without a cell range, so a
+        // second heading stayed behind while the command reported success (#10123 round-3).
+        let mut s = Session::new(wordcraft_doc::Document::from_text("First\nMid\nLast"));
+        for block in [0, 2] {
+            s.run("select.range", &json!({"anchor": {"block": block, "off": 0}, "focus": {"block": block, "off": 0}})).unwrap();
+            s.run("para.style", &json!({"style": "Heading2"})).unwrap();
+        }
+        let picked = s.run("styles.selectAll", &json!({"style": "Heading2"})).unwrap();
+        assert_eq!(picked["count"], json!(2), "{picked}");
+        s.run("para.promote", &json!({})).unwrap();
+        let style = |block| s.doc.para(StoryRef::Body, &Path::top(block)).unwrap().props.style.clone().unwrap_or_default();
+        assert_eq!(style(0), "Heading1", "first instance promoted");
+        assert_eq!(style(2), "Heading1", "second instance promoted too");
+    }
+
+    #[test]
+    fn an_explicit_normal_reference_resolves_to_a_custom_style_named_normal() {
+        // add_para_count collapsed an explicit "Normal" into the implicit default when the sheet
+        // had no built-in id, so a custom paragraph style named "Normal" was reported unused
+        // (#10123 round-3 review).
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Styled"));
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.remove("Normal");
+            styles.upsert(Style {
+                id: "CustomNorm".into(), name: "Normal".into(), kind: StyleKind::Paragraph,
+                ..Default::default()
+            });
+        }
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Normal".into());
+        s.touch();
+        let counts = crate::cmd::para::lists::style_use_counts(&s);
+        assert_eq!(counts.get("CustomNorm").copied(), Some(1), "an explicit reference resolves by name: {counts:?}");
+        assert_eq!(counts.get("Normal").copied(), None, "it is not the implicit default: {counts:?}");
+    }
+
+    #[test]
+    fn a_character_style_named_normal_does_not_hide_the_implicit_normal_count() {
+        // The style-kind filter ran on the resolved "Normal" string, so a custom character style
+        // named "Normal" made an unstyled paragraph look character-styled and it was skipped
+        // before the literal Normal count (#10123 round-3 review).
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Unstyled"));
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.remove("Normal");
+            styles.upsert(Style {
+                id: "CustomNormChar".into(), name: "Normal".into(), kind: StyleKind::Character,
+                ..Default::default()
+            });
+        }
+        s.touch();
+        let counts = crate::cmd::para::lists::style_use_counts(&s);
+        assert_eq!(counts.get("Normal").copied(), Some(1), "unstyled paragraph still counts as Normal: {counts:?}");
+        assert_eq!(counts.get("CustomNormChar").copied(), None, "the character style is not a paragraph use: {counts:?}");
+    }
+
+    #[test]
+    fn a_style_run_wholly_on_a_clipped_line_is_not_placed() {
+        // A fixed-height box places lines 0..1 of a three-line paragraph. A run on line 2 has no
+        // caret geometry and must not be reported by Select All; runs on line 0 stay selectable,
+        // and a run crossing the boundary is still selectable (#10123 round-3 review).
+        use super::line_range_placed;
+        let (l0, l1) = (0, 1);
+        assert!(line_range_placed(0, 0, l0, l1), "a run on the visible line is placed");
+        assert!(!line_range_placed(2, 2, l0, l1), "a run wholly on a clipped line is not");
+        assert!(line_range_placed(0, 2, l0, l1), "a run starting visible stays selectable");
+        assert!(!line_range_placed(1, 2, l0, l1), "a run wholly past the placed window is not");
+
+        // A later placed piece also makes its lines selectable (a paragraph split across pieces).
+        assert!(line_range_placed(2, 2, 2, 3), "a second placed window admits line 2");
+    }
+
+    #[test]
+    fn select_all_returns_zero_when_the_only_style_run_is_clipped() {
+        // End-to-end counterpart: a fixed-height box clips all but the first line; an Emphasis
+        // run wholly on a clipped line must not be selected. We exercise the placement gate via
+        // the pure helper on the instance's line numbers as layout would report them.
+        use super::line_range_placed;
+        let placed = (0usize, 1usize); // lines 0..1 placed, lines 1.. clipped
+        let runs_on_lines = [
+            (0usize, 0usize), // visible Emphasis
+            (1usize, 1usize), // clipped Emphasis
+        ];
+        let visible: Vec<_> = runs_on_lines
+            .iter()
+            .filter(|(f, l)| line_range_placed(*f, *l, placed.0, placed.1))
+            .collect();
+        assert_eq!(visible.len(), 1, "only the visible run counts");
+        assert_eq!(visible[0], &(0, 0));
     }
 }

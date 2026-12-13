@@ -139,7 +139,18 @@ pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
     // Outline view: the headings hidden under a collapsed heading move a level with it.
     let carried = crate::cmd::outline::hidden_subheadings(s);
     let (a, b) = s.sel.ordered();
-    let paths = if s.cell_range().is_some_and(|range| !range.stream) { crate::cmd::selected_paths(s) } else { s.doc.paths_between(&a, &b) };
+    // Styles › Select All Instances installs a disjoint column whose instances can sit in
+    // different stories. `selected_paths()` drops the story and `paths_between()` only reads
+    // the primary range, so either would promote/demote just the first instance while reporting
+    // success. Use the story-qualified targets whenever a column is active, and keep the old
+    // stream-range path for an ordinary contiguous selection (#10123 round-3 review).
+    let targets: Vec<(wordcraft_doc::StoryRef, wordcraft_doc::Path)> = if s.column_segments().is_some() {
+        crate::cmd::selected_positions(s).into_iter().map(|at| (at.story, at.path)).collect()
+    } else if s.cell_range().is_some_and(|range| !range.stream) {
+        crate::cmd::selected_paths(s).into_iter().map(|path| (a.story, path)).collect()
+    } else {
+        s.doc.paths_between(&a, &b).into_iter().map(|path| (a.story, path)).collect()
+    };
     // The heading before the selection, for promoted body text.
     let before = s
         .doc
@@ -150,14 +161,14 @@ pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
         .last()
         .unwrap_or(1);
     let mut changed = false;
-    for path in paths {
-        let Some(p) = s.doc.para(a.story, &path) else { continue };
+    for (story, path) in targets {
+        let Some(p) = s.doc.para(story, &path) else { continue };
         let list = p.props.numbering.filter(|n| n.num != 0);
         let target = match (list, heading_level(s, &p.props)) {
             (Some(n), _) => {
                 let level = if promote { n.level.saturating_sub(1) } else { n.level.saturating_add(1).min(8) };
                 if level != n.level {
-                    let para = s.doc.para_mut(a.story, &path)?;
+                    let para = s.doc.para_mut(story, &path)?;
                     para.props.numbering = Some(NumRef { num: n.num, level });
                     // As Tab / Shift+Tab: the item takes the new level's indents (#8905).
                     super::format::drop_direct_indents(&mut para.props);
@@ -173,7 +184,7 @@ pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
         };
         let Some(n) = target else { continue };
         let id = ensure_heading_style(s, n);
-        let para = s.doc.para_mut(a.story, &path)?;
+        let para = s.doc.para_mut(story, &path)?;
         para.props.style = Some(id);
         para.props.outline_level = None;
         para.touch();

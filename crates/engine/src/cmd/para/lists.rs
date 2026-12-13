@@ -175,12 +175,14 @@ fn add_run_count(counts: &mut BTreeMap<String, usize>, sheet: &wordcraft_doc::St
     add_count_with(counts, sheet, id, true);
 }
 
-fn add_para_count(counts: &mut BTreeMap<String, usize>, sheet: &wordcraft_doc::StyleSheet, id: &str) {
-    // An unstyled paragraph is the literal built-in id "Normal" even in a native document that
-    // does not store that style. Resolving it by display name would attribute those paragraphs
-    // to a custom style merely named "Normal" (#10123 round-2 review). Explicit references keep
-    // the normal id-or-name lookup in `add_count_with`.
-    if id == "Normal" && sheet.get("Normal").is_none() {
+fn add_para_count(counts: &mut BTreeMap<String, usize>, sheet: &wordcraft_doc::StyleSheet, id: &str, implicit: bool) {
+    // An absent `props.style` is the literal built-in id "Normal" even in a native document that
+    // does not store that style. Resolving it by display name would attribute those paragraphs to
+    // a custom style merely named "Normal" (#10123 round-2 review). Crucially this is decided by
+    // whether the reference is *absent*, not by the resolved string: an explicit `"Normal"` must
+    // still go through the id-or-name lookup so a custom paragraph style named "Normal" is
+    // counted (#10123 round-3 review).
+    if implicit {
         *counts.entry("Normal".to_string()).or_insert(0) += 1;
         return;
     }
@@ -210,13 +212,19 @@ pub fn style_use_counts(s: &Session) -> BTreeMap<String, usize> {
         for b in blocks {
             match &**b {
                 Block::Para(p) => {
+                    // Distinguish an absent style from an explicit one *before* the style-kind
+                    // filter. Resolving the absent style first made a custom character style named
+                    // "Normal" look like the paragraph's style, so the paragraph was skipped and
+                    // never reached the literal `Normal` count (#10123 round-3 review).
+                    let implicit = p.props.style.is_none();
                     let id = p.props.style.clone().unwrap_or_else(|| sheet.resolve_para(&p.props).style);
                     // `para.set` can store a character-style id in paragraph properties. That is a
                     // raw reference, not an actionable instance: Select All / Reapply for character
                     // styles only match runs. Counting it here makes Manage Styles report `inUse`
-                    // and `useCount` for a style no action can find (#10123 round-10 review).
-                    if !sheet.find(&id).is_some_and(|st| st.kind == StyleKind::Character) {
-                        add_para_count(counts, sheet, &id);
+                    // and `useCount` for a style no action can find (#10123 round-10 review). An
+                    // implicit reference is never that: it is the built-in default paragraph style.
+                    if implicit || !sheet.find(&id).is_some_and(|st| st.kind == StyleKind::Character) {
+                        add_para_count(counts, sheet, &id, implicit);
                     }
                     for r in &p.runs {
                         if let Some(id) = &r.props.style {
@@ -226,7 +234,7 @@ pub fn style_use_counts(s: &Session) -> BTreeMap<String, usize> {
                 }
                 Block::Table(t) => {
                     if let Some(id) = &t.props.style {
-                        add_para_count(counts, sheet, id);
+                        add_para_count(counts, sheet, id, false);
                     }
                     for row in &t.rows {
                         for cell in &row.cells {

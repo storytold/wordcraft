@@ -336,11 +336,24 @@ pub fn shades_text(s: &Session) -> bool {
     // paragraph and call whole-paragraph text shading; inspect the original column endpoints
     // first (#10123 round-2 review). Partial character-style runs never carry a mark.
     if styles::is_style_column(s)
-        && s.column_segments().is_some_and(|segs| {
-            segs.iter().any(|(_, b)| s.doc.para(b.story, &b.path).is_some_and(|p| b.off > p.len()))
-        })
+        && let Some(segs) = s.column_segments()
     {
-        return false;
+        // A mark-bearing instance is a whole-paragraph selection: shade the paragraph.
+        if segs.iter().any(|(_, b)| s.doc.para(b.story, &b.path).is_some_and(|p| b.off > p.len())) {
+            return false;
+        }
+        // A text-only column shades its characters, even when the primary selection covers all
+        // the text of a story's last paragraph. The paragraph fallback below cannot see that
+        // the column carries an exact run with no mark, so it would shade the whole paragraph
+        // (#10123 round-3 review). Keep ordinary (non-column) selections on that heuristic.
+        if segs.iter().any(|(from, to)| {
+            from.story == to.story
+                && from.path == to.path
+                && from.off < to.off
+                && s.doc.para(from.story, &from.path).is_some_and(|p| to.off <= p.len())
+        }) {
+            return true;
+        }
     }
     let last = s.doc.next_para(a.story, &a.path).is_none_or(|q| q.parent() != a.path.parent());
     !(last && a.off == 0 && b.off >= p.len())

@@ -267,6 +267,14 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
         None => s.doc.copy_range(&a, &b),
     };
     let text = f.clipboard_text();
+    copy_result_with_history(s, f, text)
+}
+
+/// Export a copy to the clipboard and record it in the Clipboard pane history. Both the ordinary
+/// Copy/Cut path and the style-column path call `copy_result`; share the history write here so a
+/// column copy is retrievable from the pane after a later copy replaces the clipboard
+/// (#10123 round-3 review). The item is added only after `copy_result` exported successfully.
+pub(crate) fn copy_result_with_history(s: &mut Session, f: Fragment, text: String) -> CmdResult {
     let r = copy_result(s, f, text)?;
     if let Some(f) = &s.clipboard {
         s.clip_history.push(f, &s.clipboard_text);
