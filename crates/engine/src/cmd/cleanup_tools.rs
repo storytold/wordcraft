@@ -366,7 +366,19 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
 /// table style verbatim, so a style named only there must survive cleanup (#10127 full-review
 /// finding 4901852854). Dependencies of table styles being removed are excluded by the caller.
 fn style_char_deps(st: &wordcraft_doc::styles::Style) -> Vec<String> {
-    let mut out = vec![st.chr.style.clone(), st.para.style.clone()].into_iter().flatten().collect::<Vec<_>>();
+    // A retained definition can name a dependency in its live char/paragraph properties or in the
+    // pre-change properties of an unresolved fmtChange. Native save writes both verbatim, so
+    // collect current and old ids exactly like the content region scan does; a definition being
+    // deleted is skipped by both callers and must not keep its own dependencies alive (#10127
+    // review).
+    let mut out = Vec::new();
+    let mut direct = BTreeSet::new();
+    collect_run_props_style(Some(&st.chr), &mut direct);
+    out.extend(direct);
+    out.extend(st.para.style.clone());
+    if let Some(Some(id)) = st.para.fmt_change.as_ref().map(|c| &c.old.style) {
+        out.push(id.clone());
+    }
     if let Some(table) = &st.table {
         for part in wordcraft_doc::styles::TablePart::ALL {
             // A retained region can carry a style only in fmtChange.old with the live chr.style
@@ -2176,6 +2188,53 @@ mod tests {
         assert!(s.doc.styles.get("OldHeaderFace").is_some(), "the retained table region's old style id must survive");
     }
 
+    #[test]
+    fn cleanup_keeps_nested_old_style_ids_in_a_retained_definition() {
+        // A retained (built-in) definition can name a style only in its own char/para fmtChange.old
+        // with the live style unset. Native save writes that id verbatim, so a retained definition
+        // must seed it like the region scan does; a definition being deleted must not (#10127
+        // review finding, cleanup_tools.rs:369).
+        let mut s = session();
+        {
+            let styles = Arc::make_mut(&mut s.doc.styles);
+            let mut keep = style("KeptFace", "Kept Face", StyleKind::Character);
+            keep.builtin = true;
+            keep.chr = CharProps {
+                fmt_change: Some(Box::new(PropChange {
+                    rev: 0,
+                    old: CharProps { style: Some("NestedOldChar".into()), ..Default::default() },
+                })),
+                ..Default::default()
+            };
+            keep.para = ParaProps {
+                fmt_change: Some(Box::new(PropChange {
+                    rev: 0,
+                    old: ParaProps { style: Some("NestedOldPara".into()), ..Default::default() },
+                })),
+                ..Default::default()
+            };
+            styles.styles.push(keep);
+            styles.styles.push(style("NestedOldChar", "Nested Old Char", StyleKind::Character));
+            styles.styles.push(style("NestedOldPara", "Nested Old Para", StyleKind::Paragraph));
+            // A definition that WILL be deleted points at another old id: that dependency must be
+            // excluded, proving the new collection still skips deleted definitions.
+            let mut doomed = style("Doomed", "Doomed", StyleKind::Character);
+            doomed.chr = CharProps {
+                fmt_change: Some(Box::new(PropChange {
+                    rev: 0,
+                    old: CharProps { style: Some("OnlyDoomedOld".into()), ..Default::default() },
+                })),
+                ..Default::default()
+            };
+            styles.styles.push(doomed);
+            styles.styles.push(style("OnlyDoomedOld", "Only Doomed Old", StyleKind::Character));
+        }
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("NestedOldChar").is_some(), "retained chr.fmtChange.old.style must survive");
+        assert!(s.doc.styles.get("NestedOldPara").is_some(), "retained para.fmtChange.old.style must survive");
+        assert!(s.doc.styles.get("OnlyDoomedOld").is_none(), "a deleted definition's dependency must not be kept");
+    }
+
     // ---- outside-diff findings: story-aware paragraph-command targets under Select All Tables ----
 
     fn cross_story_tables_with_bold_ordinary() -> (Session, u32) {
@@ -2292,6 +2351,57 @@ mod tests {
             "header table cell was promoted in its own story");
         assert_eq!(s.doc.styles.resolve_para(&s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().props).style, "Normal",
             "the ordinary paragraph between the tables is outside the table selection");
+    }
+
+    #[test]
+    fn table_paragraph_outline_does_not_carry_hidden_headings() {
+        // In Outline view a collapsed heading carries its hidden subheadings along on promote.
+        // A table-paragraph selection (Select All Tables) must skip that carry: the selection is
+        // exact cross-story targets, so the collapsed ordinary heading outside the tables must not
+        // be changed (#10127 review finding, para/outline.rs:151).
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "p1\nOuter\nInner\np4"})).unwrap();
+        // Two tables around a folded heading: Select All Tables spans body blocks 0..3, so a
+        // collapsed heading between them WOULD be picked up by hidden_subheadings if the carry
+        // were not skipped for table-paragraph selections.
+        for (i, style_id) in [(1, "Heading1"), (2, "Heading2")] {
+            s.sel = crate::Selection::caret(Pos::body(i, 0));
+            s.run("para.style", &json!({"style": style_id})).unwrap();
+        }
+        let tbl = |text: &str| {
+            let mut t = Table::new(1, 1, 100.0);
+            t.rows[0].cells[0] = wordcraft_doc::Cell::with_text(text);
+            Arc::new(Block::Table(t))
+        };
+        s.doc.body[0] = tbl("left");
+        s.doc.body[3] = tbl("right");
+        s.run("view.outline", &json!({})).unwrap();
+        s.sel = crate::Selection::caret(Pos::body(1, 0));
+        s.run("outline.toggle", &json!({"block": 1})).unwrap();
+        assert!(!s.view.outline.collapsed.is_empty(), "the outer heading is collapsed");
+        let inner_before = s.doc.styles.resolve_para(&s.doc.para(StoryRef::Body, &Path::top(2)).unwrap().props).style;
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        s.run("para.promote", &json!({})).unwrap();
+        let inner_after = s.doc.styles.resolve_para(&s.doc.para(StoryRef::Body, &Path::top(2)).unwrap().props).style;
+        assert_eq!(inner_after, inner_before, "the hidden subheading outside the tables must not be carried");
+    }
+
+    #[test]
+    fn ribbon_outline_promote_keeps_the_table_paragraph_selection() {
+        // The ribbon `outline.promote` delegates to `para.promote` with `run_joined`. The column
+        // dispatch must pass that delegate through with the full table-paragraph selection; the
+        // generic mutating fallback would collapse to the first segment and change only one cell
+        // (#10127 review, outside-diff column.rs:201).
+        let (mut s, header) = cross_story_tables_with_bold_ordinary();
+        s.run("outline.promote", &json!({})).unwrap();
+        let body_cell = Path(vec![1, 0, 0, 0]);
+        let header_cell = Path(vec![0, 0, 0, 0]);
+        assert_eq!(s.doc.styles.resolve_para(&s.doc.para(StoryRef::Body, &body_cell).unwrap().props).style, "Heading1",
+            "outline.promote delegate must promote the body table cell");
+        assert_eq!(s.doc.styles.resolve_para(&s.doc.para(StoryRef::Part(header), &header_cell).unwrap().props).style, "Heading1",
+            "outline.promote delegate must promote the header table cell in its own story");
+        assert_eq!(s.doc.styles.resolve_para(&s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().props).style, "Normal",
+            "the ordinary paragraph between the tables stays outside the selection");
     }
 
 }

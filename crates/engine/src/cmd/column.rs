@@ -198,7 +198,13 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         "format.changeCase" => per_row(s, run, v, &segs, EmptyCellFormat::Skip),
         "format.clear" => per_row(s, run, v, &segs, EmptyCellFormat::Clear),
         "format.resetChar" => per_row(s, run, v, &segs, EmptyCellFormat::Reset),
-        _ if id.starts_with("format.") || id.starts_with("para.") || id == "select.column" => run(s, v),
+        // These ribbon delegates call a `para.*` command with `run_joined`, so they depend on the
+        // full table-paragraph selection and column state surviving into that delegate. The
+        // generic mutating fallback below would collapse to one segment and clear column, changing
+        // only the first cell. Keep the pass-through for them; unrelated mutating commands still
+        // collapse (#10127 review, outside-diff).
+        _ if id.starts_with("format.") || id.starts_with("para.") || id == "select.column"
+            || matches!(id, "outline.promote" | "outline.demote") => run(s, v),
         // Pasting formatting (the format painter) leaves the text alone.
         _ if mutates && (id.starts_with("text.") || (id.starts_with("edit.paste") && id != "edit.pasteFormat")) => {
             delete(s, &segs)?;

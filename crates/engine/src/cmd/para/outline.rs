@@ -147,15 +147,22 @@ fn preceding_heading_level(s: &Session, story: wordcraft_doc::StoryRef, path: &w
 /// promoted becomes a heading at the level of the heading before it (Heading 1 when there is
 /// none) and can't be demoted further; a list item changes list level like Shift+Tab / Tab.
 pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
-    // Outline view: the headings hidden under a collapsed heading move a level with it.
-    let carried = crate::cmd::outline::hidden_subheadings(s);
+    let table_paragraphs = s.column.as_ref().is_some_and(|c| c.table_paragraphs);
+    // Outline view: the headings hidden under a collapsed heading move a level with it. A
+    // table-paragraph selection resolves to exact cross-story targets, so a carry computed from
+    // the merged selection would also move collapsed headings outside the selected tables. Skip
+    // the carry there; ordinary collapsed-heading selections keep it (#10127 review).
+    let carried = if table_paragraphs {
+        Vec::new()
+    } else {
+        crate::cmd::outline::hidden_subheadings(s)
+    };
     let (a, b) = s.sel.ordered();
     // `tools.selectAllTables` merges body/header/footer cell segments into one stream range;
     // walking that range would promote the ordinary paragraphs between tables, and resolving
     // their paths in the focus story would miss cells in other stories. Use the exact
     // (story, path) targets when that selection mode is active, and keep the ordinary path/range
     // behaviour otherwise (#10127 review, outside-diff).
-    let table_paragraphs = s.column.as_ref().is_some_and(|c| c.table_paragraphs);
     let targets: Vec<(wordcraft_doc::StoryRef, wordcraft_doc::Path)> = if table_paragraphs {
         crate::cmd::selected_para_targets(s)
     } else if s.cell_range().is_some_and(|range| !range.stream) {
@@ -163,13 +170,41 @@ pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
     } else {
         s.doc.paths_between(&a, &b).into_iter().map(|p| (a.story, p)).collect()
     };
-    // The heading before the selection, for promoted body text. Cross-story table targets get
-    // their own story's preceding heading inside the loop below.
-    let before = preceding_heading_level(s, a.story, &a.path);
+    // Heading context for promoted body text: one pass per story, keeping the last heading level
+    // seen at each selected paragraph, instead of rescanning the whole story for every table
+    // paragraph. The ordinary single-story baseline is computed only when promote actually uses
+    // it — demotion and list-level changes never read it (#10127 review).
+    let mut heading_before: std::collections::HashMap<(wordcraft_doc::StoryRef, wordcraft_doc::Path), u8> = std::collections::HashMap::new();
+    if promote {
+        if table_paragraphs {
+            let mut wanted: std::collections::HashMap<wordcraft_doc::StoryRef, std::collections::BTreeSet<wordcraft_doc::Path>> = std::collections::HashMap::new();
+            for (story, path) in &targets {
+                wanted.entry(*story).or_default().insert(path.clone());
+            }
+            for (story, paths) in wanted {
+                let mut level = 1u8;
+                for path in s.doc.para_paths(story) {
+                    if paths.contains(&path) {
+                        heading_before.insert((story, path.clone()), level);
+                    }
+                    if let Some(q) = s.doc.para(story, &path)
+                        && let Some(h) = heading_level(s, &q.props)
+                    {
+                        level = h;
+                    }
+                }
+            }
+        } else {
+            let before = preceding_heading_level(s, a.story, &a.path);
+            for (story, path) in &targets {
+                heading_before.insert((*story, path.clone()), before);
+            }
+        }
+    }
     let mut changed = false;
     for (story, path) in targets {
         let Some(p) = s.doc.para(story, &path) else { continue };
-        let before = if table_paragraphs { preceding_heading_level(s, story, &path) } else { before };
+        let before = *heading_before.get(&(story, path.clone())).unwrap_or(&1);
         let list = p.props.numbering.filter(|n| n.num != 0);
         let target = match (list, heading_level(s, &p.props)) {
             (Some(n), _) => {
