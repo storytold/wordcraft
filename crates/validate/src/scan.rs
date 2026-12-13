@@ -711,6 +711,8 @@ struct Frame {
     tc_known_block: bool,
     /// A direct child of unresolved namespace named like a block element was seen in this cell.
     tc_unresolved_candidate: bool,
+    /// A direct-child entity reference whose replacement was not examined was seen in this cell.
+    tc_unchecked_entity: bool,
     /// None also represents an unknown last block in skipped AlternateContent.
     tc_last_block: Option<TcEnd>,
     is_del: bool,
@@ -1434,6 +1436,7 @@ fn handle_general_ref_event(
                 entity_refs.unresolved_subset = true;
             }
             mark_alt_selection_unresolved_for_entity(state);
+            mark_tc_unchecked_entity(state);
             false
         }
         GeneralRefOutcome::UncheckedReplacement => {
@@ -1444,6 +1447,7 @@ fn handle_general_ref_event(
             }
             state.fld_state_unknown = true;
             mark_alt_selection_unresolved_for_entity(state);
+            mark_tc_unchecked_entity(state);
             false
         }
     }
@@ -1468,6 +1472,24 @@ fn mark_alt_selection_unresolved_for_entity(state: &mut State) {
         && !ctx.selected_seen
     {
         ctx.selection_unresolved = true;
+    }
+}
+
+/// Mark the immediately enclosing `w:tc` frame when an unexamined named entity reference occurs as
+/// a direct child (its unexpanded replacement text could deliver a block element such as `<w:p/>`).
+fn mark_tc_unchecked_entity(state: &mut State) {
+    observation_contract! {
+        rules: "STRUCT-TC-NO-P";
+        collections: "field.frames*1";
+        scope: "direct-child unexamined entity reference in an open w:tc cell";
+        loss: "XML event/depth budget";
+        fallback: "mark the immediately enclosing table cell so STRUCT-TC-NO-P is withheld (Incomplete) instead of manufactured; leave cells with known block content and outer cells for which the entity is not a direct child unaffected";
+        package_loss: "independent";
+    }
+    if let Some(f) = state.frames.last_mut()
+        && f.is_tc
+    {
+        f.tc_unchecked_entity = true;
     }
 }
 
@@ -1749,6 +1771,7 @@ fn frame_for(id: &ElemId) -> Frame {
         tc_has_block: false,
         tc_known_block: false,
         tc_unresolved_candidate: false,
+        tc_unchecked_entity: false,
         tc_last_block: None,
         is_del: w && local == "del",
         is_wrapper: w && matches!(local, "ins" | "del" | "moveFrom" | "moveTo"),
@@ -1778,11 +1801,12 @@ fn close_cell(state: &mut State, f: &Frame, part: &str, role: PartRole, acc: &mu
     if f.tc_has_block && f.tc_last_block == Some(TcEnd::Other) {
         acc.add(&crate::STRUCT_END_P, Some(part.to_string()), format!("w:tc in {part} does not end with a paragraph"));
     }
-    if !f.tc_has_block {
+    if !f.tc_has_block && !f.tc_unchecked_entity {
         acc.add(&crate::STRUCT_TC_NO_P, Some(part.to_string()), format!("w:tc in {part} has no block-level content"));
     }
-    // A cell whose only block-level candidate is an element of unresolved namespace was not judged.
-    if f.tc_unresolved_candidate && !f.tc_known_block {
+    // A cell whose only block-level candidate is an element of unresolved namespace or an
+    // unexamined direct-child entity reference was not judged.
+    if (f.tc_unresolved_candidate || f.tc_unchecked_entity) && !f.tc_known_block {
         state.withheld.insert("STRUCT-TC-NO-P");
     }
 }

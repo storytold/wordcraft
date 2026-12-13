@@ -11237,6 +11237,20 @@ mod entity_spelling_8183_tests {
         zip_parts(&parts)
     }
 
+    fn table_cell_package(doctype: &str, cell_body: &str) -> Vec<u8> {
+        let ct = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+        );
+        let pkg_rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        );
+        let doc = format!(
+            r#"<?xml version="1.0"?>{doctype}<w:document xmlns:w="{NS_W}"><w:body><w:tbl><w:tr><w:tc>{cell_body}</w:tc></w:tr></w:tbl><w:p/></w:body></w:document>"#
+        );
+        zip_parts(&[("[Content_Types].xml", ct), ("_rels/.rels", pkg_rels), ("word/document.xml", doc)])
+    }
+
     #[test]
     fn case1_commentex_literal_and_negative_controls() {
         let literal_ext = format!(
@@ -11336,5 +11350,63 @@ mod entity_spelling_8183_tests {
             "entity-spelled w15:paraId must not manufacture COMMENTEX-LINK: {report:?}"
         );
         assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+    }
+
+    #[test]
+    fn case2_cell_literal_and_empty_controls() {
+        // Control 1: literal <w:p/> passes cleanly.
+        let literal_pass = doc_check(&table_cell_package("", "<w:p/>"));
+        assert_eq!(literal_pass.verdict, Verdict::Pass, "{literal_pass:?}");
+        assert!(literal_pass.findings.is_empty(), "{literal_pass:?}");
+
+        // Control 2: genuinely empty cell fails with STRUCT-TC-NO-P.
+        let empty_cell = doc_check(&table_cell_package("", ""));
+        assert_eq!(empty_cell.verdict, Verdict::Fail, "{empty_cell:?}");
+        assert!(empty_cell.findings.iter().any(|f| f.rule == "STRUCT-TC-NO-P"), "{empty_cell:?}");
+
+        // Control 3: plain-text entity (no markup or nested refs -> Ok by scan_general_ref)
+        // cannot deliver a block element, so STRUCT-TC-NO-P still fires (Fail).
+        let plain_text = doc_check(&table_cell_package(r#"<!DOCTYPE w:document [<!ENTITY txt "hello">]>"#, "&txt;"));
+        assert_eq!(plain_text.verdict, Verdict::Fail, "{plain_text:?}");
+        assert!(plain_text.findings.iter().any(|f| f.rule == "STRUCT-TC-NO-P"), "{plain_text:?}");
+
+        // Control 4: entity ref inside a non-tc child (<w:r>&para;</w:r>) cannot deliver a direct block child of w:tc.
+        let nested_in_run = doc_check(&table_cell_package(r#"<!DOCTYPE w:document [<!ENTITY para "<w:p/>">]>"#, "<w:r>&para;</w:r>"));
+        assert_eq!(nested_in_run.verdict, Verdict::Fail, "{nested_in_run:?}");
+        assert!(nested_in_run.findings.iter().any(|f| f.rule == "STRUCT-TC-NO-P"), "{nested_in_run:?}");
+    }
+
+    #[test]
+    fn case2_cell_entity_delivered_paragraph_withholds_struct_tc_no_p() {
+        let para_bytes = table_cell_package(r#"<!DOCTYPE w:document [<!ENTITY para "<w:p/>">]>"#, "&para;");
+        let para_report = doc_check(&para_bytes);
+        assert!(
+            !para_report.findings.iter().any(|f| f.rule == "STRUCT-TC-NO-P"),
+            "entity-delivered <w:p/> must withhold STRUCT-TC-NO-P: {para_report:?}"
+        );
+        assert_eq!(para_report.verdict, Verdict::Incomplete, "{para_report:?}");
+        assert!(para_report.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{para_report:?}");
+        let full_para = validate_bytes(&para_bytes);
+        assert!(!full_para.findings.iter().any(|f| f.rule == "STRUCT-TC-NO-P"), "{full_para:?}");
+    }
+
+    #[test]
+    fn case2_cell_entity_non_paragraph_markup_and_known_block_variants() {
+        // Non-paragraph markup (<w:r/>) is classified UncheckedReplacement (scanner does not examine
+        // replacement markup), so STRUCT-TC-NO-P is withheld (Incomplete, NOT Fail).
+        let run_markup = doc_check(&table_cell_package(r#"<!DOCTYPE w:document [<!ENTITY run "<w:r/>">]>"#, "&run;"));
+        assert!(!run_markup.findings.iter().any(|f| f.rule == "STRUCT-TC-NO-P"), "{run_markup:?}");
+        assert_eq!(run_markup.verdict, Verdict::Incomplete, "{run_markup:?}");
+
+        // Entity from an unresolvable DOCTYPE subset (UnresolvedSubset) also withholds STRUCT-TC-NO-P.
+        let unresolved_subset = doc_check(&table_cell_package(r#"<!DOCTYPE w:document [<!ENTITY % pe "<!ENTITY para '<w:p/>'>">%pe;]>"#, "&para;"));
+        assert!(!unresolved_subset.findings.iter().any(|f| f.rule == "STRUCT-TC-NO-P"), "{unresolved_subset:?}");
+        assert_eq!(unresolved_subset.verdict, Verdict::Incomplete, "{unresolved_subset:?}");
+
+        // Cell with known block content AND an entity ref still has no STRUCT-TC-NO-P finding.
+        let with_known = doc_check(&table_cell_package(r#"<!DOCTYPE w:document [<!ENTITY para "<w:p/>">]>"#, "<w:p/>&para;"));
+        assert!(!with_known.findings.iter().any(|f| f.rule == "STRUCT-TC-NO-P"), "{with_known:?}");
+        assert_eq!(with_known.verdict, Verdict::Incomplete, "{with_known:?}");
+        assert!(!with_known.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{with_known:?}");
     }
 }
