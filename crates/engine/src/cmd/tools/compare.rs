@@ -396,7 +396,8 @@ fn adopt_revised_blocks(
 /// Top-level body alignment facts captured by [`diff_blocks`] for [`reconcile_deleted_sections`].
 #[derive(Default)]
 struct BodySectionTrace {
-    /// Matched `(old_block_idx, new_block_idx)` pairs from `Op::Same` and paired `word_diff`.
+    /// Matched `(old_block_idx, new_block_idx)` pairs from `Op::Same` and changed paragraph pairs
+    /// that share body content (or match section breaks on both sides).
     block_matches: Vec<(usize, usize)>,
     /// `(out_block_idx, old_block_idx)` for each section-break paragraph in `out` originating from `old`.
     out_breaks: Vec<(usize, usize)>,
@@ -541,18 +542,24 @@ fn diff_blocks(
         match ops.get(k) {
             Some(Op::Same) => {
                 let (a, b) = (old.get(i), new.get(j));
-                if let Some(trace) = body_trace.as_deref_mut() {
-                    trace.block_matches.push((i, j));
-                }
                 // The revised block, with its formatting and object changes tracked.
                 if let (Some(Block::Para(pa)), Some(Block::Para(pb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
                     if !same_objects(&doc.parts, ctx.opts, pa, pb) {
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
                         let p = word_diff(doc, pa, pb, ctx);
+                        if let Some(trace) = body_trace.as_deref_mut()
+                            && ((pa.section.is_some() && pb.section.is_some())
+                                || paragraphs_share_body_content(&doc.parts, ctx.opts, pa, pb, ctx.budget))
+                        {
+                            trace.block_matches.push((i, j));
+                        }
                         push_matched_para(doc, (pa, pb), p, (i, false), (&mut out, body_trace.as_deref_mut()), ctx);
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
+                        if let Some(trace) = body_trace.as_deref_mut() {
+                            trace.block_matches.push((i, j));
+                        }
                         let mut p = pb.clone();
                         if ctx.opts.formatting && pa.text == pb.text {
                             let before = doc.revisions.len();
@@ -564,8 +571,14 @@ fn diff_blocks(
                         push_matched_para(doc, (pa, pb), p, (i, true), (&mut out, body_trace.as_deref_mut()), ctx);
                     }
                 } else if let (Some(Block::Table(ta)), Some(Block::Table(tb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
+                    if let Some(trace) = body_trace.as_deref_mut() {
+                        trace.block_matches.push((i, j));
+                    }
                     diff_matched_table(doc, (a, ta), (b, tb), ctx, depth, &mut out);
                 } else if let Some(x) = b.or(a) {
+                    if let Some(trace) = body_trace.as_deref_mut() {
+                        trace.block_matches.push((i, j));
+                    }
                     out.push(x.clone());
                 }
                 i += 1;
@@ -584,10 +597,13 @@ fn diff_blocks(
                     let break_mismatch = track_sections && (is_empty_section_break(a_ref) != is_empty_section_break(b_ref));
                     match (a_ref, b_ref) {
                         (Some(Block::Para(pa)), Some(Block::Para(pb))) if !break_mismatch => {
-                            if let Some(trace) = body_trace.as_deref_mut() {
+                            let p = word_diff(doc, pa, pb, ctx);
+                            if let Some(trace) = body_trace.as_deref_mut()
+                                && ((pa.section.is_some() && pb.section.is_some())
+                                    || paragraphs_share_body_content(&doc.parts, ctx.opts, pa, pb, ctx.budget))
+                            {
                                 trace.block_matches.push((i + x, j + x));
                             }
-                            let p = word_diff(doc, pa, pb, ctx);
                             push_matched_para(doc, (pa, pb), p, (i + x, false), (&mut out, body_trace.as_deref_mut()), ctx);
                         }
                         _ => {
@@ -4137,6 +4153,46 @@ fn para_exceeds_char_limit(p: &Paragraph, limit: usize) -> bool {
     } else {
         p.plain_text().chars().take(limit.saturating_add(1)).count() > limit
     }
+}
+
+/// Whether two changed paragraphs genuinely share body content for section-identity tracing,
+/// independent of word vs. character diff granularity (`opts.characters`).
+///
+/// Requires at least one shared whitespace-delimited word containing an alphanumeric character
+/// (respecting `opts.case`) or a matching non-text inline object, so coincidental punctuation or
+/// single-character suffix matches (such as `"Old."` vs. `"New."` in character mode) never count
+/// as shared section body. The non-text object scan is charged against `budget`.
+fn paragraphs_share_body_content(
+    parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+    opts: &CompareOptions,
+    a: &Paragraph,
+    b: &Paragraph,
+    budget: &mut u64,
+) -> bool {
+    let norm_word = |w: &str| -> Option<String> {
+        if !w.chars().any(char::is_alphanumeric) {
+            return None;
+        }
+        Some(if opts.case { w.to_string() } else { w.to_lowercase() })
+    };
+    let a_plain = a.plain_text();
+    let b_plain = b.plain_text();
+    let a_words: std::collections::HashSet<String> = a_plain.split_whitespace().filter_map(norm_word).collect();
+    if !a_words.is_empty() && b_plain.split_whitespace().filter_map(norm_word).any(|w| a_words.contains(&w)) {
+        return true;
+    }
+    let a_obj_count = a.objects.iter().filter(|o| o.plain_text().is_empty()).count();
+    let b_obj_count = b.objects.iter().filter(|o| o.plain_text().is_empty()).count();
+    if a_obj_count == 0 || b_obj_count == 0 {
+        return false;
+    }
+    let pairs = (a_obj_count as u64).saturating_mul(b_obj_count as u64);
+    if pairs > *budget {
+        return false;
+    }
+    *budget = budget.saturating_sub(pairs);
+    let a_objs: Vec<Key> = a.objects.iter().filter(|o| o.plain_text().is_empty()).map(|o| obj_key(parts, o)).collect();
+    b.objects.iter().filter(|o| o.plain_text().is_empty()).any(|o| a_objs.contains(&obj_key(parts, o)))
 }
 
 /// Diffs two matched paragraphs either at word granularity or at character granularity according

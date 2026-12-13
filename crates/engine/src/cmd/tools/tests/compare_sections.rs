@@ -3412,3 +3412,116 @@ fn header_signature_bucket_key_separates_run_colors_without_quadratic_probes() {
         stats.sig_eq_probes
     );
 }
+
+/// #6276 CR6 finding (thread 4872740710): a changed-block positional paragraph pair that shares no
+/// alphanumeric word or matching non-text inline object (`"Old"` -> `"New"` or `"Old."` -> `"New."`,
+/// in both word and character diff modes) must not count as shared section body evidence. Comparing
+/// `[Old (inline break, Old Header), Keep End]` against `[New, empty break (New Header), Keep End]`
+/// must mark `Old Header` deleted and adopt `New Header` on the inserted break so Accept All keeps
+/// `New Header` and Reject All restores `Old` + inline break + `Old Header`. When the paired
+/// paragraphs genuinely share body content, the moved break still matches and preserves its header.
+#[test]
+fn positional_paragraph_pair_without_shared_body_content_does_not_suppress_new_section_header() {
+    let tmp = TempTestDir::new("wc-cmp-6276-positional-pair");
+
+    let run_case = |tag: &str, orig_text: &str, rev_text: &str, orig_hdr: &str, rev_hdr: &str, level: &str| {
+        let mut base = Document::new();
+        let h_old = add_hf(&mut base, false, orig_hdr);
+        let h_end = add_hf(&mut base, false, "End Header");
+        let mut p_old = Paragraph::with_text(orig_text, CharProps::default());
+        p_old.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_old), ..Default::default() }, ..Default::default() }));
+        base.body = vec![Arc::new(Block::Para(p_old)), text_para("Keep End")];
+        base.last_section.headers.default = Some(h_end);
+
+        let mut rev = Document::new();
+        let rh_new = add_hf(&mut rev, false, rev_hdr);
+        let rh_end = add_hf(&mut rev, false, "End Header");
+        rev.body = vec![
+            text_para(rev_text),
+            break_para(SectionProps { headers: HeaderSet { default: Some(rh_new), ..Default::default() }, ..Default::default() }),
+            text_para("Keep End"),
+        ];
+        rev.last_section.headers.default = Some(rh_end);
+
+        let rev_path = tmp.path(&format!("{tag}-rev.docx"));
+        crate::io::save_path(&rev_path, &rev).unwrap();
+        let mut s = Session::new(base.clone());
+        s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "level": level, "showIn": "new"})).unwrap();
+        let compared = s.doc.clone();
+        let cmp_path = tmp.path(&format!("{tag}-cmp.docx"));
+        crate::io::save_path(&cmp_path, &compared).unwrap();
+        let reopened = crate::io::open_path(&cmp_path).unwrap();
+
+        if orig_hdr != rev_hdr {
+            for (label, doc) in [(format!("{tag}-mem"), &compared), (format!("{tag}-rt"), &reopened)] {
+                assert_no_dangling_or_orphaned_hf(doc, &label);
+                let del_brk = doc
+                    .body
+                    .iter()
+                    .filter_map(|b| b.as_para())
+                    .find(|p| p.section.is_some() && p.mark.del.is_some())
+                    .expect("deleted original inline break present");
+                assert_part_wholly_deleted(doc, del_brk.section.as_ref().unwrap().headers.default.expect("old header ref"), &label);
+
+                let ins_brk = doc
+                    .body
+                    .iter()
+                    .filter_map(|b| b.as_para())
+                    .find(|p| p.section.is_some() && p.mark.ins.is_some() && p.mark.del.is_none())
+                    .expect("inserted replacement break present");
+                assert_part_wholly_inserted(
+                    doc,
+                    ins_brk.section.as_ref().unwrap().headers.default.expect("inserted break adopts New Header"),
+                    rev_hdr,
+                    &label,
+                );
+            }
+        } else {
+            assert_no_dangling_or_orphaned_hf(&compared, &format!("{tag}-mem"));
+            assert_no_dangling_or_orphaned_hf(&reopened, &format!("{tag}-rt"));
+        }
+
+        for (label, doc) in [(format!("{tag}-acc-mem"), compared.clone()), (format!("{tag}-acc-rt"), reopened.clone())] {
+            let acc = resolve_and_roundtrip(&tmp, &label, doc, true);
+            assert_no_dangling_or_orphaned_hf(&acc, &label);
+            assert_eq!(acc.sections().len(), 2, "{label}: 2 sections after Accept All");
+            assert_eq!(acc.plain_text(StoryRef::Body), rev.plain_text(StoryRef::Body));
+            assert_part_live(&acc, acc.sections()[0].1.headers.default.expect("surviving header"), rev_hdr, &label);
+            assert_part_live(&acc, acc.last_section.headers.default.expect("end header"), "End Header", &label);
+            if orig_hdr != rev_hdr {
+                assert!(
+                    !stored_hf_ids(&acc).iter().any(|&id| live_part_text(&acc, id).contains(orig_hdr)),
+                    "{label}: replaced original header must not survive Accept All"
+                );
+            }
+        }
+
+        for (label, doc) in [(format!("{tag}-rej-mem"), compared), (format!("{tag}-rej-rt"), reopened)] {
+            let rej = resolve_and_roundtrip(&tmp, &label, doc, false);
+            assert_no_dangling_or_orphaned_hf(&rej, &label);
+            assert_eq!(rej.sections().len(), 2, "{label}: 2 sections after Reject All");
+            assert_eq!(rej.plain_text(StoryRef::Body), base.plain_text(StoryRef::Body));
+            assert!(rej.body[0].as_para().unwrap().section.is_some(), "{label}: inline break restored on original paragraph");
+            assert_part_live(&rej, rej.sections()[0].1.headers.default.expect("restored header"), orig_hdr, &label);
+            assert_part_live(&rej, rej.last_section.headers.default.expect("end header"), "End Header", &label);
+            if orig_hdr != rev_hdr {
+                assert!(
+                    !stored_hf_ids(&rej).iter().any(|&id| live_part_text(&rej, id).contains(rev_hdr)),
+                    "{label}: replacement header must not survive Reject All"
+                );
+            }
+        }
+    };
+
+    // Unrelated rewrite in both word and character modes.
+    run_case("rewrite-word", "Old", "New", "Old Header", "New Header", "word");
+    run_case("rewrite-char", "Old", "New", "Old Header", "New Header", "character");
+
+    // Terminal punctuation in both word and character modes (must not match on `.`).
+    run_case("punct-word", "Old.", "New.", "Old Header", "New Header", "word");
+    run_case("punct-char", "Old.", "New.", "Old Header", "New Header", "character");
+
+    // Control: genuinely shared body text with identical header stays preserved in both modes.
+    run_case("shared-ctrl-word", "Shared intro old", "Shared intro new", "Shared Header", "Shared Header", "word");
+    run_case("shared-ctrl-char", "Shared intro old", "Shared intro new", "Shared Header", "Shared Header", "character");
+}
