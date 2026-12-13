@@ -3179,6 +3179,76 @@ fn pruning_active_hf_restores_remapped_return_and_clears_hf_state() {
     assert_eq!(s_mv.hf_section, None);
 }
 
+/// #8093 (#8152, thread 4901554044): when Accept All removes the only body section referencing the
+/// open header while a saved Quick Part keeps the part alive, the part must remain in `doc.parts`
+/// for the Quick Part, but header editing must exit to the remapped `hf_return`; when a surviving
+/// body section still references the header, editing must remain in the header.
+#[test]
+fn accept_all_exits_header_editing_when_only_quick_part_references_it() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, BuildingBlock, CharProps, Paragraph, PartKind, Pos, Revision, RevisionKind, SectionProps, StoryRef, para_block};
+
+    let build_doc = |shared_with_last: bool| {
+        let mut doc = Document::new();
+        doc.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-11-29T00:00:00Z"));
+        let active_id = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("QP Header", CharProps::default()))]);
+        let other_id = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Other Header", CharProps::default()))]);
+
+        let mut sec0 = SectionProps::default();
+        sec0.headers.default = Some(active_id);
+        let mut p0 = Paragraph::new();
+        p0.mark.del = Some(0);
+        p0.section = Some(Box::new(sec0));
+
+        doc.last_section.headers.default = Some(if shared_with_last { active_id } else { other_id });
+
+        let mut qp_sec = SectionProps::default();
+        qp_sec.headers.default = Some(active_id);
+        let mut qp_para = Paragraph::with_text("Saved", CharProps::default());
+        qp_para.section = Some(Box::new(qp_sec));
+        doc.glossary.push(BuildingBlock {
+            name: "KeepHdr".into(),
+            gallery: "Quick Parts".into(),
+            category: "General".into(),
+            blocks: vec![Arc::new(Block::Para(qp_para))],
+            ..Default::default()
+        });
+
+        doc.body = vec![
+            Arc::new(Block::Para(p0)),
+            Arc::new(Block::Table(sample_table_2x2())),
+            Arc::new(Block::Para(Paragraph::with_text("Keep", CharProps::default()))),
+            Arc::new(Block::Para(Paragraph::with_text("Tail", CharProps::default()))),
+        ];
+        (doc, active_id)
+    };
+
+    // Only Quick Part still references the header: keep part alive, but exit header editing to remapped Tail@2.
+    let (doc_qp_only, active_id) = build_doc(false);
+    let mut s = Session::new(doc_qp_only);
+    s.sel = crate::Selection::caret(Pos::body(3, 2)); // "Tail"@2
+    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    assert_eq!(s.sel.focus.story, StoryRef::Part(active_id));
+
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert!(s.doc.parts.contains_key(&active_id), "Quick Part must keep the header part alive");
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(2, 2)), "must exit header editing to remapped Tail@2");
+    assert_eq!(s.hf_return, None);
+    assert_eq!(s.hf_section, None);
+
+    // Control: surviving body section still references the header (alongside Quick Part) -> stay in header.
+    let (doc_shared, shared_id) = build_doc(true);
+    let mut s_shared = Session::new(doc_shared);
+    s_shared.sel = crate::Selection::caret(Pos::body(3, 2));
+    s_shared.run("insert.editHeader", &json!({"page": 0})).unwrap();
+    assert_eq!(s_shared.sel.focus.story, StoryRef::Part(shared_id));
+
+    s_shared.run("review.acceptAll", &json!({})).unwrap();
+    assert!(s_shared.doc.parts.contains_key(&shared_id));
+    assert_eq!(s_shared.sel.focus.story, StoryRef::Part(shared_id), "header still used by surviving section must stay open");
+    assert_eq!(s_shared.hf_return, Some(crate::Selection::caret(Pos::body(2, 2))));
+}
+
 /// #8093 (#8152, thread 4830744380): accepting or rejecting a tracked move via either linked
 /// endpoint must apply the same empty-paragraph removal rules before a table as resolving a range
 /// covering the paragraph mark directly, preserve a separating paragraph between two tables, and

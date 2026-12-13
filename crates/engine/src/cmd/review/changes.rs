@@ -191,11 +191,31 @@ fn flush_hf_candidates(
     }
 }
 
-/// If pruning removed the active header or footer story, move the selection to the remapped
-/// `hf_return` (falling back to body start) and clear `hf_return` and `hf_section`. Returns
-/// whether the active header/footer story was pruned.
-fn restore_pruned_active_hf(s: &mut Session, active_hf_before: bool) -> bool {
-    if active_hf_before && !s.in_header_footer() {
+/// Whether any current body section (ignoring pending `fmt_change.old` snapshots and glossary Quick
+/// Parts) directly references header/footer part `id`.
+fn section_references_hf(doc: &wordcraft_doc::Document, id: u32) -> bool {
+    doc.sections().into_iter().any(|(_, sec)| {
+        [sec.headers.default, sec.headers.first, sec.headers.even, sec.footers.default, sec.footers.first, sec.footers.even].contains(&Some(id))
+    })
+}
+
+/// Snapshot of the active header/footer story before resolution: `(part_id, had_section_ref)`.
+fn active_hf_before(s: &Session) -> Option<(u32, bool)> {
+    let StoryRef::Part(id) = s.sel.focus.story else { return None };
+    s.doc
+        .parts
+        .get(&id)
+        .is_some_and(|p| matches!(p.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer))
+        .then(|| (id, section_references_hf(&s.doc, id)))
+}
+
+/// If resolution pruned the active header or footer story — or removed its last current
+/// body-section reference while a glossary Quick Part (or pending section snapshot) still keeps
+/// the part alive — move the selection to the remapped `hf_return` (falling back to body start)
+/// and clear `hf_return` and `hf_section`. Returns whether header/footer editing was exited.
+fn restore_pruned_active_hf(s: &mut Session, before: Option<(u32, bool)>) -> bool {
+    let Some((id, had_section_ref)) = before else { return false };
+    if !s.in_header_footer() || (had_section_ref && !section_references_hf(&s.doc, id)) {
         s.sel = s.hf_return.take().unwrap_or_else(|| Selection::caret(s.doc.start_of(StoryRef::Body)));
         s.hf_section = None;
         true
@@ -545,6 +565,7 @@ fn remap_after_trailing_paragraph(
 }
 
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
+    let active_hf = active_hf_before(s);
     let mut offsets = [&s.sel.anchor, &s.sel.focus].map(|end| resolved_offset(s, end, accept));
     s.sel.anchor.off = offsets[0];
     s.sel.focus.off = offsets[1];
@@ -594,9 +615,8 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
         fmt_revisions::resolve_containers(&mut part.blocks, accept, 0);
     }
     fmt_revisions::resolve_section(&mut s.doc.last_section, accept);
-    let active_hf_before = s.in_header_footer();
     prune_unreferenced_hf_ids(&mut s.doc, &deferred_hf);
-    restore_pruned_active_hf(s, active_hf_before);
+    restore_pruned_active_hf(s, active_hf);
     if s.doc.styles.styles.iter().any(|st| st.para_change.is_some() || st.chr_change.is_some()) {
         for st in &mut std::sync::Arc::make_mut(&mut s.doc.styles).styles {
             fmt_revisions::resolve_style(st, accept);
@@ -1294,7 +1314,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     // Moves with an end in the range: their other ends go with them.
     let moves = crate::cmd::moves::names_in(s, &a, &b, caret_mark.as_ref());
     let mut after = a.clone();
-    let active_hf_before = s.in_header_footer();
+    let active_hf = active_hf_before(s);
     for path in s.doc.paths_between(&a, &b).into_iter().rev() {
         let len = s.doc.para(a.story, &path).map(|p| p.len()).unwrap_or(0);
         let from = if path == a.path { a.off } else { 0 };
@@ -1319,7 +1339,7 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     }
     crate::cmd::moves::resolve(s, &moves, accept, Some(&mut after))?;
     resolve_styles_sel(s, whole_body, accept)?;
-    if !restore_pruned_active_hf(s, active_hf_before) {
+    if !restore_pruned_active_hf(s, active_hf) {
         s.sel = Selection::caret(after);
     }
     s.clamp_selection();
