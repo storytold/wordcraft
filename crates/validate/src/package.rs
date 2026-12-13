@@ -1861,8 +1861,9 @@ pub(crate) enum EntryPointProfile {
     Strict,
 }
 
-/// Reason returned by [`entry_point_profile`] when one profile is observed under incomplete
-/// entry-point discovery, so an unexamined record could declare the opposing profile.
+/// Reason returned by [`entry_point_profile`] when a lone Transitional entry point is observed
+/// while the raw directory held records beyond the examined entry set, so an unexamined
+/// duplicate-named record could declare Strict.
 pub(crate) const ENTRY_POINT_PROFILE_UNCERTAIN: crate::resolution::Reason = "entry-point profile agreement was not fully examined";
 
 /// Resolve the profile across all recognized internal entry points, without choosing a target.
@@ -1903,9 +1904,10 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
     }
     match (transitional, strict) {
         (true, true) => Resolution::Ambiguous("mixed Transitional/Strict entry points"),
-        (true, false) if complete => Resolution::One(EntryPointProfile::Transitional),
-        (false, true) if complete => Resolution::One(EntryPointProfile::Strict),
-        (true, false) | (false, true) => Resolution::Unknown(ENTRY_POINT_PROFILE_UNCERTAIN),
+        (true, false) if pkg.directory_truncated && !pkg.entries_truncated => Resolution::Unknown(ENTRY_POINT_PROFILE_UNCERTAIN),
+        (true, false) => Resolution::One(EntryPointProfile::Transitional),
+        // Either completion of a lone Strict entry point (all Strict, or mixed) stops document checks.
+        (false, true) => Resolution::One(EntryPointProfile::Strict),
         (false, false) => Resolution::discovered(None, complete),
     }
 }

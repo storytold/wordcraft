@@ -220,7 +220,7 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
 /// Apply document checks after the package-wide prolog scan.
 fn check_document(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
-        rules: "-";
+        rules: "BOOKMARK-UNPAIRED,COMMENT-RANGE-UNPAIRED,FLD-UNBALANCED,PARAID-DUP,PARAID-VALUE,STRUCT-DELTEXT,STRUCT-MOVE-UNPAIRED,STRUCT-TC-NO-P";
         collections: "field.content_parts*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
@@ -266,6 +266,21 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
     if !pkg.roots_ambiguous && !profile_uncertain {
         check_story(pkg, &xml, acc);
         check_note_pr(pkg, &xml, acc);
+    } else if profile_uncertain {
+        // The streaming scan in `check_xml` still ran and can report these rules, so they are
+        // registered even though `check_story` was skipped.
+        for rule in [
+            "BOOKMARK-UNPAIRED",
+            "COMMENT-RANGE-UNPAIRED",
+            "PARAID-DUP",
+            "PARAID-VALUE",
+            "FLD-UNBALANCED",
+            "STRUCT-TC-NO-P",
+            "STRUCT-DELTEXT",
+            "STRUCT-MOVE-UNPAIRED",
+        ] {
+            acc.ran(rule);
+        }
     }
     check_media(pkg, &xml, acc);
 }
@@ -3740,7 +3755,14 @@ fn check_custom_xml(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                     Some(o) => rels_part_name(o),
                     None => "[Content_Types].xml".to_string(),
                 };
-                acc.note(format!("{source} could not be read; custom XML schema references were not checked"));
+                if pkg.directory_truncated {
+                    // The raw directory was truncated; the source itself may be fully readable.
+                    acc.note(format!(
+                        "{source} could not be confirmed complete because the archive directory was truncated; custom XML schema references were not checked"
+                    ));
+                } else {
+                    acc.note(format!("{source} could not be read; custom XML schema references were not checked"));
+                }
             }
             acc.set_incomplete();
             per_owner.push(None);
@@ -9600,24 +9622,42 @@ mod budget_tests {
             let mut acc = Acc::with_limits(limits);
             let pkg = package::load(&zip, &mut acc).unwrap();
             assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
-            assert!(
-                matches!(package::entry_point_profile(&pkg), Resolution::Unknown("entry-point profile agreement was not fully examined")),
-                "swap={swap}: expected Unknown(entry-point profile agreement was not fully examined)"
-            );
-
             let report = validate_bytes_limited(&zip, limits);
             assert_eq!(report.verdict, Verdict::Incomplete, "swap={swap}: {report:?}");
-            assert!(
-                report.coverage_notes.iter().any(|n| n.contains("entry-point profile agreement was not fully examined")),
-                "swap={swap}: {:?}",
-                report.coverage_notes
-            );
-            assert!(
-                !report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")),
-                "swap={swap}: {:?}",
-                report.coverage_notes
-            );
-            assert!(!report.checks_run.contains(&"BOOKMARK-COUNT"), "swap={swap}: {:?}", report.checks_run);
+            if !swap {
+                // A lone visible Strict entry point stops document checks whichever way the unseen
+                // records complete (all Strict, or mixed), so the Strict stop is kept.
+                assert!(matches!(package::entry_point_profile(&pkg), Resolution::One(package::EntryPointProfile::Strict)), "swap={swap}");
+                assert!(
+                    report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")),
+                    "swap={swap}: {:?}",
+                    report.coverage_notes
+                );
+                assert!(
+                    !report.coverage_notes.iter().any(|n| n.contains(package::ENTRY_POINT_PROFILE_UNCERTAIN)),
+                    "swap={swap}: {:?}",
+                    report.coverage_notes
+                );
+                assert!(!report.checks_run.contains(&"REF-STYLE"), "swap={swap}: {:?}", report.checks_run);
+            } else {
+                assert!(
+                    matches!(package::entry_point_profile(&pkg), Resolution::Unknown(reason) if reason == package::ENTRY_POINT_PROFILE_UNCERTAIN),
+                    "swap={swap}: expected the uncertain-profile reason"
+                );
+                assert!(
+                    report.coverage_notes.iter().any(|n| n.contains(package::ENTRY_POINT_PROFILE_UNCERTAIN)),
+                    "swap={swap}: {:?}",
+                    report.coverage_notes
+                );
+                assert!(
+                    !report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")),
+                    "swap={swap}: {:?}",
+                    report.coverage_notes
+                );
+                // Story checks are skipped, yet the scan-emitted rules stay registered.
+                assert!(!report.checks_run.contains(&"BOOKMARK-COUNT"), "swap={swap}: {:?}", report.checks_run);
+                assert!(report.checks_run.contains(&"BOOKMARK-UNPAIRED"), "swap={swap}: {:?}", report.checks_run);
+            }
         }
 
         // Complete-discovery controls: single Transitional and single Strict profiles behave unchanged.
@@ -9646,6 +9686,32 @@ mod budget_tests {
         let strict_report = validate_bytes_limited(&strict_zip, Limits::default());
         assert_eq!(strict_report.verdict, Verdict::Incomplete, "{strict_report:?}");
         assert!(strict_report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")), "{strict_report:?}");
+    }
+
+    /// Issue #10756 (site 4): withholding is a raw-directory gate; an entry-count cap alone keeps the
+    /// Transitional profile, so a duplicate note id proven from retained parts is still reported.
+    #[test]
+    fn issue_10756_site4_entry_cap_keeps_proven_story_findings() {
+        let footnotes = format!(
+            r#"<?xml version="1.0"?><w:footnotes xmlns:w="{NS_W}"><w:footnote w:id="1"><w:p/></w:footnote><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#
+        )
+        .into_bytes();
+        let zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types_with_override("word/footnotes.xml", package::FOOTNOTES_CONTENT_TYPE)),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/footnotes.xml", footnotes),
+            ("word/_rels/document.xml.rels", rels(&format!(r#"<Relationship Id="rFn" Type="{NS_R}/footnotes" Target="footnotes.xml"/>"#))),
+            ("word/extra.xml", b"<extra/>".to_vec()),
+        ]);
+        let limits = Limits { entries: 5, ..Limits::default() };
+        let mut acc = Acc::with_limits(limits);
+        let pkg = package::load(&zip, &mut acc).unwrap();
+        assert!(pkg.entries_truncated);
+        assert!(matches!(package::entry_point_profile(&pkg), Resolution::One(package::EntryPointProfile::Transitional)));
+        let report = validate_bytes_limited(&zip, limits);
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == "NOTE-DUP"), "{report:?}");
     }
 
     /// Issue #10756 (site 5): raw central-directory truncation and duplicated owner `.rels` parts must
