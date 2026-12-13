@@ -253,6 +253,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-20 | trivial | Gap #14 narrowed: Word 6.0/95 files open with their text, tables, styles and formatting instead of being refused; sections, headers and footers, notes and pictures remain (#6307); ranking unchanged |
 | 2026-11-19 | trivial | Pagination gap #4: strict widow/orphan control releases the wrap area of a float whose anchor moves to another column during balancing (#6821). Readiness estimates unchanged |
 | 2026-11-19 | trivial | #4 narrowed: a narrow Square, Tight or Through logo leaves legacy header lines in place at mode 14. The same lines flow beside the logo at mode 15. Measured in Word for Windows with a synthetic document (#6805). |
+| 2026-11-27 | trivial | Home and Open show a File not found note beside a recent document when a background check confirms its path is missing (#3314). The entry remains available to open or remove, and the note clears if the file returns. |
 | 2026-11-18 | trivial | DOCX validation reports undeclared binary tombstones in coverage notes when relationship discovery establishes that no relationship targets the part. |
 | 2026-11-18 | trivial | DOCX validation excludes the content-type manifest from main-part cardinality and reports untargeted ordinary document parts in coverage when one ordinary main is established. |
 | 2026-11-18 | trivial | DOCX validation warns on an image signature mismatch when the image is unused or can be decoded in another raster format. Used, unusable images retain their error. |

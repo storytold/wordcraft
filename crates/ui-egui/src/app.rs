@@ -135,6 +135,8 @@ impl WordApp {
             quit_requested: false,
             quit_recheck: false,
             autosave: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            recent_files: crate::recent_files::RecentFiles::default(),
             zotero: zotero::ZoteroLink::default(),
             ctx: None,
             ime_origin: false,
