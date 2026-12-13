@@ -53,6 +53,8 @@ pub(crate) fn help_entries(app: &WordApp) -> Vec<HelpEntry> {
         .map(|c| {
             let command = if c.id == "view.paperColor" || c.id == "view.textSmoothing" {
                 CommandRef::with_params("file.options", json!({"pane": "general"}))
+            } else if c.id == "review.importDictionary" {
+                CommandRef::with_params("file.options", json!({"pane": "proofing"}))
             } else {
                 CommandRef::new(c.id)
             };

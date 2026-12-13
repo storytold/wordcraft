@@ -216,6 +216,33 @@ pub fn encode_dictionary_words(words: &[String], encoding: DictEncoding) -> Vec<
 /// an error is returned before modifying the in-memory dictionary or writing to disk, keeping
 /// existing file contents intact.
 pub fn save_custom_dictionary(path: &Path, removed: &[String]) -> Result<(), String> {
+    merge_dictionary_file(path, removed, &[]).map(|_| ())
+}
+
+/// Merge single, normalised dictionary words without changing which file the session uses.
+pub(crate) fn import_words(path: Option<&Path>, words: &[String]) -> Result<usize, String> {
+    if words.is_empty() {
+        return Ok(0);
+    }
+    if let Some(path) = path {
+        let name = path.to_string_lossy();
+        crate::file_access::check_read(&name)?;
+        crate::file_access::check_write(&name)?;
+        return merge_dictionary_file(path, &[], words);
+    }
+    let mut keys: HashSet<_> = wordcraft_proof::user_dictionary().into_iter().collect();
+    let before = keys.len();
+    keys.extend(words.iter().cloned());
+    if keys.len() > MAX_CUSTOM_WORDS || keys.iter().map(|w| w.len() as u64 + 1).sum::<u64>() > MAX_CUSTOM_FILE_BYTES {
+        return Err("merged dictionary exceeds the custom dictionary limit".into());
+    }
+    for w in words {
+        wordcraft_proof::add_word(w);
+    }
+    Ok(keys.len() - before)
+}
+
+fn merge_dictionary_file(path: &Path, removed: &[String], added: &[String]) -> Result<usize, String> {
     let path_str = path.to_string_lossy();
     let mut encoding = DictEncoding::Utf8;
 
@@ -243,22 +270,21 @@ pub fn save_custom_dictionary(path: &Path, removed: &[String]) -> Result<(), Str
             }
             out_lines.push(line.to_string());
             if let Some(k) = wordcraft_proof::custom_word(line) {
-                wordcraft_proof::add_word(&k);
                 existing_keys.insert(k);
-            } else {
-                existing_keys.insert(line.to_lowercase());
             }
         }
     }
 
-    for w in removed {
-        wordcraft_proof::remove_word(w);
-    }
-
+    let stored_lines = out_lines.len();
     for w in wordcraft_proof::user_dictionary() {
-        if !existing_keys.contains(&w) && !removed_keys.contains(&w) {
+        if !removed_keys.contains(&w) && existing_keys.insert(w.clone()) {
+            out_lines.push(w);
+        }
+    }
+    let before = out_lines.len();
+    for w in added {
+        if existing_keys.insert(w.clone()) {
             out_lines.push(w.clone());
-            existing_keys.insert(w);
         }
     }
 
@@ -269,7 +295,17 @@ pub fn save_custom_dictionary(path: &Path, removed: &[String]) -> Result<(), Str
     if bytes.len() as u64 > MAX_CUSTOM_FILE_BYTES {
         return Err(format!("Dictionary at '{}' exceeds maximum file size ({} bytes)", path_str, MAX_CUSTOM_FILE_BYTES));
     }
-    crate::io::write_file(&path_str, &bytes)
+    if added.is_empty() || out_lines.len() != stored_lines {
+        crate::io::write_file(&path_str, &bytes)?;
+    }
+    // Publish only after the combined dictionary fits and has been saved successfully.
+    for w in existing_keys {
+        wordcraft_proof::add_word(&w);
+    }
+    for w in removed {
+        wordcraft_proof::remove_word(w);
+    }
+    Ok(out_lines.len() - before)
 }
 
 #[cfg(test)]
@@ -468,6 +504,43 @@ mod tests {
         wordcraft_proof::remove_word("beta");
         wordcraft_proof::remove_word("externalword");
         wordcraft_proof::remove_word("internalword");
+    }
+
+    #[test]
+    fn importing_a_word_list_merges_once_and_keeps_the_active_dictionary() {
+        let _guard = dict_test_lock();
+        let dir = TestDir::new("import");
+        let target = dir.path().join("custom.dic");
+        let source = dir.path().join("other.txt");
+        let original = ["Originalwordwc".into(), "an existing comment".into()];
+        std::fs::write(&target, encode_dictionary_words(&original, DictEncoding::Utf16LeBom)).unwrap();
+        let other = "ORIGINALWORDWC\nImportedwordwc\nimportedwordwc\ntwo words\n";
+        std::fs::write(&source, other).unwrap();
+        let mut s = crate::Session::new(wordcraft_doc::Document::new());
+        s.user_dict_path = Some(target.clone());
+        let params = serde_json::json!({"path": source});
+        for expected in [1, 0] {
+            let result = s.run("review.importDictionary", &params).unwrap();
+            assert_eq!(result["added"], expected);
+            assert_eq!(s.user_dict_path.as_deref(), Some(target.as_path()));
+        }
+        let bytes = std::fs::read(&target).unwrap();
+        assert_eq!(detect_file_encoding(&bytes), DictEncoding::Utf16LeBom);
+        let text = decode_dictionary_bytes(&bytes).unwrap();
+        assert!(text.starts_with("Originalwordwc\r\nan existing comment\r\n"));
+        assert_eq!(text.lines().filter(|w| *w == "importedwordwc").count(), 1);
+        assert!(!text.lines().any(|w| w == "two words"));
+        assert_eq!(std::fs::read_to_string(source).unwrap(), other);
+        assert!(wordcraft_proof::user_dictionary().contains(&"importedwordwc".into()));
+
+        // A failed destination read leaves its bytes and the in-memory dictionary intact.
+        std::fs::write(&target, [0xff, 0xfe, 0xff]).unwrap();
+        assert!(s.run("review.importDictionary", &serde_json::json!({"text":"uncommittedwordwc"})).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), [0xff, 0xfe, 0xff]);
+        assert!(!wordcraft_proof::user_dictionary().contains(&"uncommittedwordwc".into()));
+        for word in ["originalwordwc", "importedwordwc"] {
+            wordcraft_proof::remove_word(word);
+        }
     }
 
     /// Test that reading a custom dictionary rejects files exceeding the byte limit.

@@ -871,6 +871,31 @@ fn an_imported_sources_file_adds_its_sources() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The Proofing page keeps the import outcome next to its button, including for browser picks.
+#[test]
+fn proofing_import_reports_picked_contents_and_picker_failures() {
+    let (mut app, files) = async_app();
+    app.pick_dictionary().unwrap();
+    assert_eq!(request(&files, 0).purpose, "dictionary");
+    let bytes = wordcraft_engine::custom_dict::encode_dictionary_words(
+        &["Wordcraftimportfixture".into()],
+        wordcraft_engine::custom_dict::DictEncoding::Utf16BeBom,
+    );
+    files.answer(Picked::Contents(vec![("second.dic".into(), bytes)]));
+    assert_eq!(app.poll_file_dialog().unwrap().unwrap()["added"], 1);
+    assert_eq!(app.backstage_state.dictionary_import, Some(Ok(1)));
+    wordcraft_engine::proof::remove_word("wordcraftimportfixture");
+
+    app.pick_dictionary().unwrap();
+    files.answer(Picked::Failed("read failed".into()));
+    assert!(app.poll_file_dialog().unwrap().is_err());
+    assert_eq!(app.backstage_state.dictionary_import, Some(Err("read failed".into())));
+    app.pick_dictionary().unwrap();
+    files.answer(Picked::Cancelled);
+    assert_eq!(app.poll_file_dialog().unwrap().unwrap(), json!({"cancelled": true}));
+    assert_eq!(app.backstage_state.dictionary_import, None);
+}
+
 /// A workbook with several sheets (#334) shows Select Table; its answer loads that sheet.
 #[test]
 fn a_workbook_with_several_sheets_asks_which_one() {

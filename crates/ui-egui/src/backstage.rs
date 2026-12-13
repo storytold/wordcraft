@@ -102,6 +102,8 @@ pub(crate) struct BackstageState {
     /// The Save As page's write-failure message ([`WordApp::fail_save_as`]): this page skips the
     /// status bar, so a failed write (no permission, disk full, a bad path) says why here.
     pub(crate) save_as_error: Option<String>,
+    /// The last dictionary import outcome, visible on the Proofing page while File is open.
+    pub(crate) dictionary_import: Option<Result<u64, String>>,
     /// Why the last attempt to open a personal template failed.
     pub(crate) personal_error: Option<String>,
     /// The personal templates as last read (when New was shown, the folder setting changed, or
@@ -116,6 +118,7 @@ impl BackstageState {
     pub(crate) fn clear_errors(&mut self) {
         self.open_error = None;
         self.save_as_error = None;
+        self.dictionary_import = None;
         self.personal_error = None;
     }
 }

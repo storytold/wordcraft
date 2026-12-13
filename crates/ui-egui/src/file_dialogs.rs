@@ -33,6 +33,7 @@ pub fn open_filters(purpose: &str) -> &'static [(&'static str, &'static [&'stati
     match purpose {
         "picture" => &[("Pictures", PICTURES)],
         "font" => &[("Fonts", wordcraft_fonts::FONT_FILE_EXTS)],
+        "dictionary" => &[("Dictionary files", &["dic", "txt"]), ("All files", &["*"])],
         "sources" => &[("Word sources", &["xml"]), ("All files", &["*"])],
         "recipients" => &[("Recipient lists", wordcraft_engine::cmd::mailings::RECIPIENT_EXTENSIONS), ("All files", &["*"])],
         _ => &[("Documents", DOCUMENTS), ("Word document", &["docx"]), ("All files", &["*"])],
@@ -114,6 +115,8 @@ pub(crate) enum AfterPick {
     Recipients,
     /// Add every picked font file (#582, #1789).
     Font,
+    /// Merge words from the selected custom dictionary into the active one.
+    Dictionary,
     /// Import the picked Word bibliography file (`b:Sources`: Word's `Sources.xml`) into the
     /// document through Manage Sources (#2640).
     #[cfg(not(target_arch = "wasm32"))]
@@ -253,15 +256,18 @@ impl WordApp {
 
     /// Finishes what the dialog `d` was for with its answer `picked`.
     fn finish_dialog(&mut self, d: PendingDialog, picked: Picked) -> Option<Result<Value, String>> {
-        match picked {
-            Picked::Cancelled => Some(self.finish_pick(d.after, None)),
+        let dictionary = matches!(d.after, AfterPick::Dictionary);
+        let result = match picked {
+            Picked::Cancelled => self.finish_pick(d.after, None),
             Picked::Unavailable(cause) => {
                 #[cfg(not(target_arch = "wasm32"))]
-                self.status(craft::dialogs::ui::UnavailableWords::default().sentence(&cause));
+                let message = craft::dialogs::ui::UnavailableWords::default().sentence(&cause);
                 #[cfg(target_arch = "wasm32")]
-                self.status(format!("No file dialog can open: {cause}"));
-                Some(self.finish_pick(d.after, None))
+                let message = format!("No file dialog can open: {cause}");
+                self.status(message.clone());
+                if dictionary { Err(message) } else { self.finish_pick(d.after, None) }
             }
+            Picked::Failed(reason) if dictionary => Err(reason),
             Picked::Failed(reason) => {
                 // A plain Save As has no prompt to carry the reason to and Backstage hides the
                 // status bar, so the Save As page says it too.
@@ -270,18 +276,25 @@ impl WordApp {
                 } else {
                     self.status(reason);
                 }
-                Some(self.finish_pick(d.after, None))
+                self.finish_pick(d.after, None)
             }
             Picked::Paths(paths) => {
                 let paths = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-                Some(self.finish_picks(d.after, paths))
+                self.finish_picks(d.after, paths)
             }
-            Picked::Saved { path, .. } => Some(self.finish_picks(d.after, vec![path.to_string_lossy().into_owned()])),
-            Picked::Contents(files) => Some(self.finish_contents(d.after, files)),
+            Picked::Saved { path, .. } => self.finish_picks(d.after, vec![path.to_string_lossy().into_owned()]),
+            Picked::Contents(files) => self.finish_contents(d.after, files),
             // The page handed the save over as a download: the save finishes under that name, which
             // the engine answers with `downloaded`, and the document keeps the file it had.
-            Picked::Downloaded(name) => Some(self.finish_pick(d.after, Some(name))),
+            Picked::Downloaded(name) => self.finish_pick(d.after, Some(name)),
+        };
+        if dictionary {
+            self.backstage_state.dictionary_import = match &result {
+                Ok(value) => value.get("added").and_then(Value::as_u64).map(Ok),
+                Err(e) => Some(Err(e.clone())),
+            };
         }
+        Some(result)
     }
 
     /// Treat the dialog the service is showing as cancelled, e.g. one that never showed up;
@@ -355,6 +368,15 @@ impl WordApp {
             AfterPick::Font => {
                 let fonts = files.into_iter().map(|(name, bytes)| (name.clone(), json!({"name": name, "data": base64_encode(&bytes)}))).collect();
                 self.add_fonts(fonts)
+            }
+            AfterPick::Dictionary => {
+                let (_, bytes) = files.swap_remove(0);
+                use wordcraft_engine::custom_dict::{MAX_CUSTOM_FILE_BYTES, decode_dictionary_bytes};
+                if bytes.len() as u64 > MAX_CUSTOM_FILE_BYTES {
+                    return Err(format!("dictionary exceeds the limit of {MAX_CUSTOM_FILE_BYTES} bytes"));
+                }
+                let text = decode_dictionary_bytes(&bytes)?;
+                self.run("review.importDictionary", json!({"text": text}))
             }
             after => {
                 let (name, bytes) = files.swap_remove(0);
@@ -442,6 +464,10 @@ impl WordApp {
             AfterPick::Font => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 self.add_fonts(vec![(path.clone(), json!({"path": path}))])
+            }
+            AfterPick::Dictionary => {
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                self.run("review.importDictionary", json!({"path": path}))
             }
             #[cfg(not(target_arch = "wasm32"))]
             AfterPick::Sources => {
@@ -701,6 +727,17 @@ impl WordApp {
         let req = with_open_filters(PickRequest::open("object"), "document");
         match self.ask_file(req, AfterPick::Object { document: self.session.document_id() }) {
             Asked::Pending => Ok(json!({"pending": "insertObject"})),
+            Asked::Done(result) => result,
+            Asked::Busy => Err(tl!("A file dialog is already open.").to_string()),
+        }
+    }
+
+    /// Ask for one word list to merge into the active custom dictionary.
+    pub(crate) fn pick_dictionary(&mut self) -> Result<Value, String> {
+        self.backstage_state.dictionary_import = None;
+        let req = with_open_filters(PickRequest::open("dictionary"), "dictionary");
+        match self.ask_file(req, AfterPick::Dictionary) {
+            Asked::Pending => Ok(json!({"pending": "dictionary"})),
             Asked::Done(result) => result,
             Asked::Busy => Err(tl!("A file dialog is already open.").to_string()),
         }
