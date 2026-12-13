@@ -239,14 +239,16 @@ pub(crate) struct Package {
     /// Decoded, leading-slash-trimmed names with unexamined competing records.
     pub collapsed_names: HashSet<String>,
     /// Lowercased, leading-slash-trimmed names of non-directory entries with ASCII case-colliding
-    /// twins in the archive. When this set is empty, `entries` keeps archive order so
-    /// `canonical_entry` / `entry_by_name` return the first match in archive order; when non-empty,
-    /// `load` sorts `entries` by `(name, leading_slashes)` so first-match lookup selects the
-    /// lexicographically first stored spelling (breaking trimmed-name ties by leading-slash count)
-    /// for a fully observed case group. Separately, `Package::main` uses the `officeDocument`
-    /// relationship target spelling when the main target is case-collided. Selection and dependent
-    /// absence checks treat names in this set as unestablished so findings never depend on ZIP
-    /// entry order (mirroring `collapsed_names`).
+    /// twins across both the examined raw central-directory prefix and the bounded reader entry
+    /// list (`0..zip.len().min(limits.entries)`), while `PKG-CASE-COLLISION` findings remain
+    /// bounded to the raw central-directory prefix. When this set is empty, `entries` keeps
+    /// archive order so `canonical_entry` / `entry_by_name` return the first match in archive
+    /// order; when non-empty, `load` sorts `entries` by `(name, leading_slashes)` so first-match
+    /// lookup selects the lexicographically first stored spelling (breaking trimmed-name ties by
+    /// leading-slash count) for a fully observed case group. Separately, `Package::main` uses the
+    /// `officeDocument` relationship target spelling when the main target is case-collided.
+    /// Selection and dependent absence checks treat names in this set as unestablished so findings
+    /// never depend on ZIP entry order (mirroring `collapsed_names`).
     pub case_collided_names: HashSet<String>,
     pub content_types: ContentTypes,
     pub content_types_present: bool,
@@ -338,10 +340,11 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     // priority; colliding archives blank arbitrary exact-duplicate survivors before opening them
     // and buffer remaining read-loop notes for deterministic ordering before spending the cap.
     let (cd, directory_disagreement, disagreement_note) = inspect_reader_directory(bytes, &zip, acc.limits.entries);
-    let (case_collisions, case_collided_names) = precheck_case_collisions(directory_disagreement, cd.as_ref());
+    let limit = zip.len().min(limits.entries);
+    let (case_collisions, mut case_collided_names) = precheck_case_collisions(directory_disagreement, cd.as_ref());
+    let reader_only_collisions = extend_reader_case_collisions(directory_disagreement, cd.as_ref(), &zip, limit, &mut case_collided_names);
     let has_case_collisions = !case_collided_names.is_empty();
     let reader_collapsed = precheck_reader_collapsed(cd.as_ref(), &case_collided_names);
-    let limit = zip.len().min(limits.entries);
     let mut entries = Vec::new();
     let mut pending_read_notes: Vec<PendingReadNote> = Vec::new();
     let mut blanked_exact_case: Vec<String> = Vec::new();
@@ -416,7 +419,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     if unknown_unreadable {
         acc.set_unknown_unreadable();
     }
-    emit_case_collisions(&case_collisions, acc);
+    emit_case_collisions(&case_collisions, &reader_only_collisions, acc);
     emit_pending_read_notes(pending_read_notes, acc);
     emit_blanked_exact_case_notes(blanked_exact_case, acc);
     if has_case_collisions {
@@ -957,12 +960,15 @@ fn has_case_collision_name(case_collided_names: &HashSet<String>, name: &str) ->
     !case_collided_names.is_empty() && case_collided_names.contains(&name.trim_start_matches('/').to_ascii_lowercase())
 }
 
-/// Whether `name` (case-insensitive, leading `/` ignored) has ASCII case-colliding twins in the
-/// archive. When `pkg.case_collided_names` is non-empty, `pkg.entries` is sorted by
-/// `(name, leading_slashes)` during `load`, so `canonical_entry` / `entry_by_name` resolve to the
-/// lexicographically first stored spelling for a fully observed case group (while `Package::main`
-/// separately retains the `officeDocument` relationship target spelling when collided). Selection
-/// and dependent absence checks consult this predicate so results never depend on one competing twin.
+/// Whether `name` (case-insensitive, leading `/` ignored) has ASCII case-colliding twins across
+/// either the examined raw central-directory prefix or the bounded reader entry list
+/// (`0..zip.len().min(limits.entries)`), while `PKG-CASE-COLLISION` findings remain bounded to the
+/// raw central-directory prefix. When `pkg.case_collided_names` is non-empty, `pkg.entries` is
+/// sorted by `(name, leading_slashes)` during `load`, so `canonical_entry` / `entry_by_name`
+/// resolve to the lexicographically first stored spelling for a fully observed case group (while
+/// `Package::main` separately retains the `officeDocument` relationship target spelling when
+/// collided). Selection and dependent absence checks consult this predicate so results never
+/// depend on one competing twin.
 pub(crate) fn is_case_collided(pkg: &Package, name: &str) -> bool {
     observation_contract! {
         rules: "-";
@@ -1725,11 +1731,58 @@ fn precheck_case_collisions(directory_disagreement: bool, dir: Option<&CentralDi
     (collisions, case_collided_names)
 }
 
-/// Emit `PKG-CASE-COLLISION` findings and coverage notes for pre-computed collision groups.
-fn emit_case_collisions(collisions: &[(String, Vec<String>)], acc: &mut Acc) {
+/// Extend `case_collided_names` with competing non-directory ASCII-case spellings visible in the
+/// bounded reader entry list (`0..limit`) when the raw central directory was truncated without
+/// directory disagreement, returning sorted reader-only collision groups not already in the raw
+/// central-directory prefix.
+fn extend_reader_case_collisions(
+    directory_disagreement: bool,
+    dir: Option<&CentralDirectory>,
+    zip: &zip::ZipArchive<Cursor<&[u8]>>,
+    limit: usize,
+    case_collided_names: &mut HashSet<String>,
+) -> Vec<(String, Vec<String>)> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashMap*2,type.HashSet*1,type.Vec*7";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if directory_disagreement || !dir.is_some_and(|d| d.truncated) {
+        return Vec::new();
+    }
+    let mut groups: HashMap<String, Vec<&str>> = HashMap::new();
+    for i in 0..limit {
+        let Some(decoded) = zip.name_for_index(i) else {
+            continue;
+        };
+        let trimmed = decoded.trim_start_matches('/');
+        if trimmed.ends_with('/') {
+            continue;
+        }
+        groups.entry(trimmed.to_ascii_lowercase()).or_default().push(trimmed);
+    }
+    let mut reader_only: Vec<(String, Vec<String>)> = Vec::new();
+    for (lower, mut v) in groups {
+        v.sort_unstable();
+        v.dedup();
+        if v.len() > 1 && case_collided_names.insert(lower.clone()) {
+            reader_only.push((lower, v.into_iter().map(str::to_string).collect()));
+        }
+    }
+    reader_only.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    reader_only
+}
+
+/// Emit `PKG-CASE-COLLISION` findings and coverage notes for raw central-directory collision
+/// groups, plus collision coverage notes for reader-only groups loaded past the raw directory cap.
+fn emit_case_collisions(collisions: &[(String, Vec<String>)], reader_only_collisions: &[(String, Vec<String>)], acc: &mut Acc) {
     observation_contract! {
         rules: "PKG-CASE-COLLISION";
-        collections: "type.Vec*1";
+        collections: "type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1743,6 +1796,13 @@ fn emit_case_collisions(collisions: &[(String, Vec<String>)], acc: &mut Acc) {
         acc.note(format!(
             "case-colliding records for {joined}: the colliding twin's content was not the selected record; dependent absence checks were skipped"
         ));
+    }
+    for (_, v) in reader_only_collisions {
+        let joined = v.join(", ");
+        acc.note(format!(
+            "case-colliding records for {joined}: the colliding twin's content was not the selected record; dependent absence checks were skipped"
+        ));
+        acc.set_incomplete();
     }
 }
 

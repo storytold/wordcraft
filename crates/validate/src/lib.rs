@@ -1337,7 +1337,7 @@ fn store_relationship_observations(
 ) {
     observation_contract! {
         rules: "-";
-        collections: "access.invalidate*2,access.project*3,field.content*3,field.exemptions*3,field.references*2,type.BTreeMap*1,type.HashSet*1,type.Vec*6";
+        collections: "access.invalidate*5,access.project*3,field.content*4,field.exemptions*4,field.references*3,type.BTreeMap*1,type.HashSet*1,type.Vec*6";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1345,28 +1345,37 @@ fn store_relationship_observations(
     }
 
     for (name, slashes, values) in refs {
-        if let Some(part) = parts.get_mut(&PartId::new(&name))
-            && part.matches_source(&name, slashes)
-        {
-            part.references = part.references.project(|_| values);
+        if let Some(part) = parts.get_mut(&PartId::new(&name)) {
+            if part.matches_source(&name, slashes) {
+                part.references = part.references.project(|_| values);
+            } else {
+                part.syntax = Completeness::Incomplete("competing part source");
+                part.references.invalidate("competing part source");
+            }
         }
     }
     for (name, slashes, values) in content {
-        if let Some(part) = parts.get_mut(&PartId::new(&name))
-            && part.matches_source(&name, slashes)
-        {
-            part.content = part.content.project(|_| values);
+        if let Some(part) = parts.get_mut(&PartId::new(&name)) {
+            if part.matches_source(&name, slashes) {
+                part.content = part.content.project(|_| values);
+            } else {
+                part.syntax = Completeness::Incomplete("competing part source");
+                part.content.invalidate("competing part source");
+            }
         }
     }
     for (name, slashes, values) in exemptions {
-        if let Some(part) = parts.get_mut(&PartId::new(&name))
-            && part.matches_source(&name, slashes)
-        {
-            part.exemptions = part.exemptions.project(|prev| {
-                let mut merged = prev.clone();
-                merged.extend(values);
-                merged
-            });
+        if let Some(part) = parts.get_mut(&PartId::new(&name)) {
+            if part.matches_source(&name, slashes) {
+                part.exemptions = part.exemptions.project(|prev| {
+                    let mut merged = prev.clone();
+                    merged.extend(values);
+                    merged
+                });
+            } else {
+                part.syntax = Completeness::Incomplete("competing part source");
+                part.exemptions.invalidate("competing part source");
+            }
         }
     }
     for name in incomplete {
@@ -1387,7 +1396,7 @@ fn store_note_observations(
 ) {
     observation_contract! {
         rules: "-";
-        collections: "access.invalidate*3,access.push_bounded*3,field.listings*4,field.special_notes*2,type.BTreeMap*1,type.HashMap*1,type.Vec*3";
+        collections: "access.invalidate*6,access.push_bounded*3,field.listings*6,field.special_notes*3,type.BTreeMap*1,type.HashMap*1,type.Vec*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1395,24 +1404,33 @@ fn store_note_observations(
     }
 
     for (id, part, slashes) in note_listings.0 {
-        if let Some(facts) = parts.get_mut(&PartId::new(&part))
-            && facts.matches_source(&part, slashes)
-        {
-            facts.listings.0.push_bounded((id, part), cap);
+        if let Some(facts) = parts.get_mut(&PartId::new(&part)) {
+            if facts.matches_source(&part, slashes) {
+                facts.listings.0.push_bounded((id, part), cap);
+            } else {
+                facts.syntax = Completeness::Incomplete("competing part source");
+                facts.listings.0.invalidate("competing part source");
+            }
         }
     }
     for (id, part, slashes) in note_listings.1 {
-        if let Some(facts) = parts.get_mut(&PartId::new(&part))
-            && facts.matches_source(&part, slashes)
-        {
-            facts.listings.1.push_bounded((id, part), cap);
+        if let Some(facts) = parts.get_mut(&PartId::new(&part)) {
+            if facts.matches_source(&part, slashes) {
+                facts.listings.1.push_bounded((id, part), cap);
+            } else {
+                facts.syntax = Completeness::Incomplete("competing part source");
+                facts.listings.1.invalidate("competing part source");
+            }
         }
     }
     for (part, slashes, id, end, kind) in special_notes {
-        if let Some(facts) = parts.get_mut(&PartId::new(&part))
-            && facts.matches_source(&part, slashes)
-        {
-            facts.special_notes.push_bounded((part, id, end, kind), cap);
+        if let Some(facts) = parts.get_mut(&PartId::new(&part)) {
+            if facts.matches_source(&part, slashes) {
+                facts.special_notes.push_bounded((part, id, end, kind), cap);
+            } else {
+                facts.syntax = Completeness::Incomplete("competing part source");
+                facts.special_notes.invalidate("competing part source");
+            }
         }
     }
     for (name, loss) in note_incomplete_parts {
