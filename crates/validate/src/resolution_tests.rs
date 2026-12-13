@@ -1139,3 +1139,108 @@ fn cr8303_cr6_doctype_on_proven_main_keeps_error_under_padding_truncation() {
         "incomplete root rels preventing observed_main must keep Warning downgrade: {report_incomplete:?}"
     );
 }
+
+/// PR #8303 CR fix item 11 (MAJOR): an XML event/depth budget stop after a complete
+/// DTD-defaulted External `<Relationship>` must preserve the retained relationship's proven
+/// external mode (keeping later-edge loss separate), and when a retained relationship's mode is
+/// itself unresolved, `check_rels` must not treat it as an established Internal link and emit
+/// `REL-DANGLING` (while explicit `TargetMode="Internal"` still reports `REL-DANGLING`).
+#[test]
+fn cr8303_cr11_event_budget_stop_preserves_dtd_defaulted_external_mode() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let ct = common::content_types_xml(&[], &[]);
+
+    // 1. Event budget stop after a complete DTD-defaulted External relationship.
+    let fillers: String = (0..30).map(|i| format!(r#"<pad n="{i}"/>"#)).collect();
+    let budget_rels = format!(
+        r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rExt" Type="{REL_NS}/hyperlink" Target="not_in_archive.html"/>{fillers}</Relationships>"#
+    )
+    .into_bytes();
+    let budget_raw = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), budget_rels),
+        ],
+    }
+    .build();
+    let event_limits = Limits { events: 20, ..Limits::default() };
+    let pkg = package::load(&budget_raw, &mut Acc::with_limits(event_limits)).unwrap();
+    let rp = pkg.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels").unwrap();
+    assert!(rp.truncated && rp.edges_incomplete && rp.incomplete, "later-edge loss must remain recorded");
+    let r_ext = rp.rels.iter().find(|r| r.id.as_str() == "rExt").expect("rExt must be retained");
+    assert!(
+        r_ext.dtd_defaulted_external && r_ext.is_effective_external(),
+        "event budget stop after complete DTD-defaulted External rel must preserve proven external mode"
+    );
+    let report = validate_bytes_limited(&budget_raw, event_limits);
+    assert!(
+        !report.findings.iter().any(|f| f.rule == "REL-DANGLING"),
+        "proven DTD-defaulted External rel before event budget stop must not emit REL-DANGLING: {report:?}"
+    );
+
+    // 2. Depth budget stop after a complete DTD-defaulted External relationship.
+    let deep_rels = format!(
+        r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rExt" Type="{REL_NS}/hyperlink" Target="not_in_archive.html"/><a><b><c><d><e/></d></c></b></a></Relationships>"#
+    )
+    .into_bytes();
+    let deep_raw = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), deep_rels),
+        ],
+    }
+    .build();
+    let depth_limits = Limits { depth: 4, ..Limits::default() };
+    let pkg_deep = package::load(&deep_raw, &mut Acc::with_limits(depth_limits)).unwrap();
+    let rp_deep = pkg_deep.rels.iter().find(|r| r.name == "word/_rels/document.xml.rels").unwrap();
+    assert!(rp_deep.truncated && rp_deep.edges_incomplete, "depth stop must record later-edge loss");
+    assert!(rp_deep.rels[0].is_effective_external(), "depth stop after complete rel must preserve proven external mode");
+    let report_deep = validate_bytes_limited(&deep_raw, depth_limits);
+    assert!(
+        !report_deep.findings.iter().any(|f| f.rule == "REL-DANGLING"),
+        "proven DTD-defaulted External rel before depth budget stop must not emit REL-DANGLING: {report_deep:?}"
+    );
+
+    // 3. Mode uncertainty (later structural/DTD edge risk or unmodeled ATTLIST):
+    //    omitted-TargetMode rel must not be treated as established Internal (no REL-DANGLING),
+    //    while an explicit TargetMode="Internal" rel still reports REL-DANGLING.
+    let uncertain_cases = [
+        (
+            "structural-loss-after-defaulted-rel",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rExt" Type="{REL_NS}/hyperlink" Target="not_in_archive.html"/><Relationship Id="rInt" Type="{REL_NS}/hyperlink" Target="also_missing.xml" TargetMode="Internal"/><u:Relationship Id="rU" Type="urn:x" Target="x.xml"/></Relationships>"#
+            ),
+        ),
+        (
+            "unmodeled-attlist-subset",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ATTLIST Relationship TargetMode CDATA "External"><!ATTLIST Relationship Foo CDATA "Bar">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rExt" Type="{REL_NS}/hyperlink" Target="not_in_archive.html"/><Relationship Id="rInt" Type="{REL_NS}/hyperlink" Target="also_missing.xml" TargetMode="Internal"/></Relationships>"#
+            ),
+        ),
+    ];
+    for (label, rels_xml) in uncertain_cases {
+        let raw = Doc {
+            entries: vec![
+                ("[Content_Types].xml".to_string(), ct.clone()),
+                ("_rels/.rels".to_string(), common::package_rels_xml()),
+                ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+                ("word/_rels/document.xml.rels".to_string(), rels_xml.into_bytes()),
+            ],
+        }
+        .build();
+        let report = validate_bytes(&raw);
+        let dangling: Vec<_> = report.findings.iter().filter(|f| f.rule == "REL-DANGLING").collect();
+        assert!(
+            !dangling.iter().any(|f| f.message.contains("rExt")),
+            "{label}: unresolved-mode rel rExt must not emit REL-DANGLING: {dangling:?}"
+        );
+        assert!(
+            dangling.iter().any(|f| f.message.contains("rInt")),
+            "{label}: explicit Internal rel rInt must still emit REL-DANGLING: {dangling:?}"
+        );
+    }
+}

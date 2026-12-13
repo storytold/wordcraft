@@ -313,6 +313,9 @@ pub(crate) struct Rel {
     /// `<!ATTLIST Relationship TargetMode CDATA "External">` default applying to this
     /// unprefixed `<Relationship>` element with no explicit `TargetMode` attribute.
     pub dtd_defaulted_external: bool,
+    /// True when an omitted `TargetMode` attribute could not be settled as Internal or External
+    /// (for example due to an unmodeled DTD subset or parse uncertainty invalidating a DTD default).
+    pub mode_unresolved: bool,
 }
 
 impl Rel {
@@ -3041,13 +3044,23 @@ fn valid_xml_pi_target(target: &[u8]) -> bool {
     !target.eq_ignore_ascii_case(b"xml") && target.iter().all(|&b| b != b':') && std::str::from_utf8(target).is_ok_and(craft_xml::is_name)
 }
 
+/// Outcome of walking the direct children of an OPC container, keeping later-edge loss separate
+/// from whether the DTD-defaulted mode of already-examined relationships remains intact.
+struct OpcChildrenStatus {
+    complete: bool,
+    edges_complete: bool,
+    retained_modes_valid: bool,
+    inventory_complete: bool,
+}
+
 /// Visit only namespace-qualified direct children of the expected OPC root container.
 /// All XML events still consume the guard, including ignored foreign or nested elements.
-/// Returns `(complete, edges_complete, inventory_complete)`: general traversal completeness,
-/// whether internal relationship edge discovery is complete (keeping all structural, root,
-/// depth, and discarded-declaration guards, and opening the frontier on any unevaluated DTD
-/// over a body with a depth-1 `Relationship` unless bounded parsing proves the DTD is solely
-/// literal `<!ATTLIST Relationship TargetMode CDATA "External">` / `'External'` declarations),
+/// Returns [`OpcChildrenStatus`]: general traversal completeness, whether internal relationship
+/// edge discovery is complete (keeping all structural, root, depth, and discarded-declaration
+/// guards, and opening the frontier on any unevaluated DTD over a body with a depth-1
+/// `Relationship` unless bounded parsing proves the DTD is solely literal
+/// `<!ATTLIST Relationship TargetMode CDATA "External">` / `'External'` declarations), whether
+/// already-examined declarations retain valid DTD-defaulted modes across a later budget stop,
 /// and whether the traversal can certify an OPC inventory. Other checks can still diagnose
 /// the declarations obtained from a source with loss.
 fn parse_opc_children(
@@ -3055,8 +3068,8 @@ fn parse_opc_children(
     container: &[u8],
     namespace: &[u8],
     guard: &mut ParseGuard,
-    mut visit: impl FnMut(&BytesStart, bool) -> bool,
-) -> (bool, bool, bool) {
+    mut visit: impl FnMut(&BytesStart, bool, bool) -> bool,
+) -> OpcChildrenStatus {
     observation_contract! {
         rules: "-";
         collections: "access.is_complete*1,parser.parse_doctype_entities*1,parser.parse_opc_children*1,type.Vec*1";
@@ -3088,16 +3101,54 @@ fn parse_opc_children(
     // Hashing expanded attribute names can rescan an inherited URI. Bound that work
     // separately from reading namespace declarations, which are expanded once.
     let mut namespace_work = text.len().saturating_mul(16);
+    let modes_valid = |structural_loss: bool,
+                       doctype_loss: bool,
+                       dtd_edge_risk: bool,
+                       roots: usize,
+                       valid_root: bool,
+                       saw_depth1_relationship: bool,
+                       only_external_defaults: bool| {
+        !structural_loss
+            && !(doctype_loss && (dtd_edge_risk || roots != 1 || !valid_root || (saw_depth1_relationship && !only_external_defaults)))
+    };
     loop {
         if !guard.tick() {
-            return (false, false, false);
+            return OpcChildrenStatus {
+                complete: false,
+                edges_complete: false,
+                retained_modes_valid: modes_valid(
+                    structural_loss,
+                    doctype_loss,
+                    dtd_edge_risk,
+                    roots,
+                    valid_root,
+                    saw_depth1_relationship,
+                    only_cdata_targetmode_external_defaults,
+                ),
+                inventory_complete: false,
+            };
         }
-        let Ok(event) = reader.read_event_into(&mut buf) else { return (false, false, false) };
+        let Ok(event) = reader.read_event_into(&mut buf) else {
+            return OpcChildrenStatus { complete: false, edges_complete: false, retained_modes_valid: false, inventory_complete: false };
+        };
         let opens = matches!(event, Event::Start(_));
         match event {
             Event::Start(e) | Event::Empty(e) => {
                 if opens && !guard.enter() {
-                    return (false, false, false);
+                    return OpcChildrenStatus {
+                        complete: false,
+                        edges_complete: false,
+                        retained_modes_valid: modes_valid(
+                            structural_loss,
+                            doctype_loss,
+                            dtd_edge_risk,
+                            roots,
+                            valid_root,
+                            saw_depth1_relationship,
+                            only_cdata_targetmode_external_defaults,
+                        ),
+                        inventory_complete: false,
+                    };
                 }
                 let res = reader.resolver();
                 let ns = crate::xml::resolve_element(res, e.name()).0;
@@ -3122,7 +3173,8 @@ fn parse_opc_children(
                             saw_depth1_relationship = true;
                         }
                         let default_targetmode_external = container == b"Relationships" && doctypes == 1 && only_cdata_targetmode_external_defaults;
-                        let ok = visit(&e, default_targetmode_external);
+                        let doctype_mode_uncertain = container == b"Relationships" && doctype_loss && !default_targetmode_external;
+                        let ok = visit(&e, default_targetmode_external, doctype_mode_uncertain);
                         inventory_complete &= ok;
                         dtd_edge_risk |= !ok;
                     } else if container == b"Relationships" && local.as_ref() == b"Relationship" {
@@ -3170,10 +3222,21 @@ fn parse_opc_children(
             Event::Eof => {
                 let complete = depth == 0 && !structural_loss && !doctype_loss;
                 let edges_complete = depth == 0
-                    && !structural_loss
-                    && !(doctype_loss
-                        && (dtd_edge_risk || roots != 1 || !valid_root || (saw_depth1_relationship && !only_cdata_targetmode_external_defaults)));
-                return (complete, edges_complete, depth == 0 && roots == 1 && valid_root && inventory_complete);
+                    && modes_valid(
+                        structural_loss,
+                        doctype_loss,
+                        dtd_edge_risk,
+                        roots,
+                        valid_root,
+                        saw_depth1_relationship,
+                        only_cdata_targetmode_external_defaults,
+                    );
+                return OpcChildrenStatus {
+                    complete,
+                    edges_complete,
+                    retained_modes_valid: edges_complete,
+                    inventory_complete: depth == 0 && roots == 1 && valid_root && inventory_complete,
+                };
             }
         }
         at_start = false;
@@ -3584,22 +3647,36 @@ fn parse_rels(dir: &str, text: &str, cap: usize, guard: &mut ParseGuard) -> (Vec
 
     let mut rels = Vec::new();
     let mut capped = false;
-    let (complete, edges_complete, inventory_complete) =
-        parse_opc_children(text, b"Relationships", b"http://schemas.openxmlformats.org/package/2006/relationships", guard, |e, default_external| {
-            push_rel(dir, e, default_external, &mut rels, cap, &mut capped)
-        });
-    if !edges_complete {
+    let status = parse_opc_children(
+        text,
+        b"Relationships",
+        b"http://schemas.openxmlformats.org/package/2006/relationships",
+        guard,
+        |e, default_external, doctype_mode_uncertain| push_rel(dir, e, default_external, doctype_mode_uncertain, &mut rels, cap, &mut capped),
+    );
+    if !status.retained_modes_valid {
         for rel in &mut rels {
-            rel.dtd_defaulted_external = false;
+            if rel.dtd_defaulted_external {
+                rel.dtd_defaulted_external = false;
+                rel.mode_unresolved = true;
+            }
         }
     }
     // A capped part has unrecorded declarations, so its inventory is incomplete even though
     // every examined declaration was fully read.
-    (rels, capped, complete && !capped, edges_complete && !capped, inventory_complete && !capped)
+    (rels, capped, status.complete && !capped, status.edges_complete && !capped, status.inventory_complete && !capped)
 }
 
 /// Record one `<Relationship>` element, returning false when a declaration is lost or partial.
-fn push_rel(dir: &str, e: &BytesStart, default_targetmode_external: bool, rels: &mut Vec<Rel>, cap: usize, capped: &mut bool) -> bool {
+fn push_rel(
+    dir: &str,
+    e: &BytesStart,
+    default_targetmode_external: bool,
+    doctype_mode_uncertain: bool,
+    rels: &mut Vec<Rel>,
+    cap: usize,
+    capped: &mut bool,
+) -> bool {
     observation_contract! {
         rules: "-";
         collections: "parser.parse_rel*1,type.Vec*1";
@@ -3612,7 +3689,7 @@ fn push_rel(dir: &str, e: &BytesStart, default_targetmode_external: bool, rels: 
     if e.local_name().as_ref() != b"Relationship" {
         return true;
     }
-    let Some((rel, complete)) = parse_rel(dir, e, default_targetmode_external) else { return false };
+    let Some((rel, complete)) = parse_rel(dir, e, default_targetmode_external, doctype_mode_uncertain) else { return false };
     if rels.len() >= cap {
         // The declaration was fully examined; only its retention is refused, and `capped`
         // already forces incomplete discovery in `parse_rels`. Returning false here would
@@ -3626,7 +3703,7 @@ fn push_rel(dir: &str, e: &BytesStart, default_targetmode_external: bool, rels: 
 }
 
 /// Parse attributes of a `<Relationship>` element into a [`Rel`] struct, resolving internal targets.
-fn parse_rel(dir: &str, e: &BytesStart, default_targetmode_external: bool) -> Option<(Rel, bool)> {
+fn parse_rel(dir: &str, e: &BytesStart, default_targetmode_external: bool, doctype_mode_uncertain: bool) -> Option<(Rel, bool)> {
     observation_contract! {
         rules: "-";
         collections: "parser.parse_rel*1";
@@ -3652,11 +3729,12 @@ fn parse_rel(dir: &str, e: &BytesStart, default_targetmode_external: bool) -> Op
     let external = explicit_mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("External"));
     let has_explicit_target_mode_or_err = e.attributes().any(|a| a.is_err() || a.is_ok_and(|a| a.key.as_ref() == b"TargetMode"));
     let dtd_defaulted_external = default_targetmode_external && !has_explicit_target_mode_or_err && e.name().as_ref() == b"Relationship";
+    let mode_unresolved = doctype_mode_uncertain && !has_explicit_target_mode_or_err;
     let (target_abs, target_spelled) = match (!external).then(|| resolve(dir, &target)) {
         Some((abs, spelled)) => (Some(abs), Some(spelled)),
         None => (None, None),
     };
-    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, target_spelled, external, dtd_defaulted_external }, complete))
+    Some((Rel { id: id.into(), role: RelationKind::parse(&kind), kind, target_abs, target_spelled, external, dtd_defaulted_external, mode_unresolved }, complete))
 }
 
 /// An unqualified OPC attribute; foreign qualified lookalikes never declare OPC metadata.
@@ -4001,6 +4079,7 @@ mod tests {
             target_spelled: None,
             external: false,
             dtd_defaulted_external: false,
+            mode_unresolved: false,
         };
         let office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
         let custom_xml = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml";
@@ -4089,6 +4168,7 @@ mod tests {
                 target_abs: Some(format!("word/media/leaf{i}.png")),
                 external: false,
                 dtd_defaulted_external: false,
+                mode_unresolved: false,
             })
             .collect();
         let rels = vec![RelsPart {
@@ -4145,6 +4225,7 @@ mod tests {
                 target_abs: Some("word/document.xml".to_string()),
                 external: false,
                 dtd_defaulted_external: false,
+                mode_unresolved: false,
             }],
             incomplete: false,
             edges_incomplete: false,

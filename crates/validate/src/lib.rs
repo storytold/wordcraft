@@ -2209,7 +2209,7 @@ fn check_rels(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     acc.ran("REL-DANGLING");
     for rp in &pkg.rels {
         for r in &rp.rels {
-            if r.is_effective_external() {
+            if r.is_effective_external() || r.mode_unresolved {
                 continue;
             }
             let Some(target) = &r.target_abs else { continue };
