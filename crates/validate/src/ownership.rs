@@ -99,7 +99,7 @@ impl PartGraph {
     fn with_budget(pkg: &Package, mut remaining: usize) -> Self {
         observation_contract! {
             rules: "-";
-            collections: "field.entries*1,field.rels*1,type.BTreeMap*4,type.BTreeSet*2,type.Vec*1";
+            collections: "field.entries*1,field.first*1,field.rels*1,type.BTreeMap*4,type.BTreeSet*2,type.Vec*1";
             scope: "explicit nearest-story-root graph; each glossary-typed part is its own root; shared membership retained; Unowned and Unknown distinct";
             loss: "missing/truncated manifest or relationships; unavailable entry identity; graph traversal/fanout budget";
             fallback: "never substitute main for unreached references; incomplete discovery yields Unknown; only named package-registry consumers may admit unowned declarations";
@@ -138,6 +138,7 @@ impl PartGraph {
             }
         }
         let mut budget_exhausted = false;
+        let mut collided_rels_loss = false;
         'owners: for (index, owner) in owners.iter().enumerate() {
             let Some(root) = owner.root() else { continue };
             let root_id = PartId::new(root);
@@ -159,9 +160,20 @@ impl PartGraph {
                     Membership::Owned(_) => {}
                     state => *state = Membership::Owned(vec![OwnerId(index)]),
                 }
-                let rel_name = package::rels_part_name(part);
-                if let Some(rps) = relationships.get(&PartId::new(&rel_name)) {
-                    for rp in rps {
+                let rel_key = PartId::new(&package::rels_part_name(part));
+                if let Some(rps) = relationships.get(&rel_key) {
+                    if package::is_case_collided_folded(pkg, rel_key.as_str()) {
+                        collided_rels_loss = true;
+                        if complete && rps.len() >= 2 {
+                            match unanimous_collided_targets(rps, &names, &mut remaining) {
+                                Ok(targets) => queue.extend(targets),
+                                Err(()) => {
+                                    budget_exhausted = true;
+                                    break 'owners;
+                                }
+                            }
+                        }
+                    } else if let Some(rp) = rps.first() {
                         for rel in &rp.rels {
                             let Some(next) = remaining.checked_sub(1) else {
                                 budget_exhausted = true;
@@ -178,14 +190,14 @@ impl PartGraph {
                 }
             }
         }
-        if budget_exhausted {
+        if budget_exhausted || collided_rels_loss {
             for state in memberships.values_mut() {
                 if matches!(state, Membership::Unowned) {
                     *state = Membership::Unknown;
                 }
             }
         }
-        Self { memberships, budget_exhausted, memberships_complete: complete && !budget_exhausted }
+        Self { memberships, budget_exhausted, memberships_complete: complete && !budget_exhausted && !collided_rels_loss }
     }
     /// Whether ownership coverage was limited by graph fanout, independent of XML/ZIP loss.
     pub(crate) fn budget_exhausted(&self) -> bool {
@@ -240,6 +252,46 @@ impl PartGraph {
             _ => None,
         })
     }
+}
+
+/// Collect internal targets unanimously declared by every competing twin of a case-colliding
+/// `.rels` part, bounded by `remaining` graph traversal steps and returned in deterministic
+/// `PartId` order. One-sided edges are excluded so unproven ownership cannot trigger owner-local
+/// absence findings.
+fn unanimous_collided_targets<'a>(rps: &[&package::RelsPart], names: &BTreeMap<PartId, &'a str>, remaining: &mut usize) -> Result<Vec<&'a str>, ()> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*2,type.BTreeMap*1,type.BTreeSet*2,type.Vec*2";
+        scope: "unanimous ownership edges across complete competing .rels twins within graph budget";
+        loss: "graph traversal budget or disagreeing colliding .rels twins";
+        fallback: "drop one-sided edges and stop on budget exhaustion so unproven edges never grant ownership";
+        package_loss: "independent";
+    }
+
+    let Some((first, rest)) = rps.split_first() else {
+        return Ok(Vec::new());
+    };
+    let mut common = BTreeSet::new();
+    for rel in &first.rels {
+        *remaining = remaining.checked_sub(1).ok_or(())?;
+        if let Some(target) = &rel.target_abs {
+            let id = PartId::new(target);
+            if names.get(&id).is_some() {
+                common.insert(id);
+            }
+        }
+    }
+    for rp in rest {
+        let mut next_targets = BTreeSet::new();
+        for rel in &rp.rels {
+            *remaining = remaining.checked_sub(1).ok_or(())?;
+            if let Some(target) = &rel.target_abs {
+                next_targets.insert(PartId::new(target));
+            }
+        }
+        common = common.intersection(&next_targets).cloned().collect();
+    }
+    Ok(common.into_iter().filter_map(|id| names.get(&id).copied()).collect())
 }
 
 /// Intentional package-registry scope for declarations in established-unowned parts.

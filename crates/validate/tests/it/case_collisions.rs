@@ -840,13 +840,14 @@ fn major7b_ownership_graph_budget_is_order_independent() {
         base.set(&format!("word/_rels/c{k}.xml.rels"), rels_xml(&rels));
     }
 
-    let z_rels = rels_xml(&rel("rZ", "header", "z.xml"));
-    let cycle_rels = rels_xml(&rel("rC", "header", "c0.xml"));
+    let both_z_first = rels_xml(&(rel("rZ", "header", "z.xml") + &rel("rC", "header", "c0.xml")));
+    let both_c_first = rels_xml(&(rel("rC", "header", "c0.xml") + &rel("rZ", "header", "z.xml")));
 
-    // Orientation 1: lowercase `h.xml.rels` -> `z.xml`, uppercase `H.xml.rels` -> cycle.
-    // Canonical sort puts `H` then `h`, so LIFO pops `z.xml` first and reports REF-NOTE in both orders.
-    let reports = validate_cd_permutations(&base, &[("word/_rels/h.xml.rels", z_rels.clone()), ("word/_rels/H.xml.rels", cycle_rels.clone())]);
-    assert_all_permutations_invariant(&reports, "Major 7b ownership graph budget (z in lowercase)");
+    // Orientation 1: unanimous edges `{c0.xml, z.xml}` across colliding twins (in opposite XML
+    // orders inside the twins). Deterministic `PartId` order pushes `c0.xml` then `z.xml`, so LIFO
+    // pops `z.xml` first and reports `REF-NOTE` before exhausting the 200k step budget on `c0..c4`.
+    let reports = validate_cd_permutations(&base, &[("word/_rels/h.xml.rels", both_z_first), ("word/_rels/H.xml.rels", both_c_first)]);
+    assert_all_permutations_invariant(&reports, "Major 7b ownership graph budget (unanimous z.xml)");
     assert!(
         reports[0].coverage_notes.iter().any(|n| n.contains("ownership graph memberships are incomplete")),
         "expected graph budget exhaustion note: {:?}",
@@ -858,13 +859,34 @@ fn major7b_ownership_graph_budget_is_order_independent() {
         reports[0].findings
     );
 
-    // Orientation 2: uppercase `H.xml.rels` -> `z.xml`, lowercase `h.xml.rels` -> cycle.
-    // Canonical sort puts `H` then `h`, so LIFO exhausts the budget on the cycle first in both orders.
-    let reports_swapped = validate_cd_permutations(&base, &[("word/_rels/H.xml.rels", z_rels), ("word/_rels/h.xml.rels", cycle_rels)]);
-    assert_all_permutations_invariant(&reports_swapped, "Major 7b ownership graph budget (z in uppercase)");
+    // Orientation 2: unanimous edges `{a.xml, c0.xml}` where `a.xml` sorts before `c0.xml`, so LIFO
+    // pops `c0.xml` first and deterministically exhausts the budget before reaching `a.xml`.
+    let mut base_a = base;
+    base_a.set(
+        "[Content_Types].xml",
+        content_types_xml(
+            &[],
+            &[
+                ("/word/footnotes.xml", CT_FOOTNOTES),
+                ("/word/h.xml", CT_HEADER),
+                ("/word/a.xml", CT_HEADER),
+                ("/word/c0.xml", CT_HEADER),
+                ("/word/c1.xml", CT_HEADER),
+                ("/word/c2.xml", CT_HEADER),
+                ("/word/c3.xml", CT_HEADER),
+                ("/word/c4.xml", CT_HEADER),
+            ],
+        ),
+    );
+    base_a.remove("word/z.xml");
+    base_a.set("word/a.xml", format!(r#"<w:hdr {NS}><w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:hdr>"#));
+    let both_a_first = rels_xml(&(rel("rA", "header", "a.xml") + &rel("rC", "header", "c0.xml")));
+    let both_c_first_a = rels_xml(&(rel("rC", "header", "c0.xml") + &rel("rA", "header", "a.xml")));
+    let reports_swapped = validate_cd_permutations(&base_a, &[("word/_rels/H.xml.rels", both_a_first), ("word/_rels/h.xml.rels", both_c_first_a)]);
+    assert_all_permutations_invariant(&reports_swapped, "Major 7b ownership graph budget (unanimous a.xml)");
     assert!(
         !reports_swapped[0].findings.iter().any(|f| f.rule == "REF-NOTE"),
-        "expected deterministic exhaustion before word/z.xml in both orders: {:?}",
+        "expected deterministic exhaustion before word/a.xml in both orders: {:?}",
         reports_swapped[0].findings
     );
 }
@@ -1712,5 +1734,78 @@ fn cr5_4903320488_colliding_package_rels_preserves_unanimous_strict_gate() {
             reports[0].coverage_notes
         );
         assert!(reports[0].checks_run.contains(&"XML-MALFORMED"), "unreadable twin must still run independent checks: {:?}", reports[0].checks_run);
+    }
+}
+
+/// CR 4903320480: a one-sided edge through case-colliding `.rels` twins stays possible
+/// reachability (grading malformed XML as reachable Error) without establishing proven story
+/// ownership for owner-local absence checks (`REF-NOTE`), while an independent unambiguous path
+/// or unanimous complete twins still establish membership.
+#[test]
+fn cr5_4903320480_one_sided_colliding_rels_edge_does_not_establish_ownership() {
+    let make_base = || {
+        let mut base = Doc::minimal();
+        base.set(
+            "[Content_Types].xml",
+            content_types_xml(
+                &[],
+                &[("/word/footnotes.xml", CT_FOOTNOTES), ("/word/h.xml", CT_HEADER), ("/word/z.xml", CT_HEADER), ("/word/z_bad.xml", CT_HEADER)],
+            ),
+        );
+        base.set_doc_rels(&(rel("rFn", "footnotes", "footnotes.xml") + &rel("rH", "header", "h.xml")));
+        base.set("word/footnotes.xml", format!(r#"<w:footnotes {NS}><w:footnote w:id="8"><w:p/></w:footnote></w:footnotes>"#));
+        base.set("word/h.xml", format!(r#"<w:hdr {NS}><w:p/></w:hdr>"#));
+        base.set("word/z.xml", format!(r#"<w:hdr {NS}><w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:hdr>"#));
+        base.set("word/z_bad.xml", "<broken>");
+        base
+    };
+
+    let z_rels = rels_xml(&(rel("rZ", "header", "z.xml") + &rel("rBad", "header", "z_bad.xml")));
+    let empty_rels = rels_xml("");
+
+    // 1. One-sided edge: `h.xml.rels` -> `z.xml` + `z_bad.xml`, `H.xml.rels` -> empty.
+    // Must NOT emit REF-NOTE on unproven ownership, but z_bad.xml stays reachable (Error).
+    {
+        let base = make_base();
+        let reports = validate_cd_permutations(&base, &[("word/_rels/h.xml.rels", z_rels.clone()), ("word/_rels/H.xml.rels", empty_rels.clone())]);
+        assert_all_permutations_invariant(&reports, "CR 4903320480 one-sided colliding rels edge");
+        assert!(
+            !reports[0].findings.iter().any(|f| f.rule == "REF-NOTE"),
+            "one-sided colliding .rels edge must not establish ownership for REF-NOTE: {:?}",
+            reports[0].findings
+        );
+        assert!(
+            reports[0]
+                .findings
+                .iter()
+                .any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/z_bad.xml") && f.severity == Severity::Error),
+            "one-sided edge must remain possible reachability for XML-MALFORMED: {:?}",
+            reports[0].findings
+        );
+    }
+
+    // 2. Independent unambiguous path from `document.xml.rels` -> `z.xml` still establishes ownership.
+    {
+        let mut base = make_base();
+        base.set_doc_rels(&(rel("rFn", "footnotes", "footnotes.xml") + &rel("rH", "header", "h.xml") + &rel("rZ", "header", "z.xml")));
+        let reports = validate_cd_permutations(&base, &[("word/_rels/h.xml.rels", z_rels.clone()), ("word/_rels/H.xml.rels", empty_rels)]);
+        assert_all_permutations_invariant(&reports, "CR 4903320480 independent unambiguous path");
+        assert!(
+            reports[0].findings.iter().any(|f| f.rule == "REF-NOTE" && f.part.as_deref() == Some("word/z.xml")),
+            "independent unambiguous path must still establish ownership and emit REF-NOTE: {:?}",
+            reports[0].findings
+        );
+    }
+
+    // 3. Unanimous complete twins both linking to `z.xml` establish ownership (matching base in both orders).
+    {
+        let base = make_base();
+        let reports = validate_cd_permutations(&base, &[("word/_rels/h.xml.rels", z_rels.clone()), ("word/_rels/H.xml.rels", z_rels)]);
+        assert_all_permutations_invariant(&reports, "CR 4903320480 unanimous colliding rels twins");
+        assert!(
+            reports[0].findings.iter().any(|f| f.rule == "REF-NOTE" && f.part.as_deref() == Some("word/z.xml")),
+            "unanimous complete .rels twins must preserve REF-NOTE: {:?}",
+            reports[0].findings
+        );
     }
 }
