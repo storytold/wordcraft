@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
-use wordcraft_doc::{Path, Pos, StoryRef};
+use wordcraft_doc::{InlineObject, Path, Pos, StoryRef};
 
 use super::{delete_selection, find_pattern, pos_json, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
@@ -47,6 +47,19 @@ fn has_sel(s: &Session) -> Option<&'static str> {
     if s.sel.is_collapsed() && s.cell_range().is_none() { Some("nothing is selected") } else { None }
 }
 
+/// Something Copy as Markdown can show. A picked shape, group or drawing canvas (or a shape
+/// inside one) has no Markdown form: the export would see the whole canvas, or only its
+/// paragraph's marks (`# ` in a heading). A picked picture or chart exports as an image link.
+fn has_markdown_sel(s: &Session) -> Option<&'static str> {
+    if super::canvas::selected_member(s).is_some() {
+        return Some("a shape inside a drawing canvas has no Markdown form");
+    }
+    if let Some((_, InlineObject::Shape { .. } | InlineObject::Group { .. })) = super::objects::object_selection(s) {
+        return Some("a shape, group or drawing canvas has no Markdown form");
+    }
+    has_sel(s)
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("edit.undo", "Undo", "Quick Access Toolbar", |s, _| {
@@ -77,11 +90,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .pure(),
         CommandSpec::new("edit.cut", "Cut", LINKED_CLIPBOARD_LOCATION, cut).key("Mod+X").when(has_sel),
         CommandSpec::new("edit.copy", "Copy", LINKED_CLIPBOARD_LOCATION, copy).key("Mod+C / Mod+Insert").pure().when(has_sel),
-        // A shape picked inside a drawing canvas has no Markdown form; the export would see the
-        // whole canvas, or only its paragraph's marks (`# ` in a heading).
-        CommandSpec::new("edit.copyMarkdown", "Copy as Markdown", "Home › Clipboard", copy_markdown).pure().when(|s| {
-            if super::canvas::selected_member(s).is_some() { Some("a shape inside a drawing canvas has no Markdown form") } else { has_sel(s) }
-        }),
+        CommandSpec::new("edit.copyMarkdown", "Copy as Markdown", "Home › Clipboard", copy_markdown).pure().when(has_markdown_sel),
         // Word's Spike (Ctrl+F3, Ctrl+Shift+F3; ⌘ on the Mac): the AutoText entry "Spike", so Quick
         // Parts and AutoText insert it without emptying it, as in Word.
         CommandSpec::new("edit.spike", "Spike", "Editing", spike).key("Mod+F3").when(has_text_sel),

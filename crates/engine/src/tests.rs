@@ -2781,6 +2781,15 @@ fn copy_as_markdown_puts_the_markdown_source_on_the_clipboard() {
     let held = c.clipboard_text.clone();
     assert!(c.run("edit.copyMarkdown", &json!({})).is_err());
     assert_eq!(c.clipboard_text, held);
+    // So does a shape picked on its own, outside a canvas: the heading's mark alone is no copy.
+    let mut c = self::s();
+    run(&mut c, "para.style", json!({"style": "Heading1"}));
+    run(&mut c, "insert.shape", json!({"kind": "rectangle", "width": 50, "height": 30}));
+    run(&mut c, "select.objects", json!({"index": 0}));
+    assert!(crate::cmd::objects::object_selection(&c).is_some());
+    let held = c.clipboard_text.clone();
+    assert!(c.run("edit.copyMarkdown", &json!({})).is_err(), "copied: {:?}", c.clipboard_text);
+    assert_eq!(c.clipboard_text, held);
 
     // A block selection copies its rows alone, as Copy does.
     let mut s = column_doc();
