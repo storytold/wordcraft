@@ -205,7 +205,7 @@ fn read_mode_input(app: &mut WordApp, ctx: &egui::Context, inputs: &[EditorInput
             }
             EditorInput::Edit(EditCommand::Copy) => {
                 let selected = app.session.selected_text();
-                if !selected.is_empty() {
+                if !selected.is_empty() && !app.synthetic_clipboard_fenced(ctx) {
                     let _ = crate::system_clipboard::offer_or_copy_text(ctx, &[ClipItem::Text(selected.as_str().into())], &selected);
                 }
             }

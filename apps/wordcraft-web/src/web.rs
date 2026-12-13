@@ -186,9 +186,12 @@ fn waker(ctx: &egui::Context) -> impl Fn() + Send + Sync + Clone + 'static {
 }
 
 /// The clipboard's copy path: eframe's own text copy is the browser's only write.
+/// Synthetic control-channel passes stay off the user's system clipboard (#10737).
 fn copy_out(ctx: &egui::Context, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
     let (index, text) = flavors.iter().enumerate().find(|(_, f)| f.mime == TEXT).ok_or(ClipboardError::NoFormat)?;
-    ctx.copy_text(String::from_utf8_lossy(&text.data).into_owned());
+    if !wordcraft_ui_egui::system_clipboard::is_fenced(ctx) {
+        ctx.copy_text(String::from_utf8_lossy(&text.data).into_owned());
+    }
     Ok(index)
 }
 

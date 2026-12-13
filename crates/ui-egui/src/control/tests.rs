@@ -483,3 +483,89 @@ fn quit_commits_the_focused_fields_draft_before_asking() {
     host_close(&mut h);
     assert!(h.state().quit_requested && prompt(h.state()).is_none(), "the answered quit is not asked about again");
 }
+
+/// #10737: synthetic control-channel Copy and Cut (`ui.key`, `ui.click`, `engine.execute`) keep
+/// WordCraft's own clipboard updated without overwriting the user's system clipboard; real user
+/// Copy afterwards still publishes to the system clipboard.
+#[test]
+fn synthetic_copy_and_cut_keep_system_clipboard_intact() {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default()));
+    let mut a = app();
+    a.run("document.setText", json!({"text": "Document secret"})).unwrap();
+    let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, a: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            crate::test_harness::logic(&ctx, a);
+            a.ui(ui);
+        },
+        a,
+    );
+    frames(&mut h, 6);
+
+    let seed_system = "keep-user-clipboard";
+    let _ = ClipboardHandle::of(&h.ctx).offer(&[ClipItem::Text(seed_system.into())]).unwrap();
+    let system_text = |ctx: &egui::Context| ClipboardHandle::of(ctx).read_text().unwrap();
+
+    // 1. Synthetic `ui.key` Cmd+C updates the engine clipboard without touching the system clipboard.
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("select.all", json!({})).unwrap();
+    frames(&mut h, 2);
+    send(&mut h, "ui.key", json!({"key": "C", "command": true}));
+    frames(&mut h, 8);
+    assert_eq!(h.state().session.clipboard_text, "Document secret");
+    assert_eq!(system_text(&h.ctx).as_deref(), Some(seed_system), "synthetic Cmd+C must not replace the system clipboard");
+    assert!(!h.state().clipboard_published);
+
+    // 2. Synthetic `ui.click` on the ribbon's Copy button (deferred through `frame_input` / `run_fired`).
+    h.state_mut().run("document.setText", json!({"text": "Ribbon secret"})).unwrap();
+    h.state_mut().run("select.all", json!({})).unwrap();
+    frames(&mut h, 4);
+    let copy_center = h.get_by_role_and_label(Role::Button, "Copy").rect().center();
+    send(&mut h, "ui.click", json!({"x": copy_center.x, "y": copy_center.y}));
+    frames(&mut h, 10);
+    assert_eq!(h.state().session.clipboard_text, "Ribbon secret");
+    assert_eq!(system_text(&h.ctx).as_deref(), Some(seed_system), "synthetic ribbon Copy must not replace the system clipboard");
+    assert!(!h.state().clipboard_published);
+
+    // 3. Synthetic `ui.key` Cmd+X cuts into the engine clipboard without touching the system clipboard.
+    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("select.all", json!({})).unwrap();
+    frames(&mut h, 2);
+    send(&mut h, "ui.key", json!({"key": "X", "command": true}));
+    frames(&mut h, 8);
+    assert!(body_text(h.state()).is_empty(), "synthetic Cmd+X cut the selected text");
+    assert_eq!(h.state().session.clipboard_text, "Ribbon secret");
+    assert_eq!(system_text(&h.ctx).as_deref(), Some(seed_system), "synthetic Cmd+X must not replace the system clipboard");
+    assert!(!h.state().clipboard_published);
+
+    // 4. Direct control-channel `engine.execute` edit.copy stays off the system clipboard too.
+    h.state_mut().run("document.setText", json!({"text": "Direct secret"})).unwrap();
+    h.state_mut().run("select.all", json!({})).unwrap();
+    let r = send(&mut h, "engine.execute", json!({"command": "edit.copy"}));
+    assert_eq!(r["ok"], json!(true), "{r}");
+    assert_eq!(h.state().session.clipboard_text, "Direct secret");
+    assert_eq!(system_text(&h.ctx).as_deref(), Some(seed_system), "control-channel edit.copy must not replace the system clipboard");
+
+    // 5. After synthetic input finishes, real user Copy (both Event::Copy and ribbon click) still publishes.
+    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("select.all", json!({})).unwrap();
+    frames(&mut h, 2);
+    h.event(egui::Event::Copy);
+    frames(&mut h, 4);
+    assert_eq!(system_text(&h.ctx).as_deref(), Some("Direct secret"), "real user Event::Copy must still publish to the system clipboard");
+    assert!(h.state().clipboard_published);
+
+    h.state_mut().run("document.setText", json!({"text": "User ribbon copy"})).unwrap();
+    h.state_mut().run("select.all", json!({})).unwrap();
+    frames(&mut h, 4);
+    h.get_by_role_and_label(Role::Button, "Copy").click();
+    frames(&mut h, 4);
+    assert_eq!(system_text(&h.ctx).as_deref(), Some("User ribbon copy"), "real user ribbon Copy must still publish to the system clipboard");
+    assert!(h.state().clipboard_published);
+}
