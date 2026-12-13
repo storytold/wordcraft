@@ -250,7 +250,7 @@ fn read_bytes(name: &str, bytes: &[u8], password: Option<&str>, page: &wordcraft
         // Plain text goes through the formats importer: BOMs, unmarked UTF-16, Windows-1252.
         "txt" | "text" => wordcraft_formats::txt::import_on(bytes, page),
         "json" => {
-            let mut d = serde_json::from_slice::<Document>(bytes).map_err(|e| format!("{name}: {e}"))?;
+            let mut d = read_native(bytes).map_err(|e| format!("{name}: {e}"))?;
             d.normalize_runs();
             d
         }
@@ -261,6 +261,55 @@ fn read_bytes(name: &str, bytes: &[u8], password: Option<&str>, page: &wordcraft
     };
     opened(&mut doc);
     Ok((doc, false))
+}
+
+/// Nested JSON containers a native `.json` file may hold. serde_json's own limit (128) is below
+/// what a save can write: Word files open with tables 24 deep (six containers each) and
+/// equations 64 deep, so a save of one went past it and could not be reopened (#10209). Reading
+/// recurses once per level, and files open on the UI thread, whose stack is 1 MB on Windows and
+/// in the web build. The test build overflowed 1 MB at about 260 levels of nested tables, so the
+/// bound sits below that: above the roughly 150 levels of 24 nested tables, and short of what
+/// the smallest stack holds, so a deeper file is an error and not a crash.
+pub(crate) const NATIVE_MAX_DEPTH: usize = 192;
+
+/// The deepest nesting of arrays and objects in `bytes`, read without recursion; strings skipped.
+pub(crate) fn json_depth(bytes: &[u8]) -> usize {
+    let (mut depth, mut deepest, mut in_str, mut escaped) = (0_usize, 0, false, false);
+    for &b in bytes {
+        if in_str {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'[' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// A native `.json` document, nested at most [`NATIVE_MAX_DEPTH`] deep.
+fn read_native(bytes: &[u8]) -> Result<Document, String> {
+    use serde::Deserialize;
+    if json_depth(bytes) > NATIVE_MAX_DEPTH {
+        return Err(format!("nested more than {NATIVE_MAX_DEPTH} levels deep"));
+    }
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    // The scan above bounds the depth serde_json would otherwise cap at 128.
+    de.disable_recursion_limit();
+    let doc = Document::deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(doc)
 }
 
 /// Read a Word package (decrypted with `password` if it is encrypted), bringing in its

@@ -261,12 +261,21 @@ fn side_padding(doc: &wordcraft_doc::Document, rp: &wordcraft_doc::resolve::Reso
 fn indent_params(shown: &RulerValues, v: &RulerValues, col_x: f32, w: f32, padding: (f32, f32)) -> Option<Value> {
     let moved = |a: f32, b: f32| (a - b).abs() > 1e-3;
     let mut p = Map::new();
-    if moved(shown.left_indent, v.left_indent) {
-        let most = (w - MIN_INDENT_ROOM).max(-col_x);
-        p.insert("left".into(), Value::from(v.left_indent.min(most).max(-col_x) - padding.0));
+    let left_moved = moved(shown.left_indent, v.left_indent);
+    let most = (w - MIN_INDENT_ROOM).max(-col_x);
+    let left = v.left_indent.min(most).max(-col_x);
+    if left_moved {
+        p.insert("left".into(), Value::from(left - padding.0));
     }
     if moved(shown.first_line_indent, v.first_line_indent) {
-        p.insert("firstLine".into(), Value::from(v.first_line_indent));
+        // The hanging marker changes both indents while preserving the first line's absolute position.
+        let first_start = shown.left_indent + shown.first_line_indent;
+        let first_line = if left_moved && v.left_indent > most && !moved(first_start, v.left_indent + v.first_line_indent) {
+            first_start - left
+        } else {
+            v.first_line_indent
+        };
+        p.insert("firstLine".into(), Value::from(first_line));
     }
     if moved(shown.right_indent, v.right_indent) {
         p.insert("right".into(), Value::from(v.right_indent - padding.1));
@@ -420,6 +429,63 @@ fn row_bottoms(app: &WordApp, layout: &DocLayout, page: usize) -> Vec<(usize, wo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hanging_marker_at_the_indent_limit_preserves_the_first_line_and_undo() {
+        use wordcraft_doc::{Document, Path, StoryRef};
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(Document::from_text("Sample")), Default::default());
+        app.run("para.indents", json!({ "left": 36.0, "firstLine": -18.0 })).unwrap();
+        let initial_depth = app.session.undo_depth();
+        let indents = |app: &WordApp| {
+            let p = app.session.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+            (p.props.indent_left.unwrap(), p.props.indent_first.unwrap())
+        };
+
+        let mut before = RulerValues::default();
+        before.left_indent = 36.0;
+        before.first_line_indent = -18.0;
+        let mut inside = before.clone();
+        inside.left_indent = 84.0;
+        inside.first_line_indent = -66.0;
+        let mut beyond = inside.clone();
+        beyond.left_indent = 112.0;
+        beyond.first_line_indent = -94.0;
+
+        let gesture = Some(GestureId::new(1));
+        for (shown, requested) in [(&before, &inside), (&inside, &beyond)] {
+            let params = indent_params(shown, requested, 0.0, 120.0, (0.0, 0.0)).unwrap();
+            live(&mut app, gesture, |a| {
+                a.run("para.indents", params).unwrap();
+            });
+        }
+        settle(&mut app, false);
+        let (left, first) = indents(&app);
+        assert_eq!((left, first), (102.0, -84.0));
+        assert_eq!(left + first, before.left_indent + before.first_line_indent);
+        assert_eq!(app.session.undo_depth(), initial_depth + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(indents(&app), (36.0, -18.0));
+    }
+
+    #[test]
+    fn individual_indent_markers_keep_their_values_at_the_left_indent_limit() {
+        let mut shown = RulerValues::default();
+        shown.left_indent = 36.0;
+        shown.first_line_indent = -18.0;
+
+        let mut left_box = shown.clone();
+        left_box.left_indent = 112.0;
+        assert_eq!(indent_params(&shown, &left_box, 0.0, 120.0, (9.0, 27.0)), Some(json!({ "left": 93.0 })));
+
+        let mut first = shown.clone();
+        first.first_line_indent = 76.0;
+        assert_eq!(indent_params(&shown, &first, 0.0, 120.0, (9.0, 27.0)), Some(json!({ "firstLine": 76.0 })));
+
+        let mut hanging = left_box;
+        hanging.first_line_indent = -94.0;
+        assert_eq!(indent_params(&shown, &hanging, 0.0, 120.0, (9.0, 27.0)), Some(json!({ "left": 93.0, "firstLine": -84.0 })));
+    }
 
     fn stop(pos: f32, align: TabAlign, leader: TabLeader) -> TabStop {
         TabStop { pos, align, leader }

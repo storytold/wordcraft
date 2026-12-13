@@ -1,12 +1,13 @@
 # Control protocol
 
-> **Last updated:** 2026-12-02 · The agent link: while ArtCraft Launcher › Settings › AI agents is on, the window serves this channel for agents on its own, confined to the agent folders, and `wordcraft-cli mcp` finds it through `agent-connection.json` (#8415); `--connect` is deprecated. Earlier: The methods as the control channel answers them since the craft framework port (#7101): `ui.type`, `ui.click` with `hold`, `ui.release`, the `command` modifier, wheel units `points` and `lines`, the screenshot reply's `base64`, the methods the table was missing, and an idle connection closing after 30 s. Earlier: `wordcraft-cli mcp --connect` was refused (#7124). Earlier: The control channel authenticates once per connection with a token (`auth`), replacing the per-request key. Earlier: Correct the force-close request envelope and document the optional command search parameter; command behavior unchanged. #6146: scroll speed preferences (`ui.scrollSpeed`, `ui.touchpadScrollSpeed`); #6159: refuse ui.screenshot on secondary document windows and support root window selection with view.switchWindows.
+> **Last updated:** 2026-12-09 · with the suite's `AI-MCP` flag `wordcraft-cli mcp` sends no `agentRoots`; a request without them is confined to the agent folders. Earlier: `wordcraft-cli mcp` reaches the agent link with the agent folders as both roots; the agent link serves without the suite's `AI-MCP` flag while File › Options › Agents › Let AI agents use this window is on; agents are set up with `wordcraft-cli mcp` ([MCP server](mcp.md)). Earlier: the window's agent link (#8415); `--connect` is deprecated. Earlier: The methods as the control channel answers them since the craft framework port (#7101): `ui.type`, `ui.click` with `hold`, `ui.release`, the `command` modifier, wheel units `points` and `lines`, the screenshot reply's `base64`, the methods the table was missing, and an idle connection closing after 30 s. Earlier: `wordcraft-cli mcp --connect` was refused (#7124). Earlier: The control channel authenticates once per connection with a token (`auth`), replacing the per-request key. Earlier: Correct the force-close request envelope and document the optional command search parameter; command behavior unchanged. #6146: scroll speed preferences (`ui.scrollSpeed`, `ui.touchpadScrollSpeed`); #6159: refuse ui.screenshot on secondary document windows and support root window selection with view.switchWindows.
 
 Start the app with a control port: `wordcraft --control 7981` (or `WORDCRAFT_CONTROL_PORT=7981`).
 A missing or invalid port after `--control` (not 1–65535) prints an error and exits with status 2.
 File › Options › Agents › Allow Agent Control off refuses it (the app says so and runs without
-it). It listens on `127.0.0.1` only. For agents the window serves the same channel by itself:
-see [The agent link](#the-agent-link). Authenticate once per connection with the window's token (see
+it). It listens on `127.0.0.1` only. Agents don't need it: they use the [MCP server](mcp.md), which
+reaches the open window through [the agent link](#the-agent-link).
+Authenticate once per connection with the window's token (see
 [Token](#token)), then send one JSON object per line; each gets one reply line:
 
 ```json
@@ -59,12 +60,20 @@ tests you run yourself. `wordcraft-cli mcp` doesn't use it.
 
 ## The agent link
 
-While ArtCraft Launcher › Settings › AI agents › *Let AI agents use Craft apps* is on (and the
-suite's `AI-MCP` flag), the window serves this channel for agents without `--control`, and stops
-when the switch goes off, with no restart. File › Options › Agents shows where it stands; its
-Control Port is 0 (any free port) unless set there. Its token stays in `<settings>/agent-control.token`
-(owner-only, kept across launches; a file others could read is replaced with a new token), and the
-window publishes where it listens in `<settings>/agent-connection.json`:
+While File › Options › Agents › *Let AI agents use this window* is on (saved as
+`integrations.connectAgents`, off by default), the window serves this channel for agents without
+`--control`, and stops when it goes off, with no restart. With the suite's `AI-MCP` flag, ArtCraft
+Launcher › Settings › AI agents › *Let AI agents use Craft apps* decides instead. Agents reach it
+through `wordcraft-cli mcp` given the agent folders as both roots ([MCP server](mcp.md#in-the-open-window));
+nothing else needs setting up. File › Options › Agents shows where it stands; its Control Port is 0 (any free port)
+unless set there. Allow Agent Control off refuses it, as it refuses `--control`. A settings file
+without `connectAgents` reads as off, whatever its Control Port: only the person turns it on.
+Only the person changes these settings: no command writes them, and on the Agents page a click or
+key an automation client sends (over the agent link or `--control`) changes nothing and the page
+says so. Its token stays in
+`<settings>/agent-control.token` (owner-only, kept across launches; a file others could read is
+replaced with a new token), and the window publishes where it listens in
+`<settings>/agent-connection.json`:
 
 ```json
 {"version": 1, "pid": 4242, "port": 51234, "tokenFile": "…/agent-control.token", "app": "WordCraft <version>"}
@@ -86,11 +95,18 @@ The client checks `serverProof` before it sends its own `proof`; both are HMAC-S
 two nonces, keyed by the token (`craft::automation::security`).
 
 Everything that comes through the agent link reads and writes files only in the agent folders
-(`Documents/ArtCraft/Agents/WordCraft` unless File › Options › Agents names others): the requests,
-the screenshots they save, and the frames that play the clicks and keys an agent sends, with the
-commands those keys fire. What the person does in the window is not confined. `ui.inspect`
-reports the link as `agentLink`: `port`, `launchFlags` (a `--control` server runs instead),
-`error`, `mcpFlag` and `launcher` (the switch names WordCraft).
+(`Documents/ArtCraft/Agents/WordCraft` unless `integrations.readRoot` and `integrations.writeRoot`
+name others): the requests, the screenshots they save, and the frames that play the clicks and keys
+an agent sends, with the commands those keys fire. What the person does in the window is not
+confined. `ui.inspect` reports the link as `agentLink`: `port`, `launchFlags` (a `--control` server
+runs instead), `error`, `mcpFlag` and `launcher` (the switch names WordCraft).
+
+A request may carry `"agentRoots": {"read": DIR, "write": DIR}` in its params; `wordcraft-cli mcp`
+adds the roots it was started with to every request (without the suite's `AI-MCP` flag; with it,
+none). The window takes it out and runs the request
+only while those are exactly the roots it confines agents to at that moment (resolved paths), and
+otherwise refuses it before it runs (RFC-0015 §6). A request without it skips that check only:
+over the agent link it still reads and writes only in the agent folders, as above.
 
 ## Delivery and startup failures
 
@@ -229,8 +245,9 @@ instead of hanging for 8 seconds and timing out. Select the root window with
 `view.switchWindows {"window": root}` and request the capture again. The error gives the root
 window key when it is available.
 
-The `CharProps` and `ParaProps` that `format.set`, `para.set` and `styles.modify` take are listed
-in [MCP server](mcp.md#character-and-paragraph-properties).
+The `CharProps` and `ParaProps` that `format.set`, `para.set` and `styles.modify` take, and the
+`para` of `table.newStyle` / `table.modifyStyle`, are listed in
+[MCP server](mcp.md#character-and-paragraph-properties).
 
 Positions are `{"story": "body" | {"part": n}, "path": [block, row, cell, block, …], "off": byteOffset}`.
 

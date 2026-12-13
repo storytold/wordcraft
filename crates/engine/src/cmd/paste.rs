@@ -190,7 +190,11 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             return Ok(r);
         }
         "formatted" => s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?,
-        "html" => adopt(s, import_html(&src).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?),
+        "html" => {
+            // Without an HTML flavour `src` is the text itself, which says nothing about its line feeds.
+            let text = p::str(v, "html").and(p::str(v, "text"));
+            adopt(s, import_html(&src, text).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?)
+        }
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
     insert(s, frag)?;
@@ -207,8 +211,12 @@ const BLOCKQUOTE_INDENT: f32 = 36.0;
 /// (#1270): it pastes as a Normal paragraph indented by the page's `blockquote` margins, else half
 /// an inch each side, rather than in the (centred, italic) Quote style. Opening an .html file keeps
 /// `<blockquote>` as Quote, so HTML round-trips.
-fn import_html(html: &str) -> Result<Document, String> {
-    let mut doc = wordcraft_formats::html::import(html_fragment(html))?;
+///
+/// `text` is the plain text of the same copy: it tells the line breaks of the page from the line
+/// feeds of its source when the HTML came without the page's `white-space` (#6193).
+fn import_html(html: &str, text: Option<&str>) -> Result<Document, String> {
+    let fragment = wordcraft_formats::html::keep_text_breaks(html_fragment(html), text.unwrap_or_default());
+    let mut doc = wordcraft_formats::html::import(&fragment)?;
     let (left, right) = blockquote_margins(html);
     for b in &mut doc.body {
         each_para(Arc::make_mut(b), 0, &mut |p| {
@@ -301,7 +309,8 @@ pub fn rich_fragment(s: &mut Session, v: &Value) -> Option<Fragment> {
 
 fn rich_document(v: &Value) -> Option<Document> {
     let fits = |k: &str| p::str(v, k).filter(|t| !t.trim().is_empty() && t.len() <= MAX_PASTE_BYTES);
-    let doc = fits("html").and_then(|html| import_html(html).ok());
+    let text = p::str(v, "text").filter(|t| t.len() <= MAX_PASTE_BYTES);
+    let doc = fits("html").and_then(|html| import_html(html, text).ok());
     let doc = match doc.filter(has_content) {
         Some(d) => d,
         None => {
@@ -535,6 +544,19 @@ pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError>
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
     let end = s.doc.insert_fragment(&at, &frag)?;
+    // The first of several pasted paragraphs brings its paragraph mark and formatting.
+    if frag.blocks.len() > 1
+        && let Some(Block::Para(first)) = frag.blocks.first()
+    {
+        let p = s.doc.para_mut(at.story, &at.path)?;
+        p.props = first.props.clone();
+        if let Some(before) = &before_props {
+            // Tracked: the destination's own revisions stay, and the change below records the rest.
+            p.props.fmt_change = before.fmt_change.clone();
+            p.props.num_change = before.num_change.clone();
+        }
+        p.touch();
+    }
     if track && let Some(before) = before_props {
         crate::cmd::fmt_revisions::record_para_props(s, at.story, &at.path, &before)?;
     }
@@ -613,5 +635,41 @@ fn adopt(s: &mut Session, src: Document) -> Fragment {
         }
     }
     unlink_sections(&mut frag.blocks);
+    for b in &mut frag.blocks {
+        each_para(b, 0, &mut |p| {
+            for run in &mut p.runs {
+                bold_face_to_flag(&mut run.props);
+            }
+        });
+    }
     frag
+}
+
+/// Another program's bold face named as a font ("Arial-BoldMT", "LiberationSans-BoldItalic")
+/// becomes the face's family with the bold (and italic) flags, so the Bold button turns it off
+/// (#7724). Only when the family with those flags draws in the very face the name picked.
+fn bold_face_to_flag(c: &mut CharProps) {
+    const BOLD: [&str; 3] = ["-boldmt", "-bold", " bold"];
+    const BOLD_ITALIC: [&str; 7] = ["-bolditalicmt", "-bolditalic", "-boldobliquemt", "-boldoblique", "-boldit", " bold italic", " bold oblique"];
+    let Some(font) = c.font.as_deref() else { return };
+    let lower = font.to_ascii_lowercase();
+    let italic = BOLD_ITALIC.iter().any(|suffix| lower.ends_with(suffix));
+    if !italic && !BOLD.iter().any(|suffix| lower.ends_with(suffix)) {
+        return;
+    }
+    let named = wordcraft_fonts::word::resolve(font, false, false);
+    if named.substituted || named.face.weight < 600.0 {
+        return;
+    }
+    let family = named.face.family.to_string();
+    let with_flags = wordcraft_fonts::word::resolve(&family, true, italic).face;
+    if with_flags.id() == named.face.id() {
+        c.font = Some(family);
+        c.bold = Some(true);
+        c.bold_cs = Some(true);
+        if italic {
+            c.italic = Some(true);
+            c.italic_cs = Some(true);
+        }
+    }
 }

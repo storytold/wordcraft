@@ -2007,6 +2007,8 @@ fn bookmark_destination_is_the_page_of_its_start() {
         at: (0, 0),
         links: Vec::new(),
         last_link: None,
+        picture_link_at: HashMap::new(),
+        figure_links: Vec::new(),
         bookmarks: std::cell::OnceCell::new(),
     };
     let (page, x, y) = ex.bookmark("target").unwrap();
@@ -3581,6 +3583,118 @@ fn pdf_inline_picture_links_use_the_drawn_rectangles() {
     assert_eq!(pdf_drawn_images(&without_links), drawn);
     let no_links = hayro_syntax::Pdf::new(without_links).unwrap();
     assert!(no_links.pages()[0].raw().get::<Array>(b"Annots").is_none_or(|a| a.iter::<Dict>().next().is_none()));
+}
+
+/// A linked inline picture's Link structure element holds the picture's Figure and the
+/// annotation's OBJR, so the link and the picture are read as one (#10017).
+#[test]
+fn a_linked_picture_figure_is_inside_its_link_element() {
+    use hayro_syntax::object::{Array, Dict, Name, Object};
+
+    let mut doc = Document::new();
+    let media = doc.add_media(png(), "png");
+    let mut p = Paragraph::with_text("See ", CharProps::default());
+    let img = InlineObject::Image {
+        media,
+        w: 90.,
+        h: 45.,
+        alt: "Test picture".into(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    p.insert_object(p.len(), img, &CharProps { link: Some("https://example.com/picture".into()), ..Default::default() }).unwrap();
+    doc.body = vec![para_block(p)];
+
+    let bytes = export(&doc, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let annots = pdf.pages()[0].raw().get::<Array>(b"Annots").expect("page Annots");
+    let annot = annots.iter::<Dict>().next().expect("picture link annotation");
+    let annot_id = format!("{:?}", annot.obj_id().expect("indirect annotation"));
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+
+    fn kids<'a>(dict: &Dict<'a>) -> Vec<Object<'a>> {
+        match (dict.get::<Array>(b"K"), dict.get::<Dict>(b"K")) {
+            (Some(k), _) => k.iter::<Object>().collect(),
+            (None, Some(d)) => vec![Object::Dict(d)],
+            _ => Vec::new(),
+        }
+    }
+    fn has_figure(dict: &Dict) -> bool {
+        kids(dict).into_iter().any(|o| match o {
+            Object::Dict(d) => d.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Figure") || has_figure(&d),
+            _ => false,
+        })
+    }
+    /// Each Link element: (its OBJR's annotation, whether a Figure is inside it).
+    fn links(dict: &Dict, out: &mut Vec<(Option<String>, bool)>) {
+        if dict.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Link") {
+            let objr = kids(dict).into_iter().find_map(|o| match o {
+                Object::Dict(d) if d.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") => {
+                    d.get::<Dict>(b"Obj").and_then(|o| o.obj_id()).map(|id| format!("{id:?}"))
+                }
+                _ => None,
+            });
+            out.push((objr, has_figure(dict)));
+        }
+        for o in kids(dict) {
+            if let Object::Dict(d) = o {
+                links(&d, out);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    links(&tree, &mut found);
+    assert!(
+        found.iter().any(|(objr, figure)| objr.as_deref() == Some(annot_id.as_str()) && *figure),
+        "the picture's Link ({annot_id}) holds no Figure: {found:?}"
+    );
+    assert!(found.iter().all(|(_, figure)| *figure), "a Link holding only its annotation: {found:?}");
+}
+
+/// A floating picture's link becomes an annotation over the picture as drawn, as an inline
+/// picture's does (#10018).
+#[test]
+fn pdf_floating_picture_link_covers_the_drawn_picture() {
+    use hayro_syntax::object::{Array, Dict, String as PdfString};
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+
+    let mut doc = Document::new();
+    let media = doc.add_media(png(), "png");
+    let target = "https://example.com/floating-picture";
+    let mut p = Paragraph::with_text("Anchor", CharProps::default());
+    let img = InlineObject::Image {
+        media,
+        w: 120.0,
+        h: 60.0,
+        alt: "Test picture".into(),
+        float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 200.0, y: 300.0, ..Default::default() },
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    p.insert_object(0, img, &CharProps { link: Some(target.into()), ..Default::default() }).unwrap();
+    doc.body = vec![para_block(p)];
+    let bytes = export(&doc, &PdfOptions::default()).unwrap();
+    let drawn = pdf_drawn_images(&bytes);
+    assert_eq!(drawn.len(), 1);
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let links: Vec<_> = pdf.pages()[0]
+        .raw()
+        .get::<Array>(b"Annots")
+        .into_iter()
+        .flat_map(|a| a.iter::<Dict>().collect::<Vec<_>>())
+        .map(|annot| {
+            let uri = annot.get::<Dict>(b"A").unwrap().get::<PdfString>(b"URI").unwrap();
+            let rect: Vec<_> = annot.get::<Array>(b"Rect").unwrap().iter::<f32>().map(f64::from).collect();
+            (String::from_utf8_lossy(uri.as_ref()).into_owned(), kurbo::Rect::new(rect[0], rect[1], rect[2], rect[3]))
+        })
+        .collect();
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].0, target);
+    assert!(same_box(links[0].1, drawn[0].2), "{:?} {:?}", links[0], drawn[0]);
 }
 
 #[test]

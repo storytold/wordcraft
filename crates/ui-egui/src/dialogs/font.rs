@@ -432,7 +432,8 @@ fn font_row(
         return;
     };
     let actions = [Label::from(tl!("Add Font…")), Label::from(tl!("Load System Installed Fonts…"))];
-    let out = font_picker(label, Bind::bound(family), catalog, Bind::bound(settings), &actions, shown_as).show(ui);
+    let mut out = font_picker(label, Bind::bound(family), catalog, Bind::bound(settings), &actions, shown_as).show(ui);
+    crate::widgets::font_box::name_picked_face(&mut out, family, catalog);
     match out.action {
         Some(0) => asks.push(Asks::Run("font.add".into(), json!({}))),
         Some(1) => asks.push(Asks::Run("font.loadSystem".into(), json!({}))),

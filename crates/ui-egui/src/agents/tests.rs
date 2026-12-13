@@ -1,4 +1,5 @@
-//! Agents in the open window (`agents.rs`): the agent link follows the launcher's switch, and what
+//! Agents in the open window (`agents.rs`): the agent link follows the person's consent (File ›
+//! Options › Agents without the suite's flag, the launcher's switch with it), and what
 //! agents do reads and writes only inside their folders. The link, the switch and the Agents page
 //! have their own tests in craft-automation.
 
@@ -9,6 +10,7 @@ use craft::automation::agents::{AgentLink, AgentSwitch, CONNECTION_FILE, find_wi
 use craft::automation::client::ControlClient;
 use craft::automation::control::{ControlRequest, Reply};
 use serde_json::json;
+use wordcraft_engine::file_access::AutomationRoots;
 
 use super::Agents;
 use crate::{Services, WordApp, control};
@@ -89,8 +91,8 @@ fn the_launcher_switch_starts_and_stops_the_agent_link() {
     assert!(!dir.settings().join(CONNECTION_FILE).exists(), "and the file goes");
 }
 
-/// Without the AI-MCP flag the launcher's list means nothing, and WordCraft had no consent of its
-/// own before the switch: agents stay out.
+/// Without the AI-MCP flag the launcher's list means nothing: until the person lets agents in,
+/// they stay out.
 #[test]
 fn without_the_flag_agents_stay_out() {
     let dir = Folder::new("flag");
@@ -98,6 +100,32 @@ fn without_the_flag_agents_stay_out() {
     let mut app = linked(&dir, AgentSwitch::fixed(false, true));
     app.sync_agents(&ctx);
     assert!(port(&app).is_none() && app.control.is_none());
+}
+
+/// Without the AI-MCP flag, File › Options › Agents › Let AI agents use this window starts the same
+/// agent link the launcher's switch does (port, connection file, agent folder) and turning it off
+/// stops it; with the flag it counts for nothing, the launcher's switch decides.
+#[test]
+fn without_the_flag_the_persons_consent_starts_and_stops_the_agent_link() {
+    let dir = Folder::new("consent");
+    let ctx = crate::test_harness::context();
+    let mut app = linked(&dir, AgentSwitch::fixed(false, false));
+    app.ui.integrations.connect_agents = true;
+    app.sync_agents(&ctx);
+    assert!(port(&app).is_some() && app.control.is_some(), "let in: the link serves");
+    assert!(find_window(&dir.settings(), "WordCraft").unwrap().is_some(), "and `wordcraft-cli mcp` finds it");
+    let roots = app.agent_roots().expect("agent requests are confined");
+    assert!(roots.write_root().is_some_and(|root| root.ends_with("WordCraft")), "to the agent folder");
+
+    app.ui.integrations.connect_agents = false;
+    app.sync_agents(&ctx);
+    assert!(port(&app).is_none() && app.control.is_none() && app.agent_roots().is_none(), "off again: it stops");
+    assert!(!dir.settings().join(CONNECTION_FILE).exists(), "and the file goes");
+
+    app.ui.integrations.connect_agents = true;
+    set_switch(&mut app, AgentSwitch::fixed(true, false));
+    app.sync_agents(&ctx);
+    assert!(port(&app).is_none() && app.control.is_none(), "with the flag the launcher's switch decides");
 }
 
 /// End to end over the agent link's port, token file and challenge handshake: an agent's save goes
@@ -169,4 +197,37 @@ fn an_agents_shortcut_saves_only_inside_its_folder() {
 
     h.state_mut().run("file.save", json!({})).unwrap();
     assert!(outside.is_file(), "the person's own save writes it");
+}
+
+/// A request `wordcraft-cli mcp` sent for its roots runs only while they are the roots the window
+/// confines agents to now, whatever the settings file says (RFC-0015 §6): other roots, or a window
+/// with none, refuse it before it runs. The roots are taken out of the parameters either way, and a
+/// request without them (a `--control` script, the launcher's route) is left as it is.
+#[test]
+fn a_request_runs_only_for_the_roots_the_window_confines_agents_to() {
+    use crate::app::bind_agent_roots;
+    let base = std::env::temp_dir().join(format!("wordcraft-bound-roots-{}", std::process::id()));
+    let (mine, other) = (base.join("mine"), base.join("other"));
+    std::fs::create_dir_all(&mine).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let active = AutomationRoots::new(Some(&mine), Some(&mine)).unwrap().unwrap();
+    let shown = |p: Option<&Path>| p.unwrap().to_string_lossy().into_owned();
+    let (read, write) = (shown(active.read_root()), shown(active.write_root()));
+    let other = AutomationRoots::new(Some(&other), Some(&other)).unwrap().unwrap();
+    let elsewhere = shown(other.write_root());
+
+    let mut params = serde_json::json!({"command": "file.save", "agentRoots": {"read": read, "write": write}});
+    assert!(bind_agent_roots(&mut params, Some(&active)).is_ok(), "its own roots");
+    assert_eq!(params, serde_json::json!({"command": "file.save"}), "taken out before the request runs");
+    for (r, w) in [(&read, &elsewhere), (&elsewhere, &write), (&elsewhere, &elsewhere)] {
+        let mut params = serde_json::json!({"agentRoots": {"read": r, "write": w}});
+        assert!(bind_agent_roots(&mut params, Some(&active)).is_err(), "read {r}, write {w}");
+    }
+    let mut params = serde_json::json!({"agentRoots": {"read": read}});
+    assert!(bind_agent_roots(&mut params, Some(&active)).is_err(), "a root left out");
+    let mut params = serde_json::json!({"agentRoots": {"read": read, "write": write}});
+    assert!(bind_agent_roots(&mut params, None).is_err(), "a window with no agent folders");
+    let mut params = serde_json::json!({"command": "file.save"});
+    assert!(bind_agent_roots(&mut params, None).is_ok() && params == serde_json::json!({"command": "file.save"}), "no roots sent");
+    let _ = std::fs::remove_dir_all(&base);
 }
