@@ -25,16 +25,15 @@ pub(crate) fn is_open(app: &WordApp) -> bool {
     app.session.view.notes_pane && !app.session.view.read_mode && matches!(app.session.view.mode, ViewMode::Draft | ViewMode::Outline)
 }
 
+/// The separator preview's widget id: it holds the keyboard for the separator shortcuts.
+pub(crate) fn preview_id() -> egui::Id {
+    egui::Id::unique("notes_pane_separator_preview")
+}
+
 /// Draw the Notes pane at the bottom of the document area when open in Draft/Outline view.
 pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
     if !is_open(app) {
         return;
-    }
-
-    if let Some((endnote, slot)) = app.session.view.notes_pane_view.separator_slot()
-        && is_editable_separator(endnote, slot)
-    {
-        handle_separator_keys(app, ui, endnote, slot);
     }
 
     egui::Panel::bottom("notes_pane").resizable(true).default_size(150.0).min_size(96.0).show(ui, |ui| {
@@ -96,6 +95,8 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui) {
     });
 }
 
+/// Moves the separator on Ctrl/Cmd+Shift+Left/Right. Called only while the preview has the keyboard,
+/// and it consumes the keys so the page (or any other widget) never sees them.
 fn handle_separator_keys(app: &mut WordApp, ui: &mut Ui, endnote: bool, slot: NoteSeparatorSlot) {
     let kind = if endnote { "endnote" } else { "footnote" };
     let move_left = ui.input_mut(|i| {
@@ -114,7 +115,7 @@ fn handle_separator_keys(app: &mut WordApp, ui: &mut Ui, endnote: bool, slot: No
     }
 }
 
-fn show_separator_preview(app: &WordApp, ui: &mut Ui, endnote: bool, slot: NoteSeparatorSlot) {
+fn show_separator_preview(app: &mut WordApp, ui: &mut Ui, endnote: bool, slot: NoteSeparatorSlot) {
     if !is_editable_separator(endnote, slot) {
         ui.weak(tl!("Endnote continuation separator and notice rendering is not yet supported."));
         return;
@@ -124,11 +125,18 @@ fn show_separator_preview(app: &WordApp, ui: &mut Ui, endnote: bool, slot: NoteS
     let (_, align, rtl) = note_separator_state(&app.session.doc, endnote, slot);
     let visual = align.unwrap_or(Align::Left).visual(rtl);
 
-    ui.vertical(|ui| {
+    let has_focus = ui.vertical(|ui| {
         let avail = ui.available_width().max(120.0);
+        // Focusable (Tab or a click), so the shortcut keys only work while the preview has the keyboard.
         let (rect, _) = ui.allocate_exact_size(vec2(avail, 44.0), Sense::hover());
+        let response = ui.interact(rect, preview_id(), Sense::click());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, tl!("Note separator preview").to_string()));
+        if response.clicked() {
+            response.request_focus();
+        }
+        let has_focus = response.has_focus();
         let bg = ui.visuals().extreme_bg_color;
-        let border = ui.visuals().widgets.noninteractive.bg_stroke;
+        let border = if has_focus { ui.visuals().selection.stroke } else { ui.visuals().widgets.noninteractive.bg_stroke };
         ui.painter().rect(rect, CornerRadius::same(4), bg, border, egui::StrokeKind::Inside);
 
         let pad = 16.0;
@@ -174,7 +182,11 @@ fn show_separator_preview(app: &WordApp, ui: &mut Ui, endnote: bool, slot: NoteS
 
         ui.add_space(4.0);
         ui.weak(tl!("Press Ctrl+Shift+Left to move left, Ctrl+Shift+Right to move right."));
+        has_focus
     });
+    if has_focus.inner {
+        handle_separator_keys(app, ui, endnote, slot);
+    }
 }
 
 fn show_notes_list(app: &WordApp, ui: &mut Ui, endnotes: bool) {
@@ -205,6 +217,22 @@ mod tests {
     use crate::services::Services;
     use wordcraft_engine::Session;
 
+    /// One frame of the pane alone, with `raw` as its input.
+    fn frame(ctx: &egui::Context, app: &mut WordApp, raw: egui::RawInput) {
+        let mut out = ctx.run_ui(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(app, ui));
+        });
+        out.textures_delta.clear();
+    }
+
+    /// Gives the separator preview the keyboard, as a click or Tab would.
+    fn focus_preview(ctx: &egui::Context, app: &mut WordApp) {
+        frame(ctx, app, egui::RawInput::default());
+        ctx.memory_mut(|m| m.request_focus(preview_id()));
+        frame(ctx, app, egui::RawInput::default());
+        assert!(ctx.memory(|m| m.has_focus(preview_id())), "the preview takes the keyboard");
+    }
+
     #[test]
     fn notes_pane_opens_in_draft_and_ctrl_shift_arrows_move_separator() {
         let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
@@ -219,6 +247,7 @@ mod tests {
         assert_eq!(app.session.view.notes_pane_view, NotesPaneView::FootnoteSeparator);
 
         let ctx = egui::Context::default();
+        focus_preview(&ctx, &mut app);
         let mut raw = egui::RawInput::default();
         raw.events.push(egui::Event::Key {
             key: Key::ArrowRight,
@@ -263,6 +292,7 @@ mod tests {
         app.run("references.noteSeparator", json!({"kind": "footnote", "slot": "separator", "align": "center"})).unwrap();
 
         let ctx = egui::Context::default();
+        focus_preview(&ctx, &mut app);
         let mut raw = egui::RawInput::default();
         raw.events.push(egui::Event::Key {
             key: Key::ArrowLeft,
@@ -335,5 +365,65 @@ mod tests {
         out.textures_delta.clear();
         let (custom, _, _) = note_separator_state(&app.session.doc, true, NoteSeparatorSlot::ContinuationSeparator);
         assert!(!custom, "unsupported endnote continuation separator should not be modified");
+    }
+
+    fn ctrl_shift(key: Key) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::CTRL | Modifiers::SHIFT }
+    }
+
+    #[test]
+    fn separator_shortcuts_need_the_preview_to_have_the_keyboard() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Some text here.")), Services::default());
+        app.run("view.draft", json!({})).unwrap();
+        app.run("references.notes", json!({"view": "footnoteSeparator"})).unwrap();
+        let ctx = egui::Context::default();
+        let key = |k| egui::RawInput { events: vec![ctrl_shift(k)], ..Default::default() };
+
+        // Nothing has the keyboard, or a text field elsewhere has it: the pane leaves the keys alone.
+        frame(&ctx, &mut app, key(Key::ArrowRight));
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("find_box")));
+        frame(&ctx, &mut app, egui::RawInput::default());
+        frame(&ctx, &mut app, key(Key::ArrowRight));
+        assert!(!note_separator_state(&app.session.doc, false, NoteSeparatorSlot::Separator).0, "the separator is untouched");
+
+        focus_preview(&ctx, &mut app);
+        frame(&ctx, &mut app, key(Key::ArrowRight));
+        assert!(note_separator_state(&app.session.doc, false, NoteSeparatorSlot::Separator).0, "the focused preview takes the keys");
+    }
+
+    /// In the whole window: with the page focused the shortcut extends the selection and leaves the separator; with
+    /// the preview focused it moves the separator and leaves the page's selection alone.
+    #[test]
+    fn separator_shortcut_does_not_reach_the_page_and_the_page_does_not_move_the_separator() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Some text here.")), Services::default());
+        app.run("view.draft", json!({})).unwrap();
+        app.run("references.notes", json!({"view": "footnoteSeparator"})).unwrap();
+        app.session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 0));
+        let mut h = crate::test_harness::builder().allow_missing_glyphs().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        crate::test_harness::frames(&mut h, 6);
+        let custom =
+            |h: &egui_kittest::Harness<'static, WordApp>| note_separator_state(&h.state().session.doc, false, NoteSeparatorSlot::Separator).0;
+
+        assert!(h.state().canvas.focused(&h.ctx.clone()), "the page starts with the keyboard");
+        h.event(ctrl_shift(Key::ArrowRight));
+        crate::test_harness::frames(&mut h, 2);
+        assert!(!custom(&h), "the page keeps the shortcut to itself");
+        assert!(!h.state().session.sel.is_collapsed(), "the page extends its selection by a word");
+
+        h.state_mut().session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 0));
+        h.ctx.memory_mut(|m| m.request_focus(preview_id()));
+        crate::test_harness::frames(&mut h, 2);
+        assert!(h.ctx.memory(|m| m.has_focus(preview_id())), "the preview takes the keyboard");
+        h.event(ctrl_shift(Key::ArrowRight));
+        crate::test_harness::frames(&mut h, 2);
+        assert!(custom(&h), "the preview moves the separator");
+        assert!(h.state().session.sel.is_collapsed(), "the page's selection is not extended");
     }
 }
