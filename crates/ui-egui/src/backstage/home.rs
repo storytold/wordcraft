@@ -3,7 +3,7 @@
 
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Props as _, Show as _, clicked};
-use craft::ui::shell::{RecentList, RecentSort, RecentView, StartAction, StartLayout, StartScreen, Template};
+use craft::ui::shell::{RecentList, RecentSort, RecentView, StartAction, StartLayout, StartPlace, StartScreen, Template};
 use craft::ui::style::DataColor;
 use egui::{Color32, Ui};
 use serde_json::json;
@@ -63,14 +63,14 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
     if let Some(error) = app.backstage_state.open_error.clone() {
         error_line(ui, &error);
     }
-    let recent = super::recent::files(ui, app);
+    let mut actions = Vec::new();
     let cards = template_cards(&TEMPLATES[..HOME_TEMPLATES.min(TEMPLATES.len())]);
     let store = thumbs::store(&ctx);
     let region = app.session.region();
     let (wide, high) = thumbs::page_aspect(&region);
     let source = TemplateThumbs::of(app, &ctx);
     let (mut view, mut sort) = (RecentView::List, RecentSort::Opened);
-    let out = StartScreen::new(Bind::bound(&mut view), Bind::bound(&mut sort), &recent)
+    let out = StartScreen::new(Bind::bound(&mut view), Bind::bound(&mut sort), &[])
         .layout(StartLayout::Greeting)
         // The File rail beside the page has New and Open; production's Home had no second pair.
         .offers_new(false)
@@ -78,13 +78,21 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
         .title(label(greeting))
         .templates(&cards)
         .more_templates(label("More templates →"))
-        .max_recent(app.ui.recent_shown())
+        // Greeting's built-in list uses landscape thumbnails. Give both File pages the same
+        // portrait list, keeping it inside the greeting's scroll area.
+        .max_recent(0)
+        .section(StartPlace::AfterSections, |ui, _| {
+            if app.ui.recent_shown() > 0 {
+                actions.extend(recent_list(ui, app));
+            }
+        })
         .picture_aspect(wide, high)
         .card_zoom(1.0)
         .page_paper(DataColor::new(Color32::WHITE))
         .thumbnails(&store, &source)
         .show(ui);
     run_actions(app, out.actions);
+    run_actions(app, actions);
 }
 
 /// Open: Browse for a file, then the recent documents.
@@ -111,7 +119,26 @@ pub(super) fn open(ui: &mut Ui, app: &mut WordApp) {
     if let Some(error) = app.backstage_state.open_error.clone() {
         error_line(ui, &error);
     }
-    let recent = super::recent::files(ui, app);
-    let out = RecentList::new(&recent).max_recent(app.ui.recent_shown()).empty(label("Documents you open will show up here.")).show(ui);
-    run_actions(app, out.actions);
+    let actions = recent_list(ui, app);
+    run_actions(app, actions);
+}
+
+fn recent_list(ui: &mut Ui, app: &mut WordApp) -> Vec<StartAction> {
+    let (recent, source) = super::recent::files(ui, app);
+    let store = thumbs::store(ui.ctx());
+    let (wide, high) = thumbs::page_aspect(&app.session.region());
+    let mut list = RecentList::new(&recent);
+    if app.ui.backstage_page == "open" {
+        list = list.empty(label("Documents you open will show up here."));
+    }
+    // Do not ask for cached stand-ins in a confined frame, even while measuring rows.
+    if recent.iter().any(|file| file.note.is_some()) {
+        list = list.picture_aspect(wide, high).thumbnails(&store, &source);
+        if super::recent::wide(ui) {
+            list = list.controls(|ui, _| {
+                let _ = super::Text::new(label("Modified")).role(super::TypeRole::Caption).show(ui);
+            });
+        }
+    }
+    list.show(ui).actions
 }

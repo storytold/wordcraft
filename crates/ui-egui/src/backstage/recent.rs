@@ -6,10 +6,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use craft::i18n::{DateStyle, DateTime, TimeZone};
+use craft::ui::primitives::{LoadedPicture, Revision, ThumbRender, ThumbRequest, ThumbSource};
 use craft::ui::runtime::env::Env;
-use craft::ui::shell::RecentFile;
-use egui::Ui;
-use wordcraft_engine::file_access;
+use craft::ui::shell::{RecentFile, ThumbKey};
+use egui::{ColorImage, Ui};
+use wordcraft_engine::{file_access, io};
+use wordcraft_geom::Region;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct Stamp {
@@ -106,16 +108,28 @@ impl Details {
     }
 }
 
-fn wide(ui: &Ui) -> bool {
+pub(super) fn wide(ui: &Ui) -> bool {
     ui.available_width() >= 14.0 * Env::of(ui).tokens.size.control.md
 }
 
-pub(super) fn files(ui: &Ui, app: &mut crate::WordApp) -> Vec<RecentFile> {
+pub(super) fn files(ui: &Ui, app: &mut crate::WordApp) -> (Vec<RecentFile>, RecentThumbs) {
     let paths = &app.ui.recent[..app.ui.recent_shown().min(app.ui.recent.len())];
-    let stamps = app.backstage_state.recent.refresh(ui.ctx(), paths);
+    let details = &mut app.backstage_state.recent;
+    let previous = details.stamps.clone();
+    let stamps = details.refresh(ui.ctx(), paths);
+    // A vanished or replaced file must not keep its old picture as a loading stand-in.
+    if !Arc::ptr_eq(&previous, &details.stamps) {
+        let store = super::thumbs::store(ui.ctx());
+        for (path, old) in previous.iter() {
+            if details.stamps.get(path) != Some(old) {
+                store.cache().forget(ui.ctx(), &ThumbKey::Recent(path.clone()));
+            }
+        }
+    }
     let dates = Env::of(ui).dates();
     let spacious = wide(ui);
-    paths.iter().map(|path| row(path, stamps.get(Path::new(path)), &dates, spacious)).collect()
+    let files = paths.iter().map(|path| row(path, stamps.get(Path::new(path)), &dates, spacious)).collect();
+    (files, RecentThumbs { stamps, region: app.session.region() })
 }
 
 fn row(path: &str, info: Option<&Stamp>, dates: &craft::i18n::DateFormat, spacious: bool) -> RecentFile {
@@ -124,7 +138,114 @@ fn row(path: &str, info: Option<&Stamp>, dates: &craft::i18n::DateFormat, spacio
     let Some(info) = info else { return file };
     let style = if spacious { DateStyle::DATE_TIME } else { DateStyle::DATE };
     let date = dates.format(DateTime::from_system(info.modified, TimeZone::Local), style);
-    file.size(info.size).note(if spacious { format!("{}: {date}", tl!("Modified")) } else { date })
+    file.size(info.size).note(date)
+}
+
+/// Only painted rows enqueue a render; the thumbnail store also caches missing pictures.
+pub(super) struct RecentThumbs {
+    stamps: Arc<Stamps>,
+    region: Region,
+}
+
+impl ThumbSource<ThumbKey> for RecentThumbs {
+    fn revision(&self, key: &ThumbKey, _request: &ThumbRequest) -> Revision {
+        match key {
+            ThumbKey::Recent(path) => Revision::of(&(self.stamps.get(path), self.region.uses_letter())),
+            _ => Revision::new(0),
+        }
+    }
+
+    fn render(&self, key: &ThumbKey, request: &ThumbRequest) -> ThumbRender {
+        let ThumbKey::Recent(path) = key else {
+            return ThumbRender::Blank;
+        };
+        let Some(&expected) = self.stamps.get(path) else { return ThumbRender::Blank };
+        let Some(limit) = byte_limit(path) else { return ThumbRender::Blank };
+        if expected.size > limit {
+            return ThumbRender::Blank;
+        }
+        let (path, region, side) = (path.clone(), self.region.clone(), request.side);
+        ThumbRender::Later(Box::new(move |cancel| {
+            let image = preview(&path, expected, &region, side, || cancel.is_cancelled());
+            Ok(image.map_or(LoadedPicture::Blank, LoadedPicture::Image))
+        }))
+    }
+}
+
+/// Packages can contain pictures; don't spend the same budget importing a plain-text file.
+fn byte_limit(path: &Path) -> Option<u64> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !io::OPEN_EXTS.contains(&ext.as_str()) {
+        return None;
+    }
+    Some(match ext.as_str() {
+        "txt" | "md" | "markdown" | "tex" | "ltx" | "latex" => 256 * 1024,
+        _ => 8 * 1024 * 1024,
+    })
+}
+
+fn preview(path: &Path, expected: Stamp, region: &Region, side: u32, cancelled: impl Fn() -> bool) -> Option<ColorImage> {
+    if cancelled() || stamp(path)? != expected {
+        return None;
+    }
+    let bytes = io::read_regular_file_within(path, expected.size)?;
+    if cancelled() || stamp(path)? != expected {
+        return None;
+    }
+    let doc = io::read_preview(path.to_str()?, &bytes, region)?;
+    if cancelled() {
+        return None;
+    }
+    first_page(&doc, side, cancelled)
+}
+
+/// Layout paginates all stories. Bound both the text and the structure, including nested tables,
+/// before shaping even a single glyph. Paragraph lengths are byte counts, not a text scan.
+fn fits_layout(doc: &wordcraft_doc::Document) -> bool {
+    fn fits(blocks: &wordcraft_doc::Blocks, depth: usize, left: &mut usize) -> bool {
+        let count = blocks.len().max(1); // An empty cell still has to be laid out.
+        if depth > wordcraft_doc::PARA_WALK_DEPTH || count > *left / 128 {
+            return false;
+        }
+        *left -= count * 128;
+        blocks.iter().all(|block| match block.as_ref() {
+            wordcraft_doc::Block::Para(p) => {
+                if p.len() > (*left).min(32 * 1024) {
+                    return false;
+                }
+                *left -= p.len();
+                true
+            }
+            wordcraft_doc::Block::Table(table) => {
+                table.rows.len() <= 256 && table.rows.iter().all(|row| row.cells.iter().all(|cell| fits(&cell.blocks, depth + 1, left)))
+            }
+        })
+    }
+    let mut left = 128 * 1024;
+    fits(&doc.body, 0, &mut left) && doc.parts.values().all(|part| fits(&part.blocks, 0, &mut left))
+}
+
+fn first_page(doc: &wordcraft_doc::Document, side: u32, cancelled: impl Fn() -> bool) -> Option<ColorImage> {
+    // Word packages may already carry a first-page picture. Decode it under a separate budget.
+    for key in ["docProps/thumbnail.jpeg", "docProps/thumbnail.jpg", "docProps/thumbnail.png"] {
+        if let Some(bytes) = doc.passthrough.get(key)
+            && let Ok(image) = wordcraft_geom::picture::decode(bytes, 8 * 1024 * 1024)
+        {
+            let rgba = image.thumbnail(side, side).into_rgba8();
+            return Some(ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], &rgba));
+        }
+    }
+    if !fits_layout(doc) {
+        return None;
+    }
+    let layout = wordcraft_layout::layout(doc, &mut Default::default(), &Default::default());
+    let page = layout.pages.first()?;
+    if cancelled() {
+        return None;
+    }
+    let scale = side as f32 / page.w.max(page.h).max(1.0);
+    let image = wordcraft_render::render_page(doc, page, scale, &crate::canvas::thumbnail_render_options());
+    Some(ColorImage::from_rgba_unmultiplied([image.width as usize, image.height as usize], &image.to_straight()))
 }
 
 #[cfg(test)]
@@ -164,5 +285,43 @@ mod tests {
             assert!(details.refresh(&egui::Context::default(), &[path]).is_empty());
             assert!(details.pending.is_none());
         });
+    }
+
+    #[test]
+    fn pictures_are_deferred_and_a_new_modification_invalidates_the_cache() {
+        let path = PathBuf::from("report.docx");
+        let key = ThumbKey::Recent(path.clone());
+        let request = ThumbRequest::for_cell(64.0, 1.0);
+        let mut source = RecentThumbs { stamps: Arc::default(), region: Region::default() };
+        assert!(matches!(source.render(&key, &request), ThumbRender::Blank));
+        let stamp = Stamp { modified: SystemTime::UNIX_EPOCH, size: 42 };
+        Arc::make_mut(&mut source.stamps).insert(path.clone(), stamp);
+        assert!(matches!(source.render(&key, &request), ThumbRender::Later(_)));
+        let before = source.revision(&key, &request);
+        Arc::make_mut(&mut source.stamps).insert(path, Stamp { modified: stamp.modified + Duration::from_secs(1), ..stamp });
+        assert!(source.revision(&key, &request) != before);
+    }
+
+    #[test]
+    fn large_plain_text_and_a_table_inside_one_block_do_not_start_layout() {
+        assert!(byte_limit(Path::new("report.TXT")).unwrap() < 8 * 1024 * 1024);
+        let mut doc = wordcraft_doc::Document::from_text(&"x".repeat(64 * 1024));
+        assert!(!fits_layout(&doc));
+        doc.body = vec![Arc::new(wordcraft_doc::Block::Table(wordcraft_doc::Table::new(48, 24, 500.0)))];
+        assert!(!fits_layout(&doc));
+    }
+
+    #[test]
+    fn a_saved_page_picture_wins_and_a_broken_one_falls_back_to_layout() {
+        let mut doc = io::read_preview("report.txt", b"First page", &Region::default()).unwrap();
+        let picture = image::RgbaImage::from_pixel(32, 16, image::Rgba([0, 128, 255, 255]));
+        let png = wordcraft_geom::picture::encode_format(&picture.into(), image::ImageFormat::Png).unwrap();
+        let key = "docProps/thumbnail.png".to_owned();
+        doc.passthrough.insert(key.clone(), Arc::new(png));
+        assert_eq!(first_page(&doc, 32, || false).unwrap().size, [32, 16]);
+        doc.passthrough.insert(key, Arc::new(vec![0]));
+        let page = first_page(&doc, 128, || false).unwrap();
+        assert_eq!(page.height(), 128);
+        assert!(page.width() < page.height());
     }
 }
