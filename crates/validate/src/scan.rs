@@ -276,8 +276,8 @@ impl StoryFacts {
             rules: "-";
             collections: "access.invalidate*1,field.comment_para_ids*1";
             scope: "source-local bounded extraction; no implicit document owner";
-            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-            fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+            loss: "source unavailable or malformed; XML event/depth budget; unexamined content entity replacement text; unresolvable DOCTYPE subset in content; conflicting part role; skipped mc:AlternateContent subtree";
+            fallback: "invalidate all 14 story fact categories while retaining proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
             package_loss: "independent";
         }
 
@@ -292,8 +292,8 @@ impl StoryFacts {
             rules: "-";
             collections: "access.invalidate*13,field.bookmarks*1,field.comment_defs*1,field.comment_refs*1,field.docpr*1,field.endnote_defs*1,field.endnote_refs*1,field.footer_refs*1,field.footnote_defs*1,field.footnote_refs*1,field.header_refs*1,field.num_ids*1,field.revisions*1,field.style_refs*1";
             scope: "source-local bounded extraction; no implicit document owner";
-            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-            fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+            loss: "attribute-carried unchecked entity replacement text (general entity whose replacement text contains markup or nested references), plus whole-part loss forwarded from StoryFacts::invalidate";
+            fallback: "invalidate the 13 bystander story fact categories (comment_defs, comment_refs, docpr, bookmarks, revisions, footnote_refs, endnote_refs, footnote_defs, endnote_defs, header_refs, footer_refs, style_refs, num_ids) while retaining proven prefix presence and duplicates; leave comment_para_ids untouched so it stays governed by local w14:paraId and p-namespace checks";
             package_loss: "independent";
         }
 
@@ -1790,8 +1790,8 @@ fn invalidate_scan_facts(
         rules: "-";
         collections: "access.invalidate*2";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        loss: "source unavailable or malformed; XML event/depth budget; unexamined content entity replacement text or unresolvable DOCTYPE subset in content; attribute-only unchecked entity replacement text; conflicting part role; skipped mc:AlternateContent subtree";
+        fallback: "invalidate all 14 StoryFacts categories on malformation, XML budget stop, unexamined content entity, conflicting part role, or skipped mc:AlternateContent subtree; on an attribute-only unchecked entity replacement (without content, role, or skipped-subtree loss), invalidate only the 13 bystander categories and leave comment_para_ids governed by its local w14:paraId and p-namespace checks; retain proven prefix presence and duplicates";
         package_loss: "independent";
     }
 
