@@ -201,7 +201,8 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             let mut frag = s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?;
             let styles = s.clipboard_styles.clone().unwrap_or_else(|| s.doc.styles.clone());
             let numbering = s.clipboard_numbering.clone().unwrap_or_else(|| s.doc.numbering.clone());
-            adopt_fragment_styles(s, &mut frag, &styles, &numbering);
+            let source_revisions = s.clipboard_revisions.clone();
+            adopt_fragment_styles(s, &mut frag, &styles, &numbering, &source_revisions);
             frag
         }
         "html" => {
@@ -381,7 +382,13 @@ pub(crate) fn paste_content_with_styles(s: &mut Session, v: &Value) -> Result<(P
 /// ids and every reference is remapped, so a source list `1` cannot silently become an unrelated
 /// destination list `1`. Existing definitions in the destination win, so pasting inside the
 /// copied document is unchanged.
-pub(crate) fn adopt_fragment_styles(s: &mut Session, frag: &mut Fragment, source_styles: &Arc<StyleSheet>, source_numbering: &Arc<Numbering>) {
+pub(crate) fn adopt_fragment_styles(
+    s: &mut Session,
+    frag: &mut Fragment,
+    source_styles: &Arc<StyleSheet>,
+    source_numbering: &Arc<Numbering>,
+    source_revisions: &Option<Arc<Vec<wordcraft_doc::Revision>>>,
+) {
     if Arc::ptr_eq(source_styles, &s.doc.styles) && Arc::ptr_eq(source_numbering, &s.doc.numbering) {
         return;
     }
@@ -419,22 +426,44 @@ pub(crate) fn adopt_fragment_styles(s: &mut Session, frag: &mut Fragment, source
         // destination's. Carry the source records across and remap the references before the
         // upsert, so Review attributes the change to the original author and date. The clipboard
         // revision snapshot is paired with its styles/numbering snapshot at Copy or Cut.
-        let source_revisions = s.clipboard_revisions.clone();
+        // #10131 review 4903570779: the revision snapshot is paired with this styles/numbering
+        // snapshot at Copy or Cut and passed in explicitly, so Paste All can use each history
+        // item's own table instead of the live clipboard's.
         let mut rev_map = BTreeMap::new();
-        if let Some(source_revisions) = &source_revisions
-            && used.iter().any(|id| {
+        if let Some(source_revisions) = source_revisions {
+            // #10131 review 4903570782: `used` holds only directly referenced styles, but
+            // `import_style_chain` also imports missing `based_on`/`next`/`linked` dependencies.
+            // A tracked change on such a dependency must join the closure, or its `rev` stays
+            // pointing at the source table and resolves to a wrong-author/dangling revision.
+            let mut closure: Vec<String> = used.clone();
+            let mut seen: HashSet<String> = closure.iter().cloned().collect();
+            let mut i = 0;
+            while i < closure.len() {
+                if let Some(st) = source_styles.get(&closure[i]) {
+                    for dep in [st.based_on.as_deref(), st.next.as_deref(), st.linked.as_deref()]
+                        .into_iter().flatten()
+                    {
+                        if seen.insert(dep.to_string()) {
+                            closure.push(dep.to_string());
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let has_tracked = closure.iter().any(|id| {
                 source_styles.get(id).is_some_and(|st| {
                     st.para_change.is_some() || st.chr_change.is_some()
                 })
-            })
-        {
+            });
             // Only carry the table when a style being imported actually references it. A style
             // with no tracked change must not grow the destination's revision table.
-            let offset = s.doc.revisions.len();
-            for (i, rev) in source_revisions.iter().enumerate() {
-                let new_rev = u32::try_from(offset.saturating_add(i)).unwrap_or(u32::MAX);
-                s.doc.revisions.push(rev.clone());
-                rev_map.insert(i as u32, new_rev);
+            if has_tracked {
+                let offset = s.doc.revisions.len();
+                for (i, rev) in source_revisions.iter().enumerate() {
+                    let new_rev = u32::try_from(offset.saturating_add(i)).unwrap_or(u32::MAX);
+                    s.doc.revisions.push(rev.clone());
+                    rev_map.insert(i as u32, new_rev);
+                }
             }
         }
         let mut visited = HashSet::new();
@@ -718,7 +747,8 @@ fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleShe
 pub fn paste_fragment(s: &mut Session, v: &Value) -> Result<Fragment, CmdError> {
     let (pasted, styles, numbering) = paste_content_with_styles(s, v)?;
     let mut frag = pasted.into_fragment();
-    adopt_fragment_styles(s, &mut frag, &styles, &numbering);
+    let source_revisions = s.clipboard_revisions.clone();
+    adopt_fragment_styles(s, &mut frag, &styles, &numbering, &source_revisions);
     Ok(frag)
 }
 
@@ -1065,6 +1095,87 @@ mod numbering_tests {
 
         assert!(s.doc.styles.get("PlainStyle").is_some());
         assert!(s.doc.revisions.is_empty(), "no revision was carried for a plain style");
+    }
+
+
+    #[test]
+    fn dependency_style_tracked_change_is_remapped_from_the_source_table() {
+        // #10131 review 4903570782: the paragraph uses `Child`, which is present in the source
+        // sheet, but its missing `based_on` dependency `Base` carries the tracked change.
+        // `used` holds only Child, so building rev_map from `used` alone left Base's `rev`
+        // pointing at the source table and resolving to an unrelated destination author.
+        let mut source = Document::from_text("Child\nnext");
+        source.revisions.push(Revision::new(RevisionKind::Format, "Alice", "2026-01-01T00:00:00Z"));
+        Arc::make_mut(&mut source.styles).upsert(wordcraft_doc::Style {
+            id: "Base".into(), name: "Base".into(), kind: StyleKind::Paragraph,
+            para_change: wordcraft_doc::props::PropChange::boxed(
+                0, ParaProps { indent_first: Some(36.0), ..Default::default() },
+            ),
+            ..Default::default()
+        });
+        Arc::make_mut(&mut source.styles).upsert(wordcraft_doc::Style {
+            id: "Child".into(), name: "Child".into(), kind: StyleKind::Paragraph,
+            based_on: Some("Base".into()),
+            ..Default::default()
+        });
+        source.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style =
+            Some("Child".into());
+        let frag = source.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+
+        let mut dest = Document::from_text("target");
+        dest.revisions.push(Revision::new(RevisionKind::Format, "Bob", "2026-02-02T00:00:00Z"));
+        let mut s = Session::new(dest);
+        s.clipboard = Some(frag);
+        s.clipboard_styles = Some(source.styles.clone());
+        s.clipboard_numbering = Some(source.numbering.clone());
+        s.clipboard_revisions = Some(Arc::new(source.revisions.clone()));
+        s.sel = Selection::caret(Pos::body(0, 3));
+        s.run("edit.pasteSpecial", &json!({"as": "formatted"})).unwrap();
+
+        let base = s.doc.styles.get("Base").expect("the missing dependency must be imported");
+        let rev = base.para_change.as_ref().unwrap().rev as usize;
+        assert_eq!(s.doc.revisions[rev].author, "Alice",
+            "the dependency's tracked change keeps its own author");
+        assert_ne!(rev, 0, "it must not resolve against the destination's index 0 (Bob)");
+    }
+
+    #[test]
+    fn paste_all_uses_each_history_items_own_revisions() {
+        // #10131 review 4903570779: Paste All supplies each item's styles but adoption read the
+        // live clipboard revision table. Two tracked styles with the same revision index 0 but
+        // different authors then gave the first style the second one's author.
+        fn tracked_doc(style_id: &str, author: &str) -> Document {
+            let mut doc = Document::from_text("Tracked\nnext");
+            doc.revisions.push(Revision::new(RevisionKind::Format, author, "2026-01-01T00:00:00Z"));
+            Arc::make_mut(&mut doc.styles).upsert(wordcraft_doc::Style {
+                id: style_id.into(), name: style_id.into(), kind: StyleKind::Paragraph,
+                para_change: wordcraft_doc::props::PropChange::boxed(
+                    0, ParaProps { indent_first: Some(24.0), ..Default::default() },
+                ),
+                ..Default::default()
+            });
+            doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style =
+                Some(style_id.into());
+            doc
+        }
+
+        let a = tracked_doc("StyleA", "Alice");
+        let b = tracked_doc("StyleB", "Bob");
+        let frag_a = a.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+        let frag_b = b.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+
+        let mut s = Session::new(Document::from_text("target"));
+        s.clip_history.push(&frag_a, "Tracked", a.styles.clone(), a.numbering.clone(),
+            Arc::new(a.revisions.clone()));
+        s.clip_history.push(&frag_b, "Tracked", b.styles.clone(), b.numbering.clone(),
+            Arc::new(b.revisions.clone()));
+        s.sel = Selection::caret(Pos::body(0, 3));
+        s.run("edit.pasteAllClipboard", &json!({})).unwrap();
+
+        let ra = s.doc.styles.get("StyleA").expect("StyleA imported").para_change.as_ref().unwrap().rev as usize;
+        let rb = s.doc.styles.get("StyleB").expect("StyleB imported").para_change.as_ref().unwrap().rev as usize;
+        assert_eq!(s.doc.revisions[ra].author, "Alice", "StyleA keeps its own author");
+        assert_eq!(s.doc.revisions[rb].author, "Bob", "StyleB keeps its own author");
     }
 
     /// #10131 review 6318723012: a retained character-style revision on the copied paragraph

@@ -333,7 +333,8 @@ fn paste(s: &mut Session, v: &Value) -> CmdResult {
     let (pasted, source_styles, source_numbering) = super::paste::paste_content_with_styles(s, v)?;
     match pasted {
         super::paste::Pasted::Fragment(mut frag) => {
-            super::paste::adopt_fragment_styles(s, &mut frag, &source_styles, &source_numbering);
+            let source_revisions = s.clipboard_revisions.clone();
+            super::paste::adopt_fragment_styles(s, &mut frag, &source_styles, &source_numbering, &source_revisions);
             if super::paste_cells::paste_over_selection(s, &frag)? {
                 return sel_result(s);
             }
@@ -353,7 +354,8 @@ fn paste(s: &mut Session, v: &Value) -> CmdResult {
 fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
     match super::paste::paste_content_with_styles(s, v)? {
         (super::paste::Pasted::Fragment(mut frag), source_styles, source_numbering) => {
-            super::paste::adopt_fragment_styles(s, &mut frag, &source_styles, &source_numbering);
+            let source_revisions = s.clipboard_revisions.clone();
+            super::paste::adopt_fragment_styles(s, &mut frag, &source_styles, &source_numbering, &source_revisions);
             super::paste::insert_as_is(s, frag)?;
         }
         (super::paste::Pasted::Text(text), _, _) => super::paste::insert_text(s, &text)?,
@@ -450,6 +452,7 @@ impl ClipHistory {
         // stay in the history so the item matches the live clipboard.
         if self.items.first().is_some_and(|i| {
             i.text == text && i.fragment == *f && *i.styles == *styles && *i.numbering == *numbering
+                && *i.revisions == *revisions
         }) {
             return;
         }
@@ -521,7 +524,8 @@ fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
             // previous item or insert rows ahead of it. The item still brings its own styles
             // and list definitions, just like a single-item paste.
             let mut frag = item.fragment.clone();
-            super::paste::adopt_fragment_styles(s, &mut frag, &item.styles, &item.numbering);
+            let source_revisions = Some(item.revisions.clone());
+            super::paste::adopt_fragment_styles(s, &mut frag, &item.styles, &item.numbering, &source_revisions);
             super::paste::insert_as_is(s, frag)?;
         } else {
             return paste_clip(s, item);
@@ -1152,7 +1156,21 @@ mod clip_history_tests {
         assert_eq!(h.len(), 1);
         h.push(&frag, "Same", styles.clone(), b.clone(), Arc::new(Vec::new()));
         assert_eq!(h.len(), 2, "same text with different numbering is a different formatting choice");
-        h.push(&frag, "Same", styles, b, Arc::new(Vec::new()));
+        h.push(&frag, "Same", styles.clone(), b.clone(), Arc::new(Vec::new()));
         assert_eq!(h.len(), 2, "an identical copy is still deduplicated");
+
+        // #10131 review 4903570776: two copies with equal fragments/styles/numbering but
+        // different revision authors are different formatting choices. History paste installs
+        // the copy's own revision table, so deduplicating them would install the wrong author.
+        let revs_alice = Arc::new(vec![wordcraft_doc::Revision::new(
+            wordcraft_doc::RevisionKind::Format, "Alice", "2026-01-01T00:00:00Z")]);
+        let revs_bob = Arc::new(vec![wordcraft_doc::Revision::new(
+            wordcraft_doc::RevisionKind::Format, "Bob", "2026-02-02T00:00:00Z")]);
+        h.push(&frag, "Same", styles.clone(), b.clone(), revs_alice);
+        assert_eq!(h.len(), 3, "a different revision table is a different history item");
+        h.push(&frag, "Same", styles.clone(), b.clone(), revs_bob.clone());
+        assert_eq!(h.len(), 4, "a different author at revision 0 is kept too");
+        h.push(&frag, "Same", styles, b, revs_bob);
+        assert_eq!(h.len(), 4, "an identical copy is still deduplicated after revisions");
     }
 }
