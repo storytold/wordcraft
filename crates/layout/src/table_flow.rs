@@ -308,13 +308,17 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let inline = t.props.float.is_none() && !pb.web;
     let mut remaining: f64 = tl.rows.iter().map(|r| f64::from(r.height)).sum();
     let bound = |remaining: f64| remaining as f32 + tl.rows.last().map_or(0.0, |r| r.edge);
-    let (mut x, mut fragment_bottom) =
-        if inline { inline_fragment(ctx, pb, &tl, bound(remaining), tl.rows.first().map_or(0.0, |r| r.height + r.edge)) } else { None }
-            .unwrap_or_else(|| {
-                let x = pb.col_x() + tl.x;
-                below_floats(ctx, pb, x, x + tl.width);
-                (x, f32::INFINITY)
-            });
+    let (mut x, mut fragment_bottom) = if inline {
+        let first = tl.rows.first().map_or((0.0, 0.0), |row| (row.height + row.edge, -merged_content_span(row, true).0));
+        inline_fragment(ctx, pb, &tl, bound(remaining), first)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        let x = pb.col_x() + tl.x;
+        below_floats(ctx, pb, x, x + tl.width);
+        (x, f32::INFINITY)
+    });
     let header_rows: Vec<usize> = (0..t.rows.len()).take_while(|r| t.rows.get(*r).is_some_and(|row| row.props.header)).collect();
     // What one more repeat of the header rows costs (see `MAX_HEADER_ITEMS`; the items repeated
     // so far are counted in the whole layout).
@@ -354,20 +358,21 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             height <= page_height + 0.01 && !row_can_start(doc, next, laid, room - height, page_height, fit_merge_content)
         })
     };
+    let first_painted_row = |row: &table::RowLayout, headers: f32| {
+        let (content_top, content_bottom) = merged_content_span(row, true);
+        let (header_top, header_bottom) = if headers > 0.0 { (header_content_top, header_content_bottom) } else { (0.0, 0.0) };
+        let leading = (-header_top).max(-headers - content_top);
+        let first = (headers + (row.height + row.edge).max(content_bottom)).max(header_bottom);
+        ((first, leading), header_bottom)
+    };
     let resume_here =
         |ctx: &mut Ctx, pb: &PageBuilder, (boundary, x): (f32, f32), (ri, row): (usize, &table::RowLayout), remaining: f32, headers: f32| {
             if boundary >= pb.bottom {
                 return None;
             }
-            let (content_top, content_bottom) = merged_content_span(row, true);
-            let (header_top, header_bottom) = if headers > 0.0 { (header_content_top, header_content_bottom) } else { (0.0, 0.0) };
-            let leading = -(headers + content_top).min(header_top).min(0.0);
-            // Fit the painted band, then start the rows far enough down to clear the drawing
-            // even when a nested rule reaches above its row. Keep headers with the body row.
-            let first = (headers + (row.height + row.edge).max(content_bottom)).max(header_bottom);
+            let ((first, leading), header_bottom) = first_painted_row(row, headers);
             let top = boundary.max(pb.y);
-            let mut start = fit_inline_fragment(ctx, pb, &tl, (remaining + headers).max(first) + leading, first + leading, (top, Some(x)))?;
-            start.top += leading;
+            let start = fit_inline_fragment(ctx, pb, &tl, (remaining + headers).max(first), (first, leading), (top, Some(x)))?;
             let room = pb.bottom.min(start.bottom) - start.top - headers;
             // A band that reaches the page bottom still has to hold the painted content.
             (header_bottom <= headers + room + 0.01 && row_can_start(ctx.doc, t.rows.get(ri)?, row, room, pb.bottom - pb.top - headers, true))
@@ -380,9 +385,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         loop {
             pb.advance(block, body_top);
             let top = pb.y;
-            let header_bottom = if headers > 0.0 { header_content_bottom } else { 0.0 };
-            let first = (headers + (row.height + row.edge).max(merged_content_bottom(row, true))).max(header_bottom);
-            let (x, bottom) = if inline { inline_fragment(ctx, pb, &tl, (remaining + headers).max(first), first) } else { None }
+            let ((first, leading), header_bottom) = first_painted_row(row, headers);
+            let (x, bottom) = if inline { inline_fragment(ctx, pb, &tl, (remaining + headers).max(first), (first, leading)) } else { None }
                 .unwrap_or_else(|| (pb.col_x() + tl.x, f32::INFINITY));
             let room = pb.bottom.min(bottom) - pb.y - headers;
             // At an unobstructed region's top, retain the ordinary oversized-row fallback.
@@ -752,7 +756,7 @@ struct FragmentStart {
 
 /// Place a fragment beside body drawings, returning its x and a lower boundary if a later
 /// obstruction shortens it. All rows and repeated headers in the fragment share this x.
-fn inline_fragment(ctx: &mut Ctx, pb: &mut PageBuilder, table: &table::TableLayout, remaining: f32, first: f32) -> Option<(f32, f32)> {
+fn inline_fragment(ctx: &mut Ctx, pb: &mut PageBuilder, table: &table::TableLayout, remaining: f32, first: (f32, f32)) -> Option<(f32, f32)> {
     let start = fit_inline_fragment(ctx, pb, table, remaining, first, (pb.y, None))?;
     pb.y = start.top;
     Some((start.x, start.bottom))
@@ -764,8 +768,8 @@ fn fit_inline_fragment(
     pb: &PageBuilder,
     table: &table::TableLayout,
     remaining: f32,
-    first: f32,
-    (mut y, fixed_x): (f32, Option<f32>),
+    (first, leading): (f32, f32),
+    (start_y, fixed_x): (f32, Option<f32>),
 ) -> Option<FragmentStart> {
     let left = pb.col_x();
     let right = left + pb.col_w();
@@ -776,7 +780,14 @@ fn fit_inline_fragment(
     let (preferred_left, preferred_right) = (preferred + paint_left, preferred + paint_right);
     let bounds = (left.min(preferred_left), right.max(preferred_right));
     let bottom = pb.bottom;
-    let height_at = |y: f32| remaining.min((bottom - y).max(first)).max(0.01);
+    // Search using the full painted band after a drawing boundary. Keep the ordinary row
+    // origin at the top of an unobstructed column, including the oversized-row fallback.
+    let clearance_at = |y| if fixed_x.is_some() || y > start_y { leading } else { 0.0 };
+    let height_at = |y: f32| {
+        let clearance = clearance_at(y);
+        (remaining + clearance).min((bottom - y).max(first + clearance)).max(0.01)
+    };
+    let mut y = start_y;
     let reaches_column = |r: &Rect| r.right() > bounds.0 && r.x < bounds.1;
     let hits = |r: &Rect, y: f32, height: f32| reaches_column(r) && r.bottom() > y && r.y < y + height;
     let drawing = |kind: AreaKind| matches!(kind, AreaKind::Object | AreaKind::Tight);
@@ -797,6 +808,7 @@ fn fit_inline_fragment(
             return None;
         }
         let height = height_at(y);
+        let row_top = y + clearance_at(y);
         let fixed_blocks = |height: f32| {
             fixed.clone().any(|(r, top_bottom, ..)| hits(r, y, height) && (*top_bottom || (r.right() > preferred_left && r.x < preferred_right)))
         };
@@ -829,12 +841,12 @@ fn fit_inline_fragment(
                 .min_by(|a, b| (a - preferred).abs().total_cmp(&(b - preferred).abs()))
         };
         if let Some(x) = fit(height) {
-            return Some(FragmentStart { x, top: y, bottom: f32::INFINITY });
+            return Some(FragmentStart { x, top: row_top, bottom: f32::INFINITY });
         }
 
         // If a lower obstruction rules out the whole band, keep the largest usable prefix
         // above it. The row placer treats that boundary like the end of a column.
-        let min_height = first.min(height);
+        let min_height = (first + clearance_at(y)).min(height);
         if fixed_x.is_none() && fixed_blocks(min_height) {
             return None;
         }
@@ -858,7 +870,7 @@ fn fit_inline_fragment(
                 fit(cut - y).map(|x| (x, cut))
             });
         if let Some((x, boundary)) = contour_prefix.or(rectangular_prefix) {
-            return Some(FragmentStart { x, top: y, bottom: boundary });
+            return Some(FragmentStart { x, top: row_top, bottom: boundary });
         }
 
         // Try the first edge that can return space. An outline can narrow within its

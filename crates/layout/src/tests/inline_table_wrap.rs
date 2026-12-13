@@ -628,29 +628,34 @@ fn inline_table_clears_a_drawing_when_only_its_unpainted_grid_fits_beside_it() {
     assert!(cell.y >= picture.bottom() - EPS, "the painted grid moves below the drawing");
 }
 
+const NESTED_BORDER: Rgb = Rgb(27, 121, 194);
+const NESTED_BORDER_WIDTH: f32 = 4.0;
+
+fn nested_paint_fixture(height: f32) -> Vec<Arc<Block>> {
+    let mut nested = Table::new(1, 1, 95.0);
+    nested.props.style = None;
+    nested.props.width = Some(95.0);
+    nested.props.fixed = true;
+    nested.props.borders = Some(Borders::all(Border {
+        color: Some(NESTED_BORDER),
+        style: wordcraft_doc::props::BorderStyle::Double,
+        ..Border::single(NESTED_BORDER_WIDTH)
+    }));
+    nested.rows[0].props.height = Some(height);
+    nested.rows[0].props.height_rule = HeightRule::Exact;
+    nested.rows[0].cells[0].blocks = vec![para_block(text("Nested label"))];
+    vec![Arc::new(Block::Table(nested)), para_block(text(""))]
+}
+
 #[test]
 fn inline_table_moves_nested_paint_with_a_merged_restart_without_moving_short_content() {
-    const NESTED_BORDER: Rgb = Rgb(27, 121, 194);
     const OUTER_BACKGROUND: Rgb = Rgb(213, 77, 133);
-    const BORDER_WIDTH: f32 = 4.0;
     for (height, moves) in [(24.0, false), (138.0, true)] {
         let mut doc = merged_table_between_drawings(Wrap::Square, 100.0, 1, false, 2);
         let Block::Table(outer) = Arc::make_mut(&mut doc.body[1]) else { panic!("expected outer table") };
-        let mut nested = Table::new(1, 1, 95.0);
-        nested.props.style = None;
-        nested.props.width = Some(95.0);
-        nested.props.fixed = true;
-        nested.props.borders = Some(Borders::all(Border {
-            color: Some(NESTED_BORDER),
-            style: wordcraft_doc::props::BorderStyle::Double,
-            ..Border::single(BORDER_WIDTH)
-        }));
-        nested.rows[0].props.height = Some(height);
-        nested.rows[0].props.height_rule = HeightRule::Exact;
-        nested.rows[0].cells[0].blocks = vec![para_block(text("Nested label"))];
         let cell = &mut outer.rows[2].cells[0];
         cell.props.shading = Some(OUTER_BACKGROUND);
-        cell.blocks = vec![Arc::new(Block::Table(nested)), para_block(text(""))];
+        cell.blocks = nested_paint_fixture(height);
 
         let layout = lay(&doc);
         assert_eq!(layout.pages.len(), 1);
@@ -670,7 +675,7 @@ fn inline_table_moves_nested_paint_with_a_merged_restart_without_moving_short_co
         let outlines = items.iter().filter_map(|item| match item {
             Placed::Rule { x0, y0, x1, y1, border } if border.color == Some(NESTED_BORDER) => {
                 // Double horizontal rules have two outer edges 1.2 widths from the centreline.
-                let outset = if (x1 - x0).abs() > EPS { 1.2 * BORDER_WIDTH } else { 0.0 };
+                let outset = if (x1 - x0).abs() > EPS { 1.2 * NESTED_BORDER_WIDTH } else { 0.0 };
                 Some((y0.min(*y1) - outset, y0.max(*y1) + outset))
             }
             _ => None,
@@ -693,6 +698,51 @@ fn inline_table_moves_nested_paint_with_a_merged_restart_without_moving_short_co
             assert!(fills.iter().any(|rect| rect.bottom() <= later.y + EPS && rect.h > EPS));
             assert!(fills.iter().any(|rect| rect.y >= later.bottom() - EPS && rect.h > EPS));
             assert!(fills.iter().all(|rect| rect.bottom() <= later.y + EPS || rect.y >= later.bottom() - EPS));
+        }
+    }
+}
+
+#[test]
+fn initial_inline_table_clears_nested_stroke_when_a_drawing_moves_it_down() {
+    for wrap in [Wrap::Square, Wrap::BehindText] {
+        let mut doc = cover(wrap, WrapText::BothSides, false);
+        let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { panic!("expected cover paragraph") };
+        let InlineObject::Image { h, float, .. } = &mut p.objects[0] else { panic!("expected cover picture") };
+        *h = 100.0;
+        float.dist = 0.0;
+        let width = doc.last_section.text_width();
+        let outer = table(&mut doc, width, 3);
+        for (row, merge) in outer.rows.iter_mut().zip([VMerge::Restart, VMerge::Continue, VMerge::None]) {
+            row.props.height = Some(20.0);
+            row.props.height_rule = HeightRule::Exact;
+            row.cells[0].props.vmerge = merge;
+        }
+        outer.rows[0].cells[0].blocks = nested_paint_fixture(24.0);
+
+        let layout = lay(&doc);
+        assert_eq!(layout.pages.len(), 1);
+        let picture = drawing(&layout);
+        let rows = cells(&layout, 0);
+        assert!(rows.iter().map(|(row, _)| *row).eq(0..3));
+        let painted_top = layout.pages[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Placed::Rule { x0, y0, x1, y1, border }
+                    if border.color == Some(NESTED_BORDER) && y0 == y1 && x0.min(*x1) < picture.right() && x0.max(*x1) > picture.x =>
+                {
+                    Some(y0 - 1.2 * NESTED_BORDER_WIDTH)
+                }
+                _ => None,
+            })
+            .reduce(f32::min)
+            .expect("nested horizontal strokes cross the picture's x span");
+        if wrap == Wrap::Square {
+            assert!(rows[0].1.y >= picture.bottom() - EPS);
+            assert!(painted_top >= picture.bottom() - EPS);
+        } else {
+            assert!(rows[0].1.y < picture.bottom() - EPS);
+            assert!(painted_top < rows[0].1.y - EPS, "unobstructed placement keeps the ordinary row origin");
         }
     }
 }
