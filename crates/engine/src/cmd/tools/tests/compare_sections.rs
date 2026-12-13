@@ -3596,7 +3596,7 @@ fn punctuation_only_edit_keeps_shared_body_evidence_for_section_match() {
     }
     // Nitpick positive control: genuinely shared body text (no punctuation twist, headers on the
     // two original sections differ) must select the first section on shared-body evidence alone.
-    deleted_tail_survivor_case("shared-ctrl", Paragraph::with_text("Shared intro", CharProps::default()), "Shared intro extended", "word");
+    deleted_tail_survivor_case("shared-ctrl", Paragraph::with_text("Shared intro", CharProps::default()), "Shared", "word");
 }
 
 #[test]
@@ -3772,12 +3772,7 @@ fn punctuation_trim_preserves_combining_marks_and_symbols() {
     );
     // Positive direction: guillemets are punctuation, so «Shared» still shares `Shared` and
     // the first section survives on body evidence alone.
-    deleted_tail_survivor_case(
-        "guillemet-ctrl",
-        Paragraph::with_text("\u{ab}Shared\u{bb} intro", CharProps::default()),
-        "Shared intro extended",
-        "word",
-    );
+    deleted_tail_survivor_case("guillemet-ctrl", Paragraph::with_text("\u{ab}Shared\u{bb} intro", CharProps::default()), "Shared", "word");
 }
 
 #[test]
@@ -3840,4 +3835,33 @@ fn payload_free_end_markers_alone_do_not_claim_a_section_slot() {
 
     // Differently tagged content controls: only the payload-free ControlEnd matches.
     positional_pair_adopts_new_header("control-end", control_wrapped_para("Old", "old-tag"), control_wrapped_para("New", "new-tag"), "word");
+}
+
+#[test]
+fn punctuation_classification_preserves_symbols_and_covers_cjk() {
+    // Astra confirmation delta on 50056d8c2: ASCII symbols are not punctuation (`$1` vs `1`,
+    // `C++` vs `C` must not share), while common CJK punctuation is (`「序章」` vs `序章` and
+    // `序章．` vs `序章` must share).
+    positional_pair_adopts_new_header(
+        "dollar",
+        Paragraph::with_text("$1", CharProps::default()),
+        Paragraph::with_text("1", CharProps::default()),
+        "word",
+    );
+    positional_pair_adopts_new_header(
+        "plusplus",
+        Paragraph::with_text("C++", CharProps::default()),
+        Paragraph::with_text("C", CharProps::default()),
+        "word",
+    );
+    deleted_tail_survivor_case(
+        "cjk-brackets",
+        Paragraph::with_text("\u{300c}\u{5e8f}\u{7ae0}\u{300d}", CharProps::default()),
+        "\u{5e8f}\u{7ae0}",
+        "word",
+    );
+    deleted_tail_survivor_case("cjk-fullstop", Paragraph::with_text("\u{5e8f}\u{7ae0}\u{ff0e}", CharProps::default()), "\u{5e8f}\u{7ae0}", "word");
+    // Isolated guillemet pair (no second shared token to mask the classification):
+    // «Shared» shares `Shared`, so the first section survives on body evidence alone.
+    deleted_tail_survivor_case("guillemet-isolated", Paragraph::with_text("\u{ab}Shared\u{bb}", CharProps::default()), "Shared", "word");
 }
