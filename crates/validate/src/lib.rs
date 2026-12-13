@@ -634,18 +634,34 @@ pub(crate) fn validate_path_limited(path: &Path, limits: Limits) -> std::io::Res
     let mut file = std::fs::File::open(path)?;
     if meta.is_file() {
         use std::io::{Seek, SeekFrom};
-        let actual_len = file.seek(SeekFrom::End(0))?;
-        if actual_len > limits.input_bytes as u64 {
-            let mut acc = Acc::with_limits(limits);
-            acc.note(format!("{} grew past the {}-byte examination limit while being read; it was not examined", path.display(), limits.input_bytes));
-            acc.set_incomplete();
-            return Ok(acc.finish());
+        // A regular file can still lack a usable end offset: procfs-style files
+        // report a length of zero, and `SeekFrom::End` can fail outright, while
+        // their bytes are perfectly readable. Only stream when a nonzero length
+        // was actually measured; otherwise fall through to the bounded read
+        // below (the pre-streaming behavior) instead of propagating the seek
+        // error or trusting a zero length.
+        if let Ok(actual_len) = file.seek(SeekFrom::End(0)) {
+            if actual_len > limits.input_bytes as u64 {
+                let mut acc = Acc::with_limits(limits);
+                acc.note(format!(
+                    "{} grew past the {}-byte examination limit while being read; it was not examined",
+                    path.display(),
+                    limits.input_bytes
+                ));
+                acc.set_incomplete();
+                return Ok(acc.finish());
+            }
+            if actual_len > 0 {
+                file.seek(SeekFrom::Start(0))?;
+                return validate_file_limited(file, actual_len, limits);
+            }
         }
-        file.seek(SeekFrom::Start(0))?;
-        return validate_file_limited(file, actual_len, limits);
+        // No usable end offset: rewind best-effort, then take the bounded read.
+        let _ = file.seek(SeekFrom::Start(0));
     }
-    // Non-regular stream (FIFO/pipe): read with an explicit byte limit so it cannot pull
-    // unbounded bytes into memory.
+    // Non-regular stream (FIFO/pipe) or a regular file without a usable end
+    // offset: read with an explicit byte limit so it cannot pull unbounded
+    // bytes into memory.
     let mut reader = file.take(limits.input_bytes as u64 + 1);
     let mut bytes = Vec::with_capacity(meta.len().min(1 << 20) as usize);
     reader.read_to_end(&mut bytes)?;
@@ -9579,6 +9595,34 @@ mod budget_tests {
             "validate_path diverged from validate_bytes on {label}"
         );
         by_path
+    }
+
+    #[test]
+    fn validate_path_empty_file_matches_validate_bytes() {
+        let dir = std::env::temp_dir().join(format!("wc-validate-empty-8122-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _report = assert_path_matches_bytes(&dir, "empty", &[], Limits::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// procfs files are regular files whose metadata length is zero and whose
+    /// `SeekFrom::End` can fail, yet their bytes are readable. The path entry
+    /// point must validate those bytes (the pre-streaming bounded-read result),
+    /// not propagate a seek error or validate a zero-length stream.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn validate_path_procfs_zero_length_readable_matches_validate_bytes() {
+        for proc_path in ["/proc/self/status", "/proc/self/cmdline"] {
+            let bytes = std::fs::read(proc_path).unwrap();
+            assert!(!bytes.is_empty(), "{proc_path} unexpectedly empty");
+            let by_path = validate_path(Path::new(proc_path)).unwrap();
+            let by_bytes = validate_bytes_limited(&bytes, Limits::default());
+            assert_eq!(
+                serde_json::to_string(&by_path).unwrap(),
+                serde_json::to_string(&by_bytes).unwrap(),
+                "validate_path diverged from validate_bytes on {proc_path}"
+            );
+        }
     }
 
     #[test]
