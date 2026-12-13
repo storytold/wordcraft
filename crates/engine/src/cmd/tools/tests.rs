@@ -3521,7 +3521,10 @@ fn compare_revised_only_inheriting_style_resolves_against_merged_base_without_or
     std::fs::write(&orig_path, serde_json::to_vec(&original).unwrap()).unwrap();
 
     let mut revised = Document::from_text("Item");
+    // A spare list keeps the revised list ID distinct from the original's.
+    let _spare = Arc::make_mut(&mut revised.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
     let num_rev = Arc::make_mut(&mut revised.numbering).add_list(wordcraft_doc::numbering::ListKind::Bullet);
+    assert_ne!(num_orig, num_rev, "the two documents must use different list IDs");
     {
         let styles = Arc::make_mut(&mut revised.styles);
         styles.styles.push(wordcraft_doc::Style {
@@ -3611,6 +3614,7 @@ fn compare_style_definition_changes() {
     let rej_h1 = rejected_s.doc.styles.get("Heading1").expect("Heading1 after reject");
     assert_eq!(rej_h1.chr.size, Some(16.0));
     assert!(rej_h1.chr_change.is_none());
+    assert!(rej_h1.para_change.is_none());
     assert_eq!(rej_h1.para.space_after, Some(6.0));
     assert!(rej_h1.para.fmt_change.is_none());
 
@@ -3620,6 +3624,8 @@ fn compare_style_definition_changes() {
     let acc_h1 = accepted_s.doc.styles.get("Heading1").expect("Heading1 after accept");
     assert_eq!(acc_h1.chr.size, Some(24.0));
     assert!(acc_h1.chr.fmt_change.is_none());
+    assert!(acc_h1.chr_change.is_none());
+    assert!(acc_h1.para_change.is_none());
     assert_eq!(acc_h1.para.space_after, Some(18.0));
     assert!(acc_h1.para.fmt_change.is_none());
 
@@ -4016,6 +4022,36 @@ fn compare_style_records_old_numbering_provenance() {
     assert!(!new.old_numbering_from_base, "the earlier change's old side was explicit");
 }
 
+/// #5841: rejecting a style paragraph revision restores the old numbering provenance; accepting keeps it.
+#[test]
+fn style_para_revision_reject_restores_numbering_provenance() {
+    let mk = || wordcraft_doc::Style {
+        id: "Child".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: 9, level: 0 }), ..Default::default() },
+        para_change: wordcraft_doc::props::PropChange::boxed(
+            3,
+            wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: 7, level: 0 }), ..Default::default() },
+        ),
+        numbering_from_base: true,
+        old_numbering_from_base: false,
+        ..Default::default()
+    };
+    let mut st = mk();
+    crate::cmd::fmt_revisions::resolve_style(&mut st, false);
+    assert!(!st.numbering_from_base);
+    assert_eq!(st.para.numbering, Some(wordcraft_doc::props::NumRef { num: 7, level: 0 }));
+    let mut st = mk();
+    crate::cmd::fmt_revisions::resolve_style_rev(&mut st, 3, false);
+    assert!(!st.numbering_from_base);
+    let mut st = mk();
+    crate::cmd::fmt_revisions::resolve_style(&mut st, true);
+    assert!(st.numbering_from_base, "accept keeps the revised flag");
+    let mut st = mk();
+    crate::cmd::fmt_revisions::resolve_style_rev(&mut st, 3, true);
+    assert!(st.numbering_from_base);
+}
+
 /// #5841: comparing against plain text input skips style synchronization to keep customized styles intact.
 #[test]
 fn compare_text_preserves_customized_styles() {
@@ -4039,6 +4075,8 @@ fn compare_text_preserves_customized_styles() {
     assert_eq!(h1.para.space_after, Some(14.0));
     assert!(h1.chr.fmt_change.is_none());
     assert!(h1.para.fmt_change.is_none());
+    assert!(h1.chr_change.is_none(), "style-level character revision stays unset");
+    assert!(h1.para_change.is_none(), "style-level paragraph revision stays unset");
 }
 
 #[test]
@@ -4076,6 +4114,9 @@ fn compare_word_diff_preserves_run_formatting_and_records_para_list_change() {
     let p = s.doc.body[0].as_para().expect("diffed paragraph");
     assert!(p.runs.iter().all(|r| r.props.fmt_change.is_none()), "word_diff must not record bogus offset-mismatched run fmt_change");
     assert!(p.props.fmt_change.is_some(), "paragraph property difference recorded");
+    let old_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].starts_with("Old")).expect("matched Old run");
+    assert_eq!(old_run.1.bold, Some(true), "matched text stays bold");
+    assert!(old_run.1.ins.is_none() && old_run.1.del.is_none(), "matched text carries no ins/del marker");
 
     s.run("review.rejectAll", &json!({})).unwrap();
     let p = s.doc.body[0].as_para().expect("rejected paragraph");

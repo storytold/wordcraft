@@ -605,6 +605,7 @@ pub fn resolve_cell(c: &mut Cell, accept: bool) {
 pub fn resolve_style(st: &mut Style, accept: bool) {
     if let Some(ch) = st.para_change.take().filter(|_| !accept) {
         st.para = ch.old;
+        st.numbering_from_base = st.old_numbering_from_base;
     }
     if let Some(ch) = st.chr_change.take().filter(|_| !accept) {
         st.chr = ch.old;
@@ -616,6 +617,7 @@ pub fn resolve_style(st: &mut Style, accept: bool) {
 pub fn resolve_style_rev(st: &mut Style, rev: u32, accept: bool) {
     if let Some(ch) = st.para_change.take_if(|ch| ch.rev == rev).filter(|_| !accept) {
         st.para = ch.old;
+        st.numbering_from_base = st.old_numbering_from_base;
     }
     if let Some(ch) = st.chr_change.take_if(|ch| ch.rev == rev).filter(|_| !accept) {
         st.chr = ch.old;
