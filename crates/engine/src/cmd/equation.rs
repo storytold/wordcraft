@@ -399,12 +399,13 @@ fn move_equation(s: &mut Session, v: &Value) -> CmdResult {
     // paragraphs after it and the text after it in its paragraph. A placeholder spanning
     // paragraphs moves it to another paragraph, not only along its own.
     // A source below the paragraph walk (a table deeper than it reaches) can't be found again
-    // after the drop: refuse the move before anything changes. A copy leaves the original alone.
+    // after a backward drop or deleted under Track Changes: refuse the move before anything
+    // changes. A copy leaves the original alone.
     let copy = p::bool(v, "copy").unwrap_or(false);
-    let source_from_end = if !copy && at.story == to.story && at > to {
+    let source_from_end = if !copy && (s.doc.settings.track_changes || (at.story == to.story && at > to)) {
         let paths = s.doc.para_paths(at.story);
         let i = paths.binary_search(&at.path).map_err(|_| CmdError::Failed("the equation's paragraph is beyond the paragraph walk".into()))?;
-        Some((paths.len() - 1 - i, len_at(s, &at) - at.off))
+        (at.story == to.story && at > to).then(|| (paths.len() - 1 - i, len_at(s, &at) - at.off))
     } else {
         None
     };

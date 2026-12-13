@@ -1356,3 +1356,29 @@ fn a_drop_on_an_unlisted_path_is_refused() {
     assert_eq!(s.doc, before);
     assert!(s.math.is_some());
 }
+
+/// A forward tracked move from a table deeper than the paragraph walk is refused before
+/// inserting, so it cannot leave two active equations behind.
+#[test]
+fn a_forward_tracked_move_from_a_deep_table_is_refused() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "\rtail"})).unwrap();
+    s.sel = Selection::caret(Pos::body(0, 0));
+    for _ in 0..wordcraft_doc::PARA_WALK_DEPTH + 1 {
+        s.run("table.quick", &json!({"rows": 1, "cols": 1})).unwrap();
+    }
+    s.run("insert.equation", &json!({"linear": "a/b"})).unwrap();
+    let at = s.math.as_ref().unwrap().at.clone();
+    assert!(!s.doc.para_paths(at.story).contains(&at.path), "the source is below the walk");
+    s.doc.settings.track_changes = true;
+    let (before, editing) = (s.doc.clone(), s.math.clone());
+    let tail = s.doc.body.len() - 1;
+    let to = Pos::body(tail, 0);
+    assert!(to > at, "drop is after the deep table");
+    assert!(s.run("equation.moveTo", &json!({"to": to})).is_err());
+    assert_eq!(s.doc, before);
+    assert_eq!(s.math, editing);
+    // A copy from the same deep source is still allowed.
+    s.run("equation.moveTo", &json!({"to": to, "copy": true})).unwrap();
+    assert_eq!(s.doc.body[tail].as_para().unwrap().objects.len(), 1);
+}
