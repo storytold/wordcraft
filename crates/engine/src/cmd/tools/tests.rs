@@ -3607,3 +3607,54 @@ fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
     assert!(runs.iter().any(|(t, ins, del)| t.contains("会议改到周") && ins.is_none() && del.is_none()));
     assert!(runs.iter().any(|(t, ins, del)| t.contains("下午。") && ins.is_none() && del.is_none()));
 }
+
+/// Review finding on #10420: a revised-only style reuses the list mapping of a paragraph inside a
+/// table, and a list used only by a style stays apart from the body's.
+#[test]
+fn compare_revised_only_style_reuses_list_of_table_paragraph() {
+    use wordcraft_doc::numbering::ListKind;
+    let mut original = Document::from_text("Orig");
+    Arc::make_mut(&mut original.numbering).add_list(ListKind::Numbered);
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-rev-table-orig-{}.json", std::process::id()));
+    std::fs::write(&orig_path, serde_json::to_vec(&original).unwrap()).unwrap();
+
+    let mut revised = Document::from_text("Orig");
+    let (in_table, style_only) = {
+        let n = Arc::make_mut(&mut revised.numbering);
+        (n.add_list(ListKind::Bullet), n.add_list(ListKind::Bullet))
+    };
+    let mut p = wordcraft_doc::Paragraph::with_text("cell", Default::default());
+    p.props.numbering = Some(wordcraft_doc::props::NumRef { num: in_table, level: 0 });
+    let mut t = wordcraft_doc::table::Table::new(1, 1, 100.0);
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+    revised.body.push(Arc::new(wordcraft_doc::Block::Table(t)));
+    for (id, num) in [("InTable", in_table), ("StyleOnly", style_only)] {
+        Arc::make_mut(&mut revised.styles).styles.push(wordcraft_doc::Style {
+            id: id.into(),
+            name: id.into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+    }
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-rev-table-rev-{}.json", std::process::id()));
+    std::fs::write(&rev_path, serde_json::to_vec(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy(), "formatting": false})).unwrap();
+    let cell_num = s
+        .doc
+        .body
+        .iter()
+        .find_map(|b| match &**b {
+            wordcraft_doc::Block::Table(t) => t.rows[0].cells[0].blocks[0].as_para().and_then(|p| p.props.numbering).map(|n| n.num),
+            _ => None,
+        })
+        .expect("table paragraph keeps a list");
+    let num_of = |id: &str| s.doc.styles.get(id).and_then(|st| st.para.numbering).map(|n| n.num);
+    assert_eq!(num_of("InTable"), Some(cell_num), "the style reuses the table paragraph's list");
+    assert!(num_of("StyleOnly").is_some_and(|n| n != 0 && n != cell_num), "a style-only list stays apart");
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}

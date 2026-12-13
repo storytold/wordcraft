@@ -1829,3 +1829,55 @@ fn copy_range_from_cell_into_para_after_table() {
         .collect();
     assert_eq!(texts, vec!["orld", "Foo", "Bar", "Trail"]);
 }
+
+/// Review finding on #10420: abstracts that differ only in restarting after a section break are
+/// not one definition, so the list is copied rather than shared.
+#[test]
+fn adopted_lists_with_different_section_restart_are_not_shared() {
+    use crate::numbering::{ListKind, Numbering};
+    let mut here = doc(&["a"]);
+    let mine = Arc::make_mut(&mut here.numbering).add_list(ListKind::Numbered);
+    let mut src = Numbering::default();
+    let theirs = src.add_list(ListKind::Numbered);
+    let abs = src.num(theirs).unwrap().abstract_id;
+    src.abstracts.iter_mut().find(|a| a.id == abs).unwrap().restart_after_section_break = true;
+    let mut p = Paragraph::with_text("x", Default::default());
+    p.props.numbering = Some(crate::props::NumRef { num: theirs, level: 0 });
+    let mut blocks = vec![crate::para_block(p)];
+    here.adopt_lists(&src, &mut blocks);
+    let got = blocks[0].as_para().and_then(|p| p.props.numbering).unwrap().num;
+    assert!(got != mine && got != 0, "a list of its own: {got}");
+}
+
+/// Review finding on #10420: lists used only by styles are planned with the paragraphs' lists,
+/// reserved targets are never taken by another list, and the returned mapping covers tables.
+#[test]
+fn adopted_lists_plan_style_lists_reserve_targets_and_map_tables() {
+    use crate::numbering::{ListKind, Numbering};
+    let mut here = doc(&["a"]);
+    let mine = Arc::make_mut(&mut here.numbering).add_list(ListKind::Numbered);
+    let mut src = Numbering::default();
+    let a = src.add_list(ListKind::Numbered);
+    let b = src.add_list(ListKind::Numbered);
+    let mut p = Paragraph::with_text("x", Default::default());
+    p.props.numbering = Some(crate::props::NumRef { num: a, level: 0 });
+    let mut table = Table::new(1, 1, 100.0);
+    table.rows[0].cells[0].blocks = vec![crate::para_block(p)];
+    let mut blocks = vec![Arc::new(Block::Table(table))];
+
+    // `b` is reserved onto this document's list: `a` must not merge onto it.
+    let reserved = BTreeMap::from([(b, mine)]);
+    let extra = std::collections::BTreeSet::from([b]);
+    let map = here.adopt_lists_with(&src, &mut blocks, &extra, &reserved);
+    assert_eq!(map.get(&b), Some(&mine));
+    let got_a = map[&a];
+    assert!(got_a != mine && got_a != 0, "the table's list stays apart: {got_a}");
+    let Block::Table(t) = &*blocks[0] else { panic!() };
+    assert_eq!(t.rows[0].cells[0].blocks[0].as_para().and_then(|p| p.props.numbering).map(|n| n.num), Some(got_a));
+
+    // A style-only list is planned: it takes the list here, or a copy, never nothing.
+    let mut here = doc(&["a"]);
+    Arc::make_mut(&mut here.numbering).add_list(ListKind::Numbered);
+    let map = here.adopt_lists_with(&src, &mut [], &std::collections::BTreeSet::from([a, b]), &BTreeMap::new());
+    assert!(map[&a] != 0 && map[&b] != 0 && map[&a] != map[&b], "{map:?}");
+}

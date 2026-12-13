@@ -121,14 +121,22 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     };
     // Its paragraphs name the revised document's lists: they name the result's (the original's
     // where the definitions match), so a copied paragraph keeps its list and its number (#6900).
-    let body_src_nums: Vec<Option<u32>> = new.iter().map(|b| b.as_para().and_then(|p| p.props.numbering.map(|n| n.num))).collect();
-    s.doc.adopt_lists(&revised.numbering, &mut new);
-    for (src_opt, b) in body_src_nums.into_iter().zip(&new) {
-        if let (Some(src), Some(dst)) = (src_opt, b.as_para().and_then(|p| p.props.numbering.map(|n| n.num))) {
-            maps.num.entry(src).or_insert(dst);
-            if let (Some(src_abs), Some(dst_abs)) = (revised.numbering.abstract_of(src), s.doc.numbering.abstract_of(dst)) {
-                maps.abs.entry(src_abs.id).or_insert(dst_abs.id);
-            }
+    // Revised-only styles name lists too: they are planned with the paragraphs' lists so two
+    // distinct lists never merge, and the lists already shared stay reserved.
+    let mut style_nums = std::collections::BTreeSet::new();
+    if !is_text {
+        for st in revised.styles.styles.iter().filter(|st| !st.numbering_from_base && !s.doc.styles.styles.iter().any(|o| o.id == st.id)) {
+            style_nums.extend(st.para.numbering.map(|n| n.num).filter(|n| *n != 0));
+        }
+    }
+    let mapped = s.doc.adopt_lists_with(&revised.numbering, &mut new, &style_nums, &maps.num);
+    for (src, dst) in mapped {
+        if dst == 0 {
+            continue;
+        }
+        maps.num.entry(src).or_insert(dst);
+        if let (Some(src_abs), Some(dst_abs)) = (revised.numbering.abstract_of(src), s.doc.numbering.abstract_of(dst)) {
+            maps.abs.entry(src_abs.id).or_insert(dst_abs.id);
         }
     }
     s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Insert, author.clone(), date.clone()));
@@ -264,8 +272,6 @@ fn register_shared_numbering(doc: &wordcraft_doc::numbering::Numbering, revised:
     }
 }
 
-const MAX_BLOCK_DEPTH: usize = wordcraft_doc::table::MAX_TABLE_DEPTH;
-
 /// Paired, inserted, and deleted footnote/endnote IDs resolved by [`prepare_notes`].
 struct NotePlan {
     paired: Vec<(u32, u32)>,
@@ -376,19 +382,19 @@ fn referenced_num_ids(doc: &Document) -> std::collections::BTreeSet<u32> {
             }
         }
     }
-    collect_blocks_num_ids(&doc.body, &mut ids, 0);
+    collect_blocks_num_ids(&doc.body, &mut ids);
     for part in doc.parts.values() {
-        collect_blocks_num_ids(&part.blocks, &mut ids, 0);
+        collect_blocks_num_ids(&part.blocks, &mut ids);
     }
     ids
 }
 
-fn collect_blocks_num_ids(blocks: &[Arc<Block>], ids: &mut std::collections::BTreeSet<u32>, depth: usize) {
-    if depth > MAX_BLOCK_DEPTH {
-        return;
-    }
-    for b in blocks {
-        match &**b {
+/// Every block document loading accepts is scanned, however deeply tables nest, with an explicit
+/// stack so the depth cannot overflow the call stack.
+fn collect_blocks_num_ids(blocks: &[Arc<Block>], ids: &mut std::collections::BTreeSet<u32>) {
+    let mut stack: Vec<&Block> = blocks.iter().map(|b| &**b).collect();
+    while let Some(b) = stack.pop() {
+        match b {
             Block::Para(p) => {
                 if let Some(n) = p.props.numbering
                     && n.num != 0
@@ -404,7 +410,7 @@ fn collect_blocks_num_ids(blocks: &[Arc<Block>], ids: &mut std::collections::BTr
             Block::Table(t) => {
                 for r in &t.rows {
                     for c in &r.cells {
-                        collect_blocks_num_ids(&c.blocks, ids, depth + 1);
+                        stack.extend(c.blocks.iter().map(|b| &**b));
                     }
                 }
             }
@@ -2333,4 +2339,26 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         }
     }
     p
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    /// Review finding on #10420: the reference scan reads every block loading accepts, so a list
+    /// used by a paragraph nested deeper than the editing limit is still reserved.
+    #[test]
+    fn referenced_num_ids_reach_tables_nested_past_the_editing_depth() {
+        let mut p = wordcraft_doc::Paragraph::with_text("deep", Default::default());
+        p.props.numbering = Some(wordcraft_doc::props::NumRef { num: 42, level: 0 });
+        let mut block = wordcraft_doc::para_block(p);
+        for _ in 0..wordcraft_doc::table::MAX_TABLE_DEPTH + 10 {
+            let mut t = wordcraft_doc::table::Table::new(1, 1, 100.0);
+            t.rows[0].cells[0].blocks = vec![block];
+            block = Arc::new(Block::Table(t));
+        }
+        let mut doc = Document::new();
+        doc.body = vec![block];
+        assert!(referenced_num_ids(&doc).contains(&42));
+    }
 }

@@ -1831,7 +1831,21 @@ impl Document {
     /// lacks, names none (`0`), as it showed no numbers there. Every paragraph is changed, in
     /// tables too, and the old numbering of a tracked paragraph change with it.
     pub fn adopt_lists(&mut self, src: &crate::numbering::Numbering, blocks: &mut [Arc<Block>]) {
-        let mut used = std::collections::BTreeSet::new();
+        self.adopt_lists_with(src, blocks, &std::collections::BTreeSet::new(), &BTreeMap::new());
+    }
+
+    /// [`Self::adopt_lists`] for a caller that also uses lists of `src` outside `blocks` (a
+    /// style's): `extra` names those, so they are planned with the paragraphs' lists, and
+    /// `reserved` holds mappings already fixed (`src` id to this document's id), whose targets no
+    /// other list of `src` may take. Returns the complete mapping, tables included.
+    pub fn adopt_lists_with(
+        &mut self,
+        src: &crate::numbering::Numbering,
+        blocks: &mut [Arc<Block>],
+        extra: &std::collections::BTreeSet<u32>,
+        reserved: &BTreeMap<u32, u32>,
+    ) -> BTreeMap<u32, u32> {
+        let mut used = extra.clone();
         for b in blocks.iter() {
             each_para(b, 0, &mut |p| {
                 let old = p.props.fmt_change.as_ref().and_then(|c| c.old.numbering);
@@ -1839,16 +1853,27 @@ impl Document {
             });
         }
         if used.is_empty() {
-            return;
+            return BTreeMap::new();
         }
         // A definition apart from its own id.
         let same_abs = |a: &crate::numbering::AbstractNum, b: &crate::numbering::AbstractNum| {
-            a.levels == b.levels && a.name == b.name && a.nsid == b.nsid && a.tmpl == b.tmpl && a.multi_level_type == b.multi_level_type
+            a.levels == b.levels
+                && a.name == b.name
+                && a.nsid == b.nsid
+                && a.tmpl == b.tmpl
+                && a.multi_level_type == b.multi_level_type
+                && a.restart_after_section_break == b.restart_after_section_break
         };
         let mut map: BTreeMap<u32, u32> = BTreeMap::new();
         // A list here is taken by one list of `src` at most, so two lists there keep counting
         // apart here. Those of the same id go first, so a list both have keeps its own.
         let mut taken = std::collections::BTreeSet::new();
+        for (&from, &to) in reserved {
+            if used.contains(&from) {
+                map.insert(from, to);
+            }
+            taken.insert(to);
+        }
         for same_id in [true, false] {
             for &id in &used {
                 if map.contains_key(&id) {
@@ -1904,7 +1929,7 @@ impl Document {
             }
         }
         if map.iter().all(|(a, b)| a == b) {
-            return;
+            return map;
         }
         let remap = |n: &mut Option<crate::props::NumRef>| {
             if let Some(n) = n.as_mut()
@@ -1927,6 +1952,7 @@ impl Document {
                 p.touch();
             });
         }
+        map
     }
 
     /// Copies `media` into `self.media`, returning a remap for keys whose bytes differ from an
