@@ -38,6 +38,12 @@ fn cleanup_protection_reason(s: &Session) -> Option<&'static str> {
         // so Review would have no revision to accept or reject.
         return Some("tracked changes are enforced: stop protection before cleaning unused styles");
     }
+    // An editable exception permits local edits, but not deletion of a style definition: the
+    // protected post-check requires every existing definition to remain unchanged. Refuse up
+    // front in every editing-restricted mode instead of failing the post-check after the delete.
+    if crate::cmd::protect::editing_restricted(&s.doc) {
+        return Some("editing is restricted: stop protection before cleaning unused styles");
+    }
     None
 }
 
@@ -280,6 +286,12 @@ pub(crate) fn collect_used_styles(s: &Session) -> BTreeSet<String> {
     // it here would leave the next inserted link pointing at a missing style (#10127 full-review
     // finding 4900813702). Other custom character styles stay eligible.
     used.insert("Hyperlink".to_string());
+    // `insert.header` / `insert.footer` assign the exact `Header` / `Footer` id without restoring
+    // the definition. A native document can carry a custom, non-default definition with no header
+    // yet; deleting it makes the next inserted header resolve as Normal (#10127 review). Keep the
+    // exact ids as implicit references, as with `Hyperlink`; unrelated custom styles stay eligible.
+    used.insert("Header".to_string());
+    used.insert("Footer".to_string());
     // Copy Formatting and the active format painter hold a paragraph/character style that no
     // paragraph may use any more: applying the buffer later would name a deleted definition.
     collect_run_props_style(s.copied_format.as_ref().map(|(c, _)| c), &mut used);
@@ -714,6 +726,14 @@ fn select_all_tables(s: &mut Session, _v: &Value) -> CmdResult {
     // review). Reached only after the no-tables check, so a failed selection keeps the equation.
     s.math = None;
     s.column = None;
+    // A navigated revision target is for the Accept/Reject that follows Next Change. A new table
+    // selection supersedes it; with a one-cell table the endpoints can be unchanged, so the
+    // finalizer in `run` keeps it. Clear it here, after the no-tables check so a failed selection
+    // preserves the target (#10127 review).
+    s.review_target = None;
+    // Extra picked objects (select.addObject) are keyed to the old selection; with unchanged
+    // endpoints the command is pure so `run` keeps them. Clear them on success (#10127 review).
+    s.also_selected.clear();
     // A picked canvas member is keyed to the old selection. When the table selection reuses the
     // same text endpoints (a one-cell table whose only content is a canvas), finalization would
     // keep that pick and Delete would remove the picked shape instead of clearing the cell. Clear
@@ -1296,8 +1316,10 @@ mod tests {
     fn cleanup_keeps_the_full_unquoted_styleref_name() {
         let mut s = session();
         s.run("document.setText", &json!({"text": "x"})).unwrap();
+        // Use a different casing from the style name so an exact-case matcher would miss it:
+        // removing case normalization must make this assertion fail (review 6316327828).
         s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().objects.push(InlineObject::Field {
-            instr: "STYLEREF Chapter Title".into(),
+            instr: "STYLEREF chapter title".into(),
             result: "1".into(),
             locked: false,
             dirty: false,
@@ -1308,7 +1330,7 @@ mod tests {
         std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("Chapter Title", "Chapter Title", StyleKind::Paragraph));
 
         s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
-        assert!(s.doc.styles.get("Chapter Title").is_some(), "unquoted STYLEREF names are joined like layout does");
+        assert!(s.doc.styles.get("Chapter Title").is_some(), "STYLEREF resolves case-insensitively, like layout");
         assert!(s.doc.styles.get("ChapterTitle").is_none(), "the truncated name must not be protected");
     }
 
@@ -1536,12 +1558,13 @@ mod tests {
         let mut table = Table::new(1, 2, 100.0);
         table.rows[0].cells[0] = wordcraft_doc::Cell::with_text("");
         table.rows[0].cells[1] = wordcraft_doc::Cell::with_text("正文");
-        // Give the empty cell's paragraph an indent to clear.
+        // Give the empty cell's paragraph an indent and a bold stored mark to clear.
         {
             let cell = &mut table.rows[0].cells[0];
             let first = cell.blocks.first_mut().expect("cell has a paragraph");
             if let Block::Para(p) = std::sync::Arc::make_mut(first) {
                 p.props.indent_left = Some(24.0);
+                p.mark.bold = Some(true);
             }
         }
         s.doc.body = vec![Arc::new(Block::Table(table))];
@@ -1549,5 +1572,101 @@ mod tests {
         s.run("format.clear", &json!({})).unwrap();
         let cell = s.doc.para(StoryRef::Body, &Path(vec![0, 0, 0, 0])).unwrap();
         assert!(cell.props.indent_left.is_none(), "Clear All Formatting must reset the empty cell's paragraph indent: {:?}", cell.props);
+        assert!(cell.mark.bold.is_none(), "Clear All Formatting must clear the stored mark, not just pending/indent");
+        // Ordinary caret formatting elsewhere still works after the row visit restored it.
+        s.run("document.setText", &json!({"text": "abc"})).unwrap();
+        s.run("format.bold", &json!({"value": true})).unwrap();
+        assert!(s.pending.as_ref().is_some_and(|c| c.bold == Some(true)), "caret Clear/Bold still sets pending");
+    }
+
+    #[test]
+    fn reset_char_clears_an_empty_cell_mark_but_keeps_the_character_style() {
+        let mut s = session();
+        let mut table = Table::new(1, 1, 100.0);
+        table.rows[0].cells[0] = wordcraft_doc::Cell::with_text("");
+        {
+            let cell = &mut table.rows[0].cells[0];
+            let first = cell.blocks.first_mut().expect("cell has a paragraph");
+            if let Block::Para(p) = std::sync::Arc::make_mut(first) {
+                p.mark.bold = Some(true);
+                p.mark.style = Some("Emphasis".into());
+            }
+        }
+        s.doc.body = vec![Arc::new(Block::Table(table))];
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        s.run("format.resetChar", &json!({})).unwrap();
+        let cell = s.doc.para(StoryRef::Body, &Path(vec![0, 0, 0, 0])).unwrap();
+        assert!(cell.mark.bold.is_none(), "Reset Character Formatting must clear the empty cell's stored mark");
+        assert_eq!(cell.mark.style.as_deref(), Some("Emphasis"), "the character style must survive a reset");
+    }
+
+    #[test]
+    fn cleanup_keeps_the_header_and_footer_definitions_for_a_later_insert() {
+        let mut s = session();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("CustomHF", "Custom HF", StyleKind::Paragraph));
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        // Edit the built-in definitions to be custom so the guard is what keeps them.
+        for id in ["Header", "Footer"] {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            if let Some(st) = styles.styles.iter_mut().find(|st| st.id == id) {
+                st.builtin = false;
+            }
+        }
+        s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap();
+        assert!(s.doc.styles.get("Header").is_some(), "insert.header assigns this exact id without restoring the definition");
+        assert!(s.doc.styles.get("Footer").is_some(), "insert.footer assigns this exact id without restoring the definition");
+        assert!(s.doc.styles.get("CustomHF").is_none(), "unrelated custom styles stay eligible");
+    }
+
+    #[test]
+    fn read_only_with_editable_exception_still_blocks_cleanup_but_keeps_preview() {
+        let mut s = session();
+        s.run("document.setText", &json!({"text": "editable region"})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 8}})).unwrap();
+        s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+        s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style("Ghost", "Ghost", StyleKind::Paragraph));
+        let preview = s.run("tools.previewUnusedStyles", &json!({})).unwrap();
+        assert!(preview["candidates"].as_array().unwrap().iter().any(|c| c["id"] == "Ghost"));
+        let err = s.run("tools.cleanUnusedStyles", &json!({"confirmed": true})).unwrap_err().to_string();
+        assert!(err.contains("editing is restricted"), "{err}");
+        assert!(s.doc.styles.get("Ghost").is_some(), "the style must not be deleted");
+    }
+
+    #[test]
+    fn select_all_tables_clears_a_navigated_revision_target() {
+        let mut s = session();
+        let mut table = Table::new(1, 1, 100.0);
+        table.rows[0].cells[0] = wordcraft_doc::Cell::with_text("");
+        s.doc.body = vec![Arc::new(Block::Table(table))];
+        // An unresolved style revision in the first (empty-cell) paragraph: Next Change navigates
+        // to it and sets review_target with unchanged endpoints, so only an explicit clear drops it.
+        {
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.styles.push(wordcraft_doc::Style {
+                id: "NavStyle".into(), name: "Nav Style".into(), kind: StyleKind::Paragraph,
+                chr_change: PropChange::boxed(1, CharProps { bold: Some(true), ..Default::default() }),
+                ..Default::default()
+            });
+        }
+        let cell = Path(vec![0, 0, 0, 0]);
+        s.sel = Selection::caret(Pos { story: StoryRef::Body, path: cell, off: 0 });
+        s.run("review.nextChange", &json!({})).unwrap();
+        assert!(s.review_target.is_some(), "the style revision must be the navigated change");
+        let before = s.sel.clone();
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        assert_eq!(s.sel, before, "a one-cell table keeps the endpoints unchanged");
+        assert!(s.review_target.is_none(), "a new table selection must end the navigated change");
+    }
+
+    #[test]
+    fn select_all_tables_clears_extra_object_picks() {
+        let mut s = session();
+        let mut table = Table::new(1, 1, 100.0);
+        table.rows[0].cells[0] = wordcraft_doc::Cell::with_text("");
+        s.doc.body = vec![Arc::new(Block::Table(table))];
+        s.also_selected = vec![Pos { story: StoryRef::Body, path: Path(vec![9]), off: 0 }];
+        s.run("tools.selectAllTables", &json!({})).unwrap();
+        assert!(s.also_selected.is_empty(), "a stale extra pick would keep drawing its outline");
     }
 }

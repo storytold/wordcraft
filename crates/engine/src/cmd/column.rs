@@ -195,7 +195,9 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             delete(s, &segs)?;
             super::sel_result(s)
         }
-        "format.changeCase" | "format.clear" | "format.resetChar" => per_row(s, run, v, &segs, id == "format.clear"),
+        "format.changeCase" => per_row(s, run, v, &segs, EmptyCellFormat::Skip),
+        "format.clear" => per_row(s, run, v, &segs, EmptyCellFormat::Clear),
+        "format.resetChar" => per_row(s, run, v, &segs, EmptyCellFormat::Reset),
         _ if id.starts_with("format.") || id.starts_with("para.") || id == "select.column" => run(s, v),
         // Pasting formatting (the format painter) leaves the text alone.
         _ if mutates && (id.starts_with("text.") || (id.starts_with("edit.paste") && id != "edit.pasteFormat")) => {
@@ -273,23 +275,59 @@ fn delete(s: &mut Session, segs: &[(Pos, Pos)]) -> Result<(), CmdError> {
     Ok(())
 }
 
-/// Run a selection command once per row, then restore the block. `clear_empty` lets Clear All
-/// Formatting visit a collapsed table-cell paragraph (its mark carries the indent to clear);
-/// Change Case and ordinary column selections keep skipping collapsed segments (#10127 review).
-fn per_row(s: &mut Session, run: fn(&mut Session, &Value) -> CmdResult, v: &Value, segs: &[(Pos, Pos)], clear_empty: bool) -> CmdResult {
+/// How a per-row formatting command treats a collapsed table-cell paragraph. Its stored
+/// `Paragraph.mark` carries the cell's character formatting, which a collapsed selection's
+/// `format_range` never reaches, so it has to be handled here (#10127 review).
+#[derive(Clone, Copy)]
+enum EmptyCellFormat {
+    /// Change Case and ordinary column selections skip collapsed segments entirely.
+    Skip,
+    /// Clear All Formatting reaches the empty paragraph and clears its stored mark to default.
+    Clear,
+    /// Reset Character Formatting reaches the empty paragraph and clears its mark except for the
+    /// character style (mirroring `reset_char`).
+    Reset,
+}
+
+/// Run a selection command once per row, then restore the block. Only table-paragraph blocks
+/// visit collapsed cell segments, and only for Clear/Reset, which clear the stored paragraph mark
+/// that a collapsed `format_range` can't reach. The caret formatting waiting in `pending` is saved
+/// and restored: the temporary row selections would otherwise leave the last row's pending value
+/// behind for the Inspector (#10127 review).
+fn per_row(s: &mut Session, run: fn(&mut Session, &Value) -> CmdResult, v: &Value, segs: &[(Pos, Pos)], empty: EmptyCellFormat) -> CmdResult {
     let block = s.column.take();
-    let visit_collapsed = clear_empty && block.as_ref().is_some_and(|c| c.table_paragraphs);
+    let visit_collapsed = !matches!(empty, EmptyCellFormat::Skip) && block.as_ref().is_some_and(|c| c.table_paragraphs);
+    let pending_before = s.pending.clone();
     for (a, b) in segs.iter().rev() {
         let (a, b) = (s.doc.clamp(a), s.doc.clamp(b));
         if a.path != b.path || (a == b && !visit_collapsed) {
             continue;
         }
-        s.sel = Selection { anchor: a, focus: b };
+        s.sel = Selection { anchor: a.clone(), focus: b.clone() };
         if let Err(e) = run(s, v) {
+            s.pending = pending_before;
             s.column = block;
             return Err(e);
         }
+        if a == b && visit_collapsed {
+            if let Ok(p) = s.doc.para_mut(a.story, &a.path) {
+                match empty {
+                    EmptyCellFormat::Clear => {
+                        let cleared = p.mark.cleared();
+                        p.mark = cleared;
+                    }
+                    EmptyCellFormat::Reset => {
+                        let style = p.mark.style.clone();
+                        let cleared = p.mark.cleared();
+                        p.mark = CharProps { style, ..cleared };
+                    }
+                    EmptyCellFormat::Skip => {}
+                }
+                p.touch();
+            }
+        }
     }
+    s.pending = pending_before;
     if let Some(c) = &block {
         s.sel = c.sel.clone();
     }
