@@ -389,7 +389,8 @@ impl WordApp {
     pub(crate) fn run_fired(&mut self, ctx: &egui::Context, output: &FrameOutput) {
         let mut releases =
             ctx.data_mut(|data| data.remove_temp::<VecDeque<RibbonPainterRelease>>(RibbonPainterRelease::pending_key())).unwrap_or_default();
-        for fired in &output.fired {
+        let deferred = std::mem::take(&mut self.canvas.deferred_dialogs);
+        for fired in deferred.iter().chain(&output.fired) {
             let painter_release =
                 if fired.source == FireSource::Pointer && fired.command.id == "edit.formatPainter" { releases.pop_front() } else { None };
             if let Some(release) = painter_release {

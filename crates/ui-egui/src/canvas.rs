@@ -284,6 +284,10 @@ pub struct CanvasState {
     /// The paired browser paste arrived and was dropped in the same frame as Mod+Shift+V, before
     /// `run_fired` runs in the next frame.
     pub(crate) paste_event_consumed_same_frame: bool,
+    /// Dialogs a key opened in this pass (Alt+Q's command search): they open at the next frame's start
+    /// as `run_fired` ran them, so the text such a shortcut types a frame late (#819) still finds no
+    /// focused field.
+    pub(crate) deferred_dialogs: Vec<craft::ui::runtime::commands::Fired>,
 }
 
 type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
@@ -511,6 +515,7 @@ impl Default for CanvasState {
             paste_wait_since: None,
             paste_event_follows_chord: cfg!(target_arch = "wasm32"),
             paste_event_consumed_same_frame: false,
+            deferred_dialogs: Vec::new(),
         }
     }
 }

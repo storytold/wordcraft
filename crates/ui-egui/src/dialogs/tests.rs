@@ -394,6 +394,20 @@ fn shortcut_text_is_swallowed_once() {
         h.event(egui::Event::Text("b".into()));
         frames(&mut h, 2);
         assert_eq!(query(&h), "b", "then typing lands");
+        // The text a frame late (cross-frame): Alt+Q opens the palette in frame N, the shortcut's generated `q`
+        // arrives in frame N+1, and the next real letter must still reach the search field.
+        let mut h = fresh();
+        h.event(key(egui::Key::Q, true));
+        frames(&mut h, 1);
+        h.event(egui::Event::Text("q".into()));
+        frames(&mut h, 2);
+        assert!(is_open(h.state(), "commands"), "Alt+Q opens the palette");
+        assert_eq!(query(&h), "", "the q a frame late");
+        assert_eq!(body_of(h.state()), "Text", "the late q stays out of the document");
+        h.event(key(egui::Key::B, false));
+        h.event(egui::Event::Text("b".into()));
+        frames(&mut h, 2);
+        assert_eq!(query(&h), "b", "then typing lands after the late q");
     }
     // A palette opened by a click takes typing.
     let mut h = fresh();

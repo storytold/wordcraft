@@ -3,7 +3,7 @@ use craft::behavior::editor::{EditorInput, SurroundingUnit};
 use craft::behavior::intent::{EditCommand, Granularity, MoveMods, NavMove};
 use craft::ui::canvas::ToolPass;
 use craft::ui::contract::EditorStep;
-use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+use craft::ui::runtime::commands::{ClipItem, ClipboardHandle, FireSource};
 
 use super::ime::{
     MAX_IME_COMMIT_BYTES, MAX_IME_PREEDIT_BYTES, delete_in_equation, delete_surrounding, delete_surrounding_bytes, ime_report, ime_stamp,
@@ -85,6 +85,11 @@ pub fn page_input(app: &mut WordApp, pass: &ToolPass, ctx: &egui::Context) {
             break;
         }
         match step {
+            // A dialog a key opens waits for the next frame's `run_fired`: text the shortcut types a frame
+            // late (Alt+Q's `q`, #819) must not find the dialog's field already focused.
+            EditorStep::Command(_, fired) if fired.command.id == "ui.dialog" && fired.source == FireSource::Key => {
+                app.canvas.deferred_dialogs.push(fired);
+            }
             EditorStep::Command(_, fired) => {
                 app.canvas.ime_join_text = None;
                 app.session.clear_ime_text_join();
