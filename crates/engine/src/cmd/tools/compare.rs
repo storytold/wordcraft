@@ -2094,11 +2094,12 @@ fn flatten_diff_region(out: &mut Vec<DiffOp>, ops: &[DiffOp], region: &[(usize, 
     out.extend(std::iter::repeat_n(DiffOp::Ins, inss));
 }
 
-/// One source span inside a coalesced [`Tok::Text`]: `text` is the byte range within the token's
-/// string and `src` is the byte range in the source paragraph that produced it.
+/// One homogeneous source segment inside a [`Tok::Text`] produced under Ruby-boundary tokenization:
+/// `text` is the byte range within the token's string, and `src` is a byte offset in the source
+/// paragraph whose run (or flattened object marker) produced every byte of `text`.
 struct TokSpan {
     text: std::ops::Range<usize>,
-    src: std::ops::Range<usize>,
+    src: usize,
 }
 
 /// A token of a changed paragraph: a word (or character), or an inline object without text
@@ -2350,46 +2351,87 @@ fn tokens(p: &Paragraph, characters: bool, ruby_boundary: bool) -> Vec<Tok<'_>> 
         cur: String,
         cur_start: usize,
         cur_end: usize,
+        cur_spans: Vec<TokSpan>,
+        cur_span_key: Option<(usize, Option<usize>)>,
+        cur_span_text_start: usize,
+        cur_span_src: usize,
         characters: bool,
+        track_spans: bool,
         after_ruby: bool,
     }
     impl<'a> State<'a> {
         fn flush(&mut self) {
             if !self.cur.is_empty() {
-                self.v.push(Tok::Text(std::mem::take(&mut self.cur), self.cur_start..self.cur_end, Vec::new()));
+                if !self.cur_spans.is_empty() {
+                    self.cur_spans.push(TokSpan { text: self.cur_span_text_start..self.cur.len(), src: self.cur_span_src });
+                }
+                self.v.push(Tok::Text(std::mem::take(&mut self.cur), self.cur_start..self.cur_end, std::mem::take(&mut self.cur_spans)));
+                self.cur_span_key = None;
+                self.cur_span_text_start = 0;
+                self.cur_span_src = 0;
             }
         }
 
-        fn push_char(&mut self, c: char, start: usize, end: usize) {
+        fn push_seg_char(&mut self, c: char, start: usize, end: usize, key: (usize, Option<usize>)) {
+            if self.cur.is_empty() {
+                self.cur_start = start;
+                if self.track_spans {
+                    self.cur_span_key = Some(key);
+                    self.cur_span_text_start = 0;
+                    self.cur_span_src = start;
+                }
+            } else if self.track_spans && self.cur_span_key != Some(key) {
+                self.cur_spans.push(TokSpan { text: self.cur_span_text_start..self.cur.len(), src: self.cur_span_src });
+                self.cur_span_key = Some(key);
+                self.cur_span_text_start = self.cur.len();
+                self.cur_span_src = start;
+            }
+            self.cur.push(c);
+            self.cur_end = end;
+        }
+
+        fn push_char(&mut self, c: char, start: usize, end: usize, key: (usize, Option<usize>)) {
             if self.after_ruby {
                 if c.is_whitespace() {
-                    if self.cur.is_empty() {
-                        self.cur_start = start;
-                    }
-                    self.cur.push(c);
-                    self.cur_end = end;
+                    self.push_seg_char(c, start, end, key);
                     return;
                 }
                 self.flush();
                 self.after_ruby = false;
             }
-            if self.cur.is_empty() {
-                self.cur_start = start;
-            }
-            self.cur.push(c);
-            self.cur_end = end;
+            self.push_seg_char(c, start, end, key);
             if self.characters || c == ' ' {
                 self.flush();
             }
         }
     }
 
-    let mut st = State { v: Vec::new(), cur: String::new(), cur_start: 0, cur_end: 0, characters, after_ruby: false };
+    let mut st = State {
+        v: Vec::new(),
+        cur: String::new(),
+        cur_start: 0,
+        cur_end: 0,
+        cur_spans: Vec::new(),
+        cur_span_key: None,
+        cur_span_text_start: 0,
+        cur_span_src: 0,
+        characters,
+        track_spans: ruby_boundary,
+        after_ruby: false,
+    };
     let mut objects = p.objects.iter();
+    let mut run_idx = 0usize;
+    let mut run_end = p.runs.first().map_or(0, |r| r.len);
     for (i, c) in p.text.char_indices() {
+        while run_idx < p.runs.len() && run_end <= i {
+            run_idx += 1;
+            if let Some(r) = p.runs.get(run_idx) {
+                run_end = run_end.saturating_add(r.len);
+            }
+        }
         let marker = i..i + OBJ.len_utf8();
         if c != OBJ {
-            st.push_char(c, i, i + c.len_utf8());
+            st.push_char(c, i, i + c.len_utf8(), (run_idx, None));
             continue;
         }
         match objects.next() {
@@ -2403,14 +2445,14 @@ fn tokens(p: &Paragraph, characters: bool, ruby_boundary: bool) -> Vec<Tok<'_>> 
             }
             Some(o) => {
                 for c in o.plain_text().chars() {
-                    st.push_char(c, marker.start, marker.end);
+                    st.push_char(c, marker.start, marker.end, (run_idx, Some(marker.start)));
                 }
             }
             None => {
                 // A marker without its object (a broken paragraph): kept as a visible
                 // placeholder, so the loss shows in the result instead of vanishing.
                 log::warn!("compare: an object marker without its object");
-                st.push_char(char::REPLACEMENT_CHARACTER, marker.start, marker.end);
+                st.push_char(char::REPLACEMENT_CHARACTER, marker.start, marker.end, (run_idx, Some(marker.start)));
             }
         }
     }
@@ -2443,6 +2485,20 @@ fn tok_plain<'a>(t: &'a Tok<'a>) -> &'a str {
     }
 }
 
+fn push_tok_span(spans: &mut Vec<TokSpan>, text: std::ops::Range<usize>, src: usize) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut()
+        && last.src == src
+        && last.text.end == text.start
+    {
+        last.text.end = text.end;
+    } else {
+        spans.push(TokSpan { text, src });
+    }
+}
+
 fn coalesce_ws_before_ruby(out: &mut Vec<Tok<'_>>) {
     let mut transparent_start = out.len();
     while transparent_start > 0 && out.get(transparent_start - 1).is_some_and(is_transparent_obj_tok) {
@@ -2467,16 +2523,16 @@ fn coalesce_ws_before_ruby(out: &mut Vec<Tok<'_>>) {
     let drained: Vec<Tok<'_>> = out.drain(merge_from..transparent_start).collect();
     if let Some(Tok::Text(target, target_range, target_spans)) = out.get_mut(target_idx) {
         if target_spans.is_empty() {
-            target_spans.push(TokSpan { text: 0..target.len(), src: target_range.clone() });
+            target_spans.push(TokSpan { text: 0..target.len(), src: target_range.start });
         }
         for tok in drained {
             if let Tok::Text(s, r, s_spans) = tok {
                 let base = target.len();
                 if s_spans.is_empty() {
-                    target_spans.push(TokSpan { text: base..base + s.len(), src: r.clone() });
+                    push_tok_span(target_spans, base..base + s.len(), r.start);
                 } else {
                     for sp in s_spans {
-                        target_spans.push(TokSpan { text: base + sp.text.start..base + sp.text.end, src: sp.src });
+                        push_tok_span(target_spans, base + sp.text.start..base + sp.text.end, sp.src);
                     }
                 }
                 target.push_str(&s);
@@ -2956,8 +3012,7 @@ fn emit_kept_text_slice(p: &mut Paragraph, tok: &Tok<'_>, from: usize, side: &mu
         return;
     }
     if spans.is_empty() {
-        let off = if range.len() == text.len() { range.start + from } else { range.start };
-        let c = side.run_props(off);
+        let c = side.run_props(range.start);
         let props = CharProps { ins: None, del: None, fmt_change: None, ..c.clone() };
         let at = p.len();
         let _ = p.insert_text(at, slice, &props);
@@ -2969,8 +3024,7 @@ fn emit_kept_text_slice(p: &mut Paragraph, tok: &Tok<'_>, from: usize, side: &mu
         if lo < hi
             && let Some(seg) = text.get(lo..hi)
         {
-            let off = if sp.src.len() == sp.text.len() { sp.src.start + (lo - sp.text.start) } else { sp.src.start };
-            let c = side.run_props(off);
+            let c = side.run_props(sp.src);
             let props = CharProps { ins: None, del: None, fmt_change: None, ..c.clone() };
             let at = p.len();
             let _ = p.insert_text(at, seg, &props);

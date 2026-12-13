@@ -3481,3 +3481,133 @@ fn compare_ruby_coalesced_trailing_ws_slice_preserves_per_span_formatting() {
     assert_eq!(acc_p3.props_of_char(sp3).bold, None, "KeepIns plain space must stay plain");
     assert_eq!(acc_p3.props_of_char(tab3).bold, Some(true), "KeepIns bold field tab must keep bold");
 }
+
+/// #8137: word tokens only terminate on ASCII `' '`, not on tabs, run changes, or flattened-field
+/// boundaries, so `"\t "` inside a coalesced or standalone kept-whitespace token spans two source
+/// runs. Both `InsKeepTrailWs` and `KeepIns` must preserve per-run and per-field formatting on
+/// BOTH sides of the tab (without spilling bold onto a plain or italic space) through Compare and
+/// Accept All.
+#[test]
+fn compare_ruby_kept_ws_preserves_mid_token_run_and_field_transitions() {
+    let field = |result: &str| InlineObject::Field {
+        instr: "MERGEFIELD probe".into(),
+        result: result.into(),
+        locked: false,
+        dirty: false,
+        code: false,
+        form: String::new(),
+    };
+    let plain = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..CharProps::default() };
+    let italic = CharProps { italic: Some(true), ..CharProps::default() };
+    let ruby = ruby_with_text(" A", "read", false);
+    let params = json!({"whiteSpace": false, "level": "word"});
+
+    // Helper: check bold/italic on every byte of `p` at the given offsets (both in the Compare
+    // result, where kept whitespace must also be untracked, and after Accept All).
+    let verify_ws_triplet =
+        |tag: &str, orig: Paragraph, rev: Paragraph, expected_accept: &str, after_italic: bool, tabs_len: usize, has_before_space: bool| {
+            let (_, doc) = compare_ruby_docs(tag, orig, rev, params.clone());
+            let p = doc.body[0].as_para().unwrap();
+            assert_eq!(p.objects.len(), 1, "{tag}: Ruby must remain matched");
+            let check_para = |para: &Paragraph, phase: &str, require_untracked: bool| {
+                let tab_off = para.text.find('\t').expect("kept tab must appear");
+                if has_before_space {
+                    let before_off = tab_off - 1;
+                    assert_eq!(para.text.as_bytes()[before_off], b' ', "{tag} ({phase}): space before tab");
+                    let bp = para.props_of_char(before_off);
+                    assert_eq!(bp.bold, None, "{tag} ({phase}): space before tab must stay plain");
+                    assert_eq!(bp.italic, None, "{tag} ({phase}): space before tab must not be italic");
+                    if require_untracked {
+                        assert!(bp.ins.is_none() && bp.del.is_none(), "{tag} ({phase}): space before tab must be untracked");
+                    }
+                }
+                for k in 0..tabs_len {
+                    let tp = para.props_of_char(tab_off + k);
+                    assert_eq!(para.text.as_bytes()[tab_off + k], b'\t', "{tag} ({phase}): tab byte {k}");
+                    assert_eq!(tp.bold, Some(true), "{tag} ({phase}): tab byte {k} must keep bold");
+                    assert_eq!(tp.italic, None, "{tag} ({phase}): tab byte {k} must not be italic");
+                    if require_untracked {
+                        assert!(tp.ins.is_none() && tp.del.is_none(), "{tag} ({phase}): tab byte {k} must be untracked");
+                    }
+                }
+                let after_off = tab_off + tabs_len;
+                assert_eq!(para.text.as_bytes()[after_off], b' ', "{tag} ({phase}): space after tab");
+                let ap = para.props_of_char(after_off);
+                assert_eq!(ap.bold, None, "{tag} ({phase}): space after tab must not inherit bold");
+                assert_eq!(ap.italic, after_italic.then_some(true), "{tag} ({phase}): space after tab must preserve its own italic state");
+                if require_untracked {
+                    assert!(ap.ins.is_none() && ap.del.is_none(), "{tag} ({phase}): space after tab must be untracked");
+                }
+            };
+            check_para(p, "compare", true);
+
+            let mut acc = Session::new(doc);
+            acc.run("review.acceptAll", &json!({})).unwrap();
+            let acc_p = acc.doc.body[0].as_para().unwrap();
+            assert_eq!(acc_p.plain_text(), expected_accept, "{tag}: Accept All text");
+            check_para(acc_p, "acceptAll", false);
+        };
+
+    // Row 1 (InsKeepTrailWs): "old" + Ruby(" A") vs "new " + bold("\t") + trailing_space + Ruby(" A")
+    for (tag, use_field, tabs, after_props, after_italic) in [
+        ("ins-keep-literal-tab-plain-sp", false, "\t", &plain, false),
+        ("ins-keep-field-tab-plain-sp", true, "\t", &plain, false),
+        ("ins-keep-literal-tab-italic-sp", false, "\t", &italic, true),
+        // Field("\t\t\t") has 3 output bytes == 3-byte OBJ marker: equal source/output length
+        // across a field boundary must still map the following space to its own run.
+        ("ins-keep-field-3tabs-plain-sp", true, "\t\t\t", &plain, false),
+    ] {
+        let mut orig = Paragraph::with_text("old", plain.clone());
+        let at = orig.len();
+        orig.insert_object(at, ruby.clone(), &plain).unwrap();
+
+        let mut rev = Paragraph::with_text("new ", plain.clone());
+        let at = rev.len();
+        if use_field {
+            rev.insert_object(at, field(tabs), &bold).unwrap();
+        } else {
+            rev.insert_text(at, tabs, &bold).unwrap();
+        }
+        let at = rev.len();
+        rev.insert_text(at, " ", after_props).unwrap();
+        let at = rev.len();
+        rev.insert_object(at, ruby.clone(), &plain).unwrap();
+
+        verify_ws_triplet(tag, orig, rev, &format!("new {tabs}  A"), after_italic, tabs.len(), true);
+    }
+
+    // Row 2 (KeepIns): Ruby(" A") + " old" vs leading_space + bold("\t") + trailing_space + Ruby(" A") + " new"
+    for (tag, leading_space, use_field, after_props, after_italic) in [
+        ("keepins-literal-tab-plain-sp", true, false, &plain, false),
+        ("keepins-field-tab-plain-sp", true, true, &plain, false),
+        ("keepins-literal-tab-italic-sp", true, false, &italic, true),
+        // Standalone uncoalesced KeepIns token ("\t ") with no preceding space token.
+        ("keepins-standalone-tab-plain-sp", false, false, &plain, false),
+    ] {
+        let mut orig = Paragraph::new();
+        orig.insert_object(0, ruby.clone(), &plain).unwrap();
+        let at = orig.len();
+        orig.insert_text(at, " old", &plain).unwrap();
+
+        let mut rev = Paragraph::new();
+        if leading_space {
+            rev.insert_text(0, " ", &plain).unwrap();
+        }
+        let at = rev.len();
+        if use_field {
+            rev.insert_object(at, field("\t"), &bold).unwrap();
+        } else {
+            rev.insert_text(at, "\t", &bold).unwrap();
+        }
+        let at = rev.len();
+        rev.insert_text(at, " ", after_props).unwrap();
+        let at = rev.len();
+        rev.insert_object(at, ruby.clone(), &plain).unwrap();
+        let at = rev.len();
+        rev.insert_text(at, " new", &plain).unwrap();
+
+        let expected = if leading_space { " \t  A new" } else { "\t  A new" };
+        verify_ws_triplet(tag, orig, rev, expected, after_italic, 1, leading_space);
+    }
+}
