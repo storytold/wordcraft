@@ -3555,6 +3555,121 @@ fn compare_revised_only_inheriting_style_resolves_against_merged_base_without_or
     let _ = std::fs::remove_file(rev_path);
 }
 
+#[test]
+fn compare_inheriting_style_parent_change_resolves_before_diffing() {
+    let make_doc = |child_base: &str, child_num: u32, child_level: u8| {
+        let mut doc = Document::from_text("Item");
+        let list_a = Arc::make_mut(&mut doc.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
+        let list_b = Arc::make_mut(&mut doc.numbering).add_list(wordcraft_doc::numbering::ListKind::Bullet);
+        let styles = Arc::make_mut(&mut doc.styles);
+        styles.styles.push(wordcraft_doc::Style {
+            id: "BaseA".into(),
+            name: "BaseA".into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: list_a, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+        styles.styles.push(wordcraft_doc::Style {
+            id: "BaseB".into(),
+            name: "BaseB".into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: list_b, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+        styles.styles.push(wordcraft_doc::Style {
+            id: "Child".into(),
+            name: "Child".into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            based_on: Some(child_base.into()),
+            para: wordcraft_doc::props::ParaProps {
+                numbering: Some(wordcraft_doc::props::NumRef { num: child_num, level: child_level }),
+                ..Default::default()
+            },
+            numbering_from_base: true,
+            ..Default::default()
+        });
+        (doc, list_a, list_b)
+    };
+
+    let (original, list_a, list_b) = make_doc("BaseA", 1, 1);
+    assert_eq!(list_a, 1);
+    assert_eq!(list_b, 2);
+    let (revised_same_level, _, _) = make_doc("BaseB", list_b, 1);
+    let (revised_new_level, _, _) = make_doc("BaseB", list_b, 2);
+
+    let pid = std::process::id();
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-parent-orig-{pid}.json"));
+    let rev_same_path = std::env::temp_dir().join(format!("wc-compare-parent-same-{pid}.json"));
+    let rev_lvl_path = std::env::temp_dir().join(format!("wc-compare-parent-lvl-{pid}.json"));
+    std::fs::write(&orig_path, serde_json::to_vec(&original).unwrap()).unwrap();
+    std::fs::write(&rev_same_path, serde_json::to_vec(&revised_same_level).unwrap()).unwrap();
+    std::fs::write(&rev_lvl_path, serde_json::to_vec(&revised_new_level).unwrap()).unwrap();
+
+    // Changing only `based_on` must not record a no-op numbering revision once merged numbering is recomputed.
+    let mut s = Session::new(Document::new());
+    let r = s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_same_path.to_string_lossy()})).unwrap();
+    assert_eq!(r["changes"], 0);
+    let child = s.doc.styles.get("Child").unwrap();
+    assert_eq!(child.based_on.as_deref(), Some("BaseA"));
+    assert_eq!(child.para.numbering, Some(wordcraft_doc::props::NumRef { num: list_a, level: 1 }));
+    assert!(child.para_change.is_none());
+
+    // A genuine level change alongside the parent change is still detected against the merged parent's list.
+    let mut s2 = Session::new(Document::new());
+    let r2 = s2.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_lvl_path.to_string_lossy()})).unwrap();
+    assert_eq!(r2["changes"], 1);
+    let child2 = s2.doc.styles.get("Child").unwrap();
+    assert_eq!(child2.para.numbering, Some(wordcraft_doc::props::NumRef { num: list_a, level: 2 }));
+    assert_eq!(child2.para_change.as_deref().and_then(|c| c.old.numbering), Some(wordcraft_doc::props::NumRef { num: list_a, level: 1 }));
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_same_path);
+    let _ = std::fs::remove_file(rev_lvl_path);
+}
+
+#[test]
+fn compare_reserves_deep_header_numbering_ids_past_table_depth_limit() {
+    let mut original = Document::from_text("Body");
+    let list1 = Arc::make_mut(&mut original.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    assert_eq!(list1, 1);
+
+    let mut deep_para = Paragraph::with_text("Header item", CharProps::default());
+    deep_para.props.numbering = Some(wordcraft_doc::props::NumRef { num: 2, level: 0 });
+    let mut blk = Block::Para(deep_para);
+    for _ in 0..(wordcraft_doc::table::MAX_TABLE_DEPTH + 3) {
+        let mut t = wordcraft_doc::table::Table::new(1, 1, 200.0);
+        t.rows[0].cells[0].blocks = vec![Arc::new(blk)];
+        blk = Block::Table(t);
+    }
+    original.add_part(wordcraft_doc::PartKind::Header, vec![Arc::new(blk)]);
+
+    let mut revised = Document::from_text("Body");
+    let rev_list = Arc::make_mut(&mut revised.numbering).add_list(wordcraft_doc::numbering::ListKind::Bullet);
+    Arc::make_mut(&mut revised.styles).styles.push(wordcraft_doc::Style {
+        id: "RevList".into(),
+        name: "RevList".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::props::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: rev_list, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+
+    let pid = std::process::id();
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-deep-hdr-orig-{pid}.json"));
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-deep-hdr-rev-{pid}.json"));
+    std::fs::write(&orig_path, serde_json::to_vec(&original).unwrap()).unwrap();
+    std::fs::write(&rev_path, serde_json::to_vec(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy()})).unwrap();
+    let rev_st = s.doc.styles.get("RevList").expect("revised-only list style added");
+    let imported_num = rev_st.para.numbering.expect("imported list numbering").num;
+    assert_ne!(imported_num, 2, "must not reuse undefined list id referenced deep in an unchanged header");
+    assert!(s.doc.numbering.num(2).is_none(), "undefined header list id must remain unallocated");
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}
+
 /// #5841: style definition changes are diffed and tracked as property-change revisions.
 #[test]
 fn compare_style_definition_changes() {

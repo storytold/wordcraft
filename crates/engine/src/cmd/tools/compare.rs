@@ -213,9 +213,14 @@ fn sync_style_definitions(
         // The author's existing changes must stay recognizable while the loop appends new ones.
         let revisions_before = s.doc.revisions.clone();
         let mut result_styles = (*s.doc.styles).clone();
+        let original_len = result_styles.styles.len();
+        let mut matched: Vec<(usize, wordcraft_doc::Style)> = Vec::new();
         for new_st in &revised.styles.styles {
-            if let Some(target) = result_styles.styles.iter_mut().find(|st| st.id == new_st.id) {
-                let old_st = target.clone();
+            if let Some(idx) = result_styles.styles.iter().position(|st| st.id == new_st.id) {
+                let old_st = result_styles.styles[idx].clone();
+                if idx < original_len && !matched.iter().any(|(i, _)| *i == idx) {
+                    matched.push((idx, old_st.clone()));
+                }
                 let mut updated = new_st.clone();
                 updated.based_on = old_st.based_on.clone();
                 updated.para_change = None;
@@ -230,19 +235,24 @@ fn sync_style_definitions(
                 if needs_remapping {
                     remap_style_numbering(&mut s.doc, &revised.numbering, &mut updated.para.numbering, maps);
                 }
-                let fmt_differs = (updated.kind != wordcraft_doc::StyleKind::Character
-                    && (old_st.para.formatting() != updated.para.formatting() || old_st.numbering_from_base != updated.numbering_from_base))
-                    || (updated.kind != wordcraft_doc::StyleKind::Numbering && old_st.chr.formatting() != updated.chr.formatting());
-                let _ = crate::cmd::fmt_revisions::compare_style(&old_st, &mut updated, &revisions_before, &mut s.doc.revisions, author, date);
-                if fmt_differs {
-                    changes += 1;
-                }
-                *target = updated;
+                result_styles.styles[idx] = updated;
             } else {
                 result_styles.styles.push(clone_revised_style_for_merge(&mut s.doc, &revised.numbering, new_st, maps));
             }
         }
+        // Resolve inherited numbering against the merged parent chain before diffing styles so a
+        // parent change on `revised` never leaves stale cached numbering to be recorded as a diff.
         crate::cmd::fmt_revisions::recompute_inherited_numbering(&mut result_styles);
+        for (idx, old_st) in matched {
+            let updated = &mut result_styles.styles[idx];
+            let fmt_differs = (updated.kind != wordcraft_doc::StyleKind::Character
+                && (old_st.para.formatting() != updated.para.formatting() || old_st.numbering_from_base != updated.numbering_from_base))
+                || (updated.kind != wordcraft_doc::StyleKind::Numbering && old_st.chr.formatting() != updated.chr.formatting());
+            let _ = crate::cmd::fmt_revisions::compare_style(&old_st, updated, &revisions_before, &mut s.doc.revisions, author, date);
+            if fmt_differs {
+                changes += 1;
+            }
+        }
         s.doc.styles = Arc::new(result_styles);
     } else {
         let mut result_styles = (*s.doc.styles).clone();
@@ -310,8 +320,6 @@ fn register_shared_numbering(doc: &wordcraft_doc::numbering::Numbering, revised:
         }
     }
 }
-
-const MAX_BLOCK_DEPTH: usize = wordcraft_doc::table::MAX_TABLE_DEPTH;
 
 /// Paired, inserted, and deleted footnote/endnote IDs resolved by [`prepare_notes`].
 struct NotePlan {
@@ -423,19 +431,17 @@ fn referenced_num_ids(doc: &Document) -> std::collections::BTreeSet<u32> {
             }
         }
     }
-    collect_blocks_num_ids(&doc.body, &mut ids, 0);
+    collect_blocks_num_ids(&doc.body, &mut ids);
     for part in doc.parts.values() {
-        collect_blocks_num_ids(&part.blocks, &mut ids, 0);
+        collect_blocks_num_ids(&part.blocks, &mut ids);
     }
     ids
 }
 
-fn collect_blocks_num_ids(blocks: &[Arc<Block>], ids: &mut std::collections::BTreeSet<u32>, depth: usize) {
-    if depth > MAX_BLOCK_DEPTH {
-        return;
-    }
-    for b in blocks {
-        match &**b {
+fn collect_blocks_num_ids(blocks: &[Arc<Block>], ids: &mut std::collections::BTreeSet<u32>) {
+    let mut stack: Vec<&Block> = blocks.iter().map(|b| &**b).collect();
+    while let Some(b) = stack.pop() {
+        match b {
             Block::Para(p) => {
                 if let Some(n) = p.props.numbering
                     && n.num != 0
@@ -451,7 +457,7 @@ fn collect_blocks_num_ids(blocks: &[Arc<Block>], ids: &mut std::collections::BTr
             Block::Table(t) => {
                 for r in &t.rows {
                     for c in &r.cells {
-                        collect_blocks_num_ids(&c.blocks, ids, depth + 1);
+                        stack.extend(c.blocks.iter().map(|cb| &**cb));
                     }
                 }
             }
