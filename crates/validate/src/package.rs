@@ -2482,32 +2482,33 @@ fn valid_media_params(params: &str) -> bool {
     let chars: Vec<char> = params.chars().collect();
     let n = chars.len();
     let token_char = |c: char| c.is_ascii() && is_media_token_byte(c as u8);
-    let skip_ws = |mut i: usize| {
-        while i < n && chars[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        i
-    };
+    // Run-end tables, computed in one right-to-left pass each so that no position
+    // ever rescans a whitespace or token run: `next_non_ws[i]` is the first
+    // non-whitespace position at or after `i`, `token_end[i]` the first
+    // non-token position at or after `i`. With these, every step below is O(1)
+    // and the whole check stays linear even on pathological whitespace runs.
+    let mut next_non_ws = vec![0usize; n + 1];
+    let mut token_end = vec![0usize; n + 1];
+    next_non_ws[n] = n;
+    token_end[n] = n;
+    for i in (0..n).rev() {
+        next_non_ws[i] = if chars[i].is_ascii_whitespace() { next_non_ws[i + 1] } else { i };
+        token_end[i] = if token_char(chars[i]) { token_end[i + 1] } else { i };
+    }
     let mut segments = vec![false; n + 1];
     let mut quoted = vec![false; n + 1];
     segments[n] = true;
     for i in (0..n).rev() {
-        let j = skip_ws(i);
+        let j = next_non_ws[i];
         if j < n && chars[j] == ';' {
-            let k = skip_ws(j + 1);
-            let mut m = k;
-            while m < n && token_char(chars[m]) {
-                m += 1;
-            }
+            let k = next_non_ws[j + 1];
+            let m = token_end[k];
             if m > k && m < n && chars[m] == '=' {
                 let v = m + 1;
                 segments[i] = if v < n && chars[v] == '"' {
                     quoted[v + 1]
                 } else {
-                    let mut t = v;
-                    while t < n && token_char(chars[t]) {
-                        t += 1;
-                    }
+                    let t = token_end[v];
                     t > v && segments[t]
                 };
             }
@@ -2766,5 +2767,27 @@ mod tests {
         // Unterminated quoted strings confer no type.
         assert_eq!(ct.of("word/data.bs4"), None);
         assert_eq!(ct.of("word/data.bs5"), None);
+    }
+    /// #8182 Astra delta round 2 on c5b7978d1: the suffix-table check must stay
+    /// linear on pathological whitespace runs (a 10,000-space quoted value is
+    /// schema-valid and must type its part, without rescanning the run per
+    /// position), and long whitespace before a `;` segment separator is admitted
+    /// exactly as the grammar's `(\s+)*` allows.
+    #[test]
+    fn content_types_params_long_whitespace_runs_stay_valid() {
+        let spaces = " ".repeat(10_000);
+        let manifest = format!(
+            r#"<?xml version="1.0"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="big" ContentType='text/plain; note="{spaces}"'/>
+  <Default Extension="gap" ContentType="text/plain; x=1 ; y=2"/>
+</Types>"#
+        );
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(1024, 32);
+        assert!(!parse_content_types(&manifest, &mut ct, 64, &mut guard));
+        assert!(!ct.incomplete);
+        assert_eq!(ct.of("word/data.big"), Some(format!("text/plain; note=\"{spaces}\"").as_str()));
+        assert_eq!(ct.of("word/data.gap"), Some("text/plain; x=1 ; y=2"));
     }
 }
