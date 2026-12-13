@@ -5445,9 +5445,10 @@ const MAX_DOCTYPE_CONTENT_MODEL_DEPTH: usize = 32;
 /// prefixed `*:Relationship`) element.
 ///
 /// Any external subset (`SYSTEM`/`PUBLIC`), parameter entity, non-internal entity, unrecognized
-/// or malformed declaration, non-`"Internal"` `TargetMode` default on a `Relationship` element,
-/// or exhausted classification budget `cap` returns `false` so callers remain conservatively
-/// unresolved.
+/// or malformed declaration, unverified predefined-entity redeclaration, value-bearing namespace
+/// or qualified attribute default (`xmlns`, `xmlns:*`, or prefixed attribute), non-`"Internal"`
+/// `TargetMode` default on a `Relationship` element, or exhausted classification budget `cap`
+/// returns `false` so callers remain conservatively unresolved.
 pub(crate) fn doctype_forbids_external_targetmode_default(raw: &[u8], cap: usize) -> bool {
     let Ok(decl) = std::str::from_utf8(raw) else { return false };
     if !decl.chars().all(craft_xml::is_xml_char) {
@@ -5512,14 +5513,66 @@ fn split_xml_qname(s: &str, stop: impl Fn(char) -> bool) -> Option<(&str, &str)>
     is_xml_qname(name).then_some((name, &s[end..]))
 }
 
-fn valid_xml_char_ref(num: &str) -> bool {
+fn decode_xml_char_ref(num: &str) -> Option<char> {
     let (digits, radix) = match num.strip_prefix('x') {
         Some(hex) => (hex, 16),
         None => (num, 10),
     };
-    !digits.is_empty()
-        && !digits.starts_with(['+', '-'])
-        && u32::from_str_radix(digits, radix).ok().and_then(char::from_u32).is_some_and(craft_xml::is_xml_char)
+    if digits.is_empty() || digits.starts_with(['+', '-']) {
+        return None;
+    }
+    u32::from_str_radix(digits, radix).ok().and_then(char::from_u32).filter(|&ch| craft_xml::is_xml_char(ch))
+}
+
+fn valid_xml_char_ref(num: &str) -> bool {
+    decode_xml_char_ref(num).is_some()
+}
+
+/// Whether a predefined entity (`amp`, `lt`, `gt`, `apos`, `quot`) literal value constructs a
+/// canonical XML 1.0 §§4.5–4.6 replacement text denoting its prescribed character:
+/// `amp` and `lt` must expand (after initial character-reference substitution) to a character
+/// reference to `&` / `<`, while `gt`, `apos`, and `quot` may expand either to the literal
+/// character or to a character reference to it.
+fn valid_predefined_entity_value(name: &str, mut raw: &str) -> bool {
+    let mut buf = [0u8; 6];
+    let mut len = 0usize;
+    while !raw.is_empty() {
+        let (ch, rest) = if let Some(after_amp) = raw.strip_prefix('&') {
+            let Some((body, rest)) = after_amp.split_once(';') else {
+                return false;
+            };
+            let Some(ch) = body.strip_prefix('#').and_then(decode_xml_char_ref) else {
+                return false;
+            };
+            (ch, rest)
+        } else {
+            let mut chars = raw.chars();
+            let Some(ch) = chars.next() else {
+                break;
+            };
+            (ch, chars.as_str())
+        };
+        let Ok(byte) = u8::try_from(u32::from(ch)) else {
+            return false;
+        };
+        if !byte.is_ascii() {
+            return false;
+        }
+        let Some(slot) = buf.get_mut(len) else {
+            return false;
+        };
+        *slot = byte;
+        len += 1;
+        raw = rest;
+    }
+    match name {
+        "amp" => matches!(&buf[..len], b"&#38;" | b"&#x26;"),
+        "lt" => matches!(&buf[..len], b"&#60;" | b"&#x3c;" | b"&#x3C;"),
+        "gt" => matches!(&buf[..len], b">" | b"&#62;" | b"&#x3e;" | b"&#x3E;"),
+        "apos" => matches!(&buf[..len], b"'" | b"&#39;" | b"&#x27;"),
+        "quot" => matches!(&buf[..len], b"\"" | b"&#34;" | b"&#x22;"),
+        _ => true,
+    }
 }
 
 /// Whether every `&...` in a quoted DTD literal is a verified predefined XML entity or valid XML
@@ -5641,6 +5694,9 @@ fn skip_doctype_internal_entity_decl(rest: &str) -> Option<&str> {
     if value.find('%').is_some() || !valid_verified_dtd_refs(value) {
         return None;
     }
+    if matches!(name, "amp" | "lt" | "gt" | "apos" | "quot") && !valid_predefined_entity_value(name, value) {
+        return None;
+    }
     rest.trim_start_matches(xml_space).strip_prefix('>')
 }
 
@@ -5691,6 +5747,9 @@ fn skip_doctype_attlist_forbidding_external_targetmode<'a>(rest: &'a str, steps:
         let after_type = consume_doctype_att_type(after_attr)?;
         let after_type = strip_xml_space(after_type)?;
         let (default_val, after_default) = consume_doctype_default_decl(after_type)?;
+        if default_val.is_some() && (attr_name == "xmlns" || attr_name.find(':').is_some()) {
+            return None;
+        }
         if applies_to_relationship && attr_name == "TargetMode" && default_val.is_some_and(|v| v != "Internal") {
             return None;
         }
@@ -7500,6 +7559,59 @@ mod tests {
         // Deeply nested element content groups beyond the bounded depth stay conservative.
         let deep = format!("Relationships [<!ELEMENT Relationships {}a{}>]", "(".repeat(40), ")".repeat(40));
         assert!(!doctype_forbids_external_targetmode_default(deep.as_bytes(), 16));
+    }
+
+    #[test]
+    fn doctype_forbids_external_targetmode_default_rejects_namespace_defaults_and_bad_predefined_entities() {
+        // Value-bearing xmlns, xmlns:*, and qualified (prefixed) attribute defaults must be
+        // conservatively rejected so the omitted-mode proof is withheld.
+        for rejected in [
+            "Relationships [<!ATTLIST Relationship xmlns CDATA 'urn:q'>]",
+            "Relationships [<!ATTLIST Relationship xmlns CDATA ''>]",
+            "Relationships [<!ATTLIST Relationship xmlns CDATA #FIXED 'urn:q'>]",
+            "Relationships [<!ATTLIST Relationships xmlns CDATA 'urn:q'>]",
+            "p:Relationships [<!ATTLIST p:Relationship xmlns:p CDATA 'urn:alt'>]",
+            "Relationships [<!ATTLIST Relationship xmlns:xml CDATA 'urn:q'>]",
+            "Relationships [<!ATTLIST Relationship xmlns:xmlns CDATA 'urn:q'>]",
+            "Relationships [<!ATTLIST Relationship xmlns:p CDATA ''>]",
+            "Relationships [<!ATTLIST Relationship x:meta CDATA 'ok'>]",
+            "Relationships [<!ATTLIST Relationship xmlns:a CDATA 'urn:a' xmlns:b CDATA 'urn:a' a:v CDATA 'a' b:v CDATA 'b'>]",
+            "Relationships [<!ATTLIST Relationships a:v CDATA 'a' b:v CDATA 'b'>]",
+            "Relationships [<!ATTLIST Relationship xml:space CDATA 'preserve'>]",
+            // Invalid predefined entity redeclarations (XML 1.0 §§4.5-4.6):
+            "Relationships [<!ENTITY amp '&#38;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY lt '&#60;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY gt '&#65;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY apos 'x'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY quot 'x'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY amp '&amp;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY amp '&#38;#038;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY amp '&#38;#38;#38;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY lt '<'><!ELEMENT Relationships ANY>]",
+        ] {
+            assert!(!doctype_forbids_external_targetmode_default(rejected.as_bytes(), 16), "expected rejected: {rejected}");
+        }
+
+        // Valid predefined entity redeclarations, ordinary uses of predefined references, and
+        // non-value-bearing (#IMPLIED/#REQUIRED) attribute declarations remain accepted.
+        for accepted in [
+            "Relationships [<!ENTITY amp '&#38;#38;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY amp '&#x26;#x26;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY lt '&#38;#60;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY lt '&#38;#x3c;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY lt '&#38;#x3C;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY gt '&#62;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY gt '>'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY gt '&#38;#62;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY apos '&#39;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ENTITY quot '&#34;'><!ELEMENT Relationships ANY>]",
+            "Relationships [<!ATTLIST Relationships a CDATA 'a&amp;b&lt;c&gt;&apos;&quot;'>]",
+            "Relationships [<!ENTITY other 'a&amp;b'>]",
+            "Relationships [<!ATTLIST Relationships xmlns CDATA #IMPLIED>]",
+            "Relationships [<!ATTLIST Relationship x:meta CDATA #IMPLIED>]",
+        ] {
+            assert!(doctype_forbids_external_targetmode_default(accepted.as_bytes(), 16), "expected accepted: {accepted}");
+        }
     }
 
     #[test]

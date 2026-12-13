@@ -1338,6 +1338,134 @@ fn cr8303_cr3_r11_malformed_doctype_keeps_omitted_targetmode_unresolved() {
     assert!(failures.is_empty(), "malformed DTD cases failed:\n{}", failures.join("\n"));
 }
 
+/// PR #8303 CR fix round 4: value-bearing namespace/qualified ATTLIST defaults and invalid
+/// predefined entity redeclarations must withhold the omitted-`TargetMode` proof (`Incomplete`
+/// with `XML-DOCTYPE` Warning and no `REL-DANGLING`), while inline-namespace controls, valid
+/// canonical predefined entity redeclarations, and explicit `TargetMode="Internal"` on established
+/// OPC elements remain unaffected.
+#[test]
+fn cr8303_cr4_r11_namespace_defaults_and_predefined_entities() {
+    const OPC_REL_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    let build_rels_doc = |rels_xml: String| {
+        let mut d = Doc::minimal();
+        d.set("word/_rels/document.xml.rels", rels_xml.into_bytes());
+        d.build()
+    };
+    let build_default_link = |subset: &str, child_extra: &str| {
+        build_rels_doc(format!(
+            r#"<!DOCTYPE Relationships [{subset}]><Relationships xmlns="{OPC_REL_NS}"><Relationship Id="only" Type="{REL_NS}/hyperlink" Target="missing.xml"{child_extra}/></Relationships>"#
+        ))
+    };
+    let build_prefixed_link = |subset: &str, child_extra: &str| {
+        build_rels_doc(format!(
+            r#"<!DOCTYPE p:Relationships [{subset}]><p:Relationships xmlns:p="{OPC_REL_NS}"><p:Relationship Id="only" Type="{REL_NS}/hyperlink" Target="missing.xml"{child_extra}/></p:Relationships>"#
+        ))
+    };
+
+    let mut failures = Vec::new();
+    let mut check_withheld = |label: &str, raw: &[u8]| {
+        let report = validate_bytes(raw);
+        let has_dangling = report.findings.iter().any(|f| f.rule == "REL-DANGLING");
+        let has_doctype_warn = report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.severity == Severity::Warning);
+        if report.verdict != Verdict::Incomplete || has_dangling || !has_doctype_warn {
+            failures.push(format!(
+                "{label}: expected Incomplete without REL-DANGLING and with XML-DOCTYPE Warning; got verdict={:?}, rel_dangling={has_dangling}, doctype_warn={has_doctype_warn}",
+                report.verdict
+            ));
+        }
+    };
+
+    // 1. DTD-supplied namespace rebindings (element identity altered by DTD default).
+    for (label, subset) in [
+        ("dtd-xmlns-urn", "<!ATTLIST Relationship xmlns CDATA 'urn:q'>"),
+        ("dtd-xmlns-empty", "<!ATTLIST Relationship xmlns CDATA ''>"),
+        ("dtd-xmlns-fixed", "<!ATTLIST Relationship xmlns CDATA #FIXED 'urn:q'>"),
+        ("dtd-root-xmlns-rebind", "<!ATTLIST Relationships xmlns CDATA 'urn:q'>"),
+    ] {
+        check_withheld(label, &build_default_link(subset, ""));
+    }
+    check_withheld("dtd-prefixed-xmlns-rebind", &build_prefixed_link("<!ATTLIST p:Relationship xmlns:p CDATA 'urn:alt'>", ""));
+
+    // 2. Malformed namespace/qualified ATTLIST rows and invalid predefined entity redeclarations.
+    for (label, subset) in [
+        ("reserved-prefix-xml", "<!ATTLIST Relationship xmlns:xml CDATA 'urn:q'>"),
+        ("reserved-prefix-xmlns", "<!ATTLIST Relationship xmlns:xmlns CDATA 'urn:q'>"),
+        ("undeclare-named-prefix", "<!ATTLIST Relationship xmlns:p CDATA ''>"),
+        ("unbound-prefix-attr", "<!ATTLIST Relationship x:meta CDATA 'ok'>"),
+        ("duplicate-expanded-attr", "<!ATTLIST Relationship xmlns:a CDATA 'urn:a' xmlns:b CDATA 'urn:a' a:v CDATA 'a' b:v CDATA 'b'>"),
+        ("bad-predefined-amp", "<!ENTITY amp '&#38;'><!ELEMENT Relationships ANY>"),
+        ("bad-predefined-lt", "<!ENTITY lt '&#60;'><!ELEMENT Relationships ANY>"),
+        ("bad-predefined-gt", "<!ENTITY gt '&#65;'><!ELEMENT Relationships ANY>"),
+        ("bad-predefined-apos", "<!ENTITY apos 'x'><!ELEMENT Relationships ANY>"),
+    ] {
+        check_withheld(label, &build_default_link(subset, ""));
+
+        // Explicit TargetMode="Internal" remains checkable on established OPC elements.
+        let explicit = validate_bytes(&build_default_link(subset, r#" TargetMode="Internal""#));
+        assert_eq!(explicit.verdict, Verdict::Fail, "{label}: explicit Internal control must yield Fail: {explicit:?}");
+        assert!(
+            explicit.findings.iter().any(|f| f.rule == "REL-DANGLING" && f.severity == Severity::Error),
+            "{label}: explicit Internal control must emit REL-DANGLING Error: {explicit:?}"
+        );
+    }
+
+    assert!(failures.is_empty(), "namespace default / predefined entity cases failed:\n{}", failures.join("\n"));
+
+    // 3. Inline-namespace controls: child written in foreign namespace is not an OPC link.
+    let inline_with_dtd = validate_bytes(&build_default_link("<!ATTLIST Relationship xmlns CDATA 'urn:q'>", r#" xmlns="urn:q""#));
+    assert_eq!(inline_with_dtd.verdict, Verdict::Incomplete, "inline foreign ns with DTD must stay Incomplete: {inline_with_dtd:?}");
+    assert!(!inline_with_dtd.findings.iter().any(|f| f.rule == "REL-DANGLING"), "inline foreign ns must not emit REL-DANGLING: {inline_with_dtd:?}");
+    assert!(
+        inline_with_dtd.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.severity == Severity::Warning),
+        "inline foreign ns with DTD must still emit XML-DOCTYPE Warning: {inline_with_dtd:?}"
+    );
+
+    for (label, xml) in [
+        (
+            "inline-urn-no-doctype",
+            format!(
+                r#"<Relationships xmlns="{OPC_REL_NS}"><Relationship Id="only" xmlns="urn:q" Type="{REL_NS}/hyperlink" Target="missing.xml"/></Relationships>"#
+            ),
+        ),
+        (
+            "inline-empty-no-doctype",
+            format!(
+                r#"<Relationships xmlns="{OPC_REL_NS}"><Relationship Id="only" xmlns="" Type="{REL_NS}/hyperlink" Target="missing.xml"/></Relationships>"#
+            ),
+        ),
+        (
+            "inline-prefixed-no-doctype",
+            format!(
+                r#"<p:Relationships xmlns:p="{OPC_REL_NS}"><p:Relationship Id="only" xmlns:p="urn:alt" Type="{REL_NS}/hyperlink" Target="missing.xml"/></p:Relationships>"#
+            ),
+        ),
+    ] {
+        let report = validate_bytes(&build_rels_doc(xml));
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: inline foreign ns without DOCTYPE must Pass: {report:?}");
+        assert!(report.findings.is_empty(), "{label}: inline foreign ns without DOCTYPE must emit no findings: {report:?}");
+    }
+
+    // 4. Reviewer-verified good predefined entity redeclarations retain established Internal REL-DANGLING.
+    for (label, subset) in [
+        ("good-predefined-amp", "<!ENTITY amp '&#38;#38;'><!ELEMENT Relationships ANY>"),
+        ("good-predefined-lt", "<!ENTITY lt '&#38;#60;'><!ELEMENT Relationships ANY>"),
+        ("good-predefined-quot", "<!ENTITY quot '&#34;'><!ELEMENT Relationships ANY>"),
+    ] {
+        let report = validate_bytes(&build_default_link(subset, ""));
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: valid predefined entity redeclaration must yield Fail: {report:?}");
+        assert!(
+            report.findings.iter().any(|f| f.rule == "REL-DANGLING" && f.severity == Severity::Error),
+            "{label}: valid predefined entity redeclaration must emit REL-DANGLING Error: {report:?}"
+        );
+        assert!(
+            report.findings.iter().any(|f| f.rule == "XML-DOCTYPE" && f.severity == Severity::Warning),
+            "{label}: valid predefined entity redeclaration must emit XML-DOCTYPE Warning: {report:?}"
+        );
+    }
+}
+
 /// PR #8303 CR fix round 2, Major 2 (item 4 PERF): repeated relationships targeting a part with
 /// many conflicting Override content types must reuse precomputed per-target summaries (special-type
 /// membership flags and deterministic per-tier mismatch representatives) rather than copying or
