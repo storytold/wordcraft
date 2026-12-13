@@ -206,6 +206,7 @@ fn fallback_text_len(ns: &mut NsScope, el: &El) -> Option<usize> {
             return ok;
         }
         ns.push(el);
+        let preserve_space = ns.preserve_space();
         for n in &el.children {
             match n {
                 Node::El(c) => {
@@ -214,8 +215,10 @@ fn fallback_text_len(ns: &mut NsScope, el: &El) -> Option<usize> {
                         return false;
                     }
                 }
-                Node::Text(s) | Node::CData(s) => *acc = acc.saturating_add(s.len()),
-                Node::Pi { .. } | Node::Comment(_) => {}
+                Node::Text(s) | Node::CData(s) if preserve_space || !is_xml_blank(s) => {
+                    *acc = acc.saturating_add(s.len());
+                }
+                Node::Text(_) | Node::CData(_) | Node::Pi { .. } | Node::Comment(_) => {}
             }
         }
         ns.pop();
@@ -240,11 +243,12 @@ fn collect_fallback_text(ns: &mut NsScope, el: &El) -> String {
             return;
         }
         ns.push(el);
+        let preserve_space = ns.preserve_space();
         for n in &el.children {
             match n {
                 Node::El(c) => walk(ns, c, depth + 1, out),
-                Node::Text(s) | Node::CData(s) => out.push_str(s),
-                Node::Pi { .. } | Node::Comment(_) => {}
+                Node::Text(s) | Node::CData(s) if preserve_space || !is_xml_blank(s) => out.push_str(s),
+                Node::Text(_) | Node::CData(_) | Node::Pi { .. } | Node::Comment(_) => {}
             }
         }
         ns.pop();
@@ -3801,6 +3805,94 @@ mod tests {
 
         let preserved_inline = format!(r#"{DOC_OPEN}<w:p><w:r><w:t xml:space="preserve"> <w:r><w:t>X</w:t></w:r> </w:t></w:r></w:p>{DOC_CLOSE}"#);
         assert_eq!(para_text(&preserved_inline), " X ");
+    }
+
+    #[test]
+    fn fallback_text_drops_xml_indentation_and_preserves_explicit_space() {
+        let parse_single_para = |xml: &str| -> (String, usize) {
+            let out = normalize_xml(xml.as_bytes()).expect("should normalize");
+            let root = parse_strict_ns(&out);
+            let body = root
+                .children
+                .iter()
+                .find_map(|n| match n {
+                    Node::El(e) if e.name == "w:body" => Some(e),
+                    _ => None,
+                })
+                .expect("expected w:body");
+            let paras: Vec<&El> = body
+                .children
+                .iter()
+                .filter_map(|n| match n {
+                    Node::El(e) if e.name == "w:p" => Some(e),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(paras.len(), 1, "expected one paragraph: {}", String::from_utf8_lossy(&out));
+            let runs = paras[0].children.iter().filter(|n| matches!(n, Node::El(e) if e.name == "w:r")).count();
+            (paras[0].deep_text(), runs)
+        };
+
+        // Mixed fallback: unrecognized wrapper with pretty-printed indentation around nested run.
+        let mixed_fallback = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:x"><w:body><w:p><w:r><w:t><x:box>
+  <w:r><w:t>X</w:t></w:r>
+</x:box></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        assert_eq!(parse_single_para(&mixed_fallback), ("X".to_string(), 1));
+
+        // Mixed fallback with whitespace-only CDATA fragment drops blank CDATA when not preserved.
+        let cdata_fallback = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:x"><w:body><w:p><w:r><w:t><x:box><![CDATA[  ]]><w:r><w:t>X</w:t></w:r></x:box></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        assert_eq!(parse_single_para(&cdata_fallback), ("X".to_string(), 1));
+
+        // Blank-only fallback followed by a sibling run must not emit a separate indentation run.
+        let blank_fallback = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:x"><w:body><w:p><w:r><w:t><x:box>
+  
+</x:box><w:r><w:t>X</w:t></w:r></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        assert_eq!(parse_single_para(&blank_fallback), ("X".to_string(), 1));
+
+        // Explicit xml:space="preserve" on the enclosing w:t preserves fallback spaces (mixed and blank).
+        let preserved_mixed = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:x"><w:body><w:p><w:r><w:t xml:space="preserve"><x:box> <w:r><w:t>X</w:t></w:r> </x:box></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        assert_eq!(parse_single_para(&preserved_mixed), (" X ".to_string(), 1));
+
+        let preserved_blank = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:x"><w:body><w:p><w:r><w:t xml:space="preserve"><x:box>  </x:box><w:r><w:t>X</w:t></w:r></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        assert_eq!(parse_single_para(&preserved_blank), ("  X".to_string(), 2));
+
+        // Explicit xml:space="preserve" scoped on the fallback element itself keeps its spaces.
+        let scoped_preserve = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:x"><w:body><w:p><w:r><w:t><x:box xml:space="preserve"> </x:box><w:r><w:t>X</w:t></w:r></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        assert_eq!(parse_single_para(&scoped_preserve), (" X".to_string(), 2));
+
+        // Explicit xml:space="default" on the fallback element overrides an outer preserve scope.
+        let scoped_default = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:x"><w:body><w:p><w:r><w:t xml:space="preserve"><x:box xml:space="default">
+  <w:r><w:t>X</w:t></w:r>
+</x:box></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        assert_eq!(parse_single_para(&scoped_default), ("X".to_string(), 1));
+
+        // Verify fallback_text_len stays consistent with collect_fallback_text under both scopes.
+        let el = parse_strict_ns(
+            br#"<x:box xmlns:x="urn:x" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:r><w:t>X</w:t></w:r>
+</x:box>"#,
+        );
+        let mut ns = NsScope::default();
+        assert_eq!(fallback_text_len(&mut ns, &el), Some(1));
+        assert_eq!(collect_fallback_text(&mut ns, &el), "X");
+        ns.push_attrs(&[("xml:space".to_string(), "preserve".to_string())]);
+        let preserved_text = collect_fallback_text(&mut ns, &el);
+        assert_eq!(fallback_text_len(&mut ns, &el), Some(preserved_text.len()));
+        assert_eq!(preserved_text, "\n  X\n");
     }
 
     #[test]
