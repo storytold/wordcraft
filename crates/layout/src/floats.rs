@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::ctx::Ctx;
 use super::page::{PageBuilder, PageFrame, margin_y};
 use super::placed::Placed;
@@ -293,6 +295,17 @@ pub(crate) fn wrap_area(r: Rect, float: &Float, outline: Option<&[(f32, f32)]>) 
     Some((Rect::new(r.x - side, r.y - top, r.w + side * 2.0, r.h + top + bottom), float.wrap == Wrap::TopAndBottom, None, float.wrap_text, kind))
 }
 
+/// `float` as a drawing's [`wrap_area`] takes it: before Word 2013's layout (compatibility mode
+/// 14 and below) Word brings text as close above and below a Tight or Through object as if its
+/// distances from text there were 0; those at its sides still count (measured, #6355).
+pub(crate) fn drawing_wrap<'a>(doc: &Document, float: &'a Float) -> Cow<'a, Float> {
+    if matches!(float.wrap, Wrap::Tight | Wrap::Through) && doc.settings.effective_compat_mode() < wordcraft_doc::COMPAT_MODE_CURRENT {
+        Cow::Owned(Float { dist_top: 0.0, dist_bottom: 0.0, ..float.clone() })
+    } else {
+        Cow::Borrowed(float)
+    }
+}
+
 /// Wrap areas relative to a paragraph whose column starts at `x0` and whose top is `y0`, with
 /// `space_before` the space before it that the flow laid out above it.
 pub(crate) fn rel_exclusions(excl: &[WrapArea], x0: f32, y0: f32, space_before: f32) -> Vec<para::Exclusion> {
@@ -508,7 +521,7 @@ pub(crate) fn place_late(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, oi:
     let (w, h) = drawn_size(ctx, Some(&frame), o, w, h, float);
     let rect = float_rect(Some(frame), (pb.col_x(), pb.col_w()), top, w, h, float);
     let outline = ctx.wrap_outline(o, (rect.w, rect.h));
-    let area = wrap_area(rect, float, outline.as_deref().map(Vec::as_slice)).map(|a| {
+    let area = wrap_area(rect, &drawing_wrap(ctx.doc, float), outline.as_deref().map(Vec::as_slice)).map(|a| {
         let bounds = a.0;
         pb.excl.push(a);
         bounds
@@ -599,10 +612,11 @@ fn anchor_floats_but(
             let mut r = float_rect(Some(frame), (col_x, width), y0 - before, w, h, float);
             let outline = ctx.wrap_outline(o, (r.w, r.h));
             let outline = outline.as_deref().map(Vec::as_slice);
-            let mut area = wrap_area(r, float, outline);
+            let wrap = drawing_wrap(ctx.doc, float);
+            let mut area = wrap_area(r, &wrap, outline);
             if pb.settle && text_before {
                 let seed = early.and_then(|v| v.iter().find(|(b, k, _)| (*b, *k) == (block, oi))).map(|(_, _, a)| a);
-                (r, area) = settle_early(r, area, seed, top, |r| wrap_area(r, float, outline));
+                (r, area) = settle_early(r, area, seed, top, |r| wrap_area(r, &wrap, outline));
             }
             rects.insert(oi, AnchoredFloat::new(r));
             // Above the paragraph, beside text laid out before it: the page is laid out again
