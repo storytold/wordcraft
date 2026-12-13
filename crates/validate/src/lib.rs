@@ -11190,7 +11190,7 @@ mod entity_spelling_8183_tests {
         acc.finish()
     }
 
-    fn commentex_package(comments_ext: &str, comments_ids: Option<&str>) -> Vec<u8> {
+    fn commentex_package_with_comments(comments_xml: &str, comments_ext: &str, comments_ids: Option<&str>) -> Vec<u8> {
         let mut overrides = format!(
             concat!(
                 r#"<Override PartName="/word/document.xml" ContentType="{}"/>"#,
@@ -11216,12 +11216,7 @@ mod entity_spelling_8183_tests {
                 ),
             ),
             ("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#)),
-            (
-                "word/comments.xml",
-                format!(
-                    r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
-                ),
-            ),
+            ("word/comments.xml", comments_xml.to_string()),
             ("word/commentsExtended.xml", comments_ext.to_string()),
         ];
         if let Some(cids) = comments_ids {
@@ -11240,6 +11235,13 @@ mod entity_spelling_8183_tests {
             ),
         ));
         zip_parts(&parts)
+    }
+
+    fn commentex_package(comments_ext: &str, comments_ids: Option<&str>) -> Vec<u8> {
+        let default_comments = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+        );
+        commentex_package_with_comments(&default_comments, comments_ext, comments_ids)
     }
 
     fn table_cell_package(doctype: &str, cell_body: &str) -> Vec<u8> {
@@ -11624,5 +11626,77 @@ mod entity_spelling_8183_tests {
         let para_ent_report = doc_check(&commentex_package(&literal_ext, Some(&cids_para_entity)));
         assert!(!para_ent_report.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{para_ent_report:?}");
         assert_eq!(para_ent_report.verdict, Verdict::Incomplete, "{para_ent_report:?}");
+    }
+
+    #[test]
+    fn r2_finding3_entity_delivered_comment_definitions_under_unresolved_subset() {
+        let literal_comments = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/><w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+        );
+        let literal_ext = format!(
+            r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/><e:commentEx e:paraId="00000002" e:paraIdParent="00000001"/></e:commentsEx>"#
+        );
+        let literal_cids = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/><c:commentId c:paraId="00000002" c:durableId="00000002"/></c:commentsIds>"#
+        );
+
+        // Shape 1: commentsExtended.xml delivers entry 1 via &entry; under an unmodelled DOCTYPE subset (<!ELEMENT>).
+        let ext_delivered = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY entry '<e:commentEx e:paraId="00000001"/>'>]><e:commentsEx xmlns:e="{NS_W15}">&entry;<e:commentEx e:paraId="00000002" e:paraIdParent="00000001"/></e:commentsEx>"#
+        );
+        let bytes_ext = commentex_package_with_comments(&literal_comments, &ext_delivered, Some(&literal_cids));
+        let rep_ext = doc_check(&bytes_ext);
+        assert!(
+            !rep_ext.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+            "entity-delivered commentEx under UnresolvedSubset must not manufacture COMMENTEX-LINK: {rep_ext:?}"
+        );
+        assert_eq!(rep_ext.verdict, Verdict::Incomplete, "{rep_ext:?}");
+        let full_ext = validate_bytes(&bytes_ext);
+        assert!(!full_ext.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{full_ext:?}");
+
+        // Direct aux parser check: parse_comments_extended flags unresolved on unexamined content ref,
+        // and leaves guard clean on plain-text entity or literal content.
+        let mut g_ext_sub = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+        assert!(scan::parse_comments_extended(&ext_delivered, 100, &mut g_ext_sub).is_some());
+        assert!(g_ext_sub.unresolved(), "parse_comments_extended must mark unresolved on UnresolvedSubset &entry;");
+
+        let ext_plain = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [<!ENTITY txt "hello">]><e:commentsEx xmlns:e="{NS_W15}">&txt;<e:commentEx e:paraId="00000001"/></e:commentsEx>"#
+        );
+        let mut g_ext_plain = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+        assert!(scan::parse_comments_extended(&ext_plain, 100, &mut g_ext_plain).is_some());
+        assert!(!g_ext_plain.unresolved(), "plain-text entity in content must not poison parse_comments_extended");
+
+        // Shape 2: commentsIds.xml delivers entry 1 via &entry; under an unmodelled DOCTYPE subset (<!ELEMENT>).
+        let cids_delivered = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY entry '<c:commentId c:paraId="00000001" c:durableId="00000001"/>'>]><c:commentsIds xmlns:c="{NS_W16CID}">&entry;<c:commentId c:paraId="00000002" c:durableId="00000002"/></c:commentsIds>"#
+        );
+        let bytes_cids = commentex_package_with_comments(&literal_comments, &literal_ext, Some(&cids_delivered));
+        let rep_cids = doc_check(&bytes_cids);
+        assert!(
+            !rep_cids.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+            "entity-delivered commentId under UnresolvedSubset must not manufacture COMMENTEX-LINK: {rep_cids:?}"
+        );
+        assert_eq!(rep_cids.verdict, Verdict::Incomplete, "{rep_cids:?}");
+        let full_cids = validate_bytes(&bytes_cids);
+        assert!(!full_cids.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{full_cids:?}");
+
+        let mut g_cids_sub = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+        assert!(scan::parse_comments_ids(&cids_delivered, 100, &mut g_cids_sub).is_some());
+        assert!(g_cids_sub.unresolved(), "parse_comments_ids must mark unresolved on UnresolvedSubset &entry;");
+
+        // Shape 3: comments.xml delivers paragraph 1 via &para; under an unmodelled DOCTYPE subset (<!ELEMENT>).
+        let comments_delivered = format!(
+            r#"<?xml version="1.0"?><!DOCTYPE w:comments [<!ELEMENT w:comments ANY><!ENTITY para '<w:p w14:paraId="00000001"/>'>]><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1">&para;<w:p w14:paraId="00000002"/></w:comment></w:comments>"#
+        );
+        let bytes_comments = commentex_package_with_comments(&comments_delivered, &literal_ext, Some(&literal_cids));
+        let rep_comments = doc_check(&bytes_comments);
+        assert!(
+            !rep_comments.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"),
+            "entity-delivered paragraph in comments.xml under UnresolvedSubset must not manufacture COMMENTEX-LINK: {rep_comments:?}"
+        );
+        assert_eq!(rep_comments.verdict, Verdict::Incomplete, "{rep_comments:?}");
+        let full_comments = validate_bytes(&bytes_comments);
+        assert!(!full_comments.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "{full_comments:?}");
     }
 }

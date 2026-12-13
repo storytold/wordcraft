@@ -1140,7 +1140,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     // A relationships part's entity-wrapped content is examined by the relationship walk, which reads the
     // expansion (`package::load_rels`); the markup it delivers is not unexamined here.
     let rels_content_modelled = part.to_ascii_lowercase().ends_with(".rels") && expand_content_entities(text).is_some();
-    let mut entity_refs = EntityRefNotes { unresolved_subset: false, unchecked_replacement: false, rels_content_modelled };
+    let mut entity_refs =
+        EntityRefNotes { unresolved_subset: false, unresolved_subset_content: false, unchecked_replacement: false, rels_content_modelled };
     loop {
         if events >= acc.limits.events {
             acc.note(format!("{part} has more than {} XML events; the rest of the part was not checked", acc.limits.events));
@@ -1354,14 +1355,11 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     // that would have reported something marks the run INCOMPLETE below (the malformed part itself
     // is Warning-only by calibration).
     let skipped_content = state.alt_noted;
-    let scan_complete = out.malformed.is_none()
-        && !budget_stopped
-        && !state.fact_capped
-        && !state.refs_capped
-        && !skipped_content
-        && !entity_refs.unchecked_replacement;
+    let unexamined_content = entity_refs.unchecked_replacement || entity_refs.unresolved_subset_content;
+    let scan_complete =
+        out.malformed.is_none() && !budget_stopped && !state.fact_capped && !state.refs_capped && !skipped_content && !unexamined_content;
     out.facts_complete = scan_complete;
-    out.syntax_complete = out.malformed.is_none() && !budget_stopped && !entity_refs.unchecked_replacement;
+    out.syntax_complete = out.malformed.is_none() && !budget_stopped && !unexamined_content;
     if !out.syntax_complete || role.conflicting() {
         state.facts.invalidate("XML source or role incomplete");
     } else if skipped_content {
@@ -1398,6 +1396,9 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
 /// part's entity expansion for coverage.
 struct EntityRefNotes {
     unresolved_subset: bool,
+    /// An unresolvable-subset general entity reference occurred in element content (so its
+    /// unexpanded replacement text may deliver elements such as definitions or paragraphs).
+    unresolved_subset_content: bool,
     unchecked_replacement: bool,
     rels_content_modelled: bool,
 }
@@ -1438,6 +1439,8 @@ fn handle_general_ref_event(
                 acc.set_incomplete();
                 entity_refs.unresolved_subset = true;
             }
+            entity_refs.unresolved_subset_content = true;
+            state.fld_state_unknown = true;
             mark_alt_selection_unresolved_for_entity(state);
             mark_tc_unchecked_entity(state);
             false
@@ -5945,13 +5948,70 @@ pub(crate) struct CommentEx {
     pub parent_unresolved: bool,
 }
 
+/// Tracks DOCTYPE entity declarations for an auxiliary parser so an unexamined general reference
+/// in element content marks [`ParseGuard::unresolved`] instead of silently dropping delivered
+/// definitions.
+#[derive(Default)]
+struct AuxEntities {
+    complete: Option<CompleteSet<String>>,
+    decls: BTreeMap<String, String>,
+}
+
+impl AuxEntities {
+    /// Record entity declarations from an internal DOCTYPE subset using [`parse_doctype_entities`].
+    fn on_doctype(&mut self, raw: &[u8], cap: usize) {
+        observation_contract! {
+            rules: "-";
+            collections: "access.into_complete_set*1,field.decls*1,parser.parse_doctype_entities*1";
+            scope: "source-local bounded extraction; no implicit document owner";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+            package_loss: "independent";
+        }
+
+        let (declared, decl_texts) = parse_doctype_entities(raw, cap);
+        self.complete = declared.into_complete_set();
+        self.decls = decl_texts;
+    }
+
+    /// Whether a general reference in element content is unexamined (markup/nested-reference
+    /// replacement, unmodelled DOCTYPE subset, or undeclared entity) and could deliver watched
+    /// definition elements.
+    fn ref_unexamined(&self, content: &[u8]) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "access.missing*1,field.decls*1,field.first*1";
+            scope: "source-local bounded extraction; no implicit document owner";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unexamined entity replacement text; unresolvable DOCTYPE subset";
+            fallback: "treat any content general reference that is not a character reference, predefined entity, or plain-text internal entity as unexamined so watched definition sets withhold absence";
+            package_loss: "independent";
+        }
+
+        if content.first() == Some(&b'#') {
+            return false;
+        }
+        let body = String::from_utf8_lossy(content);
+        if matches!(body.as_ref(), "lt" | "gt" | "amp" | "apos" | "quot") {
+            return false;
+        }
+        let name = body.into_owned();
+        if let Some(val) = self.decls.get(&name) {
+            return val.find(['<', '&']).is_some();
+        }
+        let Some(declared) = &self.complete else {
+            return true;
+        };
+        declared.missing(&name)
+    }
+}
+
 /// Parse a commentsExtended part. `None` when it does not parse.
 pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseGuard) -> Option<CommentEx> {
     observation_contract! {
         rules: "COMMENTEX-LINK";
         collections: "parser.parse_comments_extended*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unexamined entity replacement text; unresolvable DOCTYPE subset";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
@@ -5960,6 +6020,7 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
     let mut buf = Vec::new();
     let mut out = CommentEx::default();
     let mut alt = AltSuppress::new();
+    let mut entities = AuxEntities::default();
     loop {
         if !guard.tick() {
             break;
@@ -5986,6 +6047,10 @@ pub(crate) fn parse_comments_extended(text: &str, cap: usize, guard: &mut ParseG
             Ok(Event::End(e)) => {
                 alt.close(e.name().local_name().as_ref());
                 guard.leave();
+            }
+            Ok(Event::DocType(e)) => entities.on_doctype(e.as_ref(), cap),
+            Ok(Event::GeneralRef(e)) if alt.depth == 0 && entities.ref_unexamined(e.as_ref()) => {
+                guard.unresolved = true;
             }
             _ => {}
         }
@@ -6032,7 +6097,7 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
         rules: "COMMENTEX-LINK";
         collections: "parser.parse_comments_ids*1,type.Vec*3";
         scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unexamined entity replacement text; unresolvable DOCTYPE subset";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
@@ -6042,6 +6107,7 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
     let mut out = Vec::new();
     let mut capped = false;
     let mut alt = AltSuppress::new();
+    let mut entities = AuxEntities::default();
     loop {
         if !guard.tick() {
             break;
@@ -6068,6 +6134,10 @@ pub(crate) fn parse_comments_ids(text: &str, cap: usize, guard: &mut ParseGuard)
             Ok(Event::End(e)) => {
                 alt.close(e.name().local_name().as_ref());
                 guard.leave();
+            }
+            Ok(Event::DocType(e)) => entities.on_doctype(e.as_ref(), cap),
+            Ok(Event::GeneralRef(e)) if alt.depth == 0 && entities.ref_unexamined(e.as_ref()) => {
+                guard.unresolved = true;
             }
             _ => {}
         }
