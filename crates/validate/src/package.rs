@@ -94,10 +94,14 @@ pub(crate) struct Entry {
 /// Duplicate declarations are recorded too, for `CT-DUP-DEFAULT`/`CT-DUP-OVERRIDE`.
 #[derive(Default)]
 pub(crate) struct ContentTypes {
-    overrides: HashMap<String, String>,
+    overrides: HashMap<String, Option<String>>,
     /// Later declarations were not examined; absence and Default fallbacks are unestablished.
     pub incomplete: bool,
     defaults: HashMap<String, String>,
+    /// Unanimous `Default` content types agreed across every complete case-colliding manifest.
+    /// Consulted only when `incomplete` is set from a manifest collision and no `overrides` entry
+    /// (including a `None` blocker for a disagreeing override) supersedes the part.
+    unanimous_defaults: HashMap<String, String>,
     /// Extensions with more than one Default entry (lowercased).
     pub dup_defaults: BTreeSet<String>,
     /// Part names with more than one Override entry (lowercased, leading `/` stripped).
@@ -109,7 +113,7 @@ impl ContentTypes {
     pub fn of(&self, part: &str) -> Option<&str> {
         observation_contract! {
             rules: "-";
-            collections: "field.defaults*1,field.incomplete*1,field.overrides*1";
+            collections: "field.defaults*1,field.incomplete*1,field.overrides*1,field.unanimous_defaults*1";
             scope: "source-local bounded extraction; no implicit document owner";
             loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
             fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -118,14 +122,15 @@ impl ContentTypes {
 
         let part = part.trim_start_matches('/').to_ascii_lowercase();
         if let Some(t) = self.overrides.get(&part) {
-            return Some(t);
-        }
-        // An unexamined Override can supersede any recorded Default.
-        if self.incomplete {
-            return None;
+            return t.as_deref();
         }
         let ext = part.rsplit_once('.').map(|(_, e)| e)?;
-        self.defaults.get(ext).map(String::as_str)
+        // An unexamined Override can supersede any recorded Default; only unanimous Defaults from
+        // completely parsed competing manifests remain valid while `incomplete` is set.
+        if !self.incomplete {
+            return self.defaults.get(ext).map(String::as_str);
+        }
+        self.unanimous_defaults.get(ext).map(String::as_str)
     }
 }
 
@@ -454,7 +459,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     if !ct_collided
         && let Some(e) = ct_at.and_then(|i| entries.get(i))
         && let Some(text) = &e.decoded
-        && parse_content_types(text, &mut content_types, limits.entries, &mut ct_guard)
+        && parse_content_types(text, &mut content_types, limits.entries, &mut ct_guard).0
     {
         content_types.incomplete = true;
         acc.note(format!("[Content_Types].xml declares more than {} entries; later ones were not recorded", limits.entries));
@@ -2554,9 +2559,9 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
 }
 
 /// Parse all competing `[Content_Types].xml` records in deterministic diagnostic order under the
-/// shared parse guard and declaration budget, retaining into `content_types.overrides` only
-/// effective content types that every competing manifest unanimously agrees on. When any twin is
-/// unavailable or incomplete, or entry discovery is incomplete, no agreement is established.
+/// shared parse guard and declaration budget, retaining unanimous `Default` and `Override`
+/// declarations without copying `Default` values per package entry. When any twin is unavailable
+/// or incomplete, or entry discovery is incomplete, no agreement is established.
 /// `content_types.incomplete` always remains `true` so manifest-dependent absence stays unestablished.
 fn load_collided_content_types(
     entries: &[Entry],
@@ -2569,7 +2574,7 @@ fn load_collided_content_types(
 ) {
     observation_contract! {
         rules: "-";
-        collections: "field.defaults*1,field.incomplete*1,field.overrides*4,parser.parse_content_types*1,type.Vec*2";
+        collections: "field.incomplete*1,parser.parse_content_types*1,type.Vec*2";
         scope: "unanimous content-type evidence across bounded competing manifests";
         loss: "unavailable, malformed, or budgeted manifest twin; truncated or incomplete entry discovery";
         fallback: "retain only unanimous effective types; leave content_types.incomplete true so manifest-dependent absence stays unestablished";
@@ -2595,7 +2600,7 @@ fn load_collided_content_types(
             return;
         };
         let mut twin = ContentTypes::default();
-        let capped = parse_content_types(text, &mut twin, remaining_cap, guard);
+        let (capped, consumed) = parse_content_types(text, &mut twin, remaining_cap, guard);
         if guard.exhausted() {
             acc.note(format!("[Content_Types].xml exceeded the XML {} budget; later declarations were not recorded", guard.budget()));
             acc.set_incomplete();
@@ -2604,31 +2609,124 @@ fn load_collided_content_types(
         if capped || twin.incomplete {
             return;
         }
-        remaining_cap = remaining_cap.saturating_sub(twin.overrides.len().saturating_add(twin.defaults.len()));
+        remaining_cap = remaining_cap.saturating_sub(consumed);
         parsed.push(twin);
     }
     if parsed.len() < 2 {
         return;
     }
-    let Some((first, rest)) = parsed.split_first() else {
-        return;
-    };
-    for (part, ct) in &first.overrides {
-        if rest.iter().all(|m| m.of(part) == Some(ct.as_str())) {
-            content_types.overrides.insert(part.clone(), ct.clone());
+    merge_collided_content_types(&parsed, content_types);
+}
+
+enum CollidedOverride<'a> {
+    Same(&'a str, Vec<usize>),
+    Disagreed,
+}
+
+/// Merge unanimous effective content types across completely parsed competing manifests in time
+/// linear in the bounded total number of declarations, storing each unanimous `Default` once and
+/// blocking disagreeing `Override` parts from falling back to `unanimous_defaults`.
+fn merge_collided_content_types(parsed: &[ContentTypes], content_types: &mut ContentTypes) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.defaults*1,field.overrides*4,field.unanimous_defaults*2,type.HashMap*4";
+        scope: "unanimous content-type aggregation across completely parsed competing manifests";
+        loss: "disagreeing overrides or defaults across competing manifests";
+        fallback: "store unanimous defaults once, store unanimous overrides not already covered by defaults, and block disagreeing overrides from default fallback";
+        package_loss: "independent";
+    }
+
+    let manifest_count = parsed.len();
+    let mut default_counts: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut override_groups: HashMap<&str, CollidedOverride<'_>> = HashMap::new();
+    for (mi, manifest) in parsed.iter().enumerate() {
+        for (ext, ct) in &manifest.defaults {
+            *default_counts.entry((ext.as_str(), ct.as_str())).or_default() += 1;
+        }
+        for (part, ct) in &manifest.overrides {
+            let Some(ct) = ct.as_deref() else { continue };
+            match override_groups.entry(part.as_str()) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(CollidedOverride::Same(ct, vec![mi]));
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => match o.get_mut() {
+                    CollidedOverride::Same(prev, manifests) if *prev == ct => manifests.push(mi),
+                    state => *state = CollidedOverride::Disagreed,
+                },
+            }
         }
     }
-    for e in entries.iter().filter(|e| !e.is_dir && !e.name.eq_ignore_ascii_case("[Content_Types].xml")) {
-        if let Some(ct) = first.of(&e.name)
-            && rest.iter().all(|m| m.of(&e.name) == Some(ct))
-        {
-            content_types.overrides.insert(e.name.to_ascii_lowercase(), ct.to_string());
+    for (&(ext, ct), &count) in &default_counts {
+        if count == manifest_count {
+            content_types.unanimous_defaults.insert(ext.to_string(), ct.to_string());
+        }
+    }
+    for (part, group) in override_groups {
+        let ext = part.rsplit_once('.').map(|(_, e)| e);
+        let default_ct = ext.and_then(|e| content_types.unanimous_defaults.get(e).map(String::as_str));
+        match group {
+            CollidedOverride::Disagreed => {
+                if default_ct.is_some() {
+                    content_types.overrides.insert(part.to_string(), None);
+                }
+            }
+            CollidedOverride::Same(ct, manifests) => {
+                let unanimous = is_unanimous_override(parsed, &default_counts, ext, ct, &manifests);
+                if unanimous {
+                    if default_ct != Some(ct) {
+                        content_types.overrides.insert(part.to_string(), Some(ct.to_string()));
+                    }
+                } else if default_ct.is_some() {
+                    content_types.overrides.insert(part.to_string(), None);
+                }
+            }
         }
     }
 }
 
-/// Parse `[Content_Types].xml`. Returns `true` when the declaration budget stopped it early.
-fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mut ParseGuard) -> bool {
+/// Check via inclusion-exclusion whether every manifest resolves `part` (with extension `ext`) to
+/// `ct` when `manifests` is the exact set of manifests declaring an `Override` for `part` with `ct`.
+fn is_unanimous_override(
+    parsed: &[ContentTypes],
+    default_counts: &HashMap<(&str, &str), usize>,
+    ext: Option<&str>,
+    ct: &str,
+    manifests: &[usize],
+) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.defaults*1,type.HashMap*1";
+        scope: "inclusion-exclusion unanimity check across parsed competing manifests";
+        loss: "none beyond caller's complete manifest set";
+        fallback: "return false unless every manifest resolves the part to the exact same type";
+        package_loss: "independent";
+    }
+
+    let manifest_count = parsed.len();
+    if manifests.len() == manifest_count {
+        return true;
+    }
+    let def_total = ext.and_then(|e| default_counts.get(&(e, ct)).copied()).unwrap_or(0);
+    if manifests.len().saturating_add(def_total) < manifest_count {
+        return false;
+    }
+    let mut both = 0usize;
+    if let Some(e) = ext {
+        for &mi in manifests {
+            if let Some(v) = parsed[mi].defaults.get(e)
+                && v == ct
+            {
+                both += 1;
+            }
+        }
+    }
+    manifests.len() + def_total - both == manifest_count
+}
+
+/// Parse `[Content_Types].xml`. Returns `(capped, consumed)` where `capped` is `true` when the
+/// declaration budget stopped parsing early and `consumed` is the number of `Default`/`Override`
+/// declarations consumed against `cap`.
+fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mut ParseGuard) -> (bool, usize) {
     observation_contract! {
         rules: "-";
         collections: "field.incomplete*1,parser.parse_content_types*1,parser.parse_opc_children*1";
@@ -2653,7 +2751,7 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
         !capped
     });
     ct.incomplete |= capped || !complete;
-    capped
+    (capped, count)
 }
 
 /// Visit only namespace-qualified direct children of the expected OPC root container.
@@ -2924,9 +3022,12 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     let Some(key) = key else { return };
     let Some(value) = attr_plain(e, b"ContentType") else { return };
     let key = key.trim_start_matches('/').to_ascii_lowercase();
-    let (map, dups) = if l == b"Override" { (&mut ct.overrides, &mut ct.dup_overrides) } else { (&mut ct.defaults, &mut ct.dup_defaults) };
-    if map.insert(key.clone(), value).is_some() {
-        dups.insert(key);
+    if l == b"Override" {
+        if ct.overrides.insert(key.clone(), Some(value)).is_some() {
+            ct.dup_overrides.insert(key);
+        }
+    } else if ct.defaults.insert(key.clone(), value).is_some() {
+        ct.dup_defaults.insert(key);
     }
 }
 

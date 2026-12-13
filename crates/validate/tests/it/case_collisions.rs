@@ -2260,3 +2260,79 @@ fn fix6_finding3_ownership_unanimity_ignores_unrelated_loss_and_complete_agreeme
         );
     }
 }
+
+/// Astra delta-5 finding 4:
+/// (i) Collided-manifest shared declaration budget must charge every declaration consumed
+/// (including repeated keys), so two manifests with 10,001 repeated declarations each exceed
+/// the default 20,000 allowance and do not establish XML classification.
+/// (ii) Unanimous Default + Override/Default blocking must preserve agreement for untouched parts
+/// while blocking parts where any competing manifest overrides with a different type.
+#[test]
+fn fix6_finding4_collided_manifest_declaration_budget_and_default_blocking() {
+    // (i) Two manifests with 10,001 repeated declarations each (20,002 > default 20,000 limit).
+    {
+        let mut s = String::from(r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#);
+        for _ in 0..10_001 {
+            s.push_str(r#"<Override PartName="/word/custom.dat" ContentType="application/xml"/>"#);
+        }
+        s.push_str("</Types>");
+        let manifest = s.into_bytes();
+
+        let mut base = Doc::minimal();
+        base.remove("[Content_Types].xml");
+        base.set("word/custom.dat", "<broken>");
+        let reports = validate_cd_permutations(&base, &[("[Content_Types].xml", manifest.clone()), ("[content_types].xml", manifest)]);
+        assert_all_permutations_invariant(&reports, "Astra delta-5 finding 4(i) repeated declarations budget");
+        assert!(
+            !reports[0].findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/custom.dat")),
+            "20,002 repeated declarations across two collided manifests must exceed default 20,000 budget and withhold XML classification: {:?}",
+            reports[0].findings
+        );
+    }
+
+    // (ii) Unanimous Default(.dat -> application/xml) with one twin overriding `word/blocked.dat`
+    // to `application/octet-stream`: `word/other.dat` retains unanimous XML classification while
+    // `word/blocked.dat` is blocked from falling back to the unanimous Default.
+    {
+        let m1 = content_types_xml(&[("dat", "application/xml")], &[]);
+        let m2 = content_types_xml(&[("dat", "application/xml")], &[("/word/blocked.dat", "application/octet-stream")]);
+        let mut base = Doc::minimal();
+        base.remove("[Content_Types].xml");
+        base.set("word/other.dat", "<broken>");
+        base.set("word/blocked.dat", "<broken>");
+        let reports = validate_cd_permutations(&base, &[("[Content_Types].xml", m1), ("[content_types].xml", m2)]);
+        assert_all_permutations_invariant(&reports, "Astra delta-5 finding 4(ii) unanimous default blocking");
+        assert!(
+            reports[0].findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/other.dat")),
+            "unanimous Default must still classify word/other.dat as XML: {:?}",
+            reports[0].findings
+        );
+        assert!(
+            !reports[0].findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/blocked.dat")),
+            "disagreeing Override must block unanimous Default fallback for word/blocked.dat: {:?}",
+            reports[0].findings
+        );
+    }
+
+    // (iii) Symmetric Override + Default agreement regardless of which twin holds the Override.
+    {
+        let m_def = content_types_xml(&[("dat", "application/xml")], &[]);
+        let m_ovr = content_types_xml(&[], &[("/word/custom.dat", "application/xml")]);
+        let mut base = Doc::minimal();
+        base.remove("[Content_Types].xml");
+        base.set("word/custom.dat", "<broken>");
+        base.set("word/other.dat", "<broken>");
+        let reports = validate_cd_permutations(&base, &[("[Content_Types].xml", m_def), ("[content_types].xml", m_ovr)]);
+        assert_all_permutations_invariant(&reports, "Astra delta-5 finding 4(iii) Override+Default agreement");
+        assert!(
+            reports[0].findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/custom.dat")),
+            "Override+Default agreement must classify word/custom.dat as XML: {:?}",
+            reports[0].findings
+        );
+        assert!(
+            !reports[0].findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/other.dat")),
+            "one-sided Default must not classify word/other.dat as XML: {:?}",
+            reports[0].findings
+        );
+    }
+}
