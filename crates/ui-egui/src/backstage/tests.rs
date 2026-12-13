@@ -1185,3 +1185,39 @@ fn print_has_no_control_outside_the_smallest_window() {
         assert!(zoom.is_some(), "rtl={rtl}: the preview's zoom field is on the page: {rects:?}");
     }
 }
+
+/// #5396: Options > Language > Your languages in the smallest window can be scrolled sideways until each of its
+/// columns shows whole, in either direction: Set as default has its width, as in a wide window (it is not squeezed to
+/// nothing), and lies inside the window.
+#[test]
+fn your_languages_can_be_scrolled_sideways_to_every_column_in_the_smallest_window() {
+    use egui::accesskit::Role;
+    for (rtl, step) in [(false, -60.0), (true, 60.0)] {
+        let mut h = narrow_page(multilingual_doc(&["en-US", "fr-FR", "pl-PL"]), "options", "language", rtl);
+        for _ in 0..12 {
+            if h.query_all_by_label("Set as default").next().is_some_and(|n| n.rect().height() > 0.0) {
+                break;
+            }
+            wheel_page(&mut h, 0.0, -120.0);
+        }
+        let over_table = h.get_by_role_and_label(Role::ColumnHeader, "Language").rect().center();
+        let mut best = std::collections::HashMap::new();
+        for _ in 0..30 {
+            for (name, role) in
+                [("Set as default", Role::Button), ("Language", Role::ColumnHeader), ("Status", Role::ColumnHeader), ("Actions", Role::ColumnHeader)]
+            {
+                if let Some(node) = h.query_all_by_role_and_label(role, name).next() {
+                    let rect = node.rect();
+                    if rect.left() >= 7.5 && rect.right() <= 752.5 && rect.width() > best.get(name).copied().unwrap_or(0.0) {
+                        best.insert(name, rect.width());
+                    }
+                }
+            }
+            wheel_at(&mut h, over_table, step, 0.0);
+        }
+        for (name, least) in [("Set as default", 100.0), ("Language", 40.0), ("Status", 40.0), ("Actions", 40.0)] {
+            let width = best.get(name).copied().unwrap_or(0.0);
+            assert!(width >= least, "rtl={rtl}: {name} shows whole at some scroll position, widest {width}");
+        }
+    }
+}
