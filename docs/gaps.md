@@ -25,6 +25,8 @@
 
 Select Similar selects only the first matching run and returns every matching range, preventing formatting or deletion of intervening text (#4834). Full noncontiguous selection remains separate; readiness estimates are unchanged. The CLI/MCP result keeps `runs` and adds ordered `ranges` with `anchor` and `focus` positions. Ranges refer to the original document. Apply destructive edits in reverse document order so edits do not move the remaining ranges. Matching still compares direct character properties in the current story; it does not resolve inherited style equivalence. Original regressions and command/save/reopen checks cover this bounded behavior. Native Word and desktop interaction are untested.
 
+> **File sidebar update:** 2026-12-11 · The Back button fills the sidebar row and shows both a label and a chevron (#7075).
+
 Recovery discovery no longer interrupts an explicitly created or opened document. Older copies remain in File › Recover, whose buttons use the interface palette. See [local recovery](recovery.md).
 
 Group connectors (gap 10): re-routing preserves displayed rotated and flipped free endpoints after unit, uniform or nonuniform group scaling, including ends whose target shape or site cannot be resolved. Glued endpoints still use their existing connection-site path. Degenerate display scales that cannot be inverted, or fallback spans exceeding the renderer's 4000 pt child-size cap, leave connectors needing fallback endpoints unchanged; fully resolved connectors still reroute. Invalid child extents retain the renderer's unit-scale fallback. Model and engine regressions cover this geometry and guard against nonfinite coordinate writes and repeated shrinkage at the display cap; routing around shapes remains missing, with no new native Word comparison.
@@ -460,6 +462,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-10-19 | trivial | Content controls: text typed over a placeholder takes the control's own run properties (`w:sdtPr/w:rPr`, ECMA-376 §17.5.2.27), as in Word, and the placeholder style is recognised by its built-in name "Placeholder Text" whatever its localized id (German Word: `Platzhaltertext`), so entries in forms from localized Word no longer stay grey |
 | 2026-10-19 | trivial | #2964: a centred or end-aligned list label after a leading page break uses its text line's alignment. Synthetic LTR/RTL numbered/bulleted controls and the issue's DOCX export; broader pagination gaps and readiness estimates unchanged |
 | 2026-10-19 | trivial | Personal templates in File › New and Save as Word Template (#2852); no gap entry tracked it |
+| 2026-12-11 | trivial | The Back button fills the sidebar row and shows both a label and a chevron (#7075). |
 | 2026-10-18 | trivial | Explicit New/Open is not interrupted by startup recovery discovery; older copies stay available and Recover follows the interface theme. |
 | 2026-10-18 | trivial | Gap 8 narrowed: German text hyphenates by the TeX German patterns (reformed spelling); German spelling and grammar remain |
 | 2026-10-18 | trivial | Font list starts at its first row after clearing a no-match query; recent heading remains visible (#2068) |
