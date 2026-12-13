@@ -2555,3 +2555,47 @@ fn fix7_finding3_bounded_content_type_diagnostic_rendering() {
         );
     }
 }
+
+/// Astra delta-7 finding (CR 4903320486 follow-through): the `REF-HEADER` site in
+/// `check_header_footer_refs` must bound rendered content types exactly like the other six
+/// diagnostic sites. Two agreeing colliding manifests with a ~32 KiB unanimous `Default` for
+/// `.dat`, plus 800 header (resp. footer) relationships and 800 matching
+/// `w:headerReference` (resp. `w:footerReference`) elements targeting missing `.dat` parts,
+/// must still emit all 800 `REF-HEADER` findings without amplifying retained message bytes.
+#[test]
+fn fix8_ref_header_bounded_content_type_rendering() {
+    for kind in ["header", "footer"] {
+        let huge_ct = format!("application/{}", "x".repeat(32_768));
+        let manifest = content_types_xml(&[("dat", &huge_ct)], &[]);
+        let mut rels_body = String::new();
+        let mut refs_body = String::new();
+        for i in 0..800 {
+            use std::fmt::Write;
+            let _ = write!(rels_body, "{}", rel(&format!("r{i}"), kind, &format!("lost{i}.dat")));
+            let _ = write!(refs_body, r#"<w:{kind}Reference w:type="default" r:id="r{i}"/>"#);
+        }
+        let mut base = Doc::minimal();
+        base.remove("[Content_Types].xml");
+        base.set_doc_rels(&rels_body);
+        base.set_document(&format!("<w:p/><w:sectPr>{refs_body}</w:sectPr>"));
+        let reports = validate_cd_permutations(&base, &[("[Content_Types].xml", manifest.clone()), ("[content_types].xml", manifest)]);
+        assert_all_permutations_invariant(&reports, "fix8 REF-HEADER bounded rendering");
+        let findings: Vec<_> = reports[0].findings.iter().filter(|f| f.rule == "REF-HEADER").collect();
+        assert_eq!(
+            findings.len(),
+            800,
+            "{kind}: all 800 REF-HEADER findings must still be emitted: {:?}",
+            reports[0].findings.iter().filter(|f| f.rule == "REF-HEADER").count()
+        );
+        let total_msg_bytes: usize = findings.iter().map(|f| f.message.len()).sum();
+        assert!(
+            total_msg_bytes <= 320_000,
+            "{kind}: total REF-HEADER message bytes must be bounded (got {total_msg_bytes} bytes; unbounded is ~26 MB)"
+        );
+        assert!(
+            findings.iter().all(|f| f.message.contains('…') && f.message.len() < 640),
+            "{kind}: each huge content-type message must be truncated with an elision marker: {:?}",
+            findings.first()
+        );
+    }
+}

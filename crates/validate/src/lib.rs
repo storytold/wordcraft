@@ -3001,7 +3001,10 @@ fn check_header_footer_refs(pkg: &Package, facts: &scan::StoryFacts, acc: &mut A
                             acc.add(
                                 &REF_HEADER,
                                 Some(part.clone()),
-                                format!("w:{element} r:id {id} in {part} targets {target}, whose content type is {}", ct.unwrap_or("(none)")),
+                                format!(
+                                    "w:{element} r:id {id} in {part} targets {target}, whose content type is {}",
+                                    BoundedContentType(ct.unwrap_or("(none)"))
+                                ),
                             );
                         }
                     }
