@@ -198,8 +198,12 @@ thread_local! {
 /// The clipboard's copy path: the text with its HTML beside it, where eframe's own copy writes text only (#4536). A
 /// browser without clipboard items gets the text from eframe. One that refuses the item gets the text written on its
 /// own; if that is refused too, the status bar says so, and the user tries again (a new gesture is allowed to write).
+/// Synthetic control-channel passes stay off the user's system clipboard (#10737).
 fn copy_out(ctx: &egui::Context, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
     let copy = crate::copy_formats::browser_copy(flavors)?;
+    if wordcraft_ui_egui::system_clipboard::is_fenced(ctx) {
+        return Ok(copy.index);
+    }
     if !WRITES.with_borrow_mut(|w| w.start(&copy)) {
         return Ok(copy.index);
     }
