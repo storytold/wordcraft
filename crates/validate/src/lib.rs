@@ -754,9 +754,11 @@ fn is_main_typed(pkg: &Package, name: &str) -> bool {
 /// path. Two parity limits are known and accepted (issue #10768):
 ///
 /// - The Strict/mixed profile gates and the unsupported-owner-root early returns in
-///   `check_document` end the run Incomplete with their own explanatory note before any
+///   `check_document` mark the run incomplete with their own explanatory note before any
 ///   content-types checks run, so excluded altChunk parts get no per-part note on those
-///   paths — a known parity limit; nothing is silently passed because the run is Incomplete.
+///   paths — a known parity limit; nothing is silently passed because the run is marked
+///   incomplete, and a Corrupt/Error (Fail) finding still takes precedence over that
+///   incomplete flag in the final verdict.
 /// - An aFChunk-targeted ZIP with no XML role (e.g. typed `application/octet-stream`, no
 ///   `.rels` suffix, not main-typed) is excluded by the loader but takes no note, because
 ///   the note covers parts withheld from XML examination and such a part would never
@@ -771,7 +773,14 @@ fn note_altchunk_embedded<'a>(pkg: &'a Package, acc: &mut Acc) -> Vec<&'a str> {
         package_loss: "independent";
     }
 
-    let alt_chunks = relationship_targets(pkg, "aFChunk");
+    // `relationship_targets` only lowercases its targets; the loader's classifier also trims
+    // leading slashes (`t.trim_start_matches('/').to_ascii_lowercase()` on the resolved target
+    // in `classified_xml_parts`), so a target spelled `/%2Fword/blob.rels` segment-decodes to
+    // `/word/blob.rels` there and is compared against the part name `word/blob.rels`. Trim the
+    // collected targets the same way here so the membership test below agrees with the parts
+    // the loader actually excluded.
+    let mut alt_chunks = relationship_targets(pkg, "aFChunk");
+    alt_chunks = alt_chunks.into_iter().map(|t| t.trim_start_matches('/').to_string()).collect();
     let mut main_typed: Vec<&str> = Vec::new();
     for e in pkg.entries.iter().filter(|e| !e.is_dir && !e.name.eq_ignore_ascii_case("[Content_Types].xml")) {
         let name = e.name.as_str();
