@@ -2901,7 +2901,7 @@ fn check_style_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             per_owner.push(None);
             continue;
         }
-        let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&["style"]);
+        let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&[(NS_W, "style")]);
         let parsed = entry.decoded.as_deref().map(|text| scan::parse_style_ids(text, cap, &mut guard));
         if !guard.exhausted() && guard.unresolved() {
             acc.note(format!("{} has a style definition whose namespace is not resolved; style-reference absence was not checked", entry.name));
@@ -3296,7 +3296,8 @@ fn process_numbering_part(pkg: &Package, xml: &XmlScan, name: &str, cap: usize, 
         acc.note(format!("{name} could not be read; list numbering references were not checked"));
         return None;
     };
-    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&["num", "abstractNum", "abstractNumId"]);
+    let mut guard =
+        scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&[(NS_W, "num"), (NS_W, "abstractNum"), (NS_W, "abstractNumId")]);
     let defs = scan::parse_numbering(text, cap, &mut guard);
     if !guard.exhausted() && guard.unresolved() {
         acc.note(format!("{name} has a numbering definition whose namespace is not resolved; list numbering absence was not checked"));
@@ -3619,7 +3620,7 @@ fn read_comments_ext(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         acc.note(format!("{name} could not be read; comment-threading links were not checked"));
         return None;
     };
-    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&["commentEx"]);
+    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&[(NS_W15, "commentEx")]);
     let ext = scan::parse_comments_extended(text, cap, &mut guard);
     if guard.exhausted() {
         acc.note(format!("{name} exceeded the XML {} budget; comment-threading links were not checked", guard.budget()));
@@ -3665,7 +3666,7 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
         return None;
     }
     let text = entry.decoded.as_deref()?;
-    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&["commentId"]);
+    let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&[(NS_W16CID, "commentId")]);
     let parsed = scan::parse_comments_ids(text, cap, &mut guard);
     if guard.exhausted() {
         acc.note(format!("{name} exceeded the XML {} budget; comment-threading links were not checked", guard.budget()));
@@ -3787,7 +3788,7 @@ fn check_custom_xml(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             per_owner.push(None);
             continue;
         };
-        let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&["attachedSchema"]);
+        let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth).watching(&[(NS_W, "attachedSchema")]);
         let parsed = scan::parse_attached_schemas(text, cap, &mut guard);
         if parsed.is_some() && !guard.exhausted() && guard.unresolved() {
             acc.note(format!(
@@ -11408,5 +11409,152 @@ mod entity_spelling_8183_tests {
         assert!(!with_known.findings.iter().any(|f| f.rule == "STRUCT-TC-NO-P"), "{with_known:?}");
         assert_eq!(with_known.verdict, Verdict::Incomplete, "{with_known:?}");
         assert!(!with_known.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{with_known:?}");
+    }
+
+    // ---- Round 2 regression tests (Astra delta findings 1–5) ----
+
+    #[test]
+    fn r2_finding1_foreign_w15_w16cid_elements_do_not_poison_styles_numbering_or_schemas() {
+        let wml = "application/vnd.openxmlformats-officedocument.wordprocessingml.";
+        for foreign_ns in [NS_W15, NS_W16CID] {
+            // 1. styles.xml: <q:style data="&x;"/> bound literally to W15/W16CID must NOT suppress REF-STYLE.
+            let styles_pkg = |attr_val: &str| {
+                let styles = format!(
+                    r#"<?xml version="1.0"?><!DOCTYPE w:styles [<!ENTITY x "A">]><w:styles xmlns:w="{NS_W}" xmlns:q="{foreign_ns}"><q:style data="{attr_val}"/></w:styles>"#
+                );
+                zip_parts(&[
+                    (
+                        "[Content_Types].xml",
+                        format!(
+                            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/styles.xml" ContentType="{wml}styles+xml"/></Types>"#,
+                            package::MAIN_CONTENT_TYPE,
+                        ),
+                    ),
+                    (
+                        "_rels/.rels",
+                        format!(
+                            r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                        ),
+                    ),
+                    (
+                        "word/document.xml",
+                        format!(
+                            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:pPr><w:pStyle w:val="Missing"/></w:pPr></w:p></w:body></w:document>"#
+                        ),
+                    ),
+                    (
+                        "word/_rels/document.xml.rels",
+                        format!(
+                            r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rS" Type="{NS_R}/styles" Target="styles.xml"/></Relationships>"#
+                        ),
+                    ),
+                    ("word/styles.xml", styles),
+                ])
+            };
+            let styles_lit = doc_check(&styles_pkg("A"));
+            let styles_ent = doc_check(&styles_pkg("&x;"));
+            assert!(styles_lit.findings.iter().any(|f| f.rule == "REF-STYLE"), "{foreign_ns}: {styles_lit:?}");
+            assert!(
+                styles_ent.findings.iter().any(|f| f.rule == "REF-STYLE"),
+                "foreign q:style ({foreign_ns}) with entity attr must not drop REF-STYLE: {styles_ent:?}"
+            );
+            assert_ne!(styles_ent.verdict, Verdict::Incomplete, "{foreign_ns}: {styles_ent:?}");
+
+            // 2. numbering.xml: <q:num data="&x;"/> bound literally to W15/W16CID must NOT suppress NUM-DANGLING.
+            let num_pkg = |attr_val: &str| {
+                let numbering = format!(
+                    r#"<?xml version="1.0"?><!DOCTYPE w:numbering [<!ENTITY x "A">]><w:numbering xmlns:w="{NS_W}" xmlns:q="{foreign_ns}"><q:num data="{attr_val}"/><w:num w:numId="2"><w:abstractNumId w:val="99"/></w:num></w:numbering>"#
+                );
+                zip_parts(&[
+                    (
+                        "[Content_Types].xml",
+                        format!(
+                            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/numbering.xml" ContentType="{wml}numbering+xml"/></Types>"#,
+                            package::MAIN_CONTENT_TYPE,
+                        ),
+                    ),
+                    (
+                        "_rels/.rels",
+                        format!(
+                            r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                        ),
+                    ),
+                    (
+                        "word/document.xml",
+                        format!(
+                            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:p></w:body></w:document>"#
+                        ),
+                    ),
+                    (
+                        "word/_rels/document.xml.rels",
+                        format!(
+                            r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rN" Type="{NS_R}/numbering" Target="numbering.xml"/></Relationships>"#
+                        ),
+                    ),
+                    ("word/numbering.xml", numbering),
+                ])
+            };
+            let num_lit = doc_check(&num_pkg("A"));
+            let num_ent = doc_check(&num_pkg("&x;"));
+            let lit_num_count = num_lit.findings.iter().filter(|f| f.rule == "NUM-DANGLING").count();
+            let ent_num_count = num_ent.findings.iter().filter(|f| f.rule == "NUM-DANGLING").count();
+            assert_eq!(lit_num_count, 2, "{foreign_ns}: {num_lit:?}");
+            assert_eq!(ent_num_count, 2, "foreign q:num ({foreign_ns}) with entity attr must not drop NUM-DANGLING: {num_ent:?}");
+            assert_ne!(num_ent.verdict, Verdict::Incomplete, "{foreign_ns}: {num_ent:?}");
+
+            // 3. settings.xml: <q:attachedSchema data="&x;"/> bound literally to W15/W16CID must NOT suppress
+            // the unattached customXml schema coverage note.
+            let schema_pkg = |attr_val: &str| {
+                let settings = format!(
+                    r#"<?xml version="1.0"?><!DOCTYPE w:settings [<!ENTITY x "A">]><w:settings xmlns:w="{NS_W}" xmlns:q="{foreign_ns}"><q:attachedSchema data="{attr_val}"/></w:settings>"#
+                );
+                let item_props = format!(
+                    r#"<?xml version="1.0"?><ds:datastoreItem xmlns:ds="{NS_DS}" ds:itemID="{{00000000-0000-0000-0000-000000000001}}"><ds:schemaRefs><ds:schemaRef ds:uri="urn:example:unattached"/></ds:schemaRefs></ds:datastoreItem>"#
+                );
+                zip_parts(&[
+                    (
+                        "[Content_Types].xml",
+                        format!(
+                            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/settings.xml" ContentType="{wml}settings+xml"/><Override PartName="/customXml/itemProps1.xml" ContentType="{}"/></Types>"#,
+                            package::MAIN_CONTENT_TYPE,
+                            package::CUSTOM_XML_PROPS_CONTENT_TYPE,
+                        ),
+                    ),
+                    (
+                        "_rels/.rels",
+                        format!(
+                            r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rId1" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                        ),
+                    ),
+                    ("word/document.xml", format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#)),
+                    (
+                        "word/_rels/document.xml.rels",
+                        format!(
+                            r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rSet" Type="{NS_R}/settings" Target="settings.xml"/><Relationship Id="rCx" Type="{NS_R}/customXml" Target="../customXml/item1.xml"/></Relationships>"#
+                        ),
+                    ),
+                    ("word/settings.xml", settings),
+                    ("customXml/item1.xml", r#"<?xml version="1.0"?><root/>"#.to_string()),
+                    (
+                        "customXml/_rels/item1.xml.rels",
+                        format!(
+                            r#"<?xml version="1.0"?><Relationships xmlns="{NS_REL}"><Relationship Id="rP" Type="{NS_R}/customXmlProps" Target="itemProps1.xml"/></Relationships>"#
+                        ),
+                    ),
+                    ("customXml/itemProps1.xml", item_props),
+                ])
+            };
+            let schema_lit = doc_check(&schema_pkg("A"));
+            let schema_ent = doc_check(&schema_pkg("&x;"));
+            assert!(
+                schema_lit.coverage_notes.iter().any(|n| n.contains("urn:example:unattached") && n.contains("not attached in settings.xml")),
+                "{foreign_ns}: {schema_lit:?}"
+            );
+            assert!(
+                schema_ent.coverage_notes.iter().any(|n| n.contains("urn:example:unattached") && n.contains("not attached in settings.xml")),
+                "foreign q:attachedSchema ({foreign_ns}) with entity attr must not drop unattached schema note: {schema_ent:?}"
+            );
+            assert_ne!(schema_ent.verdict, Verdict::Incomplete, "{foreign_ns}: {schema_ent:?}");
+        }
     }
 }

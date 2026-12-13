@@ -504,10 +504,11 @@ pub(crate) struct ParseGuard {
     depth: usize,
     exhausted: bool,
     reason: Option<Exhaustion>,
-    /// The local names of the definitions this parse collects (empty: none are watched).
-    watch: &'static [&'static str],
-    /// An element of unknown namespace with a watched local name was met: it may be a definition the parse
-    /// could not collect, so the collected set cannot establish an absence.
+    /// The `(namespace_uri, local_name)` pairs of the definitions this parse collects (empty: none are watched).
+    watch: &'static [(&'static str, &'static str)],
+    /// An element of unknown namespace with a watched local name, or a watched element with an unreadable
+    /// attribute, was met: it may be a definition the parse could not collect, so the collected set cannot
+    /// establish an absence.
     unresolved: bool,
 }
 
@@ -517,9 +518,11 @@ impl ParseGuard {
         ParseGuard { max_events, max_depth, events: 0, depth: 0, exhausted: false, reason: None, watch: &[], unresolved: false }
     }
 
-    /// Name the definition elements this parse collects: one of unresolved namespace may be another of them.
-    pub(crate) fn watching(mut self, locals: &'static [&'static str]) -> ParseGuard {
-        self.watch = locals;
+    /// Name the `(namespace_uri, local_name)` definition elements this parse collects: one of unresolved
+    /// namespace with a watched local name, or one matching a watched namespace and local name with an
+    /// unreadable identifier, may be another definition.
+    pub(crate) fn watching(mut self, targets: &'static [(&'static str, &'static str)]) -> ParseGuard {
+        self.watch = targets;
         self
     }
 
@@ -5242,13 +5245,14 @@ fn aux_open<'a>(
     if alt.open(&id, empty) {
         return Some(AuxOpen::Skip);
     }
-    let watched = guard.watch.iter().any(|w| *w == id.local);
-    guard.unresolved |= id.unknown.is_some() && watched;
+    let watched_local = guard.watch.iter().any(|&(_, local)| local == id.local);
+    guard.unresolved |= id.unknown.is_some() && watched_local;
     let attrs = attrs_of(e)?;
     // The identifier of a definition is a join input: one this parse cannot read (an unresolved prefix, or a value
-    // spelled through an entity) is an unknown definition, never an absent one.
-    guard.unresolved |= watched
-        && (id.w() || id.local_w(NS_W15) || id.local_w(NS_W16CID))
+    // spelled through an entity) is an unknown definition, never an absent one. Only elements matching a watched
+    // `(namespace, local-name)` pair can taint this parser's definition set.
+    let watched_exact = guard.watch.iter().any(|&(ns, local)| local == id.local && id.local_w(ns));
+    guard.unresolved |= watched_exact
         && attrs.iter().any(|a| {
             a.key.as_namespace_binding().is_none()
                 && (matches!(res.resolve_attribute(a.key).0, ResolveResult::Unknown(_)) || crate::xml::attr_value_legacy(a).is_none())
