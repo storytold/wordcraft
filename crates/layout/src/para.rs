@@ -42,6 +42,8 @@ pub use grid::{Exclusion, Grid, is_east_asian};
 use lines::break_lines;
 pub(crate) use lines::takes_room;
 pub use model::{CellText, ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, Line, LineEnd, PARA_MARK_WIDTH, ParaEnv, RubyLayout, StyleRun, VisCl};
+#[cfg(test)]
+pub(crate) use paragraph::glue_objects;
 pub use paragraph::layout_para;
 #[cfg(test)]
 pub(crate) use paragraph::word_widths;
@@ -60,7 +62,7 @@ pub struct ParaLayout {
     /// Fonts the shown text (and list label) asks for that aren't installed, each with a face
     /// it was drawn in instead: a substitute or a fallback face covering its characters.
     pub substituted: Vec<(String, FaceRef)>,
-    pub(crate) metric_notices: Vec<crate::substituted::MetricNotices>,
+    pub(crate) font_notices: Vec<crate::substituted::FontNotices>,
     pub styles: Vec<StyleRun>,
     pub glyphs: Vec<Glyph>,
     pub clusters: Vec<Cluster>,

@@ -1401,13 +1401,16 @@ fn merge_fmt_change<T: Clone + PartialEq>(
     new: &T,
     prior: Option<&wordcraft_doc::props::PropChange<T>>,
 ) -> Option<Box<wordcraft_doc::props::PropChange<T>>> {
-    if !ctx.opts.formatting || ctx.plain_revised || old == *new {
+    if ctx.plain_revised {
         return prior.cloned().map(Box::new);
     }
     let own = prior.filter(|c| doc.revisions.get(c.rev as usize).is_some_and(|r| r.author == ctx.author));
     let baseline = own.map(|c| c.old.clone()).unwrap_or(old);
     if baseline == *new {
         return None;
+    }
+    if !ctx.opts.formatting {
+        return prior.cloned().map(Box::new);
     }
     let rev = own.map(|c| c.rev).unwrap_or_else(|| format_revision(doc, ctx.author, ctx.date));
     wordcraft_doc::props::PropChange::boxed(rev, baseline)
@@ -2082,10 +2085,16 @@ fn para_exceeds_char_limit(p: &Paragraph, limit: usize) -> bool {
     }
 }
 
+/// Returns `true` if paragraph `p` contains any CJK character.
+fn para_has_cjk(p: &Paragraph) -> bool {
+    if p.objects.is_empty() { p.text.chars().any(wordcraft_fonts::is_cjk) } else { p.plain_text().chars().any(wordcraft_fonts::is_cjk) }
+}
+
 /// Diffs two matched paragraphs either at word granularity or at character granularity according
 /// to `ctx.opts.characters`. When character-level diff is requested but either paragraph exceeds
 /// [`MAX_CHAR_DIFF`] characters, falls back to word-level diff and increments `ctx.char_fallbacks`
-/// so callers can discover the fallback.
+/// so callers can discover the fallback. Paired CJK paragraphs also use character-level diffing when
+/// within [`MAX_CHAR_DIFF`].
 fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>) -> Paragraph {
     let chars = if ctx.opts.characters {
         if para_exceeds_char_limit(a, MAX_CHAR_DIFF) || para_exceeds_char_limit(b, MAX_CHAR_DIFF) {
@@ -2094,6 +2103,8 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         } else {
             true
         }
+    } else if para_has_cjk(a) || para_has_cjk(b) {
+        !para_exceeds_char_limit(a, MAX_CHAR_DIFF) && !para_exceeds_char_limit(b, MAX_CHAR_DIFF)
     } else {
         false
     };
@@ -2131,12 +2142,16 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     p.section = match (&a.section, &b.section) {
         (Some(sa), Some(sb)) if !ctx.plain_revised => {
             let mut sec = (**sb).clone();
+            sec.headers = sa.headers.clone();
+            sec.footers = sa.footers.clone();
             sec.fmt_change = merge_fmt_change(doc, ctx, strip_section(sa), &strip_section(sb), sa.fmt_change.as_deref());
             Some(Box::new(sec))
         }
         (Some(sa), Some(_)) => Some(sa.clone()),
         (None, Some(sb)) if !ctx.plain_revised => {
             let mut sec = (**sb).clone();
+            sec.headers = Default::default();
+            sec.footers = Default::default();
             sec.fmt_change = None;
             Some(Box::new(sec))
         }
