@@ -854,20 +854,111 @@ impl UriMatchState {
     }
 }
 
+/// Result of parsing a generated reference token (`Name;`) immediately following a character-reference
+/// ampersand (`&#38;` / `&#x26;`) inside an entity replacement.
+enum GenRefToken<'a> {
+    /// Provably complete generated reference `&<name>;` consuming `consumed` raw bytes after the
+    /// character-reference ampersand.
+    Complete(&'a str, usize),
+    /// Token boundary could not be established safely (missing `;`, non-name byte such as a
+    /// character reference constructing part of the token, or invalid XML Name).
+    Opaque,
+    /// Shared 512-byte budget exhausted with unread input, or invalid UTF-8 in the token.
+    Uncertain,
+}
+
+fn is_ascii_xml_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.')
+}
+
+/// Scan the bytes immediately following a decoded `'&'` character reference inside an entity
+/// replacement within the remaining byte budget to recognize a provably complete `&Name;` token.
+fn scan_generated_ref_name<'a>(raw: &'a [u8], start: usize, state: &mut UriMatchState) -> GenRefToken<'a> {
+    if start >= raw.len() {
+        return GenRefToken::Opaque;
+    }
+    let rem = URI_MATCH_MAX_BYTES.saturating_sub(state.work);
+    if rem == 0 {
+        return GenRefToken::Uncertain;
+    }
+    let search_end = raw.len().min(start.saturating_add(rem));
+    let Some(after) = raw.get(start..search_end) else {
+        return GenRefToken::Uncertain;
+    };
+    for (pos, &b) in after.iter().enumerate() {
+        if b == b';' {
+            let consumed = pos + 1;
+            state.work = state.work.saturating_add(consumed);
+            let Some(name_bytes) = after.get(..pos) else {
+                return GenRefToken::Uncertain;
+            };
+            let Ok(name) = std::str::from_utf8(name_bytes) else {
+                return GenRefToken::Uncertain;
+            };
+            if craft_xml::is_name(name) {
+                return GenRefToken::Complete(name, consumed);
+            }
+            return GenRefToken::Opaque;
+        }
+        if b < 0x80 && !is_ascii_xml_name_byte(b) {
+            state.work = state.work.saturating_add(pos + 1);
+            return GenRefToken::Opaque;
+        }
+    }
+    state.work = state.work.saturating_add(after.len());
+    if search_end < raw.len() { GenRefToken::Uncertain } else { GenRefToken::Opaque }
+}
+
+/// Resolve a validated XML general entity reference name (predefined or declared internal entity)
+/// under the shared depth cap and byte budget, entering bounded wildcard mode when the declaration
+/// is unavailable or the depth cap is reached.
+fn resolve_general_ref(pat: &str, target: &[u8], decls: &BTreeMap<String, String>, depth: usize, state: &mut UriMatchState) -> McMatch {
+    observation_contract! {
+        rules: "COMMENTEX-LINK";
+        collections: "type.BTreeMap*1";
+        scope: "one validated general entity reference name against the internal general entity declarations of a single part";
+        loss: "undeclared or unmodelled entity reference; entity nesting depth (>8) or real byte budget (>512 bytes across expansion)";
+        fallback: "expand predefined XML entities literally, recursively match declared internal entities within depth <= 8 and the shared 512-byte budget, and enter bounded wildcard mode when unavailable or depth-capped";
+        package_loss: "independent";
+    }
+
+    let predefined = match pat {
+        "lt" => Some(b'<'),
+        "gt" => Some(b'>'),
+        "amp" => Some(b'&'),
+        "apos" => Some(b'\''),
+        "quot" => Some(b'"'),
+        _ => None,
+    };
+    if let Some(lit) = predefined {
+        return state.feed(&[lit], target);
+    }
+    if depth >= URI_MATCH_MAX_DEPTH {
+        state.note_wildcard(target)
+    } else if let Some(replacement) = decls.get(pat) {
+        match_uri_slice(replacement.as_bytes(), target, decls, depth + 1, state)
+    } else {
+        state.note_wildcard(target)
+    }
+}
+
 /// Incrementally match a raw XML 1.0 attribute value fragment against `target`, expanding
-/// predefined XML entities, numeric character references, and declared internal general entities
-/// (from `decls`) within fixed recursion and real byte-work bounds. When an unavailable,
-/// depth-capped, or generated nested reference (`&#38;` / `&#x26;` inside an entity replacement)
-/// is encountered, scanning continues in bounded wildcard mode so provably incompatible literal
-/// segments still rule out `target` immediately; when the slice finishes with `McMatch::Continue`,
+/// predefined XML entities, numeric character references, declared internal general entities
+/// (from `decls`), and provably complete generated nested references (`&#38;Name;` / `&#x26;Name;`
+/// inside an entity replacement) within fixed recursion and real byte-work bounds. When a
+/// reference is unavailable or depth-capped, scanning continues in bounded wildcard mode after the
+/// token; when a generated nested reference boundary cannot be established safely (incomplete token
+/// or character references constructing part of the token), the remainder of that replacement is
+/// treated as an opaque wildcard gap. Provably incompatible prefix bytes or buffered literal
+/// segments rule out `target` immediately; when the slice finishes with `McMatch::Continue`,
 /// `UriMatchState::finish` decides the final exact-length or trailing-suffix check.
 fn match_uri_slice(raw: &[u8], target: &[u8], decls: &BTreeMap<String, String>, depth: usize, state: &mut UriMatchState) -> McMatch {
     observation_contract! {
         rules: "COMMENTEX-LINK";
         collections: "type.BTreeMap*1";
         scope: "one namespace-declaration attribute value and the internal general entity declarations of a single part";
-        loss: "undeclared or unmodelled entity reference (including generated references from nested character-reference ampersands); entity nesting depth (>8) or real byte budget (>512 bytes across expansion); malformed reference or UTF-8";
-        fallback: "enter bounded wildcard mode on unavailable, depth-capped, or generated nested references and return Foreign immediately when exact prefix bytes or any buffered provably-literal segment cannot occur in the remaining target; return Uncertain immediately only on early exits (512-byte budget exhaustion with unread input, malformed syntax/UTF-8, or segment-buffer overflow); otherwise return Continue with updated state and defer the final exact-length or trailing-suffix decision to UriMatchState::finish in binding_could_be_uri";
+        loss: "undeclared or unmodelled entity reference (including unestablished or incomplete generated references from nested character-reference ampersands); entity nesting depth (>8) or real byte budget (>512 bytes across expansion); malformed reference or UTF-8";
+        fallback: "resolve provably complete generated nested references under the same depth and byte caps and resume scanning the current replacement; enter bounded wildcard mode on unavailable or depth-capped references (or for the unmodelled remainder of a replacement when a generated reference boundary is not established) and return Foreign immediately when exact prefix bytes or any buffered provably-literal segment cannot occur in the remaining target; return Uncertain immediately only on early exits (512-byte budget exhaustion with unread input, malformed syntax/UTF-8, or segment-buffer overflow); otherwise return Continue with updated state and defer the final exact-length or trailing-suffix decision to UriMatchState::finish in binding_could_be_uri";
         package_loss: "independent";
     }
 
@@ -935,9 +1026,22 @@ fn match_uri_slice(raw: &[u8], target: &[u8], decls: &BTreeMap<String, String>, 
                     };
                     if depth > 0 && ch == '&' {
                         // A character-reference ampersand inside an entity replacement generates a
-                        // nested reference we do not model: treat the remainder of this replacement
-                        // as an opaque gap and resume after the enclosing reference.
-                        return state.note_wildcard(target);
+                        // nested reference: recognize a provably complete `&Name;` token within
+                        // the shared budget, resolve it under the same depth cap, and resume
+                        // scanning the remainder of this replacement. If the boundary is not
+                        // provably established, treat the remainder of this replacement as an
+                        // opaque wildcard gap without feeding the name or delimiter as literal.
+                        match scan_generated_ref_name(raw, i + token_len, state) {
+                            GenRefToken::Complete(name, consumed) => match resolve_general_ref(name, target, decls, depth, state) {
+                                McMatch::Continue => {
+                                    i += token_len + consumed;
+                                    continue;
+                                }
+                                other => return other,
+                            },
+                            GenRefToken::Opaque => return state.note_wildcard(target),
+                            GenRefToken::Uncertain => return McMatch::Uncertain,
+                        }
                     }
                     let mut utf8 = [0u8; 4];
                     match state.feed(ch.encode_utf8(&mut utf8).as_bytes(), target) {
@@ -945,34 +1049,12 @@ fn match_uri_slice(raw: &[u8], target: &[u8], decls: &BTreeMap<String, String>, 
                         other => return other,
                     }
                 } else {
-                    let predefined = match pat {
-                        "lt" => Some(b'<'),
-                        "gt" => Some(b'>'),
-                        "amp" => Some(b'&'),
-                        "apos" => Some(b'\''),
-                        "quot" => Some(b'"'),
-                        _ => None,
-                    };
-                    if let Some(lit) = predefined {
-                        match state.feed(&[lit], target) {
-                            McMatch::Continue => {}
-                            other => return other,
-                        }
-                    } else {
-                        if !craft_xml::is_name(pat) {
-                            return McMatch::Uncertain;
-                        }
-                        let step_res = if depth >= URI_MATCH_MAX_DEPTH {
-                            state.note_wildcard(target)
-                        } else if let Some(replacement) = decls.get(pat) {
-                            match_uri_slice(replacement.as_bytes(), target, decls, depth + 1, state)
-                        } else {
-                            state.note_wildcard(target)
-                        };
-                        match step_res {
-                            McMatch::Continue => {}
-                            other => return other,
-                        }
+                    if !craft_xml::is_name(pat) {
+                        return McMatch::Uncertain;
+                    }
+                    match resolve_general_ref(pat, target, decls, depth, state) {
+                        McMatch::Continue => {}
+                        other => return other,
                     }
                 }
                 i += token_len;
@@ -1015,7 +1097,7 @@ fn binding_could_be_uri(raw: &[u8], target: &[u8], decls: &BTreeMap<String, Stri
         rules: "COMMENTEX-LINK";
         collections: "type.BTreeMap*1";
         scope: "one namespace-declaration attribute value and the internal general entity declarations of a single part";
-        loss: "undeclared or unmodelled entity reference (including generated references from nested character-reference ampersands); entity nesting depth (>8) or real byte budget (>512 bytes across expansion); malformed reference or UTF-8";
+        loss: "undeclared or unmodelled entity reference (including unestablished or incomplete generated references from nested character-reference ampersands); entity nesting depth (>8) or real byte budget (>512 bytes across expansion); malformed reference or UTF-8";
         fallback: "return true (conservatively potentially matching target) on Uncertain early exits or when UriMatchState::finish accepts the final length/suffix; return false only when match_uri_slice returns Foreign or UriMatchState::finish rejects an incomplete exact prefix or incompatible trailing literal segment";
         package_loss: "independent";
     }
@@ -7735,13 +7817,14 @@ mod tests {
             let mut decls_exact = BTreeMap::new();
             decls_exact.insert("b".to_string(), "2006".to_string());
             decls_exact.insert("a".to_string(), format!("{amp}b;"));
+            let mut decls_prefix = BTreeMap::new();
+            decls_prefix.insert("b".to_string(), "200".to_string());
+            decls_prefix.insert("a".to_string(), format!("{amp}b;"));
             assert!(
-                binding_could_be_uri(format!("{mc_head}&a;").as_bytes(), NS_MC.as_bytes(), &decls_exact),
-                "R6-1 control ({amp}) with no suffix must stay possible (must not treat `b;` as literal)"
-            );
-            assert!(
-                binding_could_be_uri(format!("{mc_head}&a;6").as_bytes(), NS_MC.as_bytes(), &decls_exact),
-                "R6-1 control ({amp}) with compatible suffix `6` must stay possible"
+                binding_could_be_uri(format!("{mc_head}&a;").as_bytes(), NS_MC.as_bytes(), &decls_exact)
+                    && !binding_could_be_uri(format!("{mc_head}&a;6").as_bytes(), NS_MC.as_bytes(), &decls_exact)
+                    && binding_could_be_uri(format!("{mc_head}&a;6").as_bytes(), NS_MC.as_bytes(), &decls_prefix),
+                "R6-1/R7-2 ({amp}) b=2006 no-suffix and b=200 + suffix `6` stay possible while b=2006 + `6` (H20066) is Foreign"
             );
         }
 
@@ -7804,5 +7887,220 @@ mod tests {
         let mut state_6 = UriMatchState::new();
         assert!(match_uri_slice(format!("{mc_head}&a;6").as_bytes(), NS_MC.as_bytes(), &empty, 0, &mut state_6) == McMatch::Continue);
         assert!(state_6.wildcard && state_6.finish(NS_MC.as_bytes()));
+    }
+
+    #[test]
+    fn r8_matcher_generated_ref_resolves_and_resumes_in_replacement() {
+        let mc_head = "http://schemas.openxmlformats.org/markup-compatibility/";
+
+        for amp in ["&#38;", "&#x26;"] {
+            // R7-1a: inner literal after generated ref (`b=""`, `a="{amp}b;2007"`, `H&a;`) must resolve
+            // `b` and resume scanning `2007` in the same replacement -> Foreign.
+            let mut decls_empty_b = BTreeMap::new();
+            decls_empty_b.insert("b".to_string(), String::new());
+            decls_empty_b.insert("a".to_string(), format!("{amp}b;2007"));
+            let mut state = UriMatchState::new();
+            let res = match_uri_slice(format!("{mc_head}&a;").as_bytes(), NS_MC.as_bytes(), &decls_empty_b, 0, &mut state);
+            assert!(res == McMatch::Foreign, "R7-1 ({amp}) inner 2007 after generated ref must return Foreign");
+            assert!(!state.wildcard, "R7-1 ({amp}) known b must resolve without wildcard");
+            assert!(state.work < 100, "R7-1 ({amp}) inner 2007 work should stay small, got {}", state.work);
+
+            // R7-1b: no following literal — `b="2007"`, `a="{amp}b;"`, `H&a;` must match `a="&b;"` -> Foreign.
+            let mut decls_2007 = BTreeMap::new();
+            decls_2007.insert("b".to_string(), "2007".to_string());
+            decls_2007.insert("a".to_string(), format!("{amp}b;"));
+            assert!(
+                !binding_could_be_uri(format!("{mc_head}&a;").as_bytes(), NS_MC.as_bytes(), &decls_2007),
+                "R7-1 ({amp}) known b=2007 with no trailing literal must classify Foreign"
+            );
+
+            // R7-1c: non-empty `b="2006"` with inner literal `X` (`a="{amp}b;X"`) -> Foreign.
+            let mut decls_inner_x = BTreeMap::new();
+            decls_inner_x.insert("b".to_string(), "2006".to_string());
+            decls_inner_x.insert("a".to_string(), format!("{amp}b;X"));
+            assert!(
+                !binding_could_be_uri(format!("{mc_head}&a;").as_bytes(), NS_MC.as_bytes(), &decls_inner_x),
+                "R7-1 ({amp}) b=2006 + inner X must classify Foreign"
+            );
+
+            // R7-2: `b="2006"` + outer `6` (`H20066`) is Foreign when `b` resolves, while `b="200"` + outer `6`
+            // (`H2006`) and `b="2006"` + no suffix (`H2006`) stay possible/matching.
+            let mut decls_2006 = BTreeMap::new();
+            decls_2006.insert("b".to_string(), "2006".to_string());
+            decls_2006.insert("a".to_string(), format!("{amp}b;"));
+            assert!(
+                !binding_could_be_uri(format!("{mc_head}&a;6").as_bytes(), NS_MC.as_bytes(), &decls_2006),
+                "R7-2 ({amp}) b=2006 + suffix 6 (H20066) must classify Foreign"
+            );
+            assert!(
+                binding_could_be_uri(format!("{mc_head}&a;").as_bytes(), NS_MC.as_bytes(), &decls_2006),
+                "R7-1 ({amp}) b=2006 no-suffix control must match"
+            );
+            let mut decls_200 = BTreeMap::new();
+            decls_200.insert("b".to_string(), "200".to_string());
+            decls_200.insert("a".to_string(), format!("{amp}b;"));
+            assert!(
+                binding_could_be_uri(format!("{mc_head}&a;6").as_bytes(), NS_MC.as_bytes(), &decls_200),
+                "R7-2 ({amp}) b=200 + suffix 6 control must match"
+            );
+
+            // R7-1d: multiple generated refs in one replacement (`b="2"`, `d="006"`).
+            let mut decls_multi = BTreeMap::new();
+            decls_multi.insert("b".to_string(), "2".to_string());
+            decls_multi.insert("d".to_string(), "006".to_string());
+            decls_multi.insert("mid_x".to_string(), format!("{amp}b;X{amp}d;"));
+            decls_multi.insert("tail_x".to_string(), format!("{amp}b;{amp}d;X"));
+            decls_multi.insert("ok".to_string(), format!("{amp}b;{amp}d;"));
+            assert!(
+                !binding_could_be_uri(format!("{mc_head}&mid_x;").as_bytes(), NS_MC.as_bytes(), &decls_multi),
+                "R7-1 ({amp}) two generated refs with middle X must classify Foreign"
+            );
+            assert!(
+                !binding_could_be_uri(format!("{mc_head}&tail_x;").as_bytes(), NS_MC.as_bytes(), &decls_multi),
+                "R7-1 ({amp}) two generated refs with trailing X must classify Foreign"
+            );
+            assert!(
+                binding_could_be_uri(format!("{mc_head}&ok;").as_bytes(), NS_MC.as_bytes(), &decls_multi),
+                "R7-1 ({amp}) matching two generated refs control must match"
+            );
+
+            // R7-1e: unavailable generated name (`b` absent from `decls`) with complete token boundary
+            // enters wildcard for `b` and resumes scanning the remainder of `a`.
+            let mut decls_unavail = BTreeMap::new();
+            decls_unavail.insert("a".to_string(), format!("{amp}b;2007"));
+            decls_unavail.insert("ok6".to_string(), format!("{amp}b;6"));
+            decls_unavail.insert("mid_x".to_string(), format!("{amp}b;X{amp}d;"));
+            decls_unavail.insert("tail_x".to_string(), format!("{amp}b;{amp}d;X"));
+            assert!(
+                !binding_could_be_uri(format!("{mc_head}&a;").as_bytes(), NS_MC.as_bytes(), &decls_unavail),
+                "R7-1 ({amp}) unavailable b + inner 2007 must classify Foreign"
+            );
+            assert!(
+                binding_could_be_uri(format!("{mc_head}&ok6;").as_bytes(), NS_MC.as_bytes(), &decls_unavail),
+                "R7-1 ({amp}) unavailable b + compatible inner 6 must stay possible"
+            );
+            assert!(
+                !binding_could_be_uri(format!("{mc_head}&mid_x;").as_bytes(), NS_MC.as_bytes(), &decls_unavail),
+                "R7-1 ({amp}) unavailable b/d + inner middle X must classify Foreign"
+            );
+            assert!(
+                !binding_could_be_uri(format!("{mc_head}&tail_x;").as_bytes(), NS_MC.as_bytes(), &decls_unavail),
+                "R7-1 ({amp}) unavailable b/d + inner trailing X must classify Foreign"
+            );
+
+            // R7-1f: nested generated reference chain (`a -> b -> c`).
+            let mut decls_nested = BTreeMap::new();
+            decls_nested.insert("c".to_string(), "2007".to_string());
+            decls_nested.insert("b".to_string(), format!("{amp}c;"));
+            decls_nested.insert("a".to_string(), format!("{amp}b;"));
+            assert!(
+                !binding_could_be_uri(format!("{mc_head}&a;").as_bytes(), NS_MC.as_bytes(), &decls_nested),
+                "R7-1 ({amp}) nested generated refs to 2007 must classify Foreign"
+            );
+            decls_nested.insert("c".to_string(), "2006".to_string());
+            assert!(
+                binding_could_be_uri(format!("{mc_head}&a;").as_bytes(), NS_MC.as_bytes(), &decls_nested),
+                "R7-1 ({amp}) nested generated refs to 2006 must match"
+            );
+
+            // R7-1h: skipped-key targets (`NS_W15` / `NS_W16CID`) with `xmlns:z="&a;"`.
+            assert!(
+                !binding_could_be_uri(b"&a;", NS_W15.as_bytes(), &decls_empty_b),
+                "R7-1 ({amp}) skipped-key inner 2007 must classify Foreign for NS_W15"
+            );
+            assert!(
+                !binding_could_be_uri(b"&a;", NS_W16CID.as_bytes(), &decls_empty_b),
+                "R7-1 ({amp}) skipped-key inner 2007 must classify Foreign for NS_W16CID"
+            );
+            let mut decls_w15 = BTreeMap::new();
+            decls_w15.insert("b".to_string(), NS_W15.to_string());
+            decls_w15.insert("a".to_string(), format!("{amp}b;"));
+            assert!(binding_could_be_uri(b"&a;", NS_W15.as_bytes(), &decls_w15), "R7-1 ({amp}) skipped-key exact NS_W15 must match");
+            assert!(
+                !binding_could_be_uri(b"&a;", NS_W16CID.as_bytes(), &decls_w15),
+                "R7-1 ({amp}) skipped-key NS_W15 must classify Foreign for NS_W16CID"
+            );
+        }
+    }
+
+    #[test]
+    fn r8_matcher_generated_ref_boundaries_depth_and_budget() {
+        let mc_head = "http://schemas.openxmlformats.org/markup-compatibility/";
+
+        for amp in ["&#38;", "&#x26;"] {
+            // R7-1g: boundary not provably established (char ref in delimiter or name, generated char ref,
+            // incomplete token, invalid name) must keep opaque wildcard gap and never feed name/delimiter.
+            let mut decls_opaque = BTreeMap::new();
+            decls_opaque.insert("b".to_string(), String::new());
+            decls_opaque.insert("char_semi_foreign".to_string(), format!("{amp}b&#59;2007"));
+            decls_opaque.insert("char_semi_match".to_string(), format!("{amp}b&#59;2006"));
+            decls_opaque.insert("char_name_match".to_string(), format!("{amp}&#98;;2006"));
+            decls_opaque.insert("gen_char_6".to_string(), format!("{amp}#54;"));
+            decls_opaque.insert("incomplete".to_string(), format!("{amp}b"));
+            decls_opaque.insert("bare".to_string(), amp.to_string());
+            decls_opaque.insert("bad_name".to_string(), format!("{amp}0;2007"));
+            for name in ["char_semi_foreign", "char_semi_match", "char_name_match", "incomplete", "bare", "bad_name"] {
+                assert!(
+                    binding_could_be_uri(format!("{mc_head}&{name};").as_bytes(), NS_MC.as_bytes(), &decls_opaque),
+                    "R7-1 ({amp}) unestablished boundary `{name}` must preserve uncertainty"
+                );
+            }
+            assert!(
+                binding_could_be_uri(format!("{mc_head}200&gen_char_6;").as_bytes(), NS_MC.as_bytes(), &decls_opaque),
+                "R7-1 ({amp}) generated char ref #54 ('6') must stay possible (no false Foreign)"
+            );
+            assert!(
+                !binding_could_be_uri(format!("{mc_head}&char_semi_match;X").as_bytes(), NS_MC.as_bytes(), &decls_opaque),
+                "R7-1 ({amp}) outer X after unestablished boundary must still classify Foreign"
+            );
+        }
+
+        // Depth cap and self-recursion under generated references stay bounded.
+        let mut depth_decls = BTreeMap::new();
+        for idx in 1..=7 {
+            depth_decls.insert(format!("e{idx}"), format!("&#38;e{};", idx + 1));
+        }
+        depth_decls.insert("e8".to_string(), "&#38;e9;X".to_string());
+        depth_decls.insert("e8_ok".to_string(), "&#38;e9;".to_string());
+        depth_decls.insert("e9".to_string(), "2006".to_string());
+        assert!(
+            !binding_could_be_uri(format!("{mc_head}&e1;").as_bytes(), NS_MC.as_bytes(), &depth_decls),
+            "R7-1 depth-8 generated ref still resumes at inner X -> Foreign"
+        );
+        depth_decls.insert("e7".to_string(), "&#38;e8_ok;".to_string());
+        assert!(
+            binding_could_be_uri(format!("{mc_head}&e1;").as_bytes(), NS_MC.as_bytes(), &depth_decls),
+            "R7-1 depth-8 generated ref without inner mismatch stays possible"
+        );
+        let mut cycle_decls = BTreeMap::new();
+        cycle_decls.insert("loop".to_string(), "&#38;loop;".to_string());
+        assert!(binding_could_be_uri(format!("{mc_head}&loop;").as_bytes(), NS_MC.as_bytes(), &cycle_decls));
+
+        // Predefined generated reference (`&#38;amp;`) expands to literal '&' and resumes.
+        let mut predef_decls = BTreeMap::new();
+        predef_decls.insert("a".to_string(), "&#38;amp;".to_string());
+        assert!(binding_could_be_uri(b"h&a;x", b"h&x", &predef_decls));
+        assert!(!binding_could_be_uri(format!("{mc_head}&a;2006").as_bytes(), NS_MC.as_bytes(), &predef_decls));
+
+        // Shared 512-byte budget boundaries on the generated reference token itself.
+        // Prefix is `&a;` (3 bytes); remaining 509 bytes before byte 512.
+        for (label, pad_zeros, tail, expected) in [
+            // 3 + (5 + 504) = 512 bytes consumed by `&a;` + `&#000...38;`; unread `b;X` -> Uncertain.
+            ("amp-ends-at-512-unread-token", 504usize, "b;X", McMatch::Uncertain),
+            // 3 + (5 + 503) = 511 bytes consumed by `&a;` + `&#000...38;`; `b` is byte 512, `;` is 513 -> Uncertain.
+            ("semi-at-513", 503, "b;X", McMatch::Uncertain),
+            // 3 + (5 + 502) + 2 (`b;`) = 512 bytes; unread `X` is byte 513 -> Uncertain.
+            ("tail-at-513", 502, "b;X", McMatch::Uncertain),
+            // 3 + (5 + 501) + 2 (`b;`) + 1 (`X`) = 512 bytes; `X` is decisive at byte 512 -> Foreign.
+            ("tail-at-512", 501, "b;X", McMatch::Foreign),
+        ] {
+            let mut bdecls = BTreeMap::new();
+            bdecls.insert("b".to_string(), String::new());
+            bdecls.insert("a".to_string(), format!("&#{}38;{tail}", "0".repeat(pad_zeros)));
+            let mut state = UriMatchState::new();
+            let res = match_uri_slice(b"&a;", NS_MC.as_bytes(), &bdecls, 0, &mut state);
+            assert!(res == expected, "R7-1 budget ({label}) mismatch: work={}", state.work);
+            assert_eq!(state.work, URI_MATCH_MAX_BYTES, "R7-1 budget ({label}) must stop at 512");
+        }
     }
 }
