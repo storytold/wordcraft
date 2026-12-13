@@ -228,6 +228,9 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
 pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResult {
     let mut d = f.to_document();
     d.styles = s.doc.styles.clone();
+    // The copy's list paragraphs point at the document's list definitions; without them the HTML
+    // and RTF writers see no lists, and other programs get plain paragraphs (#10296).
+    d.numbering = s.doc.numbering.clone();
     if d.media.is_empty() {
         d.media = s.doc.media.clone();
     }
