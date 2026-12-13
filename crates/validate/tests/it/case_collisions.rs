@@ -2172,3 +2172,35 @@ fn fix6_finding1_strict_profile_respects_non_colliding_ambiguity_and_inventory_c
         );
     }
 }
+
+/// Astra delta-5 finding 2: `check_custom_xml` must iterate entries through the canonical
+/// diagnostic entry view so colliding custom XML properties parts produce identical coverage
+/// notes in both orders, including under the default 10,000-note cap.
+#[test]
+fn fix6_finding2_check_custom_xml_uses_diagnostic_entry_order() {
+    let ct_custom_props = "application/vnd.openxmlformats-officedocument.customXmlProperties+xml";
+    let ns_ds = "http://schemas.openxmlformats.org/officeDocument/2006/customXml";
+    let make_props = |prefix: &str, count: usize| {
+        let mut s = format!(r#"<ds:datastoreItem xmlns:ds="{ns_ds}" ds:itemID="{{00000000-0000-0000-0000-000000000001}}"><ds:schemaRefs>"#);
+        for i in 0..count {
+            use std::fmt::Write;
+            let _ = write!(s, r#"<ds:schemaRef ds:uri="urn:{prefix}:{i}"/>"#);
+        }
+        s.push_str("</ds:schemaRefs></ds:datastoreItem>");
+        s.into_bytes()
+    };
+
+    let mut base = Doc::minimal();
+    base.set("[Content_Types].xml", content_types_xml(&[], &[("/customXml/X.xml", ct_custom_props)]));
+    // 5,001 distinct declarations per twin exceed the default 10,000-note cap so archive-order
+    // iteration changes both the order and the retained set of coverage notes.
+    let upper = make_props("upper", 5_001);
+    let lower = make_props("lower", 5_001);
+    let reports = validate_cd_permutations(&base, &[("customXml/X.xml", upper), ("customXml/x.xml", lower)]);
+    assert_all_permutations_invariant(&reports, "Astra delta-5 finding 2 customXml diagnostic entry order");
+    assert!(
+        reports[0].coverage_notes.iter().any(|n| n.contains("urn:upper:0")),
+        "expected unattached custom XML schema note: {:?}",
+        reports[0].coverage_notes.iter().take(5).collect::<Vec<_>>()
+    );
+}

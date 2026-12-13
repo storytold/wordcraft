@@ -3931,7 +3931,7 @@ fn read_comments_ids(entry: &package::Entry, xml: &XmlScan, cap: usize, acc: &mu
 fn check_custom_xml(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "CUSTOMXML-SCHEMA";
-        collections: "access.into_complete_set*2,access.missing*1,field.content_types*3,field.contexts*2,field.entries*3,lookup.content_unavailable*1,parser.parse_attached_schemas*1,parser.parse_custom_xml_schemas*1,type.CompleteSet*1,type.HashSet*3,type.Observed*2,type.Vec*3";
+        collections: "access.into_complete_set*2,access.missing*1,field.content_types*3,field.contexts*2,field.entries*2,lookup.content_unavailable*1,parser.parse_attached_schemas*1,parser.parse_custom_xml_schemas*1,type.CompleteSet*1,type.HashSet*3,type.Observed*2,type.Vec*3";
         scope: "DECLARED EXCEPTION: PackageRegistryContext for established-unowned own declarations; reached declarations keep their selected registry; never grants story ownership";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "unknown membership or registry source suppresses dependent absence; informational coverage retains the package-registry policy";
@@ -4062,7 +4062,7 @@ fn check_custom_xml(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             }
         }
     }
-    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+    for e in package::diagnostic_entries(pkg).filter(|e| !e.is_dir) {
         if pkg.content_types.of(&e.name) != Some(package::CUSTOM_XML_PROPS_CONTENT_TYPE) {
             continue;
         }
