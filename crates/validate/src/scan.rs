@@ -1175,13 +1175,13 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     break;
                 }
                 let mut id = resolve_elem(reader.resolver(), e.name());
-                let scope = PrefixScope {
+                let prefix_scope = PrefixScope {
                     declared: &state.declared,
                     unknown: id.unknown.as_deref(),
                     res: reader.resolver(),
                     entities: complete_entities.as_ref().map(|_| &entity_decls),
                 };
-                let Some(attrs) = open_checked_attributes(&e, part, &scope, &mut entity_refs, &mut out, acc, |name, acc| {
+                let Some(attrs) = open_checked_attributes(&e, part, &prefix_scope, &mut entity_refs, &mut out, acc, |name, acc| {
                     scan_general_ref(part, name, complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
                 }) else {
                     break;
@@ -1259,13 +1259,13 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, scope: GrammarSc
                     root_count += 1;
                 }
                 let mut id = resolve_elem(reader.resolver(), e.name());
-                let scope = PrefixScope {
+                let prefix_scope = PrefixScope {
                     declared: &state.declared,
                     unknown: id.unknown.as_deref(),
                     res: reader.resolver(),
                     entities: complete_entities.as_ref().map(|_| &entity_decls),
                 };
-                let Some(attrs) = open_checked_attributes(&e, part, &scope, &mut entity_refs, &mut out, acc, |name, acc| {
+                let Some(attrs) = open_checked_attributes(&e, part, &prefix_scope, &mut entity_refs, &mut out, acc, |name, acc| {
                     scan_general_ref(part, name, complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
                 }) else {
                     break;
