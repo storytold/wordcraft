@@ -11,6 +11,19 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
         .filter(|(r, _)| r.end > from && r.start < to)
         .map(|(r, c)| (r.start.max(from), r.end.min(to), c.ins.is_some(), c.del.is_some(), c.fmt_change.is_some()))
         .collect();
+    // Formatting-only ranges: resolve every run in one pass. The per-range loop below calls
+    // `Paragraph::format` once per run, and each call rebuilds and normalizes the whole run
+    // list, so a densely formatted paragraph (one revision per run) costs a full rebuild per
+    // run. One `format` call over the whole span rebuilds once; `resolve_char` is a no-op on
+    // runs without a formatting change, and no run in the span carries ins/del here.
+    if !ranges.is_empty() && ranges.iter().all(|&(_, _, ins, del, fmt)| !ins && !del && fmt) {
+        para.format(from, to, &|c| {
+            c.ins = None;
+            c.del = None;
+            fmt_revisions::resolve_char(c, accept);
+        })?;
+        return Ok(());
+    }
     for (a, b, ins, del, fmt) in ranges.into_iter().rev() {
         if (del && accept) || (ins && !accept) {
             para.delete(a, b)?;
@@ -162,6 +175,12 @@ pub(crate) enum Scope {
     Row,
     Cell,
     Merge,
+    /// A paragraph's embedded section (`w:sectPrChange`): resolved on its own, without the
+    /// paragraph-mark change that shares its end-of-paragraph position.
+    Section,
+    /// The document's final section (`doc.last_section`): resolved on its own, without any
+    /// paragraph-mark change at the body-end position.
+    FinalSection,
 }
 
 /// The navigated style change, when the selection is still the one navigation made.
@@ -199,9 +218,47 @@ fn is_target(c: &Change, t: &ReviewTarget) -> bool {
     c.rev == Some(t.rev) && c.style == t.style && c.scope == t.scope && (t.style.is_some() || c.a == t.sel.anchor)
 }
 
+/// Accept or reject the one section change a navigated Review target names: the embedded
+/// section of the paragraph at `path`, or the document's final section when `final_section`.
+/// Only the section's own `fmt_change` is resolved; a paragraph-mark change at the same
+/// position is a different change and stays. Returns whether it was still there.
+fn resolve_section_scope(
+    s: &mut Session,
+    story: StoryRef,
+    path: &wordcraft_doc::Path,
+    final_section: bool,
+    rev: u32,
+    accept: bool,
+) -> Result<bool, CmdError> {
+    // The target names one revision: a section change from a different revision at the same
+    // place (an Undo restored another author's record there, say) is not the navigated
+    // change and must not be resolved in its name.
+    if final_section {
+        if s.doc.last_section.fmt_change.as_ref().map(|ch| ch.rev) != Some(rev) {
+            return Ok(false);
+        }
+        fmt_revisions::resolve_section(&mut s.doc.last_section, accept);
+        return Ok(true);
+    }
+    if s.doc.para(story, path).and_then(|p| p.section.as_deref()).and_then(|sec| sec.fmt_change.as_ref()).map(|ch| ch.rev) != Some(rev) {
+        return Ok(false);
+    }
+    let para = s.doc.para_mut(story, path)?;
+    if let Some(sec) = para.section.as_deref_mut() {
+        fmt_revisions::resolve_section(sec, accept);
+    }
+    para.touch();
+    Ok(true)
+}
+
 /// Accept or reject the one table, row or cell change `scope` of the table cell `path` is in.
 /// Returns whether it was still there.
 fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, scope: Scope, accept: bool) -> Result<bool, CmdError> {
+    // Section scopes are not cell changes: `resolve_sel` dispatches them to
+    // `resolve_section_scope` before reaching here.
+    if matches!(scope, Scope::Section | Scope::FinalSection) {
+        return Ok(false);
+    }
     let Some((tp, r, c)) = path.cell() else { return Ok(false) };
     let Some(t) = s.doc.table(story, &tp) else { return Ok(false) };
     let cell = t.rows.get(r).and_then(|x| x.cells.get(c));
@@ -210,6 +267,7 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
         Scope::Row => t.rows.get(r).is_some_and(|x| x.props.fmt_change.is_some()),
         Scope::Cell => cell.is_some_and(|x| x.props.fmt_change.is_some()),
         Scope::Merge => cell.is_some_and(|x| x.props.merge_change.is_some()),
+        Scope::Section | Scope::FinalSection => false,
     };
     if !there {
         return Ok(false);
@@ -236,6 +294,7 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
                 cell.props.merge_change = None;
             }
         }
+        Scope::Section | Scope::FinalSection => {}
     }
     Ok(true)
 }
@@ -1054,6 +1113,8 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
             // A table's, row's or cell's change: that one, not the cell's others nor tracked text
             // that starts there too.
             None => match t.scope {
+                Some(Scope::Section) => resolve_section_scope(s, t.sel.anchor.story, &t.sel.anchor.path, false, t.rev, accept)?,
+                Some(Scope::FinalSection) => resolve_section_scope(s, t.sel.anchor.story, &t.sel.anchor.path, true, t.rev, accept)?,
                 Some(scope) => resolve_scope(s, t.sel.anchor.story, &t.sel.anchor.path, scope, accept)?,
                 None => false,
             },
@@ -1201,12 +1262,15 @@ fn changes(s: &Session) -> Vec<Change> {
         out.extend(mark_change(s, StoryRef::Body, &path));
         if let Some(ch) = p.section.as_ref().and_then(|x| x.fmt_change.as_ref().map(|ch| (ch.rev, x))) {
             let end = mk(&path, p.len());
-            out.push(Change::format(end.clone(), end, ch.0, fmt_revisions::section_diff(ch.1)));
+            out.push(Change { scope: Some(Scope::Section), ..Change::format(end.clone(), end, ch.0, fmt_revisions::section_diff(ch.1)) });
         }
     }
     if let Some(ch) = &s.doc.last_section.fmt_change {
         let end = s.doc.end_of(StoryRef::Body);
-        out.push(Change::format(end.clone(), end, ch.rev, fmt_revisions::section_diff(&s.doc.last_section)));
+        out.push(Change {
+            scope: Some(Scope::FinalSection),
+            ..Change::format(end.clone(), end, ch.rev, fmt_revisions::section_diff(&s.doc.last_section))
+        });
     }
     out
 }

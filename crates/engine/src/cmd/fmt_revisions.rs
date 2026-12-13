@@ -18,7 +18,7 @@ use wordcraft_doc::props::{CellProps, CharProps, NumRef, ParaProps, PropChange, 
 use wordcraft_doc::section::SectionProps;
 use wordcraft_doc::styles::{Style, StyleSheet};
 use wordcraft_doc::table::{Cell, Row, Table};
-use wordcraft_doc::{Block, Blocks, Document, Paragraph, Path, Revision, RevisionKind, StoryRef};
+use wordcraft_doc::{Block, Blocks, Document, Paragraph, Path, Revision, RevisionKind, Run, StoryRef};
 
 use crate::Session;
 
@@ -31,8 +31,10 @@ fn records(id: &str) -> bool {
         || id.starts_with("file."))
 }
 
-/// Tables nested deeper than this aren't compared (hostile documents).
-const MAX_DEPTH: usize = 16;
+/// Tables nested deeper than this aren't compared (hostile documents). Shared with Compare's
+/// change-counting traversals (`cmd::tools::compare`) so the recording and counting walks can
+/// never disagree on how deep they look.
+pub(crate) const MAX_DEPTH: usize = 16;
 
 /// A paragraph's, table's or cell's tracked formatting change, if it carries one.
 type Slot<T> = Option<Box<PropChange<T>>>;
@@ -46,6 +48,18 @@ struct Recorder<'a> {
     before: &'a [Revision],
     revisions: &'a mut Vec<Revision>,
     rid: Option<u32>,
+    /// Compare Documents adopts the revised paragraph (and so its embedded section) wholesale, so
+    /// the revised section's headers and footers would otherwise survive adoption untracked while
+    /// [`resolve_section`] preserves the current references across accept/reject — Reject could
+    /// never restore the original's. The compare entry points set this so [`Recorder::para`] keeps
+    /// the ORIGINAL references; the editing path leaves it false, unchanged.
+    keep_section_refs: bool,
+    /// Compare Documents adopts content from another document whose revision list does not match
+    /// the result's. When set (in [`compare_formatting`], [`compare_block`], and
+    /// [`compare_section`]), comparisons never preserve or copy pre-existing `fmt_change` records
+    /// from either input: a record exists in the result only when Compare itself creates one for a
+    /// stripped-property difference.
+    clear_prior: bool,
 }
 
 impl Recorder<'_> {
@@ -72,9 +86,17 @@ impl Recorder<'_> {
 
     /// The tracked change `after` should carry, given the props `before` the command (`f` strips
     /// everything that isn't formatting); `None` when it already carries the right one.
+    ///
+    /// In Compare mode (`clear_prior`), pre-existing records from either input are never kept or
+    /// resurrected: a `fmt_change` is written if and only if the stripped properties differ, using
+    /// Compare's own revision id and the stripped original properties as `old`.
     fn change<T: Clone + PartialEq>(&mut self, before: &T, after: &T, f: fn(&T) -> T, get: fn(&T) -> &Slot<T>) -> Option<Replacement<T>> {
         let (fb, fa) = (f(before), f(after));
         let (had, has) = (get(before), get(after));
+        if self.clear_prior {
+            let want = if fb == fa { None } else { PropChange::boxed(self.rid(), fb) };
+            return (want != *has).then_some(Replacement(want));
+        }
         self.change_values(fb, fa, had, has)
     }
 
@@ -124,17 +146,40 @@ impl Recorder<'_> {
         }
         let mark = self.change(&b.mark, &a.mark, CharProps::formatting, |c| &c.fmt_change);
         let props = self.change(&b.props, &a.props, ParaProps::formatting, |p| &p.fmt_change);
-        if runs.is_empty() && mark.is_none() && props.is_none() {
+        // The section's properties on the paragraph (`w:sectPrChange`).
+        let section = match (b.section.as_deref(), a.section.as_deref()) {
+            (Some(bs), Some(x)) => self.change(bs, x, strip_section, |s| &s.fmt_change),
+            _ => None,
+        };
+        // Compare Documents adopts the revised paragraph whole: an embedded section's revised
+        // headers and footers are content (not formatting — `strip_section` leaves them out), and
+        // `resolve_section` preserves the current references, so left alone they would leak the
+        // revised document's stories in and Reject could never restore the original's. Keep the
+        // ORIGINAL references when both paragraphs carry a section. If only one side does, the
+        // difference is left exactly as before (no `w:sectPrChange`, and the single section's
+        // references stand).
+        if self.keep_section_refs
+            && let (Some(bs), Some(x)) = (b.section.as_deref(), a.section.as_deref_mut())
+        {
+            x.headers = bs.headers;
+            x.footers = bs.footers;
+        }
+        if runs.is_empty() && mark.is_none() && props.is_none() && section.is_none() {
             return;
         }
-        for (from, to, want) in runs {
-            let _ = a.format(from, to, &|c| c.fmt_change = want.clone());
+        if !runs.is_empty() {
+            apply_run_fmt_changes(a, runs);
         }
         if let Some(Replacement(m)) = mark {
             a.mark.fmt_change = m;
         }
         if let Some(Replacement(p)) = props {
             a.props.fmt_change = p;
+        }
+        if let Some(Replacement(w)) = section
+            && let Some(s) = a.section.as_deref_mut()
+        {
+            s.fmt_change = w;
         }
         a.normalize();
         a.touch();
@@ -148,40 +193,47 @@ impl Recorder<'_> {
             if Arc::ptr_eq(b, a) {
                 continue;
             }
-            match (&**b, &**a) {
-                (Block::Para(pb), Block::Para(pa)) if pb.text == pa.text => {
-                    if let Block::Para(pa) = Arc::make_mut(a) {
-                        self.para(pb, pa);
-                        // The section's properties on the paragraph (`w:sectPrChange`).
-                        let (Some(b), Some(x)) = (pb.section.as_deref(), pa.section.as_deref_mut()) else { continue };
-                        if let Some(Replacement(w)) = self.change(b, x, strip_section, |s| &s.fmt_change) {
-                            x.fmt_change = w;
-                        }
-                    }
+            self.block(b, a, depth);
+        }
+    }
+
+    /// Record the formatting changes between one original and one revised block: a paragraph with
+    /// the same text, or a table whose row count and grid match. The table's gate is per row, not
+    /// all-or-nothing: every row's own properties are compared, and only a row whose cell count
+    /// differs has its cells skipped, while the other rows' cells are still compared.
+    fn block(&mut self, before: &Arc<Block>, after: &mut Arc<Block>, depth: usize) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        match (&**before, &**after) {
+            (Block::Para(pb), Block::Para(pa)) if pb.text == pa.text => {
+                if let Block::Para(pa) = Arc::make_mut(after) {
+                    self.para(pb, pa);
                 }
-                (Block::Table(tb), Block::Table(ta)) if tb.rows.len() == ta.rows.len() && tb.grid == ta.grid => {
-                    let Block::Table(ta) = Arc::make_mut(a) else { continue };
-                    if let Some(Replacement(w)) = self.change(&tb.props, &ta.props, strip_table, |t| &t.fmt_change) {
-                        ta.props.fmt_change = w;
-                    }
-                    for (rb, ra) in tb.rows.iter().zip(ta.rows.iter_mut()) {
-                        if let Some(Replacement(w)) = self.change(&rb.props, &ra.props, strip_row, |r| &r.fmt_change) {
-                            ra.props.fmt_change = w;
-                        }
-                        if rb.cells.len() != ra.cells.len() {
-                            continue;
-                        }
-                        for (cb, ca) in rb.cells.iter().zip(ra.cells.iter_mut()) {
-                            // Merges are structure, not formatting: span and vertical merge stay out.
-                            if let Some(Replacement(w)) = self.change(&cb.props, &ca.props, strip_cell, |c| &c.fmt_change) {
-                                ca.props.fmt_change = w;
-                            }
-                            self.blocks(&cb.blocks, &mut ca.blocks, depth + 1);
-                        }
-                    }
-                }
-                _ => {}
             }
+            (Block::Table(tb), Block::Table(ta)) if tb.rows.len() == ta.rows.len() && tb.grid == ta.grid => {
+                let Block::Table(ta) = Arc::make_mut(after) else { return };
+                if let Some(Replacement(w)) = self.change(&tb.props, &ta.props, strip_table, |t| &t.fmt_change) {
+                    ta.props.fmt_change = w;
+                }
+                let row_strip = if self.clear_prior { strip_row_compare } else { strip_row };
+                for (rb, ra) in tb.rows.iter().zip(ta.rows.iter_mut()) {
+                    if let Some(Replacement(w)) = self.change(&rb.props, &ra.props, row_strip, |r| &r.fmt_change) {
+                        ra.props.fmt_change = w;
+                    }
+                    if rb.cells.len() != ra.cells.len() {
+                        continue;
+                    }
+                    for (cb, ca) in rb.cells.iter().zip(ra.cells.iter_mut()) {
+                        // Merges are structure, not formatting: span and vertical merge stay out.
+                        if let Some(Replacement(w)) = self.change(&cb.props, &ca.props, strip_cell, |c| &c.fmt_change) {
+                            ca.props.fmt_change = w;
+                        }
+                        self.blocks(&cb.blocks, &mut ca.blocks, depth + 1);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -213,13 +265,83 @@ impl Recorder<'_> {
     }
 }
 
-/// The formatting-comparison strips: what isn't formatting in these properties. A cell's merge
-/// is structure, a section's headers and footers are content.
+/// Apply sorted, non-overlapping `(from, to, want)` `fmt_change` replacements to `a.runs` in a
+/// single forward pass, splitting runs at overlap boundaries. The caller normalizes and touches
+/// `a` once afterward.
+fn apply_run_fmt_changes(a: &mut Paragraph, replacements: Vec<(usize, usize, Slot<CharProps>)>) {
+    let text = a.text.as_str();
+    let text_len = text.len();
+    let mut out = Vec::with_capacity(a.runs.len() + replacements.len());
+    let mut rep = replacements
+        .into_iter()
+        .filter(|(from, to, _)| *from < *to && *to <= text_len && text.is_char_boundary(*from) && text.is_char_boundary(*to))
+        .peekable();
+    let mut start = 0usize;
+
+    'runs: for mut r in a.runs.drain(..) {
+        let rs = start;
+        let re = start.saturating_add(r.len);
+        start = re;
+        if r.len == 0 {
+            continue;
+        }
+        while rep.peek().is_some_and(|(_, to, _)| *to <= rs) {
+            rep.next();
+        }
+        if rep.peek().is_none_or(|(from, _, _)| *from >= re) {
+            out.push(r);
+            continue;
+        }
+        let mut pos = rs;
+        while let Some((from, to)) = rep.peek().map(|(f, t, _)| (*f, *t)) {
+            if from >= re {
+                break;
+            }
+            if to <= pos {
+                rep.next();
+                continue;
+            }
+            if from > pos {
+                out.push(Run { len: from - pos, props: r.props.clone() });
+                pos = from;
+            }
+            let seg_end = to.min(re);
+            let want = if to <= re { rep.next().and_then(|(_, _, w)| w) } else { rep.peek().and_then(|(_, _, w)| w.clone()) };
+            if seg_end == re {
+                r.props.fmt_change = want;
+                out.push(Run { len: seg_end - pos, props: r.props });
+                continue 'runs;
+            }
+            let mut props = r.props.clone();
+            props.fmt_change = want;
+            out.push(Run { len: seg_end - pos, props });
+            pos = seg_end;
+        }
+        if pos < re {
+            out.push(Run { len: re - pos, props: r.props });
+        }
+    }
+    a.runs = out;
+}
+
+/// The formatting-comparison strips: what isn't formatting in these properties. A row's grid
+/// offsets and a cell's merge are structure, and a section's headers and footers are content.
 fn strip_table(t: &TableProps) -> TableProps {
     TableProps { fmt_change: None, ..t.clone() }
 }
 fn strip_row(r: &RowProps) -> RowProps {
-    RowProps { fmt_change: None, ..r.clone() }
+    RowProps { fmt_change: None, grid_before: 0, w_before: None, grid_after: 0, w_after: None, ..r.clone() }
+}
+fn strip_row_compare(r: &RowProps) -> RowProps {
+    RowProps {
+        fmt_change: None,
+        exceptions: r.exceptions.as_deref().map(|e| Box::new(strip_table(e))),
+        grid_before: 0,
+        w_before: None,
+        grid_after: 0,
+        w_after: None,
+        ..r.clone()
+    }
 }
 fn strip_cell(c: &CellProps) -> CellProps {
     CellProps { fmt_change: None, merge_change: None, span: 0, vmerge: VMerge::None, ..c.clone() }
@@ -236,7 +358,15 @@ pub(crate) fn record(s: &mut Session, id: &str, before: &Document) {
     }
     let author = s.author.clone();
     let doc = &mut s.doc;
-    let mut r = Recorder { author, date: super::now_iso(), before: &before.revisions, revisions: &mut doc.revisions, rid: None };
+    let mut r = Recorder {
+        author,
+        date: super::now_iso(),
+        before: &before.revisions,
+        revisions: &mut doc.revisions,
+        rid: None,
+        keep_section_refs: false,
+        clear_prior: false,
+    };
     r.blocks(&before.body, &mut doc.body, 0);
     for (k, pb) in &before.parts {
         if let Some(pa) = doc.parts.get_mut(k) {
@@ -265,7 +395,15 @@ impl ParaPropTracker {
         if !s.doc.settings.track_changes || !s.prefs.markup.track_formatting {
             return after.fmt_change.clone();
         }
-        let mut r = Recorder { author: s.author.clone(), date: super::now_iso(), before: &self.before, revisions: &mut s.doc.revisions, rid: None };
+        let mut r = Recorder {
+            author: s.author.clone(),
+            date: super::now_iso(),
+            before: &self.before,
+            revisions: &mut s.doc.revisions,
+            rid: None,
+            keep_section_refs: false,
+            clear_prior: false,
+        };
         r.change(before, after, ParaProps::formatting, |p| &p.fmt_change)
             .map(|Replacement(change)| change)
             .unwrap_or_else(|| after.fmt_change.clone())
@@ -282,7 +420,15 @@ pub(crate) fn record_para_props(s: &mut Session, story: StoryRef, path: &Path, b
     }
     let Some(after) = s.doc.para(story, path).map(|p| p.props.clone()) else { return Ok(()) };
     let revisions = s.doc.revisions.clone();
-    let mut r = Recorder { author: s.author.clone(), date: super::now_iso(), before: &revisions, revisions: &mut s.doc.revisions, rid: None };
+    let mut r = Recorder {
+        author: s.author.clone(),
+        date: super::now_iso(),
+        before: &revisions,
+        revisions: &mut s.doc.revisions,
+        rid: None,
+        keep_section_refs: false,
+        clear_prior: false,
+    };
     if let Some(Replacement(want)) = r.change(before, &after, ParaProps::formatting, |p| &p.fmt_change) {
         let p = s.doc.para_mut(story, path)?;
         p.props.fmt_change = want;
@@ -291,11 +437,167 @@ pub(crate) fn record_para_props(s: &mut Session, story: StoryRef, path: &Path, b
     Ok(())
 }
 
+/// Whether `p` carries any tracked revision metadata (run or paragraph-mark `ins`/`del`/`fmt_change`,
+/// paragraph `fmt_change`/`num_change`, or embedded section `fmt_change`).
+fn para_has_revisions(p: &Paragraph) -> bool {
+    p.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some() || r.props.fmt_change.is_some())
+        || p.mark.ins.is_some()
+        || p.mark.del.is_some()
+        || p.mark.fmt_change.is_some()
+        || p.props.fmt_change.is_some()
+        || p.props.num_change.is_some()
+        || p.section.as_deref().is_some_and(|s| s.fmt_change.is_some())
+}
+
+/// Clears all tracked revision metadata from `p` (runs, paragraph mark, paragraph props, numbering
+/// change, and embedded section) without altering visible formatting.
+pub(crate) fn clear_para_revisions(p: &mut Paragraph) {
+    if !para_has_revisions(p) {
+        return;
+    }
+    for r in &mut p.runs {
+        r.props.ins = None;
+        r.props.del = None;
+        r.props.fmt_change = None;
+    }
+    p.mark.ins = None;
+    p.mark.del = None;
+    p.mark.fmt_change = None;
+    p.props.fmt_change = None;
+    p.props.num_change = None;
+    if let Some(sect) = p.section.as_deref_mut() {
+        sect.fmt_change = None;
+    }
+    p.normalize();
+    p.touch();
+}
+
+/// Whether `b` (a paragraph, table, or any nested block inside table cells at any depth) carries
+/// any tracked revision record.
+fn block_has_revisions(b: &Block) -> bool {
+    let mut stack = vec![b];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Block::Para(p) => {
+                if para_has_revisions(p) {
+                    return true;
+                }
+            }
+            Block::Table(t) => {
+                if t.props.fmt_change.is_some() {
+                    return true;
+                }
+                for row in &t.rows {
+                    if row.props.fmt_change.is_some() || row.props.exceptions.as_deref().is_some_and(|e| e.fmt_change.is_some()) {
+                        return true;
+                    }
+                    for cell in &row.cells {
+                        if cell.props.fmt_change.is_some() || cell.props.merge_change.is_some() {
+                            return true;
+                        }
+                        for cb in &cell.blocks {
+                            stack.push(cb);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Clears every tracked revision record in `b` (paragraphs, runs, marks, embedded sections, tables,
+/// rows including per-row `exceptions`, cells, and nested blocks at any depth) without altering
+/// visible properties. No-op (without cloning `Arc`) when none are present.
+pub(crate) fn clear_block_revisions(b: &mut Arc<Block>) {
+    if !block_has_revisions(b) {
+        return;
+    }
+    let mut stack = vec![Arc::make_mut(b)];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Block::Para(p) => clear_para_revisions(p),
+            Block::Table(t) => {
+                t.props.fmt_change = None;
+                for row in &mut t.rows {
+                    row.props.fmt_change = None;
+                    if let Some(ex) = row.props.exceptions.as_deref_mut() {
+                        ex.fmt_change = None;
+                    }
+                    for cell in &mut row.cells {
+                        cell.props.fmt_change = None;
+                        cell.props.merge_change = None;
+                        for cb in &mut cell.blocks {
+                            if block_has_revisions(cb) {
+                                stack.push(Arc::make_mut(cb));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Compare Documents: record how paragraph `new` (the revised version, same text) is formatted
-/// differently from `old` as tracked formatting changes by `author`.
+/// differently from `old` as tracked formatting changes by `author`. Pre-existing revision records
+/// on `new` are cleared before comparison, and pre-existing records on `old` are never copied over.
 pub(crate) fn compare_formatting(old: &Paragraph, new: &mut Paragraph, revisions: &mut Vec<Revision>, author: &str, date: &str) {
-    let mut r = Recorder { author: author.to_string(), date: date.to_string(), before: &[], revisions, rid: None };
+    clear_para_revisions(new);
+    let mut r = Recorder {
+        author: author.to_string(),
+        date: date.to_string(),
+        before: &[],
+        revisions,
+        rid: None,
+        keep_section_refs: true,
+        clear_prior: true,
+    };
     r.para(old, new);
+}
+
+/// Compare Documents: record how block `new` (the revised version) is formatted differently from
+/// `old` as tracked formatting changes by `author`: a paragraph's runs, mark, properties, and
+/// embedded section, or a matched table's, rows' and cells' properties (`w:sectPrChange`,
+/// `w:tblPrChange`, `w:trPrChange`, `w:tcPrChange`). Pre-existing revision records on `new` (at
+/// any nesting depth) are cleared before comparison, and pre-existing records on `old` are never
+/// copied over, so any surviving `fmt_change` is always one Compare created. A table is compared
+/// when its row count and grid match; each row's properties are compared even when another row's
+/// cell count differs (only that row's cells are then skipped).
+pub(crate) fn compare_block(old: &Arc<Block>, new: &mut Arc<Block>, depth: usize, revisions: &mut Vec<Revision>, author: &str, date: &str) {
+    clear_block_revisions(new);
+    let mut r = Recorder {
+        author: author.to_string(),
+        date: date.to_string(),
+        before: &[],
+        revisions,
+        rid: None,
+        keep_section_refs: true,
+        clear_prior: true,
+    };
+    r.block(old, new, depth);
+}
+
+/// Compare Documents: record how the final section `new` (the revised version) is formatted
+/// differently from `old` as a tracked formatting change by `author`. Returns whether the
+/// section's properties differ (the caller takes the revised section then).
+pub(crate) fn compare_section(old: &SectionProps, new: &mut SectionProps, revisions: &mut Vec<Revision>, author: &str, date: &str) -> bool {
+    let (fb, fa) = (strip_section(old), strip_section(new));
+    if fb == fa {
+        new.fmt_change = None;
+        return false;
+    }
+    let mut r = Recorder {
+        author: author.to_string(),
+        date: date.to_string(),
+        before: &[],
+        revisions,
+        rid: None,
+        keep_section_refs: false,
+        clear_prior: true,
+    };
+    new.fmt_change = PropChange::boxed(r.rid(), fb);
+    true
 }
 
 /// The properties a change sets, as the Style Inspector lists them: `[{"prop", "value"}]` in
@@ -520,10 +822,27 @@ pub fn resolve_table(t: &mut Table, accept: bool) {
     }
 }
 
-/// Accept or reject a row's change.
+/// Accept or reject a row's change. Grid offsets are the table's structure, not formatting: they
+/// stay.
 pub fn resolve_row(r: &mut Row, accept: bool) {
     if let Some(ch) = r.props.fmt_change.take().filter(|_| !accept) {
-        r.props = RowProps { fmt_change: None, ..ch.old };
+        // Grid offsets are the table's structure, not formatting: they stay, unless the
+        // snapshot itself records them. The four offsets are one layout, so they are taken
+        // all from one side: Compare's own snapshots strip all four (see `strip_row`), so a
+        // snapshot recording none of them keeps the live offsets; an imported `w:trPrChange`
+        // snapshot recording any of them restores all four on Reject (a recorded snapshot's
+        // zeroes are its real values, not omissions). Mixing the two sides field by field
+        // could rebuild a row whose offsets describe neither layout.
+        let old = ch.old;
+        let recorded = old.grid_before != 0 || old.w_before.is_some() || old.grid_after != 0 || old.w_after.is_some();
+        r.props = RowProps {
+            fmt_change: None,
+            grid_before: if recorded { old.grid_before } else { r.props.grid_before },
+            w_before: if recorded { old.w_before } else { r.props.w_before },
+            grid_after: if recorded { old.grid_after } else { r.props.grid_after },
+            w_after: if recorded { old.w_after } else { r.props.w_after },
+            ..old
+        };
     }
 }
 
@@ -577,7 +896,21 @@ pub fn table_diff(t: &TableProps) -> Vec<Value> {
 pub fn row_diff(r: &RowProps) -> Vec<Value> {
     r.fmt_change
         .as_ref()
-        .map(|ch| diff(&RowProps { fmt_change: None, ..ch.old.clone() }, &RowProps { fmt_change: None, ..r.clone() }))
+        .map(|ch| {
+            // As in `resolve_row`: strip the structural offsets only when the snapshot
+            // records none of them (Compare's own snapshots); a snapshot recording any of
+            // them shows all four, as one layout.
+            let recorded = ch.old.grid_before != 0 || ch.old.w_before.is_some() || ch.old.grid_after != 0 || ch.old.w_after.is_some();
+            let strip_for = |p: &RowProps| RowProps {
+                fmt_change: None,
+                grid_before: if recorded { p.grid_before } else { 0 },
+                w_before: if recorded { p.w_before } else { None },
+                grid_after: if recorded { p.grid_after } else { 0 },
+                w_after: if recorded { p.w_after } else { None },
+                ..p.clone()
+            };
+            diff(&strip_for(&ch.old), &strip_for(r))
+        })
         .unwrap_or_default()
 }
 pub fn cell_diff(c: &CellProps) -> Vec<Value> {
@@ -590,4 +923,162 @@ pub fn cell_diff(c: &CellProps) -> Vec<Value> {
             )
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_run_fmt_changes, compare_formatting, resolve_char};
+    use wordcraft_doc::props::{CharProps, PropChange};
+    use wordcraft_doc::{Paragraph, Run};
+
+    fn resolve_para_runs(p: &mut Paragraph, accept: bool) {
+        for r in &mut p.runs {
+            resolve_char(&mut r.props, accept);
+        }
+        p.normalize();
+    }
+
+    #[test]
+    fn apply_run_fmt_changes_splits_misaligned_and_multi_run_intervals() {
+        // Multibyte UTF-8 text: 3 runs of 2 chars each: "éà" (4B), "中文" (6B), "αβ" (4B).
+        let text = "éà中文αβ";
+        let mut p = Paragraph::new();
+        p.text = text.to_string();
+        let r0 = CharProps { bold: Some(true), ..Default::default() };
+        let r1 = CharProps { italic: Some(true), ..Default::default() };
+        let r2 = CharProps { strike: Some(true), fmt_change: PropChange::boxed(0, CharProps::default()), ..Default::default() };
+        p.runs = vec![
+            Run { len: "éà".len(), props: r0.clone() },
+            Run { len: "中文".len(), props: r1.clone() },
+            Run { len: "αβ".len(), props: r2.clone() },
+        ];
+
+        // Replace from mid-run-0 ("à", byte 2) across all of run-1 ("中文") into mid-run-2 ("α", byte 12),
+        // then clear fmt_change on the trailing "β" (bytes 12..14), plus an invalid mid-char interval ignored.
+        let want = PropChange::boxed(1, CharProps { small_caps: Some(true), ..Default::default() });
+        let b_mid0 = "é".len();
+        let b_mid2 = "éà中文α".len();
+        let b_end = text.len();
+        apply_run_fmt_changes(
+            &mut p,
+            vec![
+                (1, 3, PropChange::boxed(9, CharProps::default())), // mid-UTF-8 boundaries: skipped
+                (b_mid0, b_mid2, want.clone()),
+                (b_mid2, b_end, None),
+                (b_end, b_end + 4, PropChange::boxed(9, CharProps::default())), // out of bounds: skipped
+            ],
+        );
+        p.normalize();
+
+        let spans: Vec<(&str, Option<bool>, Option<bool>, Option<bool>, Option<u32>)> = p
+            .run_ranges()
+            .map(|(range, props)| (&p.text[range], props.bold, props.italic, props.strike, props.fmt_change.as_ref().map(|c| c.rev)))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![
+                ("é", Some(true), None, None, None),
+                ("à", Some(true), None, None, Some(1)),
+                ("中文", None, Some(true), None, Some(1)),
+                ("α", None, None, Some(true), Some(1)),
+                ("β", None, None, Some(true), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn compare_formatting_splits_single_revised_run_against_multiple_original_runs() {
+        // Original splits "abcdefghij" across 5 runs; revised has 1 uniform run.
+        let base = CharProps { bold: Some(false), italic: Some(false), ..Default::default() };
+        let bold = CharProps { bold: Some(true), italic: Some(false), ..Default::default() };
+        let italic = CharProps { bold: Some(false), italic: Some(true), ..Default::default() };
+
+        let mut orig = Paragraph::new();
+        orig.text = "abcdefghij".to_string();
+        orig.runs = vec![
+            Run { len: 2, props: base.clone() },
+            Run { len: 2, props: bold.clone() },
+            Run { len: 2, props: base.clone() },
+            Run { len: 2, props: italic.clone() },
+            Run { len: 2, props: base.clone() },
+        ];
+        orig.mark = base.clone();
+
+        let rev_orig = Paragraph::with_text("abcdefghij", base.clone());
+        let mut rev = rev_orig.clone();
+        let mut revisions = Vec::new();
+        compare_formatting(&orig, &mut rev, &mut revisions, "Comparer", "2026-01-01T00:00:00Z");
+
+        let ranges: Vec<(&str, Option<&CharProps>)> =
+            rev.run_ranges().map(|(r, c)| (&rev.text[r], c.fmt_change.as_ref().map(|ch| &ch.old))).collect();
+        assert_eq!(ranges, vec![("ab", None), ("cd", Some(&bold)), ("ef", None), ("gh", Some(&italic)), ("ij", None)]);
+
+        let mut accepted = rev.clone();
+        resolve_para_runs(&mut accepted, true);
+        assert_eq!(accepted, rev_orig);
+
+        let mut rejected = rev;
+        resolve_para_runs(&mut rejected, false);
+        assert_eq!(rejected, orig);
+    }
+    #[test]
+    fn resolve_row_restores_offsets_an_imported_snapshot_records() {
+        use super::{resolve_row, row_diff};
+        use wordcraft_doc::props::{PropChange, RowProps};
+        use wordcraft_doc::table::Row;
+        // An imported w:trPrChange whose snapshot records wBefore/gridBefore: Reject restores
+        // them, and row_diff shows the width change.
+        let mut row = Row {
+            props: RowProps {
+                w_before: Some(80.0),
+                grid_before: 1,
+                fmt_change: PropChange::boxed(0, RowProps { w_before: Some(100.0), grid_before: 2, ..Default::default() }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let diff = row_diff(&row.props);
+        assert!(diff.iter().any(|d| d["prop"] == "wBefore"), "imported wBefore change is shown: {diff:?}");
+        resolve_row(&mut row, false);
+        assert_eq!(row.props.w_before, Some(100.0), "reject restores the recorded wBefore");
+        assert_eq!(row.props.grid_before, 2, "reject restores the recorded gridBefore");
+        assert!(row.props.fmt_change.is_none());
+
+        // A recorded snapshot's offsets are restored as one layout, even when the change
+        // moved the gap from before the row's cells to after them: live gridAfter is not
+        // kept alongside the restored gridBefore.
+        let mut row = Row {
+            props: RowProps {
+                w_before: None,
+                grid_before: 0,
+                grid_after: 1,
+                fmt_change: PropChange::boxed(0, RowProps { grid_before: 1, grid_after: 0, ..Default::default() }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let diff = row_diff(&row.props);
+        assert!(diff.iter().any(|d| d["prop"] == "gridAfter"), "a recorded snapshot shows the trailing offset change: {diff:?}");
+        resolve_row(&mut row, false);
+        assert_eq!((row.props.grid_before, row.props.grid_after), (1, 0), "reject restores the recorded layout whole");
+
+        // A Compare snapshot omits the offsets: Reject keeps the live values, and row_diff
+        // shows no structural fields.
+        let mut row = Row {
+            props: RowProps {
+                w_before: Some(80.0),
+                grid_before: 1,
+                cant_split: true,
+                fmt_change: PropChange::boxed(0, RowProps { cant_split: false, ..Default::default() }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let diff = row_diff(&row.props);
+        assert!(diff.iter().all(|d| d["prop"] != "wBefore" && d["prop"] != "gridBefore"), "compare snapshot hides structural offsets: {diff:?}");
+        resolve_row(&mut row, false);
+        assert_eq!(row.props.w_before, Some(80.0), "reject keeps the live wBefore for a compare snapshot");
+        assert_eq!(row.props.grid_before, 1, "reject keeps the live gridBefore for a compare snapshot");
+        assert!(!row.props.cant_split, "reject still restores the formatting change");
+    }
 }
