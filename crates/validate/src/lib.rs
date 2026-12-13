@@ -2792,7 +2792,7 @@ fn discovery_unavailable(pkg: &Package, owner: Option<&str>) -> bool {
     }
 
     // An unexamined archive suffix may hold the target or its discovery declarations.
-    if pkg.entries_truncated || pkg.identity_incomplete {
+    if pkg.entries_truncated || pkg.identity_incomplete || pkg.directory_truncated {
         return true;
     }
     match owner {
@@ -9394,6 +9394,107 @@ mod budget_tests {
                 assert!(report.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "{report:?}");
             }
         }
+    }
+
+    /// Issue #10756 (site 2): raw central-directory truncation must mark supporting-part discovery
+    /// unavailable so a hidden duplicate `.rels` cannot invent a dangling `REF-NOTE` error.
+    #[test]
+    fn issue_10756_site2_supporting_part_discovery_directory_truncated() {
+        let ct_main = content_types_with_override("word/footnotes.xml", package::FOOTNOTES_CONTENT_TYPE);
+        let doc_ref = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:body></w:document>"#
+        )
+        .into_bytes();
+        let footnotes =
+            format!(r#"<?xml version="1.0"?><w:footnotes xmlns:w="{NS_W}"><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#).into_bytes();
+        let linked_rels = rels(&format!(r#"<Relationship Id="rFn" Type="{NS_R}/footnotes" Target="footnotes.xml"/>"#));
+        let empty_rels = doc_rels();
+
+        // Main-owner conflicting `.rels` twins past the raw directory cap, in both orders.
+        for swap in [false, true] {
+            let (first, second) = if swap { (&empty_rels, &linked_rels) } else { (&linked_rels, &empty_rels) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", ct_main.clone()),
+                    ("_rels/.rels", package_rels()),
+                    ("word/document.xml", doc_ref.clone()),
+                    ("word/footnotes.xml", footnotes.clone()),
+                    ("word/_rels/document.xml.rels", first.clone()),
+                    ("word/_rels/xocument.xml.rels", second.clone()),
+                ]),
+                b"word/_rels/xocument.xml.rels",
+                b"word/_rels/document.xml.rels",
+            );
+            let limits = Limits { entries: 5, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
+            assert!(discovery_unavailable(&pkg, Some("word/document.xml")), "swap={swap}");
+            assert!(discovery_unavailable(&pkg, None), "swap={swap}");
+            assert!(!matches!(owner_rel_part(&pkg, "word/document.xml", "footnotes"), Resolution::Absent), "swap={swap}");
+
+            let report = validate_bytes_limited(&zip, limits);
+            assert_eq!(report.verdict, Verdict::Incomplete, "swap={swap}: {report:?}");
+            assert!(!report.findings.iter().any(|f| f.rule == "REF-NOTE"), "swap={swap}: {report:?}");
+        }
+
+        // Glossary-owner conflicting `.rels` twins (no `_rels/.rels`, so story checks remain active even
+        // when main/profile are unknown) must also withhold `REF-NOTE` in both orders.
+        let ct_gloss = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/glossary/document.xml" ContentType="{}"/><Override PartName="/word/glossary/footnotes.xml" ContentType="{}"/></Types>"#,
+            package::GLOSSARY_CONTENT_TYPE,
+            package::FOOTNOTES_CONTENT_TYPE
+        )
+        .into_bytes();
+        let gloss_doc = format!(
+            r#"<?xml version="1.0"?><w:glossaryDocument xmlns:w="{NS_W}"><w:docParts><w:docPart><w:docPartBody><w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:docPartBody></w:docPart></w:docParts></w:glossaryDocument>"#
+        )
+        .into_bytes();
+        for swap in [false, true] {
+            let (first, second) = if swap { (&empty_rels, &linked_rels) } else { (&linked_rels, &empty_rels) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", ct_gloss.clone()),
+                    ("word/glossary/document.xml", gloss_doc.clone()),
+                    ("word/glossary/footnotes.xml", footnotes.clone()),
+                    ("word/glossary/_rels/document.xml.rels", first.clone()),
+                    ("word/glossary/_rels/xocument.xml.rels", second.clone()),
+                ]),
+                b"word/glossary/_rels/xocument.xml.rels",
+                b"word/glossary/_rels/document.xml.rels",
+            );
+            let limits = Limits { entries: 4, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "gloss swap={swap}");
+            assert!(discovery_unavailable(&pkg, Some("word/glossary/document.xml")), "gloss swap={swap}");
+            assert!(discovery_unavailable(&pkg, None), "gloss swap={swap}");
+
+            let report = validate_bytes_limited(&zip, limits);
+            assert!(!report.findings.iter().any(|f| f.rule == "REF-NOTE"), "gloss swap={swap}: {report:?}");
+        }
+
+        // Complete-discovery control: with default limits and empty `.rels`, dangling `REF-NOTE` still fires.
+        let control = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct_main),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", doc_ref),
+                ("word/footnotes.xml", footnotes),
+                ("word/_rels/document.xml.rels", empty_rels),
+                ("word/pad.xml", b"<pad/>".to_vec()),
+                ("word/xad.xml", b"<pad/>".to_vec()),
+            ]),
+            b"word/xad.xml",
+            b"word/pad.xml",
+        );
+        let mut acc = Acc::with_limits(Limits::default());
+        let pkg = package::load(&control, &mut acc).unwrap();
+        assert!(!pkg.directory_truncated);
+        assert!(!discovery_unavailable(&pkg, Some("word/document.xml")));
+        assert!(!discovery_unavailable(&pkg, None));
+        let report = validate_bytes_limited(&control, Limits::default());
+        assert!(report.findings.iter().any(|f| f.rule == "REF-NOTE"), "{report:?}");
     }
     /// Finding 1: event and depth limits leave declaration lookups unknown, just like entry caps.
     #[test]
