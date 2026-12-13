@@ -5,7 +5,8 @@
 #
 # Kept in step with the release workflow (.github/workflows/release.yml) and packaging/:
 #   * `Cargo.lock` drives the dependencies (`cargoLock`), so there is no vendorHash to bump — only
-#     crates.io, no git sources;
+#     crates.io plus git sources (storytold/craft-libs, egui, winit, ...) pinned by revision in
+#     Cargo.lock (`allowBuiltinFetchGit` below);
 #   * the desktop file, hicolor icons, MIME types and AppStream metadata are the same files the
 #     .deb/.rpm ship (packaging/linux/), so `apt` and NixOS users see one identical WordCraft;
 #   * `CRAFT_FONTS_DIR` embeds the fonts from storytold/craft-fonts (the `craft-fonts` flake input, pinned to
@@ -57,6 +58,22 @@
 
 let
   root = ../.;
+
+  # harfbuzz-subset-sys (git dependency) compiles `../../src/harfbuzz-subset.cc` from the root of
+  # its repository, outside the crate directory, which `cargoLock` does not vendor. Fetch that
+  # repository at the revision Cargo.lock pins and put its `src` where the build script looks.
+  harfbuzzSrc =
+    let
+      lock = builtins.fromTOML (builtins.readFile (root + "/Cargo.lock"));
+      pkg = lib.findFirst (p: p.name == "harfbuzz-subset-sys") null lock.package;
+    in
+    if pkg == null then
+      null
+    else
+      builtins.fetchGit {
+        url = "https://github.com/storytold/harfbuzz.git";
+        rev = lib.last (lib.splitString "#" pkg.source);
+      };
 
   # The version lives in exactly one place: `[workspace.package] version` in the root Cargo.toml.
   version = (builtins.fromTOML (builtins.readFile (root + "/Cargo.toml"))).workspace.package.version;
@@ -123,6 +140,27 @@ rustPlatform.buildRustPackage {
 
   doCheck = false;
 
+  # Cargo.toml `[patch]`es that nothing uses (listed as `[[patch.unused]]` in Cargo.lock, e.g. the
+  # egui demo crates) are not vendored by `cargoLock`, so cargo would fail to resolve them offline.
+  # Drop them from the build copy of Cargo.toml and Cargo.lock; the used packages are unchanged.
+  preBuild = ''
+    names=$(awk '/^\[\[patch.unused\]\]/ { u = 1; next } u && /^name = / { gsub(/"/, "", $3); print $3; u = 0 }' Cargo.lock)
+    for n in $names; do
+      sed -i "/^$n = { git = /d" Cargo.toml
+    done
+    awk 'BEGIN { RS = ""; ORS = "\n\n" } !/^\[\[patch.unused\]\]/' Cargo.lock > Cargo.lock.new
+    mv Cargo.lock.new Cargo.lock
+  ''
+  + lib.optionalString (harfbuzzSrc != null) ''
+    # The build script runs in the vendored crate directory and reads ../../src.
+    vendored=$(echo "$NIX_BUILD_TOP"/cargo-vendor-dir/harfbuzz-subset-sys-*)
+    cp -rL "$vendored" "$vendored.tmp"
+    rm -rf "$vendored"
+    mv "$vendored.tmp" "$vendored"
+    cp -r ${harfbuzzSrc}/src "$NIX_BUILD_TOP/src"
+    chmod -R u+w "$vendored" "$NIX_BUILD_TOP/src"
+  '';
+
   strictDeps = true;
 
   nativeBuildInputs = [
@@ -156,6 +194,7 @@ rustPlatform.buildRustPackage {
     # Desktop integration: byte-for-byte the files the .deb/.rpm/.AppImage install.
     install -Dm644 packaging/linux/${appId}.desktop $out/share/applications/${appId}.desktop
     install -Dm644 packaging/linux/${appId}.mime.xml $out/share/mime/packages/${appId}.xml
+    mkdir -p $out/share/icons
     cp -r assets/app-icon/hicolor $out/share/icons/
     install -d $out/share/metainfo
     substitute packaging/linux/${appId}.metainfo.xml.in \
