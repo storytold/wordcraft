@@ -71,6 +71,10 @@ pub struct Style {
     /// takes that list at this level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_numbering_level: Option<u8>,
+    /// The `pending_numbering_level` the style had before its paragraph change; rejecting restores
+    /// it so the inherited list can come back once a base names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_pending_numbering_level: Option<u8>,
     /// Table style: conditional formatting for header row, banding etc.
     pub table: Option<TableStyleParts>,
 }

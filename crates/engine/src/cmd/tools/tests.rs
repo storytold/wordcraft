@@ -3555,15 +3555,14 @@ fn compare_revised_only_inheriting_style_resolves_against_merged_base_without_or
     let _ = std::fs::remove_file(rev_path);
 }
 
-/// #5841: style definition changes are diffed and tracked as property-change revisions.
-#[test]
-fn compare_style_definition_changes() {
+/// Write the original and revised documents of the Heading1 style edit (`tag` keeps parallel tests apart).
+fn heading_style_files(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     let mut original = Document::from_text("Title text\nBody text");
     if let Some(h) = Arc::make_mut(&mut original.styles).get_mut("Heading1") {
         h.chr.size = Some(16.0);
         h.para.space_after = Some(6.0);
     }
-    let orig_path = std::env::temp_dir().join(format!("wc-compare-style-orig-{}.docx", std::process::id()));
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-style-{tag}-orig-{}.docx", std::process::id()));
     std::fs::write(&orig_path, wordcraft_docx::write(&original).unwrap()).unwrap();
 
     let mut revised = Document::from_text("Title text\nBody text");
@@ -3571,9 +3570,14 @@ fn compare_style_definition_changes() {
         h.chr.size = Some(24.0);
         h.para.space_after = Some(18.0);
     }
-    let rev_path = std::env::temp_dir().join(format!("wc-compare-style-rev-{}.docx", std::process::id()));
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-style-{tag}-rev-{}.docx", std::process::id()));
     std::fs::write(&rev_path, wordcraft_docx::write(&revised).unwrap()).unwrap();
+    (orig_path, rev_path)
+}
 
+/// Compare the Heading1 style files into a fresh session, tracking changes as "Reviewer".
+fn compare_heading_styles(tag: &str) -> (Session, Value, [std::path::PathBuf; 2]) {
+    let (orig_path, rev_path) = heading_style_files(tag);
     let mut s = Session::new(Document::new());
     let r = s
         .run(
@@ -3585,6 +3589,19 @@ fn compare_style_definition_changes() {
             }),
         )
         .unwrap();
+    (s, r, [orig_path, rev_path])
+}
+
+fn remove_files(paths: &[std::path::PathBuf]) {
+    for p in paths {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// #5841: style definition changes are diffed and tracked as property-change revisions, and survive a docx round trip.
+#[test]
+fn compare_style_definition_changes() {
+    let (s, r, files) = compare_heading_styles("track");
 
     // The text didn't change, but Heading1 style definition changed.
     assert_eq!(r["changes"], 1);
@@ -3604,6 +3621,14 @@ fn compare_style_definition_changes() {
     assert_eq!(rb_h1.chr_change.as_deref().map(|c| c.old.size), Some(Some(16.0)));
     assert_eq!(rb_h1.para.space_after, Some(18.0));
     assert_eq!(rb_h1.para_change.as_deref().map(|c| c.old.space_after), Some(Some(6.0)));
+
+    remove_files(&files);
+}
+
+/// #5841: rejecting or accepting the style changes restores or keeps the properties.
+#[test]
+fn compare_style_definition_changes_resolve() {
+    let (s, _, files) = compare_heading_styles("resolve");
 
     // Rejecting all changes reverts the style definition to the original properties.
     let mut rejected_s = Session::new(s.doc.clone());
@@ -3630,6 +3655,14 @@ fn compare_style_definition_changes() {
     assert!(acc_h1.chr_change.is_none());
     assert!(acc_h1.para_change.is_none());
 
+    remove_files(&files);
+}
+
+/// #5841: with `formatting: false` style differences are ignored.
+#[test]
+fn compare_style_definition_changes_formatting_disabled() {
+    let (orig_path, rev_path) = heading_style_files("nofmt");
+
     // With formatting: false, style differences are ignored.
     let mut no_fmt_s = Session::new(Document::new());
     let r_no_fmt = no_fmt_s
@@ -3651,8 +3684,7 @@ fn compare_style_definition_changes() {
     assert!(no_fmt_h1.chr_change.is_none());
     assert!(no_fmt_h1.para_change.is_none());
 
-    let _ = std::fs::remove_file(orig_path);
-    let _ = std::fs::remove_file(rev_path);
+    remove_files(&[orig_path, rev_path]);
 }
 
 /// #5841: style comparison imports numbering definitions and remaps style numbering references.
@@ -4802,4 +4834,60 @@ fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
     assert!(runs.iter().any(|(t, ins, _)| *t == "四" && ins.is_some()), "四 must be marked as inserted");
     assert!(runs.iter().any(|(t, ins, del)| t.contains("会议改到周") && ins.is_none() && del.is_none()));
     assert!(runs.iter().any(|(t, ins, del)| t.contains("下午。") && ins.is_none() && del.is_none()));
+}
+
+fn pending_style(id: &str, based_on: &str, level: Option<u8>) -> wordcraft_doc::Style {
+    wordcraft_doc::Style {
+        id: id.into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        based_on: Some(based_on.into()),
+        numbering_from_base: true,
+        pending_numbering_level: level,
+        ..Default::default()
+    }
+}
+
+/// #5841: an inherit-only style whose pending list level differs is a recorded change, and
+/// rejecting it restores the original level.
+#[test]
+fn compare_style_pending_numbering_level_change_rejects_to_old_level() {
+    let old = pending_style("Child", "Base", Some(1));
+    let mut new = pending_style("Child", "Base", Some(3));
+    let mut revisions = Vec::new();
+    assert!(crate::cmd::fmt_revisions::compare_style(&old, &mut new, &[], &mut revisions, "Reviewer", "2026-01-01T00:00:00Z"));
+    assert!(new.para_change.is_some());
+    assert_eq!(new.old_pending_numbering_level, Some(1));
+
+    let base = wordcraft_doc::Style { id: "Base".into(), kind: wordcraft_doc::StyleKind::Paragraph, ..Default::default() };
+    let mut sheet = wordcraft_doc::styles::StyleSheet { styles: vec![base, new], ..Default::default() };
+    crate::cmd::fmt_revisions::resolve_styles(&mut sheet, false);
+    assert_eq!(sheet.styles[1].pending_numbering_level, Some(1));
+    assert!(sheet.styles[1].para_change.is_none());
+}
+
+/// #5841: a second same-author edit keeps the original pending level as the old side.
+#[test]
+fn compare_style_pending_numbering_level_reuses_original_old_level() {
+    let orig = pending_style("Child", "Base", Some(1));
+    let mut mid = pending_style("Child", "Base", Some(2));
+    let mut revisions = Vec::new();
+    crate::cmd::fmt_revisions::compare_style(&orig, &mut mid, &[], &mut revisions, "Reviewer", "2026-01-01T00:00:00Z");
+    let mut last = pending_style("Child", "Base", Some(4));
+    let before = revisions.clone();
+    crate::cmd::fmt_revisions::compare_style(&mid, &mut last, &before, &mut revisions, "Reviewer", "2026-01-01T00:00:00Z");
+    assert_eq!(last.old_pending_numbering_level, Some(1), "the original level, not the intermediate one");
+    let mut style = last;
+    crate::cmd::fmt_revisions::resolve_style(&mut style, false);
+    assert_eq!(style.pending_numbering_level, Some(1));
+}
+
+/// #5841: equal pending levels are no change.
+#[test]
+fn compare_style_equal_pending_numbering_level_records_nothing() {
+    let old = pending_style("Child", "Base", Some(2));
+    let mut new = pending_style("Child", "Base", Some(2));
+    let mut revisions = Vec::new();
+    assert!(!crate::cmd::fmt_revisions::compare_style(&old, &mut new, &[], &mut revisions, "Reviewer", "2026-01-01T00:00:00Z"));
+    assert!(new.para_change.is_none());
+    assert!(revisions.is_empty());
 }

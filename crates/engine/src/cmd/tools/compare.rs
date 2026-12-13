@@ -248,7 +248,9 @@ fn sync_style_definitions(
         for (idx, old_st) in matched {
             let updated = &mut result_styles.styles[idx];
             let fmt_differs = (updated.kind != wordcraft_doc::StyleKind::Character
-                && (old_st.para.formatting() != updated.para.formatting() || old_st.numbering_from_base != updated.numbering_from_base))
+                && (old_st.para.formatting() != updated.para.formatting()
+                    || old_st.numbering_from_base != updated.numbering_from_base
+                    || !crate::cmd::fmt_revisions::same_pending_level(&old_st, updated)))
                 || (updated.kind != wordcraft_doc::StyleKind::Numbering && old_st.chr.formatting() != updated.chr.formatting());
             let _ = crate::cmd::fmt_revisions::compare_style(&old_st, updated, &revisions_before, &mut s.doc.revisions, author, date);
             if fmt_differs {

@@ -191,14 +191,15 @@ impl Recorder<'_> {
         let new_para_ch = new.para_change.clone().or_else(|| new.para.fmt_change.clone());
         let fb = old.para.formatting();
         let fa = new.para.formatting();
-        let same_para = fb == fa && old.numbering_from_base == new.numbering_from_base;
+        let same_para = fb == fa && old.numbering_from_base == new.numbering_from_base && same_pending_level(old, new);
         let own = old_para_ch.as_ref().filter(|c| self.own(c.rev));
         let want = if same_para {
             (new_para_ch.is_none() && old_para_ch.is_some()).then(|| old_para_ch.clone())
         } else {
             let old_val = own.map(|c| c.old.clone()).unwrap_or(fb);
             let old_prov = if own.is_some() { old.old_numbering_from_base } else { old.numbering_from_base };
-            let next = if old_val == fa && old_prov == new.numbering_from_base {
+            let old_pending = if own.is_some() { old.old_pending_numbering_level } else { effective_pending_level(old) };
+            let next = if old_val == fa && old_prov == new.numbering_from_base && old_pending == effective_pending_level(new) {
                 None
             } else {
                 let rev = own.map(|c| c.rev).unwrap_or_else(|| self.rid());
@@ -212,6 +213,7 @@ impl Recorder<'_> {
             // matching provenance so rejecting writes the right list.
             let from_old_change = old_para_ch.is_some() && (same_para || own.is_some());
             new.old_numbering_from_base = if from_old_change { old.old_numbering_from_base } else { old.numbering_from_base };
+            new.old_pending_numbering_level = if from_old_change { old.old_pending_numbering_level } else { effective_pending_level(old) };
             new.para_change = want;
             new.para.fmt_change = None;
             return true;
@@ -355,7 +357,8 @@ pub(crate) fn compare_style(
         if r.record_style_para(old, new) {
             changed = true;
         }
-        let same_numbering = old.para.numbering == new.para.numbering && old.numbering_from_base == new.numbering_from_base;
+        let same_numbering =
+            old.para.numbering == new.para.numbering && old.numbering_from_base == new.numbering_from_base && same_pending_level(old, new);
         if same_numbering && new.para.num_change.is_none() && old.para.num_change.is_some() {
             new.para.num_change = old.para.num_change.clone();
         }
@@ -484,6 +487,16 @@ pub fn resolve_para(p: &mut ParaProps, accept: bool) {
     }
 }
 
+/// The pending list level of a style whose numbering is unresolved; it only matters then.
+pub(crate) fn effective_pending_level(st: &Style) -> Option<u8> {
+    if st.para.numbering.is_none() { st.pending_numbering_level } else { None }
+}
+
+/// Whether two styles carry the same pending list level (while their numbering is unresolved).
+pub(crate) fn same_pending_level(a: &Style, b: &Style) -> bool {
+    effective_pending_level(a) == effective_pending_level(b)
+}
+
 /// Accept or reject tracked formatting changes on every style in `sheet`.
 ///
 /// When `accept` is `true`, changes are accepted and revised formatting is kept.
@@ -493,15 +506,19 @@ pub fn resolve_para(p: &mut ParaProps, accept: bool) {
 pub fn resolve_styles(sheet: &mut StyleSheet, accept: bool) {
     // Rejecting restores the old side's provenance too: an explicit old list must stay explicit,
     // while an old level-only list keeps inheriting from the base.
-    let old_provenance: Vec<Option<bool>> = sheet
+    let old_provenance: Vec<Option<(bool, Option<u8>)>> = sheet
         .styles
         .iter()
-        .map(|s| (!accept && (s.para_change.is_some() || s.para.fmt_change.is_some())).then_some(s.old_numbering_from_base))
+        .map(|s| {
+            (!accept && (s.para_change.is_some() || s.para.fmt_change.is_some()))
+                .then_some((s.old_numbering_from_base, s.old_pending_numbering_level))
+        })
         .collect();
     for (s, old) in sheet.styles.iter_mut().zip(old_provenance) {
         resolve_style(s, accept);
         if let Some(old) = old {
-            s.numbering_from_base = old;
+            s.numbering_from_base = old.0;
+            s.pending_numbering_level = old.1;
         }
     }
     recompute_inherited_numbering(sheet);
@@ -651,6 +668,7 @@ pub fn resolve_style(st: &mut Style, accept: bool) {
     if let Some(ch) = st.para_change.take().or_else(|| st.para.fmt_change.take()).filter(|_| !accept) {
         st.para = ch.old;
         st.numbering_from_base = st.old_numbering_from_base;
+        st.pending_numbering_level = st.old_pending_numbering_level;
     }
     st.para.fmt_change = None;
     st.para.num_change = None;
@@ -668,6 +686,7 @@ pub fn resolve_style_rev(st: &mut Style, rev: u32, accept: bool) {
         st.para = ch.old;
         st.para.num_change = keep_num_change;
         st.numbering_from_base = st.old_numbering_from_base;
+        st.pending_numbering_level = st.old_pending_numbering_level;
     }
     if st.para.fmt_change.as_ref().is_some_and(|ch| ch.rev == rev) {
         st.para.fmt_change = None;
