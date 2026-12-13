@@ -267,9 +267,9 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
         collections: "field.bytes*1,field.entries*1";
-        scope: "original prolog of every XML and relationships part, independent of ownership and profile; grading resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
+        scope: "original prolog of every XML and relationships part, independent of profile; measured-adverse grading is gated on part establishment (consumption-scoped per #9197: Word refuses a DOCTYPE-bearing established part but opens the same DOCTYPE in an unreferenced orphan part) — a part is established when it is in pkg.reachable, is the main part, or is _rels/.rels; a relationships part is established when its owner exists and is established; unestablished parts receive the generic XML_DOCTYPE_UNMEASURED Warning/ByConstruction treatment; grading otherwise resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
         loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
-        fallback: "The probed matrix in DOCTYPE_CELLS contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md), plus 7 unmeasured matrix cells. The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured), XHTML altChunk in external PUBLIC identifier form without an internal subset (external SYSTEM is unmeasured), and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations retain Error severity with ByConstruction evidence pending complete attestations. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
+        fallback: "The probed matrix in DOCTYPE_CELLS contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md), plus 7 unmeasured matrix cells. The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured), XHTML altChunk in external PUBLIC identifier form without an internal subset (external SYSTEM is unmeasured), and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations on established parts retain Error severity with ByConstruction evidence pending complete attestations; on unestablished parts they route through XML_DOCTYPE_UNMEASURED as Warning with ByConstruction evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
         package_loss: "independent";
     }
 
@@ -290,7 +290,11 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             let message = format!("{} contains a DOCTYPE declaration", entry.name);
             match resolve_doctype_cell(DOCTYPE_CELLS, role, form) {
                 Some(cell) if cell.disposition() == DoctypeDisposition::MeasuredAdverse => {
-                    acc.add_doctype_cell(cell, Some(entry.name.clone()), format!("{message}; see corpus/EVIDENCE.md for measured outcomes"));
+                    if doctype_part_established(pkg, &entry.name) {
+                        acc.add_doctype_cell(cell, Some(entry.name.clone()), format!("{message}; see corpus/EVIDENCE.md for measured outcomes"));
+                    } else {
+                        acc.add_graded(&XML_DOCTYPE_UNMEASURED, Some(entry.name.clone()), message);
+                    }
                 }
                 Some(cell) => {
                     acc.add_doctype_cell(cell, Some(entry.name.clone()), message);
@@ -301,6 +305,53 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             }
         }
     }
+}
+
+/// Whether a relationships part is established: `_rels/.rels` itself, or a canonical
+/// part-relationships part whose owning non-directory entry exists in `pkg.entries`
+/// and is in `pkg.reachable`.
+fn rels_part_established(pkg: &Package, rels_name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.entries*1,field.reachable*1";
+        scope: "positive establishment of a relationships source from package root or reachable owner";
+        loss: "archive entry cap or incomplete relationship discovery";
+        fallback: "positive establishment only; unestablished or orphan relationships parts return false";
+        package_loss: "independent";
+    }
+
+    if rels_name.eq_ignore_ascii_case("_rels/.rels") {
+        return true;
+    }
+    let Some(owner) = rels_owner_name(rels_name) else {
+        return false;
+    };
+    rels_name.eq_ignore_ascii_case(&rels_part_name(&owner))
+        && pkg.entries.iter().any(|entry| !entry.is_dir && entry.name.eq_ignore_ascii_case(&owner))
+        && pkg.reachable.contains(&owner.to_ascii_lowercase())
+}
+
+/// Whether a part is established for measured-adverse `XML-DOCTYPE` grading (#8244 Cases 1–2,
+/// consumption-scoped per #9197). `_rels/.rels` is always established; a canonical relationships
+/// part is established iff its owning non-directory entry exists and is in `pkg.reachable`; any
+/// other part is established iff it is in `pkg.reachable` or is the resolved main document part.
+fn doctype_part_established(pkg: &Package, entry_name: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.reachable*1";
+        scope: "positive establishment of an XML or relationships part for measured-adverse XML-DOCTYPE grading";
+        loss: "archive entry cap or incomplete relationship discovery";
+        fallback: "positive establishment only; unestablished parts return false and route through XML_DOCTYPE_UNMEASURED";
+        package_loss: "independent";
+    }
+
+    if entry_name.eq_ignore_ascii_case("_rels/.rels") {
+        return true;
+    }
+    if rels_owner_name(entry_name).is_some_and(|owner| entry_name.eq_ignore_ascii_case(&rels_part_name(&owner))) {
+        return rels_part_established(pkg, entry_name);
+    }
+    pkg.reachable.contains(&entry_name.to_ascii_lowercase()) || matches!(&pkg.main, Resolution::One(main) if main.eq_ignore_ascii_case(entry_name))
 }
 
 /// Map a scanned [`scan::DoctypeForm`] to its key in [`DOCTYPE_CELLS`], returning `None` for
@@ -4574,12 +4625,13 @@ fn decode_png_pixels(bytes: &[u8], allocation: u64) -> Result<(), CodecError> {
     Ok(())
 }
 
-/// Collect lowercased internal target paths for an official relationship kind.
+/// Collect lowercased internal target paths for an official relationship kind from established
+/// relationships parts.
 fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
     observation_contract! {
         rules: "-";
         collections: "field.rels*2,type.HashSet*2";
-        scope: "source-local bounded extraction; no implicit document owner";
+        scope: "source-local bounded extraction from established relationships parts; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
@@ -4587,6 +4639,9 @@ fn relationship_targets(pkg: &Package, kind: &str) -> HashSet<String> {
 
     let mut set = HashSet::new();
     for rp in &pkg.rels {
+        if !rels_part_established(pkg, &rp.name) {
+            continue;
+        }
         for r in &rp.rels {
             if r.role.kind() == Some(kind)
                 && let Some(t) = &r.target_abs
@@ -9241,6 +9296,10 @@ mod budget_tests {
         )
         .into_bytes();
         let header = format!(r#"<w:hdr xmlns:w="{NS_W}"><w:p/></w:hdr>"#).into_bytes();
+        let doc_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rHdr" Type="{NS_R}/header" Target="header1.xml"/></Relationships>"#
+        )
+        .into_bytes();
         let header_rels = br#"<!DOCTYPE Relationships [<!ATTLIST Relationship probe CDATA #IMPLIED>]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.to_vec();
         fn doctype_finding(report: &Report) -> &Finding {
             report
@@ -9250,20 +9309,21 @@ mod budget_tests {
                 .unwrap_or_else(|| panic!("expected XML-DOCTYPE on header1.xml.rels: {report:?}"))
         }
 
-        // Case 1: entry-count cap (`entries_truncated = true`) leaves a sixth entry unexamined
-        // while one header entry and its rels sit inside the examined prefix.
+        // Case 1: entry-count cap (`entries_truncated = true`) leaves a seventh entry unexamined
+        // while one reached header entry and its rels sit inside the examined prefix.
         let truncated_entries_zip = tiny_zip(&[
             ("[Content_Types].xml", ct.clone()),
             ("_rels/.rels", package_rels()),
             ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels.clone()),
             ("word/header1.xml", header.clone()),
             ("word/_rels/header1.xml.rels", header_rels.clone()),
             ("word/extra.xml", b"<extra/>".to_vec()),
         ]);
-        let capped = validate_bytes_limited(&truncated_entries_zip, Limits { entries: 5, ..Limits::default() });
+        let capped = validate_bytes_limited(&truncated_entries_zip, Limits { entries: 6, ..Limits::default() });
         assert_eq!(capped.verdict, Verdict::Incomplete, "entry-capped package should be Incomplete: {capped:?}");
         assert!(
-            capped.coverage_notes.iter().any(|n| n.contains("only the first 5 were examined")),
+            capped.coverage_notes.iter().any(|n| n.contains("only the first 6 were examined")),
             "expected entry-truncation coverage note: {:?}",
             capped.coverage_notes
         );
@@ -9278,12 +9338,13 @@ mod budget_tests {
 
         // Case 2: raw central-directory record cap (`directory_truncated = true`) while `zip.len()`
         // stays within the entry budget (`entries_truncated = false`). An unrelated duplicate
-        // pushes raw directory records from 6 to 7.
+        // pushes raw directory records from 7 to 8.
         let truncated_dir_zip = replace_same_len(
             &tiny_zip(&[
                 ("[Content_Types].xml", ct.clone()),
                 ("_rels/.rels", package_rels()),
                 ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels.clone()),
                 ("word/header1.xml", header.clone()),
                 ("word/_rels/header1.xml.rels", header_rels.clone()),
                 ("word/pad.xml", b"<pad/>".to_vec()),
@@ -9292,7 +9353,7 @@ mod budget_tests {
             b"word/xad.xml",
             b"word/pad.xml",
         );
-        let capped_dir = validate_bytes_limited(&truncated_dir_zip, Limits { entries: 6, ..Limits::default() });
+        let capped_dir = validate_bytes_limited(&truncated_dir_zip, Limits { entries: 7, ..Limits::default() });
         assert!(
             capped_dir.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
             "expected central-directory truncation note: {:?}",
@@ -9309,12 +9370,13 @@ mod budget_tests {
         assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction));
 
         // Case 3: a duplicate of `word/header1.xml` itself hidden past the raw directory cap
-        // (`zip.len() == 5 == limits.entries`, `dir.total == 6`).
+        // (`zip.len() == 6 == limits.entries`, `dir.total == 7`).
         let hidden_dup_header_zip = replace_same_len(
             &tiny_zip(&[
                 ("[Content_Types].xml", ct),
                 ("_rels/.rels", package_rels()),
                 ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels),
                 ("word/header1.xml", header.clone()),
                 ("word/_rels/header1.xml.rels", header_rels),
                 ("word/xeader1.xml", header),
@@ -9322,7 +9384,7 @@ mod budget_tests {
             b"word/xeader1.xml",
             b"word/header1.xml",
         );
-        let capped_hidden = validate_bytes_limited(&hidden_dup_header_zip, Limits { entries: 5, ..Limits::default() });
+        let capped_hidden = validate_bytes_limited(&hidden_dup_header_zip, Limits { entries: 6, ..Limits::default() });
         assert!(
             capped_hidden.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
             "expected central-directory truncation note: {:?}",
