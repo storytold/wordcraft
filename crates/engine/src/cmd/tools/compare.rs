@@ -209,9 +209,18 @@ fn import_revised_styles(s: &mut Session, revised: &Document, is_text: bool, map
         return;
     }
     let mut result_styles = (*s.doc.styles).clone();
+    let imported_start = result_styles.styles.len();
     for new_st in &revised.styles.styles {
         if !result_styles.styles.iter().any(|st| st.id == new_st.id) {
             result_styles.styles.push(clone_revised_style_for_merge(&mut s.doc, &revised.numbering, new_st, maps));
+        }
+    }
+    // Clear cached inherited numbering when the merged style's base is absent, since
+    // `recompute_inherited_numbering` skips styles whose `based_on` cannot be resolved.
+    let style_ids: std::collections::HashSet<String> = result_styles.styles.iter().map(|st| st.id.clone()).collect();
+    for st in result_styles.styles.get_mut(imported_start..).unwrap_or_default() {
+        if st.numbering_from_base && st.based_on.as_deref().is_none_or(|b| !style_ids.contains(b)) {
+            st.para.numbering = None;
         }
     }
     crate::cmd::fmt_revisions::recompute_inherited_numbering(&mut result_styles);
@@ -364,60 +373,6 @@ fn diff_notes(
     }
 }
 
-/// Collect all list IDs defined or referenced in `doc` (numbering table, styles, and stories) so
-/// newly imported lists never collide with an undefined ID referenced by original content.
-fn referenced_num_ids(doc: &Document) -> std::collections::BTreeSet<u32> {
-    let mut ids = std::collections::BTreeSet::new();
-    for n in &doc.numbering.nums {
-        ids.insert(n.id);
-    }
-    for st in &doc.styles.styles {
-        for nr in
-            [st.para.numbering, st.para_change.as_ref().and_then(|c| c.old.numbering), st.para.fmt_change.as_ref().and_then(|c| c.old.numbering)]
-                .into_iter()
-                .flatten()
-        {
-            if nr.num != 0 {
-                ids.insert(nr.num);
-            }
-        }
-    }
-    collect_blocks_num_ids(&doc.body, &mut ids);
-    for part in doc.parts.values() {
-        collect_blocks_num_ids(&part.blocks, &mut ids);
-    }
-    ids
-}
-
-/// Every block document loading accepts is scanned, however deeply tables nest, with an explicit
-/// stack so the depth cannot overflow the call stack.
-fn collect_blocks_num_ids(blocks: &[Arc<Block>], ids: &mut std::collections::BTreeSet<u32>) {
-    let mut stack: Vec<&Block> = blocks.iter().map(|b| &**b).collect();
-    while let Some(b) = stack.pop() {
-        match b {
-            Block::Para(p) => {
-                if let Some(n) = p.props.numbering
-                    && n.num != 0
-                {
-                    ids.insert(n.num);
-                }
-                if let Some(n) = p.props.fmt_change.as_ref().and_then(|c| c.old.numbering)
-                    && n.num != 0
-                {
-                    ids.insert(n.num);
-                }
-            }
-            Block::Table(t) => {
-                for r in &t.rows {
-                    for c in &r.cells {
-                        stack.extend(c.blocks.iter().map(|b| &**b));
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Clears tracked revision metadata from a block tree so foreign revision indices from `revised`
 /// never leak into the comparison result document.
 fn strip_block_revisions(b: &mut Block) {
@@ -486,14 +441,16 @@ fn remap_style_numbering(
     }
     let Some(src_num) = revised.num(nr.num) else {
         // The revised style names a list its document doesn't have: leaving the ID would bind
-        // the style to `doc`'s unrelated list with the same number, or dangle.
-        *num_ref = None;
+        // the style to `doc`'s unrelated list with the same number, or dangle; clearing to `None`
+        // would make it inherit its base's list instead of staying unnumbered.
+        nr.num = 0;
         return;
     };
     let Some(src_abs) = revised.abstract_of(nr.num) else {
         // An instance without its abstract list has no formatting to import; keeping its
-        // abstract ID could bind to `doc`'s unrelated definition or dangle.
-        *num_ref = None;
+        // abstract ID could bind to `doc`'s unrelated definition or dangle, while `None`
+        // would inherit its base's list.
+        nr.num = 0;
         return;
     };
     let used_abs = maps
@@ -505,16 +462,16 @@ fn remap_style_numbering(
         None => {
             let Some(new_aid) = wordcraft_doc::free_id(used_abs.last().copied(), used_abs.iter().copied(), 0) else {
                 // Every abstract-list identifier is in use: the list cannot be imported safely.
-                *num_ref = None;
+                nr.num = 0;
                 return;
             };
             new_aid
         }
     };
-    let used_nums = maps.used_nums.get_or_insert_with(|| referenced_num_ids(doc));
+    let used_nums = maps.used_nums.get_or_insert_with(|| doc.referenced_num_ids());
     let Some(new_nid) = wordcraft_doc::free_id(used_nums.last().copied(), used_nums.iter().copied(), 1) else {
         // Every list identifier is in use: the list cannot be imported safely.
-        *num_ref = None;
+        nr.num = 0;
         return;
     };
     let target_numbering = Arc::make_mut(&mut doc.numbering);
@@ -2359,6 +2316,6 @@ mod scan_tests {
         }
         let mut doc = Document::new();
         doc.body = vec![block];
-        assert!(referenced_num_ids(&doc).contains(&42));
+        assert!(doc.referenced_num_ids().contains(&42));
     }
 }

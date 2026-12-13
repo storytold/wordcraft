@@ -1881,3 +1881,29 @@ fn adopted_lists_plan_style_lists_reserve_targets_and_map_tables() {
     let map = here.adopt_lists_with(&src, &mut [], &std::collections::BTreeSet::from([a, b]), &BTreeMap::new());
     assert!(map[&a] != 0 && map[&b] != 0 && map[&a] != map[&b], "{map:?}");
 }
+
+#[test]
+fn adopt_lists_with_reserves_undefined_num_and_dangling_abstract_ids() {
+    use crate::numbering::{ListKind, Num, Numbering};
+    // Original document has a table paragraph referencing undefined num 1, and a Num 7 pointing
+    // to missing abstract 0.
+    let mut here = doc(&["orig"]);
+    let mut cell_p = Paragraph::with_text("cell", Default::default());
+    cell_p.props.numbering = Some(crate::props::NumRef { num: 1, level: 0 });
+    let mut table = Table::new(1, 1, 100.0);
+    table.rows[0].cells[0].blocks = vec![crate::para_block(cell_p)];
+    here.body.push(Arc::new(Block::Table(table)));
+    Arc::make_mut(&mut here.numbering).nums.push(Num { id: 7, abstract_id: 0, start_overrides: Vec::new(), level_overrides: Vec::new() });
+
+    let mut src = Numbering::default();
+    let s_num = src.add_list(ListKind::Bullet);
+    assert_eq!(s_num, 1);
+
+    let map = here.adopt_lists_with(&src, &mut [], &std::collections::BTreeSet::from([s_num]), &BTreeMap::new());
+    let allocated_num = map[&s_num];
+    assert_ne!(allocated_num, 1, "must not allocate undefined referenced num 1");
+    assert_ne!(allocated_num, 7, "must not overwrite existing num 7");
+    let allocated_abs = here.numbering.num(allocated_num).expect("allocated num").abstract_id;
+    assert_ne!(allocated_abs, 0, "must not allocate dangling abstract_id 0");
+    assert!(here.numbering.abstract_of(7).is_none(), "Num 7 must stay dangling");
+}

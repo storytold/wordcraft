@@ -3658,3 +3658,87 @@ fn compare_revised_only_style_reuses_list_of_table_paragraph() {
     let _ = std::fs::remove_file(orig_path);
     let _ = std::fs::remove_file(rev_path);
 }
+
+#[test]
+fn compare_style_numbering_failed_import_and_missing_base_cache() {
+    use wordcraft_doc::numbering::{ListKind, Num};
+    use wordcraft_doc::props::{NumRef, ParaProps};
+    use wordcraft_doc::{Style, StyleKind};
+
+    let mut original = Document::from_text("Orig");
+    let orig_num = Arc::make_mut(&mut original.numbering).add_list(ListKind::Numbered);
+    Arc::make_mut(&mut original.styles).styles.push(Style {
+        id: "Base".into(),
+        name: "Base".into(),
+        kind: StyleKind::Paragraph,
+        para: ParaProps { numbering: Some(NumRef { num: orig_num, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    let orig_path = std::env::temp_dir().join(format!("wc-compare-rev-edge-orig-{}.json", std::process::id()));
+    std::fs::write(&orig_path, serde_json::to_vec(&original).unwrap()).unwrap();
+
+    let mut revised = Document::from_text("Orig");
+    // Dangling num 8 (missing abstract 42) in revised.
+    Arc::make_mut(&mut revised.numbering).nums.push(Num {
+        id: 8,
+        abstract_id: 42,
+        start_overrides: Default::default(),
+        level_overrides: Default::default(),
+    });
+    {
+        let styles = Arc::make_mut(&mut revised.styles);
+        // Explicitly references missing num 9 while based on numbered Base -> must become num 0.
+        styles.styles.push(Style {
+            id: "MissingNum".into(),
+            name: "MissingNum".into(),
+            kind: StyleKind::Paragraph,
+            based_on: Some("Base".into()),
+            para: ParaProps { numbering: Some(NumRef { num: 9, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+        // Explicitly references dangling num 8 (missing abstract) while based on Base -> num 0.
+        styles.styles.push(Style {
+            id: "MissingAbs".into(),
+            name: "MissingAbs".into(),
+            kind: StyleKind::Paragraph,
+            based_on: Some("Base".into()),
+            para: ParaProps { numbering: Some(NumRef { num: 8, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+        // Genuinely inherits numbering (None) from Base -> stays None (inherits Base's list).
+        styles.styles.push(Style {
+            id: "GenuineInherit".into(),
+            name: "GenuineInherit".into(),
+            kind: StyleKind::Paragraph,
+            based_on: Some("Base".into()),
+            para: ParaProps { numbering: None, ..Default::default() },
+            ..Default::default()
+        });
+        // Cached inherited numbering with a missing based_on style -> cache cleared to None.
+        styles.styles.push(Style {
+            id: "OrphanInherit".into(),
+            name: "OrphanInherit".into(),
+            kind: StyleKind::Paragraph,
+            based_on: Some("DoesNotExist".into()),
+            para: ParaProps { numbering: Some(NumRef { num: orig_num, level: 1 }), ..Default::default() },
+            numbering_from_base: true,
+            ..Default::default()
+        });
+    }
+    let rev_path = std::env::temp_dir().join(format!("wc-compare-rev-edge-rev-{}.json", std::process::id()));
+    std::fs::write(&rev_path, serde_json::to_vec(&revised).unwrap()).unwrap();
+
+    let mut s = Session::new(Document::new());
+    s.run("review.compare", &json!({"original": orig_path.to_string_lossy(), "path": rev_path.to_string_lossy(), "formatting": false})).unwrap();
+
+    assert_eq!(s.doc.styles.get("MissingNum").unwrap().para.numbering, Some(NumRef { num: 0, level: 0 }));
+    assert_eq!(s.doc.styles.get("MissingAbs").unwrap().para.numbering, Some(NumRef { num: 0, level: 0 }));
+    assert_eq!(s.doc.styles.get("GenuineInherit").unwrap().para.numbering, None);
+    assert_eq!(s.doc.styles.get("OrphanInherit").unwrap().para.numbering, None);
+    // Resolved numbering for MissingNum / MissingAbs must not inherit Base's list.
+    assert_eq!(s.doc.styles.para_style_props("MissingNum").0.numbering, Some(NumRef { num: 0, level: 0 }));
+    assert_eq!(s.doc.styles.para_style_props("GenuineInherit").0.numbering, Some(NumRef { num: orig_num, level: 0 }));
+
+    let _ = std::fs::remove_file(orig_path);
+    let _ = std::fs::remove_file(rev_path);
+}

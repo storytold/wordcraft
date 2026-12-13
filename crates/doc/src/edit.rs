@@ -1834,6 +1834,40 @@ impl Document {
         self.adopt_lists_with(src, blocks, &std::collections::BTreeSet::new(), &BTreeMap::new());
     }
 
+    /// Collect all list IDs defined or referenced in this document (numbering table, styles, and
+    /// stories, including tables and tracked formatting changes) so newly allocated lists never
+    /// collide with an undefined ID referenced by existing content.
+    pub fn referenced_num_ids(&self) -> std::collections::BTreeSet<u32> {
+        let mut ids = std::collections::BTreeSet::new();
+        for n in &self.numbering.nums {
+            ids.insert(n.id);
+        }
+        for st in &self.styles.styles {
+            for nr in
+                [st.para.numbering, st.para_change.as_ref().and_then(|c| c.old.numbering), st.para.fmt_change.as_ref().and_then(|c| c.old.numbering)]
+                    .into_iter()
+                    .flatten()
+            {
+                if nr.num != 0 {
+                    ids.insert(nr.num);
+                }
+            }
+        }
+        let mut collect = |blocks: &[Arc<Block>]| {
+            for b in blocks {
+                each_para(b, 0, &mut |p| {
+                    let old = p.props.fmt_change.as_ref().and_then(|c| c.old.numbering);
+                    ids.extend(p.props.numbering.iter().chain(old.iter()).map(|n| n.num).filter(|n| *n != 0));
+                });
+            }
+        };
+        collect(&self.body);
+        for part in self.parts.values() {
+            collect(&part.blocks);
+        }
+        ids
+    }
+
     /// [`Self::adopt_lists`] for a caller that also uses lists of `src` outside `blocks` (a
     /// style's): `extra` names those, so they are planned with the paragraphs' lists, and
     /// `reserved` holds mappings already fixed (`src` id to this document's id), whose targets no
@@ -1868,9 +1902,15 @@ impl Document {
         // A list here is taken by one list of `src` at most, so two lists there keep counting
         // apart here. Those of the same id go first, so a list both have keeps its own.
         let mut taken = std::collections::BTreeSet::new();
+        let mut used_nums = self.referenced_num_ids();
+        let mut used_abs: std::collections::BTreeSet<u32> =
+            self.numbering.abstracts.iter().map(|a| a.id).chain(self.numbering.nums.iter().map(|n| n.abstract_id)).collect();
         for (&from, &to) in reserved {
             if used.contains(&from) {
                 map.insert(from, to);
+            }
+            if to != 0 {
+                used_nums.insert(to);
             }
             taken.insert(to);
         }
@@ -1909,21 +1949,21 @@ impl Document {
                     map.insert(id, 0);
                     continue;
                 };
-                let abstracts = &self.numbering.abstracts;
-                let abstract_id = match abstracts.iter().find(|b| same_abs(a, b)) {
-                    Some(b) => Some(b.id),
-                    None => crate::parts::free_id(abstracts.iter().map(|b| b.id).max(), abstracts.iter().map(|b| b.id), 0).inspect(|fresh| {
-                        Arc::make_mut(&mut self.numbering).abstracts.push(crate::numbering::AbstractNum { id: *fresh, ..a.clone() });
-                    }),
-                };
-                let nums = &self.numbering.nums;
-                let fresh = crate::parts::free_id(nums.iter().map(|m| m.id).max(), nums.iter().map(|m| m.id), 1);
+                let existing_abs = self.numbering.abstracts.iter().find(|b| same_abs(a, b)).map(|b| b.id);
+                let abstract_id = existing_abs.or_else(|| crate::parts::free_id(used_abs.last().copied(), used_abs.iter().copied(), 0));
+                let fresh = crate::parts::free_id(used_nums.last().copied(), used_nums.iter().copied(), 1);
                 // Every id taken: no list rather than another's.
                 let (Some(abstract_id), Some(fresh)) = (abstract_id, fresh) else {
                     map.insert(id, 0);
                     continue;
                 };
-                Arc::make_mut(&mut self.numbering).nums.push(crate::numbering::Num { id: fresh, abstract_id, ..n.clone() });
+                let numbering = Arc::make_mut(&mut self.numbering);
+                if existing_abs.is_none() {
+                    numbering.abstracts.push(crate::numbering::AbstractNum { id: abstract_id, ..a.clone() });
+                    used_abs.insert(abstract_id);
+                }
+                numbering.nums.push(crate::numbering::Num { id: fresh, abstract_id, ..n.clone() });
+                used_nums.insert(fresh);
                 map.insert(id, fresh);
                 taken.insert(fresh);
             }
