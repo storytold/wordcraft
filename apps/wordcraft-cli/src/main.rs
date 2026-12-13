@@ -620,7 +620,8 @@ fn report_lines(json: &Value) -> Vec<String> {
 ///
 /// Returns `Err(Failure)` if the command fails with an error other than `CmdError::Disabled`.
 fn update_fields(s: &mut Session) -> Result<(), Failure> {
-    if let Err(e) = s.run("references.updateFields", &json!({})) {
+    // The whole document: a header's or footer's fields are saved with it too (#7939).
+    if let Err(e) = s.run("references.updateFields", &json!({"all": true})) {
         if matches!(e, CmdError::Disabled(_)) {
             eprintln!("wordcraft-cli: warning: {e}");
         } else {
