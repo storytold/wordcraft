@@ -1011,6 +1011,24 @@ fn modifying_a_missing_toc_style_tracks_and_rejects_the_formatting() {
     assert!(s.doc.revisions.is_empty(), "the rejected formatting revision is no longer referenced");
 }
 
+#[test]
+fn generating_a_toc_does_not_track_its_materialized_builtin_styles() {
+    let mut s = Session::new(Document::from_text("Chapter"));
+    s.run("para.style", &json!({"style": "Heading1"})).unwrap();
+    let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+    styles.remove("TOCHeading");
+    styles.remove("TOC1");
+    s.doc.settings.track_changes = true;
+    s.prefs.markup.track_formatting = true;
+    s.run("references.toc", &json!({})).unwrap();
+
+    for style in ["TOCHeading", "TOC1"] {
+        let style = s.doc.styles.get(style).expect("generated built-in style");
+        assert!(style.para_change.is_none() && style.chr_change.is_none());
+    }
+    assert!(s.doc.revisions.is_empty(), "TOC insertion is not a tracked style edit");
+}
+
 /// Clearing formatting in the Style Inspector keeps pending formatting revisions.
 #[test]
 fn inspector_clear_keeps_formatting_changes() {

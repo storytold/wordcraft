@@ -141,7 +141,7 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
                 LevelSuffix::Nothing => label,
             });
         let style = p.props.style.as_deref().unwrap_or("Normal");
-        if style.starts_with("TOC") {
+        if is_toc_entry_style(&s.doc.styles, style) || style.starts_with("TOC") {
             continue;
         }
         let lead = p.text.bytes().take_while(|b| *b == 0x0C).count();
@@ -186,13 +186,20 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
     v
 }
 
+fn is_toc_entry_style(styles: &wordcraft_doc::styles::StyleSheet, id: &str) -> bool {
+    (id.starts_with("TOC") && id != "TOCHeading")
+        || (1..=9).any(|level| {
+            styles.toc_level_style(level).is_some_and(|style| style.id == id && style.kind == wordcraft_doc::styles::StyleKind::Paragraph)
+        })
+}
+
 /// The TOC block range in the body: the paragraph holding the TOC field and the TOC entries after
 /// it. A TOC with `\c` is a table of figures, kept by the generated lists.
 pub(super) fn toc_range(s: &Session) -> Option<(usize, usize)> {
     let start = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| toc_field(p).is_some()))?;
     let mut end = start;
     while let Some(Block::Para(p)) = s.doc.body.get(end + 1).map(|b| &**b) {
-        if p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC") && st != "TOCHeading") {
+        if p.props.style.as_deref().is_some_and(|id| is_toc_entry_style(&s.doc.styles, id)) {
             end += 1;
         } else {
             break;
@@ -322,7 +329,7 @@ fn range_toc_to_field(s: &mut Session) -> Result<(), CmdError> {
         p.is_empty()
             || (p.objects.iter().all(|o| matches!(o, InlineObject::ControlEnd))
                 && p.text.chars().all(|c| c == OBJ)
-                && p.props.style.as_deref().is_some_and(|st| st.starts_with("TOC") && st != "TOCHeading"))
+                && p.props.style.as_deref().is_some_and(|id| is_toc_entry_style(&s.doc.styles, id)))
     };
     if at.path.depth() == 0
         && i > 0
@@ -385,7 +392,7 @@ pub(super) fn cached_toc_tabs(s: &Session) -> Vec<(String, Vec<TabStop>)> {
         if !direct.iter().any(|t| matches!(t.align, TabAlign::Left | TabAlign::Center | TabAlign::Decimal)) {
             continue;
         }
-        if !style.starts_with("TOC") || style == "TOCHeading" || tabs.iter().any(|(id, _)| id == style) {
+        if !is_toc_entry_style(&s.doc.styles, style) || tabs.iter().any(|(id, _)| id == style) {
             continue;
         }
         tabs.push((style.clone(), direct.clone()));
@@ -608,9 +615,10 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
     let style_ids: BTreeMap<u8, String> = levels
         .into_iter()
         .map(|level| {
-            let style_id = u8::try_from(level)
-                .ok()
-                .and_then(|level| s.doc.styles.toc_level_style(level))
+            let style_id = s
+                .doc
+                .styles
+                .toc_level_style(level)
                 .filter(|style| style.kind == wordcraft_doc::styles::StyleKind::Paragraph)
                 .map(|style| style.id.clone())
                 .unwrap_or_else(|| format!("TOC{level}"));

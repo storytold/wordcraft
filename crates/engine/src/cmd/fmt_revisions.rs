@@ -187,17 +187,20 @@ impl Recorder<'_> {
 
     /// Record the style-definition changes between `before` and `after` (the same style list):
     /// a style `after` formats differently from `before` carries the style as it was.
-    fn styles(&mut self, before: &[Style], after: &mut [Style]) {
+    fn styles(&mut self, before: &[Style], after: &mut [Style], materializes_missing_toc: bool) {
         for (b, a) in before.iter().zip(after.iter_mut()) {
             self.style(b, a);
         }
-        if after.len() > before.len() {
+        if materializes_missing_toc && after.len() > before.len() {
             // A command may materialize a missing built-in style and edit it in the same step.
             // Compare appended definitions with their built-in starting point so Reject can
             // restore the formatting the user saw before opening Modify Style.
             let builtins = StyleSheet::builtin();
             for a in after.iter_mut().skip(before.len()) {
-                if let Some(b) = builtins.get(&a.id) {
+                if matches!(a.id.as_bytes(), [b'T', b'O', b'C', b'1'..=b'9'])
+                    && before.iter().all(|b| b.id != a.id)
+                    && let Some(b) = builtins.get(&a.id)
+                {
                     self.style(b, a);
                 }
             }
@@ -258,7 +261,31 @@ pub(crate) fn record(s: &mut Session, id: &str, before: &Document) {
             r.blocks(&pb.blocks, &mut pa.blocks, 0);
         }
     }
-    r.styles(&before.styles.styles, &mut std::sync::Arc::make_mut(&mut doc.styles).styles);
+    r.styles(&before.styles.styles, &mut std::sync::Arc::make_mut(&mut doc.styles).styles, id == "styles.modify");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imported_builtin_style_is_not_a_modify_toc_revision() {
+        let before = StyleSheet::builtin();
+        let mut after = before.clone();
+        let mut imported = after.get("TOC3").expect("built-in").clone();
+        after.remove("TOC3");
+        imported.para.space_before = Some(17.0);
+        after.upsert(imported);
+
+        let mut revisions = Vec::new();
+        let mut recorder = Recorder { author: "Ana".into(), date: "now".into(), before: &[], revisions: &mut revisions, rid: None };
+        recorder.styles(&before.styles, &mut after.styles, false);
+
+        let imported = after.get("TOC3").expect("imported TOC3");
+        assert_eq!(imported.para.space_before, Some(17.0));
+        assert!(imported.para_change.is_none() && imported.chr_change.is_none());
+        assert!(revisions.is_empty(), "imported formatting isn't a Track Formatting edit");
+    }
 }
 
 /// Builds the tracked paragraph-property change for a command that also changes the paragraph's

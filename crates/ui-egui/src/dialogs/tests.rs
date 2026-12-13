@@ -3239,6 +3239,12 @@ fn toc_modify_previews_missing_style_until_an_edit_is_confirmed() {
 #[test]
 fn toc_generation_uses_the_display_name_matched_style_identity() {
     let mut source = app_with("Chapter\nDetail");
+    let num = {
+        let numbering = std::sync::Arc::make_mut(&mut source.session.doc.numbering);
+        numbering.add_list(wordcraft_doc::ListKind::Numbered)
+    };
+    source.session.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().props.numbering =
+        Some(wordcraft_doc::props::NumRef { num, level: 0 });
     for (text, style) in [("Chapter", "Heading1"), ("Detail", "Heading3")] {
         source.run("select.text", json!({"text": text})).unwrap();
         source.run("para.style", json!({"style": style})).unwrap();
@@ -3266,9 +3272,17 @@ fn toc_generation_uses_the_display_name_matched_style_identity() {
 
     let app = h.state_mut();
     app.session.run("references.toc", &json!({})).unwrap();
-    let entry = app.session.doc.body.iter().filter_map(|block| block.as_para()).find(|p| p.plain_text().starts_with("Detail")).unwrap();
+    let entry = app.session.doc.body.iter().filter_map(|block| block.as_para()).find(|p| p.plain_text().starts_with("1\tDetail")).unwrap();
     assert_eq!(entry.props.style.as_deref(), Some("ContentsThree"));
     assert_eq!(app.session.doc.styles.resolve_para(&entry.props).space_before, 17.0);
+    let saved_tabs = entry.props.tabs.clone().expect("numbered heading generated left tab");
+
+    app.session.run("references.toc", &json!({})).unwrap();
+    let entries: Vec<_> =
+        app.session.doc.body.iter().filter_map(|block| block.as_para()).filter(|p| p.plain_text().starts_with("1\tDetail")).collect();
+    assert_eq!(entries.len(), 1, "Update Table replaces the generated entry rather than duplicating it");
+    assert_eq!(entries[0].props.style.as_deref(), Some("ContentsThree"));
+    assert_eq!(entries[0].props.tabs.as_ref(), Some(&saved_tabs), "Update Table retains the aliased style's entry tabs");
 }
 
 // ---------------------------------------------------------------- Normal template (#4237)
