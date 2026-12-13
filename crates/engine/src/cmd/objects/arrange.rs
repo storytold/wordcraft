@@ -161,12 +161,19 @@ pub(super) fn move_object(s: &mut Session, pos: Pos, page: Option<u64>, x: f32, 
     Ok(at)
 }
 
-/// [`move_object`]'s one placement: move the object's character to the anchor under (x, y) on
-/// `page` and offset it from there. Objects in headers/footers, or on pages without anchoring
-/// text, retain page-relative anchoring; a body object is placed by its paragraph (#5705).
+/// Whether a floating picture can move on its page while retaining its body table-cell anchor.
+pub fn movable_cell_picture(pos: &Pos, obj: &InlineObject) -> bool {
+    pos.story == StoryRef::Body && pos.path.depth() > 0 && matches!(obj, InlineObject::Image { float, .. } if float.wrap != Wrap::Inline)
+}
+
+/// Place the object under (x, y) on the page. A body cell picture keeps its anchor paragraph.
+/// Other body objects move their anchor to a paragraph near the drop. Header/footer objects
+/// and objects on pages without anchoring text keep page-relative offsets.
 fn move_object_once(s: &mut Session, pos: &Pos, page: usize, x: f32, y: f32, (w, h): (f32, f32)) -> Result<Pos, CmdError> {
     use wordcraft_doc::para::Anchor;
-    if pos.path.depth() > 0 || !movable_story(s, pos.story) {
+    let in_cell = pos.path.depth() > 0;
+    if !movable_story(s, pos.story) || in_cell && !s.doc.para_at(pos).and_then(|p| p.object_at(pos.off)).is_some_and(|o| movable_cell_picture(pos, o))
+    {
         return Err(CmdError::Disabled("only objects in the body text, headers and footers can be moved".into()));
     }
     let story = pos.story;
@@ -175,6 +182,22 @@ fn move_object_once(s: &mut Session, pos: &Pos, page: usize, x: f32, y: f32, (w,
     // Keep a corner of it on the page.
     let x = x.max(12.0 - w).min(pg.w - 12.0);
     let y = y.max(12.0 - h).min(pg.h.min(MAX_OFFSET) - 12.0);
+    if in_cell {
+        let hit = layout
+            .object(pos, s.page_hint)
+            .filter(|hit| hit.page == page)
+            .ok_or_else(|| CmdError::Params("a table-cell picture must stay on its anchor's page".into()))?;
+        // Cell floats use the cell's horizontal origin and the anchor paragraph's top.
+        edit_float(s, pos, |f| {
+            f.h_rel = Anchor::Column;
+            f.v_rel = Anchor::Paragraph;
+            f.h_align = None;
+            f.v_align = None;
+            f.x = (x - hit.origin.x).clamp(-MAX_OFFSET, MAX_OFFSET);
+            f.y = (y - hit.origin.y).clamp(-MAX_OFFSET, MAX_OFFSET);
+        })?;
+        return Ok(pos.clone());
+    }
     // The paragraph under the middle of its top edge: in the column it mostly lands in.
     let (anchor, on_page) = match anchor_paragraph(&s.doc, &layout, page, (x + w / 2.0, y), story) {
         Some(path) => (Pos { story, path, off: 0 }, false),

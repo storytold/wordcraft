@@ -973,11 +973,13 @@ fn grab_at(app: &WordApp, layout: &DocLayout, body: &PageBody, at: Pos2) -> Opti
     Some(member_at(app, &o, x, y, edge).unwrap_or(o))
 }
 
-/// Objects that can be dragged to a new place: those in the own paragraphs of the body or of a
-/// header/footer.
+/// A canvas member moves within its canvas. Floating pictures anchored in body cells can
+/// move on their own page, alongside the usual body and header/footer objects.
 fn movable(app: &WordApp, o: &ObjectHit) -> bool {
-    // A canvas member moves inside its canvas, wherever the canvas is.
-    (o.member.is_some() || o.path.depth() == 0) && selectable_story(app, o.story)
+    selectable_story(app, o.story)
+        && (o.member.is_some()
+            || o.path.depth() == 0
+            || hit_object(app, o).is_some_and(|obj| wordcraft_engine::cmd::objects::movable_cell_picture(&o.pos(), obj)))
 }
 
 /// Whether a Behind Text object of this kind is grabbed by pressing its body. Pictures, shapes and
