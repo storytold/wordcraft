@@ -4,7 +4,7 @@
 
 mod semantics;
 
-use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
 use quote::{ToTokens, quote};
 use serde_json::{Value, json};
 use std::{
@@ -68,6 +68,31 @@ struct Template {
     body: TokenStream,
 }
 
+fn strip_spans(stream: TokenStream) -> TokenStream {
+    stream
+        .into_iter()
+        .map(|tree| match tree {
+            TokenTree::Group(group) => {
+                let mut stripped = Group::new(group.delimiter(), strip_spans(group.stream()));
+                stripped.set_span(Span::call_site());
+                TokenTree::Group(stripped)
+            }
+            TokenTree::Ident(mut ident) => {
+                ident.set_span(Span::call_site());
+                TokenTree::Ident(ident)
+            }
+            TokenTree::Punct(mut punct) => {
+                punct.set_span(Span::call_site());
+                TokenTree::Punct(punct)
+            }
+            TokenTree::Literal(mut literal) => {
+                literal.set_span(Span::call_site());
+                TokenTree::Literal(literal)
+            }
+        })
+        .collect()
+}
+
 // No repetition, alternative arms, nested matchers, or non-ident/literal fragments.
 // Every accepted template is instantiated and parsed, including unused definitions.
 fn template(mac: &Macro) -> Check<Template> {
@@ -80,7 +105,11 @@ fn template(mac: &Macro) -> Check<Template> {
                 && body.delimiter() == Delimiter::Brace
                 && (rest.is_empty() || matches!(rest, [TokenTree::Punct(p)] if p.as_char() == ';')) =>
         {
-            let result = Template { text: mac.tokens.to_string(), matcher: matcher.stream().into_iter().collect(), body: body.stream() };
+            let result = Template {
+                text: mac.tokens.to_string(),
+                matcher: strip_spans(matcher.stream()).into_iter().collect(),
+                body: strip_spans(body.stream()),
+            };
             let _ = instantiate(&result, None)?;
             Ok(result)
         }
@@ -848,6 +877,87 @@ impl Cache {
     }
 }
 
+fn collect_macro_fns(stream: TokenStream, templates: &mut HashMap<String, Template>, macro_fns: &mut Vec<String>, depth: usize) -> Check<()> {
+    if depth > 32 {
+        return Err("macro expansion depth exceeded".into());
+    }
+    let file = syn::parse2::<File>(stream).map_err(|e| format!("unsupported item macro expansion: {e}"))?;
+    for item in &file.items {
+        match item {
+            Item::Fn(f) => macro_fns.push(ident(&f.sig.ident)),
+            Item::Macro(m) => {
+                if let Some(name) = &m.ident {
+                    if tokens(&m.mac.path) == "macro_rules" {
+                        if let Ok(t) = template(&m.mac) {
+                            templates.insert(ident(name), t);
+                        } else {
+                            templates.remove(&ident(name));
+                        }
+                    }
+                } else {
+                    let path = tokens(&m.mac.path);
+                    if let Some(t) = templates.get(&path).cloned() {
+                        let expanded = instantiate(&t, Some(m.mac.tokens.clone()))?;
+                        collect_macro_fns(expanded, templates, macro_fns, depth + 1)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn fn_spans(source: &str) -> Check<Value> {
+    if source.strip_prefix('\u{feff}').is_some_and(|rest| rest.starts_with('\u{feff}')) {
+        return Err("Rust parse failed: duplicate UTF-8 BOM".into());
+    }
+    let bom_bytes = if source.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+    let file = syn::parse_file(source).map_err(|e| format!("Rust parse failed: {e}"))?;
+    let prefix = bom_bytes + file.shebang.as_ref().map_or(0, String::len);
+    let mut fns = Vec::new();
+    let mut macro_fns = Vec::new();
+    let mut templates = HashMap::new();
+    for item in &file.items {
+        match item {
+            Item::Fn(f) => {
+                let open = prefix + f.block.brace_token.span.open().byte_range().end;
+                let close = prefix + f.block.brace_token.span.close().byte_range().start;
+                fns.push(json!([ident(&f.sig.ident), open, close]));
+            }
+            Item::Macro(m) => {
+                if let Some(name) = &m.ident {
+                    if tokens(&m.mac.path) == "macro_rules" {
+                        if let Ok(t) = template(&m.mac) {
+                            templates.insert(ident(name), t);
+                        } else {
+                            templates.remove(&ident(name));
+                        }
+                    }
+                } else {
+                    let path = tokens(&m.mac.path);
+                    if let Some(t) = templates.get(&path).cloned() {
+                        let expanded = instantiate(&t, Some(m.mac.tokens.clone()))?;
+                        collect_macro_fns(expanded, &mut templates, &mut macro_fns, 1)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(json!({"fns": fns, "macro_fns": macro_fns}))
+}
+
+fn dispatch(cache: &mut Cache, value: Value) -> Check<Value> {
+    if let Some(array) = value.as_array() {
+        return match array.as_slice() {
+            [Value::String(op), Value::String(source)] if op == "fn_spans" => fn_spans(source),
+            _ => Err("expected fn_spans request".into()),
+        };
+    }
+    cache.request(value)
+}
+
 fn run() -> Check<()> {
     let mut cache = Cache::default();
     let stdin = io::stdin();
@@ -856,11 +966,12 @@ fn run() -> Check<()> {
         let response = match line
             .map_err(|e| e.to_string())
             .and_then(|line| serde_json::from_str(&line).map_err(|e| e.to_string()))
-            .and_then(|value| cache.request(value))
+            .and_then(|value| dispatch(&mut cache, value))
         {
             Ok(value) => json!({"ok":value}),
             Err(e) => json!({"error":e}),
         };
+        proc_macro2::extra::invalidate_current_thread_spans();
         writeln!(stdout, "{response}").map_err(|e| e.to_string())?;
         stdout.flush().map_err(|e| e.to_string())?;
     }
@@ -986,5 +1097,139 @@ mod cache_tests {
         assert_eq!(template_fingerprint(&left), template_fingerprint(&right));
         left.insert("a".into(), parse("macro_rules! a { ($name:literal) => { const N: u8 = $name; }; }"));
         assert_ne!(template_fingerprint(&left), template_fingerprint(&right));
+    }
+}
+
+#[cfg(test)]
+mod fn_spans_tests {
+    use super::*;
+
+    fn extract(source: &str) -> (Vec<(String, String)>, Vec<String>) {
+        let value = fn_spans(source).unwrap();
+        let fns = value["fns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                let name = entry[0].as_str().unwrap().to_owned();
+                let open = entry[1].as_u64().unwrap() as usize;
+                let close = entry[2].as_u64().unwrap() as usize;
+                (name, source[open..close].to_owned())
+            })
+            .collect();
+        let macro_fns = value["macro_fns"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect();
+        (fns, macro_fns)
+    }
+
+    #[test]
+    fn extracts_only_top_level_fns_and_accepts_general_rust_2024() {
+        let source = concat!(
+            "macro_rules! ty { ($($t:tt)*) => { bool } }\n",
+            "mod inner { fn check_rels() { let _ = 1; } }\n",
+            "impl Foo { fn check_rels() { let _ = 2; } }\n",
+            "trait Bar { fn check_rels() { let _ = 3; } }\n",
+            "unsafe extern \"C\" { fn check_rels(); }\n",
+            "fn wrapper() { fn check_rels() { let _ = 4; } }\n",
+            "struct r#fn;\n",
+            "fn r#check_rels() -> ty!{ let _ = 5; } { let _ = stringify!(1r\"\\\"\"); }\n",
+            "fn never_ptr() -> *const ! { loop {} }\n",
+        );
+        let (fns, macro_fns) = extract(source);
+        assert_eq!(
+            fns,
+            vec![
+                ("wrapper".into(), " fn check_rels() { let _ = 4; } ".into()),
+                ("check_rels".into(), " let _ = stringify!(1r\"\\\"\"); ".into()),
+                ("never_ptr".into(), " loop {} ".into()),
+            ]
+        );
+        assert!(macro_fns.is_empty());
+    }
+
+    #[test]
+    fn bom_shebang_inner_attr_and_multibyte_offsets_are_exact() {
+        for source in [
+            "\u{feff}// café — 日本語\nfn check_rels() { /* résumé */ 42 }\n",
+            "#!/bin/sh # }\n// 日本語\nfn check_rels() { /* résumé */ 42 }\n",
+            "#!/bin/sh # }\r\n// 日本語\r\nfn check_rels() { /* résumé */ 42 }\r\n",
+            "\u{feff}#!/bin/sh # }\n// 日本語\nfn check_rels() { /* résumé */ 42 }\n",
+            "\u{feff}#!/bin/sh # }\r\n// 日本語\r\nfn check_rels() { /* résumé */ 42 }\r\n",
+            "#!/* } */\n[allow(unused)]\n// 日本語\nfn check_rels() { /* résumé */ 42 }\n",
+            "#!/* } */\n// 日本語\npub fn check_rels() { /* résumé */ 42 }\n",
+        ] {
+            let (fns, macro_fns) = extract(source);
+            assert_eq!(fns, vec![("check_rels".into(), " /* résumé */ 42 ".into())], "failed for: {source:?}");
+            assert!(macro_fns.is_empty());
+        }
+        let err = fn_spans("\u{feff}\u{feff}fn check_rels() {}").unwrap_err();
+        assert_eq!(err, "Rust parse failed: duplicate UTF-8 BOM");
+    }
+
+    #[test]
+    fn macro_expanded_fns_and_fail_closed_expansion_limits() {
+        let source =
+            concat!("macro_rules! make { ($name:ident) => { fn $name() {} }; }\n", "make!(check_rels);\n", "#[cfg(any())] fn check_rels() { 1 }\n",);
+        let (fns, macro_fns) = extract(source);
+        assert_eq!(fns, vec![("check_rels".into(), " 1 ".into())]);
+        assert_eq!(macro_fns, vec!["check_rels".to_owned()]);
+
+        let recursive = "macro_rules! loop_mac { ($n:ident) => { loop_mac!($n); }; }\nloop_mac!(a);\n";
+        let err = fn_spans(recursive).unwrap_err();
+        assert_eq!(err, "macro expansion depth exceeded");
+
+        let bad_expand = "macro_rules! bad { ($n:ident) => { let $n = 1; }; }\nbad!(a);\n";
+        let err = fn_spans(bad_expand).unwrap_err();
+        assert!(err.starts_with("unsupported item macro expansion:"), "got: {err}");
+    }
+
+    #[test]
+    fn dispatch_routes_objects_and_fn_spans_arrays() {
+        let mut cache = Cache::default();
+        let spans = dispatch(&mut cache, json!(["fn_spans", "fn f() { 1 }"])).unwrap();
+        assert_eq!(spans, json!({"fns": [["f", 8, 11]], "macro_fns": []}));
+        let audit_res = dispatch(&mut cache, json!({"lib.rs": "fn f() {}"})).unwrap();
+        assert!(audit_res["lib.rs"]["units"].is_array());
+        assert_eq!(dispatch(&mut cache, json!(["unknown", "fn f() {}"])).unwrap_err(), "expected fn_spans request");
+        assert_eq!(dispatch(&mut cache, json!(42)).unwrap_err(), "expected source map");
+    }
+
+    #[test]
+    fn invalidate_current_thread_spans_preserves_cached_templates_and_outputs() {
+        let mut cache = Cache::default();
+        let lib = "macro_rules! make { ($name:ident) => { fn $name() -> u8 { 1 } }; }";
+        let child_a = "make!(alpha);";
+        let child_b = "make!(beta);";
+        let expected_a = Cache::default().request(json!({"lib.rs": lib, "child.rs": child_a})).unwrap();
+        let expected_b = Cache::default().request(json!({"lib.rs": lib, "child.rs": child_b})).unwrap();
+
+        let first = dispatch(&mut cache, json!({"lib.rs": lib, "child.rs": child_a})).unwrap();
+        assert_eq!(first, expected_a);
+        let spans_src = "\u{feff}#!/bin/sh # }\nfn check_rels() { 42 }\n";
+        let first_spans = dispatch(&mut cache, json!(["fn_spans", spans_src])).unwrap();
+        proc_macro2::extra::invalidate_current_thread_spans();
+
+        // Cached Template tokens must have call-site spans (never invalidated SOURCE_MAP indices).
+        let lib_hash = sha256(lib.as_bytes());
+        let cached = &cache.lib_templates[&lib_hash]["make"];
+        for tree in &cached.matcher {
+            assert_eq!(tree.span().byte_range(), 0..0);
+        }
+        for tree in cached.body.clone() {
+            assert_eq!(tree.span().byte_range(), 0..0);
+        }
+
+        for _ in 0..5 {
+            let res_b = dispatch(&mut cache, json!({"lib.rs": lib, "child.rs": child_b})).unwrap();
+            assert_eq!(res_b, expected_b);
+            proc_macro2::extra::invalidate_current_thread_spans();
+
+            let res_a = dispatch(&mut cache, json!({"lib.rs": lib, "child.rs": child_a})).unwrap();
+            assert_eq!(res_a, expected_a);
+            proc_macro2::extra::invalidate_current_thread_spans();
+
+            let spans = dispatch(&mut cache, json!(["fn_spans", spans_src])).unwrap();
+            assert_eq!(spans, first_spans);
+            proc_macro2::extra::invalidate_current_thread_spans();
+        }
     }
 }

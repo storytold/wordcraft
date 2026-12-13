@@ -5,7 +5,7 @@ The audit checks declared collection consumption, typed-accessor bypasses and re
 It deliberately does not certify the semantic truth of a declaration; fixtures do that.
 """
 from pathlib import Path
-import argparse, atexit, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
+import argparse, atexit, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, unicodedata
 from contextlib import ExitStack
 from functools import lru_cache, wraps
 from collections import Counter
@@ -40,7 +40,7 @@ def cache_large_text(function):
 @cache_large_text
 def mask(text):
     """Blank Rust comments and literals, preserving all byte offsets and newlines."""
-    pattern = r'//[^\n]*|/\*|r(#+)?"[\s\S]*?"\1|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\''
+    pattern = r'//[^\n]*|/\*|r(#+)?"[\s\S]*?"\1|"(?:\\[\s\S]|[^"\\])*"|\'(?:\\.|[^\'\\])\''
     # Raw strings need a backreference with an empty group rather than an unmatched optional one.
     pattern = pattern.replace('(#+)?', '(#*)')
     # Rust block comments nest. Stopping at the first */ leaves comment tokens
@@ -152,12 +152,7 @@ def stop_recognizer(process, directory):
     directory.cleanup()
 
 
-def recognize(sources):
-    """Parse every audited token; an unsupported body or grammar node is an error.
-
-    The helper is a standalone, locked build-time tool, never a validator dependency.
-    It stays alive for in-memory self-tests so every mutation uses the real parser.
-    """
+def recognizer_request(payload):
     global _RECOGNIZER
     if _RECOGNIZER is None:
         root = Path(__file__).resolve().parents[3]
@@ -179,7 +174,7 @@ def recognize(sources):
             directory.cleanup()
             raise
         atexit.register(stop_recognizer, _RECOGNIZER, directory)
-    _RECOGNIZER.stdin.write(json.dumps(sources) + '\n')
+    _RECOGNIZER.stdin.write(json.dumps(payload) + '\n')
     _RECOGNIZER.stdin.flush()
     line = _RECOGNIZER.stdout.readline()
     if not line:
@@ -188,6 +183,58 @@ def recognize(sources):
     if 'error' in response:
         raise ValueError(response['error'])
     return response['ok']
+
+
+def recognize(sources):
+    """Parse every audited token; an unsupported body or grammar node is an error.
+
+    The helper is a standalone, locked build-time tool, never a validator dependency.
+    It stays alive for in-memory self-tests so every mutation uses the real parser.
+    """
+    return recognizer_request(sources)
+
+
+@cache_large_text
+def top_fn_spans(source):
+    """Return top-level function body byte spans and macro-expanded fn names from syn."""
+    data = recognizer_request(['fn_spans', source])
+    return (
+        tuple((name, open_byte, close_byte) for name, open_byte, close_byte in data['fns']),
+        tuple(data['macro_fns']),
+    )
+
+
+def _canonical_fn_name(name):
+    return unicodedata.normalize('NFC', name[2:] if name.startswith('r#') else name)
+
+
+def replace_in_fn(source, fn_name, needle, replacement):
+    """Replace the first occurrence of needle inside the sole top-level fn_name body."""
+    if not needle:
+        raise ValueError(f'empty replacement needle for function {fn_name!r}')
+    fns, macro_fns = top_fn_spans(source)
+    target = _canonical_fn_name(fn_name)
+    matched_fns = [(open_byte, close_byte) for name, open_byte, close_byte in fns
+                   if unicodedata.normalize('NFC', name) == target]
+    matched_macro_fns = [name for name in macro_fns
+                         if unicodedata.normalize('NFC', name) == target]
+    total = len(matched_fns) + len(matched_macro_fns)
+    if total == 0:
+        raise ValueError(f'top-level function {fn_name!r} not found')
+    if total > 1:
+        raise ValueError(f'multiple top-level definitions of function {fn_name!r}')
+    if not matched_fns:
+        raise ValueError(f'top-level function {fn_name!r} is macro-expanded and has no direct body span')
+    open_byte, close_byte = matched_fns[0]
+    raw = source.encode('utf-8')
+    needle_b = needle.encode('utf-8')
+    repl_b = replacement.encode('utf-8')
+    if not (0 <= open_byte <= close_byte <= len(raw)):
+        raise ValueError(f'invalid body span for function {fn_name!r}')
+    body = raw[open_byte:close_byte]
+    if needle_b not in body:
+        raise ValueError(f'replacement needle not found in function {fn_name!r}')
+    return (raw[:open_byte] + body.replace(needle_b, repl_b, 1) + raw[close_byte:]).decode('utf-8')
 
 
 def consumption(code, enum_variants=(), semantic=None):
@@ -548,7 +595,7 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
       'R18 fabricated absence': ('package.rs', lambda s: s+'\nfn invented() -> Resolution<()> { Resolution::Absent }'),
       'R18 fabricated completeness': ('package.rs', lambda s: s.replace('Resolution::discovered(canonical_indexed(pkg, name), !pkg.entries_truncated && !pkg.identity_incomplete)', 'Resolution::discovered(canonical_indexed(pkg, name), true)', 1)),
       'R18 Unknown-or-Absent': ('lib.rs', lambda s: s.replace('Resolution::Absent => true,\n                Resolution::Unknown(_) => false,', 'Resolution::Absent | Resolution::Unknown(_) => true,', 1)),
-      'R18 missing Unknown': ('lib.rs', lambda s: s.replace('                Resolution::Unknown(_) => false,\n', '', 1)),
+      'R18 missing Unknown': ('lib.rs', lambda s: replace_in_fn(s, 'check_rels', '                Resolution::Unknown(_) => false,\n', '')),
       'R18 direct state deletion': ('lib.rs', lambda s: s.replace('pkg.entries_truncated || pkg.identity_incomplete', 'pkg.identity_incomplete', 1)),
       'R18 direct state negation': ('lib.rs', lambda s: s.replace('pkg.entries_truncated || pkg.identity_incomplete', '!pkg.entries_truncated || pkg.identity_incomplete', 1)),
       'R18 discovery complete deletion': ('lib.rs', lambda s: s.replace('!pkg.entries_truncated\n        && !pkg.identity_incomplete', '!pkg.identity_incomplete', 1)),
@@ -1078,6 +1125,253 @@ def artifact_self_test():
                     raise AssertionError('missing or ambiguous Cargo artifact was accepted')
 
 
+def replace_in_fn_self_test(mutations):
+    _, r18_missing_unknown = mutations['R18 missing Unknown']
+    needle = '                Resolution::Unknown(_) => false,\n'
+    other_with_needle = (
+        'fn other(x: Resolution) -> bool {\n'
+        '    match x {\n'
+        + needle
+        + '                Resolution::Absent => true,\n'
+        '    }\n'
+        '}\n'
+    )
+    continued_string = (
+        'enum Resolution { Unknown(u8), Absent }\n'
+        'fn check_rels() {\n'
+        '    let _ = "first\\\n'
+        '             second";\n'
+        '}\n'
+        'fn other(x: Resolution) -> bool {\n'
+        '    let _ = "ok";\n'
+        '    match x {\n'
+        + needle
+        + '                Resolution::Absent => true,\n'
+        '    }\n'
+        '}\n'
+    )
+    continued_string_crlf = continued_string.replace('first\\\n', 'first\\\r\n')
+    fake_fn_in_continued_string = (
+        'const FAKE: &str = "prefix\\\n'
+        'fn check_rels() {\n'
+        + needle
+        + '}";\n'
+    )
+    fake_fn_with_real_fn = fake_fn_in_continued_string + 'fn check_rels() {}\n'
+    macro_sig_only = (
+        'macro_rules! ty { ($($t:tt)*) => { bool } }\n'
+        'fn check_rels() -> ty!{\n'
+        + needle
+        + '} {\n'
+        '    true\n'
+        '}\n'
+    )
+    macro_where_only = (
+        'fn check_rels<T>() where ty!{\n'
+        + needle
+        + '}: Copy {\n'
+        '    let _ = ();\n'
+        '}\n'
+    )
+    absent_fn = other_with_needle
+    absent_in_body = 'fn check_rels() {}\n' + other_with_needle
+    never_lrm_redirect = (
+        'enum Resolution { Unknown(u8), Absent }\n'
+        'fn check_rels() -> \u200e! { loop {} }\n'
+        + other_with_needle
+    )
+    never_rlm_redirect = (
+        'enum Resolution { Unknown(u8), Absent }\n'
+        'fn check_rels() -> \u200f! { loop {} }\n'
+        + other_with_needle
+    )
+    never_ls_const_redirect = (
+        'enum Resolution { Unknown(u8), Absent }\n'
+        'fn check_rels() -> *\u2028const ! { loop {} }\n'
+        + other_with_needle
+    )
+    never_nel_redirect = (
+        'enum Resolution { Unknown(u8), Absent }\n'
+        'fn check_rels() -> \u0085! { loop {} }\n'
+        + other_with_needle
+    )
+    never_ps_mut_redirect = (
+        'enum Resolution { Unknown(u8), Absent }\n'
+        'fn check_rels() -> *\u2029mut ! { loop {} }\n'
+        + other_with_needle
+    )
+    macro_sig_only_lrm = macro_sig_only.replace('ty!{', 'ty!\u200e{')
+    macro_sig_only_rlm = macro_sig_only.replace('ty!{', 'ty!\u200f{')
+
+    match_head = '    match x {\n'
+    match_tail = '                Resolution::Absent => true,\n    }\n}\n'
+    nested_check_rels = (
+        'fn check_rels(x: Resolution) -> bool {\n'
+        + match_head
+        + needle
+        + match_tail
+    )
+    nested_wrapper = 'fn wrapper() {\n' + nested_check_rels + '}\n'
+    nested_wrapper_and_empty = nested_wrapper + 'fn check_rels() {}\n'
+    shebang_lf_empty = '#!/bin/sh # }\n' + nested_wrapper_and_empty
+    shebang_crlf_empty = '#!/bin/sh # }\r\n' + nested_wrapper_and_empty
+    inner_attr_not_shebang_empty = '#!/* } */\n[allow(unused)]\n' + nested_wrapper_and_empty
+    raw_ident_dup = '#[cfg(any())]\n' + nested_check_rels + 'fn r#check_rels() {}\n'
+    lit_suffix_1r = (
+        'fn check_rels() { let _ = stringify!(1r"\\""); }\n'
+        + other_with_needle
+    )
+    lit_suffix_1br = (
+        'fn check_rels() { let _ = stringify!(1br"\\""); }\n'
+        + other_with_needle
+    )
+    lit_suffix_hex_1br = (
+        'fn check_rels() { let _ = stringify!(0x1br"\\""); }\n'
+        + other_with_needle
+    )
+    double_bom = '\ufeff\ufeff' + nested_check_rels
+    multibyte_char_escape = (
+        'fn check_rels() { let _ = [\'\\x00\',\'"\']; }\n'
+        + other_with_needle
+    )
+    macro_dup = (
+        'macro_rules! make { ($name:ident) => { fn $name() {} }; }\n'
+        'make!(check_rels);\n'
+        '#[cfg(any())]\n'
+        + nested_check_rels
+    )
+    macro_sole = (
+        'macro_rules! make { ($name:ident) => { fn $name() {} }; }\n'
+        'make!(check_rels);\n'
+    )
+
+    for label, bad, expected_error in (
+        ('continued-string reproducer', continued_string, 'replacement needle not found'),
+        ('CRLF continued-string reproducer', continued_string_crlf, 'replacement needle not found'),
+        ('fake fn inside continued string', fake_fn_in_continued_string, 'top-level function'),
+        ('fake fn inside continued string with real fn', fake_fn_with_real_fn, 'replacement needle not found'),
+        ('needle only inside braced return-type macro', macro_sig_only, 'replacement needle not found'),
+        ('needle only inside braced where-clause macro', macro_where_only, 'replacement needle not found'),
+        ('never-type return with U+200E before !', never_lrm_redirect, 'replacement needle not found'),
+        ('never-type return with U+200F before !', never_rlm_redirect, 'replacement needle not found'),
+        ('never-type *const with U+2028 before const', never_ls_const_redirect, 'replacement needle not found'),
+        ('never-type return with U+0085 before !', never_nel_redirect, 'replacement needle not found'),
+        ('never-type *mut with U+2029 before mut', never_ps_mut_redirect, 'replacement needle not found'),
+        ('needle only inside braced return-type macro with U+200E', macro_sig_only_lrm, 'replacement needle not found'),
+        ('needle only inside braced return-type macro with U+200F', macro_sig_only_rlm, 'replacement needle not found'),
+        ('absent function', absent_fn, 'top-level function'),
+        ('needle absent in body but present elsewhere', absent_in_body, 'replacement needle not found'),
+        ('shebang LF with nested wrapper and empty top-level', shebang_lf_empty, 'replacement needle not found'),
+        ('shebang CRLF with nested wrapper and empty top-level', shebang_crlf_empty, 'replacement needle not found'),
+        ('inner attribute not shebang with nested wrapper and empty top-level', inner_attr_not_shebang_empty, 'replacement needle not found'),
+        ('plain plus r# twin top-level definitions', raw_ident_dup, 'multiple top-level definitions'),
+        ('literal suffix 1r before other', lit_suffix_1r, 'replacement needle not found'),
+        ('literal suffix 1br before other', lit_suffix_1br, 'replacement needle not found'),
+        ('hex literal suffix 0x1br before other', lit_suffix_hex_1br, 'replacement needle not found'),
+        ('duplicate UTF-8 BOM', double_bom, 'duplicate UTF-8 BOM'),
+        ('multi-byte char escape adjacent to quote', multibyte_char_escape, 'replacement needle not found'),
+        ('macro-expanded plus cfg(any()) duplicate', macro_dup, 'multiple top-level definitions'),
+        ('sole macro-expanded function', macro_sole, 'macro-expanded and has no direct body span'),
+    ):
+        try:
+            r18_missing_unknown(bad)
+        except ValueError as error:
+            assert expected_error in str(error), f'{label}: unexpected ValueError {str(error)!r}'
+        else:
+            raise AssertionError(f'replace_in_fn accepted: {label}')
+
+    macro_sig_and_body_prefix = (
+        'macro_rules! ty { ($($t:tt)*) => { bool } }\n'
+        'fn check_rels(x: Resolution) -> ty!{\n'
+        + needle
+        + '} {\n'
+        + match_head
+    )
+    assert r18_missing_unknown(
+        macro_sig_and_body_prefix + needle + match_tail
+    ) == macro_sig_and_body_prefix + match_tail, (
+        'braced return-type macro did not delete only the body arm'
+    )
+    for ws in ('\u200e', '\u200f'):
+        unicode_macro_prefix = macro_sig_and_body_prefix.replace('ty!{', f'ty!{ws}{{')
+        assert r18_missing_unknown(
+            unicode_macro_prefix + needle + match_tail
+        ) == unicode_macro_prefix + match_tail, (
+            f'braced return-type macro with U+{ord(ws):04X} did not delete only the body arm'
+        )
+
+    macro_where_and_body_prefix = (
+        'fn check_rels<T>(x: Resolution) -> bool where ty!{\n'
+        + needle
+        + '}: Copy {\n'
+        + match_head
+    )
+    assert r18_missing_unknown(
+        macro_where_and_body_prefix + needle + match_tail
+    ) == macro_where_and_body_prefix + match_tail, (
+        'braced where-clause macro did not delete only the body arm'
+    )
+
+    many_where_prefix = (
+        'fn check_rels<T>(x: Resolution) -> bool where '
+        + ', '.join(f'ty!{{ T{i} }}: Copy' for i in range(64))
+        + ' {\n'
+        + match_head
+    )
+    assert r18_missing_unknown(
+        many_where_prefix + needle + match_tail
+    ) == many_where_prefix + match_tail, (
+        'many where-clause macros did not delete only the body arm'
+    )
+
+    for sig in ('fn check_rels(x: Resolution) -> ! {', 'fn check_rels(x: Resolution) -> *const ! {', "fn check_rels<'a>(x: Resolution) -> &'a ! {"):
+        prefix = sig + '\n    let _ = match x {\n'
+        suffix = '                Resolution::Absent => true,\n    };\n    loop {}\n}\n'
+        assert r18_missing_unknown(prefix + needle + suffix) == prefix + suffix, f'never-type return mishandled: {sig}'
+
+    nested_prefix = (
+        'mod a { ' + nested_check_rels + ' }\n'
+        'impl Foo { ' + nested_check_rels + ' }\n'
+        'fn check_rels(x: Resolution) -> bool {\n'
+        + match_head
+    )
+    assert r18_missing_unknown(
+        nested_prefix + needle + match_tail
+    ) == nested_prefix + match_tail, 'nested same-name candidates did not target top-level body'
+
+    for label, prefix in (
+        ('shebang LF', '#!/bin/sh # }\n' + nested_wrapper + 'fn check_rels(x: Resolution) -> bool {\n' + match_head),
+        ('shebang CRLF', '#!/bin/sh # }\r\n' + nested_wrapper + 'fn check_rels(x: Resolution) -> bool {\n' + match_head),
+        ('inner attribute not shebang', '#!/* } */\n[allow(unused)]\n' + nested_wrapper + 'fn check_rels(x: Resolution) -> bool {\n' + match_head),
+        ('standalone r#check_rels', 'fn r#check_rels(x: Resolution) -> bool {\n' + match_head),
+        ('r#fn identifier before check_rels', 'struct r#fn;\nfn check_rels(x: Resolution) -> bool {\n' + match_head),
+        ('BOM offset 0 with multibyte UTF-8', '\ufeff// 日本語 — résumé\nfn check_rels(x: Resolution) -> bool {\n    let _ = "café 日本語";\n' + match_head),
+        ('BOM + shebang LF with multibyte UTF-8', '\ufeff#!/bin/sh # }\n// 日本語\nfn check_rels(x: Resolution) -> bool {\n    let _ = "café";\n' + match_head),
+        ('BOM + shebang CRLF with multibyte UTF-8', '\ufeff#!/bin/sh # }\r\n// 日本語\r\nfn check_rels(x: Resolution) -> bool {\n    let _ = "café";\n' + match_head),
+        ('inner body attribute', 'fn check_rels(x: Resolution) -> bool {\n    #![allow(unused)]\n' + match_head),
+    ):
+        assert r18_missing_unknown(prefix + needle + match_tail) == prefix + match_tail, (
+            f'{label}: did not delete exact top-level body arm'
+        )
+
+    # Direct replace_in_fn probes: r# prefix stripping, NFC/NFD equivalence, empty needle.
+    raw_target_src = 'fn check_rels(x: Resolution) -> bool {\n' + match_head + needle + match_tail
+    raw_target_expected = 'fn check_rels(x: Resolution) -> bool {\n' + match_head + match_tail
+    assert replace_in_fn(raw_target_src, 'r#check_rels', needle, '') == raw_target_expected
+    assert replace_in_fn('fn cafe\u0301() {\n    let a = 1;\n}\n', 'caf\u00e9', 'let a = 1;', 'let a = 2;') == 'fn cafe\u0301() {\n    let a = 2;\n}\n'
+    assert replace_in_fn('fn caf\u00e9() {\n    let a = 1;\n}\n', 'cafe\u0301', 'let a = 1;', 'let a = 2;') == 'fn caf\u00e9() {\n    let a = 2;\n}\n'
+    for label, fn_call, expected_error in (
+        ('NFC/NFD top-level duplicate', lambda: replace_in_fn('fn cafe\u0301() { 1 }\nfn caf\u00e9() { 2 }\n', 'caf\u00e9', '1', '3'), 'multiple top-level definitions'),
+        ('empty needle', lambda: replace_in_fn('fn check_rels() { 1 }', 'check_rels', '', ''), 'empty replacement needle'),
+    ):
+        try:
+            fn_call()
+        except ValueError as error:
+            assert expected_error in str(error), f'{label}: unexpected ValueError {str(error)!r}'
+        else:
+            raise AssertionError(f'replace_in_fn accepted: {label}')
+
+
 def case_pool(rows, mutations, controls, jobs, timings):
     # Fresh interpreters own their recognizer pipes and content-addressed caches.
     # Files prevent blocked children; stdin carries only the parent's verified rows.
@@ -1133,6 +1427,7 @@ def case_pool(rows, mutations, controls, jobs, timings):
 def self_test(sources, rows, jobs=1, timings=False):
     artifact_self_test()
     mutations=checked_mutations()
+    replace_in_fn_self_test(mutations)
     controls=checked_controls(sources)
     if jobs == 1:
         results={label: reject_mutation(sources, label, case) for label, case in mutations.items()}
