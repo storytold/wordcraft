@@ -329,16 +329,8 @@ fn side_menu(ui: &mut Ui, band: f32, current: &str, has_document: bool, show_dis
 /// The side menu's foot: the community link (unless the user turned it off) above About.
 fn footer_links(ui: &mut Ui, show_discord: bool, choice: &MenuChoice) {
     if show_discord {
-        // Keep the full translation in the tooltip. The accessible name starts with the visible brand.
-        let brand = "Discord";
-        let full = tl!("Discord community");
-        let mut button = menu_button("Discord community", crate::icons::id("discordPill"))
-            .id_salt("backstage-discord")
-            .painted(Label::from(brand))
-            .tooltip(craft::ui::contract::TooltipSpec::new(full.to_string()));
-        if !full.starts_with(brand) {
-            button = button.label(Label::from(brand));
-        }
+        // The face paints the translated name, which is also the accessible name, so it starts with what is seen.
+        let button = menu_button("Discord community", crate::icons::id("discordPill")).id_salt("backstage-discord");
         if clicked(&button.show(ui)) {
             choice.discord.set(true);
         }

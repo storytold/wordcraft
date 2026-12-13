@@ -135,7 +135,6 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
     ("highlight", include_bytes!("../icons/highlight.svg")),
     ("highlightFields", include_bytes!("../icons/highlightFields.svg")),
     ("highlightNoColor", include_bytes!("../icons/highlightNoColor.svg")),
-    ("homeFolder", include_bytes!("../icons/homeFolder.svg")),
     ("hyphenation", include_bytes!("../icons/hyphenation.svg")),
     ("icons", include_bytes!("../icons/icons.svg")),
     ("immersive", include_bytes!("../icons/immersive.svg")),
@@ -361,8 +360,10 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
 ];
 
 /// The app icon set. Every document is drawn with the pen width 1.25 of the 20-unit view box,
-/// which the framework scales to its own stroke. The Format Painter's yellow bar is a fill drawn
-/// under the icon, so its outline keeps its full stroke instead of the fixed layer covering it.
+/// which the framework scales to its own stroke, except `railBack` and `railBackRtl`: the Back
+/// arrow is drawn 1.6 times larger, so they use 0.8 to keep the same weight on screen. The Format
+/// Painter's yellow bar is a fill drawn under the icon, so its outline keeps its full stroke
+/// instead of the fixed layer covering it.
 pub static WORDCRAFT_ICONS: AppIcons = AppIcons::new("wordcraft", Some(1.25), WORDCRAFT_ICONS_TABLE).with_fills(&[(
     "painter",
     include_bytes!("../icons/painter-fill.svg"),
