@@ -184,9 +184,9 @@ fn hazard3_xml_malformed_requires_observed_reachability() {
     assert_eq!(f_above.severity, Severity::Warning);
 }
 
-/// Hazard 4A: DOCTYPE in `word/document.xml` (main part) at >20,000 entries where `pkg.main` becomes `Unknown`;
-/// the matrix classifier then cannot establish the MainDocument role, so the declaration downgrades
-/// through `XML_DOCTYPE_UNMEASURED` instead of grading as a measured adverse cell.
+/// Hazard 4A: DOCTYPE in `word/document.xml` (main part) at >20,000 entries where ordinary
+/// `pkg.main` becomes `Unknown` from unrelated padding, while `pkg.observed_main` retains the
+/// complete, unambiguous root selection so the `MainDocument` cell keeps its measured `Error` grade.
 fn hazard4_doctype_main_fixture(filler_count: usize) -> Vec<u8> {
     let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
     let doc = format!(
@@ -229,12 +229,12 @@ fn hazard4_xml_doctype_requires_observed_roles() {
     assert_eq!(f.severity, Severity::Error);
 
     let above_main = validate_bytes(&hazard4_doctype_main_fixture(ENTRY_LIMIT));
-    assert_eq!(above_main.verdict, Verdict::Incomplete, "above main doctype: {above_main:?}");
+    assert_eq!(above_main.verdict, Verdict::Fail, "above main doctype: {above_main:?}");
     let f = above_main.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml")).unwrap();
     assert_eq!(
         (f.severity, f.evidence),
-        (Severity::Warning, Evidence::ByConstruction),
-        "main DOCTYPE with unestablished main selection downgrades through XML_DOCTYPE_UNMEASURED: {f:?}"
+        (Severity::Error, Evidence::ByConstruction),
+        "main DOCTYPE with proven observed_main retains Error grade under unrelated padding truncation: {f:?}"
     );
 
     // Subcase B: customXml DOCTYPE with defining .rels past entry 20,000 -> Error below limit,
@@ -934,13 +934,13 @@ fn item7_evidence_stamps_and_compat_scope_and_wording() {
         assert_eq!((f.severity, f.evidence), (Severity::Warning, Evidence::Observed), "{f:?}");
     }
 
-    // Evidence stamps on DOCTYPE main under the DOCTYPE_CELLS matrix: with `_rels/.rels` in
-    // prefix but main selection still unestablished at the entry cap, the declaration
-    // downgrades through XML_DOCTYPE_UNMEASURED (Warning/ByConstruction).
+    // Evidence stamps on DOCTYPE main under the DOCTYPE_CELLS matrix: Error/ByConstruction when
+    // `_rels/.rels` is observed in prefix (proven `observed_main`), Warning/ByConstruction when
+    // `_rels/.rels` sits past entry 20,000.
     {
         let r_in_prefix = validate_bytes(&hazard4_doctype_main_fixture(ENTRY_LIMIT));
         let f = r_in_prefix.findings.iter().find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/document.xml")).unwrap();
-        assert_eq!((f.severity, f.evidence), (Severity::Warning, Evidence::ByConstruction), "{f:?}");
+        assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::ByConstruction), "{f:?}");
 
         let ct = common::content_types_xml(&[("bin", "application/octet-stream")], &[]);
         let doc = format!(
@@ -1164,13 +1164,9 @@ fn xml_doctype_guard_at_entry_boundary() {
 
         // XML-DOCTYPE main (base entries = 4) and customXml (base entries = 5)
         let r4a = validate_bytes(&hazard4_doctype_main_fixture(total - 4));
-        assert_eq!(r4a.verdict, if truncated { Verdict::Incomplete } else { Verdict::Fail }, "H4a total={total}: {r4a:?}");
+        assert_eq!(r4a.verdict, Verdict::Fail, "H4a total={total}: {r4a:?}");
         let f4a = r4a.findings.iter().find(|f| f.rule == "XML-DOCTYPE").unwrap();
-        assert_eq!(
-            (f4a.severity, f4a.evidence),
-            if truncated { (Severity::Warning, Evidence::ByConstruction) } else { (Severity::Error, Evidence::ByConstruction) },
-            "H4a total={total}: {f4a:?}"
-        );
+        assert_eq!((f4a.severity, f4a.evidence), (Severity::Error, Evidence::ByConstruction), "H4a total={total}: {f4a:?}");
 
         let r4b = validate_bytes(&hazard4_doctype_custom_xml_fixture(total - 5));
         assert_eq!(r4b.verdict, if truncated { Verdict::Incomplete } else { Verdict::Fail }, "H4b total={total}: {r4b:?}");
@@ -1334,15 +1330,14 @@ fn custom_xml_doctype_grading_follows_the_matrix_target_set_at_the_entry_boundar
                     let report = validate_bytes(&stored_zip(&entries));
                     let findings: Vec<_> = report.findings.iter().filter(|f| f.rule == "XML-DOCTYPE").collect();
                     assert_eq!(findings.len(), if dtd.starts_with("<!ENTITY") { 2 } else { 1 }, "{total}: {report:?}");
-                    // Matrix grading: CustomXmlItem/CustomXmlItemRels roles come from the
-                    // unrooted customXml target set, so on-graph and off-graph selections
-                    // grade alike (Error/ByConstruction). Only the entry cap downgrades:
-                    // an unexamined selecting part leaves the item unestablished, and
-                    // incomplete unique-owner discovery downgrades the item's own .rels.
+                    // Matrix grading: CustomXmlItem/CustomXmlItemRels roles come from the rooted
+                    // reachability walk's customXml targets, so only on-graph selections grade
+                    // Error/ByConstruction while off-graph (disconnected) selections stay
+                    // Warning/ByConstruction. Incomplete unique-owner discovery under entry
+                    // truncation still downgrades the item's own `.rels` sidecar.
                     let truncated = total > ENTRY_LIMIT;
-                    let selection_examined = on_graph || !truncated;
                     let item_grade =
-                        if selection_examined { (Severity::Error, Evidence::ByConstruction) } else { (Severity::Warning, Evidence::ByConstruction) };
+                        if on_graph { (Severity::Error, Evidence::ByConstruction) } else { (Severity::Warning, Evidence::ByConstruction) };
                     let rels_grade = if truncated { (Severity::Warning, Evidence::ByConstruction) } else { item_grade };
                     // Require exactly one finding for each expected path before checking
                     // its grade: deriving the expectation from each returned path would
