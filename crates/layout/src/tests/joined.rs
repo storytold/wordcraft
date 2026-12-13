@@ -58,6 +58,7 @@ fn a_joined_first_line_below_the_shared_line_does_not_cut_the_line_above() {
     // "Omega"'s first word does not fit after "Alpha", so its first line goes below; its indent
     // (inside "Alpha"'s text) must not cut "Alpha"'s hit extent.
     let mut d = Document::from_text(&format!("Alpha\n{} tail", "W".repeat(48)));
+    super::in_wrap_test_font(&mut d);
     d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark.hidden = Some(true);
     d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.indent_left = Some(20.0);
     let l = lay(&d);

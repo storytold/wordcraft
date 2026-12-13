@@ -130,6 +130,13 @@ fn planned_size(s: &mut Session, pos: &Pos, o: &InlineObject, v: &Value) -> Resu
         (None, None) => true,
         _ => lock,
     };
+    // A side that keeps its page or margin share (one the call doesn't set, as `size_matching`
+    // decides) keeps its own length too, not the length the share draws it at (#9932).
+    let kept = |n: Option<f32>, other: Option<f32>| !original && scale.is_none() && n.is_none() && !(lock && other.is_some());
+    let (own_w, own_h) = match o.frame() {
+        Some((ow, oh, f)) => (f.rel_w.filter(|_| kept(nw, nh)).map(|_| ow), f.rel_h.filter(|_| kept(nh, nw)).map(|_| oh)),
+        None => (None, None),
+    };
     // Sides set in proportion (from the original, or from a size whose sides both have a length)
     // fit the limits together. Otherwise each side the call sets fits on its own, and a side it
     // leaves as it was keeps its size, a straight line's 0 too.
@@ -138,7 +145,7 @@ fn planned_size(s: &mut Session, pos: &Pos, o: &InlineObject, v: &Value) -> Resu
     } else {
         let (fw, fh) = fit_size(w, h, false);
         let left = |new: f32, old: f32| !original && new == old;
-        Ok((if left(w, w0) { w } else { fw }, if left(h, h0) { h } else { fh }))
+        Ok((own_w.unwrap_or(if left(w, w0) { w } else { fw }), own_h.unwrap_or(if left(h, h0) { h } else { fh })))
     }
 }
 
@@ -262,7 +269,7 @@ pub(super) fn each_picture(s: &mut Session, run: impl Fn(&mut Session) -> CmdRes
 pub(super) fn adjust(s: &mut Session, f: impl FnMut(image::DynamicImage) -> Result<image::DynamicImage, CmdError>) -> CmdResult {
     let (_, o) = selected(s).ok_or_else(|| CmdError::Disabled("no picture".into()))?;
     let InlineObject::Image { media, .. } = o else { return Err(CmdError::Disabled("not a picture".into())) };
-    adjust_media(s, &media, false, |_| {}, f)
+    adjust_media(s, &media, false, true, |_| {}, f)
 }
 
 /// The selected picture's pre-edit media key (itself when never edited).
@@ -289,15 +296,35 @@ pub(super) fn adjust_media(
     s: &mut Session,
     base: &str,
     own: bool,
+    redraw: bool,
     fx: impl Fn(&mut PicFx),
     mut f: impl FnMut(image::DynamicImage) -> Result<image::DynamicImage, CmdError>,
 ) -> CmdResult {
+    // The bitmap the picture shows now.
+    let cur = selected(s).and_then(|(_, o)| match o {
+        InlineObject::Image { media, .. } => Some(media),
+        _ => None,
+    });
     // The style and the border are drawn into the picture's bitmap. An edit that starts from
     // the picture's current bitmap bakes them into its result, and the border could not be
     // taken away afterwards. Such an edit starts from the bitmap the look was drawn on, and
     // the look is drawn again on the result, so the border is still a border (#9231).
-    let carried = carried_look(s, base);
-    let start = carried.as_ref().map(|l| l.base.clone()).unwrap_or_else(|| base.to_string());
+    // An edit that starts from the original (a recolour, a correction) finds the look
+    // through the picture's own bitmap, so it does not lose the border either (#9231).
+    let by_base = carried_look(s, base);
+    let carried = match (&by_base, redraw) {
+        (Some(l), _) => Some(l.clone()),
+        (None, true) => cur.as_deref().and_then(|m| carried_look(s, m)),
+        // The caller draws the look itself, so it is not drawn again here.
+        (None, false) => None,
+    };
+    // The bitmap the edit starts from: the one the look was drawn on when the look was
+    // found through it, so the look is not baked into the edit's result; the bitmap the
+    // caller named otherwise, so an edit that is absolute from the original stays so.
+    let start = match &by_base {
+        Some(l) => l.base.clone(),
+        None => base.to_string(),
+    };
     let bytes = s.doc.media.get(&start).cloned().ok_or_else(|| CmdError::Failed("picture data missing".into()))?;
     // Within the budget pictures are drawn within, checked from the header first (#3644, #3647).
     let img = wordcraft_geom::picture::decode(&bytes, wordcraft_geom::MAX_DECODED_BYTES).map_err(|e| match e {
@@ -305,11 +332,6 @@ pub(super) fn adjust_media(
         e => CmdError::Failed(format!("can't decode the picture: {e}")),
     })?;
     let out = f(img)?;
-    // The bitmap the picture shows now.
-    let cur = selected(s).and_then(|(_, o)| match o {
-        InlineObject::Image { media, .. } => Some(media),
-        _ => None,
-    });
     // The bitmap the look is drawn on, and the one the picture shows.
     let (raw_key, drawn, updated) = match &carried {
         Some(l) => {
@@ -453,8 +475,12 @@ fn draw_look(img: image::DynamicImage, l: &mut PictureLook, display_w: f32, disp
         Some(e) => artistic_effect(img, e),
         None => img,
     };
+    // The colour of the border goes behind the style, so a style that cuts the picture
+    // away leaves the colour of the border under it, as it did when the border was
+    // blended under the whole picture (#6444).
+    let behind = l.border.as_ref().map(|b| [b.color.0, b.color.1, b.color.2, 255]);
     if let Some(st) = &l.style.clone() {
-        img = picture_style(img, st)?;
+        img = picture_style(img, st, behind)?;
     }
     if let Some(b) = &mut l.border {
         // A style can grow the bitmap (a frame around it), so the band is measured
@@ -671,7 +697,7 @@ pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook, &Met
     let mut l = look.clone();
     let (display_w, display_h) = (w, h);
     // Styles, borders and effects leave the file's brightness, contrast and transparency alone.
-    let out = adjust_media(s, &look.base, true, |_| {}, |img| draw_look(img, &mut l, display_w, display_h))?;
+    let out = adjust_media(s, &look.base, true, false, |_| {}, |img| draw_look(img, &mut l, display_w, display_h))?;
     if let Some((_, InlineObject::Image { media, .. })) = selected(s)
         && let Some(drawn) = s.doc.media.get(&media).cloned()
     {
@@ -877,7 +903,7 @@ fn frame(img: image::DynamicImage, band: Band, color: [u8; 4], dash: &LineDash, 
     let h = img.height().checked_add(by.checked_mul(2).ok_or_else(too_large)?).ok_or_else(too_large)?;
     // A dashed band leaves its gaps empty, so the page shows through them.
     let mut out = if dash.is_solid() { canvas(w, h, color)? } else { canvas(w, h, [0, 0, 0, 0])? };
-    image::imageops::overlay(&mut out, &img.to_rgba8(), bx as i64, by as i64);
+    image::imageops::replace(&mut out, &img.to_rgba8(), bx as i64, by as i64);
     if !dash.is_solid() {
         // The dashes are as long as the band's own thickness times the pattern, as Word's are
         // times the line's width.
@@ -1009,7 +1035,7 @@ fn paint_round_dots(out: &mut image::RgbaImage, band: Band, color: [u8; 4], patt
         } else if d < w + side {
             (w - bx / 2.0, by + (d - w) + 0.5)
         } else if d < 2.0 * w + side {
-            (w - (d - w - side) + 0.5, h - by / 2.0)
+            (w - (d - w - side) - 0.5, h - by / 2.0)
         } else {
             (bx / 2.0, h - 1.0 - (d - 2.0 * w - side) + 0.5)
         }
@@ -1068,7 +1094,20 @@ fn dot(out: &mut image::RgbaImage, cx: f32, cy: f32, rx: f32, ry: f32, color: [u
     }
 }
 
-pub(super) fn picture_style(img: image::DynamicImage, style: &str) -> Result<image::DynamicImage, CmdError> {
+/// under it: `color` fills what a style left clear and never shows through the picture.
+fn beside(p: image::Rgba<u8>, a: f32, color: [u8; 4], b: f32) -> image::Rgba<u8> {
+    if b <= 0.0 {
+        return p;
+    }
+    let mix = |i: usize| ((p.0[i] as f32 * a + color[i] as f32 * b) / (a + b)).round() as u8;
+    image::Rgba([mix(0), mix(1), mix(2), (a + b).round() as u8])
+}
+
+/// `img` in a picture style. `behind` is the colour of the border that goes around it next, if
+/// one does: it fills what the style cuts away (Rounded, Soft Edge) or adds around the picture
+/// (Shadow), as it did when the border was blended under the whole picture, so no gap opens
+/// between the two. The picture's own clear pixels stay as the style alone draws them (#6444).
+pub(super) fn picture_style(img: image::DynamicImage, style: &str, behind: Option<[u8; 4]>) -> Result<image::DynamicImage, CmdError> {
     let m = (img.width().max(img.height()) / 40).max(4);
     Ok(match style {
         "thickFrame" => frame(
@@ -1092,7 +1131,13 @@ pub(super) fn picture_style(img: image::DynamicImage, style: &str) -> Result<ima
                     let inside = if r > 0.0 && dx > 0.0 && dy > 0.0 { r - (dx * dx + dy * dy).sqrt() } else { edge };
                     let k = (inside / feather).clamp(0.0, 1.0);
                     let p = rgba.get_pixel_mut(x, y);
-                    p.0[3] = (p.0[3] as f32 * k) as u8;
+                    let own = p.0[3] as f32;
+                    let a = own * k;
+                    p.0[3] = a as u8;
+                    if let Some(c) = behind {
+                        // Only what the style removed of the picture's own alpha: clear stays clear.
+                        *p = beside(*p, a, c, own * (1.0 - k));
+                    }
                 }
             }
             image::DynamicImage::ImageRgba8(rgba)
@@ -1112,6 +1157,13 @@ pub(super) fn picture_style(img: image::DynamicImage, style: &str) -> Result<ima
                 p.0[3] = (90.0 * k).round() as u8;
             }
             image::imageops::overlay(&mut out, &img.to_rgba8(), 0, 0);
+            if let Some(c) = behind {
+                // The margin the shadow falls on, not the picture.
+                for (_, _, p) in out.enumerate_pixels_mut().filter(|(x, y, _)| *x >= w || *y >= h) {
+                    let a = p.0[3] as f32;
+                    *p = beside(*p, a, c, 255.0 - a);
+                }
+            }
             image::DynamicImage::ImageRgba8(out)
         }
         _ => frame(img, (m, m), [255, 255, 255, 255], &LineDash::Solid, Scale { x: 1.0, y: 1.0 })?,

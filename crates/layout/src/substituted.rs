@@ -37,29 +37,62 @@ impl MetricNotices {
     }
 }
 
-/// Sparse per-paragraph table: ordinary clusters keep a zero index, and clusters that use the
-/// same core substitutes share one set. Discovery is independent of both general report limits.
-#[derive(Default)]
-pub(crate) struct MetricNoticeIndex {
-    pub(crate) sets: Vec<MetricNotices>,
-    by_faces: std::collections::HashMap<[Option<u32>; CORE_METRIC_FONTS.len()], u32>,
+/// A cluster or label's font reports, using the paragraph's general substitution pairs.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FontNotices {
+    pub(crate) metric: MetricNotices,
+    pub(crate) substituted_mask: u64,
 }
 
-impl MetricNoticeIndex {
-    pub(crate) fn insert(&mut self, notices: MetricNotices) -> u32 {
-        let key = notices.0.map(|face| face.map(|f| f.id()));
-        if key.iter().all(Option::is_none) {
-            return 0;
+impl FontNotices {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.metric.merge(other.metric);
+        self.substituted_mask |= other.substituted_mask;
+    }
+}
+
+/// A notice with no metric reports and only low substitution bits fits directly in a cluster.
+/// The high bit marks an index into the table instead. General pairs still have all 64 mask bits.
+const TABLE_BIT: u32 = 1 << 31;
+
+#[derive(Default)]
+pub(crate) struct FontNoticeIndex {
+    pub(crate) sets: Vec<FontNotices>,
+    by_notices: std::collections::HashMap<([Option<u32>; CORE_METRIC_FONTS.len()], u64), u32>,
+}
+
+impl FontNoticeIndex {
+    pub(crate) fn insert(&mut self, notices: FontNotices) -> u32 {
+        let faces = notices.metric.0;
+        if notices.substituted_mask < u64::from(TABLE_BIT) && faces.iter().all(Option::is_none) {
+            return notices.substituted_mask as u32;
         }
-        *self.by_faces.entry(key).or_insert_with(|| {
+        let key = (faces.map(|face| face.map(|f| f.id())), notices.substituted_mask);
+        *self.by_notices.entry(key).or_insert_with(|| {
+            let index = u32::try_from(self.sets.len()).unwrap_or(TABLE_BIT);
+            if index >= TABLE_BIT {
+                return 0;
+            }
             self.sets.push(notices);
-            u32::try_from(self.sets.len()).unwrap_or(0)
+            index | TABLE_BIT
         })
     }
 }
 
-pub(crate) fn metric_notices_at(sets: &[MetricNotices], index: u32) -> MetricNotices {
-    index.checked_sub(1).and_then(|i| sets.get(i as usize)).copied().unwrap_or_default()
+fn table_notices(sets: &[FontNotices], index: u32) -> Option<&FontNotices> {
+    sets.get(index.checked_sub(TABLE_BIT)? as usize)
+}
+
+pub(crate) fn font_notices_at(sets: &[FontNotices], index: u32) -> FontNotices {
+    if index < TABLE_BIT {
+        FontNotices { substituted_mask: u64::from(index), ..Default::default() }
+    } else {
+        table_notices(sets, index).copied().unwrap_or_default()
+    }
+}
+
+fn substituted_mask_at(sets: &[FontNotices], index: u32) -> u64 {
+    if index < TABLE_BIT { u64::from(index) } else { table_notices(sets, index).map_or(0, |entry| entry.substituted_mask) }
 }
 
 impl DocLayout {
@@ -100,15 +133,18 @@ impl DocLayout {
 fn walk_metric_notices(items: &[Placed], notices: &mut MetricNotices) {
     for item in items {
         match item {
-            Placed::Lines { para, l0, l1, .. } if !para.metric_notices.is_empty() => {
+            Placed::Lines { para, l0, l1, .. } if !para.font_notices.is_empty() => {
                 for (offset, line) in para.lines.get(*l0..*l1).into_iter().flatten().enumerate() {
                     if *l0 + offset == para.label_line()
                         && let Some(label) = &para.label
+                        && let Some(entry) = table_notices(&para.font_notices, label.font_notice)
                     {
-                        notices.merge(metric_notices_at(&para.metric_notices, label.metric_notice));
+                        notices.merge(entry.metric);
                     }
                     for cluster in para.clusters.get(line.c0..line.c1).into_iter().flatten() {
-                        notices.merge(metric_notices_at(&para.metric_notices, cluster.metric_notice));
+                        if let Some(entry) = table_notices(&para.font_notices, cluster.font_notice) {
+                            notices.merge(entry.metric);
+                        }
                     }
                 }
             }
@@ -134,10 +170,10 @@ impl<'a> Walk<'a> {
                         if *l0 + offset == para.label_line()
                             && let Some(label) = &para.label
                         {
-                            mask |= label.substituted_mask;
+                            mask |= substituted_mask_at(&para.font_notices, label.font_notice);
                         }
                         for cluster in para.clusters.get(line.c0..line.c1).into_iter().flatten() {
-                            mask |= cluster.substituted_mask;
+                            mask |= substituted_mask_at(&para.font_notices, cluster.font_notice);
                         }
                         if mask == 0 {
                             continue;
