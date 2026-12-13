@@ -28,7 +28,12 @@ impl FontDb {
             (true, false) => "Bold",
             _ => "Italic",
         };
-        let styled = self.face(&base.family, style);
+        // Shared faces only: the choice is cached for every document, and a document's embedded
+        // bold or italic is its own.
+        let styled = {
+            let _shared = crate::DocumentFonts::enter(0);
+            self.face(&base.family, style)
+        };
         Some(if styled.family.eq_ignore_ascii_case(&base.family) && styled_covers(&styled, &base, &[c]) && styled.id != exclude {
             styled
         } else {
@@ -89,8 +94,11 @@ impl FontDb {
         if c != '\u{25CF}' {
             return None;
         }
-        // Word uses this text face for an uncovered black circle, before a UI sans.
+        // Word uses this text face for an uncovered black circle, before a UI sans. Shared faces
+        // only: the choice is cached for every document, so a document's embedded Times New Roman
+        // must not answer.
         const FAMILY: &str = "Times New Roman";
+        let _shared = crate::DocumentFonts::enter(0);
         let find = || self.find(FAMILY, "Regular").filter(|f| f.id != exclude && f.covers(c));
         if let Some(face) = find() {
             return Some(face);
@@ -116,6 +124,8 @@ impl FontDb {
         if !BALLOT_BOXES.contains(&c) {
             return None;
         }
+        // Shared faces only: the choice is cached for every document.
+        let _shared = crate::DocumentFonts::enter(0);
         let n = self.read_faces().len();
         let all = |f: &Arc<FontFace>| f.id != exclude && BALLOT_BOXES.iter().all(|b| f.covers(*b));
         for family in crate::word::SYMBOL {
@@ -159,7 +169,7 @@ impl FontDb {
     /// The best loaded face covering `c`, and the number of loaded faces it was chosen from.
     fn loaded_fallback(&self, c: char, exclude: u32) -> (Option<Arc<FontFace>>, usize) {
         let faces = self.read_faces();
-        let mut order: Vec<&Arc<FontFace>> = faces.iter().filter(|f| f.id != exclude).collect();
+        let mut order: Vec<&Arc<FontFace>> = faces.iter().filter(|f| f.id != exclude && f.owner == 0).collect();
         // Right-to-left letters prefer a font made for the script, so a word isn't split across
         // fonts (that breaks Arabic joining). Emoji prefer a colour emoji font.
         let rank = |f: &FontFace| {
@@ -251,7 +261,7 @@ impl FontDb {
             // A character no loaded face covers: load a system font for it, then retry (the run's
             // other characters may already be covered by loaded faces).
             for c in chars {
-                if self.read_faces().iter().any(|f| f.id != exclude && f.covers(*c)) {
+                if self.read_faces().iter().any(|f| f.id != exclude && f.owner == 0 && f.covers(*c)) {
                     continue;
                 }
                 if self.system_fallback(*c) {
@@ -284,7 +294,11 @@ impl FontDb {
         // only picks among the family's loaded faces and loads nothing: a later count could only
         // take in a face another thread loaded meanwhile, and cache this answer for faces it never
         // saw (#7863).
-        let styled = self.face(&base.family, style);
+        // Shared faces only, as for the base: the run's choice is cached for every document.
+        let styled = {
+            let _shared = crate::DocumentFonts::enter(0);
+            self.face(&base.family, style)
+        };
         #[cfg(test)]
         if let Some(hook) = self.run_style_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
             hook(self);
@@ -305,7 +319,7 @@ impl FontDb {
         // A complex-script character picks the families its script prefers (the lowest one: the
         // run's characters come sorted).
         let complex = chars.iter().copied().find(|c| crate::needs_layout_tables(*c));
-        let found = fallback_order(&faces, exclude, rtl, complex).into_iter().find(|f| chars.iter().all(|c| f.covers(*c))).cloned();
+        let found = fallback_order(&faces, exclude, rtl, complex).into_iter().find(|f| f.owner == 0 && chars.iter().all(|c| f.covers(*c))).cloned();
         (found, faces.len())
     }
 
@@ -374,7 +388,7 @@ impl FontDb {
         #[cfg(not(target_arch = "wasm32"))]
         if base.is_none() || base.as_ref().is_some_and(|f| f.is_serif() != prefer_serif) {
             for c in chars {
-                if self.read_faces().iter().any(|f| f.id != exclude && f.covers(*c) && f.is_serif() == prefer_serif) {
+                if self.read_faces().iter().any(|f| f.id != exclude && f.owner == 0 && f.covers(*c) && f.is_serif() == prefer_serif) {
                     continue;
                 }
                 if self.system_fallback_matching(*c, Some((exclude, prefer_serif))) {
@@ -409,13 +423,14 @@ impl FontDb {
         (base, checked)
     }
 
-    /// The first face covering every char in `chars`, preferring matching `prefer_serif`,
+    /// The first shared face covering every char in `chars`, preferring matching `prefer_serif`,
     /// and the number of loaded faces it was chosen from.
     fn loaded_diagram_covering(&self, chars: &[char], exclude: u32, prefer_serif: bool) -> (Option<Arc<FontFace>>, usize) {
         let faces = self.read_faces();
         let rtl = chars.iter().any(|c| crate::is_rtl(*c) || arabic_block(*c));
         let complex = chars.iter().copied().find(|c| crate::needs_layout_tables(*c));
-        let mut candidates: Vec<&Arc<FontFace>> = faces.iter().filter(|f| f.id != exclude && chars.iter().all(|c| f.covers(*c))).collect();
+        let mut candidates: Vec<&Arc<FontFace>> =
+            faces.iter().filter(|f| f.id != exclude && f.owner == 0 && chars.iter().all(|c| f.covers(*c))).collect();
         let rank = |f: &FontFace| {
             if rtl { RTL_FALLBACKS.iter().position(|n| f.family.eq_ignore_ascii_case(n)).unwrap_or(RTL_FALLBACKS.len()) } else { 0 }
         };
@@ -453,14 +468,16 @@ impl FontDb {
             }
         }
         let covered = |db: &FontDb| {
-            db.read_faces().iter().any(|f| f.covers(c) && style.is_none_or(|(exclude, prefer_serif)| f.id != exclude && f.is_serif() == prefer_serif))
+            db.read_faces()
+                .iter()
+                .any(|f| f.owner == 0 && f.covers(c) && style.is_none_or(|(exclude, prefer_serif)| f.id != exclude && f.is_serif() == prefer_serif))
         };
         let cataloged: Vec<String> = self.read_catalog().iter().map(|e| e.family.clone()).collect();
         let rtl = crate::is_rtl(c) || arabic_block(c);
         let preferred = RTL_FALLBACKS.iter().filter(|_| rtl);
         for fam in crate::script_fallbacks(c).iter().chain(preferred).chain(SYSTEM_FALLBACKS.iter()) {
             // Each family is tried once: one that fails to load isn't read again per character.
-            if self.is_loaded(fam) || !cataloged.iter().any(|f| f.eq_ignore_ascii_case(fam)) {
+            if self.read_faces().iter().any(|f| f.owner == 0 && f.named(fam)) || !cataloged.iter().any(|f| f.eq_ignore_ascii_case(fam)) {
                 continue;
             }
             // A family none of whose files maps `c` is not loaded for it: it would stay loaded
@@ -483,7 +500,7 @@ impl FontDb {
         } else if self.load_indexed_matching(&[c], false, style) {
             return true;
         }
-        if style.is_none() || !self.read_faces().iter().any(|f| f.covers(c)) {
+        if style.is_none() || !self.read_faces().iter().any(|f| f.owner == 0 && f.covers(c)) {
             let mut sys = self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if sys.misses.len() >= SYS_MISSES_MAX {
                 sys.misses.clear();
@@ -566,7 +583,9 @@ impl FontDb {
     fn load_indexed_matching(&self, chars: &[char], whole_family: bool, style: Option<(u32, bool)>) -> bool {
         let covered = |db: &FontDb| {
             db.read_faces().iter().any(|f| {
-                style.is_none_or(|(exclude, prefer_serif)| f.id != exclude && f.is_serif() == prefer_serif) && chars.iter().all(|c| f.covers(*c))
+                f.owner == 0
+                    && style.is_none_or(|(exclude, prefer_serif)| f.id != exclude && f.is_serif() == prefer_serif)
+                    && chars.iter().all(|c| f.covers(*c))
             })
         };
         let cps: Vec<u32> = chars.iter().map(|c| u32::from(*c)).collect();

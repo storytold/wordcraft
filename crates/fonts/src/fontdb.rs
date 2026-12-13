@@ -23,6 +23,7 @@ mod fallback;
 mod fallback_data;
 mod lookup;
 mod names;
+mod scope;
 
 use face::{BUNDLED, FontBytes};
 pub use face::{FALLBACK_FAMILY, FaceRef, FontFace, UnscaledMetrics, bundled, bundled_inter};
@@ -39,6 +40,7 @@ pub use names::{LocalName, base_style, legacy_family, name_language_matches, sys
 use names::{MAX_FILE_FACES, enumerate_faces, make_face};
 #[cfg(test)]
 use names::{MAX_NAME_CHARS, file_face_names, font_faces, mini_font, name};
+pub use scope::DocumentFonts;
 
 static GLOBAL: std::sync::OnceLock<FontDb> = std::sync::OnceLock::new();
 
