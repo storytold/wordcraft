@@ -1986,6 +1986,22 @@ impl<'a> SideProps<'a> {
         }
     }
 
+    fn runs_in(&self, range: &std::ops::Range<usize>) -> Vec<(usize, &'a CharProps)> {
+        let idx = self.ranges.partition_point(|(r, _)| r.end <= range.start);
+        let mut out = Vec::new();
+        for (r, props) in &self.ranges[idx..] {
+            if r.start >= range.end {
+                break;
+            }
+            let s = r.start.max(range.start);
+            let e = r.end.min(range.end);
+            if s < e {
+                out.push((e - s, *props));
+            }
+        }
+        out
+    }
+
     /// The formatting of the source run a token came from: the run holding the token's first
     /// byte, with the revision metadata stripped. `ins`, `del` and `fmt_change` are indices into
     /// the *source* document's own revision table, and the rebuilt paragraph lives in the result
@@ -2108,6 +2124,25 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 // `ctx.opts.formatting` is enabled so Reject All restores the original formatting;
                 // a plain-text revised side has no runs to speak of, so the original run's
                 // formatting is kept instead.
+                if !plain_revised && let Some(Tok::Text(text_b, range_b)) = tb.get(j) {
+                    let runs_b = b_props.runs_in(range_b);
+                    if runs_b.len() > 1 {
+                        let old_props = output_props(&mut a_props, ta.get(i), &fallback);
+                        let mut off = 0;
+                        for (len, raw_b) in runs_b {
+                            let slice = text_b.get(off..off + len).unwrap_or("");
+                            off += len;
+                            if !slice.is_empty() {
+                                let mut p_b = CharProps { ins: None, del: None, fmt_change: None, ..raw_b.clone() };
+                                p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
+                                let _ = p.insert_text(p.len(), slice, &p_b);
+                            }
+                        }
+                        i += 1;
+                        j += 1;
+                        continue;
+                    }
+                }
                 let old_props = output_props(&mut a_props, ta.get(i), &fallback);
                 let props = if plain_revised {
                     old_props
@@ -2126,6 +2161,22 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 i += 1;
             }
             Op::Ins => {
+                if let Some(Tok::Text(text_b, range_b)) = tb.get(j) {
+                    let runs_b = b_props.runs_in(range_b);
+                    if runs_b.len() > 1 {
+                        let mut off = 0;
+                        for (len, raw_b) in runs_b {
+                            let slice = text_b.get(off..off + len).unwrap_or("");
+                            off += len;
+                            if !slice.is_empty() {
+                                let props = CharProps { ins: Some(ctx.ins), del: None, fmt_change: None, ..raw_b.clone() };
+                                let _ = p.insert_text(p.len(), slice, &props);
+                            }
+                        }
+                        j += 1;
+                        continue;
+                    }
+                }
                 let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
                 put(&mut p, tb.get(j), &CharProps { ins: Some(ctx.ins), ..props });
                 j += 1;
@@ -2148,6 +2199,11 @@ fn mark_inserted_block(b: &Block, ins: u32) -> Block {
     while let Some(blk) = todo.pop() {
         match blk {
             Block::Para(p) => {
+                let del_ranges: Vec<(usize, usize)> =
+                    p.run_ranges().filter(|(_, props)| props.del.is_some()).map(|(rng, _)| (rng.start, rng.end)).collect();
+                for (start, end) in del_ranges.into_iter().rev() {
+                    let _ = p.delete(start, end);
+                }
                 let len = p.len();
                 let _ = p.format(0, len, &|c| {
                     c.ins = Some(ins);
@@ -2158,6 +2214,7 @@ fn mark_inserted_block(b: &Block, ins: u32) -> Block {
                 p.mark.del = None;
                 p.mark.fmt_change = None;
                 p.props.fmt_change = None;
+                p.props.num_change = None;
                 if let Some(sec) = p.section.as_deref_mut() {
                     sec.fmt_change = None;
                     sec.headers = Default::default();

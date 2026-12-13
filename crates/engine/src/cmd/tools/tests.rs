@@ -3670,3 +3670,28 @@ fn compare_long_paragraphs_sharing_prefix_diff_cleanly() {
     assert!(p.run_ranges().any(|(r, c)| c.del.is_some() && p.text[r].contains("unique_original_ending")));
     assert!(p.run_ranges().any(|(r, c)| c.ins.is_some() && p.text[r].contains("unique_revised_ending")));
 }
+
+#[test]
+fn compare_inserted_para_omits_revised_tracked_deletions_on_accept_all() {
+    let orig = Document::from_text("Keep anchor.");
+    let mut ins_p = Paragraph::with_text("ship obsolete", CharProps::default());
+    ins_p.format(4, 13, &|c| c.del = Some(0)).unwrap();
+    let mut rev = Document::new();
+    rev.revisions.push(wordcraft_doc::Revision {
+        author: "Alice".into(),
+        date: "2026-01-01T00:00:00Z".into(),
+        kind: RevisionKind::Delete,
+        move_name: None,
+        date_utc: None,
+    });
+    rev.body = vec![para_block(ins_p), para_block(Paragraph::with_text("Keep anchor.", CharProps::default()))];
+
+    let mut s = Session::new(orig);
+    let path = std::env::temp_dir().join(format!("wc-compare-ins-del-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.body[0].as_para().unwrap().plain_text(), "ship");
+}

@@ -64,7 +64,7 @@ fn resolve_para(
         let sectioned = story == StoryRef::Body
             && path.0.len() == 1
             && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_some())
-            && crate::cmd::has_next_para(s, story, path);
+            && (crate::cmd::has_next_para(s, story, path) || crate::cmd::can_remove_empty_para_before_table(s, story, path));
         if sectioned {
             s.doc.remove_section_break(path.last());
         }
