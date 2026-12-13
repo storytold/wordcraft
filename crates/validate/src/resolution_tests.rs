@@ -750,6 +750,7 @@ fn cr8303_cr2_skipped_candidate_loss_preserves_png_ct_mismatch_in_both_orders() 
 thread_local! {
     static CONTENT_CONSUMPTION_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ENTRY_BY_NAME_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CONFLICT_TYPE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn record_content_consumption_eval() {
@@ -758,6 +759,10 @@ pub(super) fn record_content_consumption_eval() {
 
 pub(super) fn record_entry_by_name_call() {
     ENTRY_BY_NAME_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+pub(super) fn record_conflict_type_visit() {
+    CONFLICT_TYPE_VISITS.with(|c| c.set(c.get() + 1));
 }
 
 /// PR #8303 CR fix item 3 (PERF): `check_typed_content` must defer and cache `content_consumption`
@@ -1277,4 +1282,97 @@ fn cr8303_cr2_r11_doctype_without_external_default_retains_rel_dangling() {
             "{label}: explicit TargetMode=\"Internal\" must still emit REL-DANGLING Error: {explicit:?}"
         );
     }
+}
+
+/// PR #8303 CR fix round 2, Major 2 (item 4 PERF): repeated relationships targeting a part with
+/// many conflicting Override content types must reuse precomputed per-target summaries (special-type
+/// membership flags and deterministic per-tier mismatch representatives) rather than copying or
+/// scanning the entire conflict set per relationship (O(rels + conflicts), not O(rels * conflicts)).
+#[test]
+fn cr8303_cr2_r4_conflict_content_types_do_not_scale_quadratically() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const N: usize = 64;
+
+    // 1. Non-exempt conflicts: N distinct application/x-i Overrides on word/item.xml,
+    //    and N distinct internal customXml relationships targeting word/item.xml.
+    let mut ov_owned: Vec<(String, String)> = Vec::with_capacity(N);
+    let mut rel_children = String::new();
+    for i in 0..N {
+        ov_owned.push(("/word/item.xml".to_string(), format!("application/x-{i:04}")));
+        rel_children.push_str(&format!(r#"<Relationship Id="r{i}" Type="{REL_NS}/customXml" Target="item.xml"/>"#));
+    }
+    let ov_refs: Vec<(&str, &str)> = ov_owned.iter().map(|(p, ct)| (p.as_str(), ct.as_str())).collect();
+    let raw_mismatch = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), common::content_types_xml(&[], &ov_refs)),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), common::rels_xml(&rel_children)),
+            ("word/item.xml".to_string(), b"<root/>".to_vec()),
+        ],
+    }
+    .build();
+    let pkg = package::load(&raw_mismatch, &mut Acc::default()).unwrap();
+    CONFLICT_TYPE_VISITS.with(|c| c.set(0));
+    let xml = check_xml(&pkg, &mut Acc::default());
+    let xml_visits = CONFLICT_TYPE_VISITS.with(std::cell::Cell::get);
+    assert_eq!(xml_visits, 0, "check_xml must not linearly scan conflicting Override sets, got {xml_visits}");
+
+    CONFLICT_TYPE_VISITS.with(|c| c.set(0));
+    CONTENT_CONSUMPTION_EVALS.with(|c| c.set(0));
+    let mut ct_acc = Acc::default();
+    check_typed_content(&pkg, &xml, &mut ct_acc);
+    let mismatch_visits = CONFLICT_TYPE_VISITS.with(std::cell::Cell::get);
+    let evals = CONTENT_CONSUMPTION_EVALS.with(std::cell::Cell::get);
+    let report = ct_acc.finish();
+    let mismatches: Vec<_> = report.findings.iter().filter(|f| f.rule == "CT-MISMATCH").collect();
+    assert_eq!(mismatches.len(), N, "expected {N} CT-MISMATCH findings, got {}", mismatches.len());
+    assert!(
+        mismatches.iter().all(|f| f.message.contains("application/x-0000")),
+        "deterministic smallest conflicting type must be reported for every relationship"
+    );
+    assert_eq!(evals, 1, "owner consumption must be evaluated once per body");
+    assert!(
+        mismatch_visits <= N,
+        "non-exempt conflict candidate visits must scale linearly with relationships (<= {N}), not N*N; got {mismatch_visits}"
+    );
+
+    // 2. All-exempt conflicts (including text/xml + application/inkml+xml + N application/x-i):
+    //    every relationship is directly consumed by w:contentPart, so all tiers are checked and
+    //    exempt. Visits must remain bounded by 3 * N (at most one representative per tier), not N * (N + 2).
+    let mut ov_exempt = ov_owned;
+    ov_exempt.push(("/word/item.xml".to_string(), "text/xml".to_string()));
+    ov_exempt.push(("/word/item.xml".to_string(), "application/inkml+xml".to_string()));
+    let ov_exempt_refs: Vec<(&str, &str)> = ov_exempt.iter().map(|(p, ct)| (p.as_str(), ct.as_str())).collect();
+    let direct_refs: String = (0..N).map(|i| format!(r#"<w:contentPart r:id="r{i}"/>"#)).collect();
+    let raw_exempt = Doc {
+        entries: vec![
+            ("[Content_Types].xml".to_string(), common::content_types_xml(&[], &ov_exempt_refs)),
+            ("_rels/.rels".to_string(), common::package_rels_xml()),
+            ("word/document.xml".to_string(), common::document_xml(&format!("<w:p><w:r>{direct_refs}</w:r></w:p>"))),
+            ("word/_rels/document.xml.rels".to_string(), common::rels_xml(&rel_children)),
+            ("word/item.xml".to_string(), b"<root/>".to_vec()),
+        ],
+    }
+    .build();
+    let pkg_ex = package::load(&raw_exempt, &mut Acc::default()).unwrap();
+    CONFLICT_TYPE_VISITS.with(|c| c.set(0));
+    let xml_ex = check_xml(&pkg_ex, &mut Acc::default());
+    let xml_ex_visits = CONFLICT_TYPE_VISITS.with(std::cell::Cell::get);
+    assert_eq!(xml_ex_visits, 0, "skipped/native qualification must use precomputed special-type flags, got {xml_ex_visits}");
+
+    CONFLICT_TYPE_VISITS.with(|c| c.set(0));
+    let mut ex_acc = Acc::default();
+    check_typed_content(&pkg_ex, &xml_ex, &mut ex_acc);
+    let exempt_visits = CONFLICT_TYPE_VISITS.with(std::cell::Cell::get);
+    let ex_report = ex_acc.finish();
+    assert!(
+        !ex_report.findings.iter().any(|f| f.rule == "CT-MISMATCH"),
+        "all directly-consumed customXml rels must be exempt across all conflicting types: {ex_report:?}"
+    );
+    assert!(
+        exempt_visits <= 3 * N,
+        "all-exempt conflict candidate visits must stay bounded by 3*N (<= {}), not N*(N+2); got {exempt_visits}",
+        3 * N
+    );
 }

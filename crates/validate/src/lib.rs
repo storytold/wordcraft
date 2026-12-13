@@ -1012,8 +1012,12 @@ fn resolve_compat(on: bool, unreadable: bool, discovery_incomplete: bool) -> Com
 /// are qualified against each loaded relationships body before intersecting across owner variants.
 #[derive(Clone, Default)]
 struct EntryConsumption {
-    /// Unconditional `w:contentPart` references admitted under the contentPart fact budget.
-    direct_ids: HashSet<RelId>,
+    /// Complete set of unconditional `w:contentPart` references when entry consumption is complete,
+    /// borrowed across exemption tiers without cloning per tier.
+    direct_complete: Option<CompleteSet<RelId>>,
+    /// Number of admitted direct `w:contentPart` IDs retained within the pooled allowance.
+    #[cfg(test)]
+    direct_count: usize,
     /// Bounded skipped `w:contentPart` candidates (exempt only a first binding to `text/xml`).
     skipped_ids: HashSet<RelId>,
     /// Bounded native `w14:contentPart` candidates (exempt only a first binding to `application/inkml+xml`).
@@ -1218,7 +1222,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*3,field.content_parts*3,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*3,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*4,type.HashSet*5,type.Observed*2,type.Vec*17";
+        collections: "access.into_complete_set*1,access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*3,field.content_parts*3,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*3,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*4,type.HashSet*5,type.Observed*3,type.Vec*17";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1389,10 +1393,21 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             entry_consumption_incomplete = true;
             content_part_incomplete_owners.insert(e.name.clone());
         }
+        #[cfg(test)]
+        let direct_count = direct_ids.len();
+        let direct_complete = (!entry_consumption_incomplete).then(|| Observed::complete(direct_ids).into_complete_set()).flatten();
         entry_consumption.insert(
             entry_index,
             Observed::with_status(
-                EntryConsumption { direct_ids, skipped_ids, native_ids, skipped_incomplete: skipped_loss, native_incomplete: native_loss },
+                EntryConsumption {
+                    direct_complete,
+                    #[cfg(test)]
+                    direct_count,
+                    skipped_ids,
+                    native_ids,
+                    skipped_incomplete: skipped_loss,
+                    native_incomplete: native_loss,
+                },
                 if entry_consumption_incomplete { Completeness::Incomplete("source consumption incomplete") } else { Completeness::Complete },
             ),
         );
@@ -1641,7 +1656,7 @@ fn append_content_parts(content_parts: &mut Vec<(String, Vec<RelId>)>, total: &m
 fn rel_targets_content_type(pkg: &Package, rel: &package::Rel, want: &str) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*2";
+        collections: "field.content_types*3";
         scope: "effective or conflicting Override target content types of one resolved internal relationship";
         loss: "manifest incomplete or missing override/default";
         fallback: "false when target or content type is absent";
@@ -1652,8 +1667,20 @@ fn rel_targets_content_type(pkg: &Package, rel: &package::Rel, want: &str) -> bo
         return false;
     }
     let Some(target) = rel.target_abs.as_deref() else { return false };
-    if let Some(types) = pkg.content_types.conflicting_override_types(target) {
-        return types.iter().any(|ct| ct.eq_ignore_ascii_case(want));
+    if let Some(summary) = pkg.content_types.conflicting_override_summary(target) {
+        if want.eq_ignore_ascii_case("text/xml") {
+            return summary.has_text_xml;
+        }
+        if want.eq_ignore_ascii_case("application/inkml+xml") {
+            return summary.has_ink_ml;
+        }
+        return pkg.content_types.conflicting_override_types(target).is_some_and(|types| {
+            types.iter().any(|ct| {
+                #[cfg(test)]
+                resolution_tests::record_conflict_type_visit();
+                ct.eq_ignore_ascii_case(want)
+            })
+        });
     }
     pkg.content_types.of(target).is_some_and(|ct| ct.eq_ignore_ascii_case(want))
 }
@@ -1690,7 +1717,7 @@ fn retain_skipped_text_xml_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>
         ids.clear();
         return false;
     }
-    let text_xml_targets = bodies.iter().any(|by_id| by_id.values().any(|rel| rel_targets_content_type(pkg, rel, "text/xml")));
+    let text_xml_targets = capped && bodies.iter().any(|by_id| by_id.values().any(|rel| rel_targets_content_type(pkg, rel, "text/xml")));
     ids.retain(|id| bodies.iter().any(|by_id| binding_targets_content_type(pkg, by_id, id.as_str(), "text/xml")));
     text_xml_targets
 }
@@ -1718,7 +1745,7 @@ fn retain_native_ink_refs(pkg: &Package, owner: &str, ids: &mut Vec<RelId>, capp
         ids.clear();
         return false;
     }
-    let ink_targets = bodies.iter().any(|by_id| by_id.values().any(|rel| rel_targets_content_type(pkg, rel, "application/inkml+xml")));
+    let ink_targets = capped && bodies.iter().any(|by_id| by_id.values().any(|rel| rel_targets_content_type(pkg, rel, "application/inkml+xml")));
     ids.retain(|id| bodies.iter().any(|by_id| binding_targets_content_type(pkg, by_id, id.as_str(), "application/inkml+xml")));
     ink_targets
 }
@@ -2611,18 +2638,44 @@ impl BodyConsumption {
     }
 }
 
+/// Borrowed per-variant consumption view for one exemption tier, avoiding cloning `direct_ids`
+/// across tiers and cloning `RelId` strings when qualifying skipped/native candidates.
+enum VariantConsumption<'a> {
+    Incomplete,
+    Empty,
+    Evaluated(&'a CompleteSet<RelId>, Option<CompleteSet<&'a RelId>>),
+}
+
+impl VariantConsumption<'_> {
+    fn consumes(&self, id: &RelId) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "access.missing*2";
+            scope: "positive membership check against complete direct and tier-qualified exemption sets";
+            loss: "incomplete variants are handled before calling consumes";
+            fallback: "false when no complete consumption evidence matches";
+            package_loss: "independent";
+        }
+
+        match self {
+            Self::Incomplete | Self::Empty => false,
+            Self::Evaluated(direct, extra) => !direct.missing(id) || extra.as_ref().is_some_and(|set| !set.missing(&id)),
+        }
+    }
+}
+
 /// Evaluate one exemption tier for one indexed case-variant owner against the active relationships
 /// body. Skipped and native candidate IDs and loss apply only to their own content-type tier.
-fn variant_consumption(
+fn variant_consumption<'a>(
     pkg: &Package,
-    xml: &XmlScan,
+    xml: &'a XmlScan,
     variant: &package::IndexedPart,
     bindings: &package::RelationshipBindings<'_>,
     tier: ExemptionTier,
-) -> Observed<HashSet<RelId>> {
+) -> VariantConsumption<'a> {
     observation_contract! {
         rules: "-";
-        collections: "access.is_complete*1,access.prefix*5,field.collapsed_names*1,field.content_types*1,field.direct_ids*1,field.entry_consumption*1,field.native_ids*1,field.skipped_ids*1,type.HashSet*7,type.Observed*8";
+        collections: "access.into_complete_set*2,access.is_complete*1,access.prefix*5,field.collapsed_names*1,field.content_types*1,field.entry_consumption*1,field.native_ids*1,field.skipped_ids*1,type.HashSet*2,type.Observed*2";
         scope: "consumption observation for one stored case-variant owner spelling and exemption tier qualified against the active relationships body";
         loss: "owner past entry budget, unreadable/unscanned XML, unexamined duplicate record, or budget-capped scan";
         fallback: "return Incomplete for this variant so set evaluation cannot manufacture a false exemption or false mismatch";
@@ -2630,55 +2683,58 @@ fn variant_consumption(
     }
 
     let Some(entry_index) = variant.entry_index else {
-        return Observed::with_status(HashSet::new(), Completeness::Incomplete("case-variant owner lies past the entry limit"));
+        return VariantConsumption::Incomplete;
     };
     if let Some(observed) = xml.entry_consumption.get(&entry_index) {
         if !observed.is_complete() {
-            return Observed::with_status(HashSet::new(), Completeness::Incomplete("source consumption incomplete"));
+            return VariantConsumption::Incomplete;
         }
         match tier {
             ExemptionTier::DirectOnly => {}
             ExemptionTier::TextXml if observed.prefix().skipped_incomplete => {
-                return Observed::with_status(HashSet::new(), Completeness::Incomplete("skipped contentPart exemptions incomplete"));
+                return VariantConsumption::Incomplete;
             }
             ExemptionTier::InkMl if observed.prefix().native_incomplete => {
-                return Observed::with_status(HashSet::new(), Completeness::Incomplete("native contentPart exemptions incomplete"));
+                return VariantConsumption::Incomplete;
             }
             ExemptionTier::TextXml | ExemptionTier::InkMl => {}
         }
-        if pkg.has_unexamined_scanned_duplicate(&variant.name) || (pkg.directory_truncated && pkg.collapsed_names.contains(&variant.name)) {
-            return Observed::with_status(HashSet::new(), Completeness::Incomplete("contentPart exemptions incomplete"));
+        if pkg.has_unexamined_scanned_duplicate(&variant.name) || (pkg.directory_prefix_truncated && pkg.collapsed_names.contains(&variant.name)) {
+            return VariantConsumption::Incomplete;
         }
-        let mut ids = observed.prefix().direct_ids.clone();
-        match tier {
-            ExemptionTier::DirectOnly => {}
+        let Some(direct) = observed.prefix().direct_complete.as_ref() else {
+            return VariantConsumption::Incomplete;
+        };
+        let extra = match tier {
+            ExemptionTier::DirectOnly => None,
             ExemptionTier::TextXml => {
-                ids.extend(
-                    observed.prefix().skipped_ids.iter().filter(|id| binding_targets_content_type(pkg, bindings, id.as_str(), "text/xml")).cloned(),
-                );
+                let skipped = &observed.prefix().skipped_ids;
+                if skipped.is_empty() {
+                    None
+                } else {
+                    let set: HashSet<&'a RelId> = skipped.iter().filter(|id| binding_targets_content_type(pkg, bindings, id.as_str(), "text/xml")).collect();
+                    Observed::complete(set).into_complete_set()
+                }
             }
             ExemptionTier::InkMl => {
-                ids.extend(
-                    observed
-                        .prefix()
-                        .native_ids
-                        .iter()
-                        .filter(|id| binding_targets_content_type(pkg, bindings, id.as_str(), "application/inkml+xml"))
-                        .cloned(),
-                );
+                let native = &observed.prefix().native_ids;
+                if native.is_empty() {
+                    None
+                } else {
+                    let set: HashSet<&'a RelId> =
+                        native.iter().filter(|id| binding_targets_content_type(pkg, bindings, id.as_str(), "application/inkml+xml")).collect();
+                    Observed::complete(set).into_complete_set()
+                }
             }
-        }
-        return Observed::with_status(ids, Completeness::Complete);
+        };
+        return VariantConsumption::Evaluated(direct, extra);
     }
     let unknown = match package::xml_part_classified(pkg, &variant.name) {
         Resolution::One(is_xml) => is_xml || pkg.content_types.of(&variant.name).is_none(),
         Resolution::Absent => false,
         Resolution::Unknown(_) | Resolution::Ambiguous(_) => true,
     };
-    Observed::with_status(
-        HashSet::new(),
-        if unknown { Completeness::Incomplete("XML consumption source unavailable") } else { Completeness::Complete },
-    )
+    if unknown { VariantConsumption::Incomplete } else { VariantConsumption::Empty }
 }
 
 /// Intersect one exemption tier across all case-variant owners for one relationships body.
@@ -2692,7 +2748,7 @@ fn intersect_consumption_tier(
 ) -> OwnerSetConsumption {
     observation_contract! {
         rules: "-";
-        collections: "access.into_complete_set*2,access.missing*2,field.rels*1,type.HashSet*2,type.Observed*1";
+        collections: "access.into_complete_set*1,field.rels*1,type.HashSet*3,type.Observed*1";
         scope: "intersection of one exemption tier across all case-variant owners for one relationships part";
         loss: "unreadable/capped XML scan or unexamined duplicate";
         fallback: "withhold when no complete owner proves non-consumption for this tier";
@@ -2702,18 +2758,25 @@ fn intersect_consumption_tier(
     let mut intersection: Option<HashSet<RelId>> = None;
     let mut has_incomplete = false;
     for variant in variants {
-        let obs = variant_consumption(pkg, xml, variant, bindings, tier);
-        let Some(complete_set) = obs.into_complete_set() else {
+        let view = variant_consumption(pkg, xml, variant, bindings, tier);
+        if matches!(view, VariantConsumption::Incomplete) {
             has_incomplete = true;
             continue;
-        };
+        }
+        if matches!(view, VariantConsumption::Empty) {
+            match &mut intersection {
+                None => intersection = Some(HashSet::new()),
+                Some(prev) => prev.clear(),
+            }
+            continue;
+        }
         let ids: HashSet<RelId> = match &mut intersection {
             None => {
                 // Collect every consumed ID from this complete variant via positive lookup.
-                rp.rels.iter().filter(|r| !complete_set.missing(&r.id)).map(|r| r.id.clone()).collect()
+                rp.rels.iter().filter(|r| view.consumes(&r.id)).map(|r| r.id.clone()).collect()
             }
             Some(prev) => {
-                prev.retain(|id| !complete_set.missing(id));
+                prev.retain(|id| view.consumes(id));
                 continue;
             }
         };
@@ -2767,22 +2830,33 @@ fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart, bindings: &p
     BodyConsumption { direct, text_xml, ink_ml }
 }
 
-/// Candidate content types declared for `target`: every distinct conflicting Override type in
-/// deterministic order when Override conflicts exist, otherwise the single effective content type.
-fn candidate_content_types<'a>(pkg: &'a Package, target: &str) -> Vec<&'a str> {
+/// Deterministic mismatch candidates for `target` without allocating or scanning the full conflict
+/// set: at most three precomputed per-tier representatives for conflicting `customXml` Overrides,
+/// one deterministic mismatch for conflicting non-`customXml` Overrides, or the single effective type.
+fn mismatch_candidates<'a>(pkg: &'a Package, target: &str, kind: &str, want: &str) -> ([Option<&'a str>; 3], usize, bool) {
     observation_contract! {
         rules: "-";
-        collections: "field.content_types*2,type.Vec*1";
-        scope: "declared candidate content types for one relationship target";
+        collections: "field.content_types*2";
+        scope: "precomputed mismatch candidate representatives for one relationship target";
         loss: "manifest incomplete or missing override/default";
         fallback: "empty when no declared type is available";
         package_loss: "independent";
     }
 
-    if let Some(types) = pkg.content_types.conflicting_override_types(target) {
-        return types.iter().map(String::as_str).collect();
+    if let Some(summary) = pkg.content_types.conflicting_override_summary(target) {
+        if kind == "customXml" {
+            let (reps, len) = summary.custom_xml_representatives();
+            return (reps, len, true);
+        }
+        return match summary.first_mismatch(want) {
+            Some(ct) => ([Some(ct), None, None], 1, true),
+            None => ([None; 3], 0, true),
+        };
     }
-    pkg.content_types.of(target).into_iter().collect()
+    match pkg.content_types.of(target).filter(|&ct| ct != want) {
+        Some(ct) => ([Some(ct), None, None], 1, false),
+        None => ([None; 3], 0, false),
+    }
 }
 
 /// Whether one candidate content type on a `customXml` relationship is exempted or withheld by
@@ -2883,12 +2957,14 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             if matches!(kind, "header" | "footer") && !is_non_main_owner {
                 continue;
             }
-            let candidates = candidate_content_types(pkg, target);
+            let (candidates, candidate_len, is_conflict) = mismatch_candidates(pkg, target, kind, want);
             let mut mismatched_ct: Option<&str> = None;
-            for ct in candidates {
-                if ct == want {
-                    continue;
+            for ct in candidates[..candidate_len].iter().flatten().copied() {
+                #[cfg(test)]
+                if is_conflict {
+                    resolution_tests::record_conflict_type_visit();
                 }
+                let _ = is_conflict;
                 if kind == "customXml" {
                     let bindings = bindings.get_or_insert_with(|| package::relationship_bindings(rp));
                     let first_with_id = bindings.is_first(r);
@@ -5489,10 +5565,10 @@ mod budget_tests {
 
     impl EntryConsumption {
         pub(super) fn len(&self) -> usize {
-            self.direct_ids.len() + self.skipped_ids.len() + self.native_ids.len()
+            self.direct_count + self.skipped_ids.len() + self.native_ids.len()
         }
         pub(super) fn is_empty(&self) -> bool {
-            self.direct_ids.is_empty() && self.skipped_ids.is_empty() && self.native_ids.is_empty()
+            self.direct_count == 0 && self.skipped_ids.is_empty() && self.native_ids.is_empty()
         }
     }
 

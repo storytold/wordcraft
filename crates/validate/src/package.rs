@@ -122,6 +122,94 @@ pub(crate) struct IndexedPart {
     pub entry_index: Option<usize>,
 }
 
+/// Precomputed summary of distinct Override content types declared for one canonical part name.
+/// Maintained incrementally as Overrides are recorded so repeated relationship checks and
+/// exemption-qualification paths never copy or linearly scan the conflict set.
+#[derive(Default)]
+pub(crate) struct OverrideTypeSummary {
+    /// Whether any recorded Override for this part declares `text/xml` (ASCII case-insensitive).
+    pub has_text_xml: bool,
+    /// Whether any recorded Override for this part declares `application/inkml+xml` (ASCII case-insensitive).
+    pub has_ink_ml: bool,
+    /// Up to two lexicographically smallest distinct Override types (for O(1) non-customXml mismatch selection).
+    first_two: [Option<String>; 2],
+    /// Lexicographically smallest non-`application/xml` Override outside `text/xml` and `application/inkml+xml`.
+    first_direct_non_xml: Option<String>,
+    /// Lexicographically smallest ASCII case-insensitive `text/xml` Override spelling.
+    first_text_xml: Option<String>,
+    /// Lexicographically smallest ASCII case-insensitive `application/inkml+xml` Override spelling.
+    first_ink_ml: Option<String>,
+}
+
+impl OverrideTypeSummary {
+    /// Record one newly-inserted distinct Override content type string.
+    fn record(&mut self, value: &str) {
+        match (&self.first_two[0], &self.first_two[1]) {
+            (None, _) => self.first_two[0] = Some(value.to_string()),
+            (Some(a), None) => {
+                if value < a.as_str() {
+                    self.first_two[1] = self.first_two[0].take();
+                    self.first_two[0] = Some(value.to_string());
+                } else {
+                    self.first_two[1] = Some(value.to_string());
+                }
+            }
+            (Some(a), Some(b)) => {
+                if value < a.as_str() {
+                    self.first_two[1] = self.first_two[0].take();
+                    self.first_two[0] = Some(value.to_string());
+                } else if value < b.as_str() {
+                    self.first_two[1] = Some(value.to_string());
+                }
+            }
+        }
+        if value.eq_ignore_ascii_case("text/xml") {
+            self.has_text_xml = true;
+            if self.first_text_xml.as_deref().is_none_or(|cur| value < cur) {
+                self.first_text_xml = Some(value.to_string());
+            }
+        } else if value.eq_ignore_ascii_case("application/inkml+xml") {
+            self.has_ink_ml = true;
+            if self.first_ink_ml.as_deref().is_none_or(|cur| value < cur) {
+                self.first_ink_ml = Some(value.to_string());
+            }
+        } else if value != XML_CONTENT_TYPE && self.first_direct_non_xml.as_deref().is_none_or(|cur| value < cur) {
+            self.first_direct_non_xml = Some(value.to_string());
+        }
+    }
+
+    /// Whether at least two distinct Override content types were recorded for this part.
+    pub(crate) fn is_conflicting(&self) -> bool {
+        self.first_two[1].is_some()
+    }
+
+    /// Lexicographically smallest distinct Override type differing from `want`.
+    pub(crate) fn first_mismatch(&self, want: &str) -> Option<&str> {
+        let first = self.first_two[0].as_deref()?;
+        if first != want { Some(first) } else { self.first_two[1].as_deref() }
+    }
+
+    /// At most three deterministic per-tier mismatch representatives for `customXml` (excluding
+    /// `application/xml`), ordered lexicographically to match `BTreeSet` traversal order.
+    pub(crate) fn custom_xml_representatives(&self) -> ([Option<&str>; 3], usize) {
+        let mut out = [None; 3];
+        let mut len = 0usize;
+        for rep in [self.first_direct_non_xml.as_deref(), self.first_text_xml.as_deref(), self.first_ink_ml.as_deref()].into_iter().flatten() {
+            out[len] = Some(rep);
+            len += 1;
+        }
+        // Sort the at-most-3 present representatives lexicographically (insertion sort on <= 3 items).
+        for i in 1..len {
+            let mut j = i;
+            while j > 0 && out[j] < out[j - 1] {
+                out.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        (out, len)
+    }
+}
+
 /// `[Content_Types].xml`: Override by part name, else Default by extension (both case-insensitive).
 /// Recorded content-type values have their `type/subtype` essence lowercased once at parse time
 /// while preserving any `;...` parameter text verbatim.
@@ -134,6 +222,8 @@ pub(crate) struct ContentTypes {
     override_values: HashMap<String, HashSet<String>>,
     /// All distinct content types declared for each canonical Override part name.
     override_types: HashMap<String, BTreeSet<String>>,
+    /// Precomputed per-part Override summaries for O(1) conflict-set queries.
+    override_summaries: HashMap<String, OverrideTypeSummary>,
     /// Later declarations were not examined; absence and Default fallbacks are unestablished.
     pub incomplete: bool,
     defaults: HashMap<String, ContentTypeEntry>,
@@ -236,6 +326,21 @@ impl ContentTypes {
         }
         let Some(ext) = part.rsplit_once('.').map(|(_, e)| e) else { return false };
         self.default_values.get(ext).is_some_and(|values| values.len() == 1 && values.contains(ct))
+    }
+
+    /// Precomputed summary for `part` when conflicting Override content types exist.
+    pub(crate) fn conflicting_override_summary(&self, part: &str) -> Option<&OverrideTypeSummary> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.override_summaries*1";
+            scope: "precomputed summary of conflicting Override content types for one canonical part name";
+            loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+            fallback: "presence-only lookup of conflicting Override summaries; never establishes absence";
+            package_loss: "independent";
+        }
+
+        let part = part.trim_start_matches('/').to_ascii_lowercase();
+        self.override_summaries.get(&part).filter(|summary| summary.is_conflicting())
     }
 
     /// Distinct Override content types declared for `part` when conflicting Override types exist.
@@ -493,7 +598,7 @@ pub(crate) struct Package {
     /// `entries` is not proven absent from the archive.
     pub entries_truncated: bool,
     /// The raw directory prefix ended before the declared record count.
-    pub directory_truncated: bool,
+    pub directory_prefix_truncated: bool,
     /// The raw zip central directory held more records than the entry budget and has unexamined
     /// reader-collapsed duplicate records past the prefix (`dir.total != unique_count + reader_excess`),
     /// counted on exact decoded names before leading-slash removal.
@@ -776,8 +881,8 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     }
     check_case_collisions(cd.as_ref(), &entries, acc);
     let name_index = build_name_index(&entries, &zip, limit, acc);
-    let directory_truncated = cd.as_ref().is_some_and(|dir| dir.truncated);
-    if directory_truncated {
+    let directory_prefix_truncated = cd.as_ref().is_some_and(|dir| dir.truncated);
+    if directory_prefix_truncated {
         // The reader can load both spellings even when the raw directory prefix
         // misses one. Guard the same slash-normalized keys used by the checks.
         let mut loaded_names = HashSet::new();
@@ -934,7 +1039,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         xml_parts,
         xml_parts_complete,
         entries_truncated,
-        directory_truncated,
+        directory_prefix_truncated,
         unexamined_reader_dups,
         unexamined_duplicate_names,
         identity_incomplete: unknown_unreadable,
@@ -3397,15 +3502,15 @@ struct PendingContentType {
 fn record_content_type(pending: PendingContentType, ct: &mut ContentTypes) {
     observation_contract! {
         rules: "-";
-        collections: "field.default_values*1,field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.override_types*1,field.override_values*1,field.overrides*1";
+        collections: "field.default_values*1,field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.override_summaries*1,field.override_types*1,field.override_values*1,field.overrides*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    if pending.is_override {
-        ct.override_types.entry(pending.key.clone()).or_default().insert(pending.entry.value.clone());
+    if pending.is_override && ct.override_types.entry(pending.key.clone()).or_default().insert(pending.entry.value.clone()) {
+        ct.override_summaries.entry(pending.key.clone()).or_default().record(&pending.entry.value);
     }
     let (map, dups, values) = if pending.is_override {
         (&mut ct.overrides, &mut ct.dup_overrides, &mut ct.override_values)
