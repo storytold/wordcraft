@@ -2493,3 +2493,65 @@ fn fix7_finding2_incomplete_collided_rels_twins_do_not_establish_ownership() {
         );
     }
 }
+
+/// Astra delta-6 finding 3: unanimous `Default` content types resolved against missing relationship
+/// targets must keep emitting `CT-MISMATCH` findings while bounding rendered content-type values in
+/// diagnostic messages so a single ~32 KiB `Default` across 800 relationships cannot amplify memory
+/// or JSON output into tens of megabytes. Normal content types (<= 256 bytes) remain verbatim, and
+/// multi-byte UTF-8 values truncate cleanly at a character boundary.
+#[test]
+fn fix7_finding3_bounded_content_type_diagnostic_rendering() {
+    // (i) Astra's exact amplification construction: two agreeing colliding manifests with a ~32 KiB
+    // Default for `.dat` and 800 `styles` relationships targeting missing `.dat` parts.
+    {
+        let huge_ct = format!("application/{}", "x".repeat(32_768));
+        let manifest = content_types_xml(&[("dat", &huge_ct)], &[]);
+        let mut rels_body = String::new();
+        for i in 0..800 {
+            use std::fmt::Write;
+            let _ = write!(rels_body, "{}", rel(&format!("r{i}"), "styles", &format!("lost{i}.dat")));
+        }
+        let mut base = Doc::minimal();
+        base.remove("[Content_Types].xml");
+        base.set_doc_rels(&rels_body);
+
+        let reports = validate_cd_permutations(&base, &[("[Content_Types].xml", manifest.clone()), ("[content_types].xml", manifest)]);
+        assert_all_permutations_invariant(&reports, "Astra delta-6 finding 3(i) huge Default across 800 missing targets");
+        let ct_findings: Vec<_> = reports[0].findings.iter().filter(|f| f.rule == "CT-MISMATCH").collect();
+        assert_eq!(ct_findings.len(), 800, "all 800 CT-MISMATCH findings must still be emitted");
+        let total_msg_bytes: usize = ct_findings.iter().map(|f| f.message.len()).sum();
+        assert!(total_msg_bytes < 512_000, "total CT-MISMATCH message bytes must be bounded (got {total_msg_bytes} bytes; unbounded is ~26.4 MB)");
+        assert!(
+            ct_findings.iter().all(|f| f.message.contains('…') && f.message.len() < 640),
+            "each huge content-type message must be truncated with an elision marker: {:?}",
+            ct_findings.first()
+        );
+    }
+
+    // (ii) Normal-length content type (<= 256 bytes) renders verbatim without elision, while
+    // multi-byte UTF-8 over the cap truncates cleanly at a UTF-8 boundary.
+    {
+        let mut base = Doc::minimal();
+        base.set("[Content_Types].xml", content_types_xml(&[("dat", "application/octet-stream")], &[]));
+        base.set_doc_rels(&rel("r0", "styles", "lost0.dat"));
+        let report = validate_bytes(&base.build());
+        let finding = report.findings.iter().find(|f| f.rule == "CT-MISMATCH").expect("expected CT-MISMATCH");
+        assert!(
+            finding.message.contains("application/octet-stream") && !finding.message.contains('…'),
+            "normal content type must render verbatim without elision: {}",
+            finding.message
+        );
+
+        let utf8_ct = format!("application/{}", "é".repeat(200));
+        let mut utf8_doc = Doc::minimal();
+        utf8_doc.set("[Content_Types].xml", content_types_xml(&[("dat", &utf8_ct)], &[]));
+        utf8_doc.set_doc_rels(&rel("r0", "styles", "lost0.dat"));
+        let utf8_report = validate_bytes(&utf8_doc.build());
+        let utf8_finding = utf8_report.findings.iter().find(|f| f.rule == "CT-MISMATCH").expect("expected CT-MISMATCH");
+        assert!(
+            utf8_finding.message.contains('…') && utf8_finding.message.len() < 640,
+            "long multi-byte UTF-8 content type must truncate cleanly: {}",
+            utf8_finding.message
+        );
+    }
+}

@@ -685,7 +685,11 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
         && !is_main_typed(pkg, main)
     {
         let got = pkg.content_types.of(main).unwrap_or("(none)");
-        acc.add(&CT_MAIN_TYPE, Some(main.clone()), format!("main part {main} has content type {got}, not a main-document content type"));
+        acc.add(
+            &CT_MAIN_TYPE,
+            Some(main.clone()),
+            format!("main part {main} has content type {}, not a main-document content type", BoundedContentType(got)),
+        );
     }
     acc.ran("CT-DUP-MAIN");
     check_dup_main(pkg, acc);
@@ -1899,7 +1903,10 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
                 acc.add(
                     &CONTENTPART_TYPE,
                     Some(owner.clone()),
-                    format!("w:contentPart in {owner} references {target} (relationship {id}), whose content type is {ct}, not text/xml"),
+                    format!(
+                        "w:contentPart in {owner} references {target} (relationship {id}), whose content type is {}, not text/xml",
+                        BoundedContentType(ct)
+                    ),
                 );
             }
         }
@@ -2209,7 +2216,7 @@ fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &
                             let msg = format!(
                                 "an image element in {part} references relationship {}, whose target {target} has content type {}",
                                 r.value,
-                                ct.unwrap_or("(none)")
+                                BoundedContentType(ct.unwrap_or("(none)"))
                             );
                             if ct.is_some() {
                                 acc.add_proven(&REL_TYPED, Some(part.clone()), msg);
@@ -2305,7 +2312,7 @@ fn check_typed_targets(pkg: &Package, acc: &mut Acc) -> JoinCompletion {
             Some("header") if ct != Some(package::HEADER_CONTENT_TYPE) => (true, header_footer_message("header", &r.id, target, ct)),
             Some("footer") if ct != Some(package::FOOTER_CONTENT_TYPE) => (true, header_footer_message("footer", &r.id, target, ct)),
             Some("image") if !ct.is_some_and(|c| c.starts_with("image/")) => {
-                (true, format!("image relationship {} targets {target}, whose content type is {}", r.id, ct.unwrap_or("(none)")))
+                (true, format!("image relationship {} targets {target}, whose content type is {}", r.id, BoundedContentType(ct.unwrap_or("(none)"))))
             }
             _ => (false, String::new()),
         };
@@ -2320,9 +2327,53 @@ fn check_typed_targets(pkg: &Package, acc: &mut Acc) -> JoinCompletion {
     completion
 }
 
+/// Cap echoed content-type strings in diagnostic messages (RFC 6838 MIME types are at most 255
+/// bytes) so repeated findings against a single huge `Default`/`Override` cannot amplify memory
+/// or JSON output.
+const MAX_DIAGNOSTIC_CONTENT_TYPE_BYTES: usize = 256;
+
+/// Display wrapper that echoes short content types verbatim and truncates overly long values at
+/// a UTF-8 character boundary with an elision marker and original byte length.
+struct BoundedContentType<'a>(&'a str);
+
+impl std::fmt::Display for BoundedContentType<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.len() <= MAX_DIAGNOSTIC_CONTENT_TYPE_BYTES {
+            return f.write_str(self.0);
+        }
+        let mut cut = MAX_DIAGNOSTIC_CONTENT_TYPE_BYTES;
+        while cut > 0 && !self.0.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        f.write_str(&self.0[..cut])?;
+        f.write_str("… (")?;
+        std::fmt::Display::fmt(&self.0.len(), f)?;
+        f.write_str(" bytes)")
+    }
+}
+
 /// Format an error message for mismatched header or footer relationship targets.
 fn header_footer_message(kind: &str, id: &str, target: &str, ct: Option<&str>) -> String {
-    format!("{kind} relationship {id} targets {target}, whose content type is {}", ct.unwrap_or("(none)"))
+    format!("{kind} relationship {id} targets {target}, whose content type is {}", BoundedContentType(ct.unwrap_or("(none)")))
+}
+
+/// Build a case-folded lookup of first-in-archive-order canonical non-directory entry names,
+/// matching `package::canonical_entry`'s selection rule without repeated O(entries) scans.
+fn canonical_entry_names(pkg: &Package) -> HashMap<String, &str> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.entries*2,type.HashMap*2";
+        scope: "first-in-archive-order canonical entry spelling lookup for diagnostics";
+        loss: "none beyond loaded package entries";
+        fallback: "missing keys fall back to the caller's target path";
+        package_loss: "independent";
+    }
+
+    let mut names = HashMap::with_capacity(pkg.entries.len());
+    for e in pkg.entries.iter().filter(|e| !e.is_dir) {
+        names.entry(e.name.to_ascii_lowercase()).or_insert(e.name.as_str());
+    }
+    names
 }
 
 /// The content type each fixed-type relationship requires of its internal target, keyed by the
@@ -2438,7 +2489,7 @@ fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart) -> Observed<
 fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-MISMATCH";
-        collections: "access.into_complete_set*1,access.missing*1,field.content_types*1,field.rels*1,lookup.canonical_entry*1,type.HashSet*2";
+        collections: "access.into_complete_set*1,access.missing*1,field.content_types*1,field.rels*1,type.HashMap*1,type.HashSet*2";
         scope: "per owning XML part consumption; first-bound contentPart relationship only; skipped text/xml and native InkML exemptions separate";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "suppress customXml pairing when consumption unavailable; keep other relationships and independent contentPart presence/type findings";
@@ -2458,9 +2509,10 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         .map(|owner| rels_part_name(owner).to_ascii_lowercase())
         .collect();
     let mut skipped_consumption = HashSet::new();
+    let mut canonical_names: Option<HashMap<String, &str>> = None;
     for rp in package::diagnostic_rels(pkg) {
-        let is_non_main_owner = non_main_owner_rels.contains(&rp.name.to_ascii_lowercase());
         let rp_key = rp.name.to_ascii_lowercase();
+        let is_non_main_owner = non_main_owner_rels.contains(&rp_key);
         let consumed = content_consumption(pkg, xml, rp).into_complete_set();
         let bindings = package::relationship_bindings(rp);
         for r in &rp.rels {
@@ -2494,17 +2546,19 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             // commentsExtended, commentsIds and people pairings carry the 2026-11-06 observations
             // (the three extension rows on one combined A/B observation: see the rule's doc
             // comment); every other row rests on the Part 1 catalogue.
-            let part = if package::is_case_collided(pkg, target) {
+            let target_folded = target.trim_start_matches('/').to_ascii_lowercase();
+            let part = if package::is_case_collided_folded(pkg, &target_folded) {
                 target.clone()
             } else {
-                match canonical_entry(pkg, target) {
-                    Resolution::One(name) => name,
-                    Resolution::Absent => target.clone(),
-                    Resolution::Unknown(_) => target.clone(),
-                    Resolution::Ambiguous(_) => target.clone(),
-                }
+                let names = canonical_names.get_or_insert_with(|| canonical_entry_names(pkg));
+                names.get(&target_folded).map_or_else(|| target.clone(), |&name| name.to_string())
             };
-            let message = format!("relationship {} ({kind}) in {} targets {part}, whose content type {ct} is not the required {want}", r.id, rp.name);
+            let message = format!(
+                "relationship {} ({kind}) in {} targets {part}, whose content type {} is not the required {want}",
+                r.id,
+                rp.name,
+                BoundedContentType(ct)
+            );
             match kind {
                 "glossaryDocument" => acc.add_graded(&CT_MISMATCH_GLOSSARY, Some(part), message),
                 "commentsExtended" | "commentsIds" | "people" => acc.add_graded(&CT_MISMATCH_EXTENSION, Some(part), message),
