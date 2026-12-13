@@ -13607,4 +13607,270 @@ mod entity_spelling_8183_tests {
             assert_eq!(cid_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(), 2, "R6-3 CID validate_bytes ({label}): {cid_full:?}");
         }
     }
+
+    #[test]
+    fn r8_r7_1_generated_ref_inner_literal_and_known_resolution_retain_warnings() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+        let mc_head = "http://schemas.openxmlformats.org/markup-compatibility/";
+
+        // Helper closure to assert both Ex (3 warnings) and CID (2 warnings) wrapper paths via
+        // direct parsers, doc_check, and validate_bytes.
+        let assert_wrapper_foreign = |label: &str, ex_subset: &str, cid_subset: &str, binding: &str| {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [{ex_subset}]><e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="{binding}"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let mut g_ext = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            let parsed_ext = scan::parse_comments_extended(&ext_xml, 100, &mut g_ext).expect("valid XML");
+            assert_eq!(parsed_ext.entries.len(), 1, "R7-1 direct Ex ({label}) must read wrapped commentEx");
+            assert!(!g_ext.unresolved(), "R7-1 direct Ex ({label}) must not mark guard unresolved");
+
+            let ex_bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let ex_rep = doc_check(&ex_bytes);
+            assert_eq!(
+                ex_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                3,
+                "R7-1 Ex ({label}) must retain all 3 warnings: {ex_rep:?}"
+            );
+            assert!(
+                !ex_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R7-1 Ex ({label}) must not report skipped definitions: {ex_rep:?}"
+            );
+            let ex_full = validate_bytes(&ex_bytes);
+            assert_eq!(ex_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(), 3, "R7-1 Ex validate_bytes ({label}): {ex_full:?}");
+
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [{cid_subset}]><c:commentsIds xmlns:c="{NS_W16CID}"><v:AlternateContent xmlns:v="{binding}"><c:commentId c:paraId="00000004" c:durableId="00000004"></c:commentId></v:AlternateContent></c:commentsIds>"#
+            );
+            let mut g_cid = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+            let (parsed_ids, _) = scan::parse_comments_ids(&cids_xml, 100, &mut g_cid).expect("valid XML");
+            assert_eq!(parsed_ids.len(), 1, "R7-1 direct CID ({label}) must read wrapped commentId");
+            assert!(!g_cid.unresolved(), "R7-1 direct CID ({label}) must not mark guard unresolved");
+
+            let cid_bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let cid_rep = doc_check(&cid_bytes);
+            assert_eq!(
+                cid_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                2,
+                "R7-1 CID ({label}) must retain both warnings: {cid_rep:?}"
+            );
+            assert!(
+                !cid_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R7-1 CID ({label}) must not report skipped definitions: {cid_rep:?}"
+            );
+            let cid_full = validate_bytes(&cid_bytes);
+            assert_eq!(cid_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(), 2, "R7-1 CID validate_bytes ({label}): {cid_full:?}");
+        };
+
+        let assert_wrapper_suppressed = |label: &str, ex_subset: &str, cid_subset: &str, binding: &str| {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [{ex_subset}]><e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="{binding}"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let ex_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1)));
+            assert!(!ex_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "R7-1 control Ex ({label}) must suppress: {ex_rep:?}");
+            assert_eq!(ex_rep.verdict, Verdict::Incomplete, "R7-1 control Ex ({label}) verdict: {ex_rep:?}");
+
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [{cid_subset}]><c:commentsIds xmlns:c="{NS_W16CID}"><v:AlternateContent xmlns:v="{binding}"><c:commentId c:paraId="00000004" c:durableId="00000004"></c:commentId></v:AlternateContent></c:commentsIds>"#
+            );
+            let cid_rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml)));
+            assert!(!cid_rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "R7-1 control CID ({label}) must suppress: {cid_rep:?}");
+            assert_eq!(cid_rep.verdict, Verdict::Incomplete, "R7-1 control CID ({label}) verdict: {cid_rep:?}");
+        };
+
+        let assert_skipped_key = |label: &str, ex_subset: &str, cid_subset: &str, binding: &str, ex_expected: usize, cid_expected: usize| {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE e:commentsEx [{ex_subset}]><e:commentsEx xmlns:e="{NS_W15}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback><e:commentEx xmlns:z="{binding}" z:paraId="00000001"/></mc:Fallback></mc:AlternateContent><e:commentEx e:paraId="00000003"/></e:commentsEx>"#
+            );
+            let ex_bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let ex_rep = doc_check(&ex_bytes);
+            assert_eq!(
+                ex_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                ex_expected,
+                "R7-1 skipped-key Ex ({label}): {ex_rep:?}"
+            );
+            let ex_full = validate_bytes(&ex_bytes);
+            assert_eq!(
+                ex_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                ex_expected,
+                "R7-1 skipped-key Ex validate_bytes ({label}): {ex_full:?}"
+            );
+
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?><!DOCTYPE c:commentsIds [{cid_subset}]><c:commentsIds xmlns:c="{NS_W16CID}" xmlns:mc="{NS_MC}" xmlns:u="urn:u"><mc:AlternateContent><mc:Choice Requires="u"/><mc:Fallback><c:commentId xmlns:z="{binding}" z:paraId="00000001"/></mc:Fallback></mc:AlternateContent><c:commentId c:paraId="00000004" c:durableId="00000004"/></c:commentsIds>"#
+            );
+            let cid_bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let cid_rep = doc_check(&cid_bytes);
+            assert_eq!(
+                cid_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                cid_expected,
+                "R7-1 skipped-key CID ({label}): {cid_rep:?}"
+            );
+            let cid_full = validate_bytes(&cid_bytes);
+            assert_eq!(
+                cid_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").count(),
+                cid_expected,
+                "R7-1 skipped-key CID validate_bytes ({label}): {cid_full:?}"
+            );
+        };
+
+        for (amp_label, amp) in [("dec", "&#38;"), ("hex", "&#x26;")] {
+            // 1. Exact Astra repro: b="", a="{amp}b;2007", H&a; (ENTITY-first and a-before-ELEMENT).
+            assert_wrapper_foreign(
+                &format!("inner-2007-entity-first-{amp_label}"),
+                &format!(r#"<!ENTITY b ""><!ENTITY a "{amp}b;2007"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b ""><!ENTITY a "{amp}b;2007"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;"),
+            );
+            assert_wrapper_foreign(
+                &format!("inner-2007-unavail-b-{amp_label}"),
+                &format!(r#"<!ENTITY a "{amp}b;2007"><!ELEMENT e:commentsEx ANY><!ENTITY b "">"#),
+                &format!(r#"<!ENTITY a "{amp}b;2007"><!ELEMENT c:commentsIds ANY><!ENTITY b "">"#),
+                &format!("{mc_head}&a;"),
+            );
+
+            // 2. Inner vs outer literal without empty entity: b="2006" + X.
+            assert_wrapper_foreign(
+                &format!("inner-x-b2006-{amp_label}"),
+                &format!(r#"<!ENTITY b "2006"><!ENTITY a "{amp}b;X"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "2006"><!ENTITY a "{amp}b;X"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;"),
+            );
+            assert_wrapper_foreign(
+                &format!("outer-x-b2006-elem-first-{amp_label}"),
+                &format!(r#"<!ELEMENT e:commentsEx ANY><!ENTITY b "2006"><!ENTITY a "{amp}b;">"#),
+                &format!(r#"<!ELEMENT c:commentsIds ANY><!ENTITY b "2006"><!ENTITY a "{amp}b;">"#),
+                &format!("{mc_head}&a;X"),
+            );
+
+            // 3. No following literal: b="2007", a="{amp}b;", H&a; matches a="&b;".
+            assert_wrapper_foreign(
+                &format!("no-tail-b2007-{amp_label}"),
+                &format!(r#"<!ENTITY b "2007"><!ENTITY a "{amp}b;"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "2007"><!ENTITY a "{amp}b;"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;"),
+            );
+
+            // 4. R7-2 package-level foreign case: b="2006", a="{amp}b;", H&a;6 -> H20066 (Foreign).
+            assert_wrapper_foreign(
+                &format!("b2006-outer-6-{amp_label}"),
+                &format!(r#"<!ENTITY b "2006"><!ENTITY a "{amp}b;"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "2006"><!ENTITY a "{amp}b;"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;6"),
+            );
+
+            // 5. Multiple generated references in one replacement: mid X, tail X, and matching control.
+            assert_wrapper_foreign(
+                &format!("multi-mid-x-{amp_label}"),
+                &format!(r#"<!ENTITY b "2"><!ENTITY d "006"><!ENTITY a "{amp}b;X{amp}d;"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "2"><!ENTITY d "006"><!ENTITY a "{amp}b;X{amp}d;"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;"),
+            );
+            assert_wrapper_foreign(
+                &format!("multi-tail-x-{amp_label}"),
+                &format!(r#"<!ENTITY b "2"><!ENTITY d "006"><!ENTITY a "{amp}b;{amp}d;X"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "2"><!ENTITY d "006"><!ENTITY a "{amp}b;{amp}d;X"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;"),
+            );
+            assert_wrapper_foreign(
+                &format!("multi-tail-x-unavail-{amp_label}"),
+                &format!(r#"<!ENTITY a "{amp}b;{amp}d;X"><!ELEMENT e:commentsEx ANY><!ENTITY b "2"><!ENTITY d "006">"#),
+                &format!(r#"<!ENTITY a "{amp}b;{amp}d;X"><!ELEMENT c:commentsIds ANY><!ENTITY b "2"><!ENTITY d "006">"#),
+                &format!("{mc_head}&a;"),
+            );
+            assert_wrapper_suppressed(
+                &format!("multi-matching-control-{amp_label}"),
+                &format!(r#"<!ENTITY b "2"><!ENTITY d "006"><!ENTITY a "{amp}b;{amp}d;"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "2"><!ENTITY d "006"><!ENTITY a "{amp}b;{amp}d;"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;"),
+            );
+
+            // 6. Controls that MUST stay suppressed in both ENTITY-first and ELEMENT-first orders.
+            assert_wrapper_suppressed(
+                &format!("b2006-no-suffix-entity-first-{amp_label}"),
+                &format!(r#"<!ENTITY b "2006"><!ENTITY a "{amp}b;"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "2006"><!ENTITY a "{amp}b;"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;"),
+            );
+            assert_wrapper_suppressed(
+                &format!("b2006-no-suffix-elem-first-{amp_label}"),
+                &format!(r#"<!ELEMENT e:commentsEx ANY><!ENTITY b "2006"><!ENTITY a "{amp}b;">"#),
+                &format!(r#"<!ELEMENT c:commentsIds ANY><!ENTITY b "2006"><!ENTITY a "{amp}b;">"#),
+                &format!("{mc_head}&a;"),
+            );
+            assert_wrapper_suppressed(
+                &format!("b200-suffix-6-entity-first-{amp_label}"),
+                &format!(r#"<!ENTITY b "200"><!ENTITY a "{amp}b;"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "200"><!ENTITY a "{amp}b;"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;6"),
+            );
+            assert_wrapper_suppressed(
+                &format!("b200-suffix-6-elem-first-{amp_label}"),
+                &format!(r#"<!ELEMENT e:commentsEx ANY><!ENTITY b "200"><!ENTITY a "{amp}b;">"#),
+                &format!(r#"<!ELEMENT c:commentsIds ANY><!ENTITY b "200"><!ENTITY a "{amp}b;">"#),
+                &format!("{mc_head}&a;6"),
+            );
+            // Unestablished boundaries (char refs constructing token parts) must stay suppressed.
+            assert_wrapper_suppressed(
+                &format!("char-ref-semi-{amp_label}"),
+                &format!(r#"<!ENTITY b ""><!ENTITY a "{amp}b&#59;2007"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b ""><!ENTITY a "{amp}b&#59;2007"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;"),
+            );
+            assert_wrapper_suppressed(
+                &format!("char-ref-name-{amp_label}"),
+                &format!(r#"<!ENTITY b ""><!ENTITY a "{amp}&#98;;2007"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b ""><!ENTITY a "{amp}&#98;;2007"><!ELEMENT c:commentsIds ANY>"#),
+                &format!("{mc_head}&a;"),
+            );
+
+            // 7. Skipped-key path (`xmlns:z="&a;"`): inner 2007, known b=2007, and multi-ref X retain 3/2,
+            // while an exact W15/W16CID binding withholds the counterpart (2/1).
+            assert_skipped_key(
+                &format!("inner-2007-{amp_label}"),
+                &format!(r#"<!ENTITY b ""><!ENTITY a "{amp}b;2007"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b ""><!ENTITY a "{amp}b;2007"><!ELEMENT c:commentsIds ANY>"#),
+                "&a;",
+                3,
+                2,
+            );
+            assert_skipped_key(
+                &format!("inner-2007-unavail-b-{amp_label}"),
+                &format!(r#"<!ENTITY a "{amp}b;2007"><!ELEMENT e:commentsEx ANY><!ENTITY b "">"#),
+                &format!(r#"<!ENTITY a "{amp}b;2007"><!ELEMENT c:commentsIds ANY><!ENTITY b "">"#),
+                "&a;",
+                3,
+                2,
+            );
+            assert_skipped_key(
+                &format!("no-tail-b2007-{amp_label}"),
+                &format!(r#"<!ENTITY b "2007"><!ENTITY a "{amp}b;"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "2007"><!ENTITY a "{amp}b;"><!ELEMENT c:commentsIds ANY>"#),
+                "&a;",
+                3,
+                2,
+            );
+            assert_skipped_key(
+                &format!("multi-mid-x-{amp_label}"),
+                &format!(r#"<!ENTITY b "2"><!ENTITY d "006"><!ENTITY a "{amp}b;X{amp}d;"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "2"><!ENTITY d "006"><!ENTITY a "{amp}b;X{amp}d;"><!ELEMENT c:commentsIds ANY>"#),
+                "&a;",
+                3,
+                2,
+            );
+            assert_skipped_key(
+                &format!("exact-target-control-{amp_label}"),
+                &format!(r#"<!ENTITY b "{NS_W15}"><!ENTITY a "{amp}b;"><!ELEMENT e:commentsEx ANY>"#),
+                &format!(r#"<!ENTITY b "{NS_W16CID}"><!ENTITY a "{amp}b;"><!ELEMENT c:commentsIds ANY>"#),
+                "&a;",
+                2,
+                1,
+            );
+        }
+    }
 }
