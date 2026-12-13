@@ -5,7 +5,7 @@ The audit checks declared collection consumption, typed-accessor bypasses and re
 It deliberately does not certify the semantic truth of a declaration; fixtures do that.
 """
 from pathlib import Path
-import argparse, atexit, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, unicodedata
+import argparse, atexit, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 from contextlib import ExitStack
 from functools import lru_cache, wraps
 from collections import Counter
@@ -204,18 +204,26 @@ def top_fn_spans(source):
     )
 
 
-def _has_unassigned_unicode(name):
-    return any(unicodedata.category(ch) == 'Cn' for ch in name)
+def _ascii_fn_name(name):
+    """Return the unrawed function name, refusing any non-ASCII spelling.
 
-
-def _canonical_fn_name(name):
+    Function-name identity in replace_in_fn is byte identity over ASCII
+    names only — the same admission rule the recognizer applies to macro
+    names on the fn_spans path. NFC is the identity on ASCII and every
+    canonical decomposition involves a non-ASCII codepoint, so a
+    byte-different but canonically equal spelling of an ASCII name always
+    contains a non-ASCII codepoint (Kelvin U+212A -> K, NFD/NFC pairs,
+    singleton decompositions). Refusing non-ASCII names therefore closes
+    the canonical-identity class with a codepoint test — no normalization
+    table, and no dependence on the host Python's Unicode version (the
+    ASCII set is version-stable).
+    """
     raw = name[2:] if name.startswith('r#') else name
-    if _has_unassigned_unicode(raw):
+    if not raw.isascii():
         raise ValueError(
-            f'ambiguous Unicode identifier identity for function {name!r}: '
-            f'unassigned code point in host Unicode {unicodedata.unidata_version}'
+            f'function name identity cannot be verified: {name!r} is not ASCII'
         )
-    return unicodedata.normalize('NFC', raw)
+    return raw
 
 
 def replace_in_fn(source, fn_name, needle, replacement):
@@ -223,29 +231,14 @@ def replace_in_fn(source, fn_name, needle, replacement):
     if not needle:
         raise ValueError(f'empty replacement needle for function {fn_name!r}')
     fns, macro_fns = top_fn_spans(source)
-    target = _canonical_fn_name(fn_name)
+    target = _ascii_fn_name(fn_name)
     for name, _, _ in fns:
-        if _has_unassigned_unicode(name):
-            raise ValueError(
-                f'ambiguous Unicode identifier identity for function {fn_name!r}: '
-                f'top-level function {name!r} uses unassigned code point in host Unicode {unicodedata.unidata_version}'
-            )
+        _ascii_fn_name(name)
     for name in macro_fns:
-        if _has_unassigned_unicode(name):
-            raise ValueError(
-                f'ambiguous Unicode identifier identity for function {fn_name!r}: '
-                f'macro-expanded function {name!r} uses unassigned code point in host Unicode {unicodedata.unidata_version}'
-            )
+        _ascii_fn_name(name)
     matched_fns = [(name, open_byte, close_byte) for name, open_byte, close_byte in fns
-                   if unicodedata.normalize('NFC', name) == target]
-    matched_macro_fns = [name for name in macro_fns
-                         if unicodedata.normalize('NFC', name) == target]
-    distinct_spellings = {name for name, _, _ in matched_fns} | set(matched_macro_fns)
-    if len(distinct_spellings) > 1:
-        raise ValueError(
-            f'ambiguous multiple top-level definitions of function {fn_name!r}: '
-            f'{sorted(distinct_spellings)!r}'
-        )
+                   if name == target]
+    matched_macro_fns = [name for name in macro_fns if name == target]
     total = len(matched_fns) + len(matched_macro_fns)
     if total == 0:
         raise ValueError(f'top-level function {fn_name!r} not found')
@@ -1306,6 +1299,19 @@ def replace_in_fn_self_test(mutations):
         '#[cfg(any())]\n'
         + nested_check_rels
     )
+    kelvin_macro_pair = (
+        'macro_rules! K { ($n:ident) => { fn other() {} }; }\n'
+        'macro_rules! \u212a { ($n:ident) => { fn $n() {} }; }\n'
+        'K!(check_rels);\n'
+        '#[cfg(any())]\n'
+        + nested_check_rels
+    )
+    kelvin_capture = (
+        'macro_rules! make { ($\u212a:ident) => { fn $K() {} }; }\n'
+        'make!(check_rels);\n'
+        '#[cfg(any())]\n'
+        + nested_check_rels
+    )
     binary_tree_budget = (
         'macro_rules! m0 { () => { const _: () = (); }; }\n'
         + ''.join(
@@ -1345,9 +1351,11 @@ def replace_in_fn_self_test(mutations):
         ('sole macro-expanded function', macro_sole, 'macro-expanded and has no direct body span'),
         ('two-spelling non-ASCII macro definitions (DELTA2 Blocker 1)', two_spelling_macro, 'macro name identity cannot be verified'),
         ('ASCII cfg(any()) macro shadowing (DELTA2 Major 2)', ascii_macro_shadow, 'macro shadowing is unsupported'),
-        ('single non-ASCII macro invoked with other normalization', non_ascii_macro_invoke_mismatch, 'non-ASCII item macro identity cannot be verified'),
-        ('single non-ASCII macro invoked with other normalization via wrapper', non_ascii_macro_wrapped_mismatch, 'non-ASCII item macro identity cannot be verified'),
+        ('single non-ASCII macro definition refused before invocation matching', non_ascii_macro_invoke_mismatch, 'macro name identity cannot be verified'),
+        ('single non-ASCII macro definition refused before invocation matching via wrapper', non_ascii_macro_wrapped_mismatch, 'macro name identity cannot be verified'),
         ('non-ASCII capture NFC/NFD mismatch in template', non_ascii_capture_mismatch, 'macro capture name identity cannot be verified'),
+        ('Kelvin-sign macro definition pair (CONFIRM3 Blocker 1)', kelvin_macro_pair, 'macro name identity cannot be verified'),
+        ('Kelvin-sign capture name (CONFIRM3 Blocker 1)', kelvin_capture, 'macro capture name identity cannot be verified'),
         ('binary-tree macro expansion budget exhaustion (DELTA2 Minor 4)', binary_tree_budget, 'macro expansion budget exceeded'),
     ):
         try:
@@ -1431,17 +1439,18 @@ def replace_in_fn_self_test(mutations):
             f'{label}: did not delete exact top-level body arm'
         )
 
-    # Direct replace_in_fn probes: r# prefix stripping, NFC/NFD equivalence, empty needle.
+    # Direct replace_in_fn probes: r# prefix stripping, non-ASCII name refusal, empty needle.
     raw_target_src = 'fn check_rels(x: Resolution) -> bool {\n' + match_head + needle + match_tail
     raw_target_expected = 'fn check_rels(x: Resolution) -> bool {\n' + match_head + match_tail
     assert replace_in_fn(raw_target_src, 'r#check_rels', needle, '') == raw_target_expected
-    assert replace_in_fn('fn cafe\u0301() {\n    let a = 1;\n}\n', 'caf\u00e9', 'let a = 1;', 'let a = 2;') == 'fn cafe\u0301() {\n    let a = 2;\n}\n'
-    assert replace_in_fn('fn caf\u00e9() {\n    let a = 1;\n}\n', 'cafe\u0301', 'let a = 1;', 'let a = 2;') == 'fn caf\u00e9() {\n    let a = 2;\n}\n'
+    assert replace_in_fn('macro_rules! make { ($n:ident) => { fn $n() { 0 } }; }\nmake!(other);\nfn check_rels() {\n    let a = 1;\n}\n', 'check_rels', 'let a = 1;', 'let a = 2;') == 'macro_rules! make { ($n:ident) => { fn $n() { 0 } }; }\nmake!(other);\nfn check_rels() {\n    let a = 2;\n}\n'
     for label, fn_call, expected_error in (
-        ('NFC/NFD top-level duplicate', lambda: replace_in_fn('fn cafe\u0301() { 1 }\nfn caf\u00e9() { 2 }\n', 'caf\u00e9', '1', '3'), 'ambiguous multiple top-level definitions'),
-        ('NFC/NFD direct plus macro-expanded duplicate', lambda: replace_in_fn('macro_rules! make { ($n:ident) => { fn $n() {} }; }\nmake!(caf\u00e9);\n#[cfg(any())] fn cafe\u0301() { 1 }\n', 'caf\u00e9', '1', '3'), 'ambiguous multiple top-level definitions'),
-        ('DELTA2 Major 3 U+105C9 / U+105D2+U+0307 pair', lambda: replace_in_fn('#[cfg(any())]\nfn \U000105C9(){let _ = 1;}\nfn \U000105D2\u0307(){}\n', '\U000105C9', '1', '2'), 'ambiguous'),
-        ('DELTA2 Major 3 U+11383 / U+11382+U+113C9 pair', lambda: replace_in_fn('#[cfg(any())]\nfn \U00011383(){let _ = 1;}\nfn \U00011382\U000113C9(){}\n', '\U00011383', '1', '2'), 'ambiguous'),
+        ('NFD-spelled function with NFC target', lambda: replace_in_fn('fn cafe\u0301() {\n    let a = 1;\n}\n', 'caf\u00e9', 'let a = 1;', 'let a = 2;'), 'function name identity cannot be verified'),
+        ('NFC-spelled function with NFD target', lambda: replace_in_fn('fn caf\u00e9() {\n    let a = 1;\n}\n', 'cafe\u0301', 'let a = 1;', 'let a = 2;'), 'function name identity cannot be verified'),
+        ('NFC/NFD top-level duplicate', lambda: replace_in_fn('fn cafe\u0301() { 1 }\nfn caf\u00e9() { 2 }\n', 'caf\u00e9', '1', '3'), 'function name identity cannot be verified'),
+        ('NFC/NFD direct plus macro-expanded duplicate', lambda: replace_in_fn('macro_rules! make { ($n:ident) => { fn $n() {} }; }\nmake!(caf\u00e9);\n#[cfg(any())] fn cafe\u0301() { 1 }\n', 'caf\u00e9', '1', '3'), 'function name identity cannot be verified'),
+        ('DELTA2 Major 3 U+105C9 / U+105D2+U+0307 pair', lambda: replace_in_fn('#[cfg(any())]\nfn \U000105C9(){let _ = 1;}\nfn \U000105D2\u0307(){}\n', '\U000105C9', '1', '2'), 'function name identity cannot be verified'),
+        ('DELTA2 Major 3 U+11383 / U+11382+U+113C9 pair', lambda: replace_in_fn('#[cfg(any())]\nfn \U00011383(){let _ = 1;}\nfn \U00011382\U000113C9(){}\n', '\U00011383', '1', '2'), 'function name identity cannot be verified'),
         ('empty needle', lambda: replace_in_fn('fn check_rels() { 1 }', 'check_rels', '', ''), 'empty replacement needle'),
     ):
         try:

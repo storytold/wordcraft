@@ -932,11 +932,35 @@ const MAX_MACRO_ITEMS: usize = 100_000;
 #[derive(Default)]
 struct FnSpansState {
     defined_macros: HashSet<String>,
-    non_ascii_macro: Option<String>,
     templates: HashMap<String, Template>,
     macro_fns: Vec<String>,
     expansions: usize,
     emitted_items: usize,
+}
+
+// Capture names bind the items a template emits, so they carry the same
+// identity risk as macro names: a capture declared with one spelling and used
+// with a canonically equal different spelling is two names to this byte-based
+// recognizer but one name to rustc, and the missed substitution silently
+// drops the template. Apply the same ASCII-only admission as macro names:
+// any non-ASCII capture name in a macro_rules definition (declared in the
+// matcher or used in the body) fails closed.
+fn reject_non_ascii_captures(stream: TokenStream) -> Check<()> {
+    let mut trees = stream.into_iter().peekable();
+    while let Some(tree) = trees.next() {
+        match tree {
+            TokenTree::Punct(p) if p.as_char() == '$' => {
+                if let Some(TokenTree::Ident(name)) = trees.peek()
+                    && !ident(name).is_ascii()
+                {
+                    return Err("macro capture name identity cannot be verified".into());
+                }
+            }
+            TokenTree::Group(g) => reject_non_ascii_captures(g.stream())?,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 impl FnSpansState {
@@ -948,12 +972,21 @@ impl FnSpansState {
                 if !self.defined_macros.insert(macro_name.clone()) {
                     return Err("macro shadowing is unsupported".into());
                 }
+                // Admitted macro identity is ASCII-only, here on the
+                // recognizer side and in generate.py's replace_in_fn alike:
+                // any non-ASCII macro_rules name fails closed. NFC is the
+                // identity on ASCII and every canonical decomposition
+                // involves a non-ASCII codepoint, so two byte-different but
+                // canonically equal spellings always include a non-ASCII
+                // spelling; refusing non-ASCII names therefore closes the
+                // whole canonical-identity class (Kelvin U+212A -> K, NFD/NFC
+                // pairs, singleton decompositions) with a codepoint test —
+                // no normalization table, and no Unicode-version divergence
+                // (the ASCII set is version-stable).
                 if !macro_name.is_ascii() {
-                    if self.non_ascii_macro.is_some() {
-                        return Err("macro name identity cannot be verified".into());
-                    }
-                    self.non_ascii_macro = Some(macro_name.clone());
+                    return Err("macro name identity cannot be verified".into());
                 }
+                reject_non_ascii_captures(m.mac.tokens.clone())?;
                 match template_checked(&m.mac) {
                     Ok(t) => {
                         self.templates.insert(macro_name, t);
@@ -1342,21 +1375,52 @@ mod fn_spans_tests {
             assert_eq!(fn_spans(shadowing).unwrap_err(), "macro shadowing is unsupported", "failed for: {shadowing}");
         }
 
-        // Single non-ASCII macro_rules! invoked with other normalization (direct and via wrapper) errors.
+        // A single non-ASCII macro_rules! definition is refused at the
+        // definition, before any invocation is matched against it — whether
+        // the invocation uses the other normalization (direct or via wrapper)
+        // or the exact same bytes.
         let direct_mismatch = concat!("macro_rules! caf\u{00e9} { ($n:ident) => { fn $n() {} }; }\n", "cafe\u{0301}!(check_rels);\n",);
-        assert_eq!(fn_spans(direct_mismatch).unwrap_err(), "non-ASCII item macro identity cannot be verified");
+        assert_eq!(fn_spans(direct_mismatch).unwrap_err(), "macro name identity cannot be verified");
 
         let wrapped_mismatch = concat!(
             "macro_rules! caf\u{00e9} { ($n:ident) => { fn $n() {} }; }\n",
             "macro_rules! wrap { ($n:ident) => { cafe\u{0301}!($n); }; }\n",
             "wrap!(check_rels);\n",
         );
-        assert_eq!(fn_spans(wrapped_mismatch).unwrap_err(), "non-ASCII item macro identity cannot be verified");
+        assert_eq!(fn_spans(wrapped_mismatch).unwrap_err(), "macro name identity cannot be verified");
 
-        // Single non-ASCII macro_rules! invoked with exact same bytes still expands cleanly.
         let exact_non_ascii = concat!("macro_rules! caf\u{00e9} { ($n:ident) => { fn $n() {} }; }\n", "caf\u{00e9}!(check_rels);\n",);
-        let (_, macro_fns) = extract(exact_non_ascii);
-        assert_eq!(macro_fns, vec!["check_rels".to_owned()]);
+        assert_eq!(fn_spans(exact_non_ascii).unwrap_err(), "macro name identity cannot be verified");
+
+        // A non-ASCII invocation path that no definition in the file can
+        // satisfy is refused, directly and inside a wrapper expansion.
+        let direct_undefined = "cafe\u{0301}!(check_rels);\n";
+        assert_eq!(fn_spans(direct_undefined).unwrap_err(), "non-ASCII item macro identity cannot be verified");
+
+        let wrapped_undefined = concat!("macro_rules! wrap { ($n:ident) => { cafe\u{0301}!($n); }; }\n", "wrap!(check_rels);\n",);
+        assert_eq!(fn_spans(wrapped_undefined).unwrap_err(), "non-ASCII item macro identity cannot be verified");
+
+        // CONFIRM3 Blocker 1: the Kelvin sign U+212A NFC-normalizes to ASCII
+        // K, so the ASCII and Kelvin definitions are one macro to rustc and
+        // the K invocation expands the Kelvin template. The non-ASCII
+        // definition is refused, so the expansion can no longer hide the
+        // generated check_rels behind the disabled direct definition.
+        let kelvin_pair = concat!(
+            "macro_rules! K { ($n:ident) => { fn other() {} }; }\n",
+            "macro_rules! \u{212a} { ($n:ident) => { fn $n() {} }; }\n",
+            "K!(check_rels);\n",
+            "#[cfg(any())] fn check_rels() { 1 }\n",
+        );
+        assert_eq!(fn_spans(kelvin_pair).unwrap_err(), "macro name identity cannot be verified");
+
+        // A sole Kelvin definition invoked with the ASCII spelling is refused
+        // at the definition, before the lookup can silently miss it.
+        let kelvin_sole = concat!("macro_rules! \u{212a} { ($n:ident) => { fn $n() {} }; }\n", "K!(check_rels);\n",);
+        assert_eq!(fn_spans(kelvin_sole).unwrap_err(), "macro name identity cannot be verified");
+
+        // A non-ASCII definition emitted by an expansion is refused the same way.
+        let kelvin_emitted = concat!("macro_rules! gen { () => { macro_rules! \u{212a} { () => { fn check_rels() {} }; } }; }\n", "gen!();\n",);
+        assert_eq!(fn_spans(kelvin_emitted).unwrap_err(), "macro name identity cannot be verified");
 
         // Capture name identity: NFC in matcher, NFD in body; or two distinct non-ASCII captures.
         let capture_mismatch = concat!("macro_rules! make { ($caf\u{00e9}:ident) => { fn $cafe\u{0301}() {} }; }\n", "make!(check_rels);\n",);
@@ -1366,9 +1430,21 @@ mod fn_spans_tests {
             concat!("macro_rules! make { ($caf\u{00e9}:ident, $cafe\u{0301}:ident) => { fn $caf\u{00e9}() {} }; }\n", "make!(a, b);\n",);
         assert_eq!(fn_spans(two_non_ascii_captures).unwrap_err(), "macro capture name identity cannot be verified");
 
-        // Exact same non-ASCII capture name in matcher and body works.
+        // An exact non-ASCII capture name is refused too: capture identity is
+        // admitted ASCII-only, like macro names.
         let exact_non_ascii_capture = concat!("macro_rules! make { ($caf\u{00e9}:ident) => { fn $caf\u{00e9}() {} }; }\n", "make!(check_rels);\n",);
-        let (_, macro_fns) = extract(exact_non_ascii_capture);
+        assert_eq!(fn_spans(exact_non_ascii_capture).unwrap_err(), "macro capture name identity cannot be verified");
+
+        // CONFIRM3 capture variant: a capture declared with the Kelvin
+        // spelling and used with the ASCII spelling is one capture to rustc
+        // but a missing substitution to a byte-based recognizer; the
+        // non-ASCII capture name is refused at the definition.
+        let kelvin_capture = concat!("macro_rules! make { ($\u{212a}:ident) => { fn $K() {} }; }\n", "make!(check_rels);\n",);
+        assert_eq!(fn_spans(kelvin_capture).unwrap_err(), "macro capture name identity cannot be verified");
+
+        // Ordinary ASCII macros and capture names are unaffected.
+        let ascii_capture = concat!("macro_rules! make { ($K:ident) => { fn $K() {} }; }\n", "make!(check_rels);\n",);
+        let (_, macro_fns) = extract(ascii_capture);
         assert_eq!(macro_fns, vec!["check_rels".to_owned()]);
     }
 
