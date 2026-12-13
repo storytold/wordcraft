@@ -1891,16 +1891,20 @@ fn check_chart_external_data(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     chart_keys.sort_unstable();
     for part in chart_keys {
         let part_id = PartId::new(part);
-        let reason = match xml.parts.get(&part_id) {
+        let (display, reason) = match xml.parts.get(&part_id) {
             Some(facts) if facts.syntax == Completeness::Complete => continue,
-            Some(_) => "its XML scan was incomplete; CHART-EXTERNAL-DATA did not check every c:externalData reference in it",
-            None => "had no XML scan record; CHART-EXTERNAL-DATA did not check it",
-        };
-        let display = match package::canonical_entry(pkg, part) {
-            Resolution::One(name) => name,
-            Resolution::Absent => part.to_string(),
-            Resolution::Ambiguous(_) => part.to_string(),
-            Resolution::Unknown(_) => part.to_string(),
+            Some(facts) => {
+                (facts.name.clone(), "its XML scan was incomplete; CHART-EXTERNAL-DATA did not check every c:externalData reference in it")
+            }
+            None => {
+                let display = match package::canonical_entry(pkg, part) {
+                    Resolution::One(name) => name,
+                    Resolution::Absent => part.to_string(),
+                    Resolution::Ambiguous(_) => part.to_string(),
+                    Resolution::Unknown(_) => part.to_string(),
+                };
+                (display, "had no XML scan record; CHART-EXTERNAL-DATA did not check it")
+            }
         };
         acc.note(format!("{display} was identified as a chart part but {reason}"));
         acc.set_incomplete();
@@ -8692,22 +8696,27 @@ mod budget_tests {
         assert_eq!(full_external.findings.iter().filter(|f| f.rule == "CHART-EXTERNAL-DATA").count(), 1, "{full_external:?}");
     }
 
-    fn unlinked_external_chart_zip(chart_xml: &str) -> Vec<u8> {
+    fn unlinked_external_chart_zip_named(chart_part: &str, chart_xml: &str) -> Vec<u8> {
         let ct = format!(
-            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/charts/chart1.xml" ContentType="{}"/></Types>"#,
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/{chart_part}" ContentType="{}"/></Types>"#,
             package::MAIN_CONTENT_TYPE,
             package::CHART_CONTENT_TYPE
         );
         let chart_rels =
             rels(&format!(r#"<Relationship Id="rIdExt" Type="{NS_R}/package" Target="file:///C:/workbooks/data.xlsx" TargetMode="External"/>"#));
+        let chart_rels_part = package::rels_part_name(chart_part);
         tiny_zip(&[
             ("[Content_Types].xml", ct.into_bytes()),
             ("_rels/.rels", package_rels()),
             ("word/document.xml", document()),
             ("word/_rels/document.xml.rels", doc_rels()),
-            ("word/charts/chart1.xml", chart_xml.as_bytes().to_vec()),
-            ("word/charts/_rels/chart1.xml.rels", chart_rels),
+            (chart_part, chart_xml.as_bytes().to_vec()),
+            (chart_rels_part.as_str(), chart_rels),
         ])
+    }
+
+    fn unlinked_external_chart_zip(chart_xml: &str) -> Vec<u8> {
+        unlinked_external_chart_zip_named("word/charts/chart1.xml", chart_xml)
     }
 
     /// A chart part whose XML scan stops before `c:externalData` (duplicate attribute) still gets
@@ -8751,6 +8760,18 @@ mod budget_tests {
         assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
         assert_eq!(report.findings.iter().filter(|f| f.rule == "CHART-EXTERNAL-DATA").count(), 1, "{report:?}");
         assert!(!report.coverage_notes.iter().any(|n| n.contains("CHART-EXTERNAL-DATA")), "{report:?}");
+    }
+
+    /// When a chart part at a mixed-case path has an incomplete XML scan, the coverage note
+    /// uses the scanned entry's own spelling (`facts.name`).
+    #[test]
+    fn chart_external_data_stopped_scan_preserves_mixed_case_part_name() {
+        let chart_xml = format!(
+            r#"<?xml version="1.0"?><c:chartSpace xmlns:c="{NS_C}" xmlns:r="{NS_R}"><c:chart x="1" x="2"/><c:externalData r:id="rIdExt"/></c:chartSpace>"#
+        );
+        let report = validate_bytes(&unlinked_external_chart_zip_named("word/Charts/Chart1.xml", &chart_xml));
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(report.coverage_notes.iter().any(|n| n.contains("word/Charts/Chart1.xml") && n.contains("CHART-EXTERNAL-DATA")), "{report:?}");
     }
 
     /// The #5982 exemption is per-owner: when the MAIN part's
