@@ -277,7 +277,8 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
 pub(crate) fn copy_result_with_history(s: &mut Session, f: Fragment, text: String) -> CmdResult {
     let r = copy_result(s, f, text)?;
     if let Some(f) = &s.clipboard {
-        s.clip_history.push(f, &s.clipboard_text);
+        let styles = s.clipboard_styles.clone().unwrap_or_else(|| s.doc.styles.clone());
+        s.clip_history.push(f, &s.clipboard_text, styles);
     }
     Ok(r)
 }
@@ -426,6 +427,10 @@ pub struct ClipItem {
     pub fragment: Fragment,
     /// Its plain text.
     pub text: String,
+    /// The style definitions the fragment's style IDs were resolved against at copy time. An
+    /// item pasted later must use these, not a newer copy's or the current document's sheet
+    /// (#10123 round-4 review).
+    pub(crate) styles: std::sync::Arc<wordcraft_doc::styles::StyleSheet>,
     /// Rough memory use.
     bytes: usize,
 }
@@ -472,7 +477,7 @@ impl ClipHistory {
         self.items.is_empty()
     }
 
-    pub(crate) fn push(&mut self, f: &Fragment, text: &str) {
+    pub(crate) fn push(&mut self, f: &Fragment, text: &str, styles: std::sync::Arc<wordcraft_doc::styles::StyleSheet>) {
         // Text plus per-paragraph overhead, plus the picture bytes the fragment keeps alive.
         let paras = text.matches('\n').count().saturating_add(f.blocks.len()).saturating_add(f.parts.len()).saturating_add(1);
         let media = f.media.values().map(|m| m.len()).fold(0, usize::saturating_add);
@@ -484,7 +489,7 @@ impl ClipHistory {
         if self.items.first().is_some_and(|i| i.text == text && i.fragment == *f) {
             return;
         }
-        self.items.insert(0, ClipItem { fragment: f.clone(), text: text.to_string(), bytes });
+        self.items.insert(0, ClipItem { fragment: f.clone(), text: text.to_string(), styles, bytes });
         self.items.truncate(CLIP_MAX_ITEMS);
         while self.items.len() > 1 && self.items.iter().map(|i| i.bytes).sum::<usize>() > CLIP_TOTAL_BYTES {
             self.items.pop();
@@ -523,30 +528,42 @@ fn clip_index(s: &Session, v: &Value) -> Result<usize, CmdError> {
 }
 
 /// Paste a collected item through the normal paste path. The clipboard itself stays as it was.
-fn paste_clip(s: &mut Session, f: Fragment) -> CmdResult {
-    let saved = s.clipboard.replace(f);
+/// The item's own style definitions are swapped in too, so its style IDs resolve against the
+/// sheet they were copied from rather than a newer copy or the current document (#10123 round-4
+/// review). Both are restored afterwards even when the paste fails.
+fn paste_clip(s: &mut Session, f: Fragment, styles: std::sync::Arc<wordcraft_doc::styles::StyleSheet>) -> CmdResult {
+    let saved_clip = s.clipboard.replace(f);
+    let saved_styles = s.clipboard_styles.replace(styles);
     let r = paste(s, &json!({}));
-    s.clipboard = saved;
+    s.clipboard_styles = saved_styles;
+    s.clipboard = saved_clip;
     r
 }
 
 fn paste_clip_item(s: &mut Session, v: &Value) -> CmdResult {
     let i = clip_index(s, v)?;
-    let f = s.clip_history.items.get(i).map(|x| x.fragment.clone()).ok_or_else(|| CmdError::Params("no such clipboard item".into()))?;
-    paste_clip(s, f)
+    let item = s.clip_history.items.get(i).ok_or_else(|| CmdError::Params("no such clipboard item".into()))?;
+    let f = item.fragment.clone();
+    let styles = item.styles.clone();
+    paste_clip(s, f, styles)
 }
 
 /// Every collected item, in the order they were copied (one undo step).
 fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
-    let all: Vec<Fragment> = s.clip_history.items.iter().rev().map(|x| x.fragment.clone()).collect();
+    let all: Vec<(Fragment, std::sync::Arc<wordcraft_doc::styles::StyleSheet>)> =
+        s.clip_history.items.iter().rev().map(|x| (x.fragment.clone(), x.styles.clone())).collect();
     let multiple = all.len() > 1;
-    for f in all {
+    for (f, styles) in all {
         if multiple {
             // Insert each item at the end of the last one. Cell paste can overwrite a
-            // previous item or insert rows ahead of it.
-            super::paste::insert_as_is(s, f)?;
+            // previous item or insert rows ahead of it. Style resolution here uses the sheet
+            // carried by the item, as `paste_clip` does for a single item.
+            let saved = s.clipboard_styles.replace(styles);
+            let r = super::paste::insert_as_is(s, f);
+            s.clipboard_styles = saved;
+            r?;
         } else {
-            return paste_clip(s, f);
+            return paste_clip(s, f, styles);
         }
     }
     sel_result(s)

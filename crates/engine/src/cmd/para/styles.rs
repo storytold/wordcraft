@@ -248,7 +248,14 @@ fn reset_direct_formatting(s: &mut Session) -> Result<(), CmdError> {
         }
         return Ok(());
     }
-    if a != b && a.story == b.story && a.path == b.path && positions.len() == 1 {
+    // A fixed-height box can clip everything after a soft-break run, so `visible_focus` can only
+    // land at that run's start: the primary selection is collapsed (`a == b`) although the style
+    // column still holds a nonempty partial range in this one paragraph. Deciding the partial
+    // reset from `a != b` would fall through to the majority vote and clear direct bold from the
+    // unselected text (#10123 round-4 review). Use the column ranges whenever this is a style
+    // column; keep the collapsed-caret rule for ordinary selections.
+    let collapsed_style_column = style_column && a == b && positions.len() == 1;
+    if (a != b || collapsed_style_column) && a.story == b.story && a.path == b.path && positions.len() == 1 {
         let ranges: Vec<(usize, usize)> = match &segments {
             Some(segs) => segs
                 .iter()
@@ -363,6 +370,41 @@ fn line_range_placed(first: usize, last: usize, l0: usize, l1: usize) -> bool {
     first < l1 && last >= l0
 }
 
+/// One placed line window of a paragraph, with its line boundaries precomputed once so every
+/// matching run shares the lookup instead of rescanning the layout (#10123 round-4 review).
+struct PlacedPiece {
+    ends: Vec<usize>,
+    l0: usize,
+    l1: usize,
+}
+
+/// The first byte offset of each line after the first, mirroring `ParaLayout::line_of`: a wrap
+/// point belongs to the next line, while a hard break keeps offsets before its `stop` on the
+/// current line (#10123 round-4 review). Precomputed once per placed piece so a run's line lookup
+/// is a binary search instead of a linear `line_of` scan from line 0 for every run and piece.
+fn line_end_bounds(para: &wordcraft_layout::ParaLayout) -> Vec<usize> {
+    let n = para.lines.len();
+    let mut ends = Vec::with_capacity(n.saturating_sub(1));
+    let mut prev = 0;
+    for i in 0..n.saturating_sub(1) {
+        let l = &para.lines[i];
+        let next_start = para.lines[i + 1].start;
+        let hard = matches!(l.end, wordcraft_layout::LineEnd::LineBreak | wordcraft_layout::LineEnd::PageBreak | wordcraft_layout::LineEnd::ColumnBreak);
+        let claim = if hard { next_start.max(l.stop) } else { next_start };
+        // Keep the boundaries monotone even for pathological break offsets, so partition_point
+        // gives exactly the same first line as `line_of`'s ordered walk.
+        prev = claim.max(prev);
+        ends.push(prev);
+    }
+    ends
+}
+
+/// Line index of `off` from the precomputed bounds: the count of boundaries at or before `off`.
+/// Empty bounds (one line or none) give line 0, matching `ParaLayout::line_of`.
+fn cached_line_of(ends: &[usize], off: usize) -> usize {
+    ends.partition_point(|&e| off >= e)
+}
+
 /// Choose a primary focus offset that layout can put a caret on. A whole-paragraph instance whose
 /// text spans a clipped line yields `p.len()`, which sits past the placed window and has no caret
 /// geometry; walk back over the paragraph's text until one is placed (#10123 round-3 review).
@@ -370,7 +412,7 @@ fn line_range_placed(first: usize, last: usize, l0: usize, l1: usize) -> bool {
 /// selection.
 fn visible_focus(s: &mut Session, inst: &StyleInstance) -> usize {
     let end = instance_end(s, inst);
-    if s.doc.para(inst.story, &inst.path).is_none() {
+    if end == 0 {
         return end;
     }
     let layout = s.layout();
@@ -378,11 +420,20 @@ fn visible_focus(s: &mut Session, inst: &StyleInstance) -> usize {
         let pos = wordcraft_doc::Pos { story: inst.story, path: inst.path.clone(), off };
         layout.caret_on(&pos, s.page_hint).is_some()
     };
-    if placed(end) || end == 0 {
+    if placed(end) {
         return end;
     }
     // Walk back over the paragraph's byte positions; text is short enough for Select All.
-    (inst.from..end).rev().find(|&off| placed(off)).unwrap_or(end)
+    // `caret_on` accepts offsets inside a multibyte cluster, but command completion clamps only
+    // `s.sel.focus` to a character boundary while `ColumnBlock.sel` keeps this offset — the
+    // unequal selections would deactivate the whole column (#10123 round-4 review). Snap the
+    // chosen focus to a character boundary here so both stay equal.
+    let found = (inst.from..end).rev().find(|&off| placed(off)).unwrap_or(end);
+    if found == end {
+        end
+    } else {
+        s.doc.para(inst.story, &inst.path).map_or(found, |para| para.clamp(found))
+    }
 }
 
 /// Whether a style instance's text is actually placed on a visible line. A fixed-height text box
@@ -390,14 +441,14 @@ fn visible_focus(s: &mut Session, inst: &StyleInstance) -> usize {
 /// wholly on a clipped line has no caret geometry and Select All must not report it as selected
 /// (#10123 round-3 review). A run with any byte on a placed line stays selectable. `from`/`to` are
 /// paragraph byte offsets; each placed piece carries the `ParaLayout` that maps them to lines.
-fn instance_is_placed(pieces: Option<&Vec<(Arc<wordcraft_layout::ParaLayout>, usize, usize)>>, from: usize, to: usize) -> bool {
+fn instance_is_placed(pieces: Option<&Vec<PlacedPiece>>, from: usize, to: usize) -> bool {
     let Some(pieces) = pieces else { return true }; // body paragraphs have no part-placement gate
     if pieces.is_empty() {
         return true;
     }
     let last = to.saturating_sub(1).max(from);
-    pieces.iter().any(|(para, l0, l1)| {
-        line_range_placed(para.line_of(from), para.line_of(last), *l0, *l1)
+    pieces.iter().any(|piece| {
+        line_range_placed(cached_line_of(&piece.ends, from), cached_line_of(&piece.ends, last), piece.l0, piece.l1)
     })
 }
 
@@ -424,8 +475,7 @@ fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool)
     // paragraph at the matched path and a style instance whose lines layout actually placed, so
     // it never installs a caret with no geometry. Reapply is document-wide and ignores this.
     // A paragraph may be placed in several pieces (a column or page break); keep every piece's
-    // `(l0, l1)` window with the paragraph layout that maps byte offsets to line indexes.
-    type PlacedPiece = (Arc<wordcraft_layout::ParaLayout>, usize, usize);
+    // visible `(l0, l1)` window and the precomputed line boundaries for offset→line lookups.
     let mut placed_paras: std::collections::HashMap<(StoryRef, Path), Vec<PlacedPiece>> =
         std::collections::HashMap::new();
     if visible_only {
@@ -462,7 +512,7 @@ fn styled_ranges(s: &mut Session, id: &str, kind: StyleKind, visible_only: bool)
                     placed_paras
                         .entry((*story, path.clone()))
                         .or_default()
-                        .push((para.clone(), *l0, *l1));
+                        .push(PlacedPiece { ends: line_end_bounds(para), l0: *l0, l1: *l1 });
                 }
             }
         }
@@ -2380,5 +2430,113 @@ mod tests {
             .collect();
         assert_eq!(visible.len(), 1, "only the visible run counts");
         assert_eq!(visible[0], &(0, 0));
+    }
+
+    // ---- round-4 review regressions ----
+
+    #[test]
+    fn cached_line_lookup_matches_layout_line_of() {
+        // The placement gate must use a binary search over precomputed line bounds that gives
+        // exactly the same line as `ParaLayout::line_of` for every byte offset, including a hard
+        // break whose stop keeps an offset on its line (#10123 round-4 review).
+        use super::{cached_line_of, line_end_bounds};
+        for text in ["abcd efgh ijkl mnop qrst uvwx yz", "first\rsecond\rthird", "A\r\rB\rC"] {
+            let mut s = Session::new(wordcraft_doc::Document::from_text(text));
+            let layout = s.layout();
+            let para = layout.pages.iter()
+                .find_map(|p| p.items.iter().find_map(|it| match it {
+                    wordcraft_layout::Placed::Lines { para, .. } if para.text_len > 0 => Some(para.clone()),
+                    _ => None,
+                }))
+                .expect("a placed paragraph");
+            let ends = line_end_bounds(&para);
+            for off in 0..=para.text_len {
+                assert_eq!(cached_line_of(&ends, off), para.line_of(off), "{text:?} off={off}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_line_style_column_keeps_direct_formatting_outside_the_run() {
+        // A collapsed primary caret over a partial style-column run must still take the partial
+        // reset path so applying a style does not clear direct bold from the unselected text
+        // (#10123 round-4 review). Model the fixed-height clipped box by installing the column
+        // with a collapsed primary selection, as `visible_focus` would leave it.
+        let mut s = Session::new(wordcraft_doc::Document::from_text("abcd"));
+        // All four chars carry direct bold; "bc" is the Emphasis instance.
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 4}})).unwrap();
+        s.run("format.bold", &json!({})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 1}, "focus": {"block": 0, "off": 3}})).unwrap();
+        s.run("format.charStyle", &json!({"style": "Emphasis"})).unwrap();
+        let picked = s.run("styles.selectAll", &json!({"style": "Emphasis"})).unwrap();
+        assert_eq!(picked["count"], json!(1), "one contiguous Emphasis run is one instance");
+        // Collapse the primary selection onto the first instance's start while keeping the
+        // column's segments (and its own sel snapshot) intact — this is exactly the state
+        // `visible_focus` leaves in a clipped box, which used to skip the partial reset.
+        let focus = s.sel.focus.clone();
+        s.sel = Selection { anchor: focus.clone(), focus: focus.clone() };
+        if let Some(col) = s.column.as_mut() {
+            col.sel = Selection { anchor: focus.clone(), focus };
+        }
+        assert!(s.column_segments().is_some(), "the column stays active with segments intact");
+        s.run("para.style", &json!({"style": "Heading1"})).unwrap();
+        let p = s.doc.para(wordcraft_doc::StoryRef::Body, &Path::top(0)).unwrap();
+        let bold = |off: usize| p.props_of_char(off).bold == Some(true);
+        assert!(bold(0) && bold(3), "direct bold outside the run must survive: {p:?}");
+    }
+
+    #[test]
+    fn shading_a_style_column_with_a_locked_run_is_refused() {
+        // Select All Instances reaches runs inside a content-locked control; the text-column
+        // shading branch must preflight every range before the character formatter writes any
+        // (#10123 round-4 review, Major).
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Alpha\nBeta"));
+        for block in 0..2 {
+            s.run("select.range", &json!({"anchor": {"block": block, "off": 0}, "focus": {"block": block, "off": 2}})).unwrap();
+            s.run("format.charStyle", &json!({"style": "Emphasis"})).unwrap();
+        }
+        // Lock the second paragraph's Emphasis run.
+        s.run("select.range", &json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 1, "off": 2}})).unwrap();
+        s.run("developer.richText", &json!({"tag": "frozen"})).unwrap();
+        s.run("developer.properties", &json!({"control": "frozen", "lockEdit": true})).unwrap();
+        s.run("styles.selectAll", &json!({"style": "Emphasis"})).unwrap();
+        let before = s.doc.clone();
+        let err = s.run("para.shading", &json!({"color": "FF0000"})).unwrap_err().to_string();
+        assert!(err.contains("locked content control"), "{err}");
+        assert_eq!(s.doc, before, "a refused shade leaves the document unchanged");
+    }
+
+    #[test]
+    fn promote_uses_each_disjoint_instances_own_preceding_heading() {
+        // A disjoint column can match body text after Heading2 and part-story text after Heading4;
+        // promote must resolve each instance's own "before", not the primary story's, and must do
+        // so before mutating any instance (#10123 round-4 review).
+        use wordcraft_doc::{Block, Paragraph, PartKind};
+        let mut s = Session::new(wordcraft_doc::Document::from_text("H2\nFollow body"));
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+        let header = s.doc.add_part(PartKind::Header, vec![
+            std::sync::Arc::new(Block::Para(Paragraph::with_text("H4", Default::default()))),
+            std::sync::Arc::new(Block::Para(Paragraph::with_text("Follow header", Default::default()))),
+        ]);
+        s.doc.para_mut(StoryRef::Part(header), &Path::top(0)).unwrap().props.style = Some("Heading4".into());
+        s.touch();
+        // Disjoint column selecting the two followers (body block 1, header block 1).
+        let bf = Pos { story: StoryRef::Body, path: Path::top(1), off: 0 };
+        let hf = Pos { story: StoryRef::Part(header), path: Path::top(1), off: 0 };
+        let sel = Selection { anchor: bf.clone(), focus: hf.clone() };
+        s.sel = sel.clone();
+        s.column = Some(crate::ColumnBlock {
+            sel,
+            anchor_x: super::STYLE_COLUMN_X,
+            focus_x: super::STYLE_COLUMN_X,
+            segments: vec![(bf, Pos { story: StoryRef::Body, path: Path::top(1), off: 12 }),
+                           (hf, Pos { story: StoryRef::Part(header), path: Path::top(1), off: 13 })],
+            cells: None,
+        });
+        s.run("para.promote", &json!({})).unwrap();
+        let body_style = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().props.style.clone().unwrap_or_default();
+        let header_style = s.doc.para(StoryRef::Part(header), &Path::top(1)).unwrap().props.style.clone().unwrap_or_default();
+        assert_eq!(body_style, "Heading2", "body follower promoted relative to Heading2: {body_style}");
+        assert_eq!(header_style, "Heading4", "header follower promoted relative to Heading4: {header_style}");
     }
 }

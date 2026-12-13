@@ -151,17 +151,29 @@ pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
     } else {
         s.doc.paths_between(&a, &b).into_iter().map(|path| (a.story, path)).collect()
     };
-    // The heading before the selection, for promoted body text.
-    let before = s
-        .doc
-        .para_paths(a.story)
-        .into_iter()
-        .take_while(|p| *p < a.path)
-        .filter_map(|p| s.doc.para(a.story, &p).and_then(|q| heading_level(s, &q.props)))
-        .last()
-        .unwrap_or(1);
+    // The heading before the selection, for promoted body text. For an ordinary contiguous
+    // selection this is computed once from the primary range. A disjoint style column can match
+    // body instances in several stories (a Heading2 follower in the body and a Heading4 follower
+    // in a header); promoting each relative to the primary story's heading would make both
+    // Heading2. Determine each instance's own preceding heading *before* any mutation, so one
+    // promotion cannot become another's "before" (#10123 round-4 review).
+    let before_of = |story: wordcraft_doc::StoryRef, path: &wordcraft_doc::Path| -> u8 {
+        s.doc
+            .para_paths(story)
+            .into_iter()
+            .take_while(|p| p < path)
+            .filter_map(|p| s.doc.para(story, &p).and_then(|q| heading_level(s, &q.props)))
+            .last()
+            .unwrap_or(1)
+    };
+    let before = before_of(a.story, &a.path);
+    let befores: Vec<u8> = if s.column_segments().is_some() {
+        targets.iter().map(|(story, path)| before_of(*story, path)).collect()
+    } else {
+        vec![before; targets.len()]
+    };
     let mut changed = false;
-    for (story, path) in targets {
+    for ((story, path), before) in targets.into_iter().zip(befores) {
         let Some(p) = s.doc.para(story, &path) else { continue };
         let list = p.props.numbering.filter(|n| n.num != 0);
         let target = match (list, heading_level(s, &p.props)) {

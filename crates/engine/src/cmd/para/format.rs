@@ -25,6 +25,12 @@ fn check_fmt_unlocked(s: &Session, targets: &[Pos]) -> Result<(), CmdError> {
     let mut locked_by_story: std::collections::HashMap<wordcraft_doc::StoryRef, Vec<(Pos, Pos)>> =
         std::collections::HashMap::new();
     for at in targets {
+        // A table, row or cell can itself be wrapped in a locked content control. Those wrappers
+        // use `ControlWrap`, which `control_ranges()` omits, so a cell paragraph must be refused
+        // as well (#10123 round-4 review). Unlocked wrappers stay editable.
+        if s.doc.locked_wrapper_at(at.story, &at.path) {
+            return Err(CmdError::Disabled("paragraph formatting: a selected paragraph is inside a locked content control".into()));
+        }
         let locked = locked_by_story.entry(at.story).or_insert_with(|| {
             s.doc.control_ranges(at.story).into_iter()
                 .filter(|r| !r.control.lock.can_edit())
@@ -35,6 +41,41 @@ fn check_fmt_unlocked(s: &Session, targets: &[Pos]) -> Result<(), CmdError> {
             cs.path == at.path || (cs.path < at.path && at.path <= end.path)
         }) {
             return Err(CmdError::Disabled("paragraph formatting: a selected paragraph is inside a locked content control".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Character-format ranges can come from a disjoint style column that reaches into every story,
+/// including a run inside a content-locked control. The character formatter writes each column
+/// range directly; a control's own `lock` does not activate the document-protection guard. Refuse
+/// the whole command if any range is locked, before the first write (#10123 round-4 review).
+pub(super) fn check_ranges_unlocked(s: &Session) -> Result<(), CmdError> {
+    // The character formatter writes each non-empty column segment, clamped to its paragraph.
+    // Gather them directly (as `crate::cmd::format::column_rows` does) so a locked run anywhere
+    // in a disjoint style column is caught before the first write.
+    let rows: Vec<(Pos, Pos)> = s.column_segments()
+        .into_iter()
+        .flat_map(|segs| segs.iter())
+        .map(|(a, b)| (s.doc.clamp(a), s.doc.clamp(b)))
+        .filter(|(a, b)| (a != b || s.cell_range().is_some()) && a.path == b.path && a.story == b.story)
+        .map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
+        .collect();
+    if rows.is_empty() {
+        return Ok(());
+    }
+    for (a, b) in rows {
+        if s.doc.locked_wrapper_at(a.story, &a.path) {
+            return Err(CmdError::Disabled("text formatting: selected text is inside a locked content control".into()));
+        }
+        let refused = s.doc.control_ranges(a.story).into_iter()
+            .filter(|r| !r.control.lock.can_edit())
+            .any(|r| {
+                let (cs, end) = (r.content_start(), r.end);
+                (&a.path, a.off) < (&end.path, end.off) && (&b.path, b.off) > (&cs.path, cs.off)
+            });
+        if refused {
+            return Err(CmdError::Disabled("text formatting: selected text is inside a locked content control".into()));
         }
     }
     Ok(())

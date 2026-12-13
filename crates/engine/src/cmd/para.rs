@@ -198,6 +198,10 @@ pub fn specs() -> Vec<CommandSpec> {
             // `paragraph` (Borders and Shading › Apply to: Paragraph) shades the paragraphs anyway.
             if p::bool(v, "paragraph") != Some(true) {
                 if shades_text(s) {
+                    // A text-only style column can match runs inside content-locked controls.
+                    // The character formatter writes each column range without a lock check, so
+                    // preflight every range before applying the colour (#10123 round-4 review).
+                    format::check_ranges_unlocked(s)?;
                     return super::format::apply(s, &|x| x.shading = c);
                 }
                 // In a table the cells are shaded, to their edges, as in Word: a paragraph's shading stops at the
@@ -323,18 +327,11 @@ pub fn specs() -> Vec<CommandSpec> {
 /// cell or box, where it stands for the paragraph with its mark. A selected picture, shape or text
 /// box is its object character, not text (a field's object character is).
 pub fn shades_text(s: &Session) -> bool {
-    let (a, b) = s.sel.ordered();
-    if a == b || a.story != b.story || a.path != b.path {
-        return false;
-    }
-    let Some(p) = s.doc.para_at(&a) else { return false };
-    if super::objects::object_selection(s).is_some() {
-        return false;
-    }
-    // A style Select All instance can cover the paragraph mark even though the primary `sel`
-    // stops at the text length. The primary-only heuristic below would then see a following
-    // paragraph and call whole-paragraph text shading; inspect the original column endpoints
-    // first (#10123 round-2 review). Partial character-style runs never carry a mark.
+    // Classify an active style column *before* looking at the primary caret. A fixed-height box
+    // can clip the line after a selected soft break, collapsing both primary endpoints onto the
+    // break's start while the column still holds a nonempty text segment; the caret rules below
+    // would then shade the whole paragraph instead of the selected characters (#10123 round-4).
+    // Ordinary selections keep the caret and object rules unchanged.
     if styles::is_style_column(s)
         && let Some(segs) = s.column_segments()
     {
@@ -354,6 +351,14 @@ pub fn shades_text(s: &Session) -> bool {
         }) {
             return true;
         }
+    }
+    let (a, b) = s.sel.ordered();
+    if a == b || a.story != b.story || a.path != b.path {
+        return false;
+    }
+    let Some(p) = s.doc.para_at(&a) else { return false };
+    if super::objects::object_selection(s).is_some() {
+        return false;
     }
     let last = s.doc.next_para(a.story, &a.path).is_none_or(|q| q.parent() != a.path.parent());
     !(last && a.off == 0 && b.off >= p.len())
