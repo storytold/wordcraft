@@ -489,7 +489,10 @@ fn paints_whole(h: &H, text: &str) -> bool {
         match shape {
             egui::Shape::Text(t) => t.galley.text() == text && clip.expand(1.0).contains_rect(shape.visual_bounding_rect()),
             egui::Shape::Vec(children) => children.iter().any(|child| walk(child, clip, text)),
-            egui::Shape::PaintChunk(chunk) => chunk.iter().any(|child| walk(&child.shape, clip.intersect(child.clip_rect), text)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().any(|child| {
+                let child_clip = clip.intersect(child.clip_rect);
+                child_clip.is_positive() && walk(&child.shape, child_clip, text)
+            }),
             _ => false,
         }
     }
