@@ -93,12 +93,12 @@ pub(crate) struct ContentTypes {
     overrides: HashMap<String, String>,
     /// Every value declared by an Override for a part name, including conflicting
     /// ones: a conflicted declaration may still carry a type a lookup asks for.
-    override_values: HashMap<String, Vec<String>>,
+    override_values: HashMap<String, HashSet<String>>,
     /// Later declarations were not examined; absence and Default fallbacks are unestablished.
     pub incomplete: bool,
     defaults: HashMap<String, String>,
     /// Every value declared by a Default for an extension, including conflicting ones.
-    default_values: HashMap<String, Vec<String>>,
+    default_values: HashMap<String, HashSet<String>>,
     /// Extensions with more than one Default entry (lowercased).
     pub dup_defaults: BTreeSet<String>,
     /// Part names with more than one Override entry (lowercased, leading `/` stripped).
@@ -146,7 +146,7 @@ impl ContentTypes {
 
         let part = part.trim_start_matches('/').to_ascii_lowercase();
         if let Some(values) = self.override_values.get(&part) {
-            return values.iter().any(|v| v == ct);
+            return values.contains(ct);
         }
         // An unexamined Override can supersede any recorded Default, so on
         // an incomplete manifest a Default makes nothing possible either
@@ -156,7 +156,7 @@ impl ContentTypes {
             return false;
         }
         let Some(ext) = part.rsplit_once('.').map(|(_, e)| e) else { return false };
-        self.default_values.get(ext).is_some_and(|values| values.iter().any(|v| v == ct))
+        self.default_values.get(ext).is_some_and(|values| values.contains(ct))
     }
 
     /// Whether `ct` is the ESTABLISHED content type of `part`: every value
@@ -178,13 +178,13 @@ impl ContentTypes {
 
         let part = part.trim_start_matches('/').to_ascii_lowercase();
         if let Some(values) = self.override_values.get(&part) {
-            return !values.is_empty() && values.iter().all(|v| v == ct);
+            return values.len() == 1 && values.contains(ct);
         }
         if self.incomplete {
             return false;
         }
         let Some(ext) = part.rsplit_once('.').map(|(_, e)| e) else { return false };
-        self.default_values.get(ext).is_some_and(|values| !values.is_empty() && values.iter().all(|v| v == ct))
+        self.default_values.get(ext).is_some_and(|values| values.len() == 1 && values.contains(ct))
     }
 }
 
@@ -2251,7 +2251,7 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
     } else {
         (&mut ct.defaults, &mut ct.dup_defaults, &mut ct.default_values)
     };
-    values.entry(key.clone()).or_default().push(value.clone());
+    values.entry(key.clone()).or_default().insert(value.clone());
     if map.insert(key.clone(), value).is_some() {
         dups.insert(key);
     }
@@ -2345,4 +2345,62 @@ fn attr_plain(e: &BytesStart, name: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     include!("zip_name_tests.rs");
+
+    fn parse_ct(body: &str) -> ContentTypes {
+        let xml = format!(r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">{body}</Types>"#);
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(100_000, 512);
+        let capped = parse_content_types(&xml, &mut ct, 10_000, &mut guard);
+        assert!(!capped);
+        assert!(!ct.incomplete);
+        ct
+    }
+
+    #[test]
+    fn content_types_default_identical_and_conflicting_duplicates() {
+        let ct_a = XML_CONTENT_TYPE;
+        let ct_b = MAIN_CONTENT_TYPE;
+        let ct_c = HEADER_CONTENT_TYPE;
+        let part = "word/document.xml";
+
+        let identical = parse_ct(&format!(r#"<Default Extension="xml" ContentType="{ct_a}"/><Default Extension="xml" ContentType="{ct_a}"/>"#));
+        assert_eq!(identical.of(part), Some(ct_a));
+        assert!(identical.established(part, ct_a));
+        assert!(identical.could_be(part, ct_a));
+        assert!(!identical.could_be(part, ct_b));
+
+        let conflicting = parse_ct(&format!(r#"<Default Extension="xml" ContentType="{ct_a}"/><Default Extension="xml" ContentType="{ct_b}"/>"#));
+        assert_eq!(conflicting.of(part), Some(ct_b));
+        assert!(!conflicting.established(part, ct_a));
+        assert!(!conflicting.established(part, ct_b));
+        assert!(conflicting.could_be(part, ct_a));
+        assert!(conflicting.could_be(part, ct_b));
+        assert!(!conflicting.could_be(part, ct_c));
+    }
+
+    #[test]
+    fn content_types_override_identical_and_conflicting_duplicates() {
+        let ct_a = MAIN_CONTENT_TYPE;
+        let ct_b = HEADER_CONTENT_TYPE;
+        let ct_c = FOOTER_CONTENT_TYPE;
+        let part = "word/document.xml";
+
+        let identical = parse_ct(&format!(
+            r#"<Override PartName="/word/document.xml" ContentType="{ct_a}"/><Override PartName="/word/document.xml" ContentType="{ct_a}"/>"#
+        ));
+        assert_eq!(identical.of(part), Some(ct_a));
+        assert!(identical.established(part, ct_a));
+        assert!(identical.could_be(part, ct_a));
+        assert!(!identical.could_be(part, ct_b));
+
+        let conflicting = parse_ct(&format!(
+            r#"<Override PartName="/word/document.xml" ContentType="{ct_a}"/><Override PartName="/word/document.xml" ContentType="{ct_b}"/>"#
+        ));
+        assert_eq!(conflicting.of(part), Some(ct_b));
+        assert!(!conflicting.established(part, ct_a));
+        assert!(!conflicting.established(part, ct_b));
+        assert!(conflicting.could_be(part, ct_a));
+        assert!(conflicting.could_be(part, ct_b));
+        assert!(!conflicting.could_be(part, ct_c));
+    }
 }
