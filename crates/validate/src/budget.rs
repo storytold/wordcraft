@@ -6,12 +6,13 @@
 //!
 //! # Construction boundaries and cost basis
 //!
-//! [`RawCandidate`] offers exactly two construction paths, both from raw sources:
-//! - [`RawCandidate::from_attribute`] from `quick-xml` [`Attribute`] values (the
-//!   attribute's value bytes as the reader presents them, before XML 1.0
-//!   normalization or reference expansion), and
-//! - [`RawCandidate::from_entry`] from the package reader's
-//!   [`crate::package::Entry`] values (the entry's stored bytes).
+//! [`RawCandidate`] offers exactly two construction paths:
+//! - [`RawCandidate::from_attribute`], which borrows a `quick-xml` [`Attribute`]'s
+//!   value bytes as supplied, unchanged — callers that need the original spelling
+//!   must pass the attribute before XML 1.0 normalization or reference expansion;
+//!   and
+//! - [`RawCandidate::from_entry`], which borrows the package reader's
+//!   [`crate::package::Entry`] stored bytes as supplied.
 //!
 //! No constructor accepts [`crate::xml::AttrValue`], a generic string (`&str`),
 //! or a generic byte slice (`&[u8]`), and the charged cost is always the length
@@ -53,7 +54,8 @@ use quick_xml::events::attributes::Attribute;
 pub(crate) struct RawCandidate<'a>(&'a [u8]);
 
 impl<'a> RawCandidate<'a> {
-    /// Construct a candidate from a `quick-xml` attribute's raw value bytes, before XML 1.0
+    /// Construct a candidate borrowing the supplied attribute's value bytes unchanged.
+    /// Callers that need the original spelling must pass the attribute before XML 1.0
     /// attribute-value normalization or reference expansion.
     pub(crate) fn from_attribute(attr: &'a Attribute<'_>) -> Self {
         Self(attr.value.as_ref())
