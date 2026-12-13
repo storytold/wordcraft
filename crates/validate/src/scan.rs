@@ -6,10 +6,10 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::xml::{AttrValue, XmlReader};
+use crate::xml::{AttrValue, NamespaceResolver, XmlReader};
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::name::{Namespace, NamespaceError, NamespaceResolver, QName, ResolveResult};
+use quick_xml::name::{Namespace, NamespaceError, QName, ResolveResult};
 
 use crate::observed::{CompleteSet, Completeness, Observed};
 use crate::{Acc, NS_DS, NS_M, NS_MC, NS_R, NS_W, NS_W14, NS_W15, NS_W16CID, NS_WP};
@@ -453,7 +453,7 @@ pub(crate) struct PartScan {
 
 struct ElemId<'a> {
     ns: Option<&'a [u8]>,
-    local: String,
+    local: Cow<'a, str>,
     unknown: Option<String>,
     /// The element's namespace is declared but its value could not be expanded (an entity or character
     /// reference that does not resolve). The element may be anything, so it can never establish that
@@ -1612,6 +1612,9 @@ fn open_attributes<'a>(e: &'a BytesStart<'_>, out: &mut PartScan) -> Option<Vec<
     }
 
     let mut attrs = Vec::new();
+    if e.attributes_raw().is_empty() {
+        return Some(attrs);
+    }
     for a in e.attributes() {
         match a {
             Ok(a) => attrs.push(a),
@@ -1751,7 +1754,7 @@ fn flush_unclosed_pending_dml(state: &mut State, out: &mut PartScan, cap: usize)
 /// Construct a stack frame for the element indicating whether it is a table cell, deletion, or revision wrapper.
 fn frame_for(id: &ElemId) -> Frame {
     let w = id.w();
-    let local = id.local.as_str();
+    let local = id.local.as_ref();
     Frame {
         unresolved: unresolved_roles(id),
         is_tc: w && local == "tc",
@@ -1863,7 +1866,7 @@ fn mark_block_content(state: &mut State, id: &ElemId) {
 
     if id.unresolved {
         // It may be a paragraph or a table (by its local name): the cell has block content, of unknown last kind.
-        if matches!(id.local.as_str(), "p" | "tbl" | "sdt" | "customXml" | "altChunk")
+        if matches!(id.local.as_ref(), "p" | "tbl" | "sdt" | "customXml" | "altChunk")
             && let Some(f) = state.frames.last_mut().filter(|f| f.is_tc)
         {
             f.tc_has_block = true;
@@ -1872,7 +1875,7 @@ fn mark_block_content(state: &mut State, id: &ElemId) {
         }
         return;
     }
-    if !id.w() || !matches!(id.local.as_str(), "p" | "tbl" | "sdt" | "customXml" | "altChunk") {
+    if !id.w() || !matches!(id.local.as_ref(), "p" | "tbl" | "sdt" | "customXml" | "altChunk") {
         return;
     }
     if let Some(f) = state.frames.last_mut()
@@ -1884,7 +1887,7 @@ fn mark_block_content(state: &mut State, id: &ElemId) {
         // The wrapper kinds (sdt, customXml, altChunk) can hold a terminal paragraph the
         // scanner does not descend into, so they leave the terminal kind unknown — the
         // same treatment a skipped AlternateContent branch gets in enter_alt.
-        f.tc_last_block = match id.local.as_str() {
+        f.tc_last_block = match id.local.as_ref() {
             "p" => Some(TcEnd::Paragraph),
             "tbl" => Some(TcEnd::Other),
             _ => None,
@@ -1997,7 +2000,7 @@ fn check_math_placement(state: &mut State, id: &ElemId, role: PartRole, part: &s
     let unresolved = |roles: u8| state.frames.iter().any(|f| f.unresolved & roles != 0);
     // A finding an unresolved ancestor could be hiding is reported as undecided, never dropped silently.
     let mut undecided = false;
-    match id.local.as_str() {
+    match id.local.as_ref() {
         "oMath" => {
             if in_omath {
                 acc.add(&crate::MATH_PLACEMENT, Some(part.to_string()), format!("m:oMath in {part} is nested inside another m:oMath"));
@@ -2085,7 +2088,7 @@ fn check_protection(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, r
         package_loss: "independent";
     }
 
-    if !role.is_settings() || !id.w() || !matches!(id.local.as_str(), "documentProtection" | "writeProtection") {
+    if !role.is_settings() || !id.w() || !matches!(id.local.as_ref(), "documentProtection" | "writeProtection") {
         return;
     }
     let count = |name: &str| -> usize {
@@ -2944,7 +2947,7 @@ fn check_para_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Nam
         package_loss: "independent";
     }
 
-    if !role.is_story() {
+    if !role.is_story() || attrs.is_empty() {
         return;
     }
     let para = attr_ns_legacy(attrs, res, NS_W14, b"paraId").map(HexId::parse);
@@ -3042,7 +3045,7 @@ fn assign_alt_branch(
         ctx.in_selected_branch = false;
         ctx.in_pending_fallback = false;
     } else if ctx.is_mc && id.ns == Some(NS_MC.as_bytes()) {
-        match id.local.as_str() {
+        match id.local.as_ref() {
             "Choice" if !ctx.selected_seen => {
                 if ctx.fallback_seen {
                     // Fallback-first construction: a Choice following a leading Fallback leaves
@@ -3179,7 +3182,7 @@ fn record_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Namespa
         package_loss: "independent";
     }
 
-    if !role.is_story() {
+    if !role.is_story() || attrs.is_empty() {
         return;
     }
     record_comment_ids(state, id, attrs, res, role, part);
@@ -3255,7 +3258,7 @@ fn record_comment_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: 
     }
 
     let cap = state.fact_cap;
-    match id.local.as_str() {
+    match id.local.as_ref() {
         "comment" if id.w() && role.is_comments() => {
             push_capped(
                 &mut state.facts.comment_defs,
@@ -3320,7 +3323,7 @@ fn record_note_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &Na
     }
 
     let cap = state.fact_cap;
-    match id.local.as_str() {
+    match id.local.as_ref() {
         "footnoteReference" if id.w() => {
             push_capped(
                 &mut state.facts.footnote_refs,
@@ -3372,7 +3375,7 @@ fn record_bookmark_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res:
         package_loss: "independent";
     }
 
-    match id.local.as_str() {
+    match id.local.as_ref() {
         "bookmarkStart" if id.w() => {
             // Counted before any budget logic: the compat counter must be exact
             // even when the paired-id set caps out.
@@ -3411,7 +3414,7 @@ fn record_revision_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res:
     }
 
     let is_revision =
-        matches!(id.local.as_str(), "ins" | "del" | "moveFrom" | "moveTo" | "rPrChange" | "pPrChange" | "sectPrChange" | "cellIns" | "cellDel");
+        matches!(id.local.as_ref(), "ins" | "del" | "moveFrom" | "moveTo" | "rPrChange" | "pPrChange" | "sectPrChange" | "cellIns" | "cellDel");
     if id.w() && is_revision {
         push_capped(
             &mut state.facts.revisions,
@@ -3435,7 +3438,7 @@ fn record_reference_ids(state: &mut State, id: &ElemId, attrs: &[Attribute], res
     }
 
     let cap = state.fact_cap;
-    match id.local.as_str() {
+    match id.local.as_ref() {
         "headerReference" if id.w() && role.is_main() => {
             push_capped(&mut state.facts.header_refs, cap, &mut state.fact_capped, attr_ns_legacy(attrs, res, NS_R, b"id").map(RelId::from), part);
         }
@@ -3509,7 +3512,7 @@ fn record_structure(state: &mut State, id: &ElemId, attrs: &[Attribute], res: &N
     if !id.w() {
         return;
     }
-    match id.local.as_str() {
+    match id.local.as_ref() {
         "fldChar" => {
             if let Some(attr) = select_fld_char_type(attrs, res) {
                 match crate::xml::attr_value_legacy(attr).as_deref() {
@@ -3666,8 +3669,11 @@ fn collect_refs(id: &ElemId, attrs: &[Attribute], res: &NamespaceResolver, out: 
         package_loss: "independent";
     }
 
+    if attrs.is_empty() {
+        return;
+    }
     // headerReference/footerReference are checked by REF-HEADER, not REL-REF-MISSING.
-    if id.w() && matches!(id.local.as_str(), "headerReference" | "footerReference") {
+    if id.w() && matches!(id.local.as_ref(), "headerReference" | "footerReference") {
         return;
     }
     let vml_image = id.ns == Some(NS_V.as_bytes()) && id.local == "imagedata";
@@ -4161,7 +4167,7 @@ fn unresolved_roles(id: &ElemId) -> u8 {
     if !id.unresolved {
         return 0;
     }
-    let local = id.local.as_str();
+    let local = id.local.as_ref();
     let math = if is_omml_name(local) { U_MATH } else { 0 };
     math | match local {
         "p" => U_P,
@@ -4304,6 +4310,9 @@ fn check_prefixes(
         package_loss: "independent";
     }
 
+    if attrs.is_empty() {
+        return;
+    }
     for a in attrs {
         match res.resolve_attribute(a.key).0 {
             ResolveResult::Unknown(p) => push_unknown_prefix(out, declared, extra, Some(&lossy(&p))),
@@ -4374,13 +4383,16 @@ fn nearest_binding(declared: &[Vec<String>], extra: &[String], pfx: &str) -> Bin
 fn declarations(attrs: &[Attribute]) -> Vec<String> {
     observation_contract! {
         rules: "-";
-        collections: "type.HashSet*1,type.Vec*2";
+        collections: "type.HashSet*1,type.Vec*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
+    if !attrs.iter().any(|a| a.key.as_ref().starts_with(b"xmlns:")) {
+        return Vec::new();
+    }
     let mut seen = HashSet::new();
     let mut v = Vec::new();
     for a in attrs {
@@ -4434,9 +4446,9 @@ fn push_unknown_prefix(out: &mut PartScan, declared: &[Vec<String>], extra: &[St
 }
 
 /// Resolve a qualified XML element name against the namespace resolver into an [`ElemId`].
-fn resolve_elem<'a>(res: &'a NamespaceResolver, name: QName<'_>) -> ElemId<'a> {
+fn resolve_elem<'a>(res: &'a NamespaceResolver, name: QName<'a>) -> ElemId<'a> {
     let (r, local) = crate::xml::resolve_element(res, name);
-    let local = lossy(local.as_ref());
+    let local = String::from_utf8_lossy(local.into_inner());
     match r {
         ResolveResult::Unknown(p) => ElemId { ns: None, local, unknown: Some(lossy(&p)), unresolved: false },
         ResolveResult::Bound(Namespace(ns)) => ElemId { ns: Some(ns), local, unknown: None, unresolved: false },
@@ -4488,7 +4500,7 @@ fn namespace_unresolved(id: &ElemId, declared: &[Vec<String>], extra: &[String])
 
 /// Find an attribute with the given namespace URI and local name, returning its taint-carrying value.
 pub(crate) fn attr_ns_value(attrs: &[Attribute], res: &NamespaceResolver, uri: &str, name: &[u8]) -> Option<AttrValue> {
-    attrs.iter().find(|a| ns_matches(res.resolve_attribute(a.key).0, uri) && a.key.local_name().as_ref() == name).and_then(crate::xml::attr_value)
+    attrs.iter().find(|a| a.key.local_name().as_ref() == name && ns_matches(res.resolve_attribute(a.key).0, uri)).and_then(crate::xml::attr_value)
 }
 
 /// Legacy namespaced attribute accessor returning only the normalized string for operative values
@@ -5145,8 +5157,12 @@ fn scan_attr_refs(part: &str, attrs: &[Attribute], acc: &mut Acc) {
     }
 
     for a in attrs {
-        let value = String::from_utf8_lossy(a.value.as_ref()).into_owned();
-        let mut rest: &str = &value;
+        let raw = a.value.as_ref();
+        if !raw.windows(2).any(|w| w == b"&#") {
+            continue;
+        }
+        let value = String::from_utf8_lossy(raw);
+        let mut rest: &str = value.as_ref();
         while let Some(idx) = rest.find("&#") {
             let after = &rest[idx..];
             if let Some(desc) = bad_char_ref(after) {
@@ -5162,10 +5178,24 @@ fn scan_attr_refs(part: &str, attrs: &[Attribute], acc: &mut Acc) {
 /// allows only tab, LF, CR, U+0020–U+D7FF, U+E000–U+FFFD and U+10000–U+10FFFF. The scan runs over
 /// the decoded content, so it never rejects a legal part for its encoding.
 pub(crate) fn invalid_literal_char(text: &str) -> Option<String> {
-    for c in text.chars() {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if (0x20..0x80).contains(&b) || b == b'\t' || b == b'\n' || b == b'\r' {
+            i += 1;
+            continue;
+        }
+        if b < 0x20 {
+            return Some(format!("character U+{:04X}", u32::from(b)));
+        }
+        // Non-ASCII UTF-8 scalar: decode starting at `i` and advance by its UTF-8 length.
+        let Some(c) = text.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
         if !xml_char_ok(c as u32) {
             return Some(format!("character U+{:04X}", c as u32));
         }
+        i += c.len_utf8();
     }
     None
 }
@@ -5357,7 +5387,7 @@ fn numbering_open(
     if !id.w() {
         return false;
     }
-    match id.local.as_str() {
+    match id.local.as_ref() {
         "abstractNum" => {
             if let Some(x) = attr_ns_legacy(attrs, res, NS_W, b"abstractNumId").map(DecimalId::parse) {
                 if defs.abstract_ids.len() >= cap {
@@ -6111,6 +6141,9 @@ fn attrs_of<'a>(e: &'a BytesStart<'_>) -> Option<Vec<Attribute<'a>>> {
     }
 
     let mut attrs = Vec::new();
+    if e.attributes_raw().is_empty() {
+        return Some(attrs);
+    }
     for a in e.attributes() {
         attrs.push(a.ok()?);
     }
