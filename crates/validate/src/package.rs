@@ -258,11 +258,13 @@ pub(crate) struct Package {
     pub directory_truncated: bool,
 }
 
-/// Is the input a compound file holding complete `EncryptionInfo` and `EncryptedPackage` streams
-/// (an encrypted package: password-protected or rights-managed)? A storage of that name does not
-/// count, and neither does a stream whose sector chain is cut short: a file truncated after its
-/// directory still opens as a compound file, but it is damage, not an encrypted package. Any open
-/// or read error means "not known to be encrypted". The streams are walked into a sink, never
+/// Is the input a compound file holding a complete `EncryptedPackage` stream (an encrypted
+/// package: password-protected or rights-managed)? A storage of that name does not count, and
+/// neither does a stream whose sector chain is cut short: a file truncated after its directory
+/// still opens as a compound file, but it is damage, not an encrypted package. `EncryptionInfo` is
+/// required to be complete only when it is present: a rights-managed package (IRM or a sensitivity
+/// label) carries `EncryptedPackage` without it. Any open or read error means "not known to be
+/// encrypted". The streams are walked into a sink, never
 /// allocated, so a large encrypted package costs only its sector chain, which `craft_cfb` bounds by
 /// the input's length, and no stream-size limit can turn it into damage.
 fn is_encrypted_package(bytes: &[u8]) -> bool {
@@ -277,7 +279,7 @@ fn is_encrypted_package(bytes: &[u8]) -> bool {
     let Ok(cf) = craft_cfb::CompoundFile::open(bytes) else {
         return false;
     };
-    ["EncryptionInfo", "EncryptedPackage"].into_iter().all(|name| stream_is_complete(&cf, name))
+    stream_is_complete(&cf, "EncryptedPackage") && (!cf.has_stream("EncryptionInfo") || stream_is_complete(&cf, "EncryptionInfo"))
 }
 
 /// Is `name` a root stream whose whole declared length is present in the file?

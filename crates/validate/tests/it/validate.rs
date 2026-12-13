@@ -197,6 +197,16 @@ fn encrypted_package_is_incomplete_not_corrupt() {
     assert!(report.coverage_notes.iter().any(|n| n.contains("encrypted") && n.contains("not examined")), "{:?}", report.coverage_notes);
 }
 
+/// A rights-managed package (IRM or a sensitivity label) has `EncryptedPackage` but no
+/// `EncryptionInfo`: it is still an encrypted package, Incomplete, not damage.
+#[test]
+fn encrypted_package_without_encryption_info_is_incomplete() {
+    let report = validate_bytes(&compound_file(&["EncryptedPackage"]));
+    assert_eq!(report.verdict, Verdict::Incomplete);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("encrypted") && n.contains("not examined")), "{:?}", report.coverage_notes);
+}
+
 /// A large encrypted package is Incomplete; one cut inside its `EncryptedPackage` data still opens as a
 /// compound file (the directory survived) but is damage: `PKG-NOT-ZIP`, not "encrypted" (#10723).
 #[test]
