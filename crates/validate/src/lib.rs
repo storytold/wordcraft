@@ -13090,6 +13090,113 @@ mod entity_spelling_8183_tests {
     }
 
     #[test]
+    fn r6_r5_1_literal_suffix_rules_out_mc_when_declaration_unavailable() {
+        let comments_1 = format!(
+            r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#
+        );
+        let ext_only_1 = format!(r#"<?xml version="1.0"?><e:commentsEx xmlns:e="{NS_W15}"><e:commentEx e:paraId="00000001"/></e:commentsEx>"#);
+        let cids_only_1 = format!(
+            r#"<?xml version="1.0"?><c:commentsIds xmlns:c="{NS_W16CID}"><c:commentId c:paraId="00000001" c:durableId="00000001"/></c:commentsIds>"#
+        );
+        let mc_head = "http://schemas.openxmlformats.org/markup-compatibility/";
+
+        // Both declaration orders (ENTITY first vs ELEMENT first) x both directions (Ex and CID)
+        // for `H&a;X`: trailing literal `X` provably cannot end in MC URI's `6`, so the wrapper
+        // must never suppress and must retain all genuine warnings in both entry points (with
+        // Pass when `&a;`'s declaration is verified or literal, and independent DTD-verification
+        // Incomplete — never skipped-definition loss — when `<!ELEMENT>` precedes `<!ENTITY>`).
+        for (order, dtd_ex, dtd_cid, binding, expected_verdict) in [
+            (
+                "entity-first",
+                r#"<!DOCTYPE e:commentsEx [<!ENTITY a "2007"><!ELEMENT e:commentsEx ANY>]>"#,
+                r#"<!DOCTYPE c:commentsIds [<!ENTITY a "2007"><!ELEMENT c:commentsIds ANY>]>"#,
+                format!("{mc_head}&a;X"),
+                Verdict::Pass,
+            ),
+            (
+                "element-first",
+                r#"<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY a "2007">]>"#,
+                r#"<!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY a "2007">]>"#,
+                format!("{mc_head}&a;X"),
+                Verdict::Incomplete,
+            ),
+            (
+                "element-first-literal-control",
+                r#"<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY a "2007">]>"#,
+                r#"<!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY a "2007">]>"#,
+                format!("{mc_head}2007X"),
+                Verdict::Pass,
+            ),
+            (
+                "element-first-charref-suffix",
+                r#"<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY a "2006">]>"#,
+                r#"<!DOCTYPE c:commentsIds [<!ELEMENT c:commentsIds ANY><!ENTITY a "2006">]>"#,
+                format!("{mc_head}&a;&#x58;"),
+                Verdict::Incomplete,
+            ),
+        ] {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?>{dtd_ex}<e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="{binding}"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let mut g_ext = scan::ParseGuard::new(1000, 64).watching(&[(NS_W15, "commentEx")]);
+            let parsed_ext = scan::parse_comments_extended(&ext_xml, 100, &mut g_ext).expect("valid XML");
+            assert_eq!(parsed_ext.entries.len(), 1, "R5-1 direct Ex ({order}) must read wrapped commentEx");
+            assert!(!g_ext.unresolved(), "R5-1 direct Ex ({order}) must not mark guard unresolved");
+
+            let ex_bytes = commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1));
+            let ex_rep = doc_check(&ex_bytes);
+            let ex_links: Vec<_> = ex_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(ex_links.len(), 3, "R5-1 Ex ({order}) must keep all 3 warnings: {ex_rep:?}");
+            assert_eq!(ex_rep.verdict, expected_verdict, "R5-1 Ex ({order}) verdict: {ex_rep:?}");
+            assert!(
+                !ex_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R5-1 Ex ({order}) must not report skipped definitions: {ex_rep:?}"
+            );
+            let ex_full = validate_bytes(&ex_bytes);
+            let ex_full_links: Vec<_> = ex_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(ex_full_links.len(), 3, "R5-1 Ex validate_bytes ({order}): {ex_full:?}");
+            assert_eq!(ex_full.verdict, expected_verdict, "R5-1 Ex validate_bytes ({order}) verdict: {ex_full:?}");
+
+            let cids_xml = format!(
+                r#"<?xml version="1.0"?>{dtd_cid}<c:commentsIds xmlns:c="{NS_W16CID}"><v:AlternateContent xmlns:v="{binding}"><c:commentId c:paraId="00000004" c:durableId="00000004"></c:commentId></v:AlternateContent></c:commentsIds>"#
+            );
+            let mut g_cid = scan::ParseGuard::new(1000, 64).watching(&[(NS_W16CID, "commentId")]);
+            let (parsed_ids, _) = scan::parse_comments_ids(&cids_xml, 100, &mut g_cid).expect("valid XML");
+            assert_eq!(parsed_ids.len(), 1, "R5-1 direct CID ({order}) must read wrapped commentId");
+            assert!(!g_cid.unresolved(), "R5-1 direct CID ({order}) must not mark guard unresolved");
+
+            let cid_bytes = commentex_package_with_comments(&comments_1, &ext_only_1, Some(&cids_xml));
+            let cid_rep = doc_check(&cid_bytes);
+            let cid_links: Vec<_> = cid_rep.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(cid_links.len(), 2, "R5-1 CID ({order}) must keep both warnings: {cid_rep:?}");
+            assert_eq!(cid_rep.verdict, expected_verdict, "R5-1 CID ({order}) verdict: {cid_rep:?}");
+            assert!(
+                !cid_rep.coverage_notes.iter().any(|n| n.contains("definitions were skipped")),
+                "R5-1 CID ({order}) must not report skipped definitions: {cid_rep:?}"
+            );
+            let cid_full = validate_bytes(&cid_bytes);
+            let cid_full_links: Vec<_> = cid_full.findings.iter().filter(|f| f.rule == "COMMENTEX-LINK").collect();
+            assert_eq!(cid_full_links.len(), 2, "R5-1 CID validate_bytes ({order}): {cid_full:?}");
+            assert_eq!(cid_full.verdict, expected_verdict, "R5-1 CID validate_bytes ({order}) verdict: {cid_full:?}");
+        }
+
+        // Controls: `H&a;` alone with unavailable declaration (and `H&a;6`, compatible tail) must
+        // stay conservatively suppressed + Incomplete; readable `<!ENTITY a "2006">` must also suppress.
+        for (label, dtd_ex, binding) in [
+            ("unavailable-prefix-only", r#"<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY a "2007">]>"#, format!("{mc_head}&a;")),
+            ("unavailable-compatible-tail", r#"<!DOCTYPE e:commentsEx [<!ELEMENT e:commentsEx ANY><!ENTITY a "200">]>"#, format!("{mc_head}&a;6")),
+            ("readable-exact-mc", r#"<!DOCTYPE e:commentsEx [<!ENTITY a "2006"><!ELEMENT e:commentsEx ANY>]>"#, format!("{mc_head}&a;")),
+        ] {
+            let ext_xml = format!(
+                r#"<?xml version="1.0"?>{dtd_ex}<e:commentsEx xmlns:e="{NS_W15}"><v:AlternateContent xmlns:v="{binding}"><e:commentEx e:paraId="00000003"></e:commentEx></v:AlternateContent></e:commentsEx>"#
+            );
+            let rep = doc_check(&commentex_package_with_comments(&comments_1, &ext_xml, Some(&cids_only_1)));
+            assert!(!rep.findings.iter().any(|f| f.rule == "COMMENTEX-LINK"), "R5-1 control ({label}) must suppress: {rep:?}");
+            assert_eq!(rep.verdict, Verdict::Incomplete, "R5-1 control ({label}) must be Incomplete: {rep:?}");
+        }
+    }
+
+    #[test]
     fn r6_r5_3_over_budget_padded_binding_returns_uncertain() {
         let comments_1 = format!(
             r#"<?xml version="1.0"?><w:comments xmlns:w="{NS_W}" xmlns:w14="{NS_W14}"><w:comment w:id="1"><w:p w14:paraId="00000001"/></w:comment></w:comments>"#

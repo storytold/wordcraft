@@ -767,58 +767,132 @@ fn decode_bounded_utf8(bytes: &[u8], i: usize, rem: usize) -> Option<&[u8]> {
     Some(seq)
 }
 
-/// Incrementally match a raw XML 1.0 attribute value fragment against `target` starting at
-/// `matched`, expanding predefined XML entities, numeric character references, and declared
-/// internal general entities (from `decls`) within fixed recursion and real byte-work bounds.
-fn match_uri_slice(raw: &[u8], target: &[u8], decls: &BTreeMap<String, String>, depth: usize, matched: &mut usize, work: &mut usize) -> McMatch {
+/// Incremental matching state for [`match_uri_slice`], supporting exact prefix matching before
+/// any unknown entity and bounded wildcard-segment matching after an unavailable or depth-capped
+/// general entity reference.
+struct UriMatchState {
+    /// Prefix bytes of `target` matched so far (before wildcard), or start offset of the remaining
+    /// unmatched suffix of `target` (after wildcard).
+    matched: usize,
+    /// Total raw input bytes consumed across all recursion levels (bounded by `URI_MATCH_MAX_BYTES`).
+    work: usize,
+    /// Whether an unavailable or depth-capped general entity reference has been encountered.
+    wildcard: bool,
+    /// Current provably-literal segment accumulated since the most recent wildcard.
+    seg_buf: [u8; 64],
+    seg_len: usize,
+}
+
+impl UriMatchState {
+    fn new() -> Self {
+        Self { matched: 0, work: 0, wildcard: false, seg_buf: [0; 64], seg_len: 0 }
+    }
+
+    /// Feed normalized bytes into either exact prefix mode or wildcard literal-segment mode.
+    fn feed(&mut self, bytes: &[u8], target: &[u8]) -> McMatch {
+        if !self.wildcard {
+            for &b in bytes {
+                if target.get(self.matched) != Some(&b) {
+                    return McMatch::Foreign;
+                }
+                self.matched += 1;
+            }
+            return McMatch::Continue;
+        }
+        let rem_len = target.len().saturating_sub(self.matched);
+        let next_len = self.seg_len.saturating_add(bytes.len());
+        if next_len > rem_len {
+            return McMatch::Foreign;
+        }
+        if next_len > self.seg_buf.len() {
+            return McMatch::Uncertain;
+        }
+        self.seg_buf[self.seg_len..next_len].copy_from_slice(bytes);
+        self.seg_len = next_len;
+        McMatch::Continue
+    }
+
+    /// Record an unavailable or depth-capped general entity reference as a wildcard gap,
+    /// committing any prior literal segment as a required in-order substring of the remaining
+    /// target URI.
+    fn note_wildcard(&mut self, target: &[u8]) -> McMatch {
+        if !self.wildcard {
+            self.wildcard = true;
+            self.seg_len = 0;
+            return McMatch::Continue;
+        }
+        if self.seg_len == 0 {
+            return McMatch::Continue;
+        }
+        let seg = &self.seg_buf[..self.seg_len];
+        let rem = target.get(self.matched..).unwrap_or_default();
+        let Some(pos) = rem.windows(seg.len()).position(|w| w == seg) else {
+            return McMatch::Foreign;
+        };
+        self.matched += pos + seg.len();
+        self.seg_len = 0;
+        McMatch::Continue
+    }
+
+    /// Finalize after the top-level slice completes with [`McMatch::Continue`]: returns `true`
+    /// only if the matched prefix equals `target` (no wildcard) or the final literal segment is a
+    /// suffix of the remaining target URI (after wildcard).
+    fn finish(&self, target: &[u8]) -> bool {
+        if !self.wildcard {
+            return self.matched == target.len();
+        }
+        let seg = &self.seg_buf[..self.seg_len];
+        target.get(self.matched..).is_some_and(|rem| rem.ends_with(seg))
+    }
+}
+
+/// Incrementally match a raw XML 1.0 attribute value fragment against `target`, expanding
+/// predefined XML entities, numeric character references, and declared internal general entities
+/// (from `decls`) within fixed recursion and real byte-work bounds. When an unavailable or
+/// depth-capped general entity reference is encountered, scanning continues in bounded wildcard
+/// mode so provably incompatible literal middle or trailing segments still rule out `target`.
+fn match_uri_slice(raw: &[u8], target: &[u8], decls: &BTreeMap<String, String>, depth: usize, state: &mut UriMatchState) -> McMatch {
     observation_contract! {
         rules: "COMMENTEX-LINK";
         collections: "type.BTreeMap*1";
         scope: "one namespace-declaration attribute value and the internal general entity declarations of a single part";
         loss: "undeclared or unmodelled entity reference; entity nesting depth (>8) or real byte budget (>512 bytes across expansion); malformed reference or UTF-8";
-        fallback: "return Uncertain so the caller conservatively treats the binding as potentially matching the target URI; return Foreign only when normalized bytes provably diverge from target";
+        fallback: "check bounded provably-literal segments around unavailable or depth-capped references and return Foreign when incompatible with target; otherwise return Uncertain so the caller conservatively treats the binding as potentially matching target";
         package_loss: "independent";
     }
 
     if depth > URI_MATCH_MAX_DEPTH {
-        return McMatch::Uncertain;
+        return state.note_wildcard(target);
     }
-    let feed = |bytes: &[u8], matched: &mut usize| -> bool {
-        for &b in bytes {
-            if target.get(*matched) != Some(&b) {
-                return false;
-            }
-            *matched += 1;
-        }
-        true
-    };
     let mut i = 0usize;
     while let Some(&b) = raw.get(i) {
-        let rem = URI_MATCH_MAX_BYTES.saturating_sub(*work);
+        let rem = URI_MATCH_MAX_BYTES.saturating_sub(state.work);
         if rem == 0 {
             return McMatch::Uncertain;
         }
         match b {
             b'<' => {
-                *work = work.saturating_add(1);
+                state.work = state.work.saturating_add(1);
                 return McMatch::Uncertain;
             }
             b'\t' | b'\n' => {
-                *work = work.saturating_add(1);
-                if !feed(b" ", matched) {
-                    return McMatch::Foreign;
+                state.work = state.work.saturating_add(1);
+                match state.feed(b" ", target) {
+                    McMatch::Continue => {}
+                    other => return other,
                 }
                 i += 1;
             }
             b'\r' => {
                 let step = if raw.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
                 if step > rem {
-                    *work = URI_MATCH_MAX_BYTES;
+                    state.work = URI_MATCH_MAX_BYTES;
                     return McMatch::Uncertain;
                 }
-                *work = work.saturating_add(step);
-                if !feed(b" ", matched) {
-                    return McMatch::Foreign;
+                state.work = state.work.saturating_add(step);
+                match state.feed(b" ", target) {
+                    McMatch::Continue => {}
+                    other => return other,
                 }
                 i += step;
             }
@@ -826,15 +900,15 @@ fn match_uri_slice(raw: &[u8], target: &[u8], decls: &BTreeMap<String, String>, 
                 // Bound the `;` search strictly to the remaining byte budget BEFORE decoding or lookup.
                 let search_end = raw.len().min(i.saturating_add(rem));
                 let Some(after) = raw.get(i + 1..search_end) else {
-                    *work = work.saturating_add(1);
+                    state.work = state.work.saturating_add(1);
                     return McMatch::Uncertain;
                 };
                 let Some(rel_semi) = after.iter().position(|&c| c == b';') else {
-                    *work = work.saturating_add(1 + after.len());
+                    state.work = state.work.saturating_add(1 + after.len());
                     return McMatch::Uncertain;
                 };
                 let token_len = 1 + rel_semi + 1;
-                *work = work.saturating_add(token_len);
+                state.work = state.work.saturating_add(token_len);
                 let Some(pat_bytes) = after.get(..rel_semi) else {
                     return McMatch::Uncertain;
                 };
@@ -849,8 +923,9 @@ fn match_uri_slice(raw: &[u8], target: &[u8], decls: &BTreeMap<String, String>, 
                         return McMatch::Uncertain;
                     }
                     let mut utf8 = [0u8; 4];
-                    if !feed(ch.encode_utf8(&mut utf8).as_bytes(), matched) {
-                        return McMatch::Foreign;
+                    match state.feed(ch.encode_utf8(&mut utf8).as_bytes(), target) {
+                        McMatch::Continue => {}
+                        other => return other,
                     }
                 } else {
                     let predefined = match pat {
@@ -862,17 +937,22 @@ fn match_uri_slice(raw: &[u8], target: &[u8], decls: &BTreeMap<String, String>, 
                         _ => None,
                     };
                     if let Some(lit) = predefined {
-                        if !feed(&[lit], matched) {
-                            return McMatch::Foreign;
+                        match state.feed(&[lit], target) {
+                            McMatch::Continue => {}
+                            other => return other,
                         }
                     } else {
                         if !craft_xml::is_name(pat) {
                             return McMatch::Uncertain;
                         }
-                        let Some(replacement) = decls.get(pat) else {
-                            return McMatch::Uncertain;
+                        let step_res = if depth >= URI_MATCH_MAX_DEPTH {
+                            state.note_wildcard(target)
+                        } else if let Some(replacement) = decls.get(pat) {
+                            match_uri_slice(replacement.as_bytes(), target, decls, depth + 1, state)
+                        } else {
+                            state.note_wildcard(target)
                         };
-                        match match_uri_slice(replacement.as_bytes(), target, decls, depth + 1, matched, work) {
+                        match step_res {
                             McMatch::Continue => {}
                             other => return other,
                         }
@@ -881,24 +961,26 @@ fn match_uri_slice(raw: &[u8], target: &[u8], decls: &BTreeMap<String, String>, 
                 i += token_len;
             }
             0x00..=0x1F => {
-                *work = work.saturating_add(1);
+                state.work = state.work.saturating_add(1);
                 return McMatch::Uncertain;
             }
             0x20..=0x7F => {
-                *work = work.saturating_add(1);
-                if !feed(&[b], matched) {
-                    return McMatch::Foreign;
+                state.work = state.work.saturating_add(1);
+                match state.feed(&[b], target) {
+                    McMatch::Continue => {}
+                    other => return other,
                 }
                 i += 1;
             }
             _ => {
                 let Some(seq) = decode_bounded_utf8(raw, i, rem) else {
-                    *work = URI_MATCH_MAX_BYTES.min(work.saturating_add(rem));
+                    state.work = URI_MATCH_MAX_BYTES.min(state.work.saturating_add(rem));
                     return McMatch::Uncertain;
                 };
-                *work = work.saturating_add(seq.len());
-                if !feed(seq, matched) {
-                    return McMatch::Foreign;
+                state.work = state.work.saturating_add(seq.len());
+                match state.feed(seq, target) {
+                    McMatch::Continue => {}
+                    other => return other,
                 }
                 i += seq.len();
             }
@@ -909,24 +991,23 @@ fn match_uri_slice(raw: &[u8], target: &[u8], decls: &BTreeMap<String, String>, 
 
 /// Whether a raw `xmlns` / `xmlns:*` attribute value that could not be bound operatively could
 /// still expand to `target`. Returns `false` only when the value is provably foreign (its literal
-/// prefix or bounded internal-entity expansion diverges from `target`, or finishes shorter than
-/// `target`).
+/// prefix, bounded internal-entity expansion, or provably-literal segments around an unavailable
+/// reference diverge from `target`, or it finishes shorter than `target`).
 fn binding_could_be_uri(raw: &[u8], target: &[u8], decls: &BTreeMap<String, String>) -> bool {
     observation_contract! {
         rules: "COMMENTEX-LINK";
         collections: "type.BTreeMap*1";
         scope: "one namespace-declaration attribute value and the internal general entity declarations of a single part";
         loss: "undeclared or unmodelled entity reference; entity nesting depth (>8) or real byte budget (>512 bytes across expansion); malformed reference or UTF-8";
-        fallback: "return true (conservatively potentially matching target) on uncertainty; return false only when normalized bytes provably diverge from target or finish shorter than target";
+        fallback: "return true (conservatively potentially matching target) on uncertainty; return false only when normalized prefix or bounded provably-literal segments around unavailable references provably diverge from target or finish shorter than target";
         package_loss: "independent";
     }
 
-    let mut matched = 0usize;
-    let mut work = 0usize;
-    match match_uri_slice(raw, target, decls, 0, &mut matched, &mut work) {
+    let mut state = UriMatchState::new();
+    match match_uri_slice(raw, target, decls, 0, &mut state) {
         McMatch::Foreign => false,
         McMatch::Uncertain => true,
-        McMatch::Continue => matched == target.len(),
+        McMatch::Continue => state.finish(target),
     }
 }
 
@@ -7470,24 +7551,22 @@ mod tests {
         let short_val = format!("&#{}104;ttp", "0".repeat(10)); // 19 bytes + 3 (`&a;`) = 22 bytes
         let mut short_decls = BTreeMap::new();
         short_decls.insert("a".to_string(), short_val);
-        let mut matched = 0usize;
-        let mut work = 0usize;
-        let res = match_uri_slice(b"&a;", NS_MC.as_bytes(), &short_decls, 0, &mut matched, &mut work);
+        let mut state = UriMatchState::new();
+        let res = match_uri_slice(b"&a;", NS_MC.as_bytes(), &short_decls, 0, &mut state);
         assert!(res == McMatch::Continue, "22-byte padded input must continue matching");
-        assert_eq!(matched, 4, "22-byte padded input must match \"http\"");
-        assert_eq!(work, 22, "work must count actual consumed bytes (22), not loop iterations");
+        assert_eq!(state.matched, 4, "22-byte padded input must match \"http\"");
+        assert_eq!(state.work, 22, "work must count actual consumed bytes (22), not loop iterations");
 
         for (zeros, total_bytes) in [(510usize, 522usize), (1024usize, 1036usize)] {
             let val = format!("&#{}104;ttp", "0".repeat(zeros));
             assert_eq!(3 + val.len(), total_bytes);
             let mut decls = BTreeMap::new();
             decls.insert("a".to_string(), val);
-            let mut matched = 0usize;
-            let mut work = 0usize;
-            let res = match_uri_slice(b"&a;", NS_MC.as_bytes(), &decls, 0, &mut matched, &mut work);
+            let mut state = UriMatchState::new();
+            let res = match_uri_slice(b"&a;", NS_MC.as_bytes(), &decls, 0, &mut state);
             assert!(res == McMatch::Uncertain, "{total_bytes}-byte padded input must return Uncertain on byte budget exhaustion");
-            assert_eq!(matched, 0, "{total_bytes}-byte over-budget token must not be decoded");
-            assert!(work <= 512, "{total_bytes}-byte budget work must stay <= 512, got {work}");
+            assert_eq!(state.matched, 0, "{total_bytes}-byte over-budget token must not be decoded");
+            assert!(state.work <= 512, "{total_bytes}-byte budget work must stay <= 512, got {}", state.work);
         }
 
         // Ordinary short bindings still classify accurately.
@@ -7502,19 +7581,39 @@ mod tests {
 
         // Over-budget entity name (>512 bytes before `;`) returns Uncertain without scanning past 512 bytes.
         let long_name = format!("&{};", "a".repeat(600));
-        let mut matched = 0usize;
-        let mut work = 0usize;
-        assert!(match_uri_slice(long_name.as_bytes(), NS_MC.as_bytes(), &decls, 0, &mut matched, &mut work) == McMatch::Uncertain);
-        assert!(work <= URI_MATCH_MAX_BYTES, "over-budget name must stop within 512 bytes, got {work}");
+        let mut state = UriMatchState::new();
+        assert!(match_uri_slice(long_name.as_bytes(), NS_MC.as_bytes(), &decls, 0, &mut state) == McMatch::Uncertain);
+        assert!(state.work <= URI_MATCH_MAX_BYTES, "over-budget name must stop within 512 bytes, got {}", state.work);
 
         // Foreign prefix with trailing bytes beyond 512 (including invalid UTF-8) stops at byte 0
         // without running an upfront whole-slice UTF-8 pass.
         let mut huge_foreign = b"urn:vendor:".to_vec();
         huge_foreign.resize(2048, b'x');
         huge_foreign.push(0xFF);
-        let mut matched = 0usize;
-        let mut work = 0usize;
-        assert!(match_uri_slice(&huge_foreign, NS_MC.as_bytes(), &decls, 0, &mut matched, &mut work) == McMatch::Foreign);
-        assert_eq!(work, 1, "diverging byte 0 must stop immediately after 1 byte");
+        let mut state = UriMatchState::new();
+        assert!(match_uri_slice(&huge_foreign, NS_MC.as_bytes(), &decls, 0, &mut state) == McMatch::Foreign);
+        assert_eq!(state.work, 1, "diverging byte 0 must stop immediately after 1 byte");
+
+        // R5-1: wildcard literal-segment checks around unavailable references (middle, suffix, and over-budget suffix).
+        let empty = BTreeMap::new();
+        let mc_head = "http://schemas.openxmlformats.org/markup-compatibility/";
+        assert!(!binding_could_be_uri(format!("{mc_head}&a;X").as_bytes(), NS_MC.as_bytes(), &empty), "incompatible suffix X must be Foreign");
+        assert!(!binding_could_be_uri(format!("{mc_head}&a;X&b;").as_bytes(), NS_MC.as_bytes(), &empty), "incompatible middle X must be Foreign");
+        assert!(!binding_could_be_uri(b"&a;X", NS_MC.as_bytes(), &empty), "leading unknown + incompatible suffix X must be Foreign");
+        assert!(binding_could_be_uri(format!("{mc_head}&a;").as_bytes(), NS_MC.as_bytes(), &empty), "prefix-only unknown must stay Uncertain");
+        assert!(binding_could_be_uri(format!("{mc_head}&a;6").as_bytes(), NS_MC.as_bytes(), &empty), "compatible suffix 6 must stay Uncertain");
+        assert!(
+            binding_could_be_uri(format!("{mc_head}&a;00&b;6").as_bytes(), NS_MC.as_bytes(), &empty),
+            "compatible middle+suffix must stay Uncertain"
+        );
+        assert!(
+            !binding_could_be_uri(format!("{mc_head}&a;00&b;2").as_bytes(), NS_MC.as_bytes(), &empty),
+            "out-of-order middle+suffix must be Foreign"
+        );
+        let over_budget_suffix = format!("{mc_head}&a;&#{}88;", "0".repeat(500));
+        assert!(
+            binding_could_be_uri(over_budget_suffix.as_bytes(), NS_MC.as_bytes(), &empty),
+            "over-budget suffix ref must stay Uncertain within 512 bytes"
+        );
     }
 }
