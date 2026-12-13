@@ -2618,6 +2618,9 @@ fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart, bindings: &p
         package_loss: "independent";
     }
 
+    #[cfg(test)]
+    resolution_tests::record_content_consumption_eval();
+
     let Some(owner) = rels_owner_name(&rp.name) else {
         return match Observed::complete(HashSet::new()).into_complete_set() {
             Some(consumed) => OwnerSetConsumption::Evaluated(consumed, false),
@@ -2718,10 +2721,9 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     for rp in &pkg.rels {
         let is_non_main_owner = non_main_owner_rels.contains(&rp.name.to_ascii_lowercase());
         let rp_key = rp.name.to_ascii_lowercase();
-        let bindings = package::relationship_bindings(rp);
-        let consumption = content_consumption(pkg, xml, rp, &bindings);
+        let mut bindings: Option<package::RelationshipBindings<'_>> = None;
+        let mut consumption: Option<OwnerSetConsumption> = None;
         for r in &rp.rels {
-            let first_with_id = bindings.is_first(r);
             if r.is_effective_external() {
                 continue;
             }
@@ -2732,7 +2734,10 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 continue;
             }
             if kind == "customXml" {
-                match &consumption {
+                let bindings = bindings.get_or_insert_with(|| package::relationship_bindings(rp));
+                let first_with_id = bindings.is_first(r);
+                let consumption = consumption.get_or_insert_with(|| content_consumption(pkg, xml, rp, bindings));
+                match consumption {
                     OwnerSetConsumption::Incomplete => {
                         // Explain only an actual skipped pairing; unrelated malformed parts have no
                         // consumption check to lose and must retain their existing coverage behavior.

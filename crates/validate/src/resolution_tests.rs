@@ -746,3 +746,60 @@ fn cr8303_cr2_skipped_candidate_loss_preserves_png_ct_mismatch_in_both_orders() 
         }
     }
 }
+
+thread_local! {
+    static CONTENT_CONSUMPTION_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn record_content_consumption_eval() {
+    CONTENT_CONSUMPTION_EVALS.with(|c| c.set(c.get() + 1));
+}
+
+/// PR #8303 CR fix item 3 (PERF): `check_typed_content` must defer and cache `content_consumption`
+/// per `.rels` body on the first internal `customXml` relationship reaching the pairing check, so
+/// empty, non-`customXml`, and external-only `.rels` bodies perform zero consumption work.
+#[test]
+fn cr8303_cr3_content_consumption_deferred_and_cached_per_rels_body() {
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut d = Doc::minimal();
+    d.add_with_override("word/styles.xml", CT_STYLES, format!(r#"<w:styles {NS}/>"#));
+    for i in 0..20 {
+        d.set(&format!("word/_rels/empty{i}.xml.rels"), common::rels_xml(""));
+    }
+    for i in 0..10 {
+        d.set(
+            &format!("word/_rels/styles{i}.xml.rels"),
+            common::rels_xml(&format!(r#"<Relationship Id="rS" Type="{REL_NS}/styles" Target="styles.xml"/>"#)),
+        );
+    }
+    for i in 0..5 {
+        d.set(
+            &format!("word/_rels/ext{i}.xml.rels"),
+            common::rels_xml(&format!(
+                r#"<Relationship Id="rE" Type="{REL_NS}/customXml" Target="https://example.invalid/{i}" TargetMode="External"/>"#
+            )),
+        );
+    }
+    // 1. No internal customXml relationships anywhere -> 0 content_consumption evaluations.
+    let pkg_none = package::load(&d.build(), &mut Acc::default()).unwrap();
+    let xml_none = check_xml(&pkg_none, &mut Acc::default());
+    CONTENT_CONSUMPTION_EVALS.with(|c| c.set(0));
+    check_typed_content(&pkg_none, &xml_none, &mut Acc::default());
+    let evals_none = CONTENT_CONSUMPTION_EVALS.with(std::cell::Cell::get);
+    assert_eq!(evals_none, 0, "empty/non-customXml/external-only rels bodies must do 0 consumption work, got {evals_none}");
+
+    // 2. Add one `.rels` body with 4 internal customXml relationships -> exactly 1 cached evaluation.
+    d.add_with_override("word/item.xml", "application/xml", "<root/>");
+    d.set_doc_rels(&format!(
+        r#"<Relationship Id="r1" Type="{REL_NS}/customXml" Target="item.xml"/>
+           <Relationship Id="r2" Type="{REL_NS}/customXml" Target="item.xml"/>
+           <Relationship Id="r3" Type="{REL_NS}/customXml" Target="item.xml"/>
+           <Relationship Id="r4" Type="{REL_NS}/customXml" Target="item.xml"/>"#
+    ));
+    let pkg_one = package::load(&d.build(), &mut Acc::default()).unwrap();
+    let xml_one = check_xml(&pkg_one, &mut Acc::default());
+    CONTENT_CONSUMPTION_EVALS.with(|c| c.set(0));
+    check_typed_content(&pkg_one, &xml_one, &mut Acc::default());
+    let evals_one = CONTENT_CONSUMPTION_EVALS.with(std::cell::Cell::get);
+    assert_eq!(evals_one, 1, "one rels body with 4 internal customXml links must evaluate consumption once, got {evals_one}");
+}
