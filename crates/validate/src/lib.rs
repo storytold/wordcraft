@@ -309,7 +309,11 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
 
 /// Whether a relationships part is established: `_rels/.rels` itself, or a canonical
 /// part-relationships part whose owning non-directory entry exists in `pkg.entries`
-/// and is in `pkg.reachable`.
+/// and is in `pkg.reachable` or is the resolved main document part. The resolved-main
+/// alternative matters when the root `officeDocument` target's spelling reaches
+/// `pkg.reachable` in a form the loader canonicalises away (e.g. `/%2Fword/document.xml`
+/// resolves to `/word/document.xml` in `pkg.reachable` while `pkg.main` resolves to
+/// `word/document.xml`): the main part is established however its target was spelled.
 fn rels_part_established(pkg: &Package, rels_name: &str) -> bool {
     observation_contract! {
         rules: "-";
@@ -327,13 +331,14 @@ fn rels_part_established(pkg: &Package, rels_name: &str) -> bool {
         return false;
     };
     rels_name.eq_ignore_ascii_case(&rels_part_name(&owner))
-        && pkg.reachable.contains(&owner.to_ascii_lowercase())
+        && (pkg.reachable.contains(&owner.to_ascii_lowercase()) || matches!(&pkg.main, Resolution::One(main) if main.eq_ignore_ascii_case(&owner)))
         && pkg.entries.iter().any(|entry| !entry.is_dir && entry.name.eq_ignore_ascii_case(&owner))
 }
 
 /// Whether a part is established for measured-adverse `XML-DOCTYPE` grading (#8244 Cases 1–2,
 /// consumption-scoped per #9197). `_rels/.rels` is always established; a canonical relationships
-/// part is established iff its owning non-directory entry exists and is in `pkg.reachable`; any
+/// part is established iff its owning non-directory entry exists and is in `pkg.reachable`
+/// or is the resolved main document part; any
 /// other part is established iff it is in `pkg.reachable` or is the resolved main document part.
 fn doctype_part_established(pkg: &Package, entry_name: &str) -> bool {
     observation_contract! {

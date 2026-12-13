@@ -354,3 +354,52 @@ fn main_document_doctype_grading_unchanged() {
     assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::ByConstruction), "{report:?}");
     assert!(f.message.contains("see corpus/EVIDENCE.md"), "{f:?}");
 }
+
+#[test]
+fn main_rels_doctype_stays_established_for_encoded_root_target() {
+    // CR 4902776008: root officeDocument target `/%2Fword/document.xml` percent-decodes
+    // during resolution to a leading-slash spelling (`/word/document.xml`) in
+    // pkg.reachable, while the loader resolves the main part as `word/document.xml`.
+    // The main document's relationships part must stay established, so its
+    // internal-entity DOCTYPE keeps the measured-adverse Error grade.
+    let rels_doctype = r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ENTITY g "hi">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
+    let root_rels = |target: &str| rels_xml(&format!(r#"<Relationship Id="rId1" Type="{R_NS}/officeDocument" Target="{target}"/>"#));
+    let build = |target: &str| {
+        let mut doc = Doc::minimal();
+        doc.set("_rels/.rels", root_rels(target));
+        doc.set("word/_rels/document.xml.rels", rels_doctype);
+        validate_bytes(&doc.build())
+    };
+    let finding_of = |report: &wordcraft_validate::Report| {
+        report
+            .findings
+            .iter()
+            .find(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some("word/_rels/document.xml.rels"))
+            .unwrap_or_else(|| panic!("expected XML-DOCTYPE on word/_rels/document.xml.rels: {report:?}"))
+            .clone()
+    };
+
+    // Ordinary spellings (controls): plain and leading-slash targets grade Error.
+    for target in ["word/document.xml", "/word/document.xml"] {
+        let report = build(target);
+        assert_eq!(report.verdict, Verdict::Fail, "control {target}: {report:?}");
+        let f = finding_of(&report);
+        assert_eq!(
+            (f.severity, f.evidence),
+            (Severity::Error, Evidence::ByConstruction),
+            "control {target} must keep Error/ByConstruction: {report:?}"
+        );
+        assert!(f.message.contains("see corpus/EVIDENCE.md"), "control {target}: {f:?}");
+    }
+
+    // Encoded spelling: same package, only the root target is percent-encoded.
+    let report = build("/%2Fword/document.xml");
+    assert_eq!(report.verdict, Verdict::Fail, "encoded target must Fail: {report:?}");
+    let f = finding_of(&report);
+    assert_eq!(
+        (f.severity, f.evidence),
+        (Severity::Error, Evidence::ByConstruction),
+        "encoded target must keep the resolved main's rels established (Error/ByConstruction): {report:?}"
+    );
+    assert!(f.message.contains("see corpus/EVIDENCE.md"), "encoded target: {f:?}");
+}
