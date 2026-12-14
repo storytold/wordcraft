@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use base64::Engine as _;
-use craft_xml::{Doctype, El, Limits, Names, Node, Options, UnknownEntity, Writer};
+use craft_xml::{DECL_STANDALONE, Doctype, El, Limits, Names, Node, Options, UnknownEntity, Writer, is_name, is_xml_char};
 use craft_zip::{Archive, Compression, Limits as ZipLimits, Writer as ZipWriter};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -285,6 +285,232 @@ impl MaybeWipe {
         debug_assert!(!self.wipe);
         std::mem::take(&mut self.bytes)
     }
+
+    fn grow_for(&mut self, required: usize) -> bool {
+        if required <= self.bytes.capacity() {
+            return true;
+        }
+        if !self.wipe {
+            let extra = required.saturating_sub(self.bytes.len());
+            return self.bytes.try_reserve(extra).is_ok();
+        }
+        let new_cap = self.bytes.capacity().saturating_mul(2).max(required).max(64);
+        let mut next = Vec::new();
+        if next.try_reserve_exact(new_cap).is_err() && next.try_reserve_exact(required).is_err() {
+            return false;
+        }
+        next.extend_from_slice(&self.bytes);
+        let mut old = std::mem::replace(&mut self.bytes, next);
+        if old.capacity() > 0 {
+            #[cfg(test)]
+            if let Some(obs) = &self.observer {
+                obs(WipePhase::BeforeGrow, &old);
+            }
+            wipe_vec_bytes(&mut old);
+            #[cfg(test)]
+            if let Some(obs) = &self.observer {
+                obs(WipePhase::AfterGrow, &old);
+            }
+            old.clear();
+        }
+        true
+    }
+
+    fn push_bytes(&mut self, slice: &[u8]) -> bool {
+        let Some(required) = self.bytes.len().checked_add(slice.len()) else {
+            return false;
+        };
+        if !self.grow_for(required) {
+            return false;
+        }
+        self.bytes.extend_from_slice(slice);
+        true
+    }
+
+    fn push_str(&mut self, s: &str) -> bool {
+        self.push_bytes(s.as_bytes())
+    }
+
+    fn push_byte(&mut self, b: u8) -> bool {
+        let Some(required) = self.bytes.len().checked_add(1) else {
+            return false;
+        };
+        if !self.grow_for(required) {
+            return false;
+        }
+        self.bytes.push(b);
+        true
+    }
+
+    fn push_char(&mut self, c: char) -> bool {
+        let mut buf = [0u8; 4];
+        self.push_bytes(c.encode_utf8(&mut buf).as_bytes())
+    }
+
+    fn pop_byte(&mut self) {
+        let _ = self.bytes.pop();
+    }
+}
+
+fn write_xml_esc(out: &mut MaybeWipe, s: &str) -> bool {
+    if s.bytes().all(|b| matches!(b, b'\t' | b'\n' | 0x20..=0x7E) && !matches!(b, b'&' | b'<' | b'>')) {
+        return out.push_str(s);
+    }
+    for c in s.chars() {
+        let ok = match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\r' => out.push_str("&#13;"),
+            c if is_xml_char(c) => out.push_char(c),
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn write_xml_esc_attr(out: &mut MaybeWipe, s: &str) -> bool {
+    if s.bytes().all(|b| matches!(b, 0x20..=0x7E) && !matches!(b, b'&' | b'<' | b'>' | b'"')) {
+        return out.push_str(s);
+    }
+    for c in s.chars() {
+        let ok = match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            c if is_xml_char(c) => out.push_char(c),
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn write_xml_cdata(out: &mut MaybeWipe, text: &str) -> bool {
+    if !out.push_str("<![CDATA[") {
+        return false;
+    }
+    for (i, part) in text.split("]]>").enumerate() {
+        if i > 0 && !out.push_str("]]]]><![CDATA[>") {
+            return false;
+        }
+        for c in part.chars().filter(|&c| is_xml_char(c)) {
+            if !out.push_char(c) {
+                return false;
+            }
+        }
+    }
+    out.push_str("]]>")
+}
+
+fn write_xml_pi(out: &mut MaybeWipe, target: &str, data: &str) -> bool {
+    if !is_name(target) || target.eq_ignore_ascii_case("xml") || data.contains("?>") {
+        return true;
+    }
+    if !out.push_str("<?") || !out.push_str(target) {
+        return false;
+    }
+    if !data.is_empty() {
+        if !out.push_byte(b' ') {
+            return false;
+        }
+        for c in data.chars().filter(|&c| is_xml_char(c)) {
+            if !out.push_char(c) {
+                return false;
+            }
+        }
+    }
+    out.push_str("?>")
+}
+
+fn write_xml_comment(out: &mut MaybeWipe, c: &str) -> bool {
+    if c.contains("--") || c.ends_with('-') {
+        return true;
+    }
+    if !out.push_str("<!--") {
+        return false;
+    }
+    for ch in c.chars().filter(|&ch| is_xml_char(ch)) {
+        if !out.push_char(ch) {
+            return false;
+        }
+    }
+    out.push_str("-->")
+}
+
+fn enter_xml_el<'a>(e: &'a El, out: &mut MaybeWipe, stack: &mut Vec<(&'a El, usize, usize)>) -> bool {
+    if !is_name(&e.name) {
+        return true;
+    }
+    if !out.push_byte(b'<') || !out.push_str(&e.name) {
+        return false;
+    }
+    for (k, v) in e.attrs.iter().filter(|(k, _)| is_name(k)) {
+        if !out.push_byte(b' ') || !out.push_str(k) || !out.push_str("=\"") || !write_xml_esc_attr(out, v) || !out.push_byte(b'"') {
+            return false;
+        }
+    }
+    if e.children.is_empty() {
+        return out.push_str("/>");
+    }
+    if !out.push_byte(b'>') {
+        return false;
+    }
+    stack.push((e, 0, out.bytes.len()));
+    true
+}
+
+/// Serialize `root` with `DECL_STANDALONE` directly into a [`MaybeWipe`] buffer, matching
+/// `craft_xml::Writer::document` + `Writer::tree` byte-for-byte while wiping every superseded
+/// heap allocation on buffer growth when `wipe` is `true`.
+fn serialize_document_maybe_wipe(root: &El, wipe: bool, #[cfg(test)] observer: Option<WipeObserver>) -> Option<MaybeWipe> {
+    #[cfg(test)]
+    let mut out = MaybeWipe::with_observer(Vec::new(), wipe, observer);
+    #[cfg(not(test))]
+    let mut out = MaybeWipe::new(Vec::new(), wipe);
+
+    if !out.push_str(DECL_STANDALONE) {
+        return None;
+    }
+    let mut stack: Vec<(&El, usize, usize)> = Vec::new();
+    if !enter_xml_el(root, &mut out, &mut stack) {
+        return None;
+    }
+    while let Some((e, next_idx, _)) = stack.last_mut() {
+        if let Some(child) = e.children.get(*next_idx) {
+            *next_idx += 1;
+            let ok = match child {
+                Node::El(c) => enter_xml_el(c, &mut out, &mut stack),
+                Node::Text(t) => write_xml_esc(&mut out, t),
+                Node::CData(t) => write_xml_cdata(&mut out, t),
+                Node::Pi { target, data } => write_xml_pi(&mut out, target, data),
+                Node::Comment(c) => write_xml_comment(&mut out, c),
+            };
+            if !ok {
+                return None;
+            }
+        } else {
+            let (e, _, content_start) = stack.pop()?;
+            if content_start == out.bytes.len() {
+                out.pop_byte();
+                if !out.push_str("/>") {
+                    return None;
+                }
+            } else if !out.push_str("</") || !out.push_str(&e.name) || !out.push_byte(b'>') {
+                return None;
+            }
+        }
+    }
+    Some(out)
 }
 
 impl Drop for MaybeWipe {
@@ -787,12 +1013,15 @@ fn normalize_xml_into_budget_inner(
     if budget.exhausted || !ctx.changed || !is_tree_ns_well_formed_with_limit(&root, max_attrs_total) {
         return None;
     }
-    let mut w = Writer::document();
-    w.tree(&root);
-    #[cfg(test)]
-    let out = MaybeWipe::with_observer(w.finish().into_bytes(), wipe, observers.output_wipe.clone());
-    #[cfg(not(test))]
-    let out = MaybeWipe::new(w.finish().into_bytes(), wipe);
+    let Some(out) = serialize_document_maybe_wipe(
+        &root,
+        wipe,
+        #[cfg(test)]
+        observers.output_wipe.clone(),
+    ) else {
+        budget.fail();
+        return None;
+    };
     if out.bytes.len() as u64 > max_part {
         budget.fail();
         return None;
@@ -4208,6 +4437,94 @@ mod tests {
         assert!(normalize_package_encrypted_with_limits(&zip, tight).is_none());
         let roomy = PackageLimits { max_part: fixed_len as u64, ..PackageLimits::DEFAULT };
         assert!(normalize_package_encrypted_with_limits(&zip, roomy).is_some());
+    }
+
+    #[test]
+    fn encrypted_story_serialization_wipes_superseded_buffers_on_growth_and_matches_writer() {
+        use std::cell::Cell;
+
+        // 1. Byte-for-byte parity with `craft_xml::Writer::document()` + `Writer::tree()`.
+        let rich = El {
+            name: "w:document".into(),
+            attrs: vec![("xmlns:w".into(), W_NS.into()), ("w:attr".into(), "a&b<c>\"d\t\n\r\0".into()), ("bad name".into(), "ignored".into())],
+            children: vec![
+                Node::Text("plain & <tag> > \r\n\0".into()),
+                Node::CData("cdata ]]> tail\0".into()),
+                Node::Pi { target: "custom".into(), data: "v\0".into() },
+                Node::Pi { target: "xml".into(), data: "skip".into() },
+                Node::Comment("ok\0".into()),
+                Node::Comment("bad--comment".into()),
+                Node::El(El::new("w:empty")),
+                Node::El(El { name: "w:collapsed".into(), attrs: Vec::new(), children: vec![Node::Comment("bad-".into())] }),
+                Node::El(El::new("1invalid")),
+            ],
+        };
+        let mut w = Writer::document();
+        w.tree(&rich);
+        let expected_xml = w.finish().into_bytes();
+        let actual = serialize_document_maybe_wipe(&rich, false, None).expect("serialize").into_unwiped();
+        assert_eq!(actual, expected_xml, "wiping serializer must match craft_xml::Writer byte-for-byte");
+
+        // 2. Encrypted repair wipes every superseded buffer allocation during growth, including
+        //    after story plaintext has been appended, and wipes the final buffer on drop.
+        let sentinel = "ENCRYPTED_GROWTH_SERIALIZATION_SENTINEL";
+        let payload = format!("{sentinel}:{}", "P".repeat(2048));
+        let doc = format!(r#"{DOC_OPEN}<w:p><w:r><w:t>{payload}<w:tab/>Tail</w:t></w:r></w:p>{DOC_CLOSE}"#);
+
+        let pending_grow_len = Rc::new(Cell::new(None::<usize>));
+        let grow_wipes = Rc::new(Cell::new(0usize));
+        let saw_sentinel_before_grow = Rc::new(Cell::new(false));
+        let all_grows_zeroed = Rc::new(Cell::new(true));
+        let pending_drop_len = Rc::new(Cell::new(None::<usize>));
+        let drop_wipes = Rc::new(Cell::new(0usize));
+        let all_drops_zeroed = Rc::new(Cell::new(true));
+
+        let observer: WipeObserver = {
+            let pending_grow_len = Rc::clone(&pending_grow_len);
+            let grow_wipes = Rc::clone(&grow_wipes);
+            let saw_sentinel_before_grow = Rc::clone(&saw_sentinel_before_grow);
+            let all_grows_zeroed = Rc::clone(&all_grows_zeroed);
+            let pending_drop_len = Rc::clone(&pending_drop_len);
+            let drop_wipes = Rc::clone(&drop_wipes);
+            let all_drops_zeroed = Rc::clone(&all_drops_zeroed);
+            Rc::new(move |phase, bytes| match phase {
+                WipePhase::BeforeGrow => {
+                    pending_grow_len.set(Some(bytes.len()));
+                    if bytes.windows(sentinel.len()).any(|w| w == sentinel.as_bytes()) {
+                        saw_sentinel_before_grow.set(true);
+                    }
+                }
+                WipePhase::AfterGrow => {
+                    grow_wipes.set(grow_wipes.get() + 1);
+                    if pending_grow_len.take() != Some(bytes.len()) || !bytes.iter().all(|&b| b == 0) {
+                        all_grows_zeroed.set(false);
+                    }
+                }
+                WipePhase::BeforeDrop => {
+                    pending_drop_len.set(Some(bytes.len()));
+                }
+                WipePhase::AfterDrop => {
+                    drop_wipes.set(drop_wipes.get() + 1);
+                    if pending_drop_len.take() != Some(bytes.len()) || !bytes.iter().all(|&b| b == 0) {
+                        all_drops_zeroed.set(false);
+                    }
+                }
+            })
+        };
+
+        let mut budget = Budget::new(MAX_ADDED_NODES, MAX_ADDED_BYTES);
+        let observers = NormalizeObservers { output_wipe: Some(observer), ..Default::default() };
+        {
+            let out = normalize_xml_into_budget_inner(doc.as_bytes(), &mut budget, MAX_PART, MAX_ATTRS_TOTAL, true, &observers)
+                .expect("encrypted story normalizes");
+            assert!(out.bytes.windows(sentinel.len()).any(|w| w == sentinel.as_bytes()));
+            assert_eq!(drop_wipes.get(), 0, "final buffer remains live while MaybeWipe is held");
+        }
+        assert!(grow_wipes.get() > 0, "serialization must exercise growth-wipe path");
+        assert!(saw_sentinel_before_grow.get(), "at least one superseded allocation must hold plaintext before wipe");
+        assert!(all_grows_zeroed.get(), "every superseded growth allocation must be zeroized before release");
+        assert_eq!(drop_wipes.get(), 1, "completed MaybeWipe must wipe once on drop");
+        assert!(all_drops_zeroed.get(), "completed buffer must be zeroized on drop");
     }
 
     fn encode_utf16(s: &str, little_endian: bool, with_bom: bool) -> Vec<u8> {
