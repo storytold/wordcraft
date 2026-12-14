@@ -3471,47 +3471,105 @@ impl PendingText {
     }
 }
 
+fn mc_selected_branch_has_preserved_text(ns: &mut NsScope, ac: &El, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let Some(branch) = select_mc_branch(ns, ac) else {
+        return false;
+    };
+    ns.push(ac);
+    ns.push(branch);
+    let preserve_space = ns.preserve_space();
+    let found = branch.children.iter().any(|n| match n {
+        Node::Text(s) | Node::CData(s) => preserve_space && !s.is_empty(),
+        Node::El(c) if ns.mc_local_el(c) == Some("AlternateContent") => mc_selected_branch_has_preserved_text(ns, c, depth + 1),
+        _ => false,
+    });
+    ns.pop();
+    ns.pop();
+    found
+}
+
+struct BlockLift<'a> {
+    ptpl: &'a ParaTemplate,
+    rtpl: &'a RunTemplate,
+    tag: &'a TextTag<'a>,
+    para_ns_start: usize,
+    run_ns_start: usize,
+    ctx: &'a mut NormCtx,
+    cur_inline: &'a mut Vec<Node>,
+    out: &'a mut Vec<Node>,
+}
+
+impl BlockLift<'_> {
+    fn lift_children(&mut self, children: Vec<Node>, depth: usize) {
+        let preserve_space = self.ctx.ns.preserve_space();
+        let mut pending_text = PendingText::default();
+        for item in children {
+            if self.ctx.budget.exhausted {
+                break;
+            }
+            match item {
+                Node::Text(s) | Node::CData(s) => pending_text.push(s),
+                Node::Pi { .. } | Node::Comment(_) => {}
+                Node::El(mut blk) if is_block_element(&mut self.ctx.ns, &blk) => {
+                    pending_text.flush_into_run(preserve_space, self.rtpl, self.tag, &mut self.ctx.budget, self.cur_inline);
+                    if self.ctx.budget.exhausted {
+                        break;
+                    }
+                    if depth < MAX_DEPTH
+                        && self.ctx.ns.mc_local_el(&blk) == Some("AlternateContent")
+                        && mc_selected_branch_has_preserved_text(&mut self.ctx.ns, &blk, depth)
+                    {
+                        self.lift_mc_block_branch(blk, depth);
+                        continue;
+                    }
+                    flush_inline_to_blocks(self.cur_inline, self.ptpl, self.ctx, self.out);
+                    if !apply_ns_frames(&mut blk, self.ctx.ns.frames.get(self.para_ns_start..).unwrap_or_default(), &mut self.ctx.budget) {
+                        break;
+                    }
+                    inherit_para_and_run_props(&mut blk, self.ptpl, self.rtpl, self.ctx);
+                    if !self.ctx.budget.exhausted {
+                        self.out.push(Node::El(blk));
+                    }
+                }
+                Node::El(inner) => {
+                    pending_text.flush_into_run(preserve_space, self.rtpl, self.tag, &mut self.ctx.budget, self.cur_inline);
+                    if !self.ctx.budget.exhausted {
+                        push_nested_inline_node(inner, self.rtpl, self.tag, self.run_ns_start, self.ctx, self.cur_inline, &mut false);
+                    }
+                }
+            }
+        }
+        if !self.ctx.budget.exhausted {
+            pending_text.flush_into_run(preserve_space, self.rtpl, self.tag, &mut self.ctx.budget, self.cur_inline);
+        }
+    }
+
+    fn lift_mc_block_branch(&mut self, ac: El, depth: usize) {
+        let Some(branch_idx) = select_mc_branch_index(&mut self.ctx.ns, &ac) else {
+            return;
+        };
+        self.ctx.ns.push(&ac);
+        if let Some(Node::El(branch)) = ac.children.into_iter().nth(branch_idx) {
+            self.ctx.ns.push(&branch);
+            self.lift_children(branch.children, depth + 1);
+            self.ctx.ns.pop();
+        }
+        self.ctx.ns.pop();
+    }
+}
+
 fn lift_blocks_from_text_tag(t: El, ptpl: &ParaTemplate, rtpl: &RunTemplate, ctx: &mut NormCtx, cur_inline: &mut Vec<Node>, out: &mut Vec<Node>) {
     ctx.ns.push(&t);
     let shell_cost = el_shell_cost(&t.name, &t.attrs);
     let tag = TextTag { name: &t.name, attrs: &t.attrs, shell_cost };
-    let preserve_space = ctx.ns.preserve_space();
     let para_ns_start = ptpl.ns_depth.saturating_sub(1);
     let run_ns_start = rtpl.ns_depth.saturating_sub(1);
-    let mut pending_text = PendingText::default();
-    for item in t.children {
-        if ctx.budget.exhausted {
-            break;
-        }
-        match item {
-            Node::Text(s) | Node::CData(s) => pending_text.push(s),
-            Node::Pi { .. } | Node::Comment(_) => {}
-            Node::El(mut blk) if is_block_element(&mut ctx.ns, &blk) => {
-                pending_text.flush_into_run(preserve_space, rtpl, &tag, &mut ctx.budget, cur_inline);
-                if ctx.budget.exhausted {
-                    break;
-                }
-                flush_inline_to_blocks(cur_inline, ptpl, ctx, out);
-                if !apply_ns_frames(&mut blk, ctx.ns.frames.get(para_ns_start..).unwrap_or_default(), &mut ctx.budget) {
-                    break;
-                }
-                inherit_para_and_run_props(&mut blk, ptpl, rtpl, ctx);
-                if !ctx.budget.exhausted {
-                    out.push(Node::El(blk));
-                }
-            }
-            Node::El(inner) => {
-                pending_text.flush_into_run(preserve_space, rtpl, &tag, &mut ctx.budget, cur_inline);
-                if !ctx.budget.exhausted {
-                    push_nested_inline_node(inner, rtpl, &tag, run_ns_start, ctx, cur_inline, &mut false);
-                }
-            }
-        }
-    }
-    if !ctx.budget.exhausted {
-        pending_text.flush_into_run(preserve_space, rtpl, &tag, &mut ctx.budget, cur_inline);
-    }
-    ctx.ns.pop();
+    let mut lift = BlockLift { ptpl, rtpl, tag: &tag, para_ns_start, run_ns_start, ctx, cur_inline, out };
+    lift.lift_children(t.children, 0);
+    lift.ctx.ns.pop();
 }
 
 fn flush_inline_to_blocks(cur_inline: &mut Vec<Node>, ptpl: &ParaTemplate, ctx: &mut NormCtx, out: &mut Vec<Node>) {
@@ -3595,7 +3653,7 @@ struct InlineFlatten<'a> {
 }
 
 impl InlineFlatten<'_> {
-    fn flatten_nodes(&mut self, children: Vec<Node>, emit_text: bool, depth: usize) {
+    fn flatten_nodes(&mut self, children: Vec<Node>, depth: usize) {
         let preserve_space = self.ctx.ns.preserve_space();
         let mut pending_text = PendingText::default();
         for item in children {
@@ -3603,11 +3661,7 @@ impl InlineFlatten<'_> {
                 break;
             }
             match item {
-                Node::Text(s) | Node::CData(s) => {
-                    if emit_text {
-                        pending_text.push(s);
-                    }
-                }
+                Node::Text(s) | Node::CData(s) => pending_text.push(s),
                 Node::Pi { .. } | Node::Comment(_) => {}
                 Node::El(p) if self.ctx.ns.w_local_el(&p) == Some("p") => {
                     pending_text.flush_into_run(preserve_space, self.rtpl, self.tag, &mut self.ctx.budget, self.out);
@@ -3661,7 +3715,122 @@ impl InlineFlatten<'_> {
         self.ctx.ns.push(&ac);
         if let Some(Node::El(branch)) = ac.children.into_iter().nth(branch_idx) {
             self.ctx.ns.push(&branch);
-            self.flatten_nodes(branch.children, false, depth + 1);
+            self.flatten_nodes(branch.children, depth + 1);
+            self.ctx.ns.pop();
+        }
+        self.ctx.ns.pop();
+    }
+
+    fn flatten_mc_run_child(&mut self, ac: El, depth: usize) {
+        if self.ctx.budget.exhausted || depth > MAX_DEPTH {
+            return;
+        }
+        let Some(branch_idx) = select_mc_branch_index(&mut self.ctx.ns, &ac) else {
+            return;
+        };
+        self.ctx.ns.push(&ac);
+        if let Some(Node::El(branch)) = ac.children.into_iter().nth(branch_idx) {
+            self.ctx.ns.push(&branch);
+            let preserve_space = self.ctx.ns.preserve_space();
+            let mut pending: Vec<El> = Vec::new();
+            let mut pending_text = PendingText::default();
+            for item in branch.children {
+                if self.ctx.budget.exhausted {
+                    break;
+                }
+                match item {
+                    Node::Text(s) | Node::CData(s) => pending_text.push(s),
+                    Node::Pi { .. } | Node::Comment(_) => {}
+                    Node::El(mut c) => {
+                        if let Some(text) = pending_text.take_if_significant(preserve_space, &mut self.ctx.budget) {
+                            flush_pending_run(&mut pending, self.rtpl, &mut self.ctx.budget, self.out);
+                            if !self.ctx.budget.exhausted
+                                && let Some(run_el) = make_text_run(self.rtpl, self.tag, text, &mut self.ctx.budget)
+                            {
+                                self.out.push(Node::El(run_el));
+                            }
+                        }
+                        if self.ctx.budget.exhausted {
+                            break;
+                        }
+                        if self.ctx.ns.mc_local_el(&c) == Some("AlternateContent")
+                            && classify_mc_alternate_content(&mut self.ctx.ns, &c, depth + 1) == McBranchKind::RunChild
+                        {
+                            if mc_run_child_needs_flatten(&mut self.ctx.ns, &c, depth + 1) {
+                                flush_pending_run(&mut pending, self.rtpl, &mut self.ctx.budget, self.out);
+                                self.flatten_mc_run_child(c, depth + 1);
+                            } else if apply_ns_frames(&mut c, self.ctx.ns.frames.get(self.rtpl.ns_depth..).unwrap_or_default(), &mut self.ctx.budget)
+                            {
+                                pending.push(c);
+                            }
+                        } else if is_text_tag(&self.ctx.ns, &c) && has_element_child(&c) {
+                            flush_pending_run(&mut pending, self.rtpl, &mut self.ctx.budget, self.out);
+                            if !apply_ns_frames(&mut c, self.ctx.ns.frames.get(self.rtpl.ns_depth..).unwrap_or_default(), &mut self.ctx.budget) {
+                                break;
+                            }
+                            self.ctx.ns.push(&c);
+                            let shell_cost = el_shell_cost(&c.name, &c.attrs);
+                            let inner_tag = TextTag { name: &c.name, attrs: &c.attrs, shell_cost };
+                            flatten_text_children(c.children, self.rtpl, &inner_tag, self.scope_ns_start, self.ctx, self.out, self.seen_para);
+                            self.ctx.ns.pop();
+                        } else if is_run_child_element(&self.ctx.ns, &c)
+                            && apply_ns_frames(&mut c, self.ctx.ns.frames.get(self.rtpl.ns_depth..).unwrap_or_default(), &mut self.ctx.budget)
+                        {
+                            pending.push(c);
+                        }
+                    }
+                }
+            }
+            if !self.ctx.budget.exhausted {
+                flush_pending_run(&mut pending, self.rtpl, &mut self.ctx.budget, self.out);
+                pending_text.flush_into_run(preserve_space, self.rtpl, self.tag, &mut self.ctx.budget, self.out);
+            }
+            self.ctx.ns.pop();
+        }
+        self.ctx.ns.pop();
+    }
+
+    fn flatten_mc_inline(&mut self, ac: El, depth: usize) {
+        if self.ctx.budget.exhausted || depth > MAX_DEPTH {
+            return;
+        }
+        let Some(branch_idx) = select_mc_branch_index(&mut self.ctx.ns, &ac) else {
+            return;
+        };
+        self.ctx.ns.push(&ac);
+        if let Some(Node::El(branch)) = ac.children.into_iter().nth(branch_idx) {
+            self.ctx.ns.push(&branch);
+            let preserve_space = self.ctx.ns.preserve_space();
+            let mut pending_text = PendingText::default();
+            for item in branch.children {
+                if self.ctx.budget.exhausted {
+                    break;
+                }
+                match item {
+                    Node::Text(s) | Node::CData(s) => pending_text.push(s),
+                    Node::Pi { .. } | Node::Comment(_) => {}
+                    Node::El(mut c) => {
+                        pending_text.flush_into_run(preserve_space, self.rtpl, self.tag, &mut self.ctx.budget, self.out);
+                        if self.ctx.budget.exhausted {
+                            break;
+                        }
+                        if self.ctx.ns.mc_local_el(&c) == Some("AlternateContent")
+                            && classify_mc_alternate_content(&mut self.ctx.ns, &c, depth + 1) == McBranchKind::Inline
+                            && mc_selected_branch_has_preserved_text(&mut self.ctx.ns, &c, depth + 1)
+                        {
+                            self.flatten_mc_inline(c, depth + 1);
+                        } else if apply_ns_frames(&mut c, self.ctx.ns.frames.get(self.scope_ns_start..).unwrap_or_default(), &mut self.ctx.budget) {
+                            inherit_run_props(&mut c, self.rtpl, self.ctx);
+                            if !self.ctx.budget.exhausted {
+                                self.out.push(Node::El(c));
+                            }
+                        }
+                    }
+                }
+            }
+            if !self.ctx.budget.exhausted {
+                pending_text.flush_into_run(preserve_space, self.rtpl, self.tag, &mut self.ctx.budget, self.out);
+            }
             self.ctx.ns.pop();
         }
         self.ctx.ns.pop();
@@ -3678,7 +3847,7 @@ fn flatten_text_children(
     seen_para: &mut bool,
 ) {
     let mut state = InlineFlatten { rtpl, tag, scope_ns_start, ctx, out, seen_para };
-    state.flatten_nodes(children, true, 0);
+    state.flatten_nodes(children, 0);
 }
 
 fn flatten_nested_para(p: El, rtpl: &RunTemplate, tag: &TextTag<'_>, scope_ns_start: usize, ctx: &mut NormCtx, out: &mut Vec<Node>) {
@@ -3733,13 +3902,17 @@ fn push_nested_inline_node(
             out.push(Node::El(wrapped));
         }
     } else if mc_kind == Some(McBranchKind::RunChild) {
-        if mc_run_child_has_wrapped_text(&mut ctx.ns, &inner, 0) {
-            flatten_mc_run_child(inner, rtpl, scope_ns_start, ctx, out, seen_para, 0);
+        if mc_run_child_needs_flatten(&mut ctx.ns, &inner, 0) {
+            let mut state = InlineFlatten { rtpl, tag, scope_ns_start, ctx, out, seen_para };
+            state.flatten_mc_run_child(inner, 0);
         } else if apply_ns_frames(&mut inner, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget)
             && let Some(wrapped) = wrap_in_run(rtpl, inner, &mut ctx.budget)
         {
             out.push(Node::El(wrapped));
         }
+    } else if mc_kind == Some(McBranchKind::Inline) && mc_selected_branch_has_preserved_text(&mut ctx.ns, &inner, 0) {
+        let mut state = InlineFlatten { rtpl, tag, scope_ns_start, ctx, out, seen_para };
+        state.flatten_mc_inline(inner, 0);
     } else if is_inline_element(&ctx.ns, &inner) || mc_kind == Some(McBranchKind::Inline) {
         if apply_ns_frames(&mut inner, ctx.ns.frames.get(scope_ns_start..).unwrap_or_default(), &mut ctx.budget) {
             inherit_run_props(&mut inner, rtpl, ctx);
@@ -3768,7 +3941,7 @@ fn push_nested_inline_node(
     }
 }
 
-fn mc_run_child_has_wrapped_text(ns: &mut NsScope, ac: &El, depth: usize) -> bool {
+fn mc_run_child_needs_flatten(ns: &mut NsScope, ac: &El, depth: usize) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
@@ -3777,71 +3950,16 @@ fn mc_run_child_has_wrapped_text(ns: &mut NsScope, ac: &El, depth: usize) -> boo
     };
     ns.push(ac);
     ns.push(branch);
+    let preserve_space = ns.preserve_space();
     let found = branch.children.iter().any(|n| match n {
-        Node::El(c) if ns.mc_local_el(c) == Some("AlternateContent") => mc_run_child_has_wrapped_text(ns, c, depth + 1),
+        Node::Text(s) | Node::CData(s) => preserve_space && !s.is_empty(),
+        Node::El(c) if ns.mc_local_el(c) == Some("AlternateContent") => mc_run_child_needs_flatten(ns, c, depth + 1),
         Node::El(c) => is_text_tag(ns, c) && has_element_child(c),
         _ => false,
     });
     ns.pop();
     ns.pop();
     found
-}
-
-fn flatten_mc_run_child(
-    ac: El,
-    rtpl: &RunTemplate,
-    scope_ns_start: usize,
-    ctx: &mut NormCtx,
-    out: &mut Vec<Node>,
-    seen_para: &mut bool,
-    depth: usize,
-) {
-    if ctx.budget.exhausted || depth > MAX_DEPTH {
-        return;
-    }
-    let Some(branch_idx) = select_mc_branch_index(&mut ctx.ns, &ac) else {
-        return;
-    };
-    ctx.ns.push(&ac);
-    if let Some(Node::El(branch)) = ac.children.into_iter().nth(branch_idx) {
-        ctx.ns.push(&branch);
-        let mut pending: Vec<El> = Vec::new();
-        for item in branch.children {
-            if ctx.budget.exhausted {
-                break;
-            }
-            let Node::El(mut c) = item else {
-                continue;
-            };
-            if ctx.ns.mc_local_el(&c) == Some("AlternateContent")
-                && classify_mc_alternate_content(&mut ctx.ns, &c, depth + 1) == McBranchKind::RunChild
-            {
-                if mc_run_child_has_wrapped_text(&mut ctx.ns, &c, depth + 1) {
-                    flush_pending_run(&mut pending, rtpl, &mut ctx.budget, out);
-                    flatten_mc_run_child(c, rtpl, scope_ns_start, ctx, out, seen_para, depth + 1);
-                } else if apply_ns_frames(&mut c, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget) {
-                    pending.push(c);
-                }
-            } else if is_text_tag(&ctx.ns, &c) && has_element_child(&c) {
-                flush_pending_run(&mut pending, rtpl, &mut ctx.budget, out);
-                if !apply_ns_frames(&mut c, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget) {
-                    break;
-                }
-                ctx.ns.push(&c);
-                let shell_cost = el_shell_cost(&c.name, &c.attrs);
-                let inner_tag = TextTag { name: &c.name, attrs: &c.attrs, shell_cost };
-                flatten_text_children(c.children, rtpl, &inner_tag, scope_ns_start, ctx, out, seen_para);
-                ctx.ns.pop();
-            } else if is_run_child_element(&ctx.ns, &c)
-                && apply_ns_frames(&mut c, ctx.ns.frames.get(rtpl.ns_depth..).unwrap_or_default(), &mut ctx.budget)
-            {
-                pending.push(c);
-            }
-        }
-        flush_pending_run(&mut pending, rtpl, &mut ctx.budget, out);
-        ctx.ns.pop();
-    }
-    ctx.ns.pop();
 }
 
 fn inherit_para_and_run_props(blk: &mut El, ptpl: &ParaTemplate, rtpl: &RunTemplate, ctx: &mut NormCtx) {
@@ -5453,6 +5571,73 @@ mod tests {
             plain_str.contains("<mc:AlternateContent") && plain_str.contains("</mc:AlternateContent>"),
             "direct-text run-child MC must keep wrapper: {plain_str}"
         );
+    }
+
+    #[test]
+    fn selected_mc_branch_preserves_explicit_whitespace_while_keeping_structure() {
+        let mc = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:u="urn:unsupported""#;
+        let read_paras = |body_xml: &str| -> Vec<String> {
+            let story = format!(r#"{DOC_OPEN}{body_xml}{DOC_CLOSE}"#);
+            let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+            let mut zw = ZipWriter::new();
+            zw.add("_rels/.rels", rels, Compression::Deflated).expect("rels");
+            zw.add("word/document.xml", story.as_bytes(), Compression::Deflated).expect("doc");
+            let doc = crate::read(&zw.finish().expect("zip")).expect("read repaired docx");
+            doc.body.iter().filter_map(|b| b.as_para().map(|p| p.plain_text())).collect()
+        };
+
+        // 1. Inline flattening (`w:hyperlink`): `mc:Fallback xml:space="preserve"` with leading space + paragraphs
+        //    keeps both the preserved space and the paragraph break structure.
+        let inline_preserved = format!(
+            r#"<w:p><w:hyperlink><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="u"><w:p><w:r><w:t>No</w:t></w:r></w:p></mc:Choice><mc:Fallback xml:space="preserve"> <w:p><w:r><w:t>X</w:t></w:r></w:p><w:p><w:r><w:t>Y</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:t></w:r></w:hyperlink></w:p>"#
+        );
+        assert_eq!(read_paras(&inline_preserved), vec![" X\nY"]);
+
+        // 2. Non-preserving MC block branch (and explicit xml:space="default" overriding outer preserve)
+        //    continues to omit indentation.
+        let inline_indent = format!(
+            r#"<w:p><w:hyperlink><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="u"><w:p/></mc:Choice><mc:Fallback>
+  <w:p><w:r><w:t>X</w:t></w:r></w:p>
+</mc:Fallback></mc:AlternateContent></w:t></w:r></w:hyperlink></w:p>"#
+        );
+        assert_eq!(read_paras(&inline_indent), vec!["X"]);
+
+        let inline_default_override = format!(
+            r#"<w:p><w:hyperlink><w:r><w:t xml:space="preserve" {mc}><mc:AlternateContent><mc:Choice Requires="u"><w:p/></mc:Choice><mc:Fallback xml:space="default">
+  <w:p><w:r><w:t>X</w:t></w:r></w:p>
+</mc:Fallback></mc:AlternateContent></w:t></w:r></w:hyperlink></w:p>"#
+        );
+        assert_eq!(read_paras(&inline_default_override), vec!["X"]);
+
+        // 3. Run-child MC branch removing wrapper keeps preserved space alongside wrapped text & tabs,
+        //    while omitting indentation when not preserved.
+        let run_child_preserved = format!(
+            r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="u"><w:t>No</w:t></mc:Choice><mc:Fallback xml:space="preserve"> <w:t>A<w:r><w:t>B</w:t></w:r></w:t><w:tab/><w:t>C</w:t></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+        );
+        assert_eq!(read_paras(&run_child_preserved), vec![" AB\tC"]);
+
+        let run_child_indent = format!(
+            r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="u"><w:t>No</w:t></mc:Choice><mc:Fallback>
+  <w:t>A<w:r><w:t>B</w:t></w:r></w:t>
+</mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+        );
+        assert_eq!(read_paras(&run_child_indent), vec!["AB"]);
+
+        let run_child_plain_preserved = format!(
+            r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="u"><w:t>No</w:t></mc:Choice><mc:Fallback xml:space="preserve"> <w:t>Direct</w:t></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+        );
+        assert_eq!(read_paras(&run_child_plain_preserved), vec![" Direct"]);
+
+        // 4. Block-lifting and inline MC branches also keep preserved space from the selected branch.
+        let block_lift_preserved = format!(
+            r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="u"><w:p/></mc:Choice><mc:Fallback xml:space="preserve"> <w:p><w:r><w:t>X</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+        );
+        assert_eq!(read_paras(&block_lift_preserved), vec![" ", "X"]);
+
+        let inline_mc_preserved = format!(
+            r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="u"><w:r/></mc:Choice><mc:Fallback xml:space="preserve"> <w:r><w:t>X</w:t></w:r></mc:Fallback></mc:AlternateContent></w:t></w:r></w:p>"#
+        );
+        assert_eq!(read_paras(&inline_mc_preserved), vec![" X"]);
     }
 
     #[test]
