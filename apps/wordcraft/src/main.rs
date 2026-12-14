@@ -183,7 +183,6 @@ impl eframe::App for App {
         if !files.is_empty() {
             self.drops.dropped(files);
         }
-        wordcraft_ui_egui::touch::process_raw_input(ctx, raw);
         self.before_input(ctx);
     }
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
