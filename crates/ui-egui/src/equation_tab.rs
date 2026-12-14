@@ -284,7 +284,12 @@ pub(crate) fn quick_toolbar(ui: &mut Ui, app: &mut WordApp) {
         quick_insert_button(ui, app, "frac.stacked", "Quick fraction", "⬚/⬚");
         quick_insert_button(ui, app, "script.sup", "Superscript", "⬚^⬚");
         quick_insert_button(ui, app, "rad.sqrt", "Square Root", "√⬚");
-        quick_insert_button(ui, app, "int.plain", "Integral", "∫▒⬚");
+        let integral_picture = STRUCTURES
+            .iter()
+            .flat_map(|gallery| gallery.sections.iter().flat_map(|(_, templates)| templates.iter()))
+            .find(|template| template.id == "int.plain")
+            .map_or("∫", |template| template.linear);
+        quick_insert_button(ui, app, "int.plain", "Integral", integral_picture);
         let structures = Button::new(tl!("More structures").to_string()).tooltip(tl!("More structures").to_string());
         let _ = menu_button(ui, structures, tl!("More structures").to_string(), None, |ui, cx| quick_structures_menu(ui, cx, app));
         let symbols = Button::new(tl!("Symbols").to_string()).icon(crate::icons::spec("symbol"));
