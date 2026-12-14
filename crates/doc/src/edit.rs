@@ -2006,7 +2006,9 @@ impl Document {
             return Err(DocError::BadPath(pos.path.to_string()));
         };
         let is_dest_empty = dest_para.is_empty();
+        let styles = Arc::clone(&self.styles);
         let table_para = table_style_para(self, pos);
+        let table_chr = table_style_chr(self, pos);
         let destination_shading = self.styles.resolve_para_in(&dest_para.props, table_para.as_ref()).shading;
         let mut parts = frag.parts.clone();
         remap_media_in(&mut blocks, &mut parts, &media_remap);
@@ -2038,8 +2040,8 @@ impl Document {
             let (from, n) = (target.objects.len(), src.objects.len());
             target.append(src);
             target.append(tail);
-            raise_pasted_floats(target, from, from + n);
             target.props = keep;
+            raise_pasted_floats(target, &styles, table_chr.as_ref(), from, from + n);
             // Paragraph shading is the pasted text's background (HTML container backgrounds
             // become paragraph shading), so an empty unshaded destination takes the source's.
             // A paste without a paragraph mark into an existing paragraph leaves the
@@ -2068,8 +2070,8 @@ impl Document {
                 p2.section = None;
                 let (from, n) = (l.objects.len(), p2.objects.len());
                 l.append(p2);
-                raise_pasted_floats(l, from, from + n);
                 l.props = if keep_empty { pprops } else { keep };
+                raise_pasted_floats(l, &styles, table_chr.as_ref(), from, from + n);
                 if destination_shading.is_some() {
                     // When adopting a source paragraph style into an empty destination,
                     // preserve the destination background as a direct override so the
@@ -2101,7 +2103,7 @@ impl Document {
                 let sect = tail.section.clone();
                 let n = r.objects.len();
                 r.append(tail);
-                raise_pasted_floats(r, 0, n);
+                raise_pasted_floats(r, &styles, table_chr.as_ref(), 0, n);
                 r.section = sect;
                 Ok(Pos { story: pos.story, path: right, off })
             }
@@ -2130,11 +2132,17 @@ impl Document {
 /// Layout stacks the visible floating objects of a paragraph by [`crate::para::Float::z`], one
 /// without an order taking that of the objects before it, and ties keep paragraph order. So the
 /// existing ones first get the order layout gives them (never 0), and the pasted ones the orders
-/// above, each distinct. Hidden drawings are not laid out: they neither count nor change.
-fn raise_pasted_floats(p: &mut Paragraph, from: usize, to: usize) {
-    let visible = |o: &InlineObject| o.frame().is_some_and(|(_, _, f)| f.wrap != crate::para::Wrap::Inline && !f.hidden);
-    let (mut pasted, existing): (Vec<usize>, Vec<usize>) =
-        (0..p.objects.len()).filter(|&i| p.objects.get(i).is_some_and(visible)).partition(|i| (from..to).contains(i));
+/// above, each distinct. Hidden drawings (`Float::hidden`) and floats anchored in hidden text
+/// (matching layout's `left_out_objects`) are not laid out: they neither count nor change.
+fn raise_pasted_floats(p: &mut Paragraph, styles: &crate::styles::StyleSheet, table_chr: Option<&CharProps>, from: usize, to: usize) {
+    let end = to.min(p.objects.len());
+    let floating = |o: &InlineObject| o.frame().is_some_and(|(_, _, f)| f.wrap != crate::para::Wrap::Inline && !f.hidden);
+    if !(from..end).any(|i| p.objects.get(i).is_some_and(floating)) {
+        return;
+    }
+    let anchor_hidden = hidden_anchors(p, styles, table_chr);
+    let visible = |i: usize| !anchor_hidden.get(i).copied().unwrap_or(false) && p.objects.get(i).is_some_and(floating);
+    let (mut pasted, existing): (Vec<usize>, Vec<usize>) = (0..p.objects.len()).filter(|&i| visible(i)).partition(|i| (from..end).contains(i));
     if pasted.is_empty() {
         return;
     }
@@ -2157,16 +2165,32 @@ fn raise_pasted_floats(p: &mut Paragraph, from: usize, to: usize) {
     if u64::from(top) + pasted.len() as u64 > u64::from(u32::MAX) {
         // No room above: renumber the existing ones 1.. in their stacking order.
         have.sort();
-        have = have.iter().zip(1u32..).map(|(&(_, i), z)| (z, i)).collect();
+        have = have.iter().zip(1u32..=u32::MAX).map(|(&(_, i), z)| (z, i)).collect();
         top = have.len().try_into().unwrap_or(u32::MAX);
     }
-    let new: Vec<(u32, usize)> = have.into_iter().chain(pasted.into_iter().zip(top.saturating_add(1)..).map(|(i, z)| (z, i))).collect();
+    let new: Vec<(u32, usize)> = have.into_iter().chain(pasted.into_iter().zip(top.saturating_add(1)..=u32::MAX).map(|(i, z)| (z, i))).collect();
     for (z, i) in new {
         if let Some(f) = p.objects.get_mut(i).and_then(InlineObject::float_mut) {
             f.z = z;
         }
     }
     p.touch();
+}
+
+/// Whether each object of `p` is anchored in hidden text, matching layout's `left_out_objects`.
+fn hidden_anchors(p: &Paragraph, styles: &crate::styles::StyleSheet, table_chr: Option<&CharProps>) -> Vec<bool> {
+    let (style, mut runs, mut last) = (p.props.style.as_deref(), p.run_ranges().peekable(), None::<(usize, bool)>);
+    let mut out = Vec::with_capacity(p.objects.len());
+    for off in p.object_offsets() {
+        while runs.next_if(|(r, _)| r.end <= off).is_some() {}
+        let h = match runs.peek() {
+            Some((r, _)) if last.is_some_and(|(end, _)| end == r.end) => last.is_some_and(|(_, h)| h),
+            Some((r, c)) => last.insert((r.end, styles.resolve_char_in(style, table_chr, c).hidden)).1,
+            None => styles.resolve_char_in(style, table_chr, &p.mark).hidden,
+        };
+        out.push(h);
+    }
+    out
 }
 
 /// Overlay the source document's default run and paragraph properties onto an adopted style's
@@ -2197,6 +2221,19 @@ fn table_style_para(doc: &Document, pos: &Pos) -> Option<ParaProps> {
     let (tp, _, _) = pos.path.cell()?;
     let id = doc.table(pos.story, &tp)?.props.style.as_deref()?;
     Some(doc.styles.table_style(id)?.para.clone())
+}
+
+/// Character formatting of the table style cell enclosing `pos`, if any (including conditional parts).
+fn table_style_chr(doc: &Document, pos: &Pos) -> Option<CharProps> {
+    let (tp, ri, ci) = pos.path.cell()?;
+    let tbl = doc.table(pos.story, &tp)?;
+    let (st, cell) = (doc.styles.table_style(tbl.props.style.as_deref()?)?, tbl.rows.get(ri)?.cells.get(ci)?);
+    let sizes = (st.parts.band_size.unwrap_or(0), st.parts.col_band_size.unwrap_or(0));
+    let region = crate::styles::PartSet::of_cell(&tbl.props.look, sizes, (ri, tbl.rows.len()), (tbl.grid_col(ri, ci), cell.span(), tbl.cols()));
+    Some(region.iter().fold(CharProps::default(), |mut chr, part| {
+        chr.overlay(&st.part(part).chr);
+        chr
+    }))
 }
 
 /// Take the drop cap (and its options) off a paragraph's properties.

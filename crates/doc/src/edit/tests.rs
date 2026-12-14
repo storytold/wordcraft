@@ -1841,28 +1841,31 @@ fn floating(z: u32, hidden: bool) -> InlineObject {
     o
 }
 
-/// A document of one paragraph holding these objects in order.
-fn doc_with(objects: Vec<InlineObject>) -> Document {
-    let mut d = Document::new();
-    for o in objects {
-        let at = d.para(StoryRef::Body, &Path::top(0)).unwrap().len();
-        d.insert_object(&Pos::body(0, at), o, &CharProps::default()).unwrap();
+/// Append `(object, props)` pairs to paragraph `path`.
+fn put_objects(d: &mut Document, path: &Path, items: &[(InlineObject, &CharProps)]) {
+    for (o, c) in items {
+        let off = d.para(StoryRef::Body, path).unwrap().len();
+        d.insert_object(&Pos { story: StoryRef::Body, path: path.clone(), off }, o.clone(), c).unwrap();
     }
-    d
 }
 
-/// The stacking orders of the objects of the first paragraph.
-fn zs(d: &Document) -> Vec<u32> {
-    d.para(StoryRef::Body, &Path::top(0)).unwrap().objects.iter().map(|o| o.frame().unwrap().2.z).collect()
+/// The stacking orders of the objects of paragraph `path`.
+fn zs(d: &Document, path: &Path) -> Vec<u32> {
+    d.para(StoryRef::Body, path).unwrap().objects.iter().map(|o| o.frame().unwrap().2.z).collect()
 }
 
 /// Pastes `src`'s paragraph at the start of `dst`'s first paragraph; returns the pasted orders
 /// and the others (in the paragraph's order).
 fn paste_floats(dst: Vec<InlineObject>, src: Vec<InlineObject>) -> (Vec<u32>, Vec<u32>) {
-    let mut d = doc_with(dst);
-    let n = src.len();
-    d.insert_fragment(&Pos::body(0, 0), &doc_with(src).body_fragment()).unwrap();
-    let all = zs(&d);
+    let doc_of = |objs: Vec<InlineObject>| {
+        let (mut d, def) = (Document::new(), CharProps::default());
+        let items: Vec<_> = objs.into_iter().map(|o| (o, &def)).collect();
+        put_objects(&mut d, &Path::top(0), &items);
+        d
+    };
+    let (mut d, n) = (doc_of(dst), src.len());
+    d.insert_fragment(&Pos::body(0, 0), &doc_of(src).body_fragment()).unwrap();
+    let all = zs(&d, &Path::top(0));
     (all[..n].to_vec(), all[n..].to_vec())
 }
 
@@ -1889,9 +1892,55 @@ fn pasted_floats_without_an_order_stack_above_those_before_them() {
 
 #[test]
 fn pasted_floats_stay_distinct_and_on_top_near_the_largest_order() {
+    // One pasted float above an existing u32::MAX - 1 fits at u32::MAX without panicking or renumbering.
+    let (pasted, rest) = paste_floats(vec![floating(u32::MAX - 1, false), floating(3, false)], vec![floating(8, false)]);
+    assert_eq!((pasted, rest), (vec![u32::MAX], vec![u32::MAX - 1, 3]));
     let (pasted, rest) = paste_floats(vec![floating(u32::MAX - 1, false), floating(3, false)], vec![floating(8, false), floating(5, false)]);
     // Pasted: the first has the higher order (8), so it ends up above the second.
     assert!(pasted[0] > pasted[1]);
     assert!(rest.iter().all(|r| pasted.iter().all(|p| p > r)), "{pasted:?} above {rest:?}");
     assert!(rest[0] > rest[1], "the existing ones keep their order: {rest:?}");
+}
+
+#[test]
+fn pasted_floats_follow_resolved_anchor_visibility_across_merge_paths() {
+    use crate::styles::{PartFormat, Style, StyleKind, TablePart};
+    let (hid, vis, def) =
+        (CharProps { hidden: Some(true), ..Default::default() }, CharProps { hidden: Some(false), ..Default::default() }, CharProps::default());
+    let (p0, p1, p2, cell) = (Path::top(0), Path::top(1), Path::top(2), Path(vec![1, 0, 0, 0]));
+    let mut src = Document::new();
+    put_objects(&mut src, &p0, &[(floating(0, false), &vis)]);
+    let mut d = Document::new();
+    let mut ts = Style { id: "HiddenHdr".into(), kind: StyleKind::Table, ..Default::default() };
+    ts.set_table_part(TablePart::FirstRow, PartFormat { chr: hid.clone(), ..Default::default() });
+    for s in [Style { id: "HiddenPara".into(), chr: hid.clone(), ..Default::default() }, ts] {
+        Arc::make_mut(&mut d.styles).upsert(s);
+    }
+    // Single-paragraph merge: style-hidden anchor and Float::hidden (even with hidden=false) stay excluded.
+    d.para_mut(StoryRef::Body, &p0).unwrap().props.style = Some("HiddenPara".into());
+    put_objects(&mut d, &p0, &[(floating(500, false), &def), (floating(400, true), &vis), (floating(0, false), &vis)]);
+    d.insert_fragment(&Pos::body(0, 0), &src.body_fragment()).unwrap();
+    let z = zs(&d, &p0);
+    assert!(z[1] == 500 && z[2] == 400 && z[0] > z[3] && z[3] > 0 && z[0] < 400, "{z:?}");
+    // Table-cell merge: conditional table style part hides anchor unless overridden.
+    let mut tbl = Table::new(1, 1, 100.0);
+    (tbl.props.style, tbl.props.look.header_row) = (Some("HiddenHdr".into()), true);
+    d.insert_block(StoryRef::Body, &p1, Block::Table(tbl)).unwrap();
+    put_objects(&mut d, &cell, &[(floating(500, false), &def), (floating(0, false), &vis)]);
+    d.insert_fragment(&Pos { story: StoryRef::Body, path: cell.clone(), off: 0 }, &src.body_fragment()).unwrap();
+    let cz = zs(&d, &cell);
+    assert!(cz[1] == 500 && cz[0] > cz[2] && cz[2] > 0 && cz[0] < 500, "{cz:?}");
+    // Multi-block merge: left adopts HiddenPara; right excludes direct hidden anchors.
+    d.insert_block(StoryRef::Body, &p2, Block::Para(Paragraph::new())).unwrap();
+    put_objects(&mut d, &p2, &[(floating(500, false), &def), (floating(0, false), &vis)]);
+    let split = d.para(StoryRef::Body, &p2).unwrap().len();
+    put_objects(&mut d, &p2, &[(floating(600, false), &hid), (floating(3, false), &def)]);
+    src.para_mut(StoryRef::Body, &p0).unwrap().props.style = Some("HiddenPara".into());
+    src.split_paragraph(&Pos::body(0, src.para(StoryRef::Body, &p0).unwrap().len())).unwrap();
+    src.para_mut(StoryRef::Body, &p1).unwrap().props.style = None;
+    put_objects(&mut src, &p1, &[(floating(7, false), &hid), (floating(2, false), &def)]);
+    d.insert_fragment(&Pos::body(2, split), &src.body_fragment()).unwrap();
+    let (lz, rz) = (zs(&d, &p2), zs(&d, &Path::top(3)));
+    assert!(lz[0] == 500 && lz[2] > lz[1] && lz[1] > 0 && lz[2] < 500, "{lz:?}");
+    assert!(rz[0] == 7 && rz[2] == 600 && rz[1] > rz[3] && rz[1] < 600, "{rz:?}");
 }
