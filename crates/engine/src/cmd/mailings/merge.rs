@@ -155,8 +155,9 @@ fn act(s: &Session, instr: &str, row: usize) -> Option<Act> {
         "GREETINGLINE" => Act::Text(greeting(s, row)),
         "MERGEREC" => Act::Text(row.saturating_add(1).to_string()),
         "NEXT" => Act::Next,
-        "NEXTIF" if condition(s, t, row).0 => Act::Next,
-        "SKIPIF" if condition(s, t, row).0 => Act::Skip,
+        // Without a merge field to test (e.g. a flattened nested field) a rule never fires.
+        "NEXTIF" if rule_field(t).is_some() && condition(s, t, row).0 => Act::Next,
+        "SKIPIF" if rule_field(t).is_some() && condition(s, t, row).0 => Act::Skip,
         "NEXTIF" | "SKIPIF" => Act::Text(String::new()),
         // IF { MERGEFIELD X } = "v" "then" "else" (an IF on other fields isn't ours to touch).
         "IF" if rule_field(t).is_some() => {
