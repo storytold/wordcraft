@@ -367,12 +367,14 @@ pub enum Piece {
 
 /// How a quote typed in Replace with goes in (#7307).
 #[derive(Clone, Copy, Debug)]
-pub enum Quotes {
+pub enum Quotes<'a> {
     /// As typed.
     Straight,
-    /// Curled by the typing rule ("straight quotes with smart quotes"): `before` is the character
-    /// in front of the match, `None` at a paragraph's start.
-    Smart { before: Option<char> },
+    /// Curled by the typing rule ("straight quotes with smart quotes"): `before` is the
+    /// paragraph's text in front of the match as it will read, for matching an opening quote; and
+    /// `rtl` is the direction of the paragraph the match is in, so a quote in right-to-left text
+    /// mirrors.
+    Smart { before: &'a str, rtl: bool },
 }
 
 /// Read Replace with text: `^` codes (unless `literal`), `\1`–`\9` with wildcards, and with a
@@ -530,8 +532,9 @@ fn as_inserted(s: &str) -> String {
 }
 
 /// Fill in Replace with text for one match: `found` is the matched text, `group(n)` a group's.
-/// A typed quote is curled by what goes in before it: the replacement so far, else `before`.
-pub fn expand(pieces: &[Piece], found: &str, group: &dyn Fn(usize) -> Option<String>, clip: &str, quotes: Quotes) -> String {
+/// A typed quote is curled by what goes in before it: the replacement so far, else `quotes`'
+/// text in front of the match.
+pub fn expand(pieces: &[Piece], found: &str, group: &dyn Fn(usize) -> Option<String>, clip: &str, quotes: Quotes<'_>) -> String {
     let mut out = String::new();
     for p in pieces {
         match p {
@@ -542,11 +545,16 @@ pub fn expand(pieces: &[Piece], found: &str, group: &dyn Fn(usize) -> Option<Str
             Piece::Named(_) => {}
             Piece::Quote(q) => {
                 let curly = match quotes {
-                    Quotes::Smart { before } => super::text::smart_quote(out.chars().next_back().or(before), *q),
+                    Quotes::Smart { before, rtl } => {
+                        let mut text = String::with_capacity(before.len() + out.len());
+                        text.push_str(before);
+                        text.push_str(&out);
+                        super::text::smart_quote_typed_after(&text, *q, rtl)
+                    }
                     Quotes::Straight => None,
                 };
                 match curly {
-                    Some(c) => out.push_str(c),
+                    Some(c) => out.push(c),
                     None => out.push(*q),
                 }
             }
@@ -587,7 +595,13 @@ mod tests {
     }
 
     fn curled(with: &str, o: &Opts, before: Option<char>) -> String {
-        expand(&parse_replace(with, o), "", &|_| None, "", Quotes::Smart { before })
+        let before = before.map(String::from).unwrap_or_default();
+        expand(&parse_replace(with, o), "", &|_| None, "", Quotes::Smart { before: &before, rtl: false })
+    }
+
+    fn curled_rtl(with: &str, o: &Opts, before: Option<char>) -> String {
+        let before = before.map(String::from).unwrap_or_default();
+        expand(&parse_replace(with, o), "", &|_| None, "", Quotes::Smart { before: &before, rtl: true })
     }
 
     #[test]
@@ -598,6 +612,15 @@ mod tests {
         assert_eq!(curled("\"", &o, Some(' ')), "\u{201C}");
         assert_eq!(curled("\"", &o, Some('d')), "\u{201D}");
         assert_eq!(curled("'", &o, Some('n')), "\u{2019}");
+        // In a right-to-left paragraph the double pair is mirrored: ” opens and “ closes (CLDR
+        // ar and ur), so the mark on the right of the word opens. A single quote keeps ‘ and ’:
+        // it is also the apostrophe and the geresh.
+        assert_eq!(curled_rtl("\"", &o, None), "\u{201D}");
+        assert_eq!(curled_rtl("\"", &o, Some(' ')), "\u{201D}");
+        assert_eq!(curled_rtl("\"", &o, Some('\u{0628}')), "\u{201C}");
+        assert_eq!(curled_rtl("\"quoted\"", &o, Some(' ')), "\u{201D}quoted\u{201C}");
+        assert_eq!(curled_rtl("'a'", &o, Some(' ')), "\u{2018}a\u{2019}");
+        assert_eq!(curled_rtl("'", &o, Some('\u{0628}')), "\u{2019}");
         // Inside the replacement, the text before it decides.
         assert_eq!(curled("\"quoted\"", &o, Some(' ')), "\u{201C}quoted\u{201D}");
         assert_eq!(curled(" 'a'", &o, Some('x')), " \u{2018}a\u{2019}");
