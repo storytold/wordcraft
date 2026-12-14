@@ -455,7 +455,10 @@ impl FontDb {
         let covered = |db: &FontDb| {
             db.read_faces().iter().any(|f| f.covers(c) && style.is_none_or(|(exclude, prefer_serif)| f.id != exclude && f.is_serif() == prefer_serif))
         };
-        let cataloged: Vec<String> = self.read_catalog().iter().map(|e| e.family.clone()).collect();
+        let (cataloged, scan) = {
+            let catalog = self.read_catalog();
+            (catalog.iter().map(|e| e.family.clone()).collect::<Vec<_>>(), self.catalog_gen.load(Ordering::Acquire))
+        };
         let rtl = crate::is_rtl(c) || arabic_block(c);
         let preferred = RTL_FALLBACKS.iter().filter(|_| rtl);
         for fam in crate::script_fallbacks(c).iter().chain(preferred).chain(SYSTEM_FALLBACKS.iter()) {
@@ -468,7 +471,7 @@ impl FontDb {
             if !self.family_maps(fam, c) {
                 continue;
             }
-            if !self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tried.insert(fam) {
+            if !self.system_state_for_scan(scan).is_some_and(|mut sys| sys.tried.insert(fam)) {
                 continue;
             }
             self.load_cataloged(fam);
@@ -483,14 +486,27 @@ impl FontDb {
         } else if self.load_indexed_matching(&[c], false, style) {
             return true;
         }
-        if style.is_none() || !self.read_faces().iter().any(|f| f.covers(c)) {
-            let mut sys = self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(test)]
+        if let Some(hook) = self.system_miss_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            hook(self);
+        }
+        if (style.is_none() || !self.read_faces().iter().any(|f| f.covers(c)))
+            && let Some(mut sys) = self.system_state_for_scan(scan)
+        {
             if sys.misses.len() >= SYS_MISSES_MAX {
                 sys.misses.clear();
             }
             sys.misses.insert(c);
         }
         false
+    }
+
+    /// Record a miss or attempted family only against the catalog we searched. The scan
+    /// changes its generation and clears both sets while holding this same lock.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn system_state_for_scan(&self, scan: u32) -> Option<std::sync::MutexGuard<'_, super::SysFallback>> {
+        let sys = self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (self.catalog_gen.load(Ordering::Acquire) == scan).then_some(sys)
     }
 
     /// Does a file of the installed `family` map `c`? Answered by the coverage index, which reads
