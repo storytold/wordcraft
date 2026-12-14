@@ -24,6 +24,8 @@ mod launch_profile;
 mod native_menu;
 mod nightly_session;
 mod prefs;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod primary;
 mod process_identity;
 mod profile_root;
 mod region;
@@ -375,6 +377,8 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
         templates_dir: wordcraft_control_key::settings_dir().map(|d| d.join("Templates")),
         make_default_app,
         intake: Some(intake),
+        #[cfg(all(unix, not(target_os = "macos")))]
+        set_primary_text: Some(Box::new(primary::set)),
         ..Default::default()
     }
 }

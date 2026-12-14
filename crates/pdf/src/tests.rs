@@ -131,6 +131,10 @@ enum TextExtractionMode {
     Full,
     /// Raw ToUnicode CMap extraction ignoring `/ActualText` replacements.
     RawToUnicode,
+    /// Glyphs inside an artifact marked-content sequence.
+    Artifacts,
+    /// Glyphs inside a marked-content sequence associated with the structure tree.
+    Tagged,
 }
 
 /// Text of every page through hayro's interpreter (glyph → Unicode via ToUnicode / ActualText).
@@ -151,11 +155,17 @@ fn extract_text_mode(bytes: &[u8], mode: TextExtractionMode) -> Vec<String> {
         interpret_page,
     };
     use hayro_syntax::Pdf;
+    struct MarkedText {
+        actual: Option<String>,
+        artifact: bool,
+        tagged: bool,
+    }
+
     struct Ex {
         text: String,
         actual: Vec<Option<String>>,
         begun: usize,
-        open: Vec<Option<String>>,
+        open: Vec<MarkedText>,
         mode: TextExtractionMode,
     }
     impl Device<'_> for Ex {
@@ -170,26 +180,30 @@ fn extract_text_mode(bytes: &[u8], mode: TextExtractionMode) -> Vec<String> {
         /// Ignores transparency group entry during text extraction.
         fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'_>>, _: BlendMode) {}
         /// Tracks opening of marked-content sequences for `/ActualText` resolution in full extraction mode.
-        fn begin_marked_content(&mut self, _: &[u8], _: Option<i32>) {
-            if self.mode == TextExtractionMode::Full {
-                self.open.push(self.actual.get(self.begun).cloned().flatten());
-                self.begun += 1;
-            }
+        fn begin_marked_content(&mut self, tag: &[u8], mcid: Option<i32>) {
+            self.open.push(MarkedText {
+                actual: self.actual.get(self.begun).cloned().flatten(),
+                artifact: tag == b"Artifact",
+                tagged: mcid.is_some(),
+            });
+            self.begun += 1;
         }
         /// Closes marked-content sequences when exiting `/ActualText` scope.
         fn end_marked_content(&mut self) {
-            if self.mode == TextExtractionMode::Full {
-                self.open.pop();
-            }
+            self.open.pop();
         }
         /// Consumes `/ActualText` if an active span is open, or appends the glyph's Unicode mapping.
         fn draw_glyph(&mut self, g: &Glyph<'_>, _: kurbo::Affine, _: kurbo::Affine, _: &Paint<'_>, mode: &GlyphDrawMode) {
             if matches!(mode, GlyphDrawMode::Stroke(_)) {
                 return;
             }
-            if self.mode == TextExtractionMode::Full
-                && let Some(slot) = self.open.iter_mut().find_map(Option::as_mut)
+            let artifact = self.open.iter().any(|item| item.artifact);
+            if (self.mode == TextExtractionMode::Artifacts && !artifact)
+                || (self.mode == TextExtractionMode::Tagged && (artifact || !self.open.iter().any(|item| item.tagged)))
             {
+                return;
+            }
+            if let Some(slot) = self.open.iter_mut().find_map(|item| item.actual.as_mut()) {
                 if !slot.is_empty() {
                     self.text.push_str(&std::mem::take(slot));
                 }
@@ -199,7 +213,7 @@ fn extract_text_mode(bytes: &[u8], mode: TextExtractionMode) -> Vec<String> {
                 Some(hayro_cmap::BfString::Char(c)) => self.text.push(c),
                 Some(hayro_cmap::BfString::String(s)) => self.text.push_str(&s),
                 None => {
-                    if self.mode == TextExtractionMode::Full {
+                    if self.mode != TextExtractionMode::RawToUnicode {
                         self.text.push('\u{FFFD}');
                     }
                 }
@@ -219,7 +233,7 @@ fn extract_text_mode(bytes: &[u8], mode: TextExtractionMode) -> Vec<String> {
         .map(|page| {
             let mut ctx =
                 Context::new(kurbo::Affine::IDENTITY, kurbo::Rect::new(0.0, 0.0, 1.0, 1.0), &cache, pdf.xref(), InterpreterSettings::default());
-            let actual = if mode == TextExtractionMode::Full { actual_texts(page) } else { Vec::new() };
+            let actual = if mode == TextExtractionMode::RawToUnicode { Vec::new() } else { actual_texts(page) };
             let mut ex = Ex { text: String::new(), actual, begun: 0, open: Vec::new(), mode };
             interpret_page(page, &mut ctx, &mut ex);
             ex.text
@@ -1408,6 +1422,54 @@ fn decorative_pictures_are_artifacts_not_figures() {
         assert!(!raw.contains("/Alt("), "{name}: a decorative picture has no Figure and no alt text");
         assert!(raw.contains("1 0 0 rg"), "{name}: the decorative picture is still drawn");
     }
+}
+
+#[test]
+fn margin_line_numbers_are_drawn_without_entering_the_tag_tree() {
+    use hayro_syntax::object::{Array, Dict, Name};
+    use wordcraft_doc::section::LineNumbering;
+
+    fn paragraph_count(dict: &Dict<'_>) -> usize {
+        let is_paragraph = usize::from(dict.get::<Name<'_>>(b"S").is_some_and(|name| name.as_str() == "P"));
+        let children = if let Some(kids) = dict.get::<Array<'_>>(b"K") {
+            kids.iter::<Dict<'_>>().map(|kid| paragraph_count(&kid)).sum()
+        } else {
+            dict.get::<Dict<'_>>(b"K").map_or(0, |kid| paragraph_count(&kid))
+        };
+        is_paragraph + children
+    }
+
+    let mut doc = Document::from_text("Opening paragraph\nFollowing paragraph");
+    doc.last_section.line_numbers = Some(LineNumbering { start: 71, ..Default::default() });
+    let bytes = export(&doc, &PdfOptions { tagged: true, compress: false, ..Default::default() }).unwrap();
+    let artifacts = extract_text_mode(&bytes, TextExtractionMode::Artifacts).concat();
+    assert!(artifacts.contains("71") && artifacts.contains("72"), "both numbers draw as artifacts: {artifacts}");
+    let tagged = extract_text_mode(&bytes, TextExtractionMode::Tagged).concat();
+    assert!(tagged.contains("Opening paragraph") && tagged.contains("Following paragraph"), "{tagged}");
+    assert!(!tagged.contains("71") && !tagged.contains("72"), "line numbers stay out of tagged text: {tagged}");
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap();
+    let tree = catalog.get::<Dict<'_>>(b"StructTreeRoot").unwrap();
+    assert_eq!(paragraph_count(&tree), doc.body.len(), "only the document's paragraphs enter the structure tree");
+}
+
+#[test]
+fn continued_footnote_notice_stays_in_tagged_text() {
+    let mut doc = Document::from_text(&"Body text line.\n".repeat(16));
+    let note = Paragraph::with_text(&"A long footnote that runs on and on. ".repeat(100), CharProps::default());
+    let id = doc.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(note)]);
+    doc.insert_object(
+        &wordcraft_doc::Pos::body(4, 4),
+        InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id, custom: String::new() },
+        &CharProps::default(),
+    )
+    .unwrap();
+    let notice = Paragraph::with_text("Continued on the next page", CharProps::default());
+    doc.footnote_separators.continuation_notice = Some(vec![para_block(notice)]);
+
+    let bytes = export(&doc, &PdfOptions { tagged: true, ..Default::default() }).unwrap();
+    let tagged = extract_text_mode(&bytes, TextExtractionMode::Tagged);
+    assert!(tagged.iter().any(|page| page.contains("Continued on the next page")), "{tagged:?}");
 }
 
 /// #5534 review: a floating picture or text box in front of the text is drawn after the shaded
