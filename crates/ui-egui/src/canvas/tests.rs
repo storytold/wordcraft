@@ -353,7 +353,13 @@ fn read_mode_layout_switch_keeps_the_reading_place() {
         a,
     );
     steps(&mut h, 6);
-    h.state_mut().canvas.reading.column = 12;
+    // Turn to column 12 as the page-turn row does: the column, and the text it starts with, which a reflow keeps.
+    {
+        let app = h.state_mut();
+        let laid = app.session.layout();
+        app.canvas.reading.column = 12;
+        app.canvas.read_first_visible = reading_page_start(&laid, 12);
+    }
     steps(&mut h, 3);
     for layout in ["pages", "columns"] {
         let anchor = h.state_mut().canvas.read_first_visible.clone().expect("the first text on screen");
