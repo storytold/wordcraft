@@ -185,6 +185,10 @@ fn the_blink_fades_and_a_move_turns_the_caret_on() {
     // With no fade it is the plain on-and-off blink.
     assert_eq!((blink(0.52, 0.0), blink(0.54, 0.0), blink(1.05, 0.0), blink(1.07, 0.0)), (1.0, 0.0, 0.0, 1.0));
     assert_eq!((blink(f64::NAN, 0.1), blink(-5.0, 0.1), blink(f64::INFINITY, 0.1)), (1.0, 1.0, 1.0));
+    // Left at rest, it switches at once, so no change is part-way through a fade (#5636).
+    let rested = 20.0 * BLINK_SECS; // past BLINK_FADES_FOR_SECS, as the caret turns on
+    assert_eq!((blink(rested + 0.005, 0.1), blink(rested + BLINK_SECS + 0.005, 0.1)), (1.0, 0.0));
+    assert!(!blink_fading(rested + 0.005, 0.1) && !blink_fading(rested + BLINK_SECS + 0.005, 0.1));
 
     // At rest the caret fades out and back in.
     let mut r = Rig::new(bar(100.0, 100.0));
