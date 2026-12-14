@@ -36,8 +36,8 @@ use ime_state::ImeCaretState;
 pub use locale::set_system_locale;
 pub use locale::system_locale;
 pub use prefs::Prefs;
-pub use snapshot_types::EditSnapshot;
-use snapshot_types::{LayoutSlots, RunSnapshot};
+use snapshot_types::{DirtyState, LayoutSlots, RunSnapshot};
+pub use snapshot_types::{EditSnapshot, PendingSave};
 pub use view::{StylesPaneDock, ViewState};
 
 /// An editing session: the app-wide state (clipboard, preferences, macros, the command registry…)
@@ -66,6 +66,24 @@ pub struct Session {
     /// name, not document metadata, so it is not part of the document or its undo history.
     pub file_name: Option<String>,
     pub dirty: bool,
+    /// Monotonic identity of the active document's current state, stored in each [`Undo`] step
+    /// so Undo and Redo can tell when the document returns to [`Self::saved_state`].
+    state_id: u64,
+    /// Next unused [`Self::state_id`] for this document.
+    next_state_id: u64,
+    /// The [`Self::state_id`] that matches the saved file on disk (or initial clean state), or
+    /// `None` when no history entry can match disk (unsaved copy or untracked dirty mutation).
+    saved_state: Option<u64>,
+    /// Last value of [`Self::dirty`] set or observed by [`Session`], used to reconcile direct
+    /// writes to the public `dirty` field from external hosts (such as tests).
+    dirty_synced: bool,
+    /// Monotonic sequence counter for saves started on this document (`begin_save` and `mark_saved`).
+    save_seq: u64,
+    /// Highest [`Self::save_seq`] whose save has been confirmed on disk.
+    confirmed_save_seq: u64,
+    /// Monotonic epoch bumped by non-history invalidations (`invalidate_saved_state`, external
+    /// untracked `dirty = true`), or `None` if exhausted (fails closed).
+    untracked_epoch: Option<u64>,
     /// Where the custom dictionary is kept on disk, if the host wired one up. Only the desktop
     /// app does: headless sessions (MCP, `wordcraft-cli run`), tests and the web build leave
     /// `None`, so an agent's words stay in memory and never change the person's dictionary.

@@ -45,6 +45,8 @@ pub struct MdSource {
     entry_text: Arc<str>,
     /// The document on entry, which that text stands for: back to it, nothing is lost.
     entry_doc: Arc<Document>,
+    /// The state identity of `entry_doc`, so undoing the visit can recognise a saved entry state.
+    entry_state_id: u64,
     /// The line each top-level block of `entry_doc` starts on.
     entry_lines: Vec<usize>,
     /// The text the document now holds.
@@ -242,6 +244,7 @@ fn enter(s: &mut Session) -> Result<(), CmdError> {
         loses_content,
         applied_at_ms: 0.0,
         entry_doc: Arc::new(s.doc.clone()),
+        entry_state_id: s.state_id(),
         entry_lines,
         entry_text: text_arc.clone(),
         applied: text_arc,
@@ -259,10 +262,13 @@ fn leave(s: &mut Session) {
     // If the toggle was joined to an earlier edit (`join_next_undo`), it created no checkpoint.
     let had_step = s.md_source.as_ref().is_some_and(|src| src.has_step);
     let step = s.md_source.as_ref().and_then(|src| src.step);
+    let entry_state_id = s.md_source.as_ref().map(|src| src.entry_state_id);
     let mark = s.undo_mark();
     let toggle_created_step = step.is_some_and(|step| mark > step);
     if toggle_created_step {
         s.drop_last_undo_step();
+    } else if !had_step && let Some(id) = entry_state_id {
+        s.retag_current_undo_step(id);
     }
     let mark_after = s.undo_mark();
     if let Some(src) = s.md_source.as_mut() {
@@ -283,12 +289,12 @@ fn leave(s: &mut Session) {
 /// The text into the document, if it has edits the document lacks. Its first change in a visit
 /// takes the visit's undo step. Save, AutoSave and crash recovery see the text this way.
 pub fn apply(s: &mut Session) {
-    let (text, entry_text, entry_doc, has_step, entry_lines) = {
+    let (text, entry_text, entry_doc, entry_state_id, has_step, entry_lines) = {
         let Some(src) = s.md_source.as_ref().filter(|src| src.is_pending()) else { return };
         if src.text.len() > MAX_SOURCE_BYTES {
             return;
         }
-        (src.text.clone(), src.entry_text.clone(), src.entry_doc.clone(), src.has_step, src.entry_lines.clone())
+        (src.text.clone(), src.entry_text.clone(), src.entry_doc.clone(), src.entry_state_id, src.has_step, src.entry_lines.clone())
     };
     let (doc, lines) = if text == *entry_text {
         ((*entry_doc).clone(), entry_lines)
@@ -305,6 +311,7 @@ pub fn apply(s: &mut Session) {
     };
     let step = if !has_step {
         s.checkpoint(LABEL);
+        s.retag_current_undo_step(entry_state_id);
         Some(s.undo_mark())
     } else {
         s.md_source.as_ref().and_then(|src| src.step)

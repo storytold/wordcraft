@@ -229,6 +229,9 @@ pub(super) struct Undo {
     /// The column block or whole cells the selection was (undoing brings the selection back as
     /// it was).
     pub(super) column: Option<ColumnBlock>,
+    /// Monotonic identity of the snapshotted document state, matched against
+    /// `Session::saved_state` when Undo/Redo lands back on it.
+    pub(super) state_id: u64,
 }
 
 /// The number of edit locations Go Back cycles through (Word: four).

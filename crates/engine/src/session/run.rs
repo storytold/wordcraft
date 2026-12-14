@@ -1,6 +1,6 @@
 use super::doc_state::{ColumnBlock, Selection};
 use super::ime_state::ImeCaretState;
-use super::snapshot_types::RunSnapshot;
+use super::snapshot_types::{DirtyState, RunSnapshot};
 use super::{CharProps, CmdError, Document, Fragment, ImeEditOutcome, Pos, Session, StoryRef, Value, document_id_mark};
 use crate::CommandSpec;
 
@@ -11,7 +11,7 @@ struct SuccessContext<'a> {
     pending_before: &'a Option<Option<CharProps>>,
     document_id_before: u64,
     replaces_document: bool,
-    dirty_before: Option<bool>,
+    dirty_before: Option<DirtyState>,
     rev_restore: Option<u64>,
     pushed: bool,
     mutates: bool,
@@ -114,6 +114,9 @@ impl Session {
     /// Dispatches `id` through the command registry with transactional rollback on failure,
     /// tracking history, undo checkpoints, and IME outcomes.
     fn run_command(&mut self, id: &str, params: &Value) -> Result<Value, CmdError> {
+        if self.run_depth == 0 {
+            self.sync_external_dirty();
+        }
         // The document the command starts in, and the first id a document it opens can have.
         let home = self.document_id;
         let mark = document_id_mark();
@@ -156,6 +159,7 @@ impl Session {
         let math_before = spec.mutates.then(|| self.math.clone());
         // A header or footer edit can take its saved body selection before the protection check.
         let hf_return_before = spec.mutates.then(|| self.hf_return.clone()).flatten();
+        let dirty_before = spec.mutates.then(|| self.dirty_state());
         let mut before_doc: Option<RunSnapshot> = if spec.mutates {
             Some((
                 self.doc.clone(),
@@ -165,6 +169,7 @@ impl Session {
                 self.typing_open,
                 self.undo_evicted,
                 self.column.clone(),
+                self.dirty_state(),
             ))
         } else {
             None
@@ -179,7 +184,6 @@ impl Session {
         // Whether the document has unsaved changes, and the revision its layout is keyed on: a
         // command that changes nothing leaves both as they were, and a failed one leaves no
         // trace.
-        let dirty_before = spec.mutates.then_some(self.dirty);
         let rev_restore = spec.mutates.then_some(self.rev);
         // These mutating commands can replace the open document and discard its saved versions.
         // Keep the versions until the command and the protected-region post-check have both
@@ -195,7 +199,7 @@ impl Session {
                 self.file_name.clone(),
                 self.document_id,
                 self.password.clone(),
-                self.dirty,
+                self.dirty_state(),
                 self.bib_style.clone(),
                 self.merge.preview,
             )
@@ -319,11 +323,11 @@ impl Session {
                     self.file_name = file_name;
                     self.document_id = document_id;
                     self.password = password;
-                    self.dirty = dirty;
+                    self.restore_dirty_state(dirty);
                     self.bib_style = bib_style;
                     self.merge.preview = merge_preview;
                 }
-                if let Some((d, s, h, r, t, ev, c)) = before_doc {
+                if let Some((d, s, h, r, t, ev, c, _)) = before_doc {
                     self.doc = d;
                     self.sel = s;
                     self.hf_return = hf_return_before;
@@ -342,7 +346,7 @@ impl Session {
                 // the paste after it is a move, as it was before the command.
                 self.pending_move = move_before;
                 if let Some(dirty) = dirty_before {
-                    self.dirty = dirty;
+                    self.restore_dirty_state(dirty);
                 }
                 if let Some(rev) = rev_restore {
                     self.restore_rev(rev);
@@ -442,7 +446,7 @@ impl Session {
             // it, and `document_id` catches any other that does (through
             // `set_document`, which starts a new history the old one must not overwrite).
             let unchanged = |s: &Session| match (before_doc, pending_before) {
-                (Some((doc, sel, _, _, _, _, column)), Some(pending)) => {
+                (Some((doc, sel, _, _, _, _, column, _)), Some(pending)) => {
                     !replaces_document && s.document_id == document_id_before && s.unchanged(doc, sel, column, pending)
                 }
                 _ => false,
@@ -450,12 +454,12 @@ impl Session {
             let changed = !unchanged(self);
             if changed {
                 // The layout the connectors are rerouted against is the new one.
-                self.touch();
+                self.touch_mutating();
             }
             // Glued connectors follow the shapes they join.
             let rerouted = crate::cmd::connectors::reroutes_after(id) && crate::cmd::connectors::reroute(self);
             if rerouted {
-                self.touch();
+                self.touch_mutating();
             }
             // A command that changed nothing is not an edit (#23): it adds no undo
             // step, marks no unsaved changes, forces no relayout and leaves the redo
@@ -467,14 +471,14 @@ impl Session {
                 // they were, so the redo stack survives and no step is evicted. The
                 // group it belonged to is left without a step of its own, so the next
                 // command in it starts one.
-                if let Some((_, _, history, redo, typing_open, evicted, _)) = before_doc {
+                if let Some((_, _, history, redo, typing_open, evicted, _, _)) = before_doc {
                     self.history = history.clone();
                     self.redo = redo.clone();
                     self.typing_open = *typing_open;
                     self.undo_evicted = *evicted;
                 }
                 if let Some(dirty) = dirty_before {
-                    self.dirty = dirty;
+                    self.restore_dirty_state(dirty);
                 }
                 if let Some(rev) = rev_restore {
                     let touched = self.rev;
@@ -599,7 +603,7 @@ impl Session {
                     for d in opened {
                         let _ = self.close_document(d);
                     }
-                    if let Some((d, s, h, r, t, ev, c)) = before_doc {
+                    if let Some((d, s, h, r, t, ev, c, dirty)) = before_doc {
                         self.doc = d;
                         self.sel = s;
                         self.history = h;
@@ -607,6 +611,7 @@ impl Session {
                         self.typing_open = t;
                         self.undo_evicted = ev;
                         self.column = c;
+                        self.restore_dirty_state(dirty);
                     }
                     // The command failed, so the tracked move it would have dropped is still
                     // there: the paste after it is a move, as it was before the command.

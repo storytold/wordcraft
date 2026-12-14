@@ -31,6 +31,8 @@ pub struct EditSnapshot {
     pub(super) ime_text_join: Option<Selection>,
     pub(super) join_anchor: bool,
     pub(super) dirty: bool,
+    pub(super) state_id: u64,
+    pub(super) saved_state: Option<u64>,
     /// The body's replacement epoch then: a previewed replacement that is rolled back is not a
     /// replacement after all.
     pub(super) ime_body_epoch: u64,
@@ -55,10 +57,33 @@ impl EditSnapshot {
     }
 }
 
+/// Opaque token returned by [`crate::Session::begin_save`] while an asynchronous save (such as a
+/// browser save picker) is in flight. Pass it to [`crate::Session::confirm_save`] once the save
+/// reaches its destination, or to [`crate::Session::cancel_save`] when it fails or is cancelled
+/// with no intervening edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingSave {
+    pub(super) state_id: u64,
+    pub(super) prev_saved: Option<u64>,
+    pub(super) prev_dirty: bool,
+    pub(super) seq: Option<u64>,
+    pub(super) prev_confirmed_seq: u64,
+    pub(super) epoch: Option<u64>,
+}
+
+/// Saved-state tracking fields snapshotted across a command run so no-op and failure rollbacks
+/// keep the exact state identity and saved point.
+#[derive(Clone, Copy)]
+pub(super) struct DirtyState {
+    pub(super) state_id: u64,
+    pub(super) saved_state: Option<u64>,
+    pub(super) dirty: bool,
+}
+
 /// What `run` keeps to take a failed mutating command back: the document, the selection, the
-/// undo and redo stacks, the open typing group, the undo steps dropped so far and the column
-/// block.
-pub(super) type RunSnapshot = (Document, Selection, Vec<Arc<Undo>>, Vec<Arc<Undo>>, bool, u64, Option<ColumnBlock>);
+/// undo and redo stacks, the open typing group, the undo steps dropped so far, the column
+/// block and the saved-state dirty tracking.
+pub(super) type RunSnapshot = (Document, Selection, Vec<Arc<Undo>>, Vec<Arc<Undo>>, bool, u64, Option<ColumnBlock>, DirtyState);
 
 /// A layout made and what it was made for: ((revision, proofing dictionaries' generation), width, read height, view, read line
 /// spacing, layout, proofing, outline, (deletions left out, deletions marked Hidden, body

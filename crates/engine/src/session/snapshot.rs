@@ -46,8 +46,15 @@ impl Session {
         }
         self.reset_history();
         self.clear_versions();
-        self.touch();
+        self.rev = self.rev.wrapping_add(1);
+        self.state_id = 1;
+        self.next_state_id = 2;
+        self.saved_state = Some(1);
         self.dirty = false;
+        self.dirty_synced = false;
+        self.save_seq = 0;
+        self.confirmed_save_seq = 0;
+        self.untracked_epoch = Some(0);
         self.made_rev = self.rev;
         self.relayout();
     }
@@ -91,6 +98,15 @@ impl Session {
             run_depth: _,
             default_user_dict_path: _,
             dirty,
+            state_id,
+            // Monotonic allocator: never rolled back, so discarded preview ids are never reused.
+            next_state_id: _,
+            saved_state,
+            dirty_synced,
+            // Monotonic save and untracked-invalidation counters: never rolled back by preview snapshots.
+            save_seq: _,
+            confirmed_save_seq: _,
+            untracked_epoch: _,
             clipboard: _,
             clipboard_styles: _,
             // Like the clipboard: what the next paste can make a move of.
@@ -131,7 +147,7 @@ impl Session {
             // The word being typed, like `column`: valid only while `sel` is where typing left it.
             typing: _,
             originals: _,
-            md_source: _,
+            md_source,
             md_file: _,
             picture_looks: _,
             last_command: _,
@@ -195,6 +211,17 @@ impl Session {
             go_back_step: _,
         } = self;
         let head = if history.len() + SNAPSHOT_HEAD > MAX_UNDO { history.iter().take(SNAPSHOT_HEAD).cloned().collect() } else { Vec::new() };
+        let external_clean = *dirty != *dirty_synced && !*dirty;
+        let effective_saved_state = if *dirty != *dirty_synced {
+            if *dirty {
+                if md_source.as_ref().is_some_and(crate::cmd::md_source::MdSource::is_pending) { *saved_state } else { None }
+            } else {
+                Some(*state_id)
+            }
+        } else {
+            *saved_state
+        };
+        let effective_typing_open = if external_clean { false } else { *typing_open };
         EditSnapshot {
             doc: doc.clone(),
             sel: sel.clone(),
@@ -204,12 +231,14 @@ impl Session {
             evicted: *undo_evicted,
             head,
             redo: redo.clone(),
-            typing_open: *typing_open,
+            typing_open: effective_typing_open,
             join_next: *join_next,
             equation_join_next: *equation_join_next,
             ime_text_join: ime_text_join.clone(),
             join_anchor: *join_anchor,
             dirty: *dirty,
+            state_id: *state_id,
+            saved_state: effective_saved_state,
             ime_body_epoch: *ime_body_epoch,
         }
     }
@@ -233,6 +262,8 @@ impl Session {
             ime_text_join,
             join_anchor,
             dirty,
+            state_id,
+            saved_state,
             ime_body_epoch,
         } = snap;
         let gone = usize::try_from(self.undo_evicted.saturating_sub(evicted)).unwrap_or(usize::MAX);
@@ -256,8 +287,11 @@ impl Session {
         self.ime_text_join = ime_text_join;
         self.ime_body_epoch = ime_body_epoch;
         self.join_anchor = join_anchor;
-        self.touch();
+        self.rev = self.rev.wrapping_add(1);
+        self.state_id = state_id;
+        self.saved_state = saved_state;
         self.dirty = dirty;
+        self.dirty_synced = dirty;
     }
 
     /// Make the selection valid for the current document.
