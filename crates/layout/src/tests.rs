@@ -22944,6 +22944,35 @@ fn keep_lines_moves_with_a_footnote_that_continues() {
     }
 }
 
+/// A kept paragraph moving past a footnote earlier on its page needs no room for its space after
+/// on the next page, where no notes go with it: it moves whole there instead of splitting.
+#[test]
+fn keep_lines_moves_past_an_earlier_footnote_without_its_space_after() {
+    crate::test_fonts();
+    let pages = |fillers: usize, with_note: bool| {
+        let plain = ParaProps { space_before: Some(0.0), space_after: Some(0.0), widow_control: Some(false), ..Default::default() };
+        let para = |text: &str, p: &ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = p.clone();
+            wordcraft_doc::para_block(x)
+        };
+        let mut d = Document::new();
+        d.body = (0..fillers).map(|i| para(&format!("F{i}"), &plain)).collect();
+        let text = "Kept lines that wrap over several lines of the page. ".repeat(8);
+        d.body.push(para(&text, &ParaProps { keep_lines: Some(true), space_after: Some(600.0), ..plain.clone() }));
+        if with_note {
+            footnote(&mut d, &Pos::body(0, 2), "An earlier note.");
+        }
+        let l = lay(&d);
+        (l.caret(&Pos::body(fillers, 0)).unwrap().page, l.caret(&Pos::body(fillers, text.len())).unwrap().page)
+    };
+    let fit = (20..100).find(|n| pages(*n, false).0 == 1).expect("a filler count that moves the paragraph") - 1;
+    for n in fit + 1..=fit + 4 {
+        assert_eq!(pages(n, false), (1, 1), "without the note it moves whole: {n}");
+        assert_eq!(pages(n, true), (1, 1), "with the earlier note it moves whole too: {n}");
+    }
+}
+
 /// The right-tab rule above is for right tabs only: a decimal tab whose number doesn't fit by the
 /// margin still wraps, as on main (the review's case: with the rule applied to decimal tabs too
 /// the number stayed on the line and ran 38 pt past the margin).

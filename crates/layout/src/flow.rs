@@ -586,29 +586,43 @@ impl<'a> Flow<'a> {
             }
         }
         (ctx.counters, ctx.eq_count) = (counters, eq_count);
-        let sep_h = if pb.notes.is_empty() && !new_notes.is_empty() { pb.seps.sep_h(false) } else { 0.0 };
         let notes_h = new_notes.iter().map(|n| n.h).sum::<f32>();
         // A last note too long for an empty column may continue on the next (`notes_split`):
         // then only its first piece and the continuation notice have to fit.
         let split_h = new_notes.last().map_or(0.0, |last| notes_h - last.h + last.first_piece() + pb.seps.notice_h());
-        let has_notes = !pb.notes.is_empty() || !new_notes.is_empty();
-        let after_kept = if has_notes && !break_mark { space_after_kept(ctx, self.block, rp, self.label.is_some()) } else { 0.0 };
+        let after_kept = if break_mark { 0.0 } else { space_after_kept(ctx, self.block, rp, self.label.is_some()) };
         // A paragraph closing a section that the next one starts on a new page keeps with
         // nothing: what follows is not on this page (Word ignores Keep with next there; measured for a next-page break, odd and even by analogy).
         let closes_page = pb.next_starts_page && self.p.section.is_some();
         // A table starts below the paragraph's space after.
         let gap = if matches!(ctx.doc.body.get(self.block + 1).map(|b| &**b), Some(Block::Table(_))) { rp.space_after } else { 0.0 };
-        let rest = if rp.keep_next && !closes_page {
-            gap + next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone())
-        } else {
-            after_kept
+        let keeps_next = rp.keep_next && !closes_page;
+        let next_h =
+            if keeps_next { gap + next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone()) } else { 0.0 };
+        let room = pb.next_room(self.body_top);
+        // What it needs in a column whose page already has notes (`noted`) or not.
+        let need = |noted: bool| {
+            let sep_h = if !noted && !new_notes.is_empty() { pb.seps.sep_h(false) } else { 0.0 };
+            let rest = if keeps_next {
+                next_h
+            } else if noted || !new_notes.is_empty() {
+                after_kept
+            } else {
+                0.0
+            };
+            let whole = height + sep_h + notes_h + rest;
+            if whole <= room { whole } else { height + sep_h + split_h + rest }
         };
-        let need = height + sep_h + notes_h + rest;
-        let need = if need <= pb.next_room(self.body_top) { need } else { height + sep_h + split_h + rest };
+        // There, only its own notes go with it, below this page's in the next column or below
+        // those carried onto the next page.
+        let noted_there = if pb.col + 1 < pb.cols.len() { !pb.notes.is_empty() } else { !pb.carry.is_empty() };
         // (Against the whole column: balanced columns grow to hold it.)
         // With the 0.01 pt of slack the other fit checks take. Balancing from Word 2013's layout
         // keeps the lines and the next paragraph together at the top of a column too (#6821).
-        if pb.y + need > pb.bottom + 0.01 && (!self.fresh(pb) || Self::strict_widow_control(ctx, pb)) && need <= pb.next_room(self.body_top) {
+        if pb.y + need(!pb.notes.is_empty()) > pb.bottom + 0.01
+            && (!self.fresh(pb) || Self::strict_widow_control(ctx, pb))
+            && need(noted_there) <= room
+        {
             pb.advance(self.block, self.body_top);
             unjoin(ctx, self.p);
             pb.y += rp.space_before.min(0.0);
