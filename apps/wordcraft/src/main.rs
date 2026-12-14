@@ -109,6 +109,8 @@ impl App {
     fn ui_pass(&mut self, ui: &mut egui::Ui, frame: Option<&eframe::Frame>) {
         if let Some(frame) = frame {
             embed::before_ui(ui.ctx(), frame);
+            #[cfg(target_os = "linux")]
+            self.app.set_chooser_parents(chooser_parents(frame, &self.dialog_windows));
         }
         self.app.ui(ui);
         self.pump_file_panels(frame);
@@ -210,6 +212,28 @@ fn has_x11_file_panel_handle(window: &(impl winit::raw_window_handle::HasWindowH
 
     window.display_handle().is_ok()
         && window.window_handle().is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)))
+}
+
+/// Each window's X11 id as the desktop portal names a parent window (`x11:<hex id>`), so an app
+/// chooser WordCraft asks for opens over the window that asked rather than behind it (#8823).
+/// Wayland windows are left out: the portal needs an exported handle there.
+#[cfg(target_os = "linux")]
+fn chooser_parents(root: &eframe::Frame, windows: &DialogWindows) -> Vec<(egui::ViewportId, String)> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let parent = |window: &dyn HasWindowHandle| match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(handle) => Some(format!("x11:{:x}", handle.window)),
+        RawWindowHandle::Xcb(handle) => Some(format!("x11:{:x}", handle.window.get())),
+        _ => None,
+    };
+    let mut parents: Vec<_> = parent(root).map(|p| (egui::ViewportId::ROOT, p)).into_iter().collect();
+    if let Ok(attached) = windows.0.lock() {
+        for (key, window) in attached.iter() {
+            if let Some(p) = window.upgrade().and_then(|w| parent(&*w)) {
+                parents.push((key.viewport_id(), p));
+            }
+        }
+    }
+    parents
 }
 
 #[cfg(target_os = "linux")]

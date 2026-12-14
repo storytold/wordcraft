@@ -76,6 +76,7 @@ impl WordApp {
             outline_prev_tab,
             read_aloud_at,
             file_dialog,
+            open_with,
             info_editing,
             shown_document,
             backstage_state,
@@ -158,6 +159,7 @@ impl WordApp {
             windows: windows::Windows::new(shown_document),
             closing: None,
             print_document: None,
+            chooser_parents: Vec::new(),
             canvas,
             restrict,
             spelling_review,
@@ -180,6 +182,7 @@ impl WordApp {
             outline_prev_tab,
             read_aloud_at,
             file_dialog,
+            open_with,
             info_editing,
             shown_document,
             backstage_state,
@@ -445,6 +448,7 @@ impl WordApp {
         read_aloud::poll(self, ctx);
         self.clear_stale_change_picture();
         let _ = self.poll_file_dialog();
+        self.poll_open_with();
         self.autosave_tick(monotonic_ms());
         if self.autosaves() && self.session.dirty {
             ctx.request_repaint_after(std::time::Duration::from_millis(1000));
