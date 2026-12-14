@@ -15711,8 +15711,15 @@ fn a_missing_east_asian_font_is_drawn_in_a_face_of_its_kind() {
     let text = "今期の売上";
     // As the run's East Asian font, and as its only font, as Japanese documents often set it.
     let body = wordcraft_doc::styles::BODY_FONT;
-    for (latin, font, want) in [(body, serif, serif_face), (body, sans, sans_face), (serif, serif, serif_face), (sans, sans, sans_face)] {
+    let cases = [(body, serif, serif_face), (body, sans, sans_face), (serif, serif, serif_face), (sans, sans, sans_face)];
+    // Each also with the fonts in the font table, as Word writes them.
+    for (latin, font, want, table) in cases.into_iter().flat_map(|(l, f, w)| [(l, f, w, false), (l, f, w, true)]) {
         let mut d = Document::from_text(text);
+        if table {
+            // As Word's font table classes them: a Mincho roman, a Gothic modern.
+            d.settings.roman_fonts = vec![serif.into()];
+            d.settings.modern_fonts = vec![sans.into()];
+        }
         d.format_range(&Pos::body(0, 0), &Pos::body(0, text.len()), &|c| {
             c.font = Some(latin.into());
             c.font_ea = Some(font.into());
