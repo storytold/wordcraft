@@ -50,8 +50,11 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     }
     let only_shown = app.session.prefs.markup.comment_display == CommentDisplay::Selected;
     let shown = shown_comment(app);
-    // Each author takes the next of the theme's categorical data colours.
-    let palette: Vec<Color32> = Env::of(ui).tokens.color.data.series.iter().map(|c| Color32::from_rgb(c.0[0], c.0[1], c.0[2])).collect();
+    // First author takes the app's accent blue, followed by the theme's categorical data colours.
+    let color_tokens = &Env::of(ui).tokens.color;
+    let rgb = |c: craft::theme::Rgba| Color32::from_rgb(c.0[0], c.0[1], c.0[2]);
+    let mut palette: Vec<Color32> = vec![rgb(color_tokens.accent.solid)];
+    palette.extend(color_tokens.data.series.iter().copied().map(rgb));
     let BalloonItems { cards } = collect_items(app, layout, only_shown, shown, &palette);
     let items: Vec<BalloonItem<'_>> = cards
         .iter()
@@ -249,7 +252,7 @@ impl Component for MarkupColumn<'_> {
     type Output = Response;
 
     fn style(cx: &StyleCx<'_>, _: MarkupColumnStyleKey) -> MarkupColumnStyle {
-        MarkupColumnStyle { metrics: Metrics::new(), area: cx.color(cx.tokens.color.surface.panel), edge: cx.color(cx.tokens.color.line.divider) }
+        MarkupColumnStyle { metrics: Metrics::new(), area: cx.color(cx.tokens.color.surface.chrome), edge: cx.color(cx.tokens.color.line.divider) }
     }
 
     fn measure(&mut self, _: &MeasureCx<'_, Self>) -> egui::Vec2 {
