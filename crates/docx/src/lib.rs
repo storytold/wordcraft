@@ -4,38 +4,16 @@
 //! between the shared `craft-wordmodel` and WordCraft's application document model.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-mod bibliography;
-mod chart_spec;
-mod crypt;
-mod custom;
-mod flat;
-mod fonts;
-mod package;
-mod read;
-mod smart_art;
-#[cfg(test)]
-mod test_log;
-mod units;
-pub mod vba;
-mod wordml2003;
-mod wordml2003_write;
-mod write;
-mod xml;
 mod fit;
 mod model_bridge;
+pub mod vba;
 
 pub use craft_docx::{
     DEFAULT_SPIN_COUNT, DocxError, EmbeddedFont, Flavor, MAX_PASSWORD_CHARS, MAX_SOURCES, MAX_XML_FILE, PASSWORD_REQUIRED, PasswordCheck,
     WRONG_PASSWORD, XmlKind, check_password, check_protection_password, encrypt, encrypt_standard_for_tests, encrypt_with_spin_count, package_title,
     protection_hash, sniff_xml,
 };
-pub use flat::{XmlKind, sniff_xml, write as write_flat};
-pub use fonts::{EmbeddedFont, embedded_fonts};
-pub use package::VBA_PROJECT_PART;
-pub use read::{AltChunk, ChunkImporter, ReadOptions, read};
-pub use smart_art::smart_art_items;
-pub use wordml2003_write::write as write_wordml2003;
-pub use write::{write, write_as};
+pub use vba::VBA_PROJECT_PART;
 
 pub fn decrypt(bytes: &[u8], password: Option<&str>) -> Result<Vec<u8>, DocxError> {
     wordcraft_doc::cfb_guard::check(bytes).map_err(DocxError::Xml)?;

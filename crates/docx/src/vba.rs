@@ -27,6 +27,10 @@ fn bad(msg: impl Into<String>) -> DocxError {
     DocxError::NotWord(msg.into())
 }
 
+/// `Document::passthrough` key for the macro project `word/vbaProject.bin`: the same key
+/// `craft-docx` reads and writes it under. The project stays opaque there; this module only
+/// reads it for the audit.
+pub const VBA_PROJECT_PART: &str = "word/vbaProject.bin";
 /// How large a `/VBA/dir` stream may be ([`MAX_DIR`] bytes; real ones are a few KiB).
 pub const MAX_DIR: u64 = 1 << 20;
 /// How many modules a project may list before the report says `truncated`.
