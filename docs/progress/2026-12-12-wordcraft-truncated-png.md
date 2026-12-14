@@ -1,0 +1,1 @@
+- 2026-12-12 · A PNG picture cut off inside its image data draws the rows that decode, the rest black (transparent with alpha), as Word does, on screen and in PDF (craft-image-codecs decodes the rows it has); it was a grey box. Readiness estimates unchanged.

@@ -2457,7 +2457,8 @@ fn undecodable_pictures_keep_their_grey_box_pixels() {
         image::ImageFormat::Png,
     )
     .unwrap();
-    let cut = whole.len() - 24;
+    // Cut off before its image data, so no row decodes (one cut later draws the rows it has).
+    let cut = whole.windows(4).position(|w| w == b"IDAT").unwrap() + 4;
     whole.truncate(cut);
     let mut d = Document::new();
     let mut p = wordcraft_doc::Paragraph::new();
