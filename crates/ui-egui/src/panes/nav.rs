@@ -144,6 +144,23 @@ fn secondary_release_at(ctx: &egui::Context) -> Option<Pos2> {
     })
 }
 
+/// The origin of a secondary press in this pass. Retargeting an open menu must also check where
+/// the gesture started: a drag from A's menu onto heading B is not a right click on B
+/// (#10132 review 6322943177).
+fn secondary_press_at(ctx: &egui::Context) -> Option<Pos2> {
+    ctx.input(|i| {
+        i.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                ..
+            } => Some(*pos),
+            _ => None,
+        })
+    })
+}
+
 /// A heading's context menu. The menu is opened by the list's context request and kept across
 /// passes in `id`'s temp slot, like the style pane's row menu. It hangs from a 1x1 point at the
 /// request instead of the whole list: otherwise the list itself is the menu's "outside" zone and
@@ -425,6 +442,7 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     if asked.is_none()
         && let Some(at) = secondary
         && !app.row_menu_body_contains(ui.ctx(), at)
+        && !secondary_press_at(ui.ctx()).is_some_and(|press| app.row_menu_body_contains(ui.ctx(), press))
         && let Some(shown) = out.shown.iter().find(|shown| shown.rect.contains(at))
         && let Some((path, ..)) = items.get(shown.key)
     {
@@ -443,6 +461,21 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         items.hash(&mut hasher);
         hasher.finish()
     };
+    // A fresh section menu must survive a primary release earlier in the same event batch:
+    // the app's outside-release cleanup ignores releases at or before the menu's touch. Record
+    // this frame's last primary release as the touch when the menu is opening (#10132 review
+    // 6322943177). Releases after opening still dismiss it.
+    if asked.is_some() {
+        let last_primary = ctx.input(|i| {
+            i.events.iter().enumerate().rev().find_map(|(idx, event)| match event {
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => Some(idx),
+                _ => None,
+            })
+        });
+        if let Some(idx) = last_primary {
+            app.canvas.context_menu_touch = Some(idx);
+        }
+    }
     if let Some((path, picked)) = heading_menu(ui, tl!("Section"), &out.response, asked, menu_id, outline_key)
         && items.iter().any(|(item, ..)| item == &path)
     {

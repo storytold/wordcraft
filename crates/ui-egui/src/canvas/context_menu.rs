@@ -209,8 +209,12 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
         }
         for sgt in sugg {
             if MenuItem::new(sgt.clone()).show(ui).ran {
-                let _ = app.run("review.applySuggestion", json!({"text": sgt}));
-                refocus_canvas(app, ui);
+                // Read Mode targets the clicked word for reading actions; applying a spelling
+                // replacement would edit the document while reading (#10132 review 6322943177).
+                if !app.session.view.read_mode {
+                    let _ = app.run("review.applySuggestion", json!({"text": sgt}));
+                    refocus_canvas(app, ui);
+                }
             }
         }
         if issue.get("kind").and_then(|k| k.as_str()) == Some("spelling") {
@@ -231,7 +235,8 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
     if let Some(syn) = app.canvas.context_synonyms.clone().and_then(|v| v.as_array().cloned()).filter(|a| !a.is_empty()) {
         let _ = Menu::submenu_row(ui, tl!("Synonyms").to_string(), |ui, _cx| {
             for w in syn.iter().filter_map(|x| x.as_str()) {
-                if MenuItem::new(w.to_string()).show(ui).ran {
+                if MenuItem::new(w.to_string()).show(ui).ran && !app.session.view.read_mode {
+                    // Read Mode is read-only: a synonym replacement must not edit the document.
                     // The word the synonyms were looked up for: quotes around it stay (#6517).
                     if let Some((a, b)) = wordcraft_engine::cmd::review::thesaurus_word(&app.session) {
                         app.session.set_selection(wordcraft_engine::Selection { anchor: a, focus: b });

@@ -317,6 +317,11 @@ pub struct CanvasState {
     /// its age must not expire: a long hold can still reposition the menu (#10132 review,
     /// finding 4901369388).
     pub(crate) secondary_press_pending: bool,
+    /// The held state a secondary release consumed in this pass. `track_secondary_press` clears
+    /// `secondary_press_pending` before the fallback reads it; keeping the consumed value lets a
+    /// long hold bypass the age check while a press that follows a release in the same batch does
+    /// not inherit it (#10132 review 6322943177).
+    pub(crate) secondary_press_release_pending: bool,
 }
 
 type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
@@ -552,6 +557,7 @@ impl Default for CanvasState {
             secondary_press_base_seq: None,
             secondary_press_seq: 0,
             secondary_press_pending: false,
+            secondary_press_release_pending: false,
         }
     }
 }
@@ -832,10 +838,13 @@ fn paper_color(app: &WordApp) -> Color32 {
 /// menu-row release overwrites the origin before the fallback reads it, and the menu moves
 /// (#10132 cross-frame finding 4897954041).
 fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
-    let (press, release, _time) = ctx.input(|i| {
+    let was_held = app.canvas.secondary_press_pending;
+    let (press, _release, _time, held, consumed) = ctx.input(|i| {
         let time = i.time;
         let mut press = None;
         let mut release = false;
+        let mut held = was_held;
+        let mut consumed = false;
         for event in &i.events {
             if let egui::Event::PointerButton {
                 pos,
@@ -846,12 +855,14 @@ fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
             {
                 if *pressed {
                     press = Some((*pos, time));
+                    held = true;
                 } else {
                     release = true;
+                    if held { consumed = true; held = false; }
                 }
             }
         }
-        (press, release, time)
+        (press, release, time, held, consumed)
     });
     // Advance the frame sequence and capture the frame's starting origin once. A release in
     // this frame is paired against that value; a press found now becomes the origin for a
@@ -867,12 +878,11 @@ fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
     }
     // Track whether the button is still held so a long hold does not expire its press. A release
     // consumes the pending press; cancellation is a release event too (#10132 finding 4901369388).
-    if press.is_some() {
-        app.canvas.secondary_press_pending = true;
-    }
-    if release {
-        app.canvas.secondary_press_pending = false;
-    }
+    // Keep the consumed value separate from the state after the frame: a release followed by a
+    // fresh press in the same batch must not let the old release clear the new press's pending
+    // flag, nor should the new press make a three-second hold look stale (#10132 review 6322943177).
+    app.canvas.secondary_press_release_pending = was_held || consumed;
+    app.canvas.secondary_press_pending = held;
     if let Some(press) = press {
         app.canvas.secondary_press_origin = Some(press);
     }
@@ -978,14 +988,15 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
         let (at, press) = secondary_release_at(
             ui.ctx(),
             app.canvas.secondary_press_release_base,
-            app.canvas.secondary_press_pending,
+            app.canvas.secondary_press_release_pending || app.canvas.secondary_press_pending,
         )?;
         if !out.response.rect.contains(at) || app.row_menu_body_contains(ui.ctx(), at) {
             return None;
         }
-        // A secondary drag that started on a menu control and ended on the document must not
-        // move the menu or change the selection (#10132 review).
-        if app.row_menu_body_contains(ui.ctx(), press) {
+        // Both the press and the release must belong to the document surface: a gesture that
+        // starts on the ribbon and ends over the reading columns must not move the open menu
+        // (#10132 review 6322943177). A stationary document click keeps both points inside.
+        if !out.response.rect.contains(press) || app.row_menu_body_contains(ui.ctx(), press) {
             return None;
         }
         Some(ContextAsk::AtPointer(at))
@@ -1311,14 +1322,14 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         let (at, press) = secondary_release_at(
             ui.ctx(),
             app.canvas.secondary_press_release_base,
-            app.canvas.secondary_press_pending,
+            app.canvas.secondary_press_release_pending || app.canvas.secondary_press_pending,
         )?;
         if !out.canvas.response.rect.contains(at) || app.row_menu_body_contains(ui.ctx(), at) {
             return None;
         }
-        // A secondary drag that started on a menu control and ended on the document must not
-        // move the menu or change the selection (#10132 review).
-        if app.row_menu_body_contains(ui.ctx(), press) {
+        // Both press and release must start on the document, not on the ribbon (#10132 review
+        // 6322943177). A stationary click on the document keeps both inside the canvas.
+        if !out.canvas.response.rect.contains(press) || app.row_menu_body_contains(ui.ctx(), press) {
             return None;
         }
         // The tool path set the clicked text as the selection when the menu first opened. The
