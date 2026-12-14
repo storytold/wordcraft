@@ -191,6 +191,10 @@ fn subtree_cost(el: &El) -> Option<Cost> {
     walk(el, 0, &mut acc).then_some(acc)
 }
 
+fn is_w_text_leaf(ns: &NsScope, el: &El) -> bool {
+    matches!(ns.w_local(&el.name), Some("t" | "delText")) && !has_element_child(el)
+}
+
 fn fallback_text_len(ns: &mut NsScope, el: &El) -> Option<usize> {
     fn walk(ns: &mut NsScope, el: &El, depth: usize, acc: &mut usize) -> bool {
         if depth > MAX_DEPTH {
@@ -206,7 +210,7 @@ fn fallback_text_len(ns: &mut NsScope, el: &El) -> Option<usize> {
             return ok;
         }
         ns.push(el);
-        let preserve_space = ns.preserve_space();
+        let keep_blank = ns.preserve_space() || is_w_text_leaf(ns, el);
         for n in &el.children {
             match n {
                 Node::El(c) => {
@@ -215,7 +219,7 @@ fn fallback_text_len(ns: &mut NsScope, el: &El) -> Option<usize> {
                         return false;
                     }
                 }
-                Node::Text(s) | Node::CData(s) if preserve_space || !is_xml_blank(s) => {
+                Node::Text(s) | Node::CData(s) if keep_blank || !is_xml_blank(s) => {
                     *acc = acc.saturating_add(s.len());
                 }
                 Node::Text(_) | Node::CData(_) | Node::Pi { .. } | Node::Comment(_) => {}
@@ -243,11 +247,11 @@ fn collect_fallback_text(ns: &mut NsScope, el: &El) -> String {
             return;
         }
         ns.push(el);
-        let preserve_space = ns.preserve_space();
+        let keep_blank = ns.preserve_space() || is_w_text_leaf(ns, el);
         for n in &el.children {
             match n {
                 Node::El(c) => walk(ns, c, depth + 1, out),
-                Node::Text(s) | Node::CData(s) if preserve_space || !is_xml_blank(s) => out.push_str(s),
+                Node::Text(s) | Node::CData(s) if keep_blank || !is_xml_blank(s) => out.push_str(s),
                 Node::Text(_) | Node::CData(_) | Node::Pi { .. } | Node::Comment(_) => {}
             }
         }
@@ -4136,6 +4140,38 @@ mod tests {
         let preserved_text = collect_fallback_text(&mut ns, &el);
         assert_eq!(fallback_text_len(&mut ns, &el), Some(preserved_text.len()));
         assert_eq!(preserved_text, "\n  X\n");
+
+        // Spaces inside recovered `w:t` and `w:delText` leaves survive even without xml:space="preserve",
+        // while pretty-printed indentation directly under the unknown wrapper is still dropped.
+        let space_leaf_t = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:x"><w:body><w:p><w:r><w:t><x:box>
+  <w:r><w:t>A</w:t></w:r>
+  <w:r><w:t> </w:t></w:r>
+  <w:r><w:t>B</w:t></w:r>
+</x:box></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        assert_eq!(parse_single_para(&space_leaf_t), ("A B".to_string(), 1));
+
+        let space_leaf_del = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:x"><w:body><w:p><w:r><w:delText><x:box>
+  <w:r><w:delText>A</w:delText></w:r>
+  <w:r><w:delText> </w:delText></w:r>
+  <w:r><w:delText>B</w:delText></w:r>
+</x:box></w:delText></w:r></w:p>{DOC_CLOSE}"#
+        );
+        assert_eq!(parse_single_para(&space_leaf_del), ("A B".to_string(), 1));
+
+        // Direct check that `fallback_text_len` matches `collect_fallback_text` for space-only leaves.
+        let leaf_box = parse_strict_ns(
+            br#"<x:box xmlns:x="urn:x" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:r><w:t>A</w:t></w:r>
+  <w:r><w:t> </w:t></w:r>
+  <w:r><w:t>B</w:t></w:r>
+</x:box>"#,
+        );
+        let mut ns2 = NsScope::default();
+        assert_eq!(fallback_text_len(&mut ns2, &leaf_box), Some(3));
+        assert_eq!(collect_fallback_text(&mut ns2, &leaf_box), "A B");
     }
 
     #[test]
