@@ -1713,6 +1713,170 @@ fn compare_with_a_revised_file_keeps_its_text_boxes_backed() {
 }
 
 #[test]
+fn compare_keeps_the_revised_instruction_of_a_field_whose_result_is_unchanged() {
+    // #6271: only an IF field's condition changed; it still shows "Done". Word keeps the revised
+    // field code, unmarked (the code is content, not a revision).
+    fn with_if(instr: &str) -> Document {
+        let mut d = Document::from_text("Status:  today.");
+        let field = wordcraft_doc::InlineObject::Field {
+            instr: instr.into(),
+            result: "Done".into(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object("Status: ".len(), field, &Default::default()).unwrap();
+        d
+    }
+    /// Each field in the body: its code, its result, and whether the paragraph has any tracked
+    /// change.
+    fn fields(d: &Document) -> Vec<(String, String, bool)> {
+        let mut out = Vec::new();
+        for path in d.para_paths(StoryRef::Body) {
+            let p = d.para(StoryRef::Body, &path).unwrap();
+            let marked = p.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some());
+            for o in &p.objects {
+                if let wordcraft_doc::InlineObject::Field { instr, result, .. } = o {
+                    out.push((instr.trim().to_string(), result.clone(), marked));
+                }
+            }
+        }
+        out
+    }
+    let revised = r#"IF 2 = 2 "Done" "Open""#;
+    let path = std::env::temp_dir().join(format!("wc-compare-if-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &with_if(revised)).unwrap();
+    let mut s = Session::new(with_if(r#"IF 1 = 1 "Done" "Open""#));
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let want = vec![(revised.to_string(), "Done".to_string(), false)];
+    assert_eq!(fields(&s.doc), want);
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Status: Done today.");
+    // The saved result keeps the revised code too.
+    let out = std::env::temp_dir().join(format!("wc-compare-if-out-{}.docx", std::process::id()));
+    crate::io::save_path(&out, &s.doc).unwrap();
+    let reopened = crate::io::open_path(&out).unwrap();
+    let _ = std::fs::remove_file(&out);
+    assert_eq!(fields(&reopened), want);
+}
+
+#[test]
+fn compare_strips_source_revisions_when_keeping_a_revised_field_instruction() {
+    fn with_if(instr: &str) -> Document {
+        let mut d = Document::from_text("Status:  today.");
+        let field = wordcraft_doc::InlineObject::Field {
+            instr: instr.into(),
+            result: "Done".into(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object("Status: ".len(), field, &Default::default()).unwrap();
+        d
+    }
+    let revised_instr = r#"IF 2 = 2 "Done" "Open""#;
+    let orig = with_if(r#"IF 1 = 1 "Done" "Open""#);
+    let mut rev = with_if(revised_instr);
+    rev.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Other", ""));
+    rev.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Other", ""));
+    {
+        let p = rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let len = p.len();
+        p.format(0, "Status: ".len(), &|c| c.ins = Some(0)).unwrap();
+        p.format(len - " today.".len(), len, &|c| c.del = Some(1)).unwrap();
+    }
+
+    let path = std::env::temp_dir().join(format!("wc-compare-if-srcrevs-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let reopened = crate::io::open_path(&path).unwrap();
+    let check_p = reopened.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert!(check_p.props_of_char(0).ins.is_some(), "source insertion on \"Status: \" must survive DOCX round-trip");
+    assert!(check_p.props_of_char(check_p.len() - 1).del.is_some(), "source deletion on \" today.\" must survive DOCX round-trip");
+
+    let mut s = Session::new(orig);
+    let res = s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(res["changes"], 0);
+
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert!(p.runs.iter().all(|r| r.props.ins.is_none() && r.props.del.is_none() && r.props.fmt_change.is_none()));
+    assert!(p.mark.ins.is_none() && p.mark.del.is_none() && p.mark.fmt_change.is_none());
+    assert!(p.props.fmt_change.is_none() && p.props.num_change.is_none());
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Status: Done today.");
+    let field_info: Vec<(String, String)> = p
+        .objects
+        .iter()
+        .filter_map(|o| match o {
+            InlineObject::Field { instr, result, .. } => Some((instr.trim().to_string(), result.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(field_info, vec![(revised_instr.to_string(), "Done".to_string())]);
+
+    let mut accepted = Session::new(s.doc.clone());
+    s.run("review.rejectAll", &json!({})).unwrap();
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    for (label, doc) in [("rejectAll", &s.doc), ("acceptAll", &accepted.doc)] {
+        assert_eq!(doc.plain_text(StoryRef::Body), "Status: Done today.", "{label}");
+        let resolved_p = doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let resolved_fields: Vec<(String, String)> = resolved_p
+            .objects
+            .iter()
+            .filter_map(|o| match o {
+                InlineObject::Field { instr, result, .. } => Some((instr.trim().to_string(), result.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(resolved_fields, vec![(revised_instr.to_string(), "Done".to_string())], "{label}");
+    }
+}
+
+#[test]
+fn compare_marks_a_changed_field_without_a_result() {
+    // An XE index entry shows nothing, so its code is all there is to compare: a changed entry
+    // stays a tracked change, which Reject All undoes and Accept All keeps.
+    fn with_xe(entry: &str) -> Document {
+        let mut d = Document::from_text("Fruit  here.");
+        let field = wordcraft_doc::InlineObject::Field {
+            instr: format!(r#" XE "{entry}" "#),
+            result: String::new(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object("Fruit ".len(), field, &Default::default()).unwrap();
+        d
+    }
+    fn codes(d: &Document) -> Vec<String> {
+        let mut out = Vec::new();
+        for path in d.para_paths(StoryRef::Body) {
+            for o in &d.para(StoryRef::Body, &path).unwrap().objects {
+                if let wordcraft_doc::InlineObject::Field { instr, .. } = o {
+                    out.push(instr.trim().to_string());
+                }
+            }
+        }
+        out
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-xe-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &with_xe("Banana")).unwrap();
+    for (then, left) in [("review.acceptAll", r#"XE "Banana""#), ("review.rejectAll", r#"XE "Apple""#)] {
+        let mut s = Session::new(with_xe("Apple"));
+        s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+        let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        assert!(p.runs.iter().any(|r| r.props.ins.is_some()), "the revised entry is marked inserted");
+        assert!(p.runs.iter().any(|r| r.props.del.is_some()), "the original entry is marked deleted");
+        s.run(then, &json!({})).unwrap();
+        assert_eq!(codes(&s.doc), [left], "{then}");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Fruit  here.", "{then}");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn compare_bounds_total_diff_work() {
     // Many long, slightly different paragraphs: each pair alone fits one comparison table,
     // but the work over all pairs must stay bounded. Pairs past the budget are compared
