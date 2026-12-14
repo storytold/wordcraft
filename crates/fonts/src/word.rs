@@ -650,8 +650,11 @@ fn substitute(db: &FontDb, family: &str) -> Option<std::borrow::Cow<'static, str
         return Some(std::borrow::Cow::Owned(alias));
     }
     let (subs, named) = substitutes_by_name(family);
+    // A named family with none of its substitutes installed still takes a system alias before the generic fallback.
     if named {
-        return pick_from_list(db, family, subs).map(std::borrow::Cow::Borrowed);
+        return pick_from_list(db, family, subs)
+            .map(std::borrow::Cow::Borrowed)
+            .or_else(|| fontconfig_substitute(db, family, false).map(std::borrow::Cow::Owned));
     }
     // System fontconfig aliases (/etc/fonts/conf.d) for families not covered by our built-in table.
     if let Some(alias) = fontconfig_substitute(db, family, false) {
@@ -1643,5 +1646,29 @@ mod tests {
         let list = resolve_with_db(&db, "Corp Cond;Unaliased Missing Font", false, false);
         assert!(list.substituted);
         assert_eq!(list.face.family, "Liberation Sans Narrow");
+    }
+
+    /// A named family with none of its built-in substitutes installed still takes the system
+    /// fontconfig alias before the generic fallback.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn system_fontconfig_alias_resolves_named_family_without_installed_substitute() {
+        use crate::fontconfig::FontconfigAliases;
+        const SANS: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.set_system_fallback(false);
+        db.add_document_fonts(vec![(SANS.to_vec(), "House Khmer".to_owned())]);
+        db.set_fontconfig_aliases(FontconfigAliases::from_xml(
+            r#"<fontconfig>
+              <alias><family>Khmer OS</family><accept><family>House Khmer</family></accept></alias>
+            </fontconfig>"#,
+            false,
+        ));
+
+        // None of the Khmer list's faces is installed; the system alias comes before the generic fallback.
+        let khmer = resolve_with_db(&db, "Khmer OS", false, false);
+        assert!(khmer.substituted);
+        assert_eq!(khmer.face.family, "House Khmer");
     }
 }
