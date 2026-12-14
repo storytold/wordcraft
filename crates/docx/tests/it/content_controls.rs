@@ -1170,6 +1170,76 @@ fn custom_note_mark_stays_paired_with_reference_when_adjacent_text_is_repaired()
     assert_eq!(p2.plain_text(), "Lifted");
 }
 
+/// When a custom footnote/endnote reference (`w:customMarkFollows="1"`) is immediately followed by
+/// a `<w:t>` that itself contains nested elements (inline, block-lift, or MC run-child), the
+/// mark-bearing tag's leading direct text stays attached to the reference while recovered child
+/// content emits normally; `w:customMarkFollows="0"` does not consume the text.
+#[test]
+fn custom_note_mark_stays_attached_when_mark_bearing_text_tag_needs_repair() {
+    use wordcraft_doc::InlineObject;
+    use wordcraft_doc::para::NoteKind;
+
+    let footnotes = format!(r#"<w:footnotes {NS}><w:footnote w:id="1"><w:p><w:r><w:t>Foot body</w:t></w:r></w:p></w:footnote></w:footnotes>"#);
+    let endnotes = format!(r#"<w:endnotes {NS}><w:endnote w:id="1"><w:p><w:r><w:t>End body</w:t></w:r></w:p></w:endnote></w:endnotes>"#);
+    let doc_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdF1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/><Relationship Id="rIdE1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes" Target="endnotes.xml"/></Relationships>"#;
+    let mc =
+        r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
+
+    let body = format!(
+        concat!(
+            r#"<w:p><w:r><w:footnoteReference w:id="1" w:customMarkFollows="1"/><w:t>*<w:r><w:t>X</w:t></w:r></w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:endnoteReference w:id="1" w:customMarkFollows="1"/><w:t>†<w:p><w:r><w:t>Lifted</w:t></w:r></w:p></w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:footnoteReference w:id="1" w:customMarkFollows="1"/><w:t>‡<w:r><w:t>MC</w:t></w:r></w:t></mc:Choice></mc:AlternateContent></w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:footnoteReference w:id="1" w:customMarkFollows="0"/><w:t>*<w:r><w:t>Plain</w:t></w:r></w:t></w:r></w:p>"#,
+        ),
+        mc = mc
+    );
+    let doc_xml = format!(r#"<w:document {NS}><w:body>{body}</w:body></w:document>"#);
+
+    let mut zw = craft_zip::Writer::new();
+    for (name, bytes) in [
+        ("_rels/.rels", ROOT_RELS.as_bytes()),
+        ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+        ("word/document.xml", doc_xml.as_bytes()),
+        ("word/footnotes.xml", footnotes.as_bytes()),
+        ("word/endnotes.xml", endnotes.as_bytes()),
+    ] {
+        zw.add(name, bytes, craft_zip::Compression::Deflated).unwrap();
+    }
+
+    let d = read(&zw.finish().unwrap()).expect("document must read");
+    assert_eq!(d.body.len(), 5, "inline + endnote + lifted + mc + non-custom");
+
+    let notes_of = |p: &wordcraft_doc::para::Paragraph| -> Vec<(NoteKind, String)> {
+        p.objects
+            .iter()
+            .filter_map(|o| match o {
+                InlineObject::NoteRef { kind, custom, .. } => Some((*kind, custom.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let p0 = d.body[0].as_para().expect("p0");
+    assert_eq!(p0.plain_text(), "X");
+    assert_eq!(notes_of(p0), vec![(NoteKind::Footnote, "*".to_string())]);
+
+    let p1 = d.body[1].as_para().expect("p1");
+    assert_eq!(p1.plain_text(), "");
+    assert_eq!(notes_of(p1), vec![(NoteKind::Endnote, "†".to_string())]);
+
+    let p2 = d.body[2].as_para().expect("p2");
+    assert_eq!(p2.plain_text(), "Lifted");
+
+    let p3 = d.body[3].as_para().expect("p3");
+    assert_eq!(p3.plain_text(), "MC");
+    assert_eq!(notes_of(p3), vec![(NoteKind::Footnote, "‡".to_string())]);
+
+    let p4 = d.body[4].as_para().expect("p4");
+    assert_eq!(p4.plain_text(), "*Plain");
+    assert_eq!(notes_of(p4), vec![(NoteKind::Footnote, String::new())]);
+}
+
 /// Flat OPC `<pkg:binaryData>` stories whose base64 text is split by ignored nested elements
 /// (such as `<x/>` or `<x>ignored</x>`) still repair the wrapped main story while excluding bytes
 /// inside the nested elements.

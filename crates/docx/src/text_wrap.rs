@@ -3413,8 +3413,12 @@ fn lift_blocks_from_run(run: El, ptpl: &ParaTemplate, ctx: &mut NormCtx, cur_inl
             break;
         }
         match child {
-            Node::El(t) if is_text_tag(&ctx.ns, &t) && text_tag_has_block(&mut ctx.ns, &t) => {
+            Node::El(mut t) if is_text_tag(&ctx.ns, &t) && text_tag_has_block(&mut ctx.ns, &t) => {
+                attach_leading_custom_note_mark(&mut t, &mut pending, ctx);
                 flush_pending_run(&mut pending, &rtpl, &mut ctx.budget, cur_inline);
+                if ctx.budget.exhausted {
+                    break;
+                }
                 lift_blocks_from_text_tag(t, ptpl, &rtpl, ctx, cur_inline, out);
             }
             Node::El(other) => {
@@ -3624,8 +3628,12 @@ fn flatten_inline_run(run: El, ctx: &mut NormCtx) -> Vec<Node> {
             break;
         }
         match child {
-            Node::El(t) if is_text_tag(&ctx.ns, &t) && has_element_child(&t) => {
+            Node::El(mut t) if is_text_tag(&ctx.ns, &t) && has_element_child(&t) => {
+                attach_leading_custom_note_mark(&mut t, &mut pending, ctx);
                 flush_pending_run(&mut pending, &rtpl, &mut ctx.budget, &mut out);
+                if ctx.budget.exhausted {
+                    break;
+                }
                 ctx.ns.push(&t);
                 let shell_cost = el_shell_cost(&t.name, &t.attrs);
                 let tag = TextTag { name: &t.name, attrs: &t.attrs, shell_cost };
@@ -3764,8 +3772,12 @@ impl InlineFlatten<'_> {
                                 pending.push(c);
                             }
                         } else if is_text_tag(&self.ctx.ns, &c) && has_element_child(&c) {
-                            flush_pending_run(&mut pending, self.rtpl, &mut self.ctx.budget, self.out);
                             if !apply_ns_frames(&mut c, self.ctx.ns.frames.get(self.rtpl.ns_depth..).unwrap_or_default(), &mut self.ctx.budget) {
+                                break;
+                            }
+                            attach_leading_custom_note_mark(&mut c, &mut pending, self.ctx);
+                            flush_pending_run(&mut pending, self.rtpl, &mut self.ctx.budget, self.out);
+                            if self.ctx.budget.exhausted {
                                 break;
                             }
                             self.ctx.ns.push(&c);
@@ -4107,11 +4119,89 @@ fn flush_pending_run(pending: &mut Vec<El>, rtpl: &RunTemplate, budget: &mut Bud
     }
 }
 
+fn has_custom_mark_follows(ns: &NsScope, el: &El) -> bool {
+    let mut unqualified: Option<&str> = None;
+    for (k, v) in &el.attrs {
+        if let Some((prefix, local)) = k.split_once(':') {
+            if local == "customMarkFollows" && matches!(ns.uri_of_with_at_depth(el, prefix, ns.depth()), Some(W_NS | W_NS_STRICT)) {
+                return !matches!(v.trim(), "0" | "false" | "off" | "False" | "FALSE");
+            }
+        } else if k == "customMarkFollows" && unqualified.is_none() {
+            unqualified = Some(v.as_str());
+        }
+    }
+    unqualified.is_some_and(|v| !matches!(v.trim(), "0" | "false" | "off" | "False" | "FALSE"))
+}
+
+fn el_ends_with_custom_note_ref(ns: &mut NsScope, el: &El, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    if ns.mc_local_el(el) == Some("AlternateContent") {
+        let Some(branch) = select_mc_branch(ns, el) else {
+            return false;
+        };
+        ns.push(el);
+        ns.push(branch);
+        let found = branch
+            .children
+            .iter()
+            .rev()
+            .filter_map(|n| match n {
+                Node::El(c) if ns.w_local_el(c) != Some("rPr") => Some(c),
+                _ => None,
+            })
+            .next()
+            .is_some_and(|last| el_ends_with_custom_note_ref(ns, last, depth + 1));
+        ns.pop();
+        ns.pop();
+        return found;
+    }
+    matches!(ns.w_local_el(el), Some("footnoteReference" | "endnoteReference")) && has_custom_mark_follows(ns, el)
+}
+
+fn pending_expects_custom_note_mark(ns: &mut NsScope, pending: &[El]) -> bool {
+    pending.iter().rev().find(|el| ns.w_local_el(el) != Some("rPr")).is_some_and(|last| el_ends_with_custom_note_ref(ns, last, 0))
+}
+
+/// If `pending` ends with a custom-mark footnote/endnote reference (`w:customMarkFollows` on, with
+/// no unwrapped `<w:t>` after it yet) and `t` is a `<w:t>` about to be repaired, move `t`'s
+/// leading direct text (before its first child element) into a `<w:t>` appended to `pending` so
+/// the mark stays paired with its reference in the same run.
+fn attach_leading_custom_note_mark(t: &mut El, pending: &mut Vec<El>, ctx: &mut NormCtx) {
+    if ctx.budget.exhausted || ctx.ns.w_local_el(t) != Some("t") || !pending_expects_custom_note_mark(&mut ctx.ns, pending) {
+        return;
+    }
+    let first_el = t.children.iter().position(|n| matches!(n, Node::El(_))).unwrap_or(t.children.len());
+    if first_el == 0 {
+        return;
+    }
+    ctx.ns.push(t);
+    let preserve_space = ctx.ns.preserve_space();
+    ctx.ns.pop();
+
+    let mut pending_text = PendingText::default();
+    for n in t.children.get(..first_el).unwrap_or_default() {
+        if let Node::Text(s) | Node::CData(s) = n {
+            pending_text.push(s.clone());
+        }
+    }
+    let Some(mark_text) = pending_text.take_if_significant(preserve_space, &mut ctx.budget) else {
+        return;
+    };
+    let shell_cost = el_shell_cost(&t.name, &t.attrs);
+    let tag = TextTag { name: &t.name, attrs: &t.attrs, shell_cost };
+    if let Some(mark_el) = make_text_el(&tag, mark_text, &mut ctx.budget) {
+        pending.push(mark_el);
+        t.children.drain(..first_el);
+    }
+}
+
 fn wrap_in_run(rtpl: &RunTemplate, child: El, budget: &mut Budget) -> Option<El> {
     wrap_children_in_run(rtpl, vec![child], budget)
 }
 
-fn make_text_run(rtpl: &RunTemplate, tag: &TextTag<'_>, text: String, budget: &mut Budget) -> Option<El> {
+fn make_text_el(tag: &TextTag<'_>, text: String, budget: &mut Budget) -> Option<El> {
     let add_space_attr =
         (text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace)) && !tag.attrs.iter().any(|(k, _)| k == "xml:space");
     if add_space_attr && tag.attrs.len() >= MAX_ATTRS {
@@ -4127,7 +4217,11 @@ fn make_text_run(rtpl: &RunTemplate, tag: &TextTag<'_>, text: String, budget: &m
     if add_space_attr {
         attrs.push(("xml:space".into(), "preserve".into()));
     }
-    let t = El { name: tag.name.to_string(), attrs, children: vec![Node::Text(text)] };
+    Some(El { name: tag.name.to_string(), attrs, children: vec![Node::Text(text)] })
+}
+
+fn make_text_run(rtpl: &RunTemplate, tag: &TextTag<'_>, text: String, budget: &mut Budget) -> Option<El> {
+    let t = make_text_el(tag, text, budget)?;
     wrap_in_run(rtpl, t, budget)
 }
 
