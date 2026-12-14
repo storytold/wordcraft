@@ -1833,6 +1833,43 @@ fn cut_and_pasted_linked_text_box_keeps_its_link() {
     assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
 }
 
+/// #10051 review: with Track Changes on, the cut leaves the box's anchor in the text as a
+/// tracked deletion. The pasted box takes over the link, so accepting all keeps the chain;
+/// rejecting all keeps the original's.
+#[test]
+fn tracked_cut_and_pasted_linked_text_box_keeps_its_link() {
+    let setup = || {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Para one here.\nPara two here.\nEnd."));
+        s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+        s.run("insert.textBox", &json!({"text": "Some text that flows on"})).unwrap();
+        s.run("caret.set", &json!({"pos": Pos::body(1, 0)})).unwrap();
+        s.run("insert.textBox", &json!({})).unwrap();
+        let b = text_box_target(&s).unwrap().1;
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("shape.link", &json!({"target": 1})).unwrap();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 1, "off": 0}})).unwrap();
+        s.run("edit.cut", &json!({})).unwrap();
+        s.run("caret.set", &json!({"pos": s.doc.end_of(StoryRef::Body)})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+        s.run("review.trackChanges", &json!({"value": false})).unwrap();
+        (s, b)
+    };
+    let (mut s, b) = setup();
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let chains = s.doc.text_box_chains();
+    let [chain] = &chains[..] else { panic!("one chain after accepting: {chains:?}") };
+    assert_eq!(chain.last(), Some(&b));
+    assert_eq!(s.doc.plain_text(StoryRef::Part(chain[0])), "Some text that flows on");
+
+    let (mut s, b) = setup();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let chains = s.doc.text_box_chains();
+    let [chain] = &chains[..] else { panic!("one chain after rejecting: {chains:?}") };
+    assert_eq!(chain.last(), Some(&b));
+    assert_eq!(s.doc.parts.values().filter(|p| p.body.next == Some(b)).count(), 1);
+}
+
 /// #10051 review: a column selection's cut builds its own fragment from the rows; the box it
 /// takes still links on to the unchanged B when pasted back.
 #[test]

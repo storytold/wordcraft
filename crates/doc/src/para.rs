@@ -144,6 +144,27 @@ impl Paragraph {
     pub fn deleted_ranges(&self) -> Vec<std::ops::Range<usize>> {
         self.run_ranges().filter(|(_, c)| c.del.is_some()).map(|(r, _)| r).collect()
     }
+    /// The objects not in a tracked deletion: the ones left with every change accepted.
+    pub fn live_objects(&self) -> Vec<&InlineObject> {
+        let dead = self.deleted_ranges();
+        if dead.is_empty() {
+            return self.objects.iter().collect();
+        }
+        let mut k = 0;
+        let mut out = Vec::new();
+        for (i, c) in self.text.char_indices() {
+            if c != OBJ {
+                continue;
+            }
+            if let Some(o) = self.objects.get(k)
+                && !dead.iter().any(|r| r.contains(&i))
+            {
+                out.push(o);
+            }
+            k += 1;
+        }
+        out
+    }
     /// [`Self::plain_text`] without the text in the byte ranges `dropped` (in any order, overlapping
     /// or not).
     pub fn text_without(&self, dropped: &[std::ops::Range<usize>]) -> String {

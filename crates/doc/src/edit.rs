@@ -30,17 +30,23 @@ pub struct Fragment {
     /// [`Document::insert_fragment_linked`]).
     #[serde(skip)]
     pub source: Option<u64>,
-    /// Which box each of [`Fragment::parts`]' links pointed at when it was copied: the target's
-    /// part id and the change stamps of its paragraphs then. Part ids are reused once a box is
-    /// deleted, so a paste keeps a link only to the very box it was copied with (#10051).
+    /// The change stamps of the paragraphs of each of [`Fragment::parts`]' boxes, and of each box
+    /// they link to, when it was copied, by part id. Part ids are reused once a box is deleted,
+    /// and another document has ids of its own, so a paste takes a box of this document for the
+    /// one that was copied, or for the one it linked to, only when it still has these stamps
+    /// (#10051).
     #[serde(skip)]
     link_marks: BTreeMap<u32, Vec<u64>>,
+    /// The boxes outside the fragment that linked to one of [`Fragment::parts`]' boxes when it was
+    /// copied: by the id of the box linked to, the linking box's id and its stamps then.
+    #[serde(skip)]
+    link_in: BTreeMap<u32, (u32, Vec<u64>)>,
 }
 
 impl Fragment {
     /// A fragment from its blocks and the stories and media they reference.
     pub fn new(blocks: Vec<Block>, parts: BTreeMap<u32, Part>, media: BTreeMap<String, Arc<Vec<u8>>>) -> Self {
-        Self { blocks, parts, media, box_alloc: DeferredBoxAlloc::default(), source: None, link_marks: BTreeMap::new() }
+        Self { blocks, parts, media, box_alloc: DeferredBoxAlloc::default(), source: None, link_marks: BTreeMap::new(), link_in: BTreeMap::new() }
     }
 
     /// Text box story IDs referenced by the fragment's objects in document order, falling
@@ -340,46 +346,116 @@ struct BoxBudget {
 }
 
 /// A cut or moved text box comes back still linked, as Word keeps the chain when the anchor is
-/// cut and pasted, or moved, in one document (#10051). Only for a fragment the caller knows
-/// comes from this document ([`Document::insert_fragment_linked`]): part ids mean nothing
-/// across documents. Only a box whose own story no box here shows any more (it was taken away,
-/// not copied) keeps its link, and only to a box still shown, still empty (as Create Link
-/// needs; text typed into it since would be hidden) and that no other box links to; each such
-/// box is claimed once, so a second paste of the same cut stands alone. Never to the box the
-/// paste goes into, or to one whose chain flows on into it: the pasted box's anchor would sit in
-/// text its own chain shows.
+/// cut and pasted, or moved, in one document (#10051). Part ids mean nothing across documents,
+/// so a box is only taken for the one that was copied when its paragraphs' change stamps are the
+/// ones the fragment recorded ([`Fragment::link_marks`]): another document's box, or a later box
+/// given a freed id, has others. A box whose story no box here shows any more (it was taken
+/// away, not copied; tracked deletions count as taken away) keeps its link: to a box still shown,
+/// still empty (as Create Link needs; text typed into it since would be hidden) and that no other
+/// box links to, each claimed once, so a second paste of the same cut stands alone; to a box of
+/// the same fragment that was taken away too, which is linked once every box is made; and a box
+/// still shown that linked to a box of the fragment is linked to its new box. A paste that isn't
+/// known to come from this document ([`Document::insert_fragment`]) does this only while the old
+/// story is still in the document, as a one-step move leaves it before the end-of-command prune.
+/// Never to the box the paste goes into, or to one whose chain flows on into it: the pasted
+/// box's anchor would sit in text its own chain shows.
 struct KeptLinks {
-    /// The text boxes this document shows, before the paste.
+    /// The text boxes this document shows once every tracked change is accepted, before the paste.
     shown: std::collections::BTreeSet<u32>,
     /// Boxes something shown already links to, or an earlier box of this paste claimed.
     taken: std::collections::BTreeSet<u32>,
     /// The fragment's [`Fragment::link_marks`].
     marks: BTreeMap<u32, Vec<u64>>,
+    /// The fragment's [`Fragment::link_in`].
+    link_in: BTreeMap<u32, (u32, Vec<u64>)>,
     /// The text box story the paste goes into, if it goes into one.
     into: Option<u32>,
+    /// The fragment is known to come from this document.
+    same_doc: bool,
+    /// The new story made for each box of the fragment (the first, for one shown twice), and
+    /// whether the box was taken away rather than copied.
+    made: BTreeMap<u32, (u32, bool)>,
+    /// Links between boxes of the fragment, to make once all are: the new box and the fragment's
+    /// id of the box it links to.
+    within: Vec<(u32, u32)>,
+    /// The fragment's boxes an earlier box of this paste links to.
+    claimed: std::collections::BTreeSet<u32>,
+}
+
+/// What [`KeptLinks::keep`] decides for a pasted box.
+#[derive(Default)]
+struct Keep {
+    /// The box it links to, a box already in the document.
+    next: Option<u32>,
+    /// The box of the fragment it links to, once that one is made.
+    within: Option<u32>,
+    /// Taken away, not copied.
+    moved: bool,
 }
 
 impl KeptLinks {
-    fn new(doc: &Document, frag: &Fragment, into: crate::StoryRef) -> KeptLinks {
-        let shown = doc.shown_text_boxes();
+    fn new(doc: &Document, frag: &Fragment, into: crate::StoryRef, same_doc: bool) -> KeptLinks {
+        let shown = doc.accepted_text_boxes();
         let taken = shown.iter().filter_map(|id| doc.parts.get(id).and_then(|p| p.body.next)).collect();
         let into = match into {
             crate::StoryRef::Part(id) => Some(id),
             crate::StoryRef::Body => None,
         };
-        KeptLinks { shown, taken, marks: frag.link_marks.clone(), into }
+        KeptLinks {
+            shown,
+            taken,
+            marks: frag.link_marks.clone(),
+            link_in: frag.link_in.clone(),
+            into,
+            same_doc,
+            made: BTreeMap::new(),
+            within: Vec::new(),
+            claimed: std::collections::BTreeSet::new(),
+        }
     }
 
-    /// The link pasted box `old`, linking to `next`, keeps in `doc`. `copied`: the box's story
-    /// is the fragment's copy, whose link may name a box deleted since and its id given to
-    /// another box; one still in `doc` had its link ended when its target went.
-    fn keep(&mut self, doc: &Document, old: u32, next: Option<u32>, copied: bool) -> Option<u32> {
-        let n = next?;
-        if n == old || self.shown.contains(&old) || !self.shown.contains(&n) || self.taken.contains(&n) {
-            return None;
+    /// Whether the fragment's copy of box `old` is still shown here, whose story the paste would
+    /// copy. A shown box of that id with other change stamps is another box that was given the
+    /// id after the copy was taken away. `copied`: the fragment has the box's story.
+    fn original_shown(&self, doc: &Document, old: u32, copied: bool) -> bool {
+        self.shown.contains(&old) && !(copied && self.marks.get(&old).is_some_and(|m| link_mark(doc, old).as_ref() != Some(m)))
+    }
+
+    /// Whether box `old` of the fragment was taken away (cut, or moved) and its link may come
+    /// back; for a paste of unknown source, only while the old story is still here unchanged.
+    fn moved(&self, doc: &Document, old: u32, copied: bool) -> bool {
+        if self.original_shown(doc, old, copied) {
+            return false;
         }
-        if copied && self.marks.get(&n) != Some(&link_mark(doc, n)?) {
-            return None;
+        self.same_doc || (copied && self.marks.get(&old).is_some_and(|m| link_mark(doc, old).as_ref() == Some(m)))
+    }
+
+    /// The link pasted box `old`, linking to `next`, keeps in `doc`. `parts`: the fragment's
+    /// stories. A story in `parts` is the fragment's copy, whose link may name a box deleted since
+    /// and its id given to another box; one that isn't is still in `doc`, whose link ended when
+    /// its target went.
+    fn keep(&mut self, doc: &Document, old: u32, next: Option<u32>, parts: &BTreeMap<u32, Part>) -> Keep {
+        let copied = parts.contains_key(&old);
+        let moved = self.moved(doc, old, copied);
+        let mut kept = Keep { moved, ..Keep::default() };
+        let Some(n) = next.filter(|n| moved && *n != old) else {
+            return kept;
+        };
+        if !self.same_doc && doc.parts.get(&old).map(|p| p.body.next) != Some(Some(n)) {
+            return kept;
+        }
+        if parts.contains_key(&n) && self.moved(doc, n, true) {
+            // It travels with the box: linked once both are made.
+            if self.claimed.insert(n) {
+                kept.within = Some(n);
+            }
+            return kept;
+        }
+        if !self.shown.contains(&n) || self.taken.contains(&n) {
+            return kept;
+        }
+        if copied && self.marks.get(&n) != link_mark(doc, n).as_ref() {
+            return kept;
         }
         if let Some(into) = self.into {
             // `n` and the boxes it flows on into, each once (a broken file may loop).
@@ -387,7 +463,7 @@ impl KeptLinks {
             let mut at = Some(n);
             while let Some(id) = at.filter(|id| seen.insert(*id)) {
                 if id == into {
-                    return None;
+                    return kept;
                 }
                 at = doc.parts.get(&id).and_then(|p| p.body.next);
             }
@@ -396,11 +472,81 @@ impl KeptLinks {
         // table holds content too; either would be hidden behind the pasted box's story.
         let blank = |b: &Arc<Block>| matches!(&**b, Block::Para(p) if p.objects.is_empty() && p.text.trim().is_empty());
         if !doc.story(crate::StoryRef::Part(n)).is_some_and(|bl| bl.iter().all(blank)) {
-            return None;
+            return kept;
         }
         self.taken.insert(n);
-        Some(n)
+        kept.next = Some(n);
+        kept
     }
+
+    /// Box `old` of the fragment got the new story `id`.
+    fn made(&mut self, old: u32, id: u32, kept: &Keep) {
+        self.made.entry(old).or_insert((id, kept.moved));
+        if let Some(n) = kept.within {
+            self.within.push((id, n));
+        }
+    }
+
+    /// Make the links that need every pasted box: between the fragment's boxes, and from a box
+    /// still shown to the new story of the fragment's box it linked to.
+    fn finish(self, doc: &mut Document) {
+        for (id, n) in &self.within {
+            let Some((to, _)) = self.made.get(n) else { continue };
+            // Not into a circle.
+            if !chain_from(doc, *to).contains(id)
+                && let Some(p) = doc.parts.get_mut(id)
+            {
+                p.body.next = Some(*to);
+            }
+        }
+        if self.link_in.is_empty() {
+            return;
+        }
+        // A box of the fragment still in the text (a tracked deletion) is still linked to.
+        let in_text = doc.shown_text_boxes();
+        for (old, (from, mark)) in &self.link_in {
+            let Some((to, true)) = self.made.get(old).copied() else { continue };
+            let ends = doc.parts.get(from).map(|p| p.body.next);
+            let free = match ends {
+                Some(None) => true,
+                // Not pruned yet: the box it linked to is only a story nobody shows.
+                Some(Some(n)) => n == *old && !in_text.contains(old) && self.marks.get(old) == link_mark(doc, *old).as_ref(),
+                None => false,
+            };
+            if !free || !self.shown.contains(from) || link_mark(doc, *from).as_ref() != Some(mark) {
+                continue;
+            }
+            // The pasted box's anchor mustn't sit in text the chain shows.
+            let chain = chain_around(doc, *from);
+            if self.into.is_some_and(|i| chain.contains(&i)) || chain_from(doc, to).contains(from) {
+                continue;
+            }
+            if let Some(p) = doc.parts.get_mut(from) {
+                p.body.next = Some(to);
+            }
+        }
+    }
+}
+
+/// `id` and the boxes it flows on into, each once (a broken file may loop).
+fn chain_from(doc: &Document, id: u32) -> std::collections::BTreeSet<u32> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut at = Some(id);
+    while let Some(id) = at.filter(|id| seen.insert(*id)) {
+        at = doc.parts.get(&id).and_then(|p| p.body.next);
+    }
+    seen
+}
+
+/// The boxes of the chain `id` is in, before it and after it.
+fn chain_around(doc: &Document, id: u32) -> std::collections::BTreeSet<u32> {
+    let mut seen = chain_from(doc, id);
+    let mut at = id;
+    while let Some(before) = doc.parts.iter().find(|(b, p)| p.body.next == Some(at) && !seen.contains(b)).map(|(b, _)| *b) {
+        seen.insert(before);
+        at = before;
+    }
+    seen
 }
 
 /// What tells text box story `id` from a later box given the same id: its paragraphs' change
@@ -1296,13 +1442,23 @@ impl Document {
         self.with_link_marks(Fragment::new(blocks, parts, media))
     }
 
-    /// `f`, built from this document's stories, with the boxes its stories link to marked, so a
-    /// paste can tell them from later boxes given the same ids (#10051); [`Document::copy_range`]
-    /// marks its own.
+    /// `f`, built from this document's stories, with its boxes and the boxes they link to marked,
+    /// and the boxes that link to them noted, so a paste can tell them from later boxes given the
+    /// same ids and keep a cut box's links (#10051); [`Document::copy_range`] marks its own.
     pub fn with_link_marks(&self, mut f: Fragment) -> Fragment {
-        for n in f.parts.values().filter_map(|p| p.body.next) {
-            if let Some(mark) = link_mark(self, n) {
-                f.link_marks.insert(n, mark);
+        let targets: Vec<u32> = f.parts.values().filter_map(|p| p.body.next).collect();
+        for id in f.parts.keys().copied().chain(targets) {
+            if let Some(mark) = link_mark(self, id) {
+                f.link_marks.insert(id, mark);
+            }
+        }
+        for (from, p) in &self.parts {
+            if let Some(n) = p.body.next.filter(|n| f.parts.contains_key(n))
+                && p.kind == PartKind::TextBox
+                && !f.parts.contains_key(from)
+                && let Some(mark) = link_mark(self, *from)
+            {
+                f.link_in.entry(n).or_insert((*from, mark));
             }
         }
         f
@@ -1852,9 +2008,8 @@ impl Document {
         let src_blocks = src.blocks.clone();
         // The copy keeps its text direction and alignment, not its link (a copy stands alone),
         // unless the box moved here ([`KeptLinks`]).
-        let copied = parts.contains_key(&old);
-        let next = budget.links.as_mut().and_then(|l| l.keep(self, old, src.body.next, copied));
-        let body = crate::TextBody { next, ..src.body };
+        let kept = budget.links.as_mut().map(|l| l.keep(self, old, src.body.next, parts));
+        let body = crate::TextBody { next: kept.as_ref().and_then(|k| k.next), ..src.body };
         budget.active.push(old);
         let mut blocks: Blocks = Vec::with_capacity(src_blocks.len());
         for b in src_blocks {
@@ -1881,6 +2036,9 @@ impl Document {
         };
         if let Some(p) = self.parts.get_mut(&id) {
             p.body = body;
+        }
+        if let (Some(l), Some(k)) = (budget.links.as_mut(), kept) {
+            l.made(old, id, &k);
         }
         Some(id)
     }
@@ -2048,7 +2206,9 @@ impl Document {
     }
 
     /// Insert a fragment at `pos`; returns the position after the pasted content. Pasted text
-    /// boxes stand alone (see [`Document::insert_fragment_linked`]).
+    /// boxes stand alone, except a box taken away from this document a moment ago, whose old story
+    /// is still here, unshown and unchanged (what a one-step move leaves before the end-of-command
+    /// prune): it keeps its link, as with [`Document::insert_fragment_linked`].
     pub fn insert_fragment(&mut self, pos: &Pos, frag: &Fragment) -> Result<Pos> {
         self.insert_fragment_inner(pos, frag, false, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
     }
@@ -2096,10 +2256,13 @@ impl Document {
         let mut budget = BoxBudget::new();
         budget.alloc.merge(frag.box_alloc.take());
         // A fragment without its parts shows this document's own stories (`BoxBudget::local`).
-        if same_doc && parts.values().chain(self.parts.values()).any(|p| p.kind == PartKind::TextBox && p.body.next.is_some()) {
-            budget.links = Some(KeptLinks::new(self, frag, pos.story));
+        if !frag.link_in.is_empty() || parts.values().chain(self.parts.values()).any(|p| p.kind == PartKind::TextBox && p.body.next.is_some()) {
+            budget.links = Some(KeptLinks::new(self, frag, pos.story, same_doc));
         }
         self.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, add_part);
+        if let Some(links) = budget.links.take() {
+            links.finish(self);
+        }
         if budget.skipped > 0 {
             // Once per paste, not once per box (review of #3874).
             log::warn!(

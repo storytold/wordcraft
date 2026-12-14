@@ -701,6 +701,129 @@ fn moved_box_without_its_parts_keeps_its_link() {
     assert_eq!(d.plain_text(StoryRef::Part(chains[0][0])), "Flows on");
 }
 
+/// #10051 review: a one-step move through the plain insert (the old story still here, unshown)
+/// keeps the link without the caller saying the fragment is this document's; a box of another
+/// document with the same ids doesn't, and neither does a paste after the prune.
+#[test]
+fn plain_insert_keeps_a_moved_boxs_link_while_its_story_is_here() {
+    let mut d = doc(&["one", "two", "end"]);
+    let a = text_box(&mut d, &Pos::body(0, 3), "Flows on");
+    let b = text_box(&mut d, &Pos::body(1, 3), "");
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    let f = d.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+    assert_eq!(f.source, None);
+    let mut moved = d.clone();
+    moved.delete_range(&Pos::body(0, 0), &Pos::body(1, 0)).unwrap();
+    moved.insert_fragment(&Pos::body(1, 3), &f).unwrap();
+    moved.prune_text_boxes();
+    let chains = moved.text_box_chains();
+    assert_eq!(chains.len(), 1);
+    assert_eq!(chains[0].last(), Some(&b));
+    assert_eq!(moved.plain_text(StoryRef::Part(chains[0][0])), "Flows on");
+    // A copy, the original still shown, stands alone.
+    d.insert_fragment(&Pos::body(2, 3), &f).unwrap();
+    assert_eq!(d.parts.values().filter(|p| p.body.next == Some(b)).count(), 1);
+}
+
+/// #10051 review: cutting the paragraphs of both linked boxes keeps the chain between the new
+/// boxes; cutting only the linked-to box links the box still shown to its new box.
+#[test]
+fn cut_boxes_keep_their_links_to_each_other_and_to_the_boxes_left() {
+    let build = || {
+        let mut d = doc(&["one", "two", "end"]);
+        let a = text_box(&mut d, &Pos::body(0, 3), "Flows on");
+        let b = text_box(&mut d, &Pos::body(1, 3), "");
+        d.parts.get_mut(&a).unwrap().body.next = Some(b);
+        (d, a, b)
+    };
+    // Both boxes cut, then pasted: a chain of two new boxes.
+    let (mut d, a, b) = build();
+    let f = d.copy_range(&Pos::body(0, 0), &Pos::body(2, 0));
+    for pruned in [false, true] {
+        let mut d = d.clone();
+        d.delete_range(&Pos::body(0, 0), &Pos::body(2, 0)).unwrap();
+        if pruned {
+            d.prune_text_boxes();
+        }
+        d.insert_fragment_linked(&Pos::body(0, 3), &f).unwrap();
+        d.prune_text_boxes();
+        let chains = d.text_box_chains();
+        let [chain] = &chains[..] else { panic!("one chain: {chains:?}") };
+        assert_eq!(chain.len(), 2);
+        assert_eq!(d.plain_text(StoryRef::Part(chain[0])), "Flows on");
+    }
+    // Both copied: two boxes standing alone beside the linked pair.
+    let n = d.parts.len();
+    d.insert_fragment_linked(&Pos::body(2, 3), &f).unwrap();
+    assert_eq!(d.parts.len(), n + 2);
+    assert_eq!(d.text_box_chains(), vec![vec![a, b]]);
+
+    // Only the linked-to box cut and pasted: the box left shows its overflow in the new box.
+    for (linked, pruned) in [(true, false), (true, true), (false, false), (false, true)] {
+        let (mut d, a, _) = build();
+        let f = d.copy_range(&Pos::body(1, 0), &Pos::body(2, 0));
+        d.delete_range(&Pos::body(1, 0), &Pos::body(2, 0)).unwrap();
+        if pruned {
+            d.prune_text_boxes();
+        }
+        if linked {
+            d.insert_fragment_linked(&Pos::body(0, 0), &f).unwrap();
+        } else {
+            d.insert_fragment(&Pos::body(0, 0), &f).unwrap();
+        }
+        d.prune_text_boxes();
+        let chains = d.text_box_chains();
+        // The plain insert only does it while the old story is still here.
+        if !linked && pruned {
+            assert!(chains.is_empty());
+            continue;
+        }
+        let [chain] = &chains[..] else { panic!("one chain: {chains:?}") };
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0], a);
+        // Pasted a second time, the box left isn't linked again.
+        let before = d.parts.values().filter(|p| p.body.next.is_some()).count();
+        d.insert_fragment_linked(&Pos::body(0, 0), &f).unwrap();
+        assert_eq!(d.parts.values().filter(|p| p.body.next.is_some()).count(), before);
+    }
+    // A box left that changed since (its text edited) isn't linked.
+    let (mut d, a, _) = build();
+    let f = d.copy_range(&Pos::body(1, 0), &Pos::body(2, 0));
+    d.delete_range(&Pos::body(1, 0), &Pos::body(2, 0)).unwrap();
+    d.prune_text_boxes();
+    d.insert_text(&d.start_of(StoryRef::Part(a)), "More ", &CharProps::default()).unwrap();
+    d.insert_fragment_linked(&Pos::body(0, 0), &f).unwrap();
+    assert!(d.text_box_chains().is_empty());
+}
+
+/// #10051 review: a new box that took the cut box's freed id before the paste doesn't make the
+/// pasted box a copy of it.
+#[test]
+fn cut_box_relinks_when_a_new_box_took_its_id() {
+    let mut d = doc(&["one", "two", "end"]);
+    let b = text_box(&mut d, &Pos::body(1, 3), "");
+    let a = text_box(&mut d, &Pos::body(0, 3), "Flows on");
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    let f = d.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+    d.delete_range(&Pos::body(0, 0), &Pos::body(1, 0)).unwrap();
+    d.prune_text_boxes();
+    let c = text_box(&mut d, &Pos::body(0, 3), "Unrelated");
+    assert_eq!(c, a, "the new box has A's old id");
+    d.insert_fragment_linked(&Pos::body(1, 3), &f).unwrap();
+    let chains = d.text_box_chains();
+    let [chain] = &chains[..] else { panic!("one chain: {chains:?}") };
+    assert_eq!(chain.last(), Some(&b));
+    assert_eq!(d.plain_text(StoryRef::Part(chain[0])), "Flows on");
+    assert_ne!(chain[0], c);
+    // The other box stands alone, and a copy while the original is shown still does too.
+    let n = d.parts.values().filter(|p| p.body.next.is_some()).count();
+    assert_eq!(n, 1);
+    let mut copy = d.clone();
+    let g = copy.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+    copy.insert_fragment_linked(&Pos::body(1, 3), &g).unwrap();
+    assert_eq!(copy.parts.values().filter(|p| p.body.next.is_some()).count(), 1);
+}
+
 /// A fragment whose body is one paragraph of `refs` text boxes all showing story 1.
 fn fan_out(story: Vec<Arc<Block>>, refs: usize) -> Fragment {
     let mut p = Paragraph::new();
