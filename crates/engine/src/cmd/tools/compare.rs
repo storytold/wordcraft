@@ -2245,8 +2245,20 @@ enum TokPiece {
     Source(std::ops::Range<usize>),
     /// Expanded text from a text-bearing inline object (`Field`, `Equation`, `Ruby`,
     /// `PositionalTab`, `Opaque`) or broken `OBJ` placeholder, carrying `marker_off` so formatting
-    /// comes from the marker's run.
-    Expanded { text: String, marker_off: usize },
+    /// comes from the marker's run and exact `(span_idx, sub_start..sub_end, first_off, end_off)`
+    /// coordinates inside [`NormalizedPara::spans`] so token alignment visits only this piece's
+    /// subspans instead of rescanning from the start of the expansion.
+    Expanded {
+        text: String,
+        marker_off: usize,
+        span_idx: usize,
+        sub_start: usize,
+        sub_end: usize,
+        first_off: usize,
+        /// Byte end offset within `sub_spans[sub_end - 1].text`, or `None` when the piece extends
+        /// to the end of that subspan.
+        end_off: Option<usize>,
+    },
 }
 
 /// A token of a changed paragraph: a word (or character) backed by exact source pieces and its
@@ -3653,10 +3665,27 @@ fn push_tok_piece(pieces: &mut Vec<TokPiece>, piece: TokPiece) {
         (Some(TokPiece::Source(prev)), TokPiece::Source(next)) if prev.end == next.start => {
             prev.end = next.end;
         }
-        (Some(TokPiece::Expanded { text: prev_text, marker_off: prev_off }), TokPiece::Expanded { text: next_text, marker_off: next_off })
-            if *prev_off == next_off =>
+        (
+            Some(TokPiece::Expanded {
+                text: prev_text, marker_off: prev_off, span_idx: prev_span, sub_end: prev_sub_end, end_off: prev_end_off, ..
+            }),
+            TokPiece::Expanded {
+                text: next_text,
+                marker_off: next_off,
+                span_idx: next_span,
+                sub_start: next_sub_start,
+                sub_end: next_sub_end,
+                first_off: next_first_off,
+                end_off: next_end_off,
+            },
+        ) if *prev_off == next_off
+            && *prev_span == next_span
+            && ((*prev_sub_end == next_sub_start && prev_end_off.is_none() && next_first_off == 0)
+                || (*prev_sub_end == next_sub_start.saturating_add(1) && *prev_end_off == Some(next_first_off))) =>
         {
             prev_text.push_str(&next_text);
+            *prev_sub_end = next_sub_end;
+            *prev_end_off = next_end_off;
         }
         (_, p) => pieces.push(p),
     }
@@ -3724,7 +3753,7 @@ fn tokens_and_keys_chars<'a>(
             }
         };
 
-    for span in &np.spans {
+    for (span_idx, span) in np.spans.iter().enumerate() {
         match &span.kind {
             NormSpanKind::Verbatim => {
                 let raw_start = span.raw.start;
@@ -3749,12 +3778,17 @@ fn tokens_and_keys_chars<'a>(
             }
             NormSpanKind::Expanded { sub_spans } => {
                 let marker_off = span.raw.start;
-                for sub in sub_spans {
+                for (sub_idx, sub) in sub_spans.iter().enumerate() {
                     match sub.kind {
                         ExpandedSubKind::Verbatim => {
                             emit_verbatim(&mut toks, &mut keys, &mut pending_prefix, &sub.norm, &|lo, hi| TokPiece::Expanded {
                                 text: sub.text[lo..hi].to_string(),
                                 marker_off,
+                                span_idx,
+                                sub_start: sub_idx,
+                                sub_end: sub_idx + 1,
+                                first_off: lo,
+                                end_off: (hi < sub.text.len()).then_some(hi),
                             });
                         }
                         ExpandedSubKind::Scalar => {
@@ -3763,7 +3797,15 @@ fn tokens_and_keys_chars<'a>(
                                 &mut keys,
                                 &mut pending_prefix,
                                 &sub.norm,
-                                TokPiece::Expanded { text: sub.text.clone(), marker_off },
+                                TokPiece::Expanded {
+                                    text: sub.text.clone(),
+                                    marker_off,
+                                    span_idx,
+                                    sub_start: sub_idx,
+                                    sub_end: sub_idx + 1,
+                                    first_off: 0,
+                                    end_off: None,
+                                },
                             );
                         }
                         ExpandedSubKind::Whitespace => {
@@ -3772,7 +3814,15 @@ fn tokens_and_keys_chars<'a>(
                                 &mut keys,
                                 &mut pending_prefix,
                                 &sub.norm,
-                                TokPiece::Expanded { text: sub.text.clone(), marker_off },
+                                TokPiece::Expanded {
+                                    text: sub.text.clone(),
+                                    marker_off,
+                                    span_idx,
+                                    sub_start: sub_idx,
+                                    sub_end: sub_idx + 1,
+                                    first_off: 0,
+                                    end_off: None,
+                                },
                             );
                         }
                     }
@@ -3837,7 +3887,7 @@ fn tokens_and_keys_words<'a>(
         }
     };
 
-    for span in &np.spans {
+    for (span_idx, span) in np.spans.iter().enumerate() {
         match &span.kind {
             NormSpanKind::Object(idx) => {
                 flush(&mut toks, &mut keys, &mut cur_pieces, &mut cur_norm);
@@ -3865,20 +3915,47 @@ fn tokens_and_keys_words<'a>(
             }
             NormSpanKind::Expanded { sub_spans } => {
                 let marker_off = span.raw.start;
-                for sub in sub_spans {
+                for (sub_idx, sub) in sub_spans.iter().enumerate() {
                     match sub.kind {
                         ExpandedSubKind::Verbatim => {
                             push_verbatim(&mut toks, &mut keys, &mut cur_pieces, &mut cur_norm, &sub.norm, &|lo, hi| TokPiece::Expanded {
                                 text: sub.text[lo..hi].to_string(),
                                 marker_off,
+                                span_idx,
+                                sub_start: sub_idx,
+                                sub_end: sub_idx + 1,
+                                first_off: lo,
+                                end_off: (hi < sub.text.len()).then_some(hi),
                             });
                         }
                         ExpandedSubKind::Scalar => {
-                            push_tok_piece(&mut cur_pieces, TokPiece::Expanded { text: sub.text.clone(), marker_off });
+                            push_tok_piece(
+                                &mut cur_pieces,
+                                TokPiece::Expanded {
+                                    text: sub.text.clone(),
+                                    marker_off,
+                                    span_idx,
+                                    sub_start: sub_idx,
+                                    sub_end: sub_idx + 1,
+                                    first_off: 0,
+                                    end_off: None,
+                                },
+                            );
                             extend_norm(&mut cur_norm, sub.norm.clone());
                         }
                         ExpandedSubKind::Whitespace => {
-                            push_tok_piece(&mut cur_pieces, TokPiece::Expanded { text: sub.text.clone(), marker_off });
+                            push_tok_piece(
+                                &mut cur_pieces,
+                                TokPiece::Expanded {
+                                    text: sub.text.clone(),
+                                    marker_off,
+                                    span_idx,
+                                    sub_start: sub_idx,
+                                    sub_end: sub_idx + 1,
+                                    first_off: 0,
+                                    end_off: None,
+                                },
+                            );
                             extend_norm(&mut cur_norm, sub.norm.clone());
                             if !sub.norm.is_empty() {
                                 flush(&mut toks, &mut keys, &mut cur_pieces, &mut cur_norm);
@@ -4182,7 +4259,7 @@ fn emit_tok_marked(dst: &mut Paragraph, src: &Paragraph, side: &mut SideProps<'_
                             append_text(dst, &src.text[sub], &props);
                         });
                     }
-                    TokPiece::Expanded { text, marker_off } => {
+                    TokPiece::Expanded { text, marker_off, .. } => {
                         let mut props = strip_char_revisions(side.run_props(*marker_off));
                         props.ins = ins;
                         props.del = del;
@@ -4207,7 +4284,7 @@ where
                     out.push((&src.text[sub], props));
                 });
             }
-            TokPiece::Expanded { text, marker_off } => {
+            TokPiece::Expanded { text, marker_off, .. } => {
                 out.push((text.as_str(), side.run_props(*marker_off)));
             }
         }
@@ -4217,12 +4294,15 @@ where
 
 /// Projects a [`Tok::Text`]'s pieces onto relative [`AlignAtom`]s in `0..tok_norm.len()` using
 /// `np.spans` so normalized `Op::Same` tokens share [`align_atoms`] with
-/// [`compare_normalized_formatting`].
+/// [`compare_normalized_formatting`]. Advances `span_cursor` monotonically across `TokPiece::Source`
+/// pieces and indexes `TokPiece::Expanded` pieces directly by their carried subspan coordinates,
+/// keeping total alignment work linear across the paragraph.
 fn tok_to_align_atoms<'a, 'b>(
     src: &'a Paragraph,
     np: &'b NormalizedPara,
     pieces: &'b [TokPiece],
     tok_norm: &std::ops::Range<usize>,
+    span_cursor: &mut usize,
 ) -> Vec<AlignAtom<'b>>
 where
     'a: 'b,
@@ -4232,8 +4312,19 @@ where
     for piece in pieces {
         match piece {
             TokPiece::Source(range) => {
-                let mut idx = np.spans.partition_point(|s| s.raw.end <= range.start);
+                if *span_cursor >= np.spans.len() || np.spans[*span_cursor].raw.start > range.start {
+                    *span_cursor = np.spans.partition_point(|s| s.raw.end <= range.start);
+                } else {
+                    while *span_cursor < np.spans.len() && np.spans[*span_cursor].raw.end <= range.start {
+                        *span_cursor += 1;
+                        #[cfg(test)]
+                        bump_align_source_span_steps(1);
+                    }
+                }
+                let mut idx = *span_cursor;
                 while idx < np.spans.len() && np.spans[idx].raw.start < range.end {
+                    #[cfg(test)]
+                    bump_align_source_span_steps(1);
                     let s = &np.spans[idx];
                     let lo = range.start.max(s.raw.start);
                     let hi = range.end.min(s.raw.end);
@@ -4272,49 +4363,46 @@ where
                         }
                         NormSpanKind::Object(_) | NormSpanKind::Expanded { .. } => {}
                     }
+                    if s.raw.end <= range.end {
+                        *span_cursor = idx + 1;
+                    }
                     idx += 1;
                 }
             }
-            TokPiece::Expanded { text, marker_off } => {
-                let idx = np.spans.partition_point(|s| s.raw.start < *marker_off);
+            TokPiece::Expanded { text, marker_off, span_idx, sub_start, sub_end, first_off, end_off } => {
                 let mut matched_len = 0usize;
                 let before_atoms = atoms.len();
-                if let Some(span) = np.spans.get(idx)
+                if let Some(span) = np.spans.get(*span_idx)
                     && span.raw.start == *marker_off
                     && let NormSpanKind::Expanded { sub_spans } = &span.kind
+                    && *sub_start < *sub_end
+                    && *sub_end <= sub_spans.len()
                 {
-                    let mut rem = text.as_str();
-                    for sub in sub_spans {
-                        if rem.is_empty() {
-                            break;
-                        }
+                    for (pos_in_piece, sub) in sub_spans[*sub_start..*sub_end].iter().enumerate() {
+                        #[cfg(test)]
+                        bump_align_expanded_subspan_visits(1);
+                        let is_first = pos_in_piece == 0;
+                        let is_last = *sub_start + pos_in_piece + 1 == *sub_end;
+                        let lo = if is_first { *first_off } else { 0 };
+                        let hi = if is_last { end_off.unwrap_or(sub.text.len()) } else { sub.text.len() };
                         match sub.kind {
                             ExpandedSubKind::Verbatim => {
-                                let lo = tok_norm.start.max(sub.norm.start);
-                                let hi = tok_norm.end.min(sub.norm.end);
-                                if lo < hi {
-                                    let off = lo - sub.norm.start;
+                                if lo <= hi
+                                    && let Some(slice) = sub.text.get(lo..hi)
+                                {
                                     let len = hi - lo;
-                                    if let Some(slice) = sub.text.get(off..off + len)
-                                        && let Some(rest) = rem.strip_prefix(slice)
-                                    {
-                                        let rel_start = lo.saturating_sub(base);
-                                        atoms.push(AlignAtom {
-                                            text: slice,
-                                            source: AtomSource::Expanded { marker_off: *marker_off },
-                                            rel_norm: rel_start..(rel_start + len),
-                                            kind: AlignAtomKind::Verbatim,
-                                        });
-                                        matched_len += len;
-                                        rem = rest;
-                                    }
+                                    let rel_start = (sub.norm.start + lo).saturating_sub(base);
+                                    atoms.push(AlignAtom {
+                                        text: slice,
+                                        source: AtomSource::Expanded { marker_off: *marker_off },
+                                        rel_norm: rel_start..(rel_start + len),
+                                        kind: AlignAtomKind::Verbatim,
+                                    });
+                                    matched_len += len;
                                 }
                             }
                             ExpandedSubKind::Scalar => {
-                                if sub.norm.start >= tok_norm.start
-                                    && sub.norm.end <= tok_norm.end
-                                    && let Some(rest) = rem.strip_prefix(sub.text.as_str())
-                                {
+                                if lo == 0 && hi == sub.text.len() {
                                     atoms.push(AlignAtom {
                                         text: sub.text.as_str(),
                                         source: AtomSource::Expanded { marker_off: *marker_off },
@@ -4322,16 +4410,10 @@ where
                                         kind: AlignAtomKind::Scalar,
                                     });
                                     matched_len += sub.text.len();
-                                    rem = rest;
                                 }
                             }
                             ExpandedSubKind::Whitespace => {
-                                let in_tok = if sub.norm.is_empty() {
-                                    sub.norm.start >= tok_norm.start && sub.norm.start <= tok_norm.end
-                                } else {
-                                    sub.norm.start >= tok_norm.start && sub.norm.end <= tok_norm.end
-                                };
-                                if in_tok && let Some(rest) = rem.strip_prefix(sub.text.as_str()) {
+                                if lo == 0 && hi == sub.text.len() {
                                     atoms.push(AlignAtom {
                                         text: sub.text.as_str(),
                                         source: AtomSource::Expanded { marker_off: *marker_off },
@@ -4339,12 +4421,15 @@ where
                                         kind: AlignAtomKind::Whitespace,
                                     });
                                     matched_len += sub.text.len();
-                                    rem = rest;
                                 }
                             }
                         }
                     }
+                    if *span_cursor < *span_idx {
+                        *span_cursor = *span_idx;
+                    }
                 }
+                debug_assert_eq!(matched_len, text.len(), "expanded token piece subspan coordinates out of sync");
                 if matched_len != text.len() {
                     atoms.truncate(before_atoms);
                     let rel_end = tok_norm.len();
@@ -4365,6 +4450,7 @@ struct TokSide<'a, 'b> {
     para: &'a Paragraph,
     np: &'b NormalizedPara,
     props: &'b mut SideProps<'a>,
+    span_cursor: &'b mut usize,
     tok: Option<&'b Tok<'a>>,
 }
 
@@ -4434,8 +4520,8 @@ where
             // Normalized match with differing raw bytes (e.g. "aẞbcd" <-> "aßbcd", "A\t" <-> "A "):
             // align via the shared `align_atoms` engine. Buffer results first so a FormatConflict
             // partway through the token leaves `dst` untouched and falls back cleanly to Del+Ins.
-            let atoms_a = tok_to_align_atoms(old.para, old.np, pa_pieces, norm_a);
-            let atoms_b = tok_to_align_atoms(new.para, new.np, pb_pieces, norm_b);
+            let atoms_a = tok_to_align_atoms(old.para, old.np, pa_pieces, norm_a, old.span_cursor);
+            let atoms_b = tok_to_align_atoms(new.para, new.np, pb_pieces, norm_b, new.span_cursor);
             let mut buffered: Vec<(&str, CharProps, CharProps)> = Vec::new();
             let allow_conflict = ctx.opts.formatting && !plain_revised;
             let align_res = {
@@ -4762,6 +4848,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     p.mark.fmt_change = fmt_prop_change(doc, ctx, a.mark.formatting(), &p.mark.formatting());
     let (section, _) = merge_matched_section(doc, a, b, ctx);
     p.section = section;
+    let (mut a_span_cursor, mut b_span_cursor) = (0usize, 0usize);
     let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
     while k < ops.len() {
         if ctx.tx_aborted {
@@ -4769,8 +4856,8 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         }
         match ops.get(k) {
             Some(Op::Same) => {
-                let mut old_tok = TokSide { para: a, np: &np_a, props: &mut a_props, tok: ta.get(i) };
-                let mut new_tok = TokSide { para: b, np: &np_b, props: &mut b_props, tok: tb.get(j) };
+                let mut old_tok = TokSide { para: a, np: &np_a, props: &mut a_props, span_cursor: &mut a_span_cursor, tok: ta.get(i) };
+                let mut new_tok = TokSide { para: b, np: &np_b, props: &mut b_props, span_cursor: &mut b_span_cursor, tok: tb.get(j) };
                 emit_same_tok(doc, &mut p, &mut old_tok, &mut new_tok, ctx);
                 i += 1;
                 j += 1;
@@ -4858,6 +4945,48 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     }
     p.touch();
     p
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct CompareAlignStats {
+    pub(super) expanded_subspan_visits: usize,
+    pub(super) source_span_steps: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static COMPARE_ALIGN_STATS: std::cell::Cell<CompareAlignStats> = const {
+        std::cell::Cell::new(CompareAlignStats { expanded_subspan_visits: 0, source_span_steps: 0 })
+    };
+}
+
+#[cfg(test)]
+fn bump_align_expanded_subspan_visits(delta: usize) {
+    COMPARE_ALIGN_STATS.with(|c| {
+        let mut s = c.get();
+        s.expanded_subspan_visits = s.expanded_subspan_visits.saturating_add(delta);
+        c.set(s);
+    });
+}
+
+#[cfg(test)]
+fn bump_align_source_span_steps(delta: usize) {
+    COMPARE_ALIGN_STATS.with(|c| {
+        let mut s = c.get();
+        s.source_span_steps = s.source_span_steps.saturating_add(delta);
+        c.set(s);
+    });
+}
+
+#[cfg(test)]
+pub(super) fn reset_compare_align_stats_for_test() {
+    COMPARE_ALIGN_STATS.with(|c| c.set(CompareAlignStats::default()));
+}
+
+#[cfg(test)]
+pub(super) fn take_compare_align_stats_for_test() -> CompareAlignStats {
+    COMPARE_ALIGN_STATS.with(|c| c.replace(CompareAlignStats::default()))
 }
 
 #[cfg(test)]

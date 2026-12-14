@@ -3266,3 +3266,139 @@ fn unify_reproducer_whitespace_utf8_boundary_conflict() {
         }
     }
 }
+
+#[test]
+fn unify_reproducer_expanded_field_alignment_linear_scaling() {
+    // PR #8106 unify-fix2 finding 3:
+    // Expanded-field alignment must scale linearly Θ(n) rather than rescanning `sub_spans` from 0
+    // for every matched token (Θ(n²)). Verifies structural work counters (no wall-clock checks)
+    // plus Accept/Reject correctness in both directions, both whitespace settings, word + character
+    // level, and body + VML.
+    let template = vml_shape_template();
+    let dir = TempTestDir::new("wc-6257-unify-field-scale");
+    let reg = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..Default::default() };
+
+    let make_field_para = |result: String, suffix: &str, field_props: &CharProps| -> Paragraph {
+        let mut p = Paragraph::new();
+        p.insert_object(
+            0,
+            InlineObject::Field { instr: "MERGEFIELD F".into(), result, locked: false, dirty: false, code: false, form: String::new() },
+            field_props,
+        )
+        .unwrap();
+        let at = p.len();
+        p.insert_text(at, suffix, &reg).unwrap();
+        p
+    };
+
+    let run_field_case = |n: usize, reverse: bool, in_vml: bool, ws: bool, level: &str, tag: &str| {
+        let orig_raw = make_field_para("A ".repeat(n), "old", &bold);
+        let rev_raw = make_field_para("a ".repeat(n), "new", &reg);
+        let (orig_p, rev_p) = if reverse { (&rev_raw, &orig_raw) } else { (&orig_raw, &rev_raw) };
+        let orig_doc = make_body_or_vml_doc(orig_p, in_vml, &template, None);
+        let rev_doc = make_body_or_vml_doc(rev_p, in_vml, &template, None);
+
+        let rev_path = dir.path(&format!("{tag}-rev.docx"));
+        crate::io::save_path(&rev_path, &rev_doc).unwrap();
+
+        let mut s = Session::new(orig_doc);
+        crate::cmd::tools::compare::reset_compare_align_stats_for_test();
+        let res = s
+            .run(
+                "review.compare",
+                &json!({
+                    "path": rev_path.to_string_lossy(),
+                    "caseChanges": false,
+                    "whiteSpace": ws,
+                    "formatting": true,
+                    "level": level,
+                }),
+            )
+            .unwrap();
+        let stats = crate::cmd::tools::compare::take_compare_align_stats_for_test();
+        let changes = res["changes"].as_u64().unwrap();
+        assert!(changes > 0, "{tag}: expected suffix change");
+
+        let compared = extract_target_para(&s.doc, in_vml);
+        assert!(!compared.text.contains(wordcraft_doc::para::OBJ), "{tag}: expanded field must not leak U+FFFC");
+
+        let mut s_acc = Session::new(s.doc.clone());
+        s_acc.run("review.acceptAll", &json!({})).unwrap();
+        let acc = extract_target_para(&s_acc.doc, in_vml);
+        assert_eq!(acc.plain_text(), format!("{}{}", if reverse { "A ".repeat(n) } else { "a ".repeat(n) }, if reverse { "old" } else { "new" }));
+
+        let mut s_rej = Session::new(s.doc.clone());
+        s_rej.run("review.rejectAll", &json!({})).unwrap();
+        let rej = extract_target_para(&s_rej.doc, in_vml);
+        let expected_rej_prefix = if reverse { "A ".repeat(n) } else { "a ".repeat(n) };
+        let expected_rej_suffix = if reverse { "new" } else { "old" };
+        assert_eq!(rej.plain_text(), format!("{expected_rej_prefix}{expected_rej_suffix}"));
+        // Verify original field formatting (bold forward, regular reverse) survives Reject.
+        let want_prefix_bold = if reverse { None } else { Some(true) };
+        assert_eq!(rej.props_of_char(0).bold, want_prefix_bold, "{tag}: reject must restore field prefix bold");
+        stats
+    };
+
+    // 1. Word level: 10x scale (n=50 vs n=500), both whitespace settings, both directions, body + VML.
+    let mut tag_n = 0usize;
+    for in_vml in [false, true] {
+        for ws in [true, false] {
+            for reverse in [false, true] {
+                tag_n += 1;
+                let s_small = run_field_case(50, reverse, in_vml, ws, "word", &format!("f-w-sm-{tag_n}"));
+                let s_large = run_field_case(500, reverse, in_vml, ws, "word", &format!("f-w-lg-{tag_n}"));
+                assert!(
+                    s_small.expanded_subspan_visits > 0 && s_large.expanded_subspan_visits > 0,
+                    "expanded alignment path must be exercised (vml={in_vml} ws={ws} rev={reverse})"
+                );
+                // Strictly linear: 10x input must stay well under 12x work (Θ(n²) would be ~100x = ~250k).
+                assert!(
+                    s_large.expanded_subspan_visits <= s_small.expanded_subspan_visits * 12,
+                    "expanded subspan visits grew super-linearly (vml={in_vml} ws={ws} rev={reverse}): small={} large={}",
+                    s_small.expanded_subspan_visits,
+                    s_large.expanded_subspan_visits
+                );
+                assert!(
+                    s_large.expanded_subspan_visits <= 500 * 6,
+                    "expanded subspan visits exceeded O(n) bound (vml={in_vml} ws={ws} rev={reverse}): {}",
+                    s_large.expanded_subspan_visits
+                );
+            }
+        }
+    }
+
+    // 2. Character level (within MAX_CHAR_DIFF=2000): 8x scale (n=50 vs n=400).
+    let s_char_sm = run_field_case(50, false, false, true, "character", "f-c-sm");
+    let s_char_lg = run_field_case(400, false, false, true, "character", "f-c-lg");
+    assert!(s_char_sm.expanded_subspan_visits > 0);
+    assert!(
+        s_char_lg.expanded_subspan_visits <= s_char_sm.expanded_subspan_visits * 10 && s_char_lg.expanded_subspan_visits <= 400 * 6,
+        "char-level expanded subspan visits must scale linearly: sm={} lg={}",
+        s_char_sm.expanded_subspan_visits,
+        s_char_lg.expanded_subspan_visits
+    );
+
+    // 3. Plain-text source spans also advance linearly via persistent span_cursor.
+    let run_source_case = |n: usize, tag: &str| {
+        let orig_p = Paragraph::with_text(&format!("{}old", "A ".repeat(n)), bold.clone());
+        let rev_p = Paragraph::with_text(&format!("{}new", "a ".repeat(n)), reg.clone());
+        let orig_doc = make_body_or_vml_doc(&orig_p, false, &template, None);
+        let rev_doc = make_body_or_vml_doc(&rev_p, false, &template, None);
+        let rev_path = dir.path(&format!("{tag}-rev.docx"));
+        crate::io::save_path(&rev_path, &rev_doc).unwrap();
+        let mut s = Session::new(orig_doc);
+        crate::cmd::tools::compare::reset_compare_align_stats_for_test();
+        s.run("review.compare", &json!({ "path": rev_path.to_string_lossy(), "caseChanges": false, "formatting": true, "level": "word" })).unwrap();
+        crate::cmd::tools::compare::take_compare_align_stats_for_test()
+    };
+    let src_sm = run_source_case(50, "src-sm");
+    let src_lg = run_source_case(500, "src-lg");
+    assert!(src_sm.source_span_steps > 0);
+    assert!(
+        src_lg.source_span_steps <= src_sm.source_span_steps * 12 && src_lg.source_span_steps <= 500 * 6,
+        "source span cursor steps must scale linearly: sm={} lg={}",
+        src_sm.source_span_steps,
+        src_lg.source_span_steps
+    );
+}
