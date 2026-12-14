@@ -513,4 +513,23 @@ mod tests {
             assert!(!name.chars().any(|c| ('\u{2066}'..='\u{2069}').contains(&c)), "{name:?}");
         }
     }
+
+    /// Hebrew category and series names are document text, so they stay in typing order.
+    #[test]
+    fn hebrew_default_names_stay_logical() {
+        let ctx = egui::Context::default();
+        let hebrew = crate::i18n::fixture_host(&ctx, "he", "\tCategory {n}\tקטגוריה {n}\n\tSeries {n}\tסדרה {n}\n");
+        assert!(hebrew.rtl());
+        crate::i18n::apply_language(hebrew);
+        let mut f = ChartDataForm::of(&ChartSpec::sample(ChartType::Column));
+        f.add_row();
+        f.add_series();
+        let (n_cat, n_series) = (f.categories.len().to_string(), f.names.len().to_string());
+        let category = crate::i18n::fmt_plain(tl!("Category {n}"), &[("n", &n_cat)]);
+        let series = crate::i18n::fmt_plain(tl!("Series {n}"), &[("n", &n_series)]);
+        crate::i18n::apply_language(crate::i18n::Lang::EN);
+        assert_eq!(f.categories.last().map(String::as_str), Some(category.as_str()));
+        assert_eq!(f.names.last().map(String::as_str), Some(series.as_str()));
+        assert!(category.starts_with("קטגוריה") && series.starts_with("סדרה"), "{category:?} {series:?}");
+    }
 }

@@ -903,4 +903,19 @@ mod tests {
         assert!(a.session.ribbon.qat().contains(&picked.as_str()));
         assert!(a.session.ribbon.qat().contains(&"format.bold"));
     }
+
+    /// A Hebrew query is typed in logical order. The filter matches that order, and the row it
+    /// shows is the same logical label.
+    #[test]
+    fn hebrew_command_search_matches_logical_labels() {
+        let a = app();
+        let ctx = egui::Context::default();
+        let he = crate::i18n::fixture_host(&ctx, "he", "\tBold\tמודגש\n");
+        assert!(he.rtl());
+        let hits = matching_commands(&a, "", "מודג");
+        let bold = hits.iter().find(|(id, _)| id == "format.bold").expect("Bold is found by a logical Hebrew prefix");
+        assert_eq!(bold.1, "מודגש");
+        assert!(matching_commands(&a, "", "שדגו").iter().all(|(id, _)| id != "format.bold"), "the reversed spelling is not the label");
+        crate::i18n::apply_language(crate::i18n::Lang::EN);
+    }
 }

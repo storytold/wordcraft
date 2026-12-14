@@ -93,15 +93,21 @@ pub(crate) fn style_tile_image(doc: &Document, id: &str, ppp: f32, dark_page: bo
     img
 }
 
+/// The title, heading and body a Style Sets tile lays out. Logical text: the document engine
+/// orders each line itself, so a right-to-left interface must not hand it a visually reversed string.
+fn style_set_blocks() -> Vec<Block> {
+    vec![
+        Block::Para(Paragraph::with_text(crate::i18n::tc("preview", "Title"), CharProps::default()).styled("Title")),
+        Block::Para(Paragraph::with_text(tl!("Heading 1"), CharProps::default()).styled("Heading1")),
+        Block::Para(Paragraph::with_text(tl!("Body text in a short paragraph to show spacing."), CharProps::default())),
+    ]
+}
+
 /// A Style Sets tile: a title, a heading and a paragraph in the set `name`.
 fn style_set_image(name: &str, ppp: f32, dark: bool) -> ColorImage {
     let mut s = wordcraft_engine::Session::new(Document::new());
     let _ = s.run("design.styleSet", &json!({"name": name}));
-    let blocks = vec![
-        Block::Para(Paragraph::with_text(crate::i18n::tc("preview", "Title"), CharProps::default()).styled("Title")),
-        Block::Para(Paragraph::with_text(tl!("Heading 1"), CharProps::default()).styled("Heading1")),
-        Block::Para(Paragraph::with_text(tl!("Body text in a short paragraph to show spacing."), CharProps::default())),
-    ];
+    let blocks = style_set_blocks();
     let options = SnippetOptions { width: 120.0, height: 110.0, pixels_per_point: ppp * 0.42, margin: 6.0, paper: None, dark: false };
     let Some(mut img) = snippet_blocks(&s.doc, blocks, options) else { return blank_image() };
     if dark {
@@ -425,5 +431,27 @@ mod tests {
         // "AaBbCcDd" begins at the left margin (1 point) and is whole: it is about 60 points wide.
         assert!(first < 6, "the first line starts off the tile's left edge (ink from column {first})");
         assert!(last - first > 40, "the first line is cut off by the tile's left edge (ink {first}..{last})");
+    }
+
+    /// A right-to-left interface lays the style-set sample out itself. The paragraphs keep the
+    /// catalog's typing order, so the preview is not reversed a second time.
+    #[test]
+    fn style_set_samples_stay_logical_in_hebrew() {
+        let ctx = egui::Context::default();
+        let he = crate::i18n::fixture_host(
+            &ctx,
+            "he",
+            concat!("\tHeading 1\tכותרת 1\n", "\tBody text in a short paragraph to show spacing.\tטקסט גוף בפסקה קצרה.\n", "preview\tTitle\tכותרת\n",),
+        );
+        assert!(he.rtl());
+        let texts: Vec<String> = style_set_blocks()
+            .iter()
+            .map(|b| match b {
+                Block::Para(p) => p.plain_text(),
+                Block::Table(_) => String::new(),
+            })
+            .collect();
+        assert_eq!(texts, ["כותרת", "כותרת 1", "טקסט גוף בפסקה קצרה."]);
+        crate::i18n::apply_language(crate::i18n::Lang::EN);
     }
 }

@@ -428,6 +428,42 @@ fn the_title_shows_in_a_native_frame() {
     assert!(shown, "the document title is drawn in the bar");
 }
 
+/// The document title stays on the window's centre line when the interface is right to left, and
+/// its accessible name stays in typing order (the file name and the saved/edited word together).
+#[test]
+fn the_document_title_stays_centred_in_hebrew() {
+    use egui::accesskit::Role;
+    let mut h = harness(new_app());
+    // The test build may have no Hebrew face. Centring is about the title's rect, not its glyphs.
+    h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+    let ltr = title_rect(&h);
+    let mid = ltr.center().x;
+    let Some(he) = crate::i18n::Lang::from_code("he") else {
+        eprintln!("skipped Hebrew title check: built without the craft-i18n Hebrew catalog (set CRAFT_I18N_DIR)");
+        return;
+    };
+    h.state_mut().run("ui.language", json!({"value": "he"})).unwrap();
+    crate::test_harness::frames(&mut h, 6);
+    let stem = h.state().title_stem();
+    let state = crate::i18n::tr(he, "Not saved");
+    let label = format!("{} — {state}", craft::i18n::file_name(&stem, craft::i18n::Direction::Rtl));
+    assert!(label.contains("מסמך1"), "the untitled name stays logical: {label:?}");
+    assert!(label.contains("לא נשמר"), "the status word stays logical: {label:?}");
+    assert!(!label.contains("1ךמסמ"), "the name is not visually reversed: {label:?}");
+    let title = h.get_by_role_and_label(Role::Button, &label).rect();
+    assert!((title.center().x - mid).abs() <= 1.0, "Hebrew title centre {title:?} matches the English centre {ltr:?}");
+    let autosave = h.get_by_role_and_label(Role::Switch, crate::i18n::tr(he, "AutoSave")).rect();
+    assert!(!title.intersects(autosave), "the title does not cover AutoSave ({title:?} vs {autosave:?})");
+    // A Hebrew file name is one isolate in the same logical title, still on that centre line.
+    h.state_mut().session.path = Some(std::path::PathBuf::from("טיוטה.docx"));
+    h.state_mut().session.dirty = false;
+    crate::test_harness::frames(&mut h, 4);
+    let named = format!("{} — {}", craft::i18n::file_name("טיוטה", craft::i18n::Direction::Rtl), crate::i18n::tr(he, "Saved"));
+    assert!(named.contains("טיוטה") && named.contains("נשמר"), "file name and status stay logical: {named:?}");
+    let named_rect = h.get_by_role_and_label(Role::Button, &named).rect();
+    assert!((named_rect.center().x - mid).abs() <= 1.0, "a Hebrew file name stays centred ({named_rect:?}, English was {ltr:?})");
+}
+
 /// #1945: Hide Quick Access Toolbar, the last item of the toolbar's menu, takes the toolbar's
 /// buttons and its … button out of the title bar, which keeps its title; the command brings
 /// them back.
