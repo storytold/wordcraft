@@ -1628,3 +1628,28 @@ fn a_click_in_a_window_that_kept_focus_runs_its_command_there() {
     assert_eq!(a.window_count(), 3);
     assert_eq!(text(&a), "Typed", "the new window shows the clicked window's document");
 }
+
+#[test]
+fn window_frames_keep_continuous_revisions_until_document_focus_changes() {
+    let mut rig = Rig::new();
+    let mut a = app("Background");
+    rig.frames(&mut a, 2);
+    a.run("file.new", json!({})).unwrap();
+    rig.frames(&mut a, 2);
+    let child = a.active_viewport();
+    let b = a.session.document_id();
+    a.run("review.trackChanges", json!({"value": true})).unwrap();
+    a.run("text.insert", json!({"text": "one", "raw": true})).unwrap();
+    rig.frames(&mut a, 2);
+    assert_eq!(a.session.document_id(), b);
+    a.run("text.insert", json!({"text": "two", "raw": true})).unwrap();
+    let insertions = |a: &WordApp| a.session.doc.revisions.iter().filter(|r| r.kind == wordcraft_doc::RevisionKind::Insert).count();
+    assert_eq!(insertions(&a), 1, "drawing both windows keeps the active typing group");
+    rig.focus(ViewportId::ROOT);
+    rig.frames(&mut a, 2);
+    rig.focus(child);
+    rig.frames(&mut a, 2);
+    assert_eq!(a.session.document_id(), b);
+    a.run("text.insert", json!({"text": "three", "raw": true})).unwrap();
+    assert_eq!(insertions(&a), 2, "a real focus switch ends the previous group");
+}

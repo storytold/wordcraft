@@ -59,6 +59,7 @@ pub(super) fn typing_options(s: &mut Session, text: &str) {
     if len > 0 {
         // The caret (focus) stays where typing happens; the characters after it are selected.
         s.sel = Selection { anchor: Pos { off: f.off + len, ..f.clone() }, focus: f };
+        s.begin_revision_replacement();
     }
 }
 

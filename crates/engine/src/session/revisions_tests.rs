@@ -322,3 +322,90 @@ fn continuous_revision_missing_or_reclassified_id_is_not_reused() {
     insert(&mut s, "four");
     assert_eq!(ids(&s, RevisionKind::Insert).len(), 3);
 }
+
+#[test]
+fn continuous_revision_background_drawing_keeps_typing_but_activation_ends_it() {
+    let mut s = tracked("background");
+    let a = s.document_id();
+    let b = s.add_document(Document::new());
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    insert(&mut s, "one");
+    for part in ["two", "three"] {
+        // enter_window/carry_document_state use switch_document to draw each window.
+        s.switch_document(a).unwrap();
+        assert_eq!(text(&s), "background");
+        s.switch_document(b).unwrap();
+        insert(&mut s, part);
+    }
+    assert_eq!(ids(&s, RevisionKind::Insert).len(), 1);
+    assert_eq!(text(&s), "onetwothree");
+    // An explicit activation is a user switch even if that document was just drawn.
+    s.switch_document(a).unwrap();
+    s.activate(a).unwrap();
+    s.switch_document(b).unwrap();
+    insert(&mut s, "four");
+    assert_eq!(ids(&s, RevisionKind::Insert).len(), 2);
+    s.activate(b).unwrap();
+    insert(&mut s, "five");
+    assert_eq!(ids(&s, RevisionKind::Insert).len(), 2, "activating the same editing document is unchanged");
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(text(&s), "");
+}
+
+#[test]
+fn continuous_revision_overtype_replacements_stay_separate_through_reopen() {
+    struct Clock;
+    impl Drop for Clock {
+        fn drop(&mut self) {
+            crate::cmd::TEST_NOW.with(|c| c.set(None));
+        }
+    }
+    let _clock = Clock;
+    let at = |second: u64| crate::cmd::TEST_NOW.with(|c| c.set(Some(1_794_818_004 + second)));
+    fn reopen(s: Session, docx: bool) -> Session {
+        let bytes = if docx { wordcraft_docx::write(&s.doc).unwrap() } else { serde_json::to_vec(&s.doc).unwrap() };
+        drop(s);
+        let doc = if docx { wordcraft_docx::read(&bytes).unwrap() } else { serde_json::from_slice(&bytes).unwrap() };
+        let mut s = Session::new(doc);
+        s.author = "Alice".into();
+        s
+    }
+    for docx in [false, true] {
+        let mut s = tracked("abc");
+        // Distinct dates keep this persistence case independent of craft-docx's
+        // same-author/same-date import deduplication (recorded separately).
+        at(0);
+        insert(&mut s, "one");
+        run(&mut s, "text.overtype", json!({"value": true}));
+        at(1);
+        insert(&mut s, "X");
+        assert_eq!(ids(&s, RevisionKind::Insert).len(), 2, "overtype must not reuse the preceding insertion");
+        at(2);
+        insert(&mut s, "Y");
+        assert_eq!(ids(&s, RevisionKind::Insert).len(), 3, "each replacement ends its own group");
+        run(&mut s, "text.overtype", json!({"value": false}));
+        at(3);
+        insert(&mut s, " tail");
+        insert(&mut s, " more");
+        assert_eq!(ids(&s, RevisionKind::Insert).len(), 4, "ordinary insertion resumes with a fresh continuous group");
+        let expected = text(&s);
+        let mut s = reopen(s, docx);
+        assert_eq!(text(&s), expected);
+        assert_eq!(ids(&s, RevisionKind::Insert).len(), 4);
+        s.sel = Selection::caret(Pos::body(0, expected.len()));
+        run(&mut s, "text.overtype", json!({"value": true}));
+        at(4);
+        insert(&mut s, " resumed");
+        insert(&mut s, " edit");
+        assert_eq!(ids(&s, RevisionKind::Insert).len(), 5);
+        let expected = text(&s);
+        let mut s = reopen(s, docx);
+        assert_eq!(text(&s), expected);
+        assert_eq!(ids(&s, RevisionKind::Insert).len(), 5);
+        // Accepting the original insertion must leave both replacements rejectable.
+        s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 3) };
+        run(&mut s, "review.accept", json!({}));
+        run(&mut s, "review.rejectAll", json!({}));
+        assert_eq!(text(&s), "oneabc");
+    }
+}

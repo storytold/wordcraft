@@ -7,7 +7,7 @@ use super::{Selection, Session};
 
 pub(super) struct RevisionGroup {
     command: Option<&'static str>,
-    document: u64,
+    pub(super) document: u64,
     revision: u64,
     selection: Selection,
     author: String,
@@ -51,6 +51,13 @@ impl Session {
             insert: None,
             delete: None,
         });
+    }
+
+    /// Typing options expanded the caret into an overtype replacement. Give this
+    /// replacement fresh identities and end its group when the outer command finishes.
+    pub(crate) fn begin_revision_replacement(&mut self) {
+        self.revision_group = None;
+        self.begin_revision_command("text.insert");
     }
 
     pub(super) fn finish_revision_command(&mut self, id: &str, success: bool) {

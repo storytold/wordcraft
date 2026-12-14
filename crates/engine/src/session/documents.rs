@@ -198,13 +198,12 @@ impl Session {
     /// Swap the active document's state with `d`'s: `d` then holds the document that was active.
     fn swap_doc(&mut self, d: &mut DocState) {
         crate::cmd::md_source::apply(self);
-        self.revision_group = None;
         use std::mem::swap;
         // Every field is listed, so a new one doesn't build until someone decides whether each
         // open document has its own (then it goes in `DocState` and is swapped below) or the
         // session shares it.
         let Session {
-            // An editing transaction ends on a document switch; it is not swapped back.
+            // Keyed by the editing document; rendering another window keeps it.
             revision_group: _,
             revision_depth: _,
             // Per document.
@@ -485,6 +484,10 @@ impl Session {
     /// error.
     pub fn activate(&mut self, id: u64) -> Result<(), CmdError> {
         self.switch_to(id)?;
+        // The document being drawn can differ from the one the user was editing.
+        if self.revision_group.as_ref().is_some_and(|g| g.document != id) {
+            self.revision_group = None;
+        }
         self.stop_reading_elsewhere();
         Ok(())
     }
@@ -492,7 +495,8 @@ impl Session {
     /// Make document `id` the active one, as [`Session::activate`] does, but a Read Aloud
     /// reading of another document carries on: for a front end that shows each document in a
     /// window of its own, and makes each window's document active to draw it. An id that isn't
-    /// open is an error.
+    /// open is an error. Drawing alone preserves continuous typing; user switches use
+    /// [`Session::activate`].
     pub fn switch_document(&mut self, id: u64) -> Result<(), CmdError> {
         self.switch_to(id)
     }
@@ -523,6 +527,7 @@ impl Session {
         let mut d = DocState::new(doc, untitled, view);
         let id = d.document_id;
         self.order.push(id);
+        self.revision_group = None;
         self.swap_doc(&mut d);
         self.others.push(d);
         self.stop_reading_elsewhere();

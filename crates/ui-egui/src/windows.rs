@@ -673,7 +673,13 @@ impl WordApp {
         self.prune_windows();
         self.settle_windows();
         if let Some(active) = self.windows.list.active().map(WindowId::get) {
+            let previous_doc = self.session.windows.current.and_then(|key| self.windows.get(key)).map(|w| w.doc);
             self.enter_window(active);
+            // Drawing every window is passive; only an actual focused-document change
+            // activates it for editing and ends the previous revision group.
+            if previous_doc.is_some_and(|doc| doc != self.session.document_id()) {
+                let _ = self.session.activate(self.session.document_id());
+            }
             self.session.windows.current = Some(active);
             if self.session.windows.available {
                 self.session.windows.others = self
