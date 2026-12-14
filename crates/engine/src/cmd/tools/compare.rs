@@ -3002,17 +3002,22 @@ fn collect_atom_slices<'a, 'b>(
     out
 }
 
-fn align_equal_len_atoms<'a>(
-    old_runs: &mut SideProps<'_>,
-    sa: &AlignAtom<'_>,
-    sub_a: std::ops::Range<usize>,
-    new_runs: &mut SideProps<'_>,
-    sb: &AlignAtom<'a>,
-    sub_b: std::ops::Range<usize>,
+fn all_boundaries_valid_in(slices_a: &[(Option<std::ops::Range<usize>>, &str, &CharProps)], dst_text: &str) -> bool {
+    let mut pos = 0usize;
+    for (_, text_a, _) in slices_a {
+        pos = pos.saturating_add(text_a.len());
+        if !dst_text.is_char_boundary(pos) {
+            return false;
+        }
+    }
+    pos == dst_text.len()
+}
+
+fn align_equal_len_slices<'a>(
+    slices_a: &[(Option<std::ops::Range<usize>>, &str, &CharProps)],
+    slices_b: &[(Option<std::ops::Range<usize>>, &'a str, &CharProps)],
     emit: &mut impl FnMut(Option<std::ops::Range<usize>>, &'a str, &CharProps, &CharProps),
 ) {
-    let slices_a = collect_atom_slices(old_runs, sa, sub_a);
-    let slices_b = collect_atom_slices(new_runs, sb, sub_b);
     let (mut ia, mut off_a) = (0usize, 0usize);
     let (mut ib, mut off_b) = (0usize, 0usize);
     while ia < slices_a.len() && ib < slices_b.len() {
@@ -3038,6 +3043,20 @@ fn align_equal_len_atoms<'a>(
     }
 }
 
+fn align_equal_len_atoms<'a>(
+    old_runs: &mut SideProps<'_>,
+    sa: &AlignAtom<'_>,
+    sub_a: std::ops::Range<usize>,
+    new_runs: &mut SideProps<'_>,
+    sb: &AlignAtom<'a>,
+    sub_b: std::ops::Range<usize>,
+    emit: &mut impl FnMut(Option<std::ops::Range<usize>>, &'a str, &CharProps, &CharProps),
+) {
+    let slices_a = collect_atom_slices(old_runs, sa, sub_a);
+    let slices_b = collect_atom_slices(new_runs, sb, sub_b);
+    align_equal_len_slices(&slices_a, &slices_b, emit);
+}
+
 fn align_whitespace_atoms<'a>(
     old_runs: &mut SideProps<'_>,
     old_mark: &CharProps,
@@ -3047,16 +3066,22 @@ fn align_whitespace_atoms<'a>(
     allow_conflict: bool,
     emit: &mut impl FnMut(Option<std::ops::Range<usize>>, &'a str, &CharProps, &CharProps),
 ) -> Result<(), FormatConflict> {
-    if sa.text.len() == sb.text.len() {
-        align_equal_len_atoms(old_runs, sa, 0..sa.text.len(), new_runs, sb, 0..sb.text.len(), emit);
+    let old_slices = collect_atom_slices(old_runs, sa, 0..sa.text.len());
+    if sa.text.len() == sb.text.len() && all_boundaries_valid_in(&old_slices, sb.text) {
+        let new_slices = collect_atom_slices(new_runs, sb, 0..sb.text.len());
+        align_equal_len_slices(&old_slices, &new_slices, emit);
         return Ok(());
     }
-    let old_slices = collect_atom_slices(old_runs, sa, 0..sa.text.len());
     let first_props = old_slices.first().map(|s| s.2).unwrap_or(old_mark);
-    if allow_conflict {
-        let first_fmt = first_props.formatting();
-        if old_slices.iter().skip(1).any(|s| s.2.formatting() != first_fmt) {
-            return Err(FormatConflict);
+    if allow_conflict && old_slices.len() > 1 {
+        let mut first_fmt: Option<CharProps> = None;
+        for (_, _, props) in old_slices.iter().skip(1) {
+            if !std::ptr::eq(first_props, *props) {
+                let fmt = first_fmt.get_or_insert_with(|| first_props.formatting());
+                if props.formatting() != *fmt {
+                    return Err(FormatConflict);
+                }
+            }
         }
     }
     for (new_raw, new_text, new_props) in collect_atom_slices(new_runs, sb, 0..sb.text.len()) {

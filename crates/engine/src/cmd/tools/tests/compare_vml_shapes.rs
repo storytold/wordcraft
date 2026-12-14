@@ -2481,20 +2481,12 @@ fn run_compare_endpoints(
     let changes = res["changes"].as_u64().unwrap();
     let compared = extract_target_para(&s.doc, in_vml);
 
-    let (accepted, rejected) = if in_vml {
-        let bytes = wordcraft_docx::write(&s.doc).unwrap();
-        let mut acc = Session::new(wordcraft_docx::read(&bytes).unwrap());
-        acc.run("review.acceptAll", &json!({})).unwrap();
-        let mut rej = Session::new(wordcraft_docx::read(&bytes).unwrap());
-        rej.run("review.rejectAll", &json!({})).unwrap();
-        (extract_target_para(&acc.doc, true), extract_target_para(&rej.doc, true))
-    } else {
-        let mut acc = Session::new(s.doc.clone());
-        acc.run("review.acceptAll", &json!({})).unwrap();
-        let mut rej = Session::new(s.doc.clone());
-        rej.run("review.rejectAll", &json!({})).unwrap();
-        (extract_target_para(&acc.doc, false), extract_target_para(&rej.doc, false))
-    };
+    let bytes = wordcraft_docx::write(&s.doc).unwrap();
+    let mut acc = Session::new(wordcraft_docx::read(&bytes).unwrap());
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    let mut rej = Session::new(wordcraft_docx::read(&bytes).unwrap());
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    let (accepted, rejected) = (extract_target_para(&acc.doc, in_vml), extract_target_para(&rej.doc, in_vml));
     (changes, compared, accepted, rejected)
 }
 
@@ -3151,4 +3143,118 @@ fn unify_reproducer_moved_image_and_expanded_field_object_boundaries() {
     let p = s.doc.body[0].as_para().unwrap();
     assert!(!p.text.contains(wordcraft_doc::para::OBJ), "expanded field tokens must never leak U+FFFC into text runs");
     assert_eq!(p.final_text(), "premidpost new");
+}
+
+#[test]
+fn unify_reproducer_whitespace_utf8_boundary_conflict() {
+    // PR #8106 unify-fix2 finding 1:
+    // Equal byte lengths ("  " vs "\u{00A0}", both 2 UTF-8 bytes) where an old run boundary
+    // (between the two ASCII spaces) falls inside the multi-byte NBSP in the revised paragraph
+    // must never slice mid-codepoint and panic; with formatting=true it falls back to reversible
+    // Del+Ins on the conflicting direction, and completes cleanly in both directions, body + VML,
+    // word + character level, both matched-paragraph and changed-suffix token paths.
+    let template = vml_shape_template();
+    let dir = TempTestDir::new("wc-6257-unify-ws-utf8");
+    let reg = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..Default::default() };
+
+    let ab_bold_sp2 = make_para_runs(&[("A ", reg.clone()), (" ", bold.clone()), ("B", reg.clone())]);
+    let ab_nbsp_reg = Paragraph::with_text("A\u{00A0}B", reg.clone());
+    let ab_bold_sp2_old = make_para_runs(&[("A ", reg.clone()), (" ", bold.clone()), ("B old", reg.clone())]);
+    let ab_nbsp_reg_new = Paragraph::with_text("A\u{00A0}B new", reg.clone());
+
+    let mut tag_n = 0usize;
+    for in_vml in [false, true] {
+        // 1. Matched-paragraph path: "A "+bold(" ")+"B" <-> "A\u{00A0}B"
+        for (dir_label, orig_p, rev_p, want_acc_text, want_acc_bold, want_rej_text, want_rej_bold) in [
+            ("fwd", &ab_bold_sp2, &ab_nbsp_reg, "A\u{00A0}B", vec![None; 3], "A  B", vec![None, None, Some(true), None]),
+            ("rev", &ab_nbsp_reg, &ab_bold_sp2, "A  B", vec![None, None, Some(true), None], "A  B", vec![None; 4]),
+        ] {
+            let orig_doc = make_body_or_vml_doc(orig_p, in_vml, &template, None);
+            let rev_doc = make_body_or_vml_doc(rev_p, in_vml, &template, None);
+            for level in ["word", "character"] {
+                tag_n += 1;
+                let (changes, _, acc, rej) = run_compare_endpoints(
+                    &orig_doc,
+                    &rev_doc,
+                    in_vml,
+                    &json!({ "whiteSpace": false, "formatting": true, "level": level }),
+                    &dir,
+                    &format!("ws-utf8-m-fmt-{tag_n}"),
+                );
+                assert!(changes > 0, "ws-utf8 matched {dir_label} vml={in_vml} level={level}: must report formatting change");
+                assert_eq!(acc.plain_text(), want_acc_text, "ws-utf8 matched {dir_label} vml={in_vml} level={level} accept text");
+                assert_eq!(char_bolds(&acc), want_acc_bold, "ws-utf8 matched {dir_label} vml={in_vml} level={level} accept bold");
+                assert_eq!(rej.plain_text(), want_rej_text, "ws-utf8 matched {dir_label} vml={in_vml} level={level} reject text");
+                assert_eq!(char_bolds(&rej), want_rej_bold, "ws-utf8 matched {dir_label} vml={in_vml} level={level} reject bold");
+
+                tag_n += 1;
+                let (changes_nf, _, acc_nf, rej_nf) = run_compare_endpoints(
+                    &orig_doc,
+                    &rev_doc,
+                    in_vml,
+                    &json!({ "whiteSpace": false, "formatting": false, "level": level }),
+                    &dir,
+                    &format!("ws-utf8-m-nofmt-{tag_n}"),
+                );
+                assert_eq!(changes_nf, 0, "ws-utf8 matched {dir_label} vml={in_vml} level={level} fmt=false: expected 0 changes");
+                assert_eq!(acc_nf.plain_text(), want_acc_text);
+                assert_eq!(rej_nf.plain_text(), want_acc_text);
+            }
+        }
+
+        // 2. Changed-suffix token path: "A "+bold(" ")+"B old" <-> "A\u{00A0}B new"
+        for (dir_label, orig_p, rev_p, want_acc_text, want_acc_bold, want_rej_text, want_rej_bold) in [
+            (
+                "fwd",
+                &ab_bold_sp2_old,
+                &ab_nbsp_reg_new,
+                "A\u{00A0}B new",
+                vec![None; 7],
+                "A  B old",
+                vec![None, None, Some(true), None, None, None, None, None],
+            ),
+            (
+                "rev",
+                &ab_nbsp_reg_new,
+                &ab_bold_sp2_old,
+                "A  B old",
+                vec![None, None, Some(true), None, None, None, None, None],
+                "A  B new",
+                vec![None; 8],
+            ),
+        ] {
+            let orig_doc = make_body_or_vml_doc(orig_p, in_vml, &template, None);
+            let rev_doc = make_body_or_vml_doc(rev_p, in_vml, &template, None);
+            for level in ["word", "character"] {
+                tag_n += 1;
+                let (changes, _, acc, rej) = run_compare_endpoints(
+                    &orig_doc,
+                    &rev_doc,
+                    in_vml,
+                    &json!({ "whiteSpace": false, "formatting": true, "level": level }),
+                    &dir,
+                    &format!("ws-utf8-s-fmt-{tag_n}"),
+                );
+                assert!(changes > 0, "ws-utf8 suffix {dir_label} vml={in_vml} level={level}");
+                assert_eq!(acc.plain_text(), want_acc_text, "ws-utf8 suffix {dir_label} vml={in_vml} level={level} accept text");
+                assert_eq!(char_bolds(&acc), want_acc_bold, "ws-utf8 suffix {dir_label} vml={in_vml} level={level} accept bold");
+                assert_eq!(rej.plain_text(), want_rej_text, "ws-utf8 suffix {dir_label} vml={in_vml} level={level} reject text");
+                assert_eq!(char_bolds(&rej), want_rej_bold, "ws-utf8 suffix {dir_label} vml={in_vml} level={level} reject bold");
+
+                tag_n += 1;
+                let (changes_nf, _, acc_nf, rej_nf) = run_compare_endpoints(
+                    &orig_doc,
+                    &rev_doc,
+                    in_vml,
+                    &json!({ "whiteSpace": false, "formatting": false, "level": level }),
+                    &dir,
+                    &format!("ws-utf8-s-nofmt-{tag_n}"),
+                );
+                assert!(changes_nf > 0, "ws-utf8 suffix {dir_label} vml={in_vml} level={level} fmt=false");
+                assert_eq!(acc_nf.plain_text(), want_acc_text);
+                assert_eq!(rej_nf.plain_text().split_whitespace().collect::<Vec<_>>(), orig_p.plain_text().split_whitespace().collect::<Vec<_>>());
+            }
+        }
+    }
 }
