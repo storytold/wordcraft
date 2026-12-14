@@ -3402,3 +3402,199 @@ fn unify_reproducer_expanded_field_alignment_linear_scaling() {
         src_lg.source_span_steps
     );
 }
+
+fn run_compare_with_align_stats(
+    orig_p: &Paragraph,
+    rev_p: &Paragraph,
+    in_vml: bool,
+    template: &InlineObject,
+    dir: &TempTestDir,
+    level: &str,
+    tag: &str,
+) -> (u64, Paragraph, Paragraph, crate::cmd::tools::compare::CompareAlignStats) {
+    let orig_doc = make_body_or_vml_doc(orig_p, in_vml, template, None);
+    let rev_doc = make_body_or_vml_doc(rev_p, in_vml, template, None);
+    let rev_path = dir.path(&format!("{tag}-rev.docx"));
+    crate::io::save_path(&rev_path, &rev_doc).unwrap();
+    let mut s = Session::new(orig_doc);
+    crate::cmd::tools::compare::reset_compare_align_stats_for_test();
+    let res = s
+        .run(
+            "review.compare",
+            &json!({
+                "path": rev_path.to_string_lossy(),
+                "caseChanges": false,
+                "formatting": true,
+                "level": level,
+            }),
+        )
+        .unwrap();
+    let stats = crate::cmd::tools::compare::take_compare_align_stats_for_test();
+    let changes = res["changes"].as_u64().unwrap();
+    let mut s_acc = Session::new(s.doc.clone());
+    s_acc.run("review.acceptAll", &json!({})).unwrap();
+    let mut s_rej = Session::new(s.doc.clone());
+    s_rej.run("review.rejectAll", &json!({})).unwrap();
+    (changes, extract_target_para(&s_acc.doc, in_vml), extract_target_para(&s_rej.doc, in_vml), stats)
+}
+
+#[test]
+fn unify_reproducer_conflict_buffer_and_char_props_constant_materialization() {
+    // PR #8106 unify-fix2 finding 4:
+    // Buffering borrowed run references and coalescing adjacent identical `(old_p, new_p)` pairs
+    // before materializing `CharProps` must keep conflict-buffer entries and `CharProps`
+    // materializations O(1) per run (independent of character count `n`), preventing Θ(nm)
+    // multiplication of owned `font`/`link` strings on single long words (word & character level,
+    // body & VML, both directions).
+    let template = vml_shape_template();
+    let dir = TempTestDir::new("wc-6257-unify-props-scale");
+
+    let owned_font = "Liberation Serif".to_string();
+    let owned_link = format!("https://example.invalid/{}", "p".repeat(512));
+    let heavy_reg = CharProps { font: Some(owned_font.clone()), link: Some(owned_link.clone()), ..Default::default() };
+    let heavy_bold = CharProps { font: Some(owned_font), link: Some(owned_link), bold: Some(true), ..Default::default() };
+
+    let mut tag_n = 0usize;
+    for in_vml in [false, true] {
+        for (fmt_label, orig_props, rev_props) in [("same-fmt", &heavy_reg, &heavy_reg), ("bold-diff", &heavy_bold, &heavy_reg)] {
+            for reverse in [false, true] {
+                for (level, n_small, n_large) in [("word", 50usize, 5000usize), ("character", 50usize, 1500usize)] {
+                    tag_n += 1;
+                    let make_pair = |n: usize| {
+                        let up = Paragraph::with_text(&format!("{} old", "A".repeat(n)), orig_props.clone());
+                        let lo = Paragraph::with_text(&format!("{} new", "a".repeat(n)), rev_props.clone());
+                        if reverse { (lo, up) } else { (up, lo) }
+                    };
+                    let (orig_sm, rev_sm) = make_pair(n_small);
+                    let (orig_lg, rev_lg) = make_pair(n_large);
+                    let (ch_sm, acc_sm, rej_sm, st_sm) =
+                        run_compare_with_align_stats(&orig_sm, &rev_sm, in_vml, &template, &dir, level, &format!("lw-sm-{tag_n}"));
+                    let (ch_lg, acc_lg, rej_lg, st_lg) =
+                        run_compare_with_align_stats(&orig_lg, &rev_lg, in_vml, &template, &dir, level, &format!("lw-lg-{tag_n}"));
+
+                    assert!(ch_sm > 0 && ch_lg > 0);
+                    assert_eq!(acc_sm.plain_text(), rev_sm.plain_text());
+                    assert_eq!(acc_lg.plain_text(), rev_lg.plain_text());
+                    assert_eq!(acc_lg.props_of_char(0).font, rev_lg.props_of_char(0).font);
+                    assert_eq!(acc_lg.props_of_char(0).link, rev_lg.props_of_char(0).link);
+                    assert_eq!(acc_lg.props_of_char(0).bold, rev_lg.props_of_char(0).bold);
+                    assert_eq!(rej_lg.props_of_char(0).bold, orig_lg.props_of_char(0).bold);
+                    assert_eq!(rej_sm.props_of_char(0).bold, orig_sm.props_of_char(0).bold);
+
+                    // Peak coalesced conflict buffer (per token) and CharProps materializations must be O(1) independent of n.
+                    assert_eq!(
+                        st_lg.conflict_buf_max_runs, 1,
+                        "peak buffered runs must be 1 on single-run word ({fmt_label} vml={in_vml} rev={reverse} level={level}): lg={st_lg:?}"
+                    );
+                    assert_eq!(
+                        st_lg.conflict_buf_max_pieces, 1,
+                        "peak buffered raw pieces must coalesce to 1 on single-run word ({fmt_label} vml={in_vml} rev={reverse} level={level}): lg={st_lg:?}"
+                    );
+                    if level == "word" {
+                        assert_eq!(
+                            st_lg.conflict_buf_entries, st_sm.conflict_buf_entries,
+                            "total conflict_buf_entries must be O(1) at word level ({fmt_label} vml={in_vml} rev={reverse}): sm={st_sm:?} lg={st_lg:?}"
+                        );
+                    }
+                    assert_eq!(
+                        st_lg.char_props_materialized, st_sm.char_props_materialized,
+                        "char_props_materialized must be O(1) on single long word ({fmt_label} vml={in_vml} rev={reverse} level={level}): sm={st_sm:?} lg={st_lg:?}"
+                    );
+                    assert!(
+                        st_lg.char_props_materialized <= 8,
+                        "expected constant materializations, got {} ({fmt_label} vml={in_vml} rev={reverse} level={level})",
+                        st_lg.char_props_materialized
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unify_reproducer_matched_para_field_and_conflict_constant_materialization() {
+    // PR #8106 unify-fix2 finding 4 (continued):
+    // Verifies O(1) `CharProps` materialization on:
+    //   1. Matched-paragraph single long word (`compare_normalized_formatting` & `para_fmt_key_from_norm`)
+    //   2. Many-word expanded field (`"A ".repeat(n)` vs `"a ".repeat(n)`)
+    //   3. Mid-word `FormatConflict` fallback after a long case-folded prefix
+    let template = vml_shape_template();
+    let dir = TempTestDir::new("wc-6257-unify-props-scale2");
+
+    let owned_font = "Liberation Serif".to_string();
+    let owned_link = format!("https://example.invalid/{}", "p".repeat(512));
+    let heavy_reg = CharProps { font: Some(owned_font.clone()), link: Some(owned_link.clone()), ..Default::default() };
+    let heavy_bold = CharProps { font: Some(owned_font), link: Some(owned_link), bold: Some(true), ..Default::default() };
+
+    // 1. Matched-paragraph single long word (`compare_normalized_formatting` + `para_fmt_key_from_norm`).
+    for in_vml in [false, true] {
+        let orig_sm = Paragraph::with_text(&"A".repeat(50), heavy_bold.clone());
+        let rev_sm = Paragraph::with_text(&"a".repeat(50), heavy_reg.clone());
+        let orig_lg = Paragraph::with_text(&"A".repeat(5000), heavy_bold.clone());
+        let rev_lg = Paragraph::with_text(&"a".repeat(5000), heavy_reg.clone());
+        let (ch_sm, acc_sm, rej_sm, st_sm) =
+            run_compare_with_align_stats(&orig_sm, &rev_sm, in_vml, &template, &dir, "word", &format!("mp-sm-{in_vml}"));
+        let (ch_lg, acc_lg, rej_lg, st_lg) =
+            run_compare_with_align_stats(&orig_lg, &rev_lg, in_vml, &template, &dir, "word", &format!("mp-lg-{in_vml}"));
+        assert!(ch_sm > 0 && ch_lg > 0);
+        assert_eq!(acc_sm.props_of_char(0).bold, None);
+        assert_eq!(rej_sm.props_of_char(0).bold, Some(true));
+        assert_eq!(acc_lg.props_of_char(0).bold, None);
+        assert_eq!(rej_lg.props_of_char(0).bold, Some(true));
+        assert_eq!(
+            st_lg.char_props_materialized, st_sm.char_props_materialized,
+            "matched-paragraph CharProps materializations must be O(1) (vml={in_vml}): sm={st_sm:?} lg={st_lg:?}"
+        );
+        assert!(st_lg.char_props_materialized <= 8);
+    }
+
+    // 2. Many-word expanded field: O(1) CharProps materialization across all n words in one run.
+    let make_field_para = |result: String, suffix: &str, props: &CharProps| -> Paragraph {
+        let mut p = Paragraph::new();
+        p.insert_object(
+            0,
+            InlineObject::Field { instr: "MERGEFIELD F".into(), result, locked: false, dirty: false, code: false, form: String::new() },
+            props,
+        )
+        .unwrap();
+        let at = p.len();
+        p.insert_text(at, suffix, props).unwrap();
+        p
+    };
+    for in_vml in [false, true] {
+        for (fmt_label, orig_props, rev_props) in [("same-fmt", &heavy_reg, &heavy_reg), ("bold-diff", &heavy_bold, &heavy_reg)] {
+            let orig_sm = make_field_para("A ".repeat(50), "old", orig_props);
+            let rev_sm = make_field_para("a ".repeat(50), "new", rev_props);
+            let orig_lg = make_field_para("A ".repeat(500), "old", orig_props);
+            let rev_lg = make_field_para("a ".repeat(500), "new", rev_props);
+            let (_, acc_lg, rej_lg, st_lg) =
+                run_compare_with_align_stats(&orig_lg, &rev_lg, in_vml, &template, &dir, "word", &format!("fld-lg-{fmt_label}-{in_vml}"));
+            let (_, _, _, st_sm) =
+                run_compare_with_align_stats(&orig_sm, &rev_sm, in_vml, &template, &dir, "word", &format!("fld-sm-{fmt_label}-{in_vml}"));
+            assert_eq!(acc_lg.plain_text(), format!("{}new", "a ".repeat(500)));
+            assert_eq!(rej_lg.props_of_char(0).bold, orig_props.bold);
+            assert_eq!(
+                st_lg.char_props_materialized, st_sm.char_props_materialized,
+                "many-word expanded field CharProps materializations must be O(1) ({fmt_label} vml={in_vml}): sm={st_sm:?} lg={st_lg:?}"
+            );
+            assert!(st_lg.char_props_materialized <= 8);
+        }
+    }
+
+    // 3. Mid-word FormatConflict after a long prefix: reversible Del+Ins fallback with O(1) conflict buffer.
+    let make_conflict_pair = |n: usize| {
+        let orig =
+            make_para_runs(&[(&format!("{}i", "A".repeat(n)), heavy_reg.clone()), ("\u{307}", heavy_bold.clone()), (" old", heavy_reg.clone())]);
+        let rev = Paragraph::with_text(&format!("{}İ new", "a".repeat(n)), heavy_reg.clone());
+        (orig, rev)
+    };
+    let (c_orig_sm, c_rev_sm) = make_conflict_pair(50);
+    let (c_orig_lg, c_rev_lg) = make_conflict_pair(2000);
+    let (_, c_acc, c_rej, c_st_lg) = run_compare_with_align_stats(&c_orig_lg, &c_rev_lg, false, &template, &dir, "word", "conf-lg");
+    let (_, _, _, c_st_sm) = run_compare_with_align_stats(&c_orig_sm, &c_rev_sm, false, &template, &dir, "word", "conf-sm");
+    assert_eq!(c_acc.plain_text(), c_rev_lg.plain_text());
+    assert_eq!(c_rej.plain_text(), c_orig_lg.plain_text());
+    assert_eq!(c_rej.props_of_char(2001).bold, Some(true), "combining dot bold must survive conflict fallback Reject");
+    assert_eq!(c_st_lg.conflict_buf_entries, c_st_sm.conflict_buf_entries, "conflict buffer before fallback must stay O(1)");
+    assert_eq!(c_st_lg.char_props_materialized, c_st_sm.char_props_materialized, "materializations on conflict fallback must stay O(1)");
+}

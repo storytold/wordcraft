@@ -2411,86 +2411,205 @@ fn block_key_eq(a: &BlockKey, b: &BlockKey, seen: &mut std::collections::HashMap
     }
 }
 
+/// Compares the formatting fields of two [`CharProps`] (everything except `link`, `ins`, `del`,
+/// and `fmt_change`, matching [`CharProps::formatting`]) without cloning owned strings such as
+/// `font`, `style`, or `link`.
+fn char_props_formatting_eq(a: &CharProps, b: &CharProps) -> bool {
+    if std::ptr::eq(a, b) {
+        return true;
+    }
+    let CharProps {
+        style,
+        font,
+        sym_font,
+        size,
+        bold,
+        italic,
+        underline,
+        underline_color,
+        strike,
+        double_strike,
+        color,
+        highlight,
+        shading,
+        border,
+        vert_align,
+        caps,
+        small_caps,
+        hidden,
+        web_hidden,
+        snap_to_grid,
+        spacing,
+        scale,
+        position,
+        kern,
+        emphasis,
+        ligatures,
+        outline,
+        shadow,
+        emboss,
+        engrave,
+        text_effects,
+        lang,
+        no_proof,
+        rtl,
+        cs,
+        font_cs,
+        font_ea,
+        font_ea_theme,
+        size_cs,
+        bold_cs,
+        italic_cs,
+        lang_bidi,
+        lang_ea,
+        east_asian_layout,
+        link: _,
+        ins: _,
+        del: _,
+        fmt_change: _,
+    } = a;
+    *style == b.style
+        && *font == b.font
+        && *sym_font == b.sym_font
+        && *size == b.size
+        && *bold == b.bold
+        && *italic == b.italic
+        && *underline == b.underline
+        && *underline_color == b.underline_color
+        && *strike == b.strike
+        && *double_strike == b.double_strike
+        && *color == b.color
+        && *highlight == b.highlight
+        && *shading == b.shading
+        && *border == b.border
+        && *vert_align == b.vert_align
+        && *caps == b.caps
+        && *small_caps == b.small_caps
+        && *hidden == b.hidden
+        && *web_hidden == b.web_hidden
+        && *snap_to_grid == b.snap_to_grid
+        && *spacing == b.spacing
+        && *scale == b.scale
+        && *position == b.position
+        && *kern == b.kern
+        && *emphasis == b.emphasis
+        && *ligatures == b.ligatures
+        && *outline == b.outline
+        && *shadow == b.shadow
+        && *emboss == b.emboss
+        && *engrave == b.engrave
+        && *text_effects == b.text_effects
+        && *lang == b.lang
+        && *no_proof == b.no_proof
+        && *rtl == b.rtl
+        && *cs == b.cs
+        && *font_cs == b.font_cs
+        && *font_ea == b.font_ea
+        && *font_ea_theme == b.font_ea_theme
+        && *size_cs == b.size_cs
+        && *bold_cs == b.bold_cs
+        && *italic_cs == b.italic_cs
+        && *lang_bidi == b.lang_bidi
+        && *lang_ea == b.lang_ea
+        && *east_asian_layout == b.east_asian_layout
+}
+
 /// Coalesced formatting signature for a paragraph in normalized coordinates, derived directly from
 /// a [`NormalizedPara`] so length-changing / contextual case folds (`"ẞ"` -> `"ß"`, `"ΟΣ"` -> `"ος"`)
 /// and uniform collapsed whitespace (`"A B"` <-> `"A  B"`) compare equal while mixed-formatting
 /// whitespace (`"A  B"` bold 2nd space) and distinct edge whitespace stay distinguishable.
 fn para_fmt_key_from_norm(p: &Paragraph, np: &NormalizedPara) -> ParaFmtKey {
-    let mut side = SideProps::new(p);
-    let mut runs: Vec<FmtSegment> = Vec::new();
-
-    let push_uniform = |runs: &mut Vec<FmtSegment>, len: usize, fmt: CharProps| {
+    fn push_uniform<'a>(runs: &mut Vec<FmtSegment>, last_src: &mut Option<&'a CharProps>, len: usize, props: &'a CharProps) {
         if len == 0 {
             return;
         }
         if let Some(FmtSegment::Uniform(prev_len, prev_fmt)) = runs.last_mut()
-            && **prev_fmt == fmt
+            && (last_src.is_some_and(|src| std::ptr::eq(src, props)) || char_props_formatting_eq(prev_fmt, props))
         {
             *prev_len = prev_len.saturating_add(len);
-        } else {
-            runs.push(FmtSegment::Uniform(len, Box::new(fmt)));
+            *last_src = Some(props);
+            return;
         }
-    };
+        #[cfg(test)]
+        bump_char_props_materialized(1);
+        runs.push(FmtSegment::Uniform(len, Box::new(props.formatting())));
+        *last_src = Some(props);
+    }
 
-    let coalesced_raw_fmt = |side: &mut SideProps<'_>, range: std::ops::Range<usize>| -> Vec<(usize, CharProps)> {
-        let mut out: Vec<(usize, CharProps)> = Vec::new();
+    fn coalesced_raw_refs<'a>(side: &mut SideProps<'a>, range: std::ops::Range<usize>) -> Vec<(usize, &'a CharProps)> {
+        let mut out: Vec<(usize, &'a CharProps)> = Vec::new();
         side.for_each_slice(range, |sub, props| {
-            let fmt = props.formatting();
-            if let Some((prev_len, prev_fmt)) = out.last_mut()
-                && *prev_fmt == fmt
+            if let Some((prev_len, prev_props)) = out.last_mut()
+                && char_props_formatting_eq(prev_props, props)
             {
                 *prev_len = prev_len.saturating_add(sub.len());
             } else {
-                out.push((sub.len(), fmt));
+                out.push((sub.len(), props));
             }
         });
         out
+    }
+
+    let mut side = SideProps::new(p);
+    let mut runs: Vec<FmtSegment> = Vec::new();
+    let mut last_uniform_src: Option<&CharProps> = None;
+
+    let materialize_raw_runs = |refs: Vec<(usize, &CharProps)>| -> Vec<(usize, CharProps)> {
+        refs.into_iter()
+            .map(|(len, props)| {
+                #[cfg(test)]
+                bump_char_props_materialized(1);
+                (len, props.formatting())
+            })
+            .collect()
     };
 
     for (span_idx, span) in np.spans.iter().enumerate() {
         match &span.kind {
             NormSpanKind::Verbatim | NormSpanKind::Object(_) => {
-                for (len, fmt) in coalesced_raw_fmt(&mut side, span.raw.clone()) {
-                    push_uniform(&mut runs, len, fmt);
+                for (len, props) in coalesced_raw_refs(&mut side, span.raw.clone()) {
+                    push_uniform(&mut runs, &mut last_uniform_src, len, props);
                 }
             }
             NormSpanKind::Scalar => {
-                let fmt = side.run_props(span.raw.start).formatting();
-                push_uniform(&mut runs, span.norm.len(), fmt);
+                let props = side.run_props(span.raw.start);
+                push_uniform(&mut runs, &mut last_uniform_src, span.norm.len(), props);
             }
             NormSpanKind::Whitespace => {
-                let raw_runs = coalesced_raw_fmt(&mut side, span.raw.clone());
+                let raw_refs = coalesced_raw_refs(&mut side, span.raw.clone());
                 if !span.norm.is_empty() {
-                    if raw_runs.len() == 1 {
-                        if let Some((_, fmt)) = raw_runs.into_iter().next() {
-                            push_uniform(&mut runs, span.norm.len(), fmt);
+                    if raw_refs.len() == 1 {
+                        if let Some((_, props)) = raw_refs.into_iter().next() {
+                            push_uniform(&mut runs, &mut last_uniform_src, span.norm.len(), props);
                         }
-                    } else if !raw_runs.is_empty() {
-                        runs.push(FmtSegment::SplitWhitespace { norm_len: span.norm.len(), raw_runs });
+                    } else if !raw_refs.is_empty() {
+                        runs.push(FmtSegment::SplitWhitespace { norm_len: span.norm.len(), raw_runs: materialize_raw_runs(raw_refs) });
+                        last_uniform_src = None;
                     }
                 } else {
-                    let adj_fmt = if span_idx == 0 {
-                        np.spans.get(1).map(|next| side.run_props_at(next.raw.start).formatting()).unwrap_or_else(|| p.mark.formatting())
+                    let adj_props = if span_idx == 0 {
+                        np.spans.get(1).map(|next| side.run_props_at(next.raw.start)).unwrap_or(&p.mark)
                     } else {
-                        np.spans
-                            .get(span_idx - 1)
-                            .map(|prev| side.run_props_at(prev.raw.end.saturating_sub(1)).formatting())
-                            .unwrap_or_else(|| p.mark.formatting())
+                        np.spans.get(span_idx - 1).map(|prev| side.run_props_at(prev.raw.end.saturating_sub(1))).unwrap_or(&p.mark)
                     };
-                    if raw_runs.len() == 1 {
-                        if let Some((_, fmt)) = raw_runs.into_iter().next()
-                            && fmt != adj_fmt
+                    if raw_refs.len() == 1 {
+                        if let Some((_, props)) = raw_refs.into_iter().next()
+                            && !char_props_formatting_eq(props, adj_props)
                         {
-                            runs.push(FmtSegment::EdgeWhitespace { raw_runs: vec![(0, fmt)] });
+                            #[cfg(test)]
+                            bump_char_props_materialized(1);
+                            runs.push(FmtSegment::EdgeWhitespace { raw_runs: vec![(0, props.formatting())] });
+                            last_uniform_src = None;
                         }
-                    } else if raw_runs.len() > 1 {
-                        runs.push(FmtSegment::EdgeWhitespace { raw_runs });
+                    } else if raw_refs.len() > 1 {
+                        runs.push(FmtSegment::EdgeWhitespace { raw_runs: materialize_raw_runs(raw_refs) });
+                        last_uniform_src = None;
                     }
                 }
             }
             NormSpanKind::Expanded { .. } => {
-                let fmt = side.run_props(span.raw.start).formatting();
-                push_uniform(&mut runs, span.norm.len(), fmt);
+                let props = side.run_props(span.raw.start);
+                push_uniform(&mut runs, &mut last_uniform_src, span.norm.len(), props);
             }
         }
     }
@@ -2988,14 +3107,14 @@ fn atom_last_props<'a>(runs: &SideProps<'a>, atom: &AlignAtom<'_>) -> &'a CharPr
     }
 }
 
-fn collect_atom_slices<'a, 'b>(
+fn for_each_atom_slice<'a, 'b>(
     runs: &mut SideProps<'b>,
     atom: &AlignAtom<'a>,
     sub: std::ops::Range<usize>,
-) -> Vec<(Option<std::ops::Range<usize>>, &'a str, &'b CharProps)> {
-    let mut out = Vec::new();
+    mut f: impl FnMut(Option<std::ops::Range<usize>>, &'a str, &'b CharProps),
+) {
     if sub.start >= sub.end {
-        return out;
+        return;
     }
     match atom.source {
         AtomSource::Raw(start, _) => {
@@ -3003,14 +3122,23 @@ fn collect_atom_slices<'a, 'b>(
             runs.for_each_slice(abs, |r, props| {
                 let rel_start = r.start - start;
                 let rel_end = r.end - start;
-                out.push((Some(r), &atom.text[rel_start..rel_end], props));
+                f(Some(r), &atom.text[rel_start..rel_end], props);
             });
         }
         AtomSource::Expanded { marker_off } => {
             let props = runs.run_props(marker_off);
-            out.push((None, &atom.text[sub], props));
+            f(None, &atom.text[sub], props);
         }
     }
+}
+
+fn collect_atom_slices<'a, 'b>(
+    runs: &mut SideProps<'b>,
+    atom: &AlignAtom<'a>,
+    sub: std::ops::Range<usize>,
+) -> Vec<(Option<std::ops::Range<usize>>, &'a str, &'b CharProps)> {
+    let mut out = Vec::new();
+    for_each_atom_slice(runs, atom, sub, |raw, text, props| out.push((raw, text, props)));
     out
 }
 
@@ -3025,10 +3153,10 @@ fn all_boundaries_valid_in(slices_a: &[(Option<std::ops::Range<usize>>, &str, &C
     pos == dst_text.len()
 }
 
-fn align_equal_len_slices<'a>(
-    slices_a: &[(Option<std::ops::Range<usize>>, &str, &CharProps)],
-    slices_b: &[(Option<std::ops::Range<usize>>, &'a str, &CharProps)],
-    emit: &mut impl FnMut(Option<std::ops::Range<usize>>, &'a str, &CharProps, &CharProps),
+fn align_equal_len_slices<'a, 'b, 'c>(
+    slices_a: &[(Option<std::ops::Range<usize>>, &str, &'a CharProps)],
+    slices_b: &[(Option<std::ops::Range<usize>>, &'c str, &'b CharProps)],
+    emit: &mut impl FnMut(Option<std::ops::Range<usize>>, &'c str, &'a CharProps, &'b CharProps),
 ) {
     let (mut ia, mut off_a) = (0usize, 0usize);
     let (mut ib, mut off_b) = (0usize, 0usize);
@@ -3055,28 +3183,28 @@ fn align_equal_len_slices<'a>(
     }
 }
 
-fn align_equal_len_atoms<'a>(
-    old_runs: &mut SideProps<'_>,
+fn align_equal_len_atoms<'a, 'b, 'c>(
+    old_runs: &mut SideProps<'a>,
     sa: &AlignAtom<'_>,
     sub_a: std::ops::Range<usize>,
-    new_runs: &mut SideProps<'_>,
-    sb: &AlignAtom<'a>,
+    new_runs: &mut SideProps<'b>,
+    sb: &AlignAtom<'c>,
     sub_b: std::ops::Range<usize>,
-    emit: &mut impl FnMut(Option<std::ops::Range<usize>>, &'a str, &CharProps, &CharProps),
+    emit: &mut impl FnMut(Option<std::ops::Range<usize>>, &'c str, &'a CharProps, &'b CharProps),
 ) {
     let slices_a = collect_atom_slices(old_runs, sa, sub_a);
     let slices_b = collect_atom_slices(new_runs, sb, sub_b);
     align_equal_len_slices(&slices_a, &slices_b, emit);
 }
 
-fn align_whitespace_atoms<'a>(
-    old_runs: &mut SideProps<'_>,
-    old_mark: &CharProps,
+fn align_whitespace_atoms<'a, 'b, 'c>(
+    old_runs: &mut SideProps<'a>,
+    old_mark: &'a CharProps,
     sa: &AlignAtom<'_>,
-    new_runs: &mut SideProps<'_>,
-    sb: &AlignAtom<'a>,
+    new_runs: &mut SideProps<'b>,
+    sb: &AlignAtom<'c>,
     allow_conflict: bool,
-    emit: &mut impl FnMut(Option<std::ops::Range<usize>>, &'a str, &CharProps, &CharProps),
+    emit: &mut impl FnMut(Option<std::ops::Range<usize>>, &'c str, &'a CharProps, &'b CharProps),
 ) -> Result<(), FormatConflict> {
     let old_slices = collect_atom_slices(old_runs, sa, 0..sa.text.len());
     if sa.text.len() == sb.text.len() && all_boundaries_valid_in(&old_slices, sb.text) {
@@ -3086,19 +3214,15 @@ fn align_whitespace_atoms<'a>(
     }
     let first_props = old_slices.first().map(|s| s.2).unwrap_or(old_mark);
     if allow_conflict && old_slices.len() > 1 {
-        let mut first_fmt: Option<CharProps> = None;
         for (_, _, props) in old_slices.iter().skip(1) {
-            if !std::ptr::eq(first_props, *props) {
-                let fmt = first_fmt.get_or_insert_with(|| first_props.formatting());
-                if props.formatting() != *fmt {
-                    return Err(FormatConflict);
-                }
+            if !char_props_formatting_eq(first_props, props) {
+                return Err(FormatConflict);
             }
         }
     }
-    for (new_raw, new_text, new_props) in collect_atom_slices(new_runs, sb, 0..sb.text.len()) {
+    for_each_atom_slice(new_runs, sb, 0..sb.text.len(), |new_raw, new_text, new_props| {
         emit(new_raw, new_text, first_props, new_props);
-    }
+    });
     Ok(())
 }
 
@@ -3109,23 +3233,23 @@ struct AlignSide<'a, 'b, 'c> {
 }
 
 /// Two-pointer alignment over two normalized [`AlignAtom`] streams covering identical normalized
-/// text. Emits `(new_raw_range, new_slice, old_props, new_props)` for every slice of `new.atoms`
-/// in strictly increasing order, returning `Err(FormatConflict)` when `allow_conflict` is true and
-/// a many-to-one collapse cannot preserve multiple `old` formats on an indivisible `new` scalar or
-/// collapsed whitespace run.
-fn align_atoms<'c>(
-    old: &mut AlignSide<'_, '_, '_>,
-    new: &mut AlignSide<'_, '_, 'c>,
+/// text. Emits `(new_raw_range, new_slice, old_props, new_props)` with borrowed run references for
+/// every slice of `new.atoms` in strictly increasing order, returning `Err(FormatConflict)` when
+/// `allow_conflict` is true and a many-to-one collapse cannot preserve multiple `old` formats on
+/// an indivisible `new` scalar or collapsed whitespace run.
+fn align_atoms<'a, 'b, 'c>(
+    old: &mut AlignSide<'a, '_, '_>,
+    new: &mut AlignSide<'b, '_, 'c>,
     allow_conflict: bool,
-    mut emit: impl FnMut(Option<std::ops::Range<usize>>, &'c str, &CharProps, &CharProps),
+    mut emit: impl FnMut(Option<std::ops::Range<usize>>, &'c str, &'a CharProps, &'b CharProps),
 ) -> Result<(), FormatConflict> {
-    let adj_props = |runs: &SideProps<'_>, atoms: &[AlignAtom<'_>], idx: usize, mark: &CharProps| -> CharProps {
+    fn adj_props<'s>(runs: &SideProps<'s>, atoms: &[AlignAtom<'_>], idx: usize, mark: &'s CharProps) -> &'s CharProps {
         if idx == 0 {
-            atoms.get(1).map(|next| atom_first_props(runs, next).formatting()).unwrap_or_else(|| mark.formatting())
+            atoms.get(1).map(|next| atom_first_props(runs, next)).unwrap_or(mark)
         } else {
-            atoms.get(idx - 1).map(|prev| atom_last_props(runs, prev).formatting()).unwrap_or_else(|| mark.formatting())
+            atoms.get(idx - 1).map(|prev| atom_last_props(runs, prev)).unwrap_or(mark)
         }
-    };
+    }
 
     let (mut ia, mut ib, mut norm_pos) = (0usize, 0usize, 0usize);
     while ia < old.atoms.len() || ib < new.atoms.len() {
@@ -3141,8 +3265,13 @@ fn align_atoms<'c>(
             (true, false) => {
                 if allow_conflict {
                     let adj_a = adj_props(old.runs, old.atoms, ia, old.mark);
-                    let old_slices = collect_atom_slices(old.runs, &old.atoms[ia], 0..old.atoms[ia].text.len());
-                    if old_slices.iter().any(|s| s.2.formatting() != adj_a) {
+                    let mut conflict = false;
+                    for_each_atom_slice(old.runs, &old.atoms[ia], 0..old.atoms[ia].text.len(), |_, _, props| {
+                        if !char_props_formatting_eq(props, adj_a) {
+                            conflict = true;
+                        }
+                    });
+                    if conflict {
                         return Err(FormatConflict);
                     }
                 }
@@ -3152,7 +3281,7 @@ fn align_atoms<'c>(
             (false, true) => {
                 let adj_b = adj_props(new.runs, new.atoms, ib, new.mark);
                 let new_slices = collect_atom_slices(new.runs, &new.atoms[ib], 0..new.atoms[ib].text.len());
-                if allow_conflict && new_slices.iter().any(|s| s.2.formatting() != adj_b) {
+                if allow_conflict && new_slices.iter().any(|s| !char_props_formatting_eq(s.2, adj_b)) {
                     return Err(FormatConflict);
                 }
                 let old_adj = if ia == 0 {
@@ -3196,8 +3325,8 @@ fn align_atoms<'c>(
             }
             (_, AlignAtomKind::Scalar) => {
                 let target_end = sb.rel_norm.end;
-                let mut first_props: Option<&CharProps> = None;
-                let mut first_fmt: Option<CharProps> = None;
+                let mut first_props: Option<&'a CharProps> = None;
+                let mut conflict = false;
                 let mut k = ia;
                 while k < old.atoms.len() && old.atoms[k].rel_norm.start < target_end {
                     let ak = &old.atoms[k];
@@ -3210,29 +3339,23 @@ fn align_atoms<'c>(
                             }
                             AlignAtomKind::Scalar | AlignAtomKind::Whitespace => 0..ak.text.len(),
                         };
-                        for (_, _, props) in collect_atom_slices(old.runs, ak, sub) {
-                            match &first_fmt {
-                                None => {
-                                    first_props = Some(props);
-                                    if allow_conflict {
-                                        first_fmt = Some(props.formatting());
-                                    }
-                                }
-                                Some(fmt) if allow_conflict => {
-                                    if props.formatting() != *fmt {
-                                        return Err(FormatConflict);
-                                    }
-                                }
-                                Some(_) => {}
+                        for_each_atom_slice(old.runs, ak, sub, |_, _, props| match first_props {
+                            None => first_props = Some(props),
+                            Some(fp) if allow_conflict && !char_props_formatting_eq(fp, props) => {
+                                conflict = true;
                             }
+                            Some(_) => {}
+                        });
+                        if conflict {
+                            return Err(FormatConflict);
                         }
                     }
                     k += 1;
                 }
                 let old_props = first_props.unwrap_or(old.mark);
-                for (new_raw, new_text, new_props) in collect_atom_slices(new.runs, sb, 0..sb.text.len()) {
+                for_each_atom_slice(new.runs, sb, 0..sb.text.len(), |new_raw, new_text, new_props| {
                     emit(new_raw, new_text, old_props, new_props);
-                }
+                });
                 norm_pos = target_end;
             }
             (AlignAtomKind::Scalar, AlignAtomKind::Verbatim) => {
@@ -3245,9 +3368,9 @@ fn align_atoms<'c>(
                     break;
                 }
                 let off_b = norm_pos - sb.rel_norm.start;
-                for (new_raw, new_text, new_props) in collect_atom_slices(new.runs, sb, off_b..off_b + step) {
+                for_each_atom_slice(new.runs, sb, off_b..off_b + step, |new_raw, new_text, new_props| {
                     emit(new_raw, new_text, old_props, new_props);
-                }
+                });
                 norm_pos += step;
             }
             _ => {
@@ -3353,7 +3476,7 @@ fn compare_normalized_formatting(
         return Err(FormatConflict);
     }
 
-    let mut run_edits: Vec<(usize, usize, CharProps)> = Vec::new();
+    let mut run_edits_borrowed: Vec<(usize, usize, &CharProps)> = Vec::new();
     {
         let mut old_runs = SideProps::new(old);
         let mut new_runs = SideProps::new(new);
@@ -3361,6 +3484,8 @@ fn compare_normalized_formatting(
         let atoms_b = para_spans_to_atoms(new, np_b);
         let mut old_side = AlignSide { runs: &mut old_runs, mark: &old.mark, atoms: &atoms_a };
         let mut new_side = AlignSide { runs: &mut new_runs, mark: &new.mark, atoms: &atoms_b };
+        let mut last_same: Option<(&CharProps, &CharProps)> = None;
+        let mut last_diff: Option<(&CharProps, &CharProps)> = None;
 
         align_atoms(&mut old_side, &mut new_side, true, |new_raw, _slice, old_props, new_props| {
             let Some(range) = new_raw else {
@@ -3369,24 +3494,34 @@ fn compare_normalized_formatting(
             if range.start >= range.end {
                 return;
             }
-            let old_fmt = old_props.formatting();
-            if old_fmt == new_props.formatting() {
+            if last_same.is_some_and(|(o, n)| std::ptr::eq(o, old_props) && std::ptr::eq(n, new_props)) {
                 return;
             }
-            if let Some((_, prev_to, prev_fmt)) = run_edits.last_mut()
+            if last_diff.is_some_and(|(o, n)| std::ptr::eq(o, old_props) && std::ptr::eq(n, new_props))
+                && let Some((_, prev_to, _)) = run_edits_borrowed.last_mut()
                 && *prev_to == range.start
-                && *prev_fmt == old_fmt
+            {
+                *prev_to = range.end;
+                return;
+            }
+            if char_props_formatting_eq(old_props, new_props) {
+                last_same = Some((old_props, new_props));
+                return;
+            }
+            last_diff = Some((old_props, new_props));
+            if let Some((_, prev_to, prev_old)) = run_edits_borrowed.last_mut()
+                && *prev_to == range.start
+                && char_props_formatting_eq(prev_old, old_props)
             {
                 *prev_to = range.end;
             } else {
-                run_edits.push((range.start, range.end, old_fmt));
+                run_edits_borrowed.push((range.start, range.end, old_props));
             }
         })?;
     }
 
-    let apply_runs = !run_edits.is_empty();
-    let old_mark = old.mark.formatting();
-    let mark_diff = old_mark != new.mark.formatting();
+    let apply_runs = !run_edits_borrowed.is_empty();
+    let mark_diff = !char_props_formatting_eq(&old.mark, &new.mark);
     let old_props = old.props.formatting();
     let props_diff = old_props != new.props.formatting();
 
@@ -3397,10 +3532,18 @@ fn compare_normalized_formatting(
     let fmt_rev = format_revision(revisions, author, date);
 
     if apply_runs {
+        let run_edits: Vec<(usize, usize, CharProps)> = run_edits_borrowed
+            .into_iter()
+            .map(|(from, to, old_p)| {
+                #[cfg(test)]
+                bump_char_props_materialized(1);
+                (from, to, old_p.formatting())
+            })
+            .collect();
         apply_sorted_fmt_changes(new, fmt_rev, run_edits);
     }
     if mark_diff {
-        new.mark.fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_rev, old_mark);
+        new.mark.fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_rev, old.mark.formatting());
     }
     if props_diff {
         new.props.fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_rev, old_props);
@@ -4454,11 +4597,161 @@ struct TokSide<'a, 'b> {
     tok: Option<&'b Tok<'a>>,
 }
 
+enum LastRunKey<'a, 'c> {
+    Same { old_p: &'a CharProps, new_p: &'c CharProps, plain_revised: bool },
+    MarkedNew { src_p: &'c CharProps, ins: Option<u32>, del: Option<u32> },
+    MarkedOld { src_p: &'a CharProps, ins: Option<u32>, del: Option<u32> },
+}
+
+impl<'a, 'c> LastRunKey<'a, 'c> {
+    fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Same { old_p: oa, new_p: na, plain_revised: pa }, Self::Same { old_p: ob, new_p: nb, plain_revised: pb }) => {
+                std::ptr::eq(*oa, *ob) && std::ptr::eq(*na, *nb) && pa == pb
+            }
+            (Self::MarkedNew { src_p: sa, ins: ia, del: da }, Self::MarkedNew { src_p: sb, ins: ib, del: db }) => {
+                std::ptr::eq(*sa, *sb) && ia == ib && da == db
+            }
+            (Self::MarkedOld { src_p: sa, ins: ia, del: da }, Self::MarkedOld { src_p: sb, ins: ib, del: db }) => {
+                std::ptr::eq(*sa, *sb) && ia == ib && da == db
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Remembers the borrowed source run reference(s) that produced `dst.runs.last()` so consecutive
+/// slices or tokens from identical runs extend `dst.runs.last_mut()` in O(1) without re-cloning
+/// `CharProps` (and any owned `font`/`link`/`style` strings) per scalar or per token.
+struct RunAppendCache<'a, 'c> {
+    key: Option<LastRunKey<'a, 'c>>,
+    runs_len: usize,
+    text_len: usize,
+}
+
+impl<'a, 'c> RunAppendCache<'a, 'c> {
+    fn new() -> Self {
+        Self { key: None, runs_len: 0, text_len: 0 }
+    }
+
+    fn try_extend(&mut self, dst: &mut Paragraph, clean: &str, key: &LastRunKey<'a, 'c>) -> bool {
+        if self.key.as_ref().is_some_and(|k| k.ptr_eq(key))
+            && dst.runs.len() == self.runs_len
+            && dst.text.len() == self.text_len
+            && let Some(last) = dst.runs.last_mut()
+        {
+            dst.text.push_str(clean);
+            last.len = last.len.saturating_add(clean.len());
+            self.text_len = dst.text.len();
+            return true;
+        }
+        false
+    }
+
+    fn append_same_text(&mut self, doc: &mut Document, dst: &mut Paragraph, s: &str, old_p: &'a CharProps, new_p: &'c CharProps, ctx: &DiffCtx<'_>) {
+        if s.is_empty() {
+            return;
+        }
+        let clean: std::borrow::Cow<'_, str> = if s.contains(OBJ) { s.chars().filter(|c| *c != OBJ).collect::<String>().into() } else { s.into() };
+        if clean.is_empty() {
+            return;
+        }
+        let key = LastRunKey::Same { old_p, new_p, plain_revised: ctx.plain_revised };
+        if self.try_extend(dst, &clean, &key) {
+            return;
+        }
+        let out_props = if ctx.plain_revised {
+            #[cfg(test)]
+            bump_char_props_materialized(1);
+            strip_char_revisions(old_p)
+        } else {
+            #[cfg(test)]
+            bump_char_props_materialized(1);
+            let mut p_b = strip_char_revisions(new_p);
+            if ctx.opts.formatting && !char_props_formatting_eq(old_p, new_p) {
+                #[cfg(test)]
+                bump_char_props_materialized(1);
+                let fmt_rev = format_revision(&mut doc.revisions, ctx.author, ctx.date);
+                p_b.fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_rev, old_p.formatting());
+            }
+            p_b
+        };
+        append_text(dst, &clean, &out_props);
+        self.key = Some(key);
+        self.runs_len = dst.runs.len();
+        self.text_len = dst.text.len();
+    }
+
+    fn append_marked_new(&mut self, dst: &mut Paragraph, s: &str, src_p: &'c CharProps, ins: Option<u32>, del: Option<u32>) {
+        if s.is_empty() {
+            return;
+        }
+        let clean: std::borrow::Cow<'_, str> = if s.contains(OBJ) { s.chars().filter(|c| *c != OBJ).collect::<String>().into() } else { s.into() };
+        if clean.is_empty() {
+            return;
+        }
+        let key = LastRunKey::MarkedNew { src_p, ins, del };
+        if self.try_extend(dst, &clean, &key) {
+            return;
+        }
+        #[cfg(test)]
+        bump_char_props_materialized(1);
+        let mut props = strip_char_revisions(src_p);
+        props.ins = ins;
+        props.del = del;
+        append_text(dst, &clean, &props);
+        self.key = Some(key);
+        self.runs_len = dst.runs.len();
+        self.text_len = dst.text.len();
+    }
+
+    fn append_marked_old(&mut self, dst: &mut Paragraph, s: &str, src_p: &'a CharProps, ins: Option<u32>, del: Option<u32>) {
+        if s.is_empty() {
+            return;
+        }
+        let clean: std::borrow::Cow<'_, str> = if s.contains(OBJ) { s.chars().filter(|c| *c != OBJ).collect::<String>().into() } else { s.into() };
+        if clean.is_empty() {
+            return;
+        }
+        let key = LastRunKey::MarkedOld { src_p, ins, del };
+        if self.try_extend(dst, &clean, &key) {
+            return;
+        }
+        #[cfg(test)]
+        bump_char_props_materialized(1);
+        let mut props = strip_char_revisions(src_p);
+        props.ins = ins;
+        props.del = del;
+        append_text(dst, &clean, &props);
+        self.key = Some(key);
+        self.runs_len = dst.runs.len();
+        self.text_len = dst.text.len();
+    }
+}
+
+enum BufferedText<'e> {
+    Raw(std::ops::Range<usize>),
+    Slice(&'e str),
+}
+
+struct BufferedRun<'a, 'c> {
+    old_p: &'a CharProps,
+    new_p: &'c CharProps,
+    pieces_start: usize,
+    pieces_end: usize,
+}
+
 /// Emits one `Op::Same` token pair `(old, new)` onto `dst` with per-run formatting and hyperlink
 /// fidelity, falling back to reversible `Del(old) + Ins(new)` run slices if a many-to-one
 /// normalized match hits a `FormatConflict`.
-fn emit_same_tok<'a, 'b, 'c, 'd>(doc: &mut Document, dst: &mut Paragraph, old: &mut TokSide<'a, 'b>, new: &mut TokSide<'c, 'd>, ctx: &mut DiffCtx<'_>)
-where
+fn emit_same_tok<'a, 'b, 'c, 'd>(
+    doc: &mut Document,
+    dst: &mut Paragraph,
+    old: &mut TokSide<'a, 'b>,
+    new: &mut TokSide<'c, 'd>,
+    cache: &mut RunAppendCache<'a, 'c>,
+    ctx: &mut DiffCtx<'_>,
+) where
     'a: 'b,
     'c: 'd,
 {
@@ -4469,24 +4762,32 @@ where
     let plain_revised = ctx.plain_revised;
     match (ta, tb) {
         (Tok::Obj(_, off_a), Tok::Obj(ob, off_b)) => {
-            let old_props = strip_char_revisions(old.props.run_props(*off_a));
+            let old_p = old.props.run_props(*off_a);
             let props = if plain_revised {
-                old_props
+                strip_char_revisions(old_p)
             } else {
-                let mut p_b = strip_char_revisions(new.props.run_props(*off_b));
-                p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
+                let new_p = new.props.run_props(*off_b);
+                let mut p_b = strip_char_revisions(new_p);
+                if ctx.opts.formatting && !char_props_formatting_eq(old_p, new_p) {
+                    let fmt_rev = format_revision(&mut doc.revisions, ctx.author, ctx.date);
+                    p_b.fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_rev, old_p.formatting());
+                }
                 p_b
             };
             append_obj(dst, (*ob).clone(), &props);
         }
         (Tok::Text { pieces: pa_pieces, norm: norm_a }, Tok::Text { pieces: pb_pieces, norm: norm_b }) => {
             if !plain_revised && !ctx.opts.formatting {
-                emit_tok_marked(dst, new.para, new.props, Some(tb), None, None);
+                for (slice, props) in collect_piece_slices(new.para, new.props, pb_pieces) {
+                    cache.append_marked_new(dst, slice, props, None, None);
+                }
                 return;
             }
             if tok_raw_eq(old.para, pa_pieces, new.para, pb_pieces) {
                 if plain_revised {
-                    emit_tok_marked(dst, old.para, old.props, Some(ta), None, None);
+                    for (slice, props) in collect_piece_slices(old.para, old.props, pa_pieces) {
+                        cache.append_marked_old(dst, slice, props, None, None);
+                    }
                     return;
                 }
                 // Fast path: raw bytes match 1-to-1; two-pointer merge `a` and `b` run slices.
@@ -4499,9 +4800,7 @@ where
                     let (text_b, props_b) = slices_b[ib];
                     let step = text_a.len().saturating_sub(off_a).min(text_b.len().saturating_sub(off_b));
                     if step > 0 {
-                        let mut out_props = strip_char_revisions(props_b);
-                        out_props.fmt_change = fmt_prop_change(doc, ctx, props_a.formatting(), &out_props.formatting());
-                        append_text(dst, &text_b[off_b..off_b + step], &out_props);
+                        cache.append_same_text(doc, dst, &text_b[off_b..off_b + step], props_a, props_b, ctx);
                     }
                     off_a += step;
                     off_b += step;
@@ -4518,32 +4817,66 @@ where
             }
 
             // Normalized match with differing raw bytes (e.g. "aẞbcd" <-> "aßbcd", "A\t" <-> "A "):
-            // align via the shared `align_atoms` engine. Buffer results first so a FormatConflict
-            // partway through the token leaves `dst` untouched and falls back cleanly to Del+Ins.
+            // align via the shared `align_atoms` engine. Buffer borrowed run references and
+            // coalesce adjacent identical `(old_p, new_p)` pairs before materializing any
+            // `CharProps` so a FormatConflict partway through leaves `dst` untouched and a long
+            // single-run word never clones owned formatting strings per scalar.
             let atoms_a = tok_to_align_atoms(old.para, old.np, pa_pieces, norm_a, old.span_cursor);
             let atoms_b = tok_to_align_atoms(new.para, new.np, pb_pieces, norm_b, new.span_cursor);
-            let mut buffered: Vec<(&str, CharProps, CharProps)> = Vec::new();
+            let mut buffered_pieces: Vec<BufferedText<'_>> = Vec::new();
+            let mut buffered_runs: Vec<BufferedRun<'a, 'c>> = Vec::new();
             let allow_conflict = ctx.opts.formatting && !plain_revised;
             let align_res = {
                 let mut old_side = AlignSide { runs: old.props, mark: &old.para.mark, atoms: &atoms_a };
                 let mut new_side = AlignSide { runs: new.props, mark: &new.para.mark, atoms: &atoms_b };
-                align_atoms(&mut old_side, &mut new_side, allow_conflict, |_raw, slice, old_p, new_p| {
-                    buffered.push((slice, old_p.clone(), new_p.clone()));
+                align_atoms(&mut old_side, &mut new_side, allow_conflict, |new_raw, slice, old_p, new_p| {
+                    if slice.is_empty() {
+                        return;
+                    }
+                    if let Some(last_run) = buffered_runs.last_mut()
+                        && std::ptr::eq(last_run.old_p, old_p)
+                        && std::ptr::eq(last_run.new_p, new_p)
+                    {
+                        if let (Some(range), Some(BufferedText::Raw(prev_range))) = (&new_raw, buffered_pieces.last_mut())
+                            && prev_range.end == range.start
+                        {
+                            prev_range.end = range.end;
+                            return;
+                        }
+                        buffered_pieces.push(match new_raw {
+                            Some(range) => BufferedText::Raw(range),
+                            None => BufferedText::Slice(slice),
+                        });
+                        last_run.pieces_end = buffered_pieces.len();
+                        return;
+                    }
+                    let pieces_start = buffered_pieces.len();
+                    buffered_pieces.push(match new_raw {
+                        Some(range) => BufferedText::Raw(range),
+                        None => BufferedText::Slice(slice),
+                    });
+                    buffered_runs.push(BufferedRun { old_p, new_p, pieces_start, pieces_end: buffered_pieces.len() });
+                    #[cfg(test)]
+                    bump_conflict_buf_entries(1);
                 })
             };
             match align_res {
                 Ok(()) => {
-                    for (slice, old_p, new_p) in buffered {
-                        if plain_revised {
-                            append_text(dst, slice, &strip_char_revisions(&old_p));
-                        } else {
-                            let mut out_props = strip_char_revisions(&new_p);
-                            out_props.fmt_change = fmt_prop_change(doc, ctx, old_p.formatting(), &out_props.formatting());
-                            append_text(dst, slice, &out_props);
+                    #[cfg(test)]
+                    record_conflict_buf_peak(buffered_runs.len(), buffered_pieces.len());
+                    for run in buffered_runs {
+                        for piece in &buffered_pieces[run.pieces_start..run.pieces_end] {
+                            let slice = match piece {
+                                BufferedText::Raw(r) => &new.para.text[r.clone()],
+                                BufferedText::Slice(s) => s,
+                            };
+                            cache.append_same_text(doc, dst, slice, run.old_p, run.new_p, ctx);
                         }
                     }
                 }
                 Err(FormatConflict) => {
+                    #[cfg(test)]
+                    record_conflict_buf_peak(buffered_runs.len(), buffered_pieces.len());
                     emit_tok_marked(dst, old.para, old.props, Some(ta), None, Some(ctx.del));
                     emit_tok_marked(dst, new.para, new.props, Some(tb), Some(ctx.ins), None);
                 }
@@ -4849,6 +5182,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     let (section, _) = merge_matched_section(doc, a, b, ctx);
     p.section = section;
     let (mut a_span_cursor, mut b_span_cursor) = (0usize, 0usize);
+    let mut run_cache = RunAppendCache::new();
     let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
     while k < ops.len() {
         if ctx.tx_aborted {
@@ -4858,7 +5192,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             Some(Op::Same) => {
                 let mut old_tok = TokSide { para: a, np: &np_a, props: &mut a_props, span_cursor: &mut a_span_cursor, tok: ta.get(i) };
                 let mut new_tok = TokSide { para: b, np: &np_b, props: &mut b_props, span_cursor: &mut b_span_cursor, tok: tb.get(j) };
-                emit_same_tok(doc, &mut p, &mut old_tok, &mut new_tok, ctx);
+                emit_same_tok(doc, &mut p, &mut old_tok, &mut new_tok, &mut run_cache, ctx);
                 i += 1;
                 j += 1;
                 k += 1;
@@ -4952,12 +5286,23 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
 pub(super) struct CompareAlignStats {
     pub(super) expanded_subspan_visits: usize,
     pub(super) source_span_steps: usize,
+    pub(super) conflict_buf_entries: usize,
+    pub(super) conflict_buf_max_runs: usize,
+    pub(super) conflict_buf_max_pieces: usize,
+    pub(super) char_props_materialized: usize,
 }
 
 #[cfg(test)]
 thread_local! {
     static COMPARE_ALIGN_STATS: std::cell::Cell<CompareAlignStats> = const {
-        std::cell::Cell::new(CompareAlignStats { expanded_subspan_visits: 0, source_span_steps: 0 })
+        std::cell::Cell::new(CompareAlignStats {
+            expanded_subspan_visits: 0,
+            source_span_steps: 0,
+            conflict_buf_entries: 0,
+            conflict_buf_max_runs: 0,
+            conflict_buf_max_pieces: 0,
+            char_props_materialized: 0,
+        })
     };
 }
 
@@ -4975,6 +5320,34 @@ fn bump_align_source_span_steps(delta: usize) {
     COMPARE_ALIGN_STATS.with(|c| {
         let mut s = c.get();
         s.source_span_steps = s.source_span_steps.saturating_add(delta);
+        c.set(s);
+    });
+}
+
+#[cfg(test)]
+fn bump_conflict_buf_entries(delta: usize) {
+    COMPARE_ALIGN_STATS.with(|c| {
+        let mut s = c.get();
+        s.conflict_buf_entries = s.conflict_buf_entries.saturating_add(delta);
+        c.set(s);
+    });
+}
+
+#[cfg(test)]
+fn record_conflict_buf_peak(runs: usize, pieces: usize) {
+    COMPARE_ALIGN_STATS.with(|c| {
+        let mut s = c.get();
+        s.conflict_buf_max_runs = s.conflict_buf_max_runs.max(runs);
+        s.conflict_buf_max_pieces = s.conflict_buf_max_pieces.max(pieces);
+        c.set(s);
+    });
+}
+
+#[cfg(test)]
+fn bump_char_props_materialized(delta: usize) {
+    COMPARE_ALIGN_STATS.with(|c| {
+        let mut s = c.get();
+        s.char_props_materialized = s.char_props_materialized.saturating_add(delta);
         c.set(s);
     });
 }
