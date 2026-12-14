@@ -26,11 +26,13 @@ mod normal_template;
 mod page_number_formats_in_lists;
 mod para_tools;
 mod paragraph_sort;
+mod paste_line_breaks;
 mod paste_table_in_cell;
 mod revision_checks;
 mod similar;
 mod table_sort;
 mod typing;
+mod unbold_pasted;
 mod wordart;
 
 /// True, after saying so on stderr, when this build lacks the Language data the proofing tests
@@ -2052,6 +2054,51 @@ fn copying_puts_rtf_on_the_clipboard() {
     // Nothing selected: Copy is refused, so nothing is copied.
     run(&mut s, "caret.docEnd", json!({}));
     assert!(s.run("edit.copy", &json!({})).is_err(), "Copy with nothing selected");
+}
+
+/// The list of each body paragraph with text in a document: (is a bullet, level), or None.
+fn list_marks(d: &wordcraft_doc::Document) -> Vec<Option<(bool, u8)>> {
+    d.body
+        .iter()
+        .filter_map(|b| b.as_para())
+        .filter(|p| !p.text.is_empty())
+        .map(|p| {
+            let n = p.props.numbering?;
+            let lvl = d.numbering.level(n.num, n.level)?;
+            Some((lvl.format == wordcraft_doc::section::NumFormat::Bullet, n.level))
+        })
+        .collect()
+}
+
+#[test]
+fn copying_a_list_puts_real_lists_on_the_clipboard() {
+    // #10296: other programs read lists from the copy's HTML and RTF, so a copied numbered list
+    // with a nested item, and a bulleted list, arrive as lists of the same kind and depth.
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "one\ntwo\nthree\ndot"}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 2, "off": 5}}));
+    run(&mut s, "para.numbering", json!({}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 1, "off": 0}, "focus": {"block": 1, "off": 3}}));
+    run(&mut s, "para.listLevel", json!({"level": 1}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 3, "off": 0}, "focus": {"block": 3, "off": 3}}));
+    run(&mut s, "para.bullets", json!({}));
+    let source = list_marks(&s.doc);
+    assert_eq!(source, [Some((false, 0)), Some((false, 1)), Some((false, 0)), Some((true, 0))]);
+    run(&mut s, "select.all", json!({}));
+    let r = run(&mut s, "edit.copy", json!({}));
+
+    // HTML: the nested item sits in a list inside the outer numbered list.
+    let html = r["html"].as_str().unwrap_or_default().to_string();
+    let (ol, two, three) = (html.find("<ol"), html.find("two"), html.find("three"));
+    assert!(ol.is_some_and(|ol| Some(ol) < two), "a numbered list around the items: {html}");
+    let inner = html.get(ol.unwrap_or(0) + 3..two.unwrap_or(0)).unwrap_or_default();
+    assert!(inner.contains("<ol") || inner.contains("<ul"), "the second item is nested: {html}");
+    assert!(html.get(three.unwrap_or(0)..).is_some_and(|t| t.contains("<ul")), "a bulleted list for the last item: {html}");
+    assert_eq!(list_marks(&wordcraft_formats::html::import(&html).unwrap()), source, "{html}");
+
+    // RTF: the same lists, read back.
+    let rtf = r["rtf"].as_str().unwrap_or_default();
+    assert_eq!(list_marks(&wordcraft_formats::rtf::import(rtf.as_bytes()).unwrap()), source, "{rtf}");
 }
 
 #[test]
@@ -5389,6 +5436,52 @@ fn tracked_delete_keeps_another_authors_deletion() {
     assert!(by.iter().any(|(t, a)| t == "beta" && a.as_deref() == Some("Ana")), "{by:?}");
     assert!(by.iter().any(|(t, a)| t.contains("alpha") && a.as_deref() == Some("Ben")), "{by:?}");
     assert!(by.iter().any(|(t, a)| t.contains("gamma") && a.as_deref() == Some("Ben")), "{by:?}");
+}
+
+#[test]
+fn tracked_forward_delete_steps_over_retained_characters() {
+    let original = "Ha\u{301}rbór";
+    for markup in ["allMarkup", "noMarkup"] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "review.markup", json!({"value": markup}));
+        run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 1}}));
+
+        // The first Delete consumes the whole combining sequence, and each further Delete
+        // proceeds to the next character even though the marked text stays in the document.
+        for (before_caret, visible) in [("Ha\u{301}", "Hrbór"), ("Ha\u{301}r", "Hbór"), ("Ha\u{301}rb", "Hór")] {
+            run(&mut s, "text.delete", json!({}));
+            assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, before_caret.len())), "{markup}");
+            assert_eq!(text(&s), original, "{markup}");
+            assert_eq!(run(&mut s, "document.text", json!({}))["text"], visible, "{markup}");
+        }
+
+        let deleted = s.doc.clone();
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, "Ha\u{301}r".len())));
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], "Hbór");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, "Ha\u{301}rb".len())));
+        assert_eq!(s.doc, deleted);
+    }
+}
+
+#[test]
+fn tracked_forward_delete_advances_only_over_the_part_of_a_cluster_that_stays() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Hab"));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 2}}));
+    run(&mut s, "text.insert", json!({"text": "\u{301}x"}));
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 1}}));
+
+    // The inserted accent is part of the original a's cluster. Deleting that cluster marks a,
+    // removes the current author's accent, and leaves the caret before the author's x.
+    for (offset, stored, visible) in [(2, "Haxb", "Hxb"), (2, "Hab", "Hb"), (3, "Hab", "H")] {
+        run(&mut s, "text.delete", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, offset)));
+        assert_eq!(text(&s), stored);
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], visible);
+    }
 }
 
 #[test]
@@ -9496,6 +9589,74 @@ fn styles_modify_checks_numeric_text_fill_tags() {
     }
 }
 
+#[test]
+fn styles_modify_accepts_every_serialized_text_fill_variant_with_all_fields() {
+    use wordcraft_doc::Rgb;
+    use wordcraft_doc::wordart::{GradStop, TextEffects, TextFill};
+
+    for variant in [
+        TextFill::None,
+        TextFill::Solid { color: Rgb(10, 20, 30), transparency: 15.0 },
+        TextFill::Gradient {
+            stops: vec![
+                GradStop { pos: 0.0, color: Rgb(1, 2, 3), transparency: 5.0 },
+                GradStop { pos: 100.0, color: Rgb(4, 5, 6), transparency: 25.0 },
+            ],
+            angle: 135.0,
+        },
+    ] {
+        let mut s = s();
+        let effects = TextEffects { fill: Some(variant.clone()), ..Default::default() };
+        let payload = serde_json::to_value(&effects).unwrap();
+        s.run("styles.modify", &json!({"style": "Heading1", "chr": {"textEffects": payload}})).unwrap();
+        let got = s.doc.styles.get("Heading1").unwrap().chr.text_effects.as_ref().unwrap().fill.clone().unwrap();
+        assert_eq!(got, variant);
+    }
+}
+
+#[test]
+fn styles_modify_numeric_text_fill_tags_match_decoder_and_reject_unknown_fields() {
+    use wordcraft_doc::Rgb;
+    use wordcraft_doc::wordart::{GradStop, TextFill};
+
+    let samples = [
+        TextFill::None,
+        TextFill::Solid { color: Rgb(10, 20, 30), transparency: 15.0 },
+        TextFill::Gradient { stops: vec![GradStop { pos: 0.0, color: Rgb(1, 2, 3), transparency: 5.0 }], angle: 135.0 },
+    ];
+
+    let mut matched = Vec::new();
+    for index in 0..samples.len() as u64 {
+        let mut decoded_sample = None;
+        for sample in &samples {
+            let mut obj = serde_json::to_value(sample).unwrap().as_object().unwrap().clone();
+            obj.insert("type".to_string(), json!(index));
+            let mut s_ok = s();
+            if s_ok.run("styles.modify", &json!({"style": "Heading1", "chr": {"textEffects": {"fill": serde_json::Value::Object(obj)}}})).is_ok() {
+                let got = s_ok.doc.styles.get("Heading1").unwrap().chr.text_effects.as_ref().unwrap().fill.clone().unwrap();
+                if std::mem::discriminant(&got) == std::mem::discriminant(sample) {
+                    assert_eq!(got, *sample);
+                    decoded_sample = Some(sample);
+                    break;
+                }
+            }
+        }
+        let sample = decoded_sample.unwrap_or_else(|| panic!("numeric tag {index} did not decode to any TextFill variant"));
+        matched.push(std::mem::discriminant(sample));
+
+        let mut obj = serde_json::to_value(sample).unwrap().as_object().unwrap().clone();
+        obj.insert("type".to_string(), json!(index));
+        obj.insert("bogus".to_string(), json!(1));
+        let mut s_err = s();
+        let before = s_err.doc.styles.get("Heading1").unwrap().clone();
+        let err =
+            s_err.run("styles.modify", &json!({"style": "Heading1", "chr": {"textEffects": {"fill": serde_json::Value::Object(obj)}}})).unwrap_err();
+        assert!(matches!(err, crate::CmdError::Params(ref detail) if detail.contains("unknown field") && detail.contains("bogus")), "{err:?}");
+        assert_eq!(s_err.doc.styles.get("Heading1"), Some(&before));
+    }
+    assert_eq!(matched.len(), samples.len());
+}
+
 /// #865: `styles.modify` takes a colour the way `format.color` does (`RRGGBB`, `#RRGGBB`, `auto`),
 /// still reads the serialized forms, and rejects a bad colour without touching the style.
 #[test]
@@ -10212,9 +10373,8 @@ fn page_and_table_gridlines_toggle_independently() {
     let mut s = s();
     run(&mut s, "text.insert", json!({"text": "Hello"}));
     let undo = s.undo_labels();
-    // Table cell outlines are on by default, as in Word; the page grid is off.
-    assert!(!s.view.gridlines && s.view.table_gridlines);
-    assert_eq!(run(&mut s, "table.viewGridlines", json!({"value": false}))["value"], false);
+    // Neither overlay appears until it is turned on (#7990).
+    assert!(!s.view.gridlines && !s.view.table_gridlines);
 
     assert_eq!(run(&mut s, "view.gridlines", json!({}))["value"], true);
     assert!(s.view.gridlines && !s.view.table_gridlines);
@@ -14694,6 +14854,108 @@ fn spacing_commands_handle_automatic_spacing() {
     assert!(s.run("para.spacing", &json!({"beforeAuto": "yes"})).is_ok(), "junk is ignored, never a panic");
 }
 
+/// Spacing in lines (`w:beforeLines`, from WPS Office and East Asian Word files) wins over the
+/// points, so setting the space in points cancels it (`Some(0.0)`, which also beats lines
+/// inherited from the style), as Word does; spacing in lines left alone is kept.
+#[test]
+fn spacing_commands_cancel_spacing_in_lines() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "From WPS"}));
+    let rp = |s: &Session| s.doc.styles.resolve_para(&s.doc.para_at(&s.sel.focus).unwrap().props);
+    let path = s.sel.focus.path.clone();
+    let props = &mut s.doc.para_mut(StoryRef::Body, &path).unwrap().props;
+    (props.space_before_lines, props.space_after_lines) = (Some(1.0), Some(0.5));
+    assert_eq!((rp(&s).space_before, rp(&s).space_after), (12.0, 6.0));
+    run(&mut s, "para.spacing", json!({"before": 3}));
+    let props = &s.doc.para_at(&s.sel.focus).unwrap().props;
+    assert_eq!((props.space_before_lines, props.space_after_lines), (Some(0.0), Some(0.5)), "only the space set is cancelled");
+    assert_eq!((rp(&s).space_before, rp(&s).space_after), (3.0, 6.0));
+    run(&mut s, "para.removeSpaceAfter", json!({}));
+    assert_eq!(rp(&s).space_after, 0.0);
+    // Lines from the paragraph's style are cancelled too.
+    Arc::make_mut(&mut s.doc.styles).default_para.space_before_lines = Some(2.0);
+    let path = s.sel.focus.path.clone();
+    s.doc.para_mut(StoryRef::Body, &path).unwrap().props.space_before_lines = None;
+    assert_eq!(rp(&s).space_before, 24.0);
+    run(&mut s, "para.addSpaceBefore", json!({}));
+    assert_eq!(rp(&s).space_before, 0.0, "Ctrl+0 takes away the inherited space");
+
+    // Each selected paragraph is checked, not just the one at the caret.
+    let mut t = Session::new(wordcraft_doc::Document::new());
+    run(&mut t, "text.insert", json!({"text": "Plain"}));
+    run(&mut t, "text.newParagraph", json!({}));
+    run(&mut t, "text.insert", json!({"text": "From WPS"}));
+    let path = t.sel.focus.path.clone();
+    t.doc.para_mut(StoryRef::Body, &path).unwrap().props.space_before_lines = Some(1.0);
+    run(&mut t, "select.all", json!({}));
+    run(&mut t, "para.spacing", json!({"before": 3}));
+    let props: Vec<_> = t.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.props.clone()).collect();
+    assert_eq!(props.iter().map(|p| p.space_before_lines).collect::<Vec<_>>(), [None, Some(0.0)], "only the paragraph with lines gets 0");
+    assert!(props.iter().all(|p| t.doc.styles.resolve_para(p).space_before == 3.0));
+}
+
+/// The Paragraph dialog's OK (`para.set`) cancels spacing in lines on the side whose space it
+/// sets in points, inherited from the style too; a side it doesn't set, or sets in lines along
+/// with the points, keeps its lines.
+#[test]
+fn paragraph_dialog_spacing_cancels_spacing_in_lines() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "From WPS"}));
+    let rp = |s: &Session| s.doc.styles.resolve_para(&s.doc.para_at(&s.sel.focus).unwrap().props);
+    Arc::make_mut(&mut s.doc.styles).default_para.space_before_lines = Some(2.0);
+    let path = s.sel.focus.path.clone();
+    s.doc.para_mut(StoryRef::Body, &path).unwrap().props.space_after_lines = Some(0.5);
+    assert_eq!((rp(&s).space_before, rp(&s).space_after), (24.0, 6.0));
+    run(&mut s, "para.set", json!({"props": {"keepNext": true}}));
+    assert_eq!((rp(&s).space_before, rp(&s).space_after), (24.0, 6.0), "other fields leave the lines alone");
+    run(&mut s, "para.set", json!({"props": {"spaceBefore": 9}}));
+    assert_eq!((rp(&s).space_before, rp(&s).space_after), (9.0, 6.0), "Before in points wins over the style's lines; After keeps its own");
+    run(&mut s, "para.set", json!({"props": {"spaceAfter": 4, "spaceAfterLines": 1.5}}));
+    assert_eq!(rp(&s).space_after, 18.0, "lines given with the points stay");
+}
+
+/// Modify Style with Before/After in points: the style's spacing in lines, its own or from the
+/// style it is based on, no longer wins over them (a WPS Normal with `w:beforeLines="100"`
+/// set to 6 pt before is 6 pt on the page); lines given along with the points stay.
+#[test]
+fn modify_style_spacing_in_points_cancels_the_styles_lines() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "From WPS"}));
+    let rp = |s: &Session| s.doc.styles.resolve_para(&s.doc.para_at(&s.sel.focus).unwrap().props);
+    Arc::make_mut(&mut s.doc.styles).default_para.space_before_lines = Some(1.0);
+    let normal = Arc::make_mut(&mut s.doc.styles).get_mut("Normal").expect("Normal");
+    normal.para.space_after_lines = Some(0.5);
+    assert_eq!((rp(&s).space_before, rp(&s).space_after), (12.0, 6.0));
+    run(&mut s, "styles.modify", json!({"style": "Normal", "para": {"spaceBefore": 6}}));
+    assert_eq!((rp(&s).space_before, rp(&s).space_after), (6.0, 6.0), "Before in points wins; After keeps its lines");
+    run(&mut s, "styles.modify", json!({"style": "Normal", "para": {"spaceAfter": 4, "spaceAfterLines": 1.5}}));
+    assert_eq!(rp(&s).space_after, 18.0, "lines given with the points stay");
+    run(&mut s, "styles.modify", json!({"style": "Normal", "para": {"spaceAfter": 3}}));
+    assert_eq!(rp(&s).space_after, 3.0);
+}
+
+/// Setting the space before in points in a table cell cancels spacing in lines from the table's
+/// style too, which layout applies to the cell's paragraphs.
+#[test]
+fn spacing_in_points_in_a_cell_cancels_the_table_styles_lines() {
+    use wordcraft_doc::{Style, StyleKind};
+    let mut s = s();
+    let mut tb = Style { id: "Spaced".into(), name: "Spaced".into(), kind: StyleKind::Table, ..Default::default() };
+    tb.para.space_before_lines = Some(1.0);
+    Arc::make_mut(&mut s.doc.styles).upsert(tb);
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    let at = s.doc.body.iter().position(|b| b.as_table().is_some()).expect("a table") as u32;
+    let table = wordcraft_doc::Path(vec![at]);
+    s.doc.table_mut(StoryRef::Body, &table).unwrap().props.style = Some("Spaced".into());
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [at, 0, 0, 0], "off": 0}}));
+    let tp = s.doc.styles.table_style("Spaced").unwrap().para;
+    let rp = |s: &Session| s.doc.styles.resolve_para_in(&s.doc.para_at(&s.sel.focus).unwrap().props, Some(&tp));
+    assert_eq!(rp(&s).space_before, 12.0, "the table style's line");
+    run(&mut s, "para.spacing", json!({"before": 3}));
+    assert_eq!(rp(&s).space_before, 3.0, "the points win over the table style's lines");
+    assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().props.space_before_lines, Some(0.0));
+}
+
 /// #712, as in Word: Ctrl+F (`edit.find` with no text) opens the Navigation pane and asks the UI
 /// to put the keyboard in its search box, not the dialog; Ctrl+H (`edit.replace` with nothing to
 /// replace) opens Find and Replace on its Replace tab instead of failing; Go To moves by pages from
@@ -18093,4 +18355,25 @@ fn a_checked_save_writes_only_over_the_file_it_expects() {
     let stamp = crate::io::save_text_path_checked(&path, "mine", Some(stamp)).unwrap();
     assert_eq!(crate::io::file_stamp(&path), Some(stamp));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #5345: a picture copied in one session and pasted into another (so its internal clipboard is
+/// out of reach) comes through the HTML Copy returns, with its bytes, not as a dropped image.
+#[test]
+fn a_copied_picture_pastes_into_another_session_from_the_copy_html() {
+    let mut a = Session::new(wordcraft_doc::Document::new());
+    run(&mut a, "insert.picture", json!({"data": cmd::insert::base64_encode(&tiny_png())}));
+    run(&mut a, "select.all", json!({}));
+    let copied = run(&mut a, "edit.copy", json!({}));
+    let html = copied["html"].as_str().unwrap_or_default().to_string();
+    assert!(html.contains("data:image/png;base64,"), "the copy's HTML carries the picture: {html:.200}");
+    let mut b = Session::new(wordcraft_doc::Document::new());
+    run(&mut b, "edit.paste", json!({"html": html, "text": ""}));
+    assert_eq!(b.doc.media.len(), 1, "the picture came over with its bytes");
+    let key = b.doc.media.keys().next().unwrap().clone();
+    let found = b.doc.body.iter().any(|blk| match &**blk {
+        wordcraft_doc::Block::Para(p) => p.objects.iter().any(|o| matches!(o, wordcraft_doc::InlineObject::Image { media, .. } if *media == key)),
+        _ => false,
+    });
+    assert!(found, "a paragraph shows the pasted picture");
 }

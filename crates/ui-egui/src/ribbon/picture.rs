@@ -259,13 +259,18 @@ mod tests {
         let mut shapes = Vec::new();
         collect_shapes(&h.output().shapes, &mut shapes);
 
+        let adjust_rect = h.query_all(By::new().label("Adjust")).next().expect("missing Adjust group").rect();
+
         let mut seen = HashSet::new();
-        for label in ["Corrections", "Color", "Transparency", "Reset", "Styles", "Border"] {
-            let node = h
+        for (label, in_adjust) in
+            [("Corrections", true), ("Color", true), ("Transparency", true), ("Reset", true), ("Styles", false), ("Border", false)]
+        {
+            let matches: Vec<_> = h
                 .query_all(By::new().role(egui::accesskit::Role::Button).label(label))
-                .next()
-                .unwrap_or_else(|| panic!("missing Picture Format button `{label}`"));
-            let sig = button_icon_signature(&shapes, node.rect());
+                .filter(|n| !in_adjust || adjust_rect.contains_rect(n.rect()))
+                .collect();
+            assert_eq!(matches.len(), 1, "expected exactly one Picture Format button `{label}` (in_adjust={in_adjust}), found {}", matches.len());
+            let sig = button_icon_signature(&shapes, matches[0].rect());
             assert!(!sig.is_empty(), "Picture Format button `{label}` did not paint a registered icon");
             assert!(seen.insert(sig), "Picture Format button `{label}` shares a rendered icon with another button");
         }
