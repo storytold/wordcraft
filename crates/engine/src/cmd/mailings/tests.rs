@@ -227,6 +227,8 @@ fn preview_and_finish_apply_numeric_pictures_to_numeric_merge_fields() {
         r"MERGEFIELD Precise \#.###",
         r#"MERGEFIELD Cost \# "0.00 'net'" \* Upper"#,
         r"MERGEFIELD Cost \#0.00\*Upper",
+        r"MERGEFIELD Cost \*Upper\#0.00",
+        r"MERGEFIELD Cost \* MERGEFORMAT\#0.00",
         r"MERGEFIELD Cost \# 0.00'net'\*Upper",
         r"MERGEFIELD Cost \#0.00'net'\*Upper\*Lower",
         r"MERGEFIELD Cost \#0.00'\*tag'\*Upper",
@@ -250,7 +252,7 @@ fn preview_and_finish_apply_numeric_pictures_to_numeric_merge_fields() {
         s.run("text.insert", &json!({"text": "|"})).unwrap();
     }
     let expected = concat!(
-        r"12.346|12.35|12.347|12.35 NET|12.35|12.35NET|12.35net|12.35\*TAG|12.35\\*TAG|12.35\*Upper|",
+        r"12.346|12.35|12.347|12.35 NET|12.35|12.35|12.35|12.35NET|12.35net|12.35\*TAG|12.35\\*TAG|12.35\*Upper|",
         r"12.35net\\*Upper|12.35net\\*upper|12.35NET\\|",
         r"12.35net\*Upper\*tag|12.35net\*upper\*tag|12.35net\*upper\*tag|12.35NET\*LOWER\*TAG|Item-7|MIXED|",
         r"12.346|12.346|Item-7||",
@@ -259,6 +261,19 @@ fn preview_and_finish_apply_numeric_pictures_to_numeric_merge_fields() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), expected);
     s.run("mailings.finish", &json!({})).unwrap();
     assert_eq!(s.doc.plain_text(StoryRef::Body), expected);
+}
+
+/// A picture reads an amount written with grouping or a currency sign; a `%` value stays as it is.
+#[test]
+fn numeric_pictures_read_formatted_amounts() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"rows": [{"Grouped": "1,234.5", "Currency": "$1234.5", "Percent": "12%"}]})).unwrap();
+    for instr in [r#"MERGEFIELD Grouped \# "$#,##0.00""#, r#"MERGEFIELD Currency \# "0.00""#, r#"MERGEFIELD Percent \# "0.00""#] {
+        s.run("insert.field", &json!({"instr": instr, "result": ""})).unwrap();
+        s.run("text.insert", &json!({"text": "|"})).unwrap();
+    }
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "$1,234.50|1234.50|12%|");
 }
 
 #[test]
@@ -305,6 +320,21 @@ fn merge_fields_reject_ambiguous_underscore_fallback_in_either_column_order() {
         s.run("mailings.finish", &json!({})).unwrap();
         assert_eq!(s.doc.plain_text(StoryRef::Body), "");
     }
+}
+
+/// A rule compares what the tested field's numeric picture shows, still as a number when the
+/// picture adds a currency sign and grouping.
+#[test]
+fn rule_conditions_apply_the_tested_fields_numeric_picture() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"rows": [{"Cost": "12.346", "Total": "1234.5"}]})).unwrap();
+    for instr in
+        [r#"IF { MERGEFIELD Cost \# "0.00" } = "12.35" "rounded" "raw""#, r#"IF { MERGEFIELD Total \# "$#,##0.00" } > "999" " more" " less""#]
+    {
+        s.run("insert.field", &json!({"instr": instr, "result": ""})).unwrap();
+    }
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "rounded more");
 }
 
 /// An IF, NEXTIF or SKIPIF compares the tested merge field after its capitalization switch.

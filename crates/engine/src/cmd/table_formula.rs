@@ -163,17 +163,21 @@ fn picture_of(switch: &str) -> Option<String> {
     bounded_picture(picture)
 }
 
-/// A merge field's picture follows an unquoted `\#` switch, with or without a space.
+/// A merge field's picture follows an unquoted `\#` switch, with or without a space before or
+/// after the switch.
 /// Also return the bare argument's byte span so case scanning can skip its literal text.
 pub(super) fn merge_field_picture(instr: &str) -> Option<(String, Option<Range<usize>>)> {
     if !instr.contains("\\#") {
         return None;
     }
     let mut words = super::references::field_words_with_offsets(instr);
-    let mut switch = words.find(|word| !word.quoted && word.text.starts_with("\\#"))?;
-    let argument = if switch.text.len() > 2 {
-        switch.text = switch.text.split_off(2);
-        switch.start += 2;
+    let (mut switch, at) = words.find_map(|word| {
+        let at = if word.quoted { None } else { picture_switch_at(&word.text) };
+        at.map(|at| (word, at + 2))
+    })?;
+    let argument = if switch.text.len() > at {
+        switch.text = switch.text.split_off(at);
+        switch.start += at;
         switch
     } else {
         let argument = words.next()?;
@@ -185,6 +189,21 @@ pub(super) fn merge_field_picture(instr: &str) -> Option<(String, Option<Range<u
     let picture = if argument.quoted { argument.text.as_str() } else { before_merge_format_switch(&argument.text) };
     let span = (!argument.quoted).then_some(argument.start..argument.start + picture.len());
     Some((bounded_picture(picture)?, span))
+}
+
+/// Where the `\#` switch starts in an unquoted word, which may join it to the switch before it
+/// (`\*Upper\#0.00`). Doubled backslashes don't start a switch.
+fn picture_switch_at(word: &str) -> Option<usize> {
+    let mut chars = word.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some((_, '#')) => return Some(at),
+                _ => continue,
+            }
+        }
+    }
+    None
 }
 
 /// A joined general formatting switch ends an unquoted picture. Picture literals in
