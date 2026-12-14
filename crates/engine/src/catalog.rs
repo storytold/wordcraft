@@ -557,7 +557,6 @@ insert.inkEquation|no|window|drawn with a pen or pointer
 draw.inkToMath|no|os|handwriting recognition service
 review.translate|no|os|online translation service
 review.blockAuthors|no|os|co-authoring service
-view.readLayout|no|window|Read Mode window layout
 ";
 
 /// One feature's RFC-0052 `headless:` value and, for `no`/`partial`, its `reach:` and reason.
