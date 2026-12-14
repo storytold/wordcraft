@@ -2835,6 +2835,28 @@ fn overtype_keeps_caret_after_a_cluster_joined_to_the_untouched_suffix() {
 }
 
 #[test]
+fn overtype_typed_key_by_key_completes_conjuncts_and_marks_without_erasing_more() {
+    let hindi_old = "\u{917}\u{918}\u{91a}\u{91b}\u{91c}\u{91d}";
+    let cases = [
+        ("\u{915}\u{94d}\u{937}", hindi_old, "\u{915}\u{94d}\u{937}\u{918}\u{91a}\u{91b}\u{91c}\u{91d}"),
+        ("\u{1781}\u{17d2}\u{1798}", "\u{1782}\u{1783}\u{1784}", "\u{1781}\u{17d2}\u{1798}\u{1783}\u{1784}"),
+        ("\u{1019}\u{1039}\u{1018}", "\u{101a}\u{101b}\u{101c}", "\u{1019}\u{1039}\u{1018}\u{101b}\u{101c}"),
+        ("\u{915}\u{94d}\u{937}", "\u{915}\u{94d}\u{937} abc", "\u{915}\u{94d}\u{937} abc"),
+        ("\u{915}\u{93f}\u{938}\u{940}", "\u{915}\u{93f}\u{938}\u{940} abc", "\u{915}\u{93f}\u{938}\u{940} abc"),
+        ("e\u{301}", "e\u{301}bcd", "e\u{301}bcd"),
+    ];
+    for (typed, old, expected) in cases {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(old));
+        run(&mut s, "text.overtype", json!({"value": true}));
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+        for c in typed.chars() {
+            run(&mut s, "text.insert", json!({"text": c.to_string(), "raw": true}));
+        }
+        assert_eq!(s.doc.plain_text(StoryRef::Body), expected, "typing {typed:?} over {old:?}");
+    }
+}
+
+#[test]
 fn overtype_counts_typed_clusters_and_stops_before_an_invisible_marker() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("abc"));
     let at = Pos::body(0, 2);

@@ -5,7 +5,7 @@ use super::{
 };
 use crate::cmd::InsertEffect;
 use std::sync::Arc;
-use wordcraft_doc::cluster::{cluster_starts, is_cluster_boundary, next_cluster};
+use wordcraft_doc::cluster::{cluster_starts, is_cluster_boundary, next_cluster, prev_cluster};
 
 /// Smart quotes and AutoFormat-as-you-type (lists from "* " / "1. ", dashes).
 fn autoformat(s: &mut Session, text: &str) -> Option<String> {
@@ -56,7 +56,16 @@ pub(super) fn typing_options(s: &mut Session, text: &str) -> bool {
     }
     let f = s.sel.focus.clone();
     let Some(para) = s.doc.para_at(&f) else { return false };
-    let count = if text.is_ascii() { text.len() } else { cluster_starts(text).len() };
+    // Typed text that only extends the cluster before the caret (a vowel sign, a tone mark, a
+    // virama) adds no cluster, so it replaces none.
+    let before = para.text.get(..f.off).unwrap_or_default();
+    let tail = before.get(prev_cluster(before, before.len())..).unwrap_or_default();
+    let count = if text.is_ascii() && tail.is_ascii() {
+        text.len()
+    } else {
+        let joined = format!("{tail}{text}");
+        cluster_starts(&joined).len().saturating_sub(cluster_starts(tail).len())
+    };
     let mut end = f.off;
     for _ in 0..count {
         let next = next_cluster(&para.text, end);
@@ -74,12 +83,25 @@ pub(super) fn typing_options(s: &mut Session, text: &str) -> bool {
     false
 }
 
+/// Does the cluster that ends at `off` still wait for the next key, like a virama or a coeng
+/// that stacks whatever consonant follows? The caret then stays after it, so the next key
+/// completes the cluster instead of landing after an untouched letter.
+fn awaits_continuation(text: &str, off: usize) -> bool {
+    let Some(before) = text.get(..off) else { return false };
+    let tail = before.get(prev_cluster(before, before.len())..).unwrap_or_default();
+    ['\u{0915}', '\u{1F600}'].into_iter().any(|probe| {
+        let probed = format!("{tail}{probe}");
+        !is_cluster_boundary(&probed, tail.len())
+    })
+}
+
 pub(super) fn type_with_overtype_caret(s: &mut Session, text: &str, overtyped: bool) -> Result<InsertEffect, CmdError> {
     let effect = type_text_effect(s, text)?;
     let at = &s.sel.focus;
     if overtyped
         && let Some(para) = s.doc.para_at(at)
         && !is_cluster_boundary(&para.text, at.off)
+        && !awaits_continuation(&para.text, at.off)
     {
         // The inserted text can join the untouched suffix. Keep the caret after the resulting
         // cluster before AutoCorrect captures its own undo snapshot.
