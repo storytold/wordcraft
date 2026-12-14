@@ -569,3 +569,46 @@ fn synthetic_copy_and_cut_keep_system_clipboard_intact() {
     assert_eq!(system_text(&h.ctx).as_deref(), Some("User ribbon copy"), "real user ribbon Copy must still publish to the system clipboard");
     assert!(h.state().clipboard_published);
 }
+
+/// #10737: the frame after a synthetic step fences only what that step left behind. A real Cut the
+/// user makes in that frame still reaches the system clipboard.
+#[test]
+fn user_cut_in_the_frame_after_a_synthetic_step_reaches_the_system_clipboard() {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+    use craft::ui::runtime::windows::WindowHost;
+
+    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default()));
+    let mut a = app();
+    a.run("document.setText", json!({"text": "User cut"})).unwrap();
+    let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, a: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            crate::test_harness::logic(&ctx, a);
+            a.ui(ui);
+        },
+        a,
+    );
+    frames(&mut h, 6);
+    let _ = ClipboardHandle::of(&h.ctx).offer(&[ClipItem::Text("before".into())]).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("select.all", json!({})).unwrap();
+    frames(&mut h, 2);
+
+    send(&mut h, "ui.move", json!({"x": 700.0, "y": 450.0}));
+    for _ in 0..20 {
+        frames(&mut h, 1);
+        if h.state().pass_synthetic && WindowHost::of(&ctx).injected_idle() {
+            break;
+        }
+    }
+    assert!(h.state().pass_synthetic, "the synthetic move ran in the last frame");
+
+    h.event(egui::Event::Cut);
+    frames(&mut h, 1);
+    assert!(h.state().deferred_synthetic, "the Cut came in the frame after the synthetic step");
+    assert!(body_text(h.state()).is_empty(), "the user's Cut removed the selection");
+    let system = ClipboardHandle::of(&h.ctx).read_text().unwrap();
+    assert_eq!(system.as_deref(), Some("User cut"), "the user's Cut reaches the system clipboard");
+}
