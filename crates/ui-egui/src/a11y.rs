@@ -360,7 +360,6 @@ impl<'a, 'o> Walk<'a, 'o> {
     }
 }
 
-/// Adds `text`'s characters to the run, the cluster's box shared between them.
 /// A picture's name: its alt text, and that it shows only as a grey box when it is too large to
 /// show within the picture memory limit (read from its header).
 fn picture_name(doc: &Document, o: &InlineObject, alt: &str) -> String {
@@ -374,6 +373,7 @@ fn picture_name(doc: &Document, o: &InlineObject, alt: &str) -> String {
     if alt.is_empty() { note.to_string() } else { format!("{alt}, {note}") }
 }
 
+/// Adds `text`'s characters to the run, the cluster's box shared between them.
 fn push_chars(run: &mut Seg, text: &str, x: f32, w: f32) {
     let n = text.chars().count();
     if n == 0 {
