@@ -220,7 +220,7 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
 /// Apply document checks after the package-wide prolog scan.
 fn check_document(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
-        rules: "-";
+        rules: "BOOKMARK-UNPAIRED,COMMENT-RANGE-UNPAIRED,FLD-UNBALANCED,PARAID-DUP,PARAID-VALUE,STRUCT-DELTEXT,STRUCT-MOVE-UNPAIRED,STRUCT-TC-NO-P";
         collections: "field.content_parts*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
@@ -228,6 +228,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
         package_loss: "independent";
     }
 
+    let mut profile_uncertain = false;
     if !pkg.roots_ambiguous {
         match package::entry_point_profile(pkg) {
             Resolution::Ambiguous(_) => {
@@ -245,7 +246,14 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
                 acc.set_incomplete();
                 return;
             }
-            Resolution::One(package::EntryPointProfile::Transitional) | Resolution::Absent | Resolution::Unknown(_) => {}
+            Resolution::Unknown(reason) => {
+                if reason == package::ENTRY_POINT_PROFILE_UNCERTAIN {
+                    acc.note(format!("{reason}; package profile could not be confirmed as Transitional; story checks were skipped"));
+                    acc.set_incomplete();
+                    profile_uncertain = true;
+                }
+            }
+            Resolution::One(package::EntryPointProfile::Transitional) | Resolution::Absent => {}
         }
         if !owner_roots_supported(pkg, acc) {
             return;
@@ -255,9 +263,24 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
     let xml = check_xml(pkg, acc);
     check_rels(pkg, &xml, acc);
     check_content_part_types(pkg, &xml.content_parts(), acc);
-    if !pkg.roots_ambiguous {
+    if !pkg.roots_ambiguous && !profile_uncertain {
         check_story(pkg, &xml, acc);
         check_note_pr(pkg, &xml, acc);
+    } else if profile_uncertain {
+        // The streaming scan in `check_xml` still ran and can report these rules, so they are
+        // registered even though `check_story` was skipped.
+        for rule in [
+            "BOOKMARK-UNPAIRED",
+            "COMMENT-RANGE-UNPAIRED",
+            "PARAID-DUP",
+            "PARAID-VALUE",
+            "FLD-UNBALANCED",
+            "STRUCT-TC-NO-P",
+            "STRUCT-DELTEXT",
+            "STRUCT-MOVE-UNPAIRED",
+        ] {
+            acc.ran(rule);
+        }
     }
     check_media(pkg, &xml, acc);
 }
@@ -739,7 +762,7 @@ fn is_main_typed(pkg: &Package, name: &str) -> bool {
 fn check_dup_main(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-DUP-MAIN";
-        collections: "access.missing*1,field.bytes*1,field.content_types*3,field.entries*1,type.Vec*2";
+        collections: "access.missing*1,field.bytes*2,field.content_types*3,field.entries*1,type.Vec*2";
         scope: "main-typed OPC parts; inert classification requires a selected ordinary main and complete internal target discovery";
         loss: "selection unavailable or ambiguous; incomplete content-type or relationship discovery";
         fallback: "retain proven cardinality findings when inertness cannot be established";
@@ -755,10 +778,21 @@ fn check_dup_main(pkg: &Package, acc: &mut Acc) {
     for e in pkg.entries.iter().filter(|e| !e.is_dir && !e.name.eq_ignore_ascii_case("[Content_Types].xml")) {
         let name = e.name.as_str();
         let main = is_main_typed(pkg, name);
-        let embedded = alt_chunks.contains(&name.to_ascii_lowercase())
-            && e.bytes.as_deref().is_some_and(package::is_zip_package)
-            && !package::is_xml_part(pkg, name);
-        if embedded {
+        let targeted = alt_chunks.contains(&name.to_ascii_lowercase());
+        let embedded = targeted && e.bytes.as_deref().is_some_and(package::is_zip_package) && !package::is_xml_part(pkg, name);
+        // A targeted part whose bytes were skipped (a size limit, a failed read) cannot be shown to be
+        // a second main document: whether it is an embedded package is unknown, so it is not reported
+        // and the skip already makes the run incomplete. The selected main is never exempted this way.
+        let unloaded = main
+            && targeted
+            && e.bytes.is_none()
+            && e.content_unavailable
+            && !matches!(&pkg.main, Resolution::One(m) if m.eq_ignore_ascii_case(name));
+        if unloaded {
+            acc.note(format!(
+                "CT-DUP-MAIN: {name} is targeted by an altChunk relationship but its content was not loaded, so it cannot be shown to be a second main document"
+            ));
+        } else if embedded {
             if main {
                 acc.note(format!("CT-DUP-MAIN: {name} is a package embedded through an altChunk relationship; its contents were not examined"));
             } else if pkg.content_types.of(name).is_some_and(package::is_xml_content_type) || name.to_ascii_lowercase().ends_with(".rels") {
@@ -2792,7 +2826,7 @@ fn discovery_unavailable(pkg: &Package, owner: Option<&str>) -> bool {
     }
 
     // An unexamined archive suffix may hold the target or its discovery declarations.
-    if pkg.entries_truncated || pkg.identity_incomplete {
+    if pkg.entries_truncated || pkg.identity_incomplete || pkg.directory_truncated {
         return true;
     }
     match owner {
@@ -2827,6 +2861,7 @@ fn ownership_discovery_complete(pkg: &Package) -> bool {
 
     !pkg.entries_truncated
         && !pkg.identity_incomplete
+        && !pkg.directory_truncated
         && !pkg.content_types.incomplete
         && !(match package::content_unavailable(pkg, "[Content_Types].xml") {
             Resolution::One(unavailable) => unavailable,
@@ -3731,7 +3766,14 @@ fn check_custom_xml(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                     Some(o) => rels_part_name(o),
                     None => "[Content_Types].xml".to_string(),
                 };
-                acc.note(format!("{source} could not be read; custom XML schema references were not checked"));
+                if pkg.directory_truncated {
+                    // The raw directory was truncated; the source itself may be fully readable.
+                    acc.note(format!(
+                        "{source} could not be confirmed complete because the archive directory was truncated; custom XML schema references were not checked"
+                    ));
+                } else {
+                    acc.note(format!("{source} could not be read; custom XML schema references were not checked"));
+                }
             }
             acc.set_incomplete();
             per_owner.push(None);
@@ -9330,6 +9372,488 @@ mod budget_tests {
         );
         let finding = doctype_finding(&capped_hidden);
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+    }
+
+    /// Issue #10756 (site 1): raw central-directory truncation must gate `package::load`'s
+    /// `discovery_complete` so a hidden duplicate `_rels/.rels` cannot invent `PKG-NO-MAIN`
+    /// or certify a retained `officeDocument` target as `Resolution::One`.
+    #[test]
+    fn issue_10756_site1_main_selection_directory_truncated() {
+        let valid_rels = package_rels();
+        let empty_rels = rels("");
+        for swap in [false, true] {
+            let (first, second) = if swap { (&empty_rels, &valid_rels) } else { (&valid_rels, &empty_rels) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", content_types()),
+                    ("_rels/.rels", first.clone()),
+                    ("word/document.xml", document()),
+                    ("word/_rels/document.xml.rels", doc_rels()),
+                    ("_rels/.xels", second.clone()),
+                ]),
+                b"_rels/.xels",
+                b"_rels/.rels",
+            );
+            let limits = Limits { entries: 4, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
+            assert!(matches!(pkg.main, Resolution::Unknown(_)), "swap={swap}: main={:?}", pkg.main);
+
+            let report = validate_bytes_limited(&zip, limits);
+            assert_eq!(report.verdict, Verdict::Incomplete, "swap={swap}: {report:?}");
+            assert!(!report.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "swap={swap}: {report:?}");
+            assert!(
+                report.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+                "swap={swap}: {:?}",
+                report.coverage_notes
+            );
+        }
+
+        // Complete-discovery controls: unrelated duplicate under default limits keeps original One / PKG-NO-MAIN.
+        for (root_rels, expect_main) in [(valid_rels, true), (empty_rels, false)] {
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", content_types()),
+                    ("_rels/.rels", root_rels),
+                    ("word/document.xml", document()),
+                    ("word/_rels/document.xml.rels", doc_rels()),
+                    ("word/pad.xml", b"<pad/>".to_vec()),
+                    ("word/xad.xml", b"<pad/>".to_vec()),
+                ]),
+                b"word/xad.xml",
+                b"word/pad.xml",
+            );
+            let mut acc = Acc::with_limits(Limits::default());
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(!pkg.directory_truncated);
+            let report = validate_bytes_limited(&zip, Limits::default());
+            if expect_main {
+                assert_eq!(pkg.main, Resolution::One("word/document.xml".to_string()));
+                assert!(!report.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "{report:?}");
+            } else {
+                assert_eq!(pkg.main, Resolution::Absent);
+                assert!(report.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "{report:?}");
+            }
+        }
+    }
+
+    /// Issue #10756 (site 2): raw central-directory truncation must mark supporting-part discovery
+    /// unavailable so a hidden duplicate `.rels` cannot invent a dangling `REF-NOTE` error.
+    #[test]
+    fn issue_10756_site2_supporting_part_discovery_directory_truncated() {
+        let ct_main = content_types_with_override("word/footnotes.xml", package::FOOTNOTES_CONTENT_TYPE);
+        let doc_ref = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:body></w:document>"#
+        )
+        .into_bytes();
+        let footnotes =
+            format!(r#"<?xml version="1.0"?><w:footnotes xmlns:w="{NS_W}"><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#).into_bytes();
+        let linked_rels = rels(&format!(r#"<Relationship Id="rFn" Type="{NS_R}/footnotes" Target="footnotes.xml"/>"#));
+        let empty_rels = doc_rels();
+
+        // Main-owner conflicting `.rels` twins past the raw directory cap, in both orders.
+        for swap in [false, true] {
+            let (first, second) = if swap { (&empty_rels, &linked_rels) } else { (&linked_rels, &empty_rels) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", ct_main.clone()),
+                    ("_rels/.rels", package_rels()),
+                    ("word/document.xml", doc_ref.clone()),
+                    ("word/footnotes.xml", footnotes.clone()),
+                    ("word/_rels/document.xml.rels", first.clone()),
+                    ("word/_rels/xocument.xml.rels", second.clone()),
+                ]),
+                b"word/_rels/xocument.xml.rels",
+                b"word/_rels/document.xml.rels",
+            );
+            let limits = Limits { entries: 5, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
+            assert!(discovery_unavailable(&pkg, Some("word/document.xml")), "swap={swap}");
+            assert!(discovery_unavailable(&pkg, None), "swap={swap}");
+            assert!(!matches!(owner_rel_part(&pkg, "word/document.xml", "footnotes"), Resolution::Absent), "swap={swap}");
+
+            let report = validate_bytes_limited(&zip, limits);
+            assert_eq!(report.verdict, Verdict::Incomplete, "swap={swap}: {report:?}");
+            assert!(!report.findings.iter().any(|f| f.rule == "REF-NOTE"), "swap={swap}: {report:?}");
+        }
+
+        // Glossary-owner conflicting `.rels` twins (no `_rels/.rels`, so story checks remain active even
+        // when main/profile are unknown) must also withhold `REF-NOTE` in both orders.
+        let ct_gloss = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/glossary/document.xml" ContentType="{}"/><Override PartName="/word/glossary/footnotes.xml" ContentType="{}"/></Types>"#,
+            package::GLOSSARY_CONTENT_TYPE,
+            package::FOOTNOTES_CONTENT_TYPE
+        )
+        .into_bytes();
+        let gloss_doc = format!(
+            r#"<?xml version="1.0"?><w:glossaryDocument xmlns:w="{NS_W}"><w:docParts><w:docPart><w:docPartBody><w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:docPartBody></w:docPart></w:docParts></w:glossaryDocument>"#
+        )
+        .into_bytes();
+        for swap in [false, true] {
+            let (first, second) = if swap { (&empty_rels, &linked_rels) } else { (&linked_rels, &empty_rels) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", ct_gloss.clone()),
+                    ("word/glossary/document.xml", gloss_doc.clone()),
+                    ("word/glossary/footnotes.xml", footnotes.clone()),
+                    ("word/glossary/_rels/document.xml.rels", first.clone()),
+                    ("word/glossary/_rels/xocument.xml.rels", second.clone()),
+                ]),
+                b"word/glossary/_rels/xocument.xml.rels",
+                b"word/glossary/_rels/document.xml.rels",
+            );
+            let limits = Limits { entries: 4, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "gloss swap={swap}");
+            assert!(discovery_unavailable(&pkg, Some("word/glossary/document.xml")), "gloss swap={swap}");
+            assert!(discovery_unavailable(&pkg, None), "gloss swap={swap}");
+
+            let report = validate_bytes_limited(&zip, limits);
+            assert!(!report.findings.iter().any(|f| f.rule == "REF-NOTE"), "gloss swap={swap}: {report:?}");
+        }
+
+        // Complete-discovery control: with default limits and empty `.rels`, dangling `REF-NOTE` still fires.
+        let control = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct_main),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", doc_ref),
+                ("word/footnotes.xml", footnotes),
+                ("word/_rels/document.xml.rels", empty_rels),
+                ("word/pad.xml", b"<pad/>".to_vec()),
+                ("word/xad.xml", b"<pad/>".to_vec()),
+            ]),
+            b"word/xad.xml",
+            b"word/pad.xml",
+        );
+        let mut acc = Acc::with_limits(Limits::default());
+        let pkg = package::load(&control, &mut acc).unwrap();
+        assert!(!pkg.directory_truncated);
+        assert!(!discovery_unavailable(&pkg, Some("word/document.xml")));
+        assert!(!discovery_unavailable(&pkg, None));
+        let report = validate_bytes_limited(&control, Limits::default());
+        assert!(report.findings.iter().any(|f| f.rule == "REF-NOTE"), "{report:?}");
+    }
+
+    /// Issue #10756 (site 3): raw central-directory truncation must fail `ownership_discovery_complete`
+    /// so an unexamined `.rels` twin targeting a second main-typed part cannot hide `CT-DUP-MAIN` behind
+    /// an inert coverage note.
+    #[test]
+    fn issue_10756_site3_ownership_discovery_directory_truncated() {
+        let ct = content_types_with_override("word/extra.xml", package::MAIN_CONTENT_TYPE);
+        let targeting_rels = rels(r#"<Relationship Id="rExtra" Type="urn:custom/link" Target="extra.xml"/>"#);
+        let empty_rels = doc_rels();
+
+        for swap in [false, true] {
+            let (first, second) = if swap { (&empty_rels, &targeting_rels) } else { (&targeting_rels, &empty_rels) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", ct.clone()),
+                    ("_rels/.rels", package_rels()),
+                    ("word/document.xml", document()),
+                    ("word/extra.xml", document()),
+                    ("word/_rels/document.xml.rels", first.clone()),
+                    ("word/_rels/xocument.xml.rels", second.clone()),
+                ]),
+                b"word/_rels/xocument.xml.rels",
+                b"word/_rels/document.xml.rels",
+            );
+            let limits = Limits { entries: 5, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
+            assert!(!ownership_discovery_complete(&pkg), "swap={swap}");
+            assert!(complete_internal_targets(&pkg).is_none(), "swap={swap}");
+
+            let report = validate_bytes_limited(&zip, limits);
+            assert_eq!(report.verdict, Verdict::Fail, "swap={swap}: {report:?}");
+            assert!(
+                report.findings.iter().any(|f| f.rule == "CT-DUP-MAIN" && f.part.as_deref() == Some("word/extra.xml")),
+                "swap={swap}: {report:?}"
+            );
+            assert!(!report.coverage_notes.iter().any(|n| n.contains("CT-DUP-MAIN: word/extra.xml")), "swap={swap}: {:?}", report.coverage_notes);
+        }
+
+        // Complete-discovery controls: clean untargeted extra main remains inert; targeted extra main fails CT-DUP-MAIN.
+        for (doc_rel, expect_error) in [(empty_rels, false), (targeting_rels, true)] {
+            let control = tiny_zip(&[
+                ("[Content_Types].xml", ct.clone()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/extra.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rel),
+            ]);
+            let mut acc = Acc::with_limits(Limits::default());
+            let pkg = package::load(&control, &mut acc).unwrap();
+            assert!(!pkg.directory_truncated);
+            assert!(ownership_discovery_complete(&pkg));
+            assert!(complete_internal_targets(&pkg).is_some());
+            let report = validate_bytes_limited(&control, Limits::default());
+            assert_eq!(
+                report.findings.iter().any(|f| f.rule == "CT-DUP-MAIN" && f.part.as_deref() == Some("word/extra.xml")),
+                expect_error,
+                "expect_error={expect_error}: {report:?}"
+            );
+            assert_eq!(
+                report.coverage_notes.iter().any(|n| n.contains("CT-DUP-MAIN: word/extra.xml")),
+                !expect_error,
+                "expect_error={expect_error}: {:?}",
+                report.coverage_notes
+            );
+        }
+    }
+
+    /// Issue #10756 (site 4): raw central-directory truncation must prevent `entry_point_profile` from
+    /// certifying `One(Transitional)` or `One(Strict)` when an unexamined `_rels/.rels` twin could
+    /// declare the opposing profile, and `check_document` must note the uncertain agreement.
+    #[test]
+    fn issue_10756_site4_entry_point_profile_directory_truncated() {
+        let transitional_rels = package_rels();
+        let strict_rels = rels(
+            r#"<Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/>"#,
+        );
+        for swap in [false, true] {
+            let (first, second) = if swap { (&strict_rels, &transitional_rels) } else { (&transitional_rels, &strict_rels) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", content_types()),
+                    ("_rels/.rels", first.clone()),
+                    ("word/document.xml", document()),
+                    ("word/_rels/document.xml.rels", doc_rels()),
+                    ("_rels/.xels", second.clone()),
+                ]),
+                b"_rels/.xels",
+                b"_rels/.rels",
+            );
+            let limits = Limits { entries: 4, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
+            let report = validate_bytes_limited(&zip, limits);
+            assert_eq!(report.verdict, Verdict::Incomplete, "swap={swap}: {report:?}");
+            if !swap {
+                // A lone visible Strict entry point stops document checks whichever way the unseen
+                // records complete (all Strict, or mixed), so the Strict stop is kept.
+                assert!(matches!(package::entry_point_profile(&pkg), Resolution::One(package::EntryPointProfile::Strict)), "swap={swap}");
+                assert!(
+                    report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")),
+                    "swap={swap}: {:?}",
+                    report.coverage_notes
+                );
+                assert!(
+                    !report.coverage_notes.iter().any(|n| n.contains(package::ENTRY_POINT_PROFILE_UNCERTAIN)),
+                    "swap={swap}: {:?}",
+                    report.coverage_notes
+                );
+                assert!(!report.checks_run.contains(&"REF-STYLE"), "swap={swap}: {:?}", report.checks_run);
+            } else {
+                assert!(
+                    matches!(package::entry_point_profile(&pkg), Resolution::Unknown(reason) if reason == package::ENTRY_POINT_PROFILE_UNCERTAIN),
+                    "swap={swap}: expected the uncertain-profile reason"
+                );
+                assert!(
+                    report.coverage_notes.iter().any(|n| n.contains(package::ENTRY_POINT_PROFILE_UNCERTAIN)),
+                    "swap={swap}: {:?}",
+                    report.coverage_notes
+                );
+                assert!(
+                    !report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")),
+                    "swap={swap}: {:?}",
+                    report.coverage_notes
+                );
+                // Story checks are skipped, yet the scan-emitted rules stay registered.
+                assert!(!report.checks_run.contains(&"BOOKMARK-COUNT"), "swap={swap}: {:?}", report.checks_run);
+                assert!(report.checks_run.contains(&"BOOKMARK-UNPAIRED"), "swap={swap}: {:?}", report.checks_run);
+            }
+        }
+
+        // Complete-discovery controls: single Transitional and single Strict profiles behave unchanged.
+        let trans_zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", transitional_rels),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ]);
+        let mut acc = Acc::with_limits(Limits::default());
+        let trans_pkg = package::load(&trans_zip, &mut acc).unwrap();
+        assert!(matches!(package::entry_point_profile(&trans_pkg), Resolution::One(package::EntryPointProfile::Transitional)));
+        let trans_report = validate_bytes_limited(&trans_zip, Limits::default());
+        assert_eq!(trans_report.verdict, Verdict::Pass, "{trans_report:?}");
+        assert!(trans_report.coverage_notes.is_empty(), "{trans_report:?}");
+
+        let strict_zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", strict_rels),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ]);
+        let mut acc = Acc::with_limits(Limits::default());
+        let strict_pkg = package::load(&strict_zip, &mut acc).unwrap();
+        assert!(matches!(package::entry_point_profile(&strict_pkg), Resolution::One(package::EntryPointProfile::Strict)));
+        let strict_report = validate_bytes_limited(&strict_zip, Limits::default());
+        assert_eq!(strict_report.verdict, Verdict::Incomplete, "{strict_report:?}");
+        assert!(strict_report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")), "{strict_report:?}");
+    }
+
+    /// Issue #10756 (site 4): withholding is a raw-directory gate; an entry-count cap alone keeps the
+    /// Transitional profile, so a duplicate note id proven from retained parts is still reported.
+    #[test]
+    fn issue_10756_site4_entry_cap_keeps_proven_story_findings() {
+        let footnotes = format!(
+            r#"<?xml version="1.0"?><w:footnotes xmlns:w="{NS_W}"><w:footnote w:id="1"><w:p/></w:footnote><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#
+        )
+        .into_bytes();
+        let zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types_with_override("word/footnotes.xml", package::FOOTNOTES_CONTENT_TYPE)),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/footnotes.xml", footnotes),
+            ("word/_rels/document.xml.rels", rels(&format!(r#"<Relationship Id="rFn" Type="{NS_R}/footnotes" Target="footnotes.xml"/>"#))),
+            ("word/extra.xml", b"<extra/>".to_vec()),
+        ]);
+        let limits = Limits { entries: 5, ..Limits::default() };
+        let mut acc = Acc::with_limits(limits);
+        let pkg = package::load(&zip, &mut acc).unwrap();
+        assert!(pkg.entries_truncated);
+        assert!(matches!(package::entry_point_profile(&pkg), Resolution::One(package::EntryPointProfile::Transitional)));
+        let report = validate_bytes_limited(&zip, limits);
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == "NOTE-DUP"), "{report:?}");
+    }
+
+    /// Issue #10756 (site 5): raw central-directory truncation and duplicated owner `.rels` parts must
+    /// prevent `glossary_part` from certifying `Resolution::One` or `Resolution::Absent`.
+    #[test]
+    fn issue_10756_site5_glossary_selection_directory_truncated() {
+        let gloss_xml = format!(r#"<?xml version="1.0"?><w:glossaryDocument xmlns:w="{NS_W}"><w:docParts/></w:glossaryDocument>"#).into_bytes();
+        let rel_g1 = rels(&format!(r#"<Relationship Id="rG" Type="{NS_R}/glossaryDocument" Target="g1.xml"/>"#));
+        let rel_g2 = rels(&format!(r#"<Relationship Id="rG" Type="{NS_R}/glossaryDocument" Target="g2.xml"/>"#));
+
+        // 5a: Relationships-based selection with `directory_truncated = true` (conflicting owner `.rels`
+        // twins targeting `g1.xml` vs `g2.xml` past the raw directory cap), in both orders.
+        let ct_g1_g2 = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/g1.xml" ContentType="{}"/><Override PartName="/word/g2.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::GLOSSARY_CONTENT_TYPE,
+            package::GLOSSARY_CONTENT_TYPE
+        )
+        .into_bytes();
+        for swap in [false, true] {
+            let (first, second) = if swap { (&rel_g2, &rel_g1) } else { (&rel_g1, &rel_g2) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", ct_g1_g2.clone()),
+                    ("_rels/.rels", package_rels()),
+                    ("word/document.xml", document()),
+                    ("word/g1.xml", gloss_xml.clone()),
+                    ("word/g2.xml", gloss_xml.clone()),
+                    ("word/_rels/document.xml.rels", first.clone()),
+                    ("word/_rels/xocument.xml.rels", second.clone()),
+                ]),
+                b"word/_rels/xocument.xml.rels",
+                b"word/_rels/document.xml.rels",
+            );
+            let limits = Limits { entries: 6, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "5a swap={swap}");
+            assert!(!matches!(pkg.glossary, Resolution::One(_)), "5a swap={swap}: glossary={:?}", pkg.glossary);
+            let direct = package::glossary_part(&pkg.entries, &pkg.content_types, &pkg.rels, Some("word/document.xml"), false);
+            assert!(matches!(direct, Resolution::Unknown(_)), "5a direct swap={swap}: glossary={direct:?}");
+            let report = validate_bytes_limited(&zip, limits);
+            assert_eq!(report.verdict, Verdict::Incomplete, "5a swap={swap}: {report:?}");
+        }
+
+        // 5b: Content-type fallback selection with `directory_truncated = true`, in both orders.
+        let ct_gloss = content_types_with_override("word/glossary.xml", package::GLOSSARY_CONTENT_TYPE);
+        let gloss_alt =
+            format!(r#"<?xml version="1.0"?><w:glossaryDocument xmlns:w="{NS_W}"><w:docParts><w:docPart/></w:docParts></w:glossaryDocument>"#)
+                .into_bytes();
+        for swap in [false, true] {
+            let (first, second) = if swap { (&gloss_alt, &gloss_xml) } else { (&gloss_xml, &gloss_alt) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", ct_gloss.clone()),
+                    ("_rels/.rels", package_rels()),
+                    ("word/document.xml", document()),
+                    ("word/glossary.xml", first.clone()),
+                    ("word/xlossary.xml", second.clone()),
+                ]),
+                b"word/xlossary.xml",
+                b"word/glossary.xml",
+            );
+            let limits = Limits { entries: 4, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "5b swap={swap}");
+            assert!(matches!(pkg.glossary, Resolution::Unknown(_)), "5b swap={swap}: glossary={:?}", pkg.glossary);
+            let report = validate_bytes_limited(&zip, limits);
+            assert!(report.coverage_notes.iter().any(|n| n.contains("unknown glossaryDocument selection")), "5b swap={swap}: {report:?}");
+            assert_eq!(report.verdict, Verdict::Incomplete, "5b swap={swap}: {report:?}");
+        }
+
+        // 5c: Duplicate `RelsPart` among `rels` (case-colliding `word/_rels/document.xml.rels` and
+        // `WORD/_RELS/document.xml.rels`) under complete directory discovery, in both orders.
+        for swap in [false, true] {
+            let (first, second) = if swap { (&rel_g2, &rel_g1) } else { (&rel_g1, &rel_g2) };
+            let zip = tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/g1.xml", gloss_xml.clone()),
+                ("word/g2.xml", gloss_xml.clone()),
+                ("word/_rels/document.xml.rels", first.clone()),
+                ("WORD/_RELS/document.xml.rels", second.clone()),
+            ]);
+            let mut acc = Acc::with_limits(Limits::default());
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(!pkg.directory_truncated && !pkg.entries_truncated, "5c swap={swap}");
+            assert!(matches!(pkg.glossary, Resolution::Unknown(_)), "5c swap={swap}: glossary={:?}", pkg.glossary);
+        }
+
+        // 5d: Absent path under `directory_truncated = true` yields Unknown rather than Absent.
+        let absent_trunc = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/pad.xml", b"<pad/>".to_vec()),
+                ("word/xad.xml", b"<pad/>".to_vec()),
+            ]),
+            b"word/xad.xml",
+            b"word/pad.xml",
+        );
+        let mut acc = Acc::with_limits(Limits { entries: 4, ..Limits::default() });
+        let pkg = package::load(&absent_trunc, &mut acc).unwrap();
+        assert!(pkg.directory_truncated && !pkg.entries_truncated);
+        assert!(matches!(pkg.glossary, Resolution::Unknown(_)), "5d: glossary={:?}", pkg.glossary);
+
+        // Complete-discovery controls: relationship One, fallback One, and Absent remain unchanged.
+        let rel_control = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/g1.xml", gloss_xml.clone()),
+            ("word/_rels/document.xml.rels", rel_g1),
+        ]);
+        let pkg = package::load(&rel_control, &mut Acc::with_limits(Limits::default())).unwrap();
+        assert_eq!(pkg.glossary, Resolution::One("word/g1.xml".to_string()));
+
+        let fallback_control = tiny_zip(&[
+            ("[Content_Types].xml", ct_gloss),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/glossary.xml", gloss_xml),
+        ]);
+        let pkg = package::load(&fallback_control, &mut Acc::with_limits(Limits::default())).unwrap();
+        assert_eq!(pkg.glossary, Resolution::One("word/glossary.xml".to_string()));
+
+        let pkg = package::load(&absent_trunc, &mut Acc::with_limits(Limits::default())).unwrap();
+        assert_eq!(pkg.glossary, Resolution::Absent);
     }
     /// Finding 1: event and depth limits leave declaration lookups unknown, just like entry caps.
     #[test]
