@@ -134,6 +134,7 @@ const LOCALES: &[(&str, &[&str], Option<&str>)] = &[
     ("sr", &["sr", "sr-RS", "sr-Cyrl-RS"], None),
     ("sr-latn", &["sr-Latn-RS", "sr-Latn"], None),
     ("cs", &["cs", "cs-CZ", "cs_CZ.UTF-8"], None),
+    ("sk", &["sk", "sk-SK", "sk_SK.UTF-8"], Some("Slovenčina")),
     ("ru", &["ru", "ru-RU", "ru_RU.UTF-8", "RU-ru", "ru-Cyrl-RU"], Some("Русский")),
     ("et", &["et", "et-EE", "ET_ee.UTF-8", "et_EE.UTF-8@euro"], Some("Eesti")),
     ("tr", &["tr", "tr-TR", "TR_tr.UTF-8", "tr_TR.UTF-8@euro"], Some("Türkçe")),
