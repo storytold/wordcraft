@@ -1413,6 +1413,60 @@ fn the_width_box_distinguishes_its_displayed_value_from_a_finer_edit() {
 
     assert!(width(&h) > 144.0, "the finer value survives the field's display rounding");
     assert_eq!(h.state().session.undo_depth(), undo + 1);
+
+    let (finer, undo) = (width(&h), h.state().session.undo_depth());
+    h.get_by_role_and_label(Role::SpinButton, "Width:").click();
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("2.00".into()));
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press(egui::Key::Tab);
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!((width(&h), h.state().session.undo_depth()), (finer, undo), "leaving with the displayed value is a no-op");
+}
+
+/// An arrow or wheel step that lands on the shown value still replaces the finer stored measurement.
+#[test]
+fn the_width_box_steps_through_a_stored_width_that_displays_rounded() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("file.options", json!({"units": "inches"})).unwrap();
+    app.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
+    app.run("table.columnWidth", json!({"width": 143.8})).unwrap();
+    let (path, _, _) = app.session.sel.focus.path.cell().unwrap();
+    let width = |h: &Harness| h.state().session.doc.table(wordcraft_doc::StoryRef::Body, &path).unwrap().grid[0];
+    let mut h = tab_harness(app, "Table Layout");
+    let stored = width(&h);
+    let at = h.get_by_role_and_label(Role::SpinButton, "Width:").rect().center();
+    h.get_by_role_and_label(Role::SpinButton, "Width:").click();
+    h.event(egui::Event::PointerMoved(at));
+    crate::test_harness::frames(&mut h, 2);
+
+    h.key_press(egui::Key::ArrowUp);
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(width(&h), 144.0, "the arrow step goes through");
+
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(width(&h), stored);
+    let start = h.ctx.input(|i| i.time);
+    h.input_mut().time = Some(start);
+    // One gesture, a notch up and a notch back, ends on the shown value.
+    for (lines, expected) in [(1.0, 151.2), (-1.0, 144.0)] {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, lines),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        crate::test_harness::frames(&mut h, 2);
+        assert!((width(&h) - expected).abs() < 0.01, "each notch goes through");
+    }
+    h.input_mut().time = Some(start + 1.0);
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(width(&h), 144.0, "the gesture's end keeps the step");
 }
 
 /// #9377: Height preserves automatic rows until the user commits a change, and scrubs live as one step.

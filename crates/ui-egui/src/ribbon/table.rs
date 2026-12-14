@@ -164,7 +164,9 @@ fn cell_size_boxes(ui: &mut Ui, app: &mut WordApp) {
             .commit_typed(true)
             .size(ControlSize::Md)
             .show(ui);
-        // Re-entering the shown value must preserve the underlying measurement and an Auto row's rule.
+        // Re-entering the shown value must preserve the underlying measurement and an Auto row's rule. Only typed
+        // commits (Enter or leaving the field) re-enter it: an arrow or wheel step onto that value is a real change.
+        let typed = out.edit.submitted || out.edit.text_lost_focus;
         let unchanged = |before: Option<f64>, after: Option<f64>| {
             let stored = |v: Option<f64>| v.map(|v| v as f32);
             let shown = before.map(|v| v * scale);
@@ -174,8 +176,8 @@ fn cell_size_boxes(ui: &mut Ui, app: &mut WordApp) {
             .events
             .into_iter()
             .filter_map(|event| match event {
-                EditEvent::Set { before: Mixed::Same(before), after, .. } if unchanged(before, after) => None,
-                EditEvent::Commit { id, before: Mixed::Same(before), after, .. } if unchanged(before, after) => {
+                EditEvent::Set { before: Mixed::Same(before), after, .. } if typed && unchanged(before, after) => None,
+                EditEvent::Commit { id, before: Mixed::Same(before), after, .. } if typed && unchanged(before, after) => {
                     Some(EditEvent::commit(id, Mixed::Same(before), before))
                 }
                 _ => Some(event),
