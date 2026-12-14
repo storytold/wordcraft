@@ -1,11 +1,11 @@
 //! Caret movement and selection.
 
 use serde_json::Value;
+use wordcraft_doc::StyleSheet;
 use wordcraft_doc::math_edit::MathPos;
 use wordcraft_doc::para::{NBSP, OBJ};
 use wordcraft_doc::props::TextDirection;
 use wordcraft_doc::{InlineObject, Paragraph, Path, Pos, StoryRef};
-use wordcraft_doc::StyleSheet;
 use wordcraft_layout::ViewMode;
 
 use super::{parse_pos, sel_result};
