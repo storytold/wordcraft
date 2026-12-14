@@ -1829,3 +1829,126 @@ fn copy_range_from_cell_into_para_after_table() {
         .collect();
     assert_eq!(texts, vec!["orld", "Foo", "Bar", "Trail"]);
 }
+
+/// #8093 (review thread 4733406815): `copy_range` stores section header and footer parts with the
+/// fragment, and `insert_fragment` restores and remaps them for inserted interior sections without
+/// leaking parts when a section on an edge block is discarded.
+#[test]
+fn copy_range_and_insert_fragment_preserve_section_headers_and_footers() {
+    let mut d = Document::new();
+    let hdr = d.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Sec header", CharProps::default()))]);
+    let ftr = d.add_part(PartKind::Footer, vec![para_block(Paragraph::with_text("Sec footer", CharProps::default()))]);
+    let mut sec = d.last_section.clone();
+    sec.headers.default = Some(hdr);
+    sec.footers.default = Some(ftr);
+
+    let mut mid = Paragraph::with_text("Middle", CharProps::default());
+    mid.section = Some(Box::new(sec));
+    d.body = vec![
+        para_block(Paragraph::with_text("Before", CharProps::default())),
+        para_block(mid),
+        Arc::new(Block::Table(Table::new(1, 1, 200.0))),
+        para_block(Paragraph::with_text("After", CharProps::default())),
+    ];
+
+    // Copy across the sectioned interior paragraph.
+    let frag = d.copy_range(&Pos::body(0, 0), &Pos::body(3, 5));
+    assert_eq!(frag.parts.get(&hdr).map(|p| p.kind), Some(PartKind::Header));
+    assert_eq!(frag.parts.get(&ftr).map(|p| p.kind), Some(PartKind::Footer));
+
+    // Pasting while the originals still exist gives the pasted section fresh independent parts.
+    let mut d_live = d.clone();
+    let end = d_live.end_of(StoryRef::Body);
+    d_live.insert_fragment(&end, &frag).unwrap();
+    let secs = d_live.sections();
+    assert_eq!(secs.len(), 3);
+    let pasted_hdr = secs[1].1.headers.default.expect("pasted section keeps header");
+    let pasted_ftr = secs[1].1.footers.default.expect("pasted section keeps footer");
+    assert_ne!(pasted_hdr, hdr);
+    assert_ne!(pasted_ftr, ftr);
+    assert_eq!(d_live.plain_text(StoryRef::Part(pasted_hdr)), "Sec header");
+    assert_eq!(d_live.plain_text(StoryRef::Part(pasted_ftr)), "Sec footer");
+
+    // Removing the original sectioned paragraph and pruning its parts, then pasting, restores both
+    // header and footer parts from the fragment.
+    let mut d_pruned = d.clone();
+    d_pruned.body.remove(1);
+    d_pruned.parts.remove(&hdr);
+    d_pruned.parts.remove(&ftr);
+    assert!(d_pruned.parts.is_empty());
+    let end = d_pruned.end_of(StoryRef::Body);
+    d_pruned.insert_fragment(&end, &frag).unwrap();
+    let secs = d_pruned.sections();
+    assert_eq!(secs.len(), 2);
+    let restored_hdr = secs[0].1.headers.default.expect("restored section has header");
+    let restored_ftr = secs[0].1.footers.default.expect("restored section has footer");
+    assert_eq!(d_pruned.plain_text(StoryRef::Part(restored_hdr)), "Sec header");
+    assert_eq!(d_pruned.plain_text(StoryRef::Part(restored_ftr)), "Sec footer");
+
+    // Pasting a single-block copy of the sectioned paragraph discards its section and must not
+    // leak orphan header/footer parts into the destination document.
+    let single = d.copy_range(&Pos::body(1, 0), &Pos::body(1, 6));
+    let mut dst = Document::from_text("Dest");
+    dst.insert_fragment(&Pos::body(0, 4), &single).unwrap();
+    assert!(dst.parts.is_empty(), "discarded edge section must not leak header/footer parts");
+}
+
+/// #8093 (review thread 4734880857): copying empty body paragraphs spanning a section whose header
+/// or footer contains a text box must not leak that header/footer text box into `plain_text` or
+/// `clipboard_text`, while preserving the fallback for standalone text-box fragments.
+#[test]
+fn empty_body_copy_does_not_leak_header_footer_text_box_into_text_fallback() {
+    let mut d = Document::new();
+    let nested_tb = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("Nested header box", CharProps::default()))]);
+    let mut hdr_tb_para = Paragraph::with_text("Header box", CharProps::default());
+    hdr_tb_para.insert_object(hdr_tb_para.len(), box_shape(Some(nested_tb)), &CharProps::default()).unwrap();
+    let hdr_tb = d.add_part(PartKind::TextBox, vec![para_block(hdr_tb_para)]);
+    let mut hdr_para = Paragraph::new();
+    hdr_para.insert_object(0, box_shape(Some(hdr_tb)), &CharProps::default()).unwrap();
+    let hdr = d.add_part(PartKind::Header, vec![para_block(hdr_para)]);
+
+    let ftr_tb = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("Footer box", CharProps::default()))]);
+    let mut ftr_para = Paragraph::new();
+    ftr_para.insert_object(0, box_shape(Some(ftr_tb)), &CharProps::default()).unwrap();
+    let ftr = d.add_part(PartKind::Footer, vec![para_block(ftr_para)]);
+
+    let mut sec = d.last_section.clone();
+    sec.headers.default = Some(hdr);
+    sec.footers.default = Some(ftr);
+
+    let mut mid = Paragraph::new();
+    mid.section = Some(Box::new(sec));
+    d.body = vec![para_block(Paragraph::new()), para_block(mid), para_block(Paragraph::new())];
+
+    let frag = d.copy_range(&Pos::body(0, 0), &Pos::body(2, 0));
+    assert_eq!(frag.parts.get(&hdr).map(|p| p.kind), Some(PartKind::Header));
+    assert_eq!(frag.parts.get(&hdr_tb).map(|p| p.kind), Some(PartKind::TextBox));
+    assert_eq!(frag.parts.get(&nested_tb).map(|p| p.kind), Some(PartKind::TextBox));
+    assert_eq!(frag.parts.get(&ftr).map(|p| p.kind), Some(PartKind::Footer));
+    assert_eq!(frag.parts.get(&ftr_tb).map(|p| p.kind), Some(PartKind::TextBox));
+
+    assert_eq!(frag.plain_text(), "\n\n");
+    assert_eq!(frag.clipboard_text(), "\n\n");
+
+    // Standalone text-box fragment (no inline object reference in blocks, no header/footer owner)
+    // still falls back to its TextBox part.
+    let mut standalone_parts = BTreeMap::new();
+    standalone_parts.insert(
+        42,
+        Part {
+            kind: PartKind::TextBox,
+            blocks: vec![para_block(Paragraph::with_text("Standalone box", CharProps::default()))],
+            body: Default::default(),
+        },
+    );
+    let standalone = Fragment { blocks: vec![Block::Para(Paragraph::new())], parts: standalone_parts, ..Default::default() };
+    assert_eq!(standalone.plain_text(), "Standalone box");
+    assert_eq!(standalone.clipboard_text(), "Standalone box");
+
+    // Body text box alongside a header text box returns only the body text box.
+    let body_tb = text_box(&mut d, &Pos::body(0, 0), "Body box");
+    let frag_with_body_tb = d.copy_range(&Pos::body(0, 0), &Pos::body(2, 0));
+    assert!(frag_with_body_tb.parts.contains_key(&body_tb));
+    assert_eq!(frag_with_body_tb.plain_text(), "Body box");
+    assert_eq!(frag_with_body_tb.clipboard_text(), "Body box");
+}
