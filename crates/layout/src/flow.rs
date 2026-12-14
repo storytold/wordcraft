@@ -576,16 +576,18 @@ impl<'a> Flow<'a> {
         // A look ahead: list and equation numbers in the notes don't count yet.
         let notes = para_notes(ctx.doc, self.p, &self.pl);
         let mut new_notes: Vec<NoteBox> = Vec::new();
-        let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
-        for l in &self.pl.lines {
-            let line_notes = notes_on_line(ctx, pb, l, &notes, &new_notes);
-            new_notes.extend(line_notes);
-            // Those after a forced break go on with the lines after it.
-            if matches!(l.end, LineEnd::PageBreak | LineEnd::ColumnBreak) {
-                break;
+        if !notes.is_empty() {
+            let (counters, eq_count) = (ctx.counters.clone(), ctx.eq_count);
+            for l in &self.pl.lines {
+                let line_notes = notes_on_line(ctx, pb, l, &notes, &new_notes);
+                new_notes.extend(line_notes);
+                // Those after a forced break go on with the lines after it.
+                if matches!(l.end, LineEnd::PageBreak | LineEnd::ColumnBreak) {
+                    break;
+                }
             }
+            (ctx.counters, ctx.eq_count) = (counters, eq_count);
         }
-        (ctx.counters, ctx.eq_count) = (counters, eq_count);
         let notes_h = new_notes.iter().map(|n| n.h).sum::<f32>();
         // A last note too long for an empty column may continue on the next (`notes_split`):
         // then only its first piece and the continuation notice have to fit.
