@@ -739,15 +739,17 @@ const MAX_STORY_DEPTH: usize = 8;
 /// whether the page shows a value of its own (#4467). A header or footer's text carries the
 /// stored result of a page field (`1` for a PAGE, the page count when it was inserted for a
 /// NUMPAGES); each page shows its own, as the layout draws it. A STYLEREF counts too: the layout
-/// looks its text up from the page it lands on. False when a limit cut the list short.
-fn story_fields(blocks: &wordcraft_doc::Blocks, depth: usize, out: &mut Vec<Value>) -> bool {
+/// looks its text up from the page it lands on. Unless `raw`, fields whose anchor a tracked
+/// deletion removed are left out. False when a limit cut the list short.
+fn story_fields(blocks: &wordcraft_doc::Blocks, depth: usize, raw: bool, out: &mut Vec<Value>) -> bool {
     if depth > MAX_STORY_DEPTH {
         return false;
     }
     for b in blocks {
         match &**b {
             Block::Para(p) => {
-                for o in &p.objects {
+                let objects: Vec<&wordcraft_doc::para::InlineObject> = if raw { p.objects.iter().collect() } else { p.final_objects() };
+                for o in objects {
                     if let wordcraft_doc::para::InlineObject::Field { instr, result, .. } = o {
                         if out.len() >= MAX_STORY_FIELDS {
                             return false;
@@ -758,7 +760,7 @@ fn story_fields(blocks: &wordcraft_doc::Blocks, depth: usize, out: &mut Vec<Valu
             }
             Block::Table(t) => {
                 for cell in t.rows.iter().flat_map(|r| &r.cells) {
-                    if !story_fields(&cell.blocks, depth + 1, out) {
+                    if !story_fields(&cell.blocks, depth + 1, raw, out) {
                         return false;
                     }
                 }
@@ -768,18 +770,32 @@ fn story_fields(blocks: &wordcraft_doc::Blocks, depth: usize, out: &mut Vec<Valu
     true
 }
 
+/// Whether `off` is inside a tracked deletion of `p`: the position an object's anchor is at.
+fn tracked_deleted_at(p: &wordcraft_doc::Paragraph, off: usize) -> bool {
+    p.deleted_ranges().iter().any(|r| r.contains(&off))
+}
+
 /// The range fields of `story` (a `FieldStart` … `FieldEnd` pair: what the DOCX reader makes of a
 /// field whose result has tracked changes of its own or spans paragraphs, and of every TOC),
 /// listed as [`story_fields`] lists inline ones, after them; the result is the text between the
 /// markers as it is, at most [`MAX_RANGE_RESULT`] characters of it (`resultTruncated` when it is
-/// cut: a bibliography or a long TOC). False when a limit cut the list short.
-fn range_fields(doc: &Document, story: StoryRef, out: &mut Vec<Value>) -> bool {
+/// cut: a bibliography or a long TOC). Unless `raw`, a field with a marker in a tracked deletion
+/// is left out and its result is the final text, deletions dropped. False when a limit cut the
+/// list short.
+fn range_fields(doc: &Document, story: StoryRef, raw: bool, out: &mut Vec<Value>) -> bool {
     for r in doc.field_ranges(story) {
+        if !raw {
+            let deleted = |at: &wordcraft_doc::Pos| doc.para_at(at).is_some_and(|p| tracked_deleted_at(p, at.off));
+            if deleted(&r.start) || deleted(&r.end) {
+                continue;
+            }
+        }
         if out.len() >= MAX_STORY_FIELDS {
             return false;
         }
         let from = wordcraft_doc::Pos { off: r.start.off.saturating_add(wordcraft_doc::para::OBJ.len_utf8()), ..r.start.clone() };
-        let text = doc.copy_range(&from, &r.end).plain_text();
+        let fragment = doc.copy_range(&from, &r.end);
+        let text = if raw { fragment.plain_text() } else { fragment.final_text() };
         let mut chars = text.chars().filter(|c| *c != wordcraft_doc::para::OBJ);
         let result: String = chars.by_ref().take(MAX_RANGE_RESULT).collect();
         let mut field = field_json(&r.instr, &result);
@@ -865,33 +881,35 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
                     o["deleted"] = json!(del.iter().map(|r| json!({"start": r.start, "end": r.end})).collect::<Vec<_>>());
                 }
                 if !p.objects.is_empty() {
-                    o["objects"] = if raw {
-                        serde_json::to_value(&p.objects).unwrap_or(Value::Null)
-                    } else {
-                        // Each with where it is: positions count an object as one placeholder character,
-                        // while `text` has the text it shows instead (a field's result) or nothing, so
-                        // without these nothing says where in the paragraph a piece of `text` is (#9928).
-                        // `off` is its position; `textAt` and `textLen` are the place and length of what
-                        // it shows in `text`. All in UTF-8 bytes, as positions are.
+                    // Each with where it is: positions count an object as one placeholder character,
+                    // while `text` has the text it shows instead (a field's result) or nothing, so
+                    // without these nothing says where in the paragraph a piece of `text` is (#9928).
+                    // `off` is its position; `textAt` and `textLen` are the place and length of what
+                    // it shows in `text`. All in UTF-8 bytes, as positions are.
+                    let object_json = |ob: &wordcraft_doc::para::InlineObject, off: usize, text_at: usize| {
+                        let mut j = serde_json::to_value(ob).unwrap_or(Value::Null);
+                        if let Some(m) = j.as_object_mut() {
+                            m.insert("off".into(), json!(off));
+                            m.insert("textAt".into(), json!(text_at));
+                            m.insert("textLen".into(), json!(ob.plain_text().len()));
+                        }
+                        j
+                    };
+                    let objects: Vec<Value> = if raw {
                         let placeholder = wordcraft_doc::para::OBJ.len_utf8();
                         let mut shown_before = 0;
-                        let objects: Vec<Value> = p
-                            .objects_with_offsets()
+                        p.objects_with_offsets()
                             .enumerate()
                             .map(|(k, (off, ob))| {
-                                let shown = ob.plain_text().len();
-                                let mut j = serde_json::to_value(ob).unwrap_or(Value::Null);
-                                if let Some(m) = j.as_object_mut() {
-                                    m.insert("off".into(), json!(off));
-                                    m.insert("textAt".into(), json!(off - k * placeholder + shown_before));
-                                    m.insert("textLen".into(), json!(shown));
-                                }
-                                shown_before += shown;
-                                j
+                                let text_at = off - k * placeholder + shown_before;
+                                shown_before += ob.plain_text().len();
+                                object_json(ob, off, text_at)
                             })
-                            .collect();
-                        json!(objects)
+                            .collect()
+                    } else {
+                        p.final_objects_with_offsets().into_iter().map(|(off, text_at, ob)| object_json(ob, off, text_at)).collect()
                     };
+                    o["objects"] = json!(objects);
                 }
                 if p.section.is_some() {
                     o["sectionBreak"] = json!(true);
@@ -925,7 +943,7 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
         .map(|(id, p)| {
             let mut o = json!({"id": id, "kind": p.kind, "text": if raw { s.doc.plain_text(StoryRef::Part(*id)) } else { s.doc.final_text(StoryRef::Part(*id)) }});
             let mut fields = Vec::new();
-            let complete = story_fields(&p.blocks, 0, &mut fields) && range_fields(&s.doc, StoryRef::Part(*id), &mut fields);
+            let complete = story_fields(&p.blocks, 0, raw, &mut fields) && range_fields(&s.doc, StoryRef::Part(*id), raw, &mut fields);
             if !fields.is_empty() {
                 o["fields"] = json!(fields);
             }
@@ -1029,6 +1047,58 @@ mod tests {
         // The two coordinate systems are named: the deleted ranges are in stored offsets.
         let del = out["blocks"][0]["deleted"].as_array().expect("deleted ranges are reported");
         assert!(!del.is_empty(), "the deletion is reported in stored offsets");
+    }
+
+    /// The fields a part lists follow the same rule as its text: a field whose anchor is in a
+    /// tracked deletion, or whose result text is one, is not in the default inspection, and the
+    /// stored fields and results come back with `raw`.
+    #[test]
+    fn fields_of_parts_follow_the_final_view_unless_raw() {
+        use wordcraft_doc::{CharProps, InlineObject, Paragraph, para_block};
+
+        let mut s = Session::new(Document::new());
+        s.run("document.setText", &json!({"text": "Visible text.\n"})).unwrap();
+        let id = s.run("insert.pageNumber", &json!({"format": "plain"})).unwrap()["story"].as_u64().unwrap();
+        let key = u32::try_from(id).unwrap();
+        let c = CharProps::default();
+        let mut deleted = CharProps::default();
+        deleted.del = Some(1);
+        let mut field = Paragraph::new();
+        field
+            .insert_object(
+                0,
+                InlineObject::Field {
+                    instr: "DOCPROPERTY \"ProjectCode\"".into(),
+                    result: "SECRET-PART-FIELD".into(),
+                    locked: false,
+                    dirty: false,
+                    code: false,
+                    form: String::new(),
+                },
+                &deleted,
+            )
+            .unwrap();
+        let mut range = Paragraph::new();
+        range.insert_object(0, InlineObject::FieldStart { instr: "BIBLIOGRAPHY".into(), locked: false, dirty: false }, &c).unwrap();
+        range.insert_text(range.len(), "KEPT-", &c).unwrap();
+        range.insert_text(range.len(), "DELETED-RANGE-TEXT", &deleted).unwrap();
+        range.insert_object(range.len(), InlineObject::FieldEnd, &c).unwrap();
+        s.doc.parts.get_mut(&key).unwrap().blocks.extend([para_block(field), para_block(range)]);
+
+        let part = |s: &mut Session, raw: bool| {
+            let doc = s.run("document.inspect", &json!({"raw": raw})).unwrap();
+            doc["parts"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap().clone()
+        };
+        let shown = part(&mut s, false);
+        let dumped = shown.to_string();
+        assert!(!dumped.contains("SECRET-PART-FIELD"), "a deleted part field leaked: {dumped}");
+        assert!(!dumped.contains("DELETED-RANGE-TEXT"), "deleted range-field text leaked: {dumped}");
+        assert!(shown["fields"].as_array().unwrap().contains(&json!({"code": "BIBLIOGRAPHY", "result": "KEPT-", "perPage": false})), "{shown}");
+
+        let stored = part(&mut s, true);
+        let dumped = stored.to_string();
+        assert!(dumped.contains("SECRET-PART-FIELD"), "raw gives the stored part field back: {dumped}");
+        assert!(dumped.contains("KEPT-DELETED-RANGE-TEXT"), "raw gives the stored range result back: {dumped}");
     }
 
     /// A tracked-deleted text box's anchor stays in the stored document — pruning keeps the

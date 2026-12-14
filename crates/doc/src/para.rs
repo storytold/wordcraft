@@ -143,6 +143,12 @@ impl Paragraph {
     /// The objects whose anchor character is not inside a tracked deletion, in order: the `k`-th
     /// entry answers the `k`-th object character of [`Self::final_text`].
     pub fn final_objects(&self) -> Vec<&InlineObject> {
+        self.final_objects_with_offsets().into_iter().map(|(_, _, o)| o).collect()
+    }
+    /// [`Self::final_objects`] with each object's stored byte offset and the byte offset its
+    /// shown text starts at in [`Self::final_text`]. A deleted object contributes neither to
+    /// the text nor to these offsets.
+    pub fn final_objects_with_offsets(&self) -> Vec<(usize, usize, &InlineObject)> {
         // The same membership test as `text_without` just below, as a linear sorted sweep:
         // objects × deleted ranges checks would make a crafted paragraph with many alternating
         // deleted and kept runs quadratic on every inspect.
@@ -151,14 +157,18 @@ impl Paragraph {
         let mut next = sorted.iter().peekable();
         let mut out = Vec::new();
         let mut k = 0;
+        let mut text_at = 0;
         for (i, c) in self.text.char_indices() {
             while next.next_if(|r| r.end <= i).is_some() {}
             let keep = next.peek().is_none_or(|r| r.start > i);
             if c == OBJ {
                 if keep && let Some(o) = self.objects.get(k) {
-                    out.push(o);
+                    out.push((i, text_at, o));
+                    text_at += o.plain_text().len();
                 }
                 k += 1;
+            } else if keep {
+                text_at += c.len_utf8();
             }
         }
         out
@@ -581,6 +591,44 @@ impl Paragraph {
         self.touch();
     }
 
+    /// Append `text` with pre-segmented `(byte_len, CharProps)` runs, normalizing once.
+    ///
+    /// Drops any `U+FFFC` object markers just like [`Self::insert_text`].
+    pub fn append_text_runs<I>(&mut self, text: &str, runs: I)
+    where
+        I: IntoIterator<Item = (usize, CharProps)>,
+    {
+        if text.is_empty() {
+            return;
+        }
+        if !text.contains(OBJ) {
+            self.text.push_str(text);
+            for (len, props) in runs {
+                if len > 0 {
+                    self.runs.push(Run { len, props });
+                }
+            }
+            self.normalize();
+            self.touch();
+            return;
+        }
+        let mut off = 0usize;
+        for (len, props) in runs {
+            let end = off.saturating_add(len).min(text.len());
+            if let Some(slice) = text.get(off..end) {
+                let clean: std::borrow::Cow<str> =
+                    if slice.contains(OBJ) { slice.chars().filter(|c| *c != OBJ).collect::<String>().into() } else { slice.into() };
+                if !clean.is_empty() {
+                    self.text.push_str(&clean);
+                    self.runs.push(Run { len: clean.len(), props });
+                }
+            }
+            off = end;
+        }
+        self.normalize();
+        self.touch();
+    }
+
     /// Previous caret stop before `off` (0 at start): a grapheme boundary that doesn't split a
     /// complex-script syllable ([`crate::cluster`]).
     pub fn prev_boundary(&self, off: usize) -> usize {
@@ -843,6 +891,36 @@ mod tests {
         let t = p.split_off(p.len()).unwrap();
         assert!(t.is_empty());
         assert_eq!(t.mark.bold, Some(true));
+    }
+
+    #[test]
+    fn final_object_offsets_follow_the_text_that_is_left() {
+        let field = |result: &str| InlineObject::Field {
+            instr: "TEST".into(),
+            result: result.into(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        let mut p = Paragraph::with_text("AC", CharProps::default());
+        p.insert_object(1, field("one"), &CharProps::default()).unwrap();
+        p.insert_object(1 + OBJ.len_utf8(), field("two"), &CharProps::default()).unwrap();
+        let mut deleted = CharProps::default();
+        deleted.del = Some(1);
+        p.runs = vec![
+            Run { len: 1, props: CharProps::default() },
+            Run { len: OBJ.len_utf8(), props: deleted },
+            Run { len: OBJ.len_utf8() + 1, props: CharProps::default() },
+        ];
+
+        assert_eq!(p.final_text(), "AtwoC");
+        let kept = p.final_objects_with_offsets();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0, 1 + OBJ.len_utf8(), "the second object's stored offset");
+        assert_eq!(kept[0].1, 1, "where its shown text starts in the final text");
+        assert_eq!(kept[0].2.plain_text(), "two");
+        assert_eq!(p.final_objects(), vec![kept[0].2]);
     }
 
     #[test]

@@ -714,7 +714,12 @@ impl Document {
 
     /// `roots`, then every story their objects lead to (`follow`: an object's story id and the
     /// part kinds that count), transitively, in the order found.
-    fn reachable(&self, roots: Vec<StoryRef>, follow: &mut dyn FnMut(&InlineObject) -> Vec<(u32, &'static [PartKind])>, final_view: bool) -> Vec<StoryRef> {
+    fn reachable(
+        &self,
+        roots: Vec<StoryRef>,
+        follow: &mut dyn FnMut(&InlineObject) -> Vec<(u32, &'static [PartKind])>,
+        final_view: bool,
+    ) -> Vec<StoryRef> {
         let mut out = roots;
         let mut seen: std::collections::BTreeSet<StoryRef> = out.iter().copied().collect();
         let mut i = 0;
