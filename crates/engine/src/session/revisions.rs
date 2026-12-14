@@ -9,7 +9,7 @@ pub(super) struct RevisionGroup {
     command: Option<&'static str>,
     pub(super) document: u64,
     revision: u64,
-    selection: Selection,
+    pub(super) selection: Selection,
     author: String,
     insert: Option<u32>,
     delete: Option<u32>,

@@ -484,8 +484,9 @@ impl Session {
     /// error.
     pub fn activate(&mut self, id: u64) -> Result<(), CmdError> {
         self.switch_to(id)?;
-        // The document being drawn can differ from the one the user was editing.
-        if self.revision_group.as_ref().is_some_and(|g| g.document != id) {
+        // Rendering may restore another view without moving the editing caret. On actual
+        // activation, compare both the document and selection with the last edit.
+        if self.revision_group.as_ref().is_some_and(|g| g.document != id || g.selection != self.sel) {
             self.revision_group = None;
         }
         self.stop_reading_elsewhere();

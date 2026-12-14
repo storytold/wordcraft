@@ -108,6 +108,8 @@ pub struct Windows {
     root: WindowId,
     /// The window whose state is in [`WordApp`]'s fields.
     shown: WindowId,
+    /// The active window restored after the previous frame, independent of drawing order.
+    focused: WindowId,
     /// View › Window: Side by Side and Synchronous Scrolling (#322).
     arranged: arrange::State,
     /// Whether the root OS window had focus in the last pass; a [`DocumentWindow`] reports its own gain
@@ -132,6 +134,7 @@ impl Windows {
             list,
             root: id,
             shown: id,
+            focused: id,
             arranged: arrange::State::default(),
             root_focused: false,
             main_window: None,
@@ -672,20 +675,21 @@ impl WordApp {
     fn after_windows(&mut self) {
         self.prune_windows();
         self.settle_windows();
-        if let Some(active) = self.windows.list.active().map(WindowId::get) {
-            let previous_doc = self.session.windows.current.and_then(|key| self.windows.get(key)).map(|w| w.doc);
-            self.enter_window(active);
-            // Drawing every window is passive; only an actual focused-document change
-            // activates it for editing and ends the previous revision group.
-            if previous_doc.is_some_and(|doc| doc != self.session.document_id()) {
+        if let Some(active) = self.windows.list.active() {
+            let focus_changed = self.windows.focused != active;
+            self.enter_window(active.get());
+            // Only actual focus transitions activate the restored editing selection.
+            // Passive drawing must keep the active window's continuous revision group.
+            if focus_changed {
                 let _ = self.session.activate(self.session.document_id());
             }
-            self.session.windows.current = Some(active);
+            self.windows.focused = active;
+            self.session.windows.current = Some(active.get());
             if self.session.windows.available {
                 self.session.windows.others = self
                     .switch_windows_entries()
                     .into_iter()
-                    .filter(|(k, ..)| *k != active)
+                    .filter(|(k, ..)| *k != active.get())
                     .map(|(id, title, _)| OtherWindow { id, title })
                     .collect();
             }
