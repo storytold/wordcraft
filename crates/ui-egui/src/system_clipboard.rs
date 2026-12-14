@@ -7,7 +7,8 @@
 //! comes from other programs: the platform read bounds every size, and the text payloads are
 //! capped again before they reach the engine.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use craft::platform::clipboard::{ClipboardError, HTML, RTF, Written};
 // PLAN(app-hub): craft facade path of the framework's clipboard handle, and the craft-platform dependency
@@ -21,17 +22,15 @@ use crate::{WordApp, paste_picture};
 const MAX_SIDE: usize = 16_000;
 /// Most pixels in a copied picture (200 MB of RGBA).
 const MAX_PIXELS: usize = 50_000_000;
-/// Longest side of a copied picture bitmap on the system clipboard, in pixels.
+/// Longest side of a copied picture bitmap that is decoded and offered on the UI thread, in pixels.
 const MAX_BITMAP_SIDE: usize = 4_096;
-/// Most pixels in a copied picture bitmap on the system clipboard (~16 MB of RGBA).
+/// Most pixels in a copied picture bitmap that is decoded and offered on the UI thread (~16 MB of RGBA).
 ///
-/// Larger pictures are downscaled for the OS bitmap on every platform, because the platform
-/// encodes that bitmap synchronously on the UI thread (arboard's PNG on X11 and Windows, the
-/// Wayland offer's PNG), which froze the window for multi-megapixel photos (#7137). Wordcraft's
-/// own clipboard keeps the original bytes, and the HTML offered beside the bitmap carries the
-/// original picture where the platform publishes it (Windows, macOS, Wayland with data-control).
-/// Where it doesn't (X11, or HTML over [`MAX_PASTE_BYTES`]), other programs get only the reduced
-/// bitmap: the cost of not freezing.
+/// The platform encodes the bitmap as PNG synchronously inside `ClipboardHandle::offer` (arboard on
+/// X11 and Windows, the Wayland offer), which froze the window for multi-megapixel photos (#7137).
+/// A larger picture is therefore decoded and offered on a background thread, at its full size: it is
+/// not shrunk, because on X11 (and when the HTML is over [`MAX_PASTE_BYTES`]) the bitmap is all other
+/// programs get. Where there is no thread (the web build) it is offered at once.
 const MAX_BITMAP_PIXELS: usize = 4_000_000;
 
 /// The commands that paste the clipboard.
@@ -211,9 +210,62 @@ pub(crate) fn offer_or_copy_text(ctx: &egui::Context, items: &[ClipItem], plain_
     matches!(result, Ok(Written::Written))
 }
 
+/// What a background offer left for the UI thread: the generation of the copy it served, whether
+/// native ownership was published, and a problem to tell the user.
+struct Done {
+    generation: u64,
+    published: bool,
+    error: Option<String>,
+}
+
+/// The state of background picture offers, kept in the egui context: the newest copy's generation
+/// (a copy that finds a newer one gone by doesn't offer) and the last finished offer.
+#[derive(Clone, Default)]
+struct Background {
+    generation: Arc<AtomicU64>,
+    done: Arc<Mutex<Option<Done>>>,
+}
+
+fn background(ctx: &egui::Context) -> Background {
+    ctx.data_mut(|d| d.get_temp_mut_or_insert_with(egui::Id::unique("wordcraft-clipboard-offers"), Background::default).clone())
+}
+
+/// Take what a finished background offer left: ownership and any error, unless a newer copy has
+/// started since. Runs every frame.
+pub(crate) fn poll(app: &mut WordApp, ctx: &egui::Context) {
+    let bg = background(ctx);
+    let done = bg.done.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(done) = done.filter(|d| d.generation == bg.generation.load(Ordering::SeqCst)) {
+        app.clipboard_published = done.published;
+        if let Some(e) = done.error {
+            app.status(e);
+        }
+    }
+}
+
+/// Offer a copied picture (or why it couldn't be decoded) with its HTML and text.
+fn offer_picture(ctx: &egui::Context, image: Result<egui::ColorImage, String>, html: Option<Arc<str>>, text: Arc<str>) -> (bool, Option<String>) {
+    let rest = [html.map(ClipItem::Html), (!text.is_empty()).then(|| ClipItem::Text(text.clone()))].into_iter().flatten();
+    match image {
+        Ok(image) => {
+            let items: Vec<ClipItem> = std::iter::once(ClipItem::Image(Arc::new(image))).chain(rest).collect();
+            (offer_or_copy_text(ctx, &items, &text), None)
+        }
+        Err(e) => {
+            let error = Some(format!("Couldn't copy the picture to the system clipboard: {e}"));
+            let items: Vec<ClipItem> = rest.collect();
+            // An empty offer would clear the system clipboard; leave it alone instead.
+            (!items.is_empty() && offer_or_copy_text(ctx, &items, &text), error)
+        }
+    }
+}
+
 /// Put what Copy or Cut returned on the system clipboard: a lone picture as an image with its
 /// HTML and text; anything else as text, HTML and RTF (equations as MathML, #816; a lone
 /// equation in the MathML formats too, #1297; formatting for other programs, #1523).
+///
+/// A large raster picture is decoded and offered on a background thread, at full size, so the PNG
+/// encoding doesn't freeze the window (#7137); [`poll`] takes the outcome.
 ///
 /// When `r` contains no copied content (e.g. Copy on a collapsed selection),
 /// this does nothing: it avoids overwriting external clipboard contents with
@@ -224,25 +276,38 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
     }
     let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("");
     let item = |make: fn(Arc<str>) -> ClipItem, text: &str| (!text.is_empty()).then(|| make(Arc::from(text)));
-    let html_item = || {
-        let html = s("html");
-        (!html.is_empty() && html.len() <= MAX_PASTE_BYTES).then(|| ClipItem::Html(Arc::from(html)))
-    };
-    let mut reduced = false;
+    let html = (!s("html").is_empty() && s("html").len() <= MAX_PASTE_BYTES).then(|| Arc::<str>::from(s("html")));
+    // A newer copy than any background offer still running.
+    let bg = background(ctx);
+    let generation = bg.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let items: Vec<ClipItem> = match copied_image(app) {
-        Some(Ok((image, shrunk))) => {
-            reduced = shrunk;
-            [Some(ClipItem::Image(Arc::new(image))), html_item(), item(ClipItem::Text, s("text"))].into_iter().flatten().collect()
+        Some(Copied::Large(bytes)) if !cfg!(target_arch = "wasm32") => {
+            let (ctx, text) = (ctx.clone(), Arc::<str>::from(s("text")));
+            app.clipboard_published = false;
+            std::thread::spawn(move || {
+                let image = decode_image(&bytes);
+                // A copy made since has the clipboard, and this one's picture is out of date.
+                if bg.generation.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                let (published, error) = offer_picture(&ctx, image, html, text);
+                *bg.done.lock().unwrap_or_else(PoisonError::into_inner) = Some(Done { generation, published, error });
+                ctx.request_repaint();
+            });
+            return;
         }
-        Some(Err(e)) => {
-            app.status(format!("Couldn't copy the picture to the system clipboard: {e}"));
-            let items: Vec<ClipItem> = [html_item(), item(ClipItem::Text, s("text"))].into_iter().flatten().collect();
-            if items.is_empty() {
-                // An empty offer would clear the system clipboard; leave it alone instead.
-                app.clipboard_published = false;
-                return;
+        Some(picture) => {
+            let image = match picture {
+                Copied::Rendered(image) => Ok(image),
+                Copied::Large(bytes) | Copied::Small(bytes) => decode_image(&bytes),
+                Copied::Failed(e) => Err(e),
+            };
+            let (published, error) = offer_picture(ctx, image, html, Arc::from(s("text")));
+            if let Some(e) = error {
+                app.status(e);
             }
-            items
+            app.clipboard_published = published;
+            return;
         }
         None => {
             [item(ClipItem::Text, s("text")), item(ClipItem::Html, s("html")), item(ClipItem::Rtf, s("rtf")), item(ClipItem::MathMl, s("mathml"))]
@@ -252,11 +317,6 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
         }
     };
     app.clipboard_published = offer_or_copy_text(ctx, &items, s("text"));
-    // The platforms add the HTML beside the bitmap best-effort, so `Written` doesn't say it is
-    // there: ask the clipboard, and say when other programs get only the reduced bitmap.
-    if reduced && app.clipboard_published && !ClipboardHandle::of(ctx).has(&[HTML]) {
-        log::warn!("clipboard: the picture's HTML wasn't published; other programs get a reduced bitmap (at most {MAX_BITMAP_PIXELS} pixels)");
-    }
 }
 
 /// RGBA8 pixels as an egui image, refused when the length doesn't match the size.
@@ -267,9 +327,20 @@ fn color_image(width: usize, height: usize, rgba: &[u8]) -> Result<egui::ColorIm
     Ok(egui::ColorImage::from_rgba_unmultiplied([width, height], rgba))
 }
 
+/// The single copied picture, ready to offer or, for a raster one, still to decode.
+enum Copied {
+    /// A metafile, already drawn.
+    Rendered(egui::ColorImage),
+    /// A raster picture small enough to decode and offer on the UI thread.
+    Small(Arc<Vec<u8>>),
+    /// A raster picture over [`MAX_BITMAP_SIDE`] or [`MAX_BITMAP_PIXELS`]: decoded and offered off the UI thread.
+    Large(Arc<Vec<u8>>),
+    /// A picture that couldn't be drawn, and why.
+    Failed(String),
+}
+
 /// Extract the single copied image from the clipboard fragment, if that is all that was copied.
-/// An oversized raster bitmap is downscaled (see [`fit_bitmap_size`]); the flag says whether it was.
-fn copied_image(app: &WordApp) -> Option<Result<(egui::ColorImage, bool), String>> {
+fn copied_image(app: &WordApp) -> Option<Copied> {
     use wordcraft_doc::{Block, para::InlineObject};
     let fragment = app.session.clipboard.as_ref()?;
     let [Block::Para(para)] = fragment.blocks.as_slice() else { return None };
@@ -293,36 +364,23 @@ fn copied_image(app: &WordApp) -> Option<Result<(egui::ColorImage, bool), String
             }];
             let doc = fragment.to_document();
             let image = wordcraft_render::render_items(&doc, &items, rect, 96.0 / 72.0, &Default::default());
-            color_image(image.width as usize, image.height as usize, &image.to_straight()).map(|image| (image, false))
+            match color_image(image.width as usize, image.height as usize, &image.to_straight()) {
+                Ok(image) => Copied::Rendered(image),
+                Err(e) => Copied::Failed(e),
+            }
         }
-        None => {
-            let shrunk = wordcraft_geom::picture::dimensions(bytes).is_some_and(|(w, h)| fit_bitmap_size(w, h).is_some());
-            decode_image(bytes, true).map(|image| (image, shrunk))
-        }
+        None if wordcraft_geom::picture::dimensions(bytes).is_none_or(|(w, h)| is_large_bitmap(w, h)) => Copied::Large(bytes.clone()),
+        None => Copied::Small(bytes.clone()),
     })
 }
 
-/// Target dimensions when a copied bitmap exceeds [`MAX_BITMAP_SIDE`] or [`MAX_BITMAP_PIXELS`].
-fn fit_bitmap_size(w: u32, h: u32) -> Option<(u32, u32)> {
-    let wf = w as f64;
-    let hf = h as f64;
-    let pixels = (w as usize).checked_mul(h as usize);
-    let over_side = w as usize > MAX_BITMAP_SIDE || h as usize > MAX_BITMAP_SIDE;
-    let over_pixels = pixels.is_none_or(|n| n > MAX_BITMAP_PIXELS);
-    if !over_side && !over_pixels {
-        return None;
-    }
-    let side_scale = (MAX_BITMAP_SIDE as f64) / wf.max(hf);
-    let area_scale = ((MAX_BITMAP_PIXELS as f64) / (wf * hf)).sqrt();
-    let scale = side_scale.min(area_scale).min(1.0);
-    let nw = (wf * scale).floor().clamp(1.0, MAX_BITMAP_SIDE as f64) as u32;
-    let nh = (hf * scale).floor().clamp(1.0, MAX_BITMAP_SIDE as f64) as u32;
-    Some((nw, nh))
+/// Whether a bitmap exceeds [`MAX_BITMAP_SIDE`] or [`MAX_BITMAP_PIXELS`].
+fn is_large_bitmap(w: u32, h: u32) -> bool {
+    w as usize > MAX_BITMAP_SIDE || h as usize > MAX_BITMAP_SIDE || (w as usize).checked_mul(h as usize).is_none_or(|n| n > MAX_BITMAP_PIXELS)
 }
 
-/// Decode raster image bytes into an unpremultiplied RGBA8 image under bounded size limits,
-/// downscaling oversized bitmaps for the system clipboard when `shrink` is set.
-fn decode_image(bytes: &[u8], shrink: bool) -> Result<egui::ColorImage, String> {
+/// Decode raster image bytes into an unpremultiplied RGBA8 image under bounded size limits.
+fn decode_image(bytes: &[u8]) -> Result<egui::ColorImage, String> {
     if bytes.len() as u64 > paste_picture::MAX_FILE_BYTES {
         return Err("the picture file is larger than 200 MB".into());
     }
@@ -334,11 +392,6 @@ fn decode_image(bytes: &[u8], shrink: bool) -> Result<egui::ColorImage, String> 
     let budget = (MAX_PIXELS as u64).saturating_mul(8);
     let img = wordcraft_geom::picture::decode_for_drawing(bytes, budget, MAX_SIDE as u32).map_err(|e| e.to_string())?;
     let rgba = img.into_rgba8();
-    let rgba = if let Some((nw, nh)) = fit_bitmap_size(rgba.width(), rgba.height()).filter(|_| shrink) {
-        image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::Triangle)
-    } else {
-        rgba
-    };
     let (w, h) = (rgba.width() as usize, rgba.height() as usize);
     color_image(w, h, &rgba.into_raw())
 }
@@ -585,6 +638,17 @@ mod tests {
         assert_eq!(flavor(TEXT).as_deref(), Some("y=2x_s"));
     }
 
+    /// Wait for a background picture offer to finish and take its outcome, as the frame loop does.
+    fn settle(a: &mut WordApp) {
+        let ctx = a.ctx.clone().unwrap();
+        let bg = background(&ctx);
+        let start = std::time::Instant::now();
+        while bg.done.lock().unwrap().is_none() && start.elapsed() < std::time::Duration::from_secs(30) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        poll(a, &ctx);
+    }
+
     fn app_with_copied_picture() -> WordApp {
         let mut a = app_holding(&[]);
         let png = paste_picture::png_from_rgba(2, 2, vec![255; 16]).unwrap();
@@ -622,23 +686,22 @@ mod tests {
     }
 
     #[test]
-    fn copying_and_pasting_large_jpeg_bounds_bitmap_and_preserves_original_jpeg() {
+    fn copying_and_pasting_large_jpeg_offers_full_size_off_the_ui_thread_and_preserves_original_jpeg() {
         let mut a = app_holding(&[]);
-        // 3000x2000 = 6,000,000 pixels > MAX_BITMAP_PIXELS (4,000,000): the OS bitmap is downscaled
-        // on every platform (#7137), and the HTML beside it keeps the original picture.
+        // 3000x2000 = 6,000,000 pixels > MAX_BITMAP_PIXELS (4,000,000): decoded and offered on a
+        // background thread (#7137), at full size.
         let rgb = vec![120u8; 3000 * 2000 * 3];
         let jpg = wordcraft_geom::picture::encode_jpeg(&rgb, 3000, 2000, 80).unwrap();
         let data = wordcraft_engine::cmd::insert::base64_encode(&jpg);
         a.run("insert.picture", json!({"data": data})).unwrap();
         a.run("select.all", json!({})).unwrap();
         a.run("edit.copy", json!({})).unwrap();
+        settle(&mut a);
         assert!(a.clipboard_published);
 
         let clip = handle(&a).unwrap();
         let image = clip.read_image().unwrap().unwrap();
-        assert!(image.width <= MAX_BITMAP_SIDE as u32 && image.height <= MAX_BITMAP_SIDE as u32);
-        assert!((image.width as usize) * (image.height as usize) <= MAX_BITMAP_PIXELS);
-        assert!(image.width < 3000 && image.height < 2000);
+        assert!((image.width as usize) * (image.height as usize) > MAX_BITMAP_PIXELS);
 
         let html = clip.read(&[HTML]).unwrap().unwrap();
         assert!(String::from_utf8_lossy(&html.data).contains("<img src=\"data:image/jpeg;base64,"));
@@ -654,10 +717,10 @@ mod tests {
         assert_eq!(pasted_bytes.as_slice(), jpg.as_slice());
     }
 
-    /// Without the HTML (over the paste limit) the bitmap is still bounded: a full-size one would
-    /// be encoded on the UI thread and freeze it (#7137).
+    /// Without the HTML (over the paste limit) the bitmap is all other programs get, so it keeps
+    /// its full size.
     #[test]
-    fn copying_large_jpeg_without_html_still_bounds_bitmap() {
+    fn copying_large_jpeg_without_html_offers_full_size_bitmap() {
         let mut a = app_holding(&[]);
         let rgb = vec![120u8; 3000 * 2000 * 3];
         let jpg = wordcraft_geom::picture::encode_jpeg(&rgb, 3000, 2000, 80).unwrap();
@@ -668,11 +731,13 @@ mod tests {
         let mut r = a.run("edit.copy", json!({})).unwrap();
         r["html"] = Value::String("x".repeat(MAX_PASTE_BYTES + 1));
         put_result(&mut a, &ctx, &r);
+        assert!(!a.clipboard_published, "the offer is still to finish");
+        settle(&mut a);
         assert!(a.clipboard_published);
         let clip = handle(&a).unwrap();
         let image = clip.read_image().unwrap().unwrap();
-        assert!((image.width as usize) * (image.height as usize) <= MAX_BITMAP_PIXELS);
-        assert!(image.width < 3000 && image.height < 2000);
+        assert!((image.width as usize) * (image.height as usize) > MAX_BITMAP_PIXELS);
+        assert!(image.width > 2449 && image.height > 1632, "not shrunk");
         assert!(clip.read(&[HTML]).unwrap().is_none());
     }
 
@@ -696,18 +761,6 @@ mod tests {
         let clip = handle(&a).unwrap();
         let text = clip.read(&[TEXT]).unwrap().unwrap();
         assert_eq!(text.data, b"before");
-    }
-
-    #[test]
-    fn oversized_bitmap_is_fitted_only_when_shrinking() {
-        assert_eq!(fit_bitmap_size(100, 100), None);
-        assert_eq!(fit_bitmap_size(4000, 3000), Some((2309, 1732)));
-        assert_eq!(fit_bitmap_size(16000, 200), Some((4096, 51)));
-
-        let rgb = vec![120u8; 3000 * 2000 * 3];
-        let jpg = wordcraft_geom::picture::encode_jpeg(&rgb, 3000, 2000, 80).unwrap();
-        assert_eq!(decode_image(&jpg, true).unwrap().size, [2449, 1632]);
-        assert_eq!(decode_image(&jpg, false).unwrap().size, [3000, 2000]);
     }
 
     #[test]
