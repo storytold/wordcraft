@@ -1709,6 +1709,64 @@ fn every_cut_entry_point_publishes_to_the_clipboard() {
     assert!(via_key.iter().any(|t| t.contains("My unsaved novel")), "key event Cut: {via_key:?} body={:?}", body_text(h.state()));
 }
 
+/// #7832: cutting a picture (`Event::Cut` / Ctrl+X) and pasting it (`Event::PasteImage` or
+/// empty `Event::Paste` / Ctrl+V) moves the picture to the new caret location.
+#[test]
+fn cut_and_paste_image_via_platform_events() {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default()));
+    let mut h = crate::test_harness::builder_with(spec)
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_eframe(|_| WordApp::new(Session::new(wordcraft_doc::Document::from_text("First\nSecond")), Default::default()));
+    for _ in 0..6 {
+        h.step();
+    }
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("caret.set", json!({"pos": wordcraft_doc::Pos::body(0, 5)})).unwrap();
+    let data = wordcraft_engine::cmd::insert::base64_encode(&png_bytes([200, 30, 30, 255]));
+    h.state_mut().run("insert.picture", json!({"data": data})).unwrap();
+    h.step();
+    assert_eq!(object_count(h.state_mut()), 1);
+    assert!(crate::objects::selected(h.state()).is_some(), "inserted picture is selected");
+
+    // Cut via platform Cut event (Ctrl+X).
+    h.event(egui::Event::Cut);
+    h.step();
+    h.step();
+    assert_eq!(object_count(h.state_mut()), 0, "Cut removed the picture");
+    assert!(h.state().clipboard_published, "Cut published the picture to the system clipboard");
+
+    // Move caret to the second paragraph and paste via PasteImage (what egui-winit sends on Windows for Ctrl+V).
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    h.step();
+    let img = std::sync::Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::RED));
+    h.event(egui::Event::PasteImage(img));
+    h.step();
+    h.step();
+    assert_eq!(object_count(h.state_mut()), 1, "PasteImage pasted the cut picture back");
+    let end_para = &h.state().session.doc.body[1].as_para().unwrap();
+    assert_eq!(end_para.objects.len(), 1, "picture landed in the second paragraph");
+
+    // Floating picture: select it, Event::Cut + empty Event::Paste (when clipboard holds only non-text formats).
+    h.state_mut().run("arrange.wrap", json!({"wrap": "square"})).unwrap();
+    let (obj_pos, _) = wordcraft_engine::cmd::objects::selected(&h.state().session).unwrap();
+    let obj_end = wordcraft_doc::Pos { off: obj_pos.off + wordcraft_doc::para::OBJ.len_utf8(), ..obj_pos.clone() };
+    h.state_mut().run("select.range", json!({"anchor": obj_pos, "focus": obj_end})).unwrap();
+    h.step();
+    h.event(egui::Event::Cut);
+    h.step();
+    h.step();
+    assert_eq!(object_count(h.state_mut()), 0, "Cut removed the floating picture");
+    h.state_mut().run("caret.set", json!({"pos": wordcraft_doc::Pos::body(0, 0)})).unwrap();
+    h.step();
+    h.event(egui::Event::Paste(String::new()));
+    h.step();
+    h.step();
+    assert_eq!(object_count(h.state_mut()), 1, "empty Event::Paste pasted the floating picture back");
+    assert_eq!(h.state().session.doc.body[0].as_para().unwrap().objects.len(), 1, "floating picture landed in the first paragraph");
+}
+
 /// A fresh scratch folder for one test.
 fn scratch(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("wordcraft-ui-{name}-{}", std::process::id()));
@@ -2191,6 +2249,43 @@ fn title_and_account_buttons_work() {
     assert_eq!(h.state().ui.backstage_page, "options");
     assert_eq!(h.state().ui.options_pane, "general");
     assert!(h.query_by_label("User name:").is_some());
+}
+
+/// #6418: selecting and copying the document title from the Rename Document dialog (opened from
+/// the title bar) populates the clipboard via both `Event::Copy` and `Cmd+C` on macOS.
+#[test]
+fn rename_document_copy_populates_clipboard_on_macos() {
+    use craft::host::target::{Os, ShellInfo};
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let spec = || {
+        craft::ui::InstallSpec::new(ShellInfo::default().os(Os::Mac), std::sync::Arc::new(craft::ui::testing::windows::NoWindows))
+            .clipboard(Clipboard::new(MemoryClipboard::default()))
+    };
+    let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Document1 \u{2014} Not saved").click();
+    h.step();
+    let id = craft::ui::dialog::dialog_id("renameDocument");
+    assert!(h.state().dialog_host.open_dialogs().iter().any(|d| d.id == id), "renameDocument dialog is open");
+
+    let cmd = egui::Modifiers { command: true, mac_cmd: true, ..Default::default() };
+    h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: cmd });
+    h.step();
+    h.event(egui::Event::Copy);
+    h.step();
+    let copied = ClipboardHandle::of(&h.ctx).read_text().unwrap();
+    assert_eq!(copied.as_deref(), Some("Document1"), "Event::Copy in Rename Document must copy selected title");
+
+    // Also test Cmd+C key event directly without Event::Copy.
+    let _ = ClipboardHandle::of(&h.ctx).offer(&[ClipItem::Text("".into())]).unwrap();
+    h.event(egui::Event::Key { key: egui::Key::C, physical_key: None, pressed: true, repeat: false, modifiers: cmd });
+    h.step();
+    let copied_key = ClipboardHandle::of(&h.ctx).read_text().unwrap();
+    assert_eq!(copied_key.as_deref(), Some("Document1"), "Cmd+C in Rename Document must copy selected title");
 }
 
 /// A pointer drag on a pane's resize edge leaves no keyboard focus behind, so Ctrl and
@@ -2706,16 +2801,42 @@ fn host_saves_go_back_to_the_opened_file() {
     assert!(got.iter().all(|(_, _, len)| *len > 0));
 }
 
-/// A Markdown file goes back as Markdown, which doesn't keep everything: the document stays
-/// unsaved, as on the desktop.
+/// Save of a file in a format that doesn't keep everything never goes back over the opened
+/// file with a lossy export: it is Save As to a new .docx, which the document then is (#8349).
+/// A .docx still saves in place.
 #[test]
-fn host_save_of_markdown_keeps_its_format_and_stays_unsaved() {
+fn host_save_of_a_lossy_format_is_save_as_to_docx() {
+    for opened in ["notes.md", "notes.txt", "notes.html"] {
+        let (mut a, got) = host_app(false);
+        host_open(&mut a, opened);
+        a.execute("file.save", json!({})).unwrap();
+        a.settle_saves();
+        let (name, save_as) = got.borrow().first().map(|(n, s, _)| (n.clone(), *s)).unwrap();
+        assert!(name != opened && keeps_everything(&name), "{opened}: saved as {name}");
+        assert!(save_as, "{opened}: a new file, not an overwrite");
+        assert!(!a.session.dirty, "{opened}");
+        assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new(&name)), "{opened}");
+    }
+    let (mut a, got) = host_app(false);
+    host_open(&mut a, "report.docx");
+    a.execute("file.save", json!({})).unwrap();
+    assert_eq!(got.borrow().first().map(|(n, s, _)| (n.as_str(), *s)), Some(("report.docx", false)));
+}
+
+/// Text typed in Markdown Source and not yet in the document is in the .docx a Save writes, as
+/// the document that save marks saved says it is (#8349 review).
+#[test]
+fn host_save_from_markdown_source_writes_the_typed_text() {
     let (mut a, got) = host_app(false);
     host_open(&mut a, "notes.md");
+    a.run("view.markdownSource", json!({})).unwrap();
+    a.run("view.markdownSourceText", json!({"text": "Typed in the source pane"})).unwrap();
     a.execute("file.save", json!({})).unwrap();
-    assert_eq!(got.borrow().first().map(|(n, s, _)| (n.as_str(), *s)), Some(("notes.md", false)));
-    assert!(a.session.dirty);
-    assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new("notes.md")));
+    a.settle_saves();
+    assert!(!a.session.dirty);
+    let (name, bytes) = saved(&got.0).pop().map(|(request, bytes)| (request.file_name.unwrap_or_default(), bytes)).unwrap();
+    let back = wordcraft_engine::io::open_bytes(&name, &bytes).unwrap();
+    assert!(back.plain_text(wordcraft_doc::StoryRef::Body).contains("Typed in the source pane"), "{name}");
 }
 
 /// An import-only Word 97–2003 file is saved as a .docx, never back over itself (#2445). The
@@ -2967,6 +3088,8 @@ fn web_save_before_close_that_is_cancelled_or_fails_keeps_the_document() {
 /// #1315 review: the prompt's Save is in the picker (ticket 1), the user edits and saves
 /// again (ticket 2, which marks the document saved at once). Ticket 1 ending doesn't let the
 /// held-back Close close the document while ticket 2 hasn't written its edits.
+/// When ticket 1 fails and ticket 2 writes the file, whichever answer comes first, the document
+/// is saved, since ticket 2 has every edit; a password set after ticket 2 still isn't (#8349 review).
 #[test]
 fn web_overlapping_saves_hold_the_replacement() {
     let (mut a, saves) = web_picker_app();
@@ -2980,6 +3103,182 @@ fn web_overlapping_saves_hold_the_replacement() {
     a.settle_saves();
     assert!(body_text(&a).contains("Later edit") && body_text(&a).contains(UNSAVED), "nothing was replaced");
     assert_eq!(prompt(&a), Some("saveChanges"), "the prompt asks again");
+    for password_since in [false, true] {
+        for older_answered_first in [true, false] {
+            let (mut a, saves) = web_picker_app();
+            a.execute("file.save", json!({})).unwrap();
+            let older = saves.last();
+            a.run("text.insert", json!({"text": "Later edit "})).unwrap();
+            a.execute("file.save", json!({})).unwrap();
+            let newer = saves.last();
+            if password_since {
+                a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+            }
+            let answers = [(older, Ended::Failed("the disk is full".into())), (newer, Ended::Saved)];
+            let order = if older_answered_first { [0, 1] } else { [1, 0] };
+            for i in order {
+                saves.finish(answers[i].0, answers[i].1.clone());
+                a.settle_saves();
+            }
+            let case = format!("password since: {password_since}, older answered first: {older_answered_first}");
+            assert_eq!(a.session.dirty, password_since, "{case}");
+            assert_eq!(a.document_unsaved(), password_since, "{case}");
+        }
+    }
+}
+
+/// Two Saves of the same text, the second before the first is answered: when both fail the
+/// document is still unsaved, whichever answer comes first. When one of them writes the file,
+/// it is saved, whichever answer comes first (#8349 review).
+#[test]
+fn web_two_saves_in_the_picker_that_fail_leave_the_document_unsaved() {
+    for first_answered in [true, false] {
+        let (mut a, saves) = web_picker_app();
+        a.execute("file.save", json!({})).unwrap();
+        let first = saves.last();
+        a.execute("file.save", json!({})).unwrap();
+        let second = saves.last();
+        let order = if first_answered { [first, second] } else { [second, first] };
+        for ticket in order {
+            saves.finish(ticket, Ended::Failed("the disk is full".into()));
+            a.settle_saves();
+        }
+        assert!(a.session.dirty, "first answered first: {first_answered}");
+        assert!(a.document_unsaved());
+    }
+    for written in [0, 1] {
+        for write_answered_first in [true, false] {
+            let (mut a, saves) = web_picker_app();
+            a.execute("file.save", json!({})).unwrap();
+            let first = saves.last();
+            a.execute("file.save", json!({})).unwrap();
+            let tickets = [first, saves.last()];
+            let answers = [(tickets[written], Ended::Saved), (tickets[1 - written], Ended::Failed("the disk is full".into()))];
+            let order = if write_answered_first { [0, 1] } else { [1, 0] };
+            for i in order {
+                saves.finish(answers[i].0, answers[i].1.clone());
+                a.settle_saves();
+            }
+            assert!(!a.session.dirty, "save {written} wrote the file, answered first: {write_answered_first}");
+            assert!(!a.document_unsaved());
+        }
+    }
+}
+
+/// Text typed in Markdown Source after a Save wrote the file is in no file: a failed earlier
+/// Save of the same text doesn't mark it saved (#8349 review).
+#[test]
+fn web_failed_save_keeps_markdown_source_text_typed_since_unsaved() {
+    let (mut a, saves) = web_picker_app();
+    a.session.path = Some("notes.md".into());
+    a.run("view.markdownSource", json!({})).unwrap();
+    a.execute("file.save", json!({})).unwrap();
+    let first = saves.last();
+    a.execute("file.save", json!({})).unwrap();
+    saves.finish(saves.last(), Ended::Saved);
+    a.settle_saves();
+    assert!(!a.session.dirty);
+    // Typing in the pane, as `md_source::show` takes it: the text waits to be applied.
+    let src = a.session.md_source.as_mut().unwrap();
+    src.text.push_str(" Typed after the save");
+    assert!(src.is_pending());
+    a.session.dirty = true;
+    saves.finish(first, Ended::Failed("the disk is full".into()));
+    a.settle_saves();
+    assert!(a.session.dirty, "the typed text is in no file");
+    assert!(a.document_unsaved());
+}
+
+/// Two Saves of the same text, then another document is shown before either is answered: when
+/// one of them writes the file, the document waiting behind is saved, whichever answer comes
+/// first (#8349 review).
+#[test]
+fn web_save_that_writes_a_document_shown_behind_another_saves_it() {
+    for write_answered_first in [true, false] {
+        let (mut a, saves) = web_picker_app();
+        let saved = a.session.document_id();
+        a.execute("file.save", json!({})).unwrap();
+        let first = saves.last();
+        a.execute("file.save", json!({})).unwrap();
+        let second = saves.last();
+        a.execute("file.new", json!({})).unwrap();
+        assert_ne!(a.session.document_id(), saved, "another document is shown");
+        let answers = [(second, Ended::Saved), (first, Ended::Failed("the disk is full".into()))];
+        let order = if write_answered_first { [0, 1] } else { [1, 0] };
+        for i in order {
+            saves.finish(answers[i].0, answers[i].1.clone());
+            a.settle_saves();
+        }
+        assert!(!a.document_unsaved_by_id(saved), "a save wrote the file, answered first: {write_answered_first}");
+    }
+}
+
+/// A password set while a Save is in the picker isn't in the file that Save writes: the
+/// document stays unsaved (#8349 review).
+#[test]
+fn web_password_set_during_a_save_stays_unsaved() {
+    let (mut a, saves) = web_picker_app();
+    a.execute("file.save", json!({})).unwrap();
+    assert!(!a.session.dirty);
+    a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+    assert!(a.session.dirty);
+    saves.finish(saves.last(), Ended::Saved);
+    a.settle_saves();
+    assert!(a.session.dirty, "the password is in no file");
+    assert!(a.document_unsaved());
+}
+
+/// A Save that fails after a password was set puts back what it stamped (the modified time,
+/// author and revision count), since the text is as it left it; the document stays unsaved, as
+/// the password is in no file (#8349 review).
+#[test]
+fn web_failed_save_with_a_password_set_since_puts_its_stamps_back() {
+    let (mut a, saves) = web_picker_app();
+    let before = (a.session.doc.core.revision, a.session.doc.core.modified.clone(), a.session.doc.core.last_modified_by.clone());
+    a.execute("file.save", json!({})).unwrap();
+    assert_ne!(a.session.doc.core.revision, before.0, "the save stamped the document");
+    a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+    saves.finish(saves.last(), Ended::Failed("the disk is full".into()));
+    a.settle_saves();
+    let after = (a.session.doc.core.revision, a.session.doc.core.modified.clone(), a.session.doc.core.last_modified_by.clone());
+    assert_eq!(after, before, "the failed save left no stamp");
+    assert!(a.session.dirty, "the password is in no file");
+    assert!(a.document_unsaved());
+}
+
+/// Two Saves of the same text with a password set around them, one writing the file and the
+/// other failing: the file written lacks the password either way, so the document stays
+/// unsaved, whichever answer comes first (#8349 review). With the password set between the
+/// Saves, the first writes and the second (which has it) fails; with it set after both, the
+/// first fails and the second writes.
+#[test]
+fn web_overlapping_saves_keep_a_password_set_around_them_unsaved() {
+    for password_between in [true, false] {
+        for first_answered_first in [true, false] {
+            let (mut a, saves) = web_picker_app();
+            a.execute("file.save", json!({})).unwrap();
+            let first = saves.last();
+            if password_between {
+                a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+            }
+            a.execute("file.save", json!({})).unwrap();
+            let second = saves.last();
+            if !password_between {
+                a.execute("file.encrypt", json!({"password": "correct horse"})).unwrap();
+            }
+            let failed = Ended::Failed("the disk is full".into());
+            let (first_end, second_end) = if password_between { (Ended::Saved, failed) } else { (failed, Ended::Saved) };
+            let answers = [(first, first_end), (second, second_end)];
+            let order = if first_answered_first { [0, 1] } else { [1, 0] };
+            for i in order {
+                saves.finish(answers[i].0, answers[i].1.clone());
+                a.settle_saves();
+            }
+            let case = format!("password between the saves: {password_between}, first answered first: {first_answered_first}");
+            assert!(a.session.dirty, "no file has the password: {case}");
+            assert!(a.document_unsaved(), "{case}");
+        }
+    }
 }
 
 /// #1315 review: edited while the picker was open, then the save ends: those edits aren't
@@ -3537,9 +3836,10 @@ fn web_save_keeps_the_opened_word_format() {
     let last_save = || saved(&files).pop().map(|(request, bytes)| (request.file_name.unwrap_or_default(), bytes)).unwrap();
     // A browser save goes back under the opened file's own name (S-L159: the host's files service,
     // not the app, says whether the page holds it); a Word 97-2003 file is the one that can't be
-    // written back (`host_save_of_a_legacy_word_file_writes_a_docx`).
+    // written back (`host_save_of_a_legacy_word_file_writes_a_docx`), and a format that doesn't
+    // keep everything goes to a new .docx (`host_save_of_a_lossy_format_is_save_as_to_docx`).
     for (opened, expect) in
-        [("m.docm", "m.docm"), ("t.DOTM", "t.DOTM"), ("t.dotx", "t.dotx"), ("notes.odt", "notes.odt"), ("readme.txt", "readme.txt")]
+        [("m.docm", "m.docm"), ("t.DOTM", "t.DOTM"), ("t.dotx", "t.dotx"), ("notes.odt", "notes.odt"), ("readme.txt", "readme.docx")]
     {
         a.session.path = Some(opened.into());
         a.run("file.save", json!({})).unwrap();
@@ -4393,9 +4693,8 @@ fn single_stroke_history_compares_caret_positions_across_a_shared_paragraph() {
     for move_caret in [false, true] {
         let mut a = app();
         a.ui.animations = crate::theme::Animations::Off;
-        a.run("text.insert", json!({"text": "First page"})).unwrap();
-        a.run("layout.break", json!({"kind": "page"})).unwrap();
-        a.run("text.insert", json!({"text": "The same paragraph ends here"})).unwrap();
+        // A page break inside the paragraph, as an opened file can have it; a typed one gets a paragraph of its own (#3403).
+        a.run("text.insert", json!({"text": "First page\u{000C}The same paragraph ends here"})).unwrap();
         assert_eq!(a.session.doc.body.len(), 1);
         let saved = a.session.sel.clone();
         assert_eq!(a.session.layout().caret(&saved.focus).unwrap().page, 1);
@@ -4803,6 +5102,50 @@ fn format_painter_double_click_drag_and_copy_paste_preserve_target_scope() {
         assert_ne!(para.props_of_char(text.len() - 2).bold, source.bold, "{gesture}: surrounding text stays plain");
         assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), text);
     }
+}
+
+#[test]
+fn palette_copy_paste_formatting_applies_to_target() {
+    use craft::ui::runtime::commands::{CommandRef, FirePhase, FireSource, Fired};
+    use craft::ui::runtime::frame::FrameOutput;
+
+    let mut a = app();
+    let text = "ORIGEM formatada e DESTINO comum";
+    a.run("text.insert", json!({"text": text})).unwrap();
+    let mut source_start = a.session.sel.focus.clone();
+    source_start.off = 0;
+    let mut source_end = source_start.clone();
+    source_end.off = "ORIGEM".len();
+    a.run("caret.set", json!({"pos": source_start})).unwrap();
+    a.run("caret.set", json!({"pos": source_end, "extend": true})).unwrap();
+    for id in ["format.bold", "format.italic", "format.underline"] {
+        a.run(id, json!({})).unwrap();
+    }
+    let source = a.session.doc.para_at(&source_start).unwrap().props_of_char(0).clone();
+
+    let ctx = egui::Context::default();
+    let palette_fire = |id: &'static str| {
+        let mut out = FrameOutput::default();
+        out.fired.push(Fired::new(CommandRef::new(id), FireSource::Palette, FirePhase::Release, 0.0));
+        out
+    };
+    a.run_fired(&ctx, &palette_fire("edit.copyFormat"));
+    assert!(a.session.copied_format.is_some());
+
+    let mut target_start = source_start.clone();
+    target_start.off = text.find("DESTINO").unwrap();
+    let mut target_end = target_start.clone();
+    target_end.off += "DESTINO".len();
+    a.run("caret.set", json!({"pos": target_start})).unwrap();
+    a.run("caret.set", json!({"pos": target_end, "extend": true})).unwrap();
+    a.run_fired(&ctx, &palette_fire("edit.pasteFormat"));
+
+    let para = a.session.doc.para_at(&target_start).unwrap();
+    for off in target_start.off..target_end.off {
+        let got = para.props_of_char(off);
+        assert_eq!((&got.bold, &got.italic, &got.underline), (&source.bold, &source.italic, &source.underline));
+    }
+    assert_ne!(para.props_of_char(target_end.off).bold, source.bold);
 }
 
 /// Issue #6146: touchpad scrolling on Linux/Wayland is scaled by `touchpad_factor` in

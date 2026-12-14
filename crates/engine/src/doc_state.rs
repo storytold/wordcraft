@@ -114,7 +114,7 @@ pub struct FindState {
     /// Revision and story of `results`; absent when Navigation has cleared its results.
     #[serde(skip)]
     pub results_revision: Option<(u64, StoryRef)>,
-    /// Original absolute bounds of a selection-limited Advanced Find.
+    /// Bounds of a selection-limited Advanced Find, adjusted as edits move or clear it.
     #[serde(skip)]
     pub results_selection: Option<(Pos, Pos)>,
     /// Generation counter bumped every time `results` come from a different search: another
@@ -229,6 +229,12 @@ pub(super) struct Undo {
     /// The column block or whole cells the selection was (undoing brings the selection back as
     /// it was).
     pub(super) column: Option<ColumnBlock>,
+    /// Where the edit started in the pre-step document, for mapping scoped Find results on Undo/Redo.
+    pub(super) edit_before: Option<Selection>,
+    /// Where the edit ended in the post-step document, for mapping scoped Find results on Undo/Redo.
+    pub(super) edit_after: Option<Selection>,
+    /// Whether this step replaced the whole body (`document.setText`).
+    pub(super) replaces_body: bool,
 }
 
 /// The number of edit locations Go Back cycles through (Word: four).

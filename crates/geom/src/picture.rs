@@ -9,8 +9,8 @@ use std::borrow::Cow;
 
 use craft_image_codecs::{
     ChannelLayout, CodecError, DecodeOptions, EncodeOptions, Format as CodecFormat, Image as CodecImage, Limits as CodecLimits, RasterColorType,
-    SampleType, bmp_probe, decode_as_with, detect, encode as codec_encode, inspect_raster, jpeg_worst_case_coefficients, png_probe, probe_size,
-    webp_probe,
+    SampleType, bmp_probe, convert_samples, decode_as_with, detect, encode as codec_encode, inspect_raster, jpeg_worst_case_coefficients, png_probe,
+    probe_size, webp_probe,
 };
 use image::{DynamicImage, ImageBuffer, ImageFormat};
 
@@ -99,12 +99,53 @@ fn dynamic_to_codec(img: &DynamicImage) -> Result<CodecImage, String> {
     .map_err(|e| e.to_string())
 }
 
-fn codec_to_dynamic(img: CodecImage) -> Result<DynamicImage, Refusal> {
+const CMYK_BAND_PIXELS: usize = 16_384;
+
+fn cmyk_conversion_bytes(width: u32, height: u32) -> Option<u64> {
+    let pixels = u64::from(width) * u64::from(height);
+    // Native CMYK8 + final RGBA8, plus the band converter's normalized CMYK and RGBA floats
+    // and temporary RGBA8 output. The decoder's own scratch has already been released.
+    let band = pixels.min(CMYK_BAND_PIXELS as u64);
+    pixels.checked_mul(8)?.checked_add(band * 36)
+}
+
+fn cmyk_jpeg_to_rgba(img: CodecImage, budget: u64) -> Result<DynamicImage, Refusal> {
+    let (width, height) = (img.width(), img.height());
+    let too_large = || Refusal::TooLarge { width, height };
+    let budget = budget.min(crate::MAX_DECODED_BYTES);
+    if !cmyk_conversion_bytes(width, height).is_some_and(|bytes| bytes <= budget) {
+        return Err(too_large());
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    let len = pixels.checked_mul(4).and_then(|bytes| usize::try_from(bytes).ok()).ok_or_else(too_large)?;
+    let data = img.data();
+    if data.len() != len {
+        return Err(Refusal::Broken("decoded image buffer size mismatch".into()));
+    }
+
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(len).map_err(|_| too_large())?;
+    for band in data.chunks(CMYK_BAND_PIXELS * 4) {
+        let pixels = (band.len() / 4) as u32;
+        let converted =
+            convert_samples(band, pixels, 1, (ChannelLayout::Cmyk, SampleType::U8), (ChannelLayout::Rgba, SampleType::U8)).map_err(broken)?;
+        rgba.extend_from_slice(&converted);
+    }
+    ImageBuffer::from_raw(width, height, rgba)
+        .map(DynamicImage::ImageRgba8)
+        .ok_or_else(|| Refusal::Broken("decoded image buffer size mismatch".into()))
+}
+
+fn codec_to_dynamic(img: CodecImage, format: CodecFormat, budget: u64) -> Result<DynamicImage, Refusal> {
     let (w, h) = (img.width(), img.height());
     let layout = img.layout();
     let st = img.sample_type();
     if st == SampleType::U8 {
-        let raw = img.data().to_vec();
+        // The JPEG decoder normalizes both CMYK and YCCK to the same CMYK ink layout.
+        if format == CodecFormat::Jpeg && layout == ChannelLayout::Cmyk {
+            return cmyk_jpeg_to_rgba(img, budget);
+        }
+        let raw = img.into_data();
         return match layout {
             ChannelLayout::Gray => ImageBuffer::from_raw(w, h, raw).map(DynamicImage::ImageLuma8),
             ChannelLayout::GrayA => ImageBuffer::from_raw(w, h, raw).map(DynamicImage::ImageLumaA8),
@@ -133,8 +174,10 @@ pub fn encode_format(img: &DynamicImage, format: ImageFormat) -> Result<Vec<u8>,
 /// Decode a raster image from memory using `craft-image-codecs` with default limits.
 pub fn decode_memory(bytes: &[u8]) -> Result<DynamicImage, Refusal> {
     let codec_fmt = detect(bytes).ok_or(Refusal::NotAPicture)?;
-    let img = decode_as_with(codec_fmt, bytes, &DecodeOptions { limits: CodecLimits::default(), keep_orientation: true }).map_err(broken)?;
-    codec_to_dynamic(img)
+    let limits = CodecLimits::default();
+    let budget = limits.max_alloc;
+    let img = decode_as_with(codec_fmt, bytes, &DecodeOptions { limits, keep_orientation: true }).map_err(broken)?;
+    codec_to_dynamic(img, codec_fmt, budget)
 }
 
 /// Encode tightly-packed RGB8 pixels as JPEG at `quality` (1..=100) via `craft-image-codecs`.
@@ -223,7 +266,10 @@ pub fn probe(bytes: &[u8]) -> Result<Probe<'_>, Refusal> {
     }
     let info = inspect_raster(bytes).map_err(broken)?.ok_or_else(|| Refusal::Broken("its header can't be read".into()))?;
     let native = u64::from(info.channels.max(1)) * u64::from(info.bits_per_sample.max(8) / 8);
-    let (width, height, peak) = sized(info.width, info.height, native, held)?;
+    let (width, height, mut peak) = sized(info.width, info.height, native, held)?;
+    if format == ImageFormat::Jpeg && info.channels == 4 && info.bits_per_sample == 8 {
+        peak = peak.max(cmyk_conversion_bytes(width, height).ok_or(Refusal::TooLarge { width, height })?);
+    }
     let alpha = matches!(info.color_type, RasterColorType::GrayAlpha | RasterColorType::Rgba | RasterColorType::CmykAlpha)
         || info.transparent_index.is_some();
     Ok(Probe { bytes: Cow::Borrowed(bytes), format, width, height, peak, alpha })
@@ -321,7 +367,7 @@ impl Probe<'_> {
             CodecError::LimitExceeded(_) => Refusal::TooLarge { width: self.width, height: self.height },
             other => broken(other),
         })?;
-        codec_to_dynamic(img)
+        codec_to_dynamic(img, codec_fmt, budget)
     }
 }
 
@@ -384,7 +430,7 @@ pub fn decode_for_drawing(bytes: &[u8], budget: u64, max_side: u32) -> Result<Dy
     if w == 0 || h == 0 || w > max_side || h > max_side {
         return Err(Refusal::Broken("it has no pixels or a side past the limit".into()));
     }
-    codec_to_dynamic(img)
+    codec_to_dynamic(img, codec_fmt, budget)
 }
 
 /// Largest page-background picture the page raster draws, in pixels (hostile files).
@@ -430,6 +476,36 @@ fn tiff_compression(bytes: &[u8]) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cmyk_jpeg_decode_charges_conversion_scratch() {
+        let (width, height) = (16, 16);
+        let yellow = [0, 0, 255, 0].repeat((width * height) as usize);
+        let inks = CodecImage::from_u8(width, height, ChannelLayout::Cmyk, yellow).unwrap();
+        let jpeg = codec_encode(&inks, CodecFormat::Jpeg, &EncodeOptions::default()).unwrap();
+
+        let resident_pixels_only = u64::from(width * height) * 8;
+        let refusal = Refusal::TooLarge { width, height };
+        assert_eq!(codec_to_dynamic(inks, CodecFormat::Jpeg, resident_pixels_only).unwrap_err(), refusal);
+        let probed = probe(&jpeg).unwrap();
+        assert!(!probed.fits(resident_pixels_only));
+        assert_eq!(decode_for_drawing(&jpeg, resident_pixels_only, width).unwrap_err(), refusal);
+        let image = decode_for_drawing(&jpeg, probed.peak_bytes(), width).unwrap().into_rgba8();
+        let [r, g, b, a] = image.get_pixel(8, 8).0;
+        assert!(r > 240 && g > 240 && b < 16 && a == 255, "{r}, {g}, {b}, {a}");
+    }
+
+    #[test]
+    fn cmyk_conversion_keeps_the_last_partial_band() {
+        let (width, height) = (129, 128);
+        let mut inks = [0, 0, 255, 0].repeat((width * height) as usize);
+        inks[CMYK_BAND_PIXELS * 4..].as_chunks_mut::<4>().0.fill([255, 0, 0, 0]);
+        let inks = CodecImage::from_u8(width, height, ChannelLayout::Cmyk, inks).unwrap();
+        let budget = cmyk_conversion_bytes(width, height).unwrap();
+        let rgba = codec_to_dynamic(inks, CodecFormat::Jpeg, budget).unwrap().into_rgba8();
+        assert_eq!(rgba.get_pixel(0, 0).0, [255, 255, 0, 255]);
+        assert_eq!(rgba.get_pixel(width - 1, height - 1).0, [0, 255, 255, 255]);
+    }
 
     // Hand-written reader the shared probe replaced; kept as the oracle.
     fn dib_header_dims_old(dib: &[u8]) -> Option<(u32, u32)> {
