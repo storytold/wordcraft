@@ -7845,7 +7845,10 @@ fn copy_paste_text_box_keeps_story_formatting_frame_and_stacking() {
     let copy = &para.objects[1];
     let cid = copy.text_box().expect("the copy has a story");
     assert_ne!(cid, id);
-    assert_eq!(copy.frame().unwrap().2, &orig, "frame position, wrap and stacking are kept");
+    // Everything but the stacking order is the original's; the copy goes on top.
+    let copy_float = copy.frame().unwrap().2;
+    assert!(copy_float.z > orig.z, "the pasted copy is stacked above the original");
+    assert_eq!(copy_float, &wordcraft_doc::para::Float { z: copy_float.z, ..orig.clone() }, "frame position and wrap are kept");
     let wordcraft_doc::InlineObject::Shape { w, h, .. } = copy else { panic!("not a shape") };
     assert_eq!((*w, *h), (150.0, 60.0));
     let cpath = s.doc.para_paths(StoryRef::Part(cid));
@@ -7859,6 +7862,45 @@ fn copy_paste_text_box_keeps_story_formatting_frame_and_stacking() {
         }
     }
     assert!(runs > 0);
+}
+
+/// A text box pasted before a shape in the same paragraph is still stacked above it: pasted
+/// floating objects go on top, whatever their order in the text (#6660).
+#[test]
+fn pasted_text_box_is_stacked_above_a_shape_after_it() {
+    use wordcraft_doc::para::Wrap;
+    let mut s = s();
+    let path = wordcraft_doc::Path::top(0);
+    run(&mut s, "insert.shape", json!({"kind": "star", "width": 64.0, "height": 48.0}));
+    run(&mut s, "arrange.bringForward", json!({}));
+    let end = s.doc.para(StoryRef::Body, &path).unwrap().len();
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, end)}));
+    run(&mut s, "insert.textBox", json!({"text": "Box"}));
+    run(&mut s, "arrange.bringForward", json!({}));
+    let float_of = |s: &crate::Session, i: usize| s.doc.para(StoryRef::Body, &path).unwrap().objects[i].frame().unwrap().2.clone();
+    // The shape first, the box after it and in front of it; neither has an order of its own.
+    assert_eq!(s.doc.para(StoryRef::Body, &path).unwrap().objects.len(), 2);
+    assert!(s.doc.para(StoryRef::Body, &path).unwrap().objects[1].text_box().is_some());
+    assert_eq!((float_of(&s, 0).z, float_of(&s, 1).z), (0, 0));
+    assert_eq!((float_of(&s, 0).wrap, float_of(&s, 1).wrap), (Wrap::InFrontOfText, Wrap::InFrontOfText));
+
+    // Copy the box and paste it before the shape.
+    let start = s.doc.para(StoryRef::Body, &path).unwrap().text.char_indices().filter(|(_, c)| *c == wordcraft_doc::para::OBJ).nth(1).unwrap().0;
+    let stop = start + wordcraft_doc::para::OBJ.len_utf8();
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, start), "focus": Pos::body(0, stop)}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+    run(&mut s, "edit.paste", json!({}));
+
+    let para = s.doc.para(StoryRef::Body, &path).unwrap();
+    assert_eq!(para.objects.len(), 3);
+    // Copy, shape, original box.
+    assert!(para.objects[0].text_box().is_some() && para.objects[1].text_box().is_none() && para.objects[2].text_box().is_some());
+    let (copy, shape, original) = (float_of(&s, 0), float_of(&s, 1), float_of(&s, 2));
+    assert!(copy.z > shape.z, "the copy ({}) is above the shape ({})", copy.z, shape.z);
+    assert!(copy.z > original.z, "and above the box it was copied from");
+    assert!(original.z >= shape.z, "the box that was in front of the shape still is");
+    assert_eq!(copy.wrap, Wrap::InFrontOfText);
 }
 
 /// Cut and Copy with a bare caret beside an object (collapsed selection) change nothing (#5859).

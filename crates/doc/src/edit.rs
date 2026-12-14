@@ -2035,8 +2035,10 @@ impl Document {
             let sect = tail.section.clone();
             let mut src = src;
             src.section = None;
+            let (from, n) = (target.objects.len(), src.objects.len());
             target.append(src);
             target.append(tail);
+            raise_pasted_floats(target, from, from + n);
             target.props = keep;
             // Paragraph shading is the pasted text's background (HTML container backgrounds
             // become paragraph shading), so an empty unshaded destination takes the source's.
@@ -2064,7 +2066,9 @@ impl Document {
                 let mut p2 = p;
                 let pprops = p2.props.clone();
                 p2.section = None;
+                let (from, n) = (l.objects.len(), p2.objects.len());
                 l.append(p2);
+                raise_pasted_floats(l, from, from + n);
                 l.props = if keep_empty { pprops } else { keep };
                 if destination_shading.is_some() {
                     // When adopting a source paragraph style into an empty destination,
@@ -2095,7 +2099,9 @@ impl Document {
                 let tail = std::mem::replace(r, p.clone());
                 let off = r.len();
                 let sect = tail.section.clone();
+                let n = r.objects.len();
                 r.append(tail);
+                raise_pasted_floats(r, 0, n);
                 r.section = sect;
                 Ok(Pos { story: pos.story, path: right, off })
             }
@@ -2116,6 +2122,40 @@ impl Document {
         }
         Ok(())
     }
+}
+
+/// Stacks the floating objects `from..to` of `p`, just pasted into it, above everything else in
+/// the paragraph, in their own order, as Word puts a pasted object on top. Layout stacks floating
+/// objects by [`crate::para::Float::z`] within a paragraph, and one without an order takes that of
+/// the objects before it, so the others get theirs first (what layout would give them) and the
+/// pasted ones the next orders up: a copy pasted before an object stays in front of it.
+fn raise_pasted_floats(p: &mut Paragraph, from: usize, to: usize) {
+    let floating = |o: &InlineObject| o.frame().is_some_and(|(_, _, f)| f.wrap != crate::para::Wrap::Inline);
+    let mut pasted: Vec<usize> = (from..to.min(p.objects.len())).filter(|&i| p.objects.get(i).is_some_and(floating)).collect();
+    if pasted.is_empty() {
+        return;
+    }
+    let mut top = 0u32;
+    for (i, o) in p.objects.iter_mut().enumerate() {
+        if (from..to).contains(&i) || !floating(o) {
+            continue;
+        }
+        if let Some(f) = o.float_mut() {
+            if f.z == 0 {
+                f.z = top.max(1);
+            }
+            top = top.max(f.z);
+        }
+    }
+    let z_of = |p: &Paragraph, i: usize| p.objects.get(i).and_then(|o| o.frame()).map_or(0, |(_, _, f)| f.z);
+    pasted.sort_by_key(|&i| (z_of(p, i), i));
+    for i in pasted {
+        top = top.saturating_add(1);
+        if let Some(f) = p.objects.get_mut(i).and_then(InlineObject::float_mut) {
+            f.z = top;
+        }
+    }
+    p.touch();
 }
 
 /// Overlay the source document's default run and paragraph properties onto an adopted style's
