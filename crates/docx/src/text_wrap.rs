@@ -211,18 +211,39 @@ fn fallback_text_len(ns: &mut NsScope, el: &El) -> Option<usize> {
         }
         ns.push(el);
         let keep_blank = ns.preserve_space() || is_w_text_leaf(ns, el);
-        for n in &el.children {
+        let mut i = 0usize;
+        while let Some(n) = el.children.get(i) {
             match n {
                 Node::El(c) => {
                     if !walk(ns, c, depth + 1, acc) {
                         ns.pop();
                         return false;
                     }
+                    i += 1;
                 }
-                Node::Text(s) | Node::CData(s) if keep_blank || !is_xml_blank(s) => {
-                    *acc = acc.saturating_add(s.len());
+                Node::Pi { .. } | Node::Comment(_) => {
+                    i += 1;
                 }
-                Node::Text(_) | Node::CData(_) | Node::Pi { .. } | Node::Comment(_) => {}
+                Node::Text(_) | Node::CData(_) => {
+                    let mut run_len = 0usize;
+                    let mut has_non_blank = false;
+                    while let Some(item) = el.children.get(i) {
+                        match item {
+                            Node::Text(s) | Node::CData(s) => {
+                                run_len = run_len.saturating_add(s.len());
+                                if !has_non_blank && !is_xml_blank(s) {
+                                    has_non_blank = true;
+                                }
+                                i += 1;
+                            }
+                            Node::Pi { .. } | Node::Comment(_) => i += 1,
+                            Node::El(_) => break,
+                        }
+                    }
+                    if run_len > 0 && (keep_blank || has_non_blank) {
+                        *acc = acc.saturating_add(run_len);
+                    }
+                }
             }
         }
         ns.pop();
@@ -248,11 +269,39 @@ fn collect_fallback_text(ns: &mut NsScope, el: &El) -> String {
         }
         ns.push(el);
         let keep_blank = ns.preserve_space() || is_w_text_leaf(ns, el);
-        for n in &el.children {
+        let mut i = 0usize;
+        while let Some(n) = el.children.get(i) {
             match n {
-                Node::El(c) => walk(ns, c, depth + 1, out),
-                Node::Text(s) | Node::CData(s) if keep_blank || !is_xml_blank(s) => out.push_str(s),
-                Node::Text(_) | Node::CData(_) | Node::Pi { .. } | Node::Comment(_) => {}
+                Node::El(c) => {
+                    walk(ns, c, depth + 1, out);
+                    i += 1;
+                }
+                Node::Pi { .. } | Node::Comment(_) => {
+                    i += 1;
+                }
+                Node::Text(_) | Node::CData(_) => {
+                    let start = i;
+                    let mut has_non_blank = false;
+                    while let Some(item) = el.children.get(i) {
+                        match item {
+                            Node::Text(s) | Node::CData(s) => {
+                                if !has_non_blank && !is_xml_blank(s) {
+                                    has_non_blank = true;
+                                }
+                                i += 1;
+                            }
+                            Node::Pi { .. } | Node::Comment(_) => i += 1,
+                            Node::El(_) => break,
+                        }
+                    }
+                    if keep_blank || has_non_blank {
+                        for item in el.children.get(start..i).unwrap_or_default() {
+                            if let Node::Text(s) | Node::CData(s) = item {
+                                out.push_str(s);
+                            }
+                        }
+                    }
+                }
             }
         }
         ns.pop();
@@ -3378,6 +3427,50 @@ fn lift_blocks_from_run(run: El, ptpl: &ParaTemplate, ctx: &mut NormCtx, cur_inl
     ctx.ns.pop();
 }
 
+#[derive(Default)]
+struct PendingText(Vec<String>);
+
+impl PendingText {
+    fn push(&mut self, s: String) {
+        if !s.is_empty() {
+            self.0.push(s);
+        }
+    }
+
+    fn take_if_significant(&mut self, preserve_space: bool, budget: &mut Budget) -> Option<String> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let keep = preserve_space || self.0.iter().any(|s| !is_xml_blank(s));
+        if !keep {
+            self.0.clear();
+            return None;
+        }
+        if self.0.len() == 1 {
+            return self.0.pop();
+        }
+        let total_len = self.0.iter().fold(0usize, |acc, s| acc.saturating_add(s.len()));
+        if budget.used_bytes.saturating_add(total_len) > budget.max_bytes {
+            self.0.clear();
+            budget.fail();
+            return None;
+        }
+        let mut joined = String::with_capacity(total_len);
+        for part in self.0.drain(..) {
+            joined.push_str(&part);
+        }
+        Some(joined)
+    }
+
+    fn flush_into_run(&mut self, preserve_space: bool, rtpl: &RunTemplate, tag: &TextTag<'_>, budget: &mut Budget, out: &mut Vec<Node>) {
+        if let Some(text) = self.take_if_significant(preserve_space, budget)
+            && let Some(run_el) = make_text_run(rtpl, tag, text, budget)
+        {
+            out.push(Node::El(run_el));
+        }
+    }
+}
+
 fn lift_blocks_from_text_tag(t: El, ptpl: &ParaTemplate, rtpl: &RunTemplate, ctx: &mut NormCtx, cur_inline: &mut Vec<Node>, out: &mut Vec<Node>) {
     ctx.ns.push(&t);
     let shell_cost = el_shell_cost(&t.name, &t.attrs);
@@ -3385,12 +3478,19 @@ fn lift_blocks_from_text_tag(t: El, ptpl: &ParaTemplate, rtpl: &RunTemplate, ctx
     let preserve_space = ctx.ns.preserve_space();
     let para_ns_start = ptpl.ns_depth.saturating_sub(1);
     let run_ns_start = rtpl.ns_depth.saturating_sub(1);
+    let mut pending_text = PendingText::default();
     for item in t.children {
         if ctx.budget.exhausted {
             break;
         }
         match item {
+            Node::Text(s) | Node::CData(s) => pending_text.push(s),
+            Node::Pi { .. } | Node::Comment(_) => {}
             Node::El(mut blk) if is_block_element(&mut ctx.ns, &blk) => {
+                pending_text.flush_into_run(preserve_space, rtpl, &tag, &mut ctx.budget, cur_inline);
+                if ctx.budget.exhausted {
+                    break;
+                }
                 flush_inline_to_blocks(cur_inline, ptpl, ctx, out);
                 if !apply_ns_frames(&mut blk, ctx.ns.frames.get(para_ns_start..).unwrap_or_default(), &mut ctx.budget) {
                     break;
@@ -3400,17 +3500,16 @@ fn lift_blocks_from_text_tag(t: El, ptpl: &ParaTemplate, rtpl: &RunTemplate, ctx
                     out.push(Node::El(blk));
                 }
             }
-            Node::Text(s) | Node::CData(s) => {
-                if !s.is_empty()
-                    && (preserve_space || !is_xml_blank(&s))
-                    && let Some(run_el) = make_text_run(rtpl, &tag, s, &mut ctx.budget)
-                {
-                    cur_inline.push(Node::El(run_el));
+            Node::El(inner) => {
+                pending_text.flush_into_run(preserve_space, rtpl, &tag, &mut ctx.budget, cur_inline);
+                if !ctx.budget.exhausted {
+                    push_nested_inline_node(inner, rtpl, &tag, run_ns_start, ctx, cur_inline, &mut false);
                 }
             }
-            Node::El(inner) => push_nested_inline_node(inner, rtpl, &tag, run_ns_start, ctx, cur_inline, &mut false),
-            Node::Pi { .. } | Node::Comment(_) => {}
         }
+    }
+    if !ctx.budget.exhausted {
+        pending_text.flush_into_run(preserve_space, rtpl, &tag, &mut ctx.budget, cur_inline);
     }
     ctx.ns.pop();
 }
@@ -3497,20 +3596,24 @@ struct InlineFlatten<'a> {
 
 impl InlineFlatten<'_> {
     fn flatten_nodes(&mut self, children: Vec<Node>, emit_text: bool, depth: usize) {
+        let preserve_space = self.ctx.ns.preserve_space();
+        let mut pending_text = PendingText::default();
         for item in children {
             if self.ctx.budget.exhausted {
                 break;
             }
             match item {
-                Node::Text(s) | Node::CData(s) if emit_text => {
-                    if !s.is_empty()
-                        && (self.ctx.ns.preserve_space() || !is_xml_blank(&s))
-                        && let Some(run_el) = make_text_run(self.rtpl, self.tag, s, &mut self.ctx.budget)
-                    {
-                        self.out.push(Node::El(run_el));
+                Node::Text(s) | Node::CData(s) => {
+                    if emit_text {
+                        pending_text.push(s);
                     }
                 }
+                Node::Pi { .. } | Node::Comment(_) => {}
                 Node::El(p) if self.ctx.ns.w_local_el(&p) == Some("p") => {
+                    pending_text.flush_into_run(preserve_space, self.rtpl, self.tag, &mut self.ctx.budget, self.out);
+                    if self.ctx.budget.exhausted {
+                        break;
+                    }
                     if *self.seen_para {
                         let br_name = match self.rtpl.name.split_once(':') {
                             Some((prefix, _)) => format!("{prefix}:br"),
@@ -3533,11 +3636,21 @@ impl InlineFlatten<'_> {
                         && self.ctx.ns.mc_local_el(&ac) == Some("AlternateContent")
                         && classify_mc_alternate_content(&mut self.ctx.ns, &ac, depth) == McBranchKind::Block =>
                 {
-                    self.flatten_mc_block(ac, depth);
+                    pending_text.flush_into_run(preserve_space, self.rtpl, self.tag, &mut self.ctx.budget, self.out);
+                    if !self.ctx.budget.exhausted {
+                        self.flatten_mc_block(ac, depth);
+                    }
                 }
-                Node::El(inner) => push_nested_inline_node(inner, self.rtpl, self.tag, self.scope_ns_start, self.ctx, self.out, self.seen_para),
-                _ => {}
+                Node::El(inner) => {
+                    pending_text.flush_into_run(preserve_space, self.rtpl, self.tag, &mut self.ctx.budget, self.out);
+                    if !self.ctx.budget.exhausted {
+                        push_nested_inline_node(inner, self.rtpl, self.tag, self.scope_ns_start, self.ctx, self.out, self.seen_para);
+                    }
+                }
             }
+        }
+        if !self.ctx.budget.exhausted {
+            pending_text.flush_into_run(preserve_space, self.rtpl, self.tag, &mut self.ctx.budget, self.out);
         }
     }
 
@@ -3571,14 +3684,20 @@ fn flatten_text_children(
 fn flatten_nested_para(p: El, rtpl: &RunTemplate, tag: &TextTag<'_>, scope_ns_start: usize, ctx: &mut NormCtx, out: &mut Vec<Node>) {
     ctx.ns.push(&p);
     let preserve_space = ctx.ns.preserve_space();
+    let mut pending_text = PendingText::default();
     for pc in p.children {
         if ctx.budget.exhausted {
             break;
         }
         match pc {
-            Node::El(c) if ctx.ns.w_local_el(&c) == Some("pPr") => {}
+            Node::Text(s) | Node::CData(s) => pending_text.push(s),
+            Node::Pi { .. } | Node::Comment(_) => {}
+            Node::El(c) if ctx.ns.w_local_el(&c) == Some("pPr") => {
+                pending_text.flush_into_run(preserve_space, rtpl, tag, &mut ctx.budget, out);
+            }
             Node::El(mut c) => {
-                if !apply_ns_frames(&mut c, ctx.ns.frames.get(scope_ns_start..).unwrap_or_default(), &mut ctx.budget) {
+                pending_text.flush_into_run(preserve_space, rtpl, tag, &mut ctx.budget, out);
+                if ctx.budget.exhausted || !apply_ns_frames(&mut c, ctx.ns.frames.get(scope_ns_start..).unwrap_or_default(), &mut ctx.budget) {
                     break;
                 }
                 inherit_run_props(&mut c, rtpl, ctx);
@@ -3586,13 +3705,10 @@ fn flatten_nested_para(p: El, rtpl: &RunTemplate, tag: &TextTag<'_>, scope_ns_st
                     out.push(Node::El(c));
                 }
             }
-            Node::Text(s) | Node::CData(s) if !s.is_empty() && (preserve_space || !is_xml_blank(&s)) => {
-                if let Some(run_el) = make_text_run(rtpl, tag, s, &mut ctx.budget) {
-                    out.push(Node::El(run_el));
-                }
-            }
-            _ => {}
         }
+    }
+    if !ctx.budget.exhausted {
+        pending_text.flush_into_run(preserve_space, rtpl, tag, &mut ctx.budget, out);
     }
     ctx.ns.pop();
 }
@@ -4052,6 +4168,49 @@ mod tests {
 
         let preserved_inline = format!(r#"{DOC_OPEN}<w:p><w:r><w:t xml:space="preserve"> <w:r><w:t>X</w:t></w:r> </w:t></w:r></w:p>{DOC_CLOSE}"#);
         assert_eq!(para_text(&preserved_inline), " X ");
+
+        // Adjacent text and CDATA coalesce before applying the blank-indentation filter:
+        // spaces belonging to a neighboring text fragment survive, while standalone blank CDATA
+        // around nested elements is still discarded.
+        let adjacent_cdata_inline = format!(r#"{DOC_OPEN}<w:p><w:r><w:t>A<![CDATA[ ]]><w:r><w:t>B</w:t></w:r></w:t></w:r></w:p>{DOC_CLOSE}"#);
+        assert_eq!(para_text(&adjacent_cdata_inline), "A B");
+
+        let leading_cdata_inline = format!(r#"{DOC_OPEN}<w:p><w:r><w:t><![CDATA[ ]]>A<w:r><w:t>B</w:t></w:r></w:t></w:r></w:p>{DOC_CLOSE}"#);
+        assert_eq!(para_text(&leading_cdata_inline), " AB");
+
+        let standalone_blank_cdata = format!(r#"{DOC_OPEN}<w:p><w:r><w:t><![CDATA[  ]]><w:r><w:t>B</w:t></w:r></w:t></w:r></w:p>{DOC_CLOSE}"#);
+        assert_eq!(para_text(&standalone_blank_cdata), "B");
+
+        let nested_para_cdata = format!(
+            r#"{DOC_OPEN}<w:p><w:hyperlink><w:r><w:t><w:p>A<![CDATA[ ]]><w:r><w:t>B</w:t></w:r></w:p></w:t></w:r></w:hyperlink></w:p>{DOC_CLOSE}"#
+        );
+        assert_eq!(para_text(&nested_para_cdata), "A B");
+
+        let fallback_cdata = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:x"><w:body><w:p><w:r><w:t><x:box>A<![CDATA[ ]]><w:r><w:t>B</w:t></w:r></x:box></w:t></w:r></w:p>{DOC_CLOSE}"#
+        );
+        assert_eq!(para_text(&fallback_cdata), "A B");
+
+        // Block-lift path also preserves space coalesced from adjacent CDATA before a lifted block.
+        let block_lift_cdata = format!(r#"{DOC_OPEN}<w:p><w:r><w:t>A<![CDATA[ ]]><w:p><w:r><w:t>B</w:t></w:r></w:p></w:t></w:r></w:p>{DOC_CLOSE}"#);
+        let block_out = normalize_xml(block_lift_cdata.as_bytes()).expect("block lift cdata");
+        let block_root = parse_strict_ns(&block_out);
+        let block_paras: Vec<String> = block_root
+            .children
+            .iter()
+            .find_map(|n| match n {
+                Node::El(e) if e.name == "w:body" => Some(e),
+                _ => None,
+            })
+            .expect("w:body")
+            .children
+            .iter()
+            .filter_map(|n| match n {
+                Node::El(e) if e.name == "w:p" => Some(e.deep_text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(block_paras, vec!["A ", "B"]);
     }
 
     #[test]
