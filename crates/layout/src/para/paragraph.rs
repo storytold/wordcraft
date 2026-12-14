@@ -554,7 +554,11 @@ impl<'a> BreakText<'a> {
 }
 
 /// Mark the clusters a line may break after.
-fn mark_break_opportunities(clusters: &mut [Cluster], bt: &BreakText, rp: &ResolvedPara, source: &str, styles: &[StyleRun]) {
+fn mark_break_opportunities(clusters: &mut [Cluster], bt: &BreakText, rp: &ResolvedPara, source: &str, styles: &[StyleRun]) -> Vec<usize> {
+    let mut dictionary = crate::dictionary::breaks(&bt.text);
+    if !dictionary.is_empty() {
+        crate::dictionary::retain_safe(&bt.text, &mut dictionary);
+    }
     // The slashes in a complex-script run (`w:cs`, or `w:rtl`), by their offset in the paragraph:
     // Word breaks around those as around Thai.
     let cs_slashes: std::collections::HashSet<usize> = clusters
@@ -563,11 +567,15 @@ fn mark_break_opportunities(clusters: &mut [Cluster], bt: &BreakText, rp: &Resol
         .map(|c| c.start)
         .collect();
     let cs_slash = |i: usize| !cs_slashes.is_empty() && bt.to_para(i + 1).is_some_and(|end| cs_slashes.contains(&(end - 1)));
-    let opps: std::collections::HashSet<usize> = break_positions(&bt.text, rp, &cs_slash).into_iter().filter_map(|i| bt.to_para(i)).collect();
+    let opps: std::collections::HashSet<usize> =
+        break_positions(&bt.text, rp, &dictionary, &cs_slash).into_iter().filter_map(|i| bt.to_para(i)).collect();
     for c in clusters.iter_mut() {
         c.break_after = opps.contains(&c.end) || matches!(c.kind, ClKind::Object(_) | ClKind::Tab);
     }
     glue_objects(clusters);
+    // The shared API also supplies authored ZWSP opportunities, including in
+    // other scripts. They must not enable the new dictionary-wrap caret policy.
+    dictionary.into_iter().filter(|&i| !bt.text.get(..i).is_some_and(|s| s.ends_with('\u{200b}'))).filter_map(|i| bt.to_para(i)).collect()
 }
 
 /// An inline object that takes room on the line (an inline picture, equation, legacy form check
@@ -778,7 +786,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     let mut skip = sh.left.clone();
     skip.extend(sh.bare.iter().cloned());
     let bt = BreakText::new(&p.text, skip);
-    mark_break_opportunities(&mut sh.b.clusters, &bt, &rp, &p.text, &sh.b.styles);
+    let dictionary_wraps = mark_break_opportunities(&mut sh.b.clusters, &bt, &rp, &p.text, &sh.b.styles);
     let label = list_label(&cx, &mut sh.b, mark_style);
     let joined_cluster_starts = joined_cluster_starts(p, &sh.b.clusters);
     let Shaped {
@@ -811,6 +819,8 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
         height: 0.0,
         text_len: p.text.len(),
         joined_cluster_starts,
+        dictionary_wraps,
+        joined_wrap_starts: crate::dictionary::joined_boundaries(&bt.text).into_iter().filter_map(|i| bt.to_para(i)).collect(),
         has_page_fields,
         notes,
         issues: env.proofing.map(|o| proof_issues(p, &runs, &o, env.typing_word, is_list_item(doc, p))).unwrap_or_default(),
@@ -850,9 +860,13 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
 /// Neither ordinary nor hyphenated wrapping may split a drawing group inside a grapheme.
 fn keep_graphemes_whole(pl: &mut ParaLayout) {
     for c in &mut pl.clusters {
-        c.break_after &= pl.joined_cluster_starts.binary_search(&c.end).is_err();
+        c.break_after &= pl.joined_cluster_starts.binary_search(&c.end).is_err() && pl.joined_wrap_starts.binary_search(&c.end).is_err();
     }
-    pl.hyph_after.retain(|&k| pl.clusters.get(k as usize).is_some_and(|c| pl.joined_cluster_starts.binary_search(&c.end).is_err()));
+    pl.hyph_after.retain(|&k| {
+        pl.clusters
+            .get(k as usize)
+            .is_some_and(|c| pl.joined_cluster_starts.binary_search(&c.end).is_err() && pl.joined_wrap_starts.binary_search(&c.end).is_err())
+    });
     for k in pl.hyph_after.clone() {
         if let Some(c) = pl.clusters.get_mut(k as usize) {
             c.break_after = true;
@@ -939,7 +953,7 @@ fn word_char(c: char) -> bool {
 
 /// The places a line of `text` may break after. `cs_slash(i)`: whether the slash at offset `i` is in
 /// a complex-script run (`w:cs`).
-fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara, cs_slash: &dyn Fn(usize) -> bool) -> Vec<usize> {
+fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara, dictionary: &[usize], cs_slash: &dyn Fn(usize) -> bool) -> Vec<usize> {
     let mut found = Vec::new();
     // Measured in Word for Windows (compatibility modes 14 and 15, Thai in `w:cs` runs): a slash
     // with Thai after it is a place to break after ("planning/" | "แผนการ", "2563/" | "แผนการ",
@@ -1040,6 +1054,11 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara, cs_sla
     found.retain(|&i| !(text.get(..i).is_some_and(|t| t.ends_with('.')) && text.get(i..).is_some_and(|t| t.starts_with('('))));
     // Asian typography: kinsoku and breaking Latin words anywhere.
     crate::kinsoku::apply(text, &mut found, rp.kinsoku, rp.word_wrap);
+    // Khmer class SA needs lexical boundaries, calculated on the visible paragraph as a
+    // whole, independently of style runs. Offsets continue to address the original text:
+    // no ZWSP or other segmentation marker is inserted into the document or shaped glyphs.
+    found.extend_from_slice(dictionary);
+    crate::dictionary::retain_safe(text, &mut found);
     found
 }
 
