@@ -87,6 +87,87 @@ fn opening_a_missing_recent_file_keeps_file_open_with_the_error() {
     h.get_by_label(err.as_str());
 }
 
+/// The dark File menu softens the window's strong accent without losing text contrast.
+#[test]
+fn dark_file_menu_softens_the_accent_and_keeps_its_labels_legible() {
+    use craft::theme::{Contrast, Mode, Rgba, contrast_ratio, text_contrast_min};
+    use egui::{Color32, Shape};
+
+    fn collect<'a>(shape: &'a Shape, out: &mut Vec<&'a Shape>) {
+        match shape {
+            Shape::Vec(children) => children.iter().for_each(|child| collect(child, out)),
+            Shape::PaintChunk(chunk) => chunk.iter().for_each(|child| collect(&child.shape, out)),
+            _ => out.push(shape),
+        }
+    }
+
+    let mut standard = None;
+    for contrast in [Contrast::Standard, Contrast::High] {
+        let mut app = new_app();
+        app.ui.theme = crate::theme::Appearance::Dark;
+        app.run("ui.backstage", json!({"value": true, "page": "home"})).unwrap();
+        // Supply the contrast setting ourselves. The eframe harness would replace it with the app default.
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        let ctx = h.ctx.clone();
+        for _ in 0..4 {
+            craft::ui::shell::embed::before_input(&ctx, |out| {
+                let mut input = h.state_mut().frame_input(out);
+                input.root = input.root.contrast(contrast);
+                input
+            });
+            h.step();
+        }
+        let root = craft::ui::runtime::env::Env::of_root(&ctx);
+        assert_eq!(root.view().mode(), Mode::Dark);
+        if let Some(previous) = standard.replace(root.tokens.clone()) {
+            assert_ne!(previous, root.tokens, "high contrast must change the window theme");
+        }
+        // Info is unselected, so its label sits directly on the menu surface.
+        let info = h.get_by_label("Info").rect();
+        let about = h.get_by_label("About").rect();
+        let mut shapes = Vec::new();
+        for clipped in &h.output().shapes {
+            collect(&clipped.shape, &mut shapes);
+        }
+        let fill = shapes
+            .iter()
+            .rev()
+            .find_map(|s| match s {
+                Shape::Rect(r)
+                    if r.fill.is_opaque()
+                        && r.rect.contains(info.center())
+                        && r.rect.contains(about.center())
+                        && !r.rect.contains(ctx.content_rect().center()) =>
+                {
+                    Some(r.fill)
+                }
+                _ => None,
+            })
+            .expect("painted File menu behind both the page rows and footer");
+        let ink = shapes
+            .iter()
+            .find_map(|s| match s {
+                Shape::Text(t) if t.galley.text() == "Info" && info.contains(s.visual_bounding_rect().center()) => {
+                    let color = t.galley.job.sections.first()?.format.color;
+                    Some(t.override_text_color.unwrap_or(if color == Color32::PLACEHOLDER { t.fallback_color } else { color }))
+                }
+                _ => None,
+            })
+            .expect("painted Info label");
+        let bg = Rgba(fill.to_array());
+        assert_eq!(bg, root.tokens.color.accent.soft, "{contrast:?}: File should use the soft accent");
+        assert_ne!(bg, root.tokens.color.accent.strong, "{contrast:?}: File kept the window accent");
+        let ratio = contrast_ratio(Rgba(ink.to_array()), bg);
+        assert!(ratio >= text_contrast_min(contrast), "{contrast:?}: {ink:?} on {fill:?} has contrast {ratio}");
+    }
+}
+
 #[test]
 fn home_open_error_clears_the_window_move_band() {
     let mut h = file_page(new_app(), "home");
@@ -955,87 +1036,6 @@ fn print_preview_fills_the_page_beside_the_settings() {
     // the side menu's row and the Print heading, and is the tallest of them.
     let column = h.query_all_by_label("Print").map(|node| node.rect()).max_by(|a, b| a.height().total_cmp(&b.height())).expect("the settings column");
     assert!((370.0..=420.0).contains(&column.width()), "the settings column is production's 380 pt: {column:?}");
-}
-
-/// The dark File menu softens the window's strong accent without losing text contrast.
-#[test]
-fn dark_file_menu_softens_the_accent_and_keeps_its_labels_legible() {
-    use craft::theme::{Contrast, Mode, Rgba, contrast_ratio, text_contrast_min};
-    use egui::{Color32, Shape};
-
-    fn collect<'a>(shape: &'a Shape, out: &mut Vec<&'a Shape>) {
-        match shape {
-            Shape::Vec(children) => children.iter().for_each(|child| collect(child, out)),
-            Shape::PaintChunk(chunk) => chunk.iter().for_each(|child| collect(&child.shape, out)),
-            _ => out.push(shape),
-        }
-    }
-
-    let mut standard = None;
-    for contrast in [Contrast::Standard, Contrast::High] {
-        let mut app = new_app();
-        app.ui.theme = crate::theme::Appearance::Dark;
-        app.run("ui.backstage", json!({"value": true, "page": "home"})).unwrap();
-        // Supply the contrast setting ourselves. The eframe harness would replace it with the app default.
-        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
-            |ui, app: &mut WordApp| {
-                app.logic(ui.ctx());
-                app.ui(ui);
-            },
-            app,
-        );
-        let ctx = h.ctx.clone();
-        for _ in 0..4 {
-            craft::ui::shell::embed::before_input(&ctx, |out| {
-                let mut input = h.state_mut().frame_input(out);
-                input.root = input.root.contrast(contrast);
-                input
-            });
-            h.step();
-        }
-        let root = craft::ui::runtime::env::Env::of_root(&ctx);
-        assert_eq!(root.view().mode(), Mode::Dark);
-        if let Some(previous) = standard.replace(root.tokens.clone()) {
-            assert_ne!(previous, root.tokens, "high contrast must change the window theme");
-        }
-        // Info is unselected, so its label sits directly on the menu surface.
-        let info = h.get_by_label("Info").rect();
-        let about = h.get_by_label("About").rect();
-        let mut shapes = Vec::new();
-        for clipped in &h.output().shapes {
-            collect(&clipped.shape, &mut shapes);
-        }
-        let fill = shapes
-            .iter()
-            .rev()
-            .find_map(|s| match s {
-                Shape::Rect(r)
-                    if r.fill.is_opaque()
-                        && r.rect.contains(info.center())
-                        && r.rect.contains(about.center())
-                        && !r.rect.contains(ctx.content_rect().center()) =>
-                {
-                    Some(r.fill)
-                }
-                _ => None,
-            })
-            .expect("painted File menu behind both the page rows and footer");
-        let ink = shapes
-            .iter()
-            .find_map(|s| match s {
-                Shape::Text(t) if t.galley.text() == "Info" && info.contains(s.visual_bounding_rect().center()) => {
-                    let color = t.galley.job.sections.first()?.format.color;
-                    Some(t.override_text_color.unwrap_or(if color == Color32::PLACEHOLDER { t.fallback_color } else { color }))
-                }
-                _ => None,
-            })
-            .expect("painted Info label");
-        let bg = Rgba(fill.to_array());
-        assert_eq!(bg, root.tokens.color.accent.soft, "{contrast:?}: File should use the soft accent");
-        assert_ne!(bg, root.tokens.color.accent.strong, "{contrast:?}: File kept the window accent");
-        let ratio = contrast_ratio(Rgba(ink.to_array()), bg);
-        assert!(ratio >= text_contrast_min(contrast), "{contrast:?}: {ink:?} on {fill:?} has contrast {ratio}");
-    }
 }
 
 /// #6639: when the whole side menu fits, About sits in its footer, below the last page row.
