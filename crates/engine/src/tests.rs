@@ -7810,6 +7810,57 @@ fn copy_and_paste_selected_custom_text_box_duplicates_dimensions_styling_and_tex
     assert!(fill.is_some());
 }
 
+/// A copied and pasted text box keeps its story's font, size and emphasis, its frame (size,
+/// position, wrap) and its stacking (in front of text, with the same `z`), so a box that sits in
+/// front of a shape stays in front of it as a copy (#6660).
+#[test]
+fn copy_paste_text_box_keeps_story_formatting_frame_and_stacking() {
+    let mut s = s();
+    let id = run(&mut s, "insert.textBox", json!({"text": "Styled", "width": 150.0, "height": 60.0}))["story"].as_u64().unwrap() as u32;
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    run(&mut s, "format.font", json!({"name": "TH Sarabun New"}));
+    run(&mut s, "format.size", json!({"size": 18}));
+    run(&mut s, "format.bold", json!({}));
+    run(&mut s, "format.italic", json!({}));
+    run(&mut s, "arrange.bringForward", json!({}));
+    // As read from a file: an explicit position and stacking order above the shape's.
+    let path = wordcraft_doc::Path::top(0);
+    {
+        let para = s.doc.para_mut(StoryRef::Body, &path).unwrap();
+        let f = para.objects[0].float_mut().unwrap();
+        f.x = 40.0;
+        f.y = 25.0;
+        f.z = 9;
+    }
+    let orig = s.doc.para(StoryRef::Body, &path).unwrap().objects[0].frame().unwrap().2.clone();
+    assert_eq!(orig.wrap, wordcraft_doc::para::Wrap::InFrontOfText);
+
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+    run(&mut s, "edit.paste", json!({}));
+
+    let para = s.doc.para(StoryRef::Body, &path).unwrap();
+    assert_eq!(para.objects.len(), 2);
+    let copy = &para.objects[1];
+    let cid = copy.text_box().expect("the copy has a story");
+    assert_ne!(cid, id);
+    assert_eq!(copy.frame().unwrap().2, &orig, "frame position, wrap and stacking are kept");
+    let wordcraft_doc::InlineObject::Shape { w, h, .. } = copy else { panic!("not a shape") };
+    assert_eq!((*w, *h), (150.0, 60.0));
+    let cpath = s.doc.para_paths(StoryRef::Part(cid));
+    let mut runs = 0;
+    for p in &cpath {
+        for (_, c) in s.doc.para(StoryRef::Part(cid), p).unwrap().run_ranges() {
+            runs += 1;
+            assert_eq!(c.font.as_deref(), Some("TH Sarabun New"));
+            assert_eq!(c.size, Some(18.0));
+            assert_eq!((c.bold, c.italic), (Some(true), Some(true)));
+        }
+    }
+    assert!(runs > 0);
+}
+
 /// Cut and Copy with a bare caret beside an object (collapsed selection) change nothing (#5859).
 #[test]
 fn cut_and_copy_with_bare_caret_beside_object_change_nothing() {
