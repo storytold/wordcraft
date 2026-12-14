@@ -93,6 +93,7 @@ pub(super) fn layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 for (label, d) in [
                     ("Horizontal", TextDirection::Horizontal),
                     ("Rotate all text 90°", TextDirection::Down),
+                    ("Vertical, left to right", TextDirection::DownLeftToRight),
                     ("Rotate all text 270°", TextDirection::Up),
                 ] {
                     MenuItem::command(CommandRef::with_params("layout.textDirection", json!({"value": d.ooxml()})))

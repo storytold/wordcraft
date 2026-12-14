@@ -447,7 +447,7 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             set_text_body(s, |b| b.vert = vert)
         })
-        .params(r#"{"dir": "horz|vert|vert270|wordArtVert"}  (horizontal, rotate all text 90°, 270°, stacked; the selected text box or the one the caret is in)"#)
+        .params(r#"{"dir": "horz|vert|mongolianVert|vert270|wordArtVert"}  (horizontal, rotate all text 90°, vertical left to right, 270°, stacked; the selected text box or the one the caret is in)"#)
         .when(has_text_box),
         CommandSpec::new("shape.alignText", "Align Text", "Shape Format › Text", |s, v| {
             let anchor = match p::str(v, "anchor").unwrap_or("t") {

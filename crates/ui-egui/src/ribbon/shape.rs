@@ -175,6 +175,7 @@ fn shape_text_group(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 for (label, vert) in [
                     ("Horizontal", TextVert::Horz),
                     ("Rotate all text 90°", TextVert::Vert),
+                    ("Vertical, left to right", TextVert::VertLeftToRight),
                     ("Rotate all text 270°", TextVert::Vert270),
                     ("Stacked", TextVert::Stacked),
                 ] {

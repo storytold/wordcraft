@@ -483,14 +483,20 @@ fn layout_section(app: &mut WordApp, ui: &mut Ui, layout: &CurrentLayout) {
                 let _ = app.run("shape.alignText", json!({"anchor": anchor}));
             }
 
-            const DIRS: [(wordcraft_doc::props::TextVert, &str, &str); 4] = [
+            const DIRS: [(wordcraft_doc::props::TextVert, &str, &str); 5] = [
                 (wordcraft_doc::props::TextVert::Horz, "Horizontal", "horz"),
                 (wordcraft_doc::props::TextVert::Vert, "Rotate all text 90°", "vert"),
+                (wordcraft_doc::props::TextVert::VertLeftToRight, "Vertical, left to right", "mongolianVert"),
                 (wordcraft_doc::props::TextVert::Vert270, "Rotate all text 270°", "vert270"),
                 (wordcraft_doc::props::TextVert::Stacked, "Stacked", "wordArtVert"),
             ];
-            const DIR_OPTS: [(&str, &str); 4] =
-                [("Horizontal", "horz"), ("Rotate all text 90°", "vert"), ("Rotate all text 270°", "vert270"), ("Stacked", "wordArtVert")];
+            const DIR_OPTS: [(&str, &str); 5] = [
+                ("Horizontal", "horz"),
+                ("Rotate all text 90°", "vert"),
+                ("Vertical, left to right", "mongolianVert"),
+                ("Rotate all text 270°", "vert270"),
+                ("Stacked", "wordArtVert"),
+            ];
             let orig_dir_idx = (!layout.vert_mixed).then(|| DIRS.iter().position(|(d, _, _)| *d == body.vert).unwrap_or(0));
             if let Some(dir) =
                 preset_select(ui, tl!("Text direction"), "format_shape.text_direction", &DIR_OPTS, orig_dir_idx, layout.vert_mixed, None)

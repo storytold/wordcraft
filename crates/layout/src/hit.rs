@@ -767,7 +767,13 @@ impl DocLayout {
             let (asc, desc) = para.caret_metrics(li);
             let base = top + (l.baseline - l.top);
             let ctop = (base - asc).max(top);
-            let r = crate::turn_rect(*turn, *x, *y, Rect::new(cx, ctop, 0.0, (base + desc - ctop).max(4.0)));
+            let h = (base + desc - ctop).max(4.0);
+            let r = if *turn == TextDirection::DownLeftToRight {
+                // Display turns each such line separately (as `Down`, at the line's own right edge).
+                crate::turn_rect(TextDirection::Down, *x + top + l.height, *y, Rect::new(cx, ctop - top, 0.0, h))
+            } else {
+                crate::turn_rect(*turn, *x, *y, Rect::new(cx, ctop, 0.0, h))
+            };
             return Some(Caret { page: pi, x: r.x, top: r.y, height: r.h, width: r.w });
         }
         None

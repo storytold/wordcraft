@@ -444,3 +444,34 @@ fn turned_line_does_not_cross_pages_in_a_header_text_box() {
         assert!(l.turned_line(&at(0, 1), None, false, page).is_none(), "previous from the first column on page {page}");
     }
 }
+
+#[test]
+fn left_to_right_caret_follows_the_displayed_glyph_band_with_loose_line_spacing() {
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    let mut d = vertical_doc(TextDirection::DownLeftToRight);
+    for b in &mut d.body {
+        if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(b) {
+            p.props.line_spacing = Some(LineSpacing::Exactly(96.0));
+        }
+    }
+    let l = lay(&d);
+    let wrap = l.index.get(&(StoryRef::Body, Path::top(0))).map(|v| v[0]).unwrap();
+    let Placed::Lines { para, l0, x, .. } = &l.pages[wrap.0].items[wrap.1] else { panic!() };
+    assert!(para.lines.len() >= 2);
+    let first_top = para.lines[*l0].top;
+    // Display turns each line as `Down` about its own right edge; the baseline lies `baseline - top` left of it.
+    let mut prev: Option<f32> = None;
+    for li in [0, 1] {
+        let line = &para.lines[li];
+        let baseline_x = *x + (line.top - first_top) + line.height - (line.baseline - line.top);
+        let c = l.caret(&Pos::body(0, line.start + 1)).unwrap();
+        assert!(line.height > 90.0);
+        assert!(c.x <= baseline_x + 0.01 && baseline_x <= c.x + c.width + 0.01, "caret {c:?} must straddle baseline x {baseline_x}");
+        assert!(c.x >= *x + (line.top - first_top) - 0.01 && c.x + c.width <= *x + (line.top - first_top) + line.height + 0.01);
+        if let Some(p) = prev {
+            assert!(c.x > p, "later line's caret is right of the earlier: {} vs {p}", c.x);
+        }
+        prev = Some(c.x);
+    }
+}
