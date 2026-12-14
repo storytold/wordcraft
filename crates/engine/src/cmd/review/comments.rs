@@ -107,8 +107,34 @@ pub(super) fn edit_comment(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"id": id}))
 }
 
-/// The innermost comment whose range holds the caret.
+/// Whether a comment has a start marker in any story the reader sees.
+fn has_start_marker(s: &Session, id: u32) -> bool {
+    s.doc.shown_stories().into_iter().any(|story| {
+        s.doc.para_paths(story).iter().any(|path| {
+            s.doc.para(story, path).is_some_and(|p| {
+                p.object_offsets().into_iter().any(|o| matches!(p.object_at(o), Some(InlineObject::CommentStart { id: x }) if *x == id))
+            })
+        })
+    })
+}
+
+/// The comment whose end marker, with no start marker anywhere, sits at the caret: the spot
+/// Next and Previous Comment land on for a comment attached to a single point.
+fn lone_end_at_caret(s: &Session) -> Option<u32> {
+    let f = &s.sel.focus;
+    let p = s.doc.para_at(f)?;
+    p.object_offsets().into_iter().filter(|o| *o == f.off).find_map(|o| match p.object_at(o) {
+        Some(InlineObject::CommentEnd { id }) if s.doc.comments.contains_key(id) && !has_start_marker(s, *id) => Some(*id),
+        _ => None,
+    })
+}
+
+/// The comment the caret is on: the lone reference mark at the caret, else the innermost
+/// comment whose range holds the caret.
 pub fn comment_range_at_caret(s: &Session) -> Option<u32> {
+    if let Some(id) = lone_end_at_caret(s) {
+        return Some(id);
+    }
     let f = &s.sel.focus;
     let p = s.doc.para_at(f)?;
     let mut open: Vec<u32> = Vec::new();

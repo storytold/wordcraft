@@ -109,3 +109,48 @@ fn a_comment_anchored_by_its_reference_mark_alone_keeps_its_reading_order() {
     s.run("review.nextComment", &json!({})).unwrap();
     assert_eq!(s.sel.focus, second, "and the second after it");
 }
+
+/// A ranged comment followed by a lone reference mark in one paragraph.
+fn ranged_then_lone() -> Session {
+    let ranged = format!(r#"<w:commentRangeStart w:id="1"/><w:r><w:t>sentence</w:t></w:r><w:commentRangeEnd w:id="1"/>{}"#, reference(1));
+    let body = format!("{}{}{}{}", run("First "), ranged, run(" and more. "), reference(0));
+    opened(&body, &format!("{}{}", note(0, "Lone note"), note(1, "Ranged note")))
+}
+
+/// After Next Comment lands on a lone reference mark, Delete removes that comment, not another
+/// one in the same paragraph.
+#[test]
+fn delete_after_next_comment_removes_the_lone_comment_it_landed_on() {
+    let mut s = ranged_then_lone();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("review.nextComment", &json!({})).unwrap();
+    s.run("review.nextComment", &json!({})).unwrap();
+    assert_eq!(s.sel.focus, marker(&s, 0, false), "Next Comment reaches the lone mark");
+    let deleted = s.run("review.deleteComment", &json!({})).unwrap();
+    assert_eq!(deleted["deleted"], json!([0]));
+    assert!(s.doc.comments.contains_key(&1) && !s.doc.comments.contains_key(&0));
+}
+
+/// Resolve acts on the same comment as Delete does.
+#[test]
+fn resolve_after_next_comment_resolves_the_lone_comment_it_landed_on() {
+    let mut s = ranged_then_lone();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("review.nextComment", &json!({})).unwrap();
+    s.run("review.nextComment", &json!({})).unwrap();
+    s.run("review.resolveComment", &json!({})).unwrap();
+    assert!(s.doc.comments[&0].resolved && !s.doc.comments[&1].resolved);
+}
+
+/// Two lone references in one paragraph: the caret's own mark wins over the first in the paragraph.
+#[test]
+fn the_lone_mark_at_the_caret_wins_over_an_earlier_one() {
+    let body = format!("{}{}{}{}", run("One "), reference(0), run(" two "), reference(1));
+    let mut s = opened(&body, &format!("{}{}", note(0, "A"), note(1, "B")));
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("review.nextComment", &json!({})).unwrap();
+    s.run("review.nextComment", &json!({})).unwrap();
+    assert_eq!(s.sel.focus, marker(&s, 1, false));
+    let deleted = s.run("review.deleteComment", &json!({})).unwrap();
+    assert_eq!(deleted["deleted"], json!([1]));
+}
