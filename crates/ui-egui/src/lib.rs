@@ -77,6 +77,7 @@ pub mod table_mouse;
 pub mod table_pen;
 pub mod table_resize;
 pub mod theme;
+pub mod touch;
 mod undo_marks;
 pub mod updates_ui;
 pub mod widgets;

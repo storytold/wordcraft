@@ -236,6 +236,7 @@ impl eframe::App for WebShell {
                 }
             });
         }
+        wordcraft_ui_egui::touch::process_raw_input(ctx, raw);
         embed::before_input(ctx, |out| self.app.frame_input(out));
     }
 

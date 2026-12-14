@@ -183,6 +183,7 @@ impl eframe::App for App {
         if !files.is_empty() {
             self.drops.dropped(files);
         }
+        wordcraft_ui_egui::touch::process_raw_input(ctx, raw);
         self.before_input(ctx);
     }
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -275,11 +276,12 @@ impl eframe::ViewportHooks for ChildWindows {
         }
     }
 
-    fn raw_input(&self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input(&self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if raw.viewport_id != egui::ViewportId::ROOT && !raw.dropped_files.is_empty() {
             self.drops.dropped(dropped_files(raw));
             raw.dropped_files.clear();
         }
+        wordcraft_ui_egui::touch::process_raw_input(ctx, raw);
     }
 }
 
