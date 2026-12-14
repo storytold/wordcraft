@@ -1204,8 +1204,9 @@ fn print_has_no_control_outside_the_smallest_window() {
         let rects = shown_rects(&h);
         let (lo, hi) = rects.iter().fold((f32::MAX, f32::MIN), |(lo, hi), (_, r)| (lo.min(r.left()), hi.max(r.right())));
         assert!(lo >= 7.5 && hi <= 752.5, "rtl={rtl}: every control is inside the window: x {lo}..{hi}");
-        let zoom = rects.iter().find(|(name, _)| name.contains(',') || name.ends_with('%'));
-        assert!(zoom.is_some(), "rtl={rtl}: the preview's zoom field is on the page: {rects:?}");
+        // The zoom field by its label: its text carries the machine's decimal mark, so it can't be told by that.
+        let zoom = h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Zoom").rect();
+        assert!(zoom.width() > 0.0 && zoom.left() >= 7.5 && zoom.right() <= 752.5, "rtl={rtl}: the preview's zoom field is on the page: {zoom:?}");
     }
 }
 
