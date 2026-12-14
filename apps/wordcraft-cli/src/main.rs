@@ -221,9 +221,13 @@ fn system_region() -> wordcraft_engine::Region {
 }
 
 /// The body text for `text`: the plain-text export, so list items keep their bullet or number label.
+/// A page or column break prints as a line end, not as the control character a saved file holds.
 fn listed_text(doc: &wordcraft_doc::Document) -> Result<String, String> {
     let bytes = wordcraft_engine::io::save_bytes("out.txt", doc)?;
-    Ok(String::from_utf8_lossy(&bytes).replace("\r\n", "\n"))
+    let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+    // A form feed that starts a line follows a line end already (or starts the text), so it adds none.
+    let text = text.strip_prefix('\u{000C}').unwrap_or(&text).replace("\n\u{000C}", "\n");
+    Ok(text.replace(['\u{000C}', '\u{000E}'], "\n"))
 }
 
 /// `--author NAME`: the author recorded on tracked changes and comments (`file.setAuthor`).

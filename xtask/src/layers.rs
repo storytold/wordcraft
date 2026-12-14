@@ -75,7 +75,7 @@ fn intra_layer_allowed(from: &str, to: &str) -> bool {
 /// those crates also arrive through the `craft` umbrella crate's features ([`CRAFT_UI_FEATURES`]),
 /// so neither the crate names nor those facade features may be depended on below L6.
 pub const UI_CRATES: &[&str] =
-    &["egui", "eframe", "winit", "egui_kittest", "rfd", "bevy*", "craft-ui", "craft-ui-test-kit", "craft-window", "craft-update"];
+    &["egui", "eframe", "winit", "egui_kittest", "rfd", "bevy*", "craft-ui", "craft-ui-test-kit", "craft-window", "craft-update", "craft-dialogs"];
 
 /// Features on the `craft` umbrella crate that pull in `egui` or UI/windowing crates, including
 /// facade aliases that transitively enable one of them (e.g. `ui-app` enables `ui`).
@@ -106,6 +106,7 @@ pub const CRAFT_UI_FEATURES: &[&str] = &[
     "draw",
     "imaging",
     "keymap-egui",
+    "dialogs",
 ];
 
 /// First layer allowed to use UI crates.
@@ -361,9 +362,20 @@ mod tests {
 
     #[test]
     fn ui_crates_below_l6_flagged() {
-        for dep in
-            ["egui", "eframe", "winit", "egui_kittest", "rfd", "bevy_ecs", "bevy", "craft-ui", "craft-ui-test-kit", "craft-window", "craft-update"]
-        {
+        for dep in [
+            "egui",
+            "eframe",
+            "winit",
+            "egui_kittest",
+            "rfd",
+            "bevy_ecs",
+            "bevy",
+            "craft-ui",
+            "craft-ui-test-kit",
+            "craft-window",
+            "craft-update",
+            "craft-dialogs",
+        ] {
             for workspace in [false, true] {
                 let v = check(&[c("wordcraft-engine", &[(dep, Normal, workspace)])]);
                 assert!(matches!(v[..], [Violation::UiBelowL6 { layer: 4, .. }]), "{dep} (workspace={workspace})");

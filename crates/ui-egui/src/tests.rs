@@ -4488,9 +4488,8 @@ fn single_stroke_history_compares_caret_positions_across_a_shared_paragraph() {
     for move_caret in [false, true] {
         let mut a = app();
         a.ui.animations = crate::theme::Animations::Off;
-        a.run("text.insert", json!({"text": "First page"})).unwrap();
-        a.run("layout.break", json!({"kind": "page"})).unwrap();
-        a.run("text.insert", json!({"text": "The same paragraph ends here"})).unwrap();
+        // A page break inside the paragraph, as an opened file can have it; a typed one gets a paragraph of its own (#3403).
+        a.run("text.insert", json!({"text": "First page\u{000C}The same paragraph ends here"})).unwrap();
         assert_eq!(a.session.doc.body.len(), 1);
         let saved = a.session.sel.clone();
         assert_eq!(a.session.layout().caret(&saved.focus).unwrap().page, 1);
