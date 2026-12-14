@@ -5,7 +5,7 @@
 //! Editing pane lives in `restrict_pane`.
 
 use craft::behavior::{ColumnKey, ColumnWidth, SelectionChange, keyed};
-use craft::host::PickRequest;
+use craft::host::{PickId, PickRequest};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
@@ -85,6 +85,15 @@ pub struct CompareForm {
     pub character_level: bool,
     /// Show changes in: `original`, `revised` or `new`.
     pub show_in: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip)]
+    default_file_location: Option<String>,
+    /// The pick Browse filed for the Another file row, until the file service answers.
+    #[serde(skip)]
+    original_ticket: Option<PickId>,
+    /// The pick Browse filed for the Revised document row, until the file service answers.
+    #[serde(skip)]
+    revised_ticket: Option<PickId>,
 }
 
 impl Default for CompareForm {
@@ -99,13 +108,32 @@ impl Default for CompareForm {
             settings: [true; 10],
             character_level: false,
             show_in: "new".into(),
+            #[cfg(not(target_arch = "wasm32"))]
+            default_file_location: None,
+            original_ticket: None,
+            revised_ticket: None,
         }
     }
 }
 
 impl CompareForm {
     pub fn new(app: &WordApp, combine: bool) -> CompareForm {
-        CompareForm { combine, author: app.session.author.clone(), ..CompareForm::default() }
+        CompareForm {
+            combine,
+            author: app.session.author.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            default_file_location: app.session.prefs.default_file_location.clone(),
+            ..CompareForm::default()
+        }
+    }
+
+    /// The pick Browse asks for. The default folder is resolved here, when the user browses, so
+    /// drawing the dialog never touches the filesystem.
+    fn browse_request(&self) -> PickRequest {
+        let request = PickRequest::open("document");
+        #[cfg(not(target_arch = "wasm32"))]
+        let request = crate::file_dialogs::with_default_folder(request, self.default_file_location.as_deref(), false);
+        request
     }
 
     /// The `review.compare` / `review.combine` parameters; `None` until a revised document is
@@ -140,11 +168,18 @@ impl WordForm for CompareForm {
         Label::from(if self.combine { tl!("Combine Documents").to_string() } else { tl!("Compare Documents").to_string() })
     }
 
-    fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
+    fn body(&mut self, ui: &mut Ui, cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
         let can = Env::of(ui).view().host().is_some_and(|h| h.files().can_pick());
+        let answered = |ticket: &mut Option<PickId>, cx: &FormCx<'_, '_>| {
+            let answer = ticket.and_then(|id| cx.take_pick_answer(id))?;
+            *ticket = None;
+            answer.first_path().map(|path| path.to_string_lossy().into_owned())
+        };
+        let original_pick = answered(&mut self.original_ticket, cx);
+        let revised_pick = answered(&mut self.revised_ticket, cx);
+        let (mut browse_original, mut browse_revised) = (false, false);
         let reason = (!can).then(|| Label::from(tl!("Comparing with another file needs the desktop app.").to_string()));
         let another = !self.original_current;
-        let (mut original_pick, mut revised_pick): (Option<String>, Option<String>) = (None, None);
         Stack::new().show(ui, |ui, _| {
             if let Some(reason) = &reason {
                 Notice::new(Tone::Neutral, reason.clone()).layout(NoticeLayout::Inline).show(ui);
@@ -161,20 +196,18 @@ impl WordForm for CompareForm {
                 // The field greys the row while "This document" is chosen.
                 Field::new(Label::from(tl!("Another file").to_string())).enabled(another).show(ui, |ui, _| {
                     let mut row = PathRow::new(Label::from(tl!("Another file").to_string()), Bind::bound(&mut self.original))
-                        .placeholder(Label::from(tl!("Another file").to_string()))
-                        .pick(PickRequest::open("document"));
+                        .placeholder(Label::from(tl!("Another file").to_string()));
                     if let Some(r) = &reason {
                         row = row.browse_reason(r.clone());
                     }
-                    original_pick = row.show(ui).picked;
+                    browse_original = row.show(ui).browse;
                 });
                 Field::new(Label::from(tl!("Revised document").to_string())).show(ui, |ui, _| {
-                    let mut row = PathRow::new(Label::from(tl!("Revised document").to_string()), Bind::bound(&mut self.revised))
-                        .pick(PickRequest::open("document"));
+                    let mut row = PathRow::new(Label::from(tl!("Revised document").to_string()), Bind::bound(&mut self.revised));
                     if let Some(r) = &reason {
                         row = row.browse_reason(r.clone());
                     }
-                    revised_pick = row.show(ui).picked;
+                    browse_revised = row.show(ui).browse;
                 });
             });
             Field::new(Label::from(tl!("Label changes with:").to_string())).show(ui, |ui, _| {
@@ -226,6 +259,16 @@ impl WordForm for CompareForm {
                 });
             }
         });
+        if browse_original || browse_revised {
+            let request = self.browse_request();
+            if let Some(id) = Env::of(ui).view().host().map(|h| h.files().pick(request)) {
+                if browse_original {
+                    self.original_ticket = Some(id);
+                } else {
+                    self.revised_ticket = Some(id);
+                }
+            }
+        }
         // A picked file replaces what the row shows, as a set.
         if let Some(path) = original_pick {
             self.original = path;
@@ -245,10 +288,37 @@ impl WordForm for CompareForm {
     fn applied(&mut self, app: &mut WordApp, filed: Filed, outcome: Result<&[Value], &str>) {
         if matches!(filed, Filed::Ok)
             && let Ok(results) = outcome
-            && let Some(changes) = results.first().and_then(|r| r.get("changes")).and_then(Value::as_u64)
+            && let Some(result) = results.first()
         {
-            app.status(format!("Compared: {changes} changes"));
+            app.status(compare_status_message(result));
         }
+    }
+}
+
+fn compare_status_message(v: &Value) -> String {
+    let n = v.get("changes").and_then(Value::as_u64).unwrap_or(0).to_string();
+    let base = crate::i18n::fmt(tl!("Compared: {changes} changes"), &[("changes", &n)]);
+    let unsupported: Vec<&str> = v
+        .get("notHonoured")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|k| matches!(*k, "tables" | "level"))
+                .map(|k| match k {
+                    "tables" => tl!("Tables"),
+                    "level" => tl!("Character level"),
+                    _ => k,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if unsupported.is_empty() {
+        base
+    } else {
+        let list = unsupported.join(", ");
+        crate::i18n::fmt(tl!("{status} (not compared: {items})"), &[("status", &base), ("items", &list)])
     }
 }
 
@@ -401,7 +471,7 @@ fn list_table(ui: &mut Ui, name: &str, rows: &[(String, String)], second: bool, 
         });
     let mut picked = None;
     for event in out.events {
-        if let CollectionEvent::Selection(SelectionChange::Set(keys)) = event
+        if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
             && let Some(key) = keys.into_iter().last()
         {
             picked = Some(key);
@@ -560,7 +630,7 @@ impl WordForm for AutoCorrectForm {
                 .natural_height(true)
                 .show_items(ui, &source, &mut |key, _| Tab::new(tab_name(*key)));
             for event in strip.response.events {
-                if let CollectionEvent::Selection(SelectionChange::Set(keys)) = event
+                if let CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } = event
                     && let Some(key) = keys.into_iter().last()
                 {
                     self.tab = key.min(2);
@@ -632,7 +702,7 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let mut app = app("");
         app.run("tools.autocorrect", json!({})).unwrap();
-        let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 900.0)).build_ui_state(
+        let mut h = crate::test_harness::builder().allow_missing_glyphs().with_size(vec2(1440.0, 900.0)).build_ui_state(
             |ui, app: &mut WordApp| {
                 let ctx = ui.ctx().clone();
                 app.logic(&ctx);
@@ -664,5 +734,97 @@ mod tests {
             h.step();
         }
         assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Hello. world");
+    }
+
+    /// #3036: the Replace list says so when the filter matches nothing instead of going blank.
+    #[test]
+    fn the_autocorrect_list_says_when_the_filter_matches_nothing() {
+        let mut app = app("");
+        app.session.prefs.autocorrect.entries.push(("brb".to_string(), "be right back".to_string()));
+        app.run("tools.autocorrect", json!({})).unwrap();
+        fn texts(h: &egui_kittest::Harness<'_, WordApp>) -> Vec<String> {
+            fn extract(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| extract(s, out)),
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in &h.output().shapes {
+                extract(&clipped.shape, &mut out);
+            }
+            out
+        }
+        let mut h = crate::test_harness::builder().allow_missing_glyphs().with_size(vec2(1440.0, 900.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        for _ in 0..4 {
+            h.step();
+        }
+        assert!(!texts(&h).iter().any(|t| t.contains("(none)")), "entries show, no hint");
+        if let Some(host) = h.state_mut().dialog_host.get_mut::<FormHost<AutoCorrectForm>>() {
+            host.form_mut().from = "zzz".to_string();
+        } else {
+            panic!("the AutoCorrect form is open");
+        }
+        for _ in 0..2 {
+            h.step();
+        }
+        assert!(texts(&h).iter().any(|t| t.contains("(none)")), "no matches: the hint shows");
+    }
+
+    /// #6046: Compare › More shows "Show changes at:" and its two choices each on one line. The
+    /// column is not the grid's last, so it first gets the grid's minimum cell width; wrapped to
+    /// that, its text broke after every few letters and the column stayed that narrow.
+    #[test]
+    fn compare_more_keeps_the_show_changes_at_column_on_one_line() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = app("Original text.");
+        app.run("review.compare", json!({})).unwrap();
+        let mut h = crate::test_harness::builder().allow_missing_glyphs().with_size(vec2(1440.0, 900.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        h.get_by_label("More >>").click();
+        h.run_steps(4);
+        let one_line = h.get_by_label("New document").rect().height();
+        for label in ["Word level", "Character level"] {
+            let r = h.get_by_label(label).rect();
+            assert!(r.height() <= one_line + 1.0, "{label} wraps: {r:?}, one line is {one_line}");
+        }
+        fn find_galley<'a>(shape: &'a egui::Shape, text: &str) -> Option<&'a std::sync::Arc<egui::Galley>> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(&t.galley),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find_galley(s, text)),
+                _ => None,
+            }
+        }
+        let galley = h.output().shapes.iter().find_map(|s| find_galley(&s.shape, "Show changes at:")).expect("Show changes at: text galley");
+        assert_eq!(galley.rows.len(), 1, "Show changes at: must be on one line, but has {} rows", galley.rows.len());
+        // The next column starts after the widest of them.
+        let (left, right) = (h.get_by_label("Character level").rect(), h.get_by_label("Show changes in:").rect());
+        assert!(right.left() >= left.right(), "the columns overlap: {left:?} {right:?}");
+    }
+
+    #[test]
+    fn compare_status_message_surfaces_not_honoured_limitations() {
+        assert_eq!(compare_status_message(&json!({"changes": 3, "notHonoured": []})), "Compared: 3 changes");
+        assert_eq!(compare_status_message(&json!({"changes": 1, "notHonoured": ["moves", "comments"]})), "Compared: 1 changes");
+        assert_eq!(compare_status_message(&json!({"changes": 0, "notHonoured": ["moves", "tables"]})), "Compared: 0 changes (not compared: Tables)");
+        assert_eq!(
+            compare_status_message(&json!({"changes": 2, "notHonoured": ["tables", "level"]})),
+            "Compared: 2 changes (not compared: Tables, Character level)"
+        );
     }
 }

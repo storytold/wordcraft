@@ -60,8 +60,18 @@ pub(super) fn address_map(headers: &[String]) -> Value {
     })
 }
 
+pub(super) fn field_column(headers: &[String], field: &str) -> Option<usize> {
+    headers.iter().position(|header| header.eq_ignore_ascii_case(field)).or_else(|| {
+        // Word-authored fields can use underscores where the recipient header has spaces.
+        let normalize = |byte: u8| if byte == b' ' { b'_' } else { byte.to_ascii_lowercase() };
+        let mut matches = headers.iter().enumerate().filter(|(_, header)| header.bytes().map(normalize).eq(field.bytes().map(normalize)));
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    })
+}
+
 fn value(s: &Session, row: usize, field: &str) -> String {
-    let Some(i) = s.merge.headers.iter().position(|h| h.eq_ignore_ascii_case(field)) else { return String::new() };
+    let Some(i) = field_column(&s.merge.headers, field) else { return String::new() };
     s.merge.rows.get(row).and_then(|r| r.get(i)).cloned().unwrap_or_default()
 }
 
@@ -105,8 +115,11 @@ fn condition(s: &Session, t: &str, row: usize) -> (bool, Vec<String>) {
     let field = rule_field(t).unwrap_or_default();
     let rest = t.split_once('}').map(|(_, r)| r).unwrap_or("");
     let op: String = rest.trim_start().chars().take_while(|c| matches!(c, '<'..='>')).collect();
-    let mut texts = field_words(rest).into_iter().filter(|(_, q)| *q).map(|(w, _)| w);
-    let cmp = texts.next().unwrap_or_default();
+    // The value can be bare (e.g. >= 18). Consume it before looking for quoted branches.
+    let operands = rest.trim_start().strip_prefix(&op).unwrap_or_default();
+    let mut words = field_words(operands).into_iter();
+    let cmp = words.next().map(|(w, _)| w).unwrap_or_default();
+    let texts = words.filter(|(_, q)| *q).map(|(w, _)| w);
     let tested = t.split_once('{').and_then(|(_, r)| r.split('}').next()).unwrap_or("");
     let v = wordcraft_layout::fields::apply_case_switch(tested, value(s, row, &field));
     // Numbers compare as numbers (Word: "7" = "7.0"), everything else as text.

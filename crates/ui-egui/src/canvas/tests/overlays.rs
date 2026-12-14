@@ -260,6 +260,51 @@ fn table_gridlines_skip_edges_a_border_draws() {
     );
 }
 
+/// #5967: a new table has borders on every edge, so it shows no gridline at all; with its
+/// borders removed every edge shows one.
+#[test]
+fn a_bordered_table_shows_no_gridlines() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
+    assert!(a.session.view.table_gridlines, "View Gridlines is on by default");
+    let segs = |a: &mut WordApp| gridline_segments(&a.session.layout().pages[0], true, None).len();
+    assert_eq!(segs(&mut a), 0);
+    a.run("table.borders", json!({"kind": "none"})).unwrap();
+    assert_eq!(segs(&mut a), 6 * 4, "every edge of the six cells");
+}
+
+/// #5967: the gridlines of a table with very many rows are found in one pass over the rules, not
+/// by re-sorting every rule on a line for each cell edge on it (a long table repainted slowly).
+#[test]
+fn table_gridlines_of_a_many_row_table_are_fast() {
+    const ROWS: usize = 30_000;
+    let line = wordcraft_doc::props::Border::single(0.5);
+    let mut items = Vec::new();
+    for i in 0..ROWS {
+        let y = i as f32 * 10.0;
+        items.push(Placed::Cell {
+            rect: wordcraft_geom::Rect::new(0.0, y, 10.0, 10.0),
+            covered: false,
+            table: Default::default(),
+            row: i,
+            cell: 0,
+            story: StoryRef::Body,
+            clip: false,
+        });
+        // One border piece per row on each side, so both vertical lines carry a rule per row.
+        for x in [0.0, 10.0] {
+            items.push(Placed::Rule { x0: x, y0: y, x1: x, y1: y + 10.0, border: line });
+        }
+    }
+    let page = Page { items, ..Default::default() };
+    let start = std::time::Instant::now();
+    let segs = gridline_segments(&page, true, None);
+    // Both sides are covered; the top and bottom of every cell are not.
+    assert_eq!(segs.len(), 2 * ROWS);
+    assert!(segs.iter().all(|(a, b)| a.y == b.y));
+    assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
+}
+
 /// The drawing grid the page shows starts at the text area's top left, stays inside it, spaces
 /// its lines by the settings the same both ways or differently across and down, and falls back
 /// to the spec's 1/8 inch for a missing spacing.
@@ -544,4 +589,30 @@ fn header_picture_click(footer: bool, x: f32, y: f32, band: Option<(f32, f32)>, 
     assert_eq!(picked(&h), selects.then(|| pos.clone()), "a right-click picks the picture only where a click does ({x}, {y})");
     h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
     h.app_frame();
+}
+
+/// Editing a header draws its boundaries (dropped by the craft port, #7101): on every page that
+/// shows it, the header's at the top of the body above the footer's at its bottom; none in the body.
+#[test]
+fn header_editing_draws_boundaries_on_the_pages_showing_it() {
+    use crate::canvas::hf_boundary::boundaries;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("insert.pageBreak", json!({})).unwrap();
+    let found = |a: &mut WordApp| {
+        let layout = a.session.layout();
+        (boundaries(a, &layout, 0..layout.pages.len()), layout)
+    };
+    assert!(found(&mut a).0.is_empty(), "no boundaries while the body is edited");
+    a.run("insert.editHeader", json!({})).unwrap();
+    let (on_pages, layout) = found(&mut a);
+    assert!(layout.pages.len() > 1);
+    for (page, shown) in layout.pages.iter().enumerate() {
+        let on: Vec<_> = on_pages.iter().filter(|b| b.page == page).collect();
+        let header = on.iter().find(|b| b.header).expect("a header boundary on every page");
+        let footer = on.iter().find(|b| !b.header).expect("a footer boundary on every page");
+        assert!(header.y < footer.y, "the header's boundary is above the footer's on page {page}");
+        assert!(header.y <= shown.body.y + 0.5 && footer.y >= shown.body.bottom() - 0.5, "the boundaries enclose the body on page {page}");
+    }
+    a.run("insert.closeHeader", json!({})).unwrap();
+    assert!(found(&mut a).0.is_empty(), "closing the header takes the boundaries away");
 }

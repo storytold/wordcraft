@@ -2,6 +2,7 @@
 //! unsaved-changes guard and the eframe web runner.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -10,7 +11,7 @@ use craft::host::{Files, Host, Wake};
 use craft::platform::appearance::SystemReader;
 use craft::platform::browser_files::BrowserFiles;
 use craft::platform::clipboard::{Clipboard, ClipboardError, EventClipboard, Flavor, LateOffers, TEXT};
-use craft::platform::open::{DropTarget, DroppedFile, FileIntake, IntakeSender};
+use craft::platform::open::{DroppedFile, FileIntake, IntakeSender};
 use craft::print::spool::Spool;
 use craft::settings::SharedSettings;
 use craft::ui::InstallSpec;
@@ -115,9 +116,11 @@ pub fn start() {
 
                     // In host mode the parent sends the document to edit; no sample meanwhile.
                     let sample = app_bridge.is_none() && query().contains("sample");
-                    let doc = if sample { wordcraft_engine::sample::sample_document() } else { wordcraft_engine::blank_document(&region) };
+                    // A blank document is made below, once the preferences and the Normal template are in.
+                    let doc = if sample { wordcraft_engine::sample::sample_document() } else { wordcraft_engine::doc::Document::new() };
                     let mut session = Session::new(doc);
                     session.system_region = region;
+                    session.normal_store = Some(std::sync::Arc::new(NormalStore));
                     let messages = Rc::new(RefCell::new(Vec::new()));
                     let mut services = services(&host, ctx.clone(), dirty, messages.clone(), intake);
                     if let Some(bridge) = &app_bridge {
@@ -128,10 +131,11 @@ pub fn start() {
                         WordApp::new(session, services).with_host(host).with_settings(settings.clone()).with_control(ControlChannel::new(requests));
                     app.autosave = false;
                     app.tell_about_font_downloads();
-                    // A region chosen in File › Options replaces the browser's for the first blank
-                    // document too (#838).
-                    if !sample && app.session.prefs.region.is_some() {
-                        let doc = app.session.blank_document();
+                    // The first blank document, like every other: the Normal template's formatting
+                    // (#4237), on the paper of the region chosen in File › Options, else the
+                    // browser's (#838).
+                    if !sample {
+                        let doc = app.session.normal_document();
                         app.session.set_document(doc);
                     }
                     // No document to show: start on File › Home, as the desktop app does (#766).
@@ -226,8 +230,8 @@ impl eframe::App for WebShell {
                 let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into());
                 match f.bytes_async().await {
                     Ok(bytes) => {
-                        let file = DroppedFile { path: None, name, bytes: Some(Arc::from(bytes)) };
-                        sender.dropped(vec![file], DropTarget::Elsewhere);
+                        let file = DroppedFile { path: None, name, bytes: Some(Arc::from(bytes)), handle: None };
+                        sender.dropped(vec![file]);
                     }
                     Err(e) => log::error!("couldn't read dropped file {name}: {e}"),
                 }
@@ -300,8 +304,8 @@ fn services(host: &Host, ctx: egui::Context, dirty: Rc<Cell<bool>>, messages: Rc
         on_dirty: Some(Box::new(move |d| dirty.set(d))),
         store_font: Some(Box::new(font_store::store)),
         forget_font: Some(Box::new(font_store::forget)),
-        load_system_fonts: Some(Box::new(move || {
-            load_system_fonts(font_ctx.clone(), font_messages.clone());
+        load_system_fonts: Some(Box::new(move |preferred| {
+            load_system_fonts(font_ctx.clone(), font_messages.clone(), preferred);
         })),
         ..Default::default()
     }
@@ -311,12 +315,10 @@ fn services(host: &Host, ctx: egui::Context, dirty: Rc<Cell<bool>>, messages: Rc
 const MAX_SYSTEM_FONTS: usize = 500;
 /// Most font bytes one Load System Installed Fonts reads into memory (wasm memory is small).
 const MAX_SYSTEM_FONT_BYTES: usize = 256 << 20;
-/// Most local fonts looked at, installed or not (already available, unreadable, too big).
-const MAX_SYSTEM_FONTS_TRIED: u32 = 4000;
 
 /// Query the browser's Local Font Access API (`window.queryLocalFonts()`) and install the faces
 /// into the global font database, up to [`MAX_SYSTEM_FONTS`] faces and [`MAX_SYSTEM_FONT_BYTES`].
-fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>) {
+fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>, preferred: BTreeSet<String>) {
     wasm_bindgen_futures::spawn_local(async move {
         let Some(window) = web_sys::window() else {
             return;
@@ -348,10 +350,13 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>) {
             }
         };
         let font_list = js_sys::Array::from(&fonts_val);
-        let len = font_list.length();
+        let family_property = wasm_bindgen::JsValue::from_str("family");
+        let order = crate::font_order::prioritized_indices(font_list.length(), &preferred, |i| {
+            js_sys::Reflect::get(&font_list.get(i), &family_property).ok().and_then(|family| family.as_string())
+        });
         let mut loaded = 0usize;
         let mut total_bytes = 0usize;
-        for i in 0..len.min(MAX_SYSTEM_FONTS_TRIED) {
+        for i in order {
             if loaded >= MAX_SYSTEM_FONTS || total_bytes >= MAX_SYSTEM_FONT_BYTES {
                 log::warn!("local fonts: stopped after {loaded} fonts ({total_bytes} bytes)");
                 break;
@@ -412,7 +417,7 @@ fn guard_unload(dirty: Rc<Cell<bool>>, files: Arc<BrowserFiles>) -> Result<(), S
     let window = web_sys::window().ok_or("no window")?;
     let on_unload = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::BeforeUnloadEvent)>::new(move |e: web_sys::BeforeUnloadEvent| {
         // A save still in the browser's picker hasn't written anything yet.
-        if dirty.get() || files.pick_pending() {
+        if dirty.get() || files.pending_pick().is_some() {
             e.prevent_default();
             // Older browsers ask only when `returnValue` is set.
             e.set_return_value("unsaved changes");
@@ -422,4 +427,39 @@ fn guard_unload(dirty: Rc<Cell<bool>>, files: Arc<BrowserFiles>) -> Result<(), S
     // The listener lives as long as the page.
     on_unload.forget();
     Ok(())
+}
+
+fn local_storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok()?
+}
+
+/// The `localStorage` key of the Normal template (#4237): the `Normal.dotx` bytes, base64.
+const NORMAL_KEY: &str = "wordcraft.normal";
+
+/// The Normal template in `localStorage` under [`NORMAL_KEY`], apart from the preferences so a
+/// damaged or oversized template never costs them. `localStorage` writes a value whole.
+struct NormalStore;
+
+impl wordcraft_engine::normal_template::NormalStore for NormalStore {
+    fn load(&self) -> Result<Option<Vec<u8>>, String> {
+        let Some(store) = local_storage() else { return Ok(None) };
+        let Some(text) = store.get_item(NORMAL_KEY).map_err(|e| format!("{e:?}"))? else { return Ok(None) };
+        // Base64 is 4 bytes for every 3.
+        if text.len() / 4 * 3 > wordcraft_engine::normal_template::MAX_TEMPLATE_BYTES {
+            return Err("the stored Normal template is too large".into());
+        }
+        // Not base64 is damaged content, not an unreadable store: hand the raw text on so it fails to
+        // parse and Set As Default replaces it (ADR 0002).
+        Ok(Some(wordcraft_engine::cmd::insert::base64_decode(&text).unwrap_or_else(|| text.into_bytes())))
+    }
+
+    fn save(&self, bytes: &[u8]) -> Result<(), String> {
+        let store = local_storage().ok_or("browser storage is unavailable")?;
+        store.set_item(NORMAL_KEY, &wordcraft_engine::cmd::insert::base64_encode(bytes)).map_err(|e| format!("browser storage refused it: {e:?}"))
+    }
+
+    fn reset(&self) -> Result<(), String> {
+        let store = local_storage().ok_or("browser storage is unavailable")?;
+        store.remove_item(NORMAL_KEY).map_err(|e| format!("{e:?}"))
+    }
 }

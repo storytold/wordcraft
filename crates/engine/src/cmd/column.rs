@@ -182,6 +182,9 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         _ if cells && (id.starts_with("table.") || matches!(id, "text.tab" | "text.backTab")) => run(s, v),
         // Copy and Cut of whole cells take a table of them (#1744).
         "edit.copy" | "edit.cut" if cells => run(s, v),
+        // Paste can lay a copied table over the selected cells. Let it inspect the selection
+        // before the ordinary column replacement deletes it.
+        "edit.paste" if cells => run(s, v),
         "edit.copy" => copy(s, &segs),
         "edit.cut" => {
             let r = copy(s, &segs)?;
@@ -196,8 +199,15 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         _ if id.starts_with("format.") || id.starts_with("para.") || id == "select.column" => run(s, v),
         // Pasting formatting (the format painter) leaves the text alone.
         _ if mutates && (id.starts_with("text.") || (id.starts_with("edit.paste") && id != "edit.pasteFormat")) => {
+            // A paste that replaces a block of words keeps what is around them, as it does for
+            // an ordinary selection (#6931): the text is gone once deleted, so decide first.
+            let replaces_word = id.starts_with("edit.paste") && super::paste::block_starts_with_word(s, &segs);
             delete(s, &segs)?;
-            run(s, v)
+            let adjusts = s.prefs.paste_adjusts_spacing;
+            s.prefs.paste_adjusts_spacing = adjusts && !replaces_word;
+            let r = run(s, v);
+            s.prefs.paste_adjusts_spacing = adjusts;
+            r
         }
         _ if mutates => {
             let at = segs.first().map(|(a, _)| s.doc.clamp(a)).unwrap_or_else(|| s.sel.focus.clone());
@@ -209,7 +219,18 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
     }
 }
 
-/// Copy: one paragraph per block row (formatting kept); the plain text joins rows with newlines.
+/// Delete the pieces of a selected cell rectangle for an ordinary Paste replacement.
+pub(super) fn delete_cell_segments(s: &mut Session) -> Result<(), CmdError> {
+    if s.cell_range().is_some()
+        && let Some(segments) = s.column_segments().map(<[(Pos, Pos)]>::to_vec)
+    {
+        delete(s, &segments)?;
+    }
+    Ok(())
+}
+
+/// Copy: one paragraph per block row (formatting kept); the plain text joins the rows' clipboard
+/// text ([`Fragment::clipboard_text`]) with newlines.
 fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
     let mut blocks = Vec::new();
     let mut parts = std::collections::BTreeMap::new();
@@ -217,6 +238,9 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
     for (a, b) in segs {
         let (a, b) = (s.doc.clamp(a), s.doc.clamp(b));
         let frag = if a.path == b.path && a.story == b.story && a != b { s.doc.copy_range(&a, &b) } else { Fragment::default() };
+        // The row's text as the primary selection gets it (symbol fonts as Unicode), so Copy
+        // and the automatic publication offer the same text (#6473).
+        rows.push(frag.clipboard_text());
         // Text boxes in a row keep their stories (keyed by this document's part ids).
         parts.extend(frag.parts);
         let mut para = frag
@@ -228,13 +252,12 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
             })
             .unwrap_or_else(|| Paragraph::with_text("", CharProps::default()));
         para.section = None;
-        rows.push(row_text(s, &a, &b));
         blocks.push(Block::Para(para));
     }
-    s.clipboard_text = rows.join("\n");
+    let text = rows.join("\n");
     let media = s.doc.media_of_blocks(&blocks);
-    s.clipboard = Some(Fragment { blocks, parts, media });
-    Ok(super::edit::copy_result(s))
+    let f = Fragment::new(blocks, parts, media);
+    super::edit::copy_result(s, f, text)
 }
 
 /// Delete each row's piece (bottom up, so earlier positions stay valid) and leave the caret at
