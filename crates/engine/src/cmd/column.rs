@@ -234,6 +234,7 @@ pub(super) fn delete_cell_segments(s: &mut Session) -> Result<(), CmdError> {
 fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
     let mut blocks = Vec::new();
     let mut parts = std::collections::BTreeMap::new();
+    let mut comments = std::collections::BTreeMap::new();
     let mut rows = Vec::new();
     for (a, b) in segs {
         let (a, b) = (s.doc.clamp(a), s.doc.clamp(b));
@@ -243,6 +244,8 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
         rows.push(frag.clipboard_text());
         // Text boxes in a row keep their stories (keyed by this document's part ids).
         parts.extend(frag.parts);
+        // So do the comments anchored in it, for a paste into another document.
+        comments.extend(frag.comments);
         let mut para = frag
             .blocks
             .into_iter()
@@ -256,7 +259,8 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
     }
     let text = rows.join("\n");
     let media = s.doc.media_of_blocks(&blocks);
-    let f = Fragment::new(blocks, parts, media);
+    let mut f = Fragment::new(blocks, parts, media);
+    f.comments = comments;
     super::edit::copy_result(s, f, text)
 }
 
