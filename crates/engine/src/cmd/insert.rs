@@ -14,7 +14,7 @@ mod links;
 mod objects;
 
 pub(crate) use header_footer::saved_copy;
-use header_footer::{create_hf, edit_hf, header_footer, new_empty_headers, remove_first_hf, strip_headers};
+use header_footer::{create_hf, edit_hf, header_footer, new_empty_headers, remove_hf, strip_headers};
 pub use items::{
     DropCapState, default_date_picture, default_time_picture, drop_cap_state, format_date, format_date_at, format_date_at_in, format_date_in,
     format_date_parts, format_date_parts_in,
@@ -103,27 +103,8 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             sel_result(s)
         }),
-        CommandSpec::new("insert.removeHeader", "Remove Header", "Insert › Header & Footer › Header", |s, _| {
-            if remove_first_hf(s, true)? {
-                return sel_result(s);
-            }
-            s.doc.last_section.headers = Default::default();
-            for path in s.doc.para_paths(StoryRef::Body) {
-                if s.doc.para(StoryRef::Body, &path).is_some_and(|p| p.section.is_some())
-                    && let Ok(p) = s.doc.para_mut(StoryRef::Body, &path)
-                    && let Some(sec) = p.section.as_mut()
-                {
-                    sec.headers = Default::default();
-                }
-            }
-            sel_result(s)
-        }),
-        CommandSpec::new("insert.removeFooter", "Remove Footer", "Insert › Header & Footer › Footer", |s, _| {
-            if !remove_first_hf(s, false)? {
-                s.doc.last_section.footers = Default::default();
-            }
-            sel_result(s)
-        }),
+        CommandSpec::new("insert.removeHeader", "Remove Header", "Insert › Header & Footer › Header", |s, _| remove_hf(s, true)),
+        CommandSpec::new("insert.removeFooter", "Remove Footer", "Insert › Header & Footer › Footer", |s, _| remove_hf(s, false)),
         CommandSpec::new("insert.dateTime", "Date & Time", "Insert › Text", date_time).params(r#"{"format"?: "M/d/yyyy", "update"?: bool, "language"?: "en-US|pt-BR"}"#),
         CommandSpec::new("insert.symbol", "Symbol", "Insert › Symbols", symbol).params(r#"{"char": string, "font"?: family (the symbol's own font)}"#),
         CommandSpec::new("insert.field", "Field", "Insert › Text › Quick Parts", field).key("Mod+F9").params(r#"{"instr": string, "result"?: string}"#),
