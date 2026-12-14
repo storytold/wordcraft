@@ -232,6 +232,9 @@ pub struct Probe<'a> {
     alpha: bool,
 }
 
+/// The peak of a picture no budget fits, not even `u64::MAX` (see [`Probe::fits`]).
+const REFUSED_PEAK: u64 = u64::MAX;
+
 /// TIFF compressions decoded within the caller's limits: none, CCITT Group 4, LZW, Deflate (both
 /// codes) and `PackBits`. The `tiff` crate decodes a JPEG strip (7) with a decoder of its own and
 /// default limits, whatever size the TIFF declares, so such a TIFF is not decoded (#3645).
@@ -284,7 +287,7 @@ pub fn probe(bytes: &[u8]) -> Result<Probe<'_>, Refusal> {
         // refuses it before decoding. The probe still succeeds: callers that read only the size
         // (inserting or changing a picture) keep the width and height.
         let cmyk = cmyk_peak_bytes(width, height, held).filter(|&b| b <= crate::MAX_DECODED_BYTES);
-        peak = peak.max(cmyk.unwrap_or(u64::MAX));
+        peak = peak.max(cmyk.unwrap_or(REFUSED_PEAK));
     }
     let alpha = matches!(info.color_type, RasterColorType::GrayAlpha | RasterColorType::Rgba | RasterColorType::CmykAlpha)
         || info.transparent_index.is_some();
@@ -362,7 +365,7 @@ impl Probe<'_> {
 
     /// Whether decoding fits `budget` bytes.
     pub fn fits(&self, budget: u64) -> bool {
-        self.peak <= budget
+        self.peak != REFUSED_PEAK && self.peak <= budget
     }
 
     /// Decode, refused before anything is allocated when the peak would pass `budget` bytes. The
@@ -561,6 +564,7 @@ mod tests {
         assert_eq!((p.width, p.height), (u32::from(w), u32::from(h)));
         assert!(!p.fits(crate::MAX_DECODED_BYTES));
         assert!(!p.fits(u64::MAX - 1));
+        assert!(!p.fits(u64::MAX));
         assert_eq!(p.decode(crate::MAX_DECODED_BYTES).unwrap_err(), refusal);
         assert_eq!(decode_for_drawing(&jpeg, crate::MAX_DECODED_BYTES, u32::from(w)).unwrap_err(), refusal);
     }
