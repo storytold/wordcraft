@@ -61,9 +61,10 @@ fn a_shape_dragged_back_to_the_page_its_paragraph_starts_on_stays_there() {
 fn a_shape_dropped_just_after_a_page_break_in_a_paragraph_stays_there() {
     let mut s = Session::new(wordcraft_doc::Document::new());
     let text = "The quick brown fox jumps over the lazy dog. ";
-    s.run("text.insert", &json!({"text": text.repeat(20)})).unwrap();
-    s.run("insert.pageBreak", &json!({})).unwrap();
-    s.run("text.insert", &json!({"text": text.repeat(40)})).unwrap();
+    // A break inside the paragraph, as files have it (Insert › Page Break puts one in a
+    // paragraph of its own, #3403).
+    let brk = wordcraft_doc::para::PAGE_BREAK;
+    s.run("text.insert", &json!({"text": format!("{}{brk}{}", text.repeat(20), text.repeat(40))})).unwrap();
     assert_eq!(s.doc.body.len(), 1, "one paragraph");
     s.run("caret.docStart", &json!({})).unwrap();
     s.run("insert.shape", &json!({"kind": "rectangle"})).unwrap();
@@ -2888,4 +2889,91 @@ fn an_ungrouped_member_in_a_turned_section_in_read_mode_keeps_its_size() {
     s.view.read_width = 500.0;
     let page_h = s.doc.last_section.page_h;
     ungroups_keeping_widths(&mut s, RelSize { from: SizeFrom::Page, pct: 2_000_000 }, (page_h * 20.0).min(wordcraft_doc::para::MAX_SHARE_LEN));
+}
+
+fn create_link_fixture() -> (Session, u32, u32) {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let source = s
+        .run(
+            "insert.textBox",
+            &json!({"text": "The first box has enough words to continue into the second box. ".repeat(2), "width": 115, "height": 32}),
+        )
+        .unwrap()["story"]
+        .as_u64()
+        .unwrap() as u32;
+    s.run("caret.set", &json!({"pos": Pos::body(0, wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+    let target = s.run("insert.textBox", &json!({"width": 150, "height": 92})).unwrap()["story"].as_u64().unwrap() as u32;
+    (s, source, target)
+}
+
+fn assert_create_link_preserves_occupied_destination(mut s: Session, source: u32, target: u32, visible: impl Fn(&mut Session, StoryRef) -> usize) {
+    let story = StoryRef::Part(target);
+    assert!(s.doc.plain_text(story).trim().is_empty(), "the target contains no plain text");
+    let before = visible(&mut s, story);
+    assert!(before > 0, "the target's content starts visible");
+    let blocks = s.doc.story(story).unwrap().clone();
+    let undo = s.undo_depth();
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    assert_eq!(text_box_target(&s).map(|(_, id)| id), Some(source));
+    let result = s.run("shape.link", &json!({"target": Pos::body(0, wordcraft_doc::para::OBJ.len_utf8())}));
+    let after = visible(&mut s, story);
+    assert_eq!(s.doc.story(story).unwrap(), &blocks, "the same content is stored before and after Create Link");
+    assert_eq!(result, Err(CmdError::Failed("the text box to link to must be empty".into())), "target placements: {before} → {after}");
+    assert_eq!(after, before);
+    assert!(s.doc.text_box_chains().is_empty());
+    assert_eq!(s.undo_depth(), undo);
+}
+
+#[test]
+fn create_link_refuses_a_picture_only_destination() {
+    use wordcraft_layout::display::{Draw, page_display};
+
+    fn pictures(draws: &[Draw]) -> usize {
+        draws
+            .iter()
+            .map(|draw| match draw {
+                Draw::Image { .. } => 1,
+                Draw::Clip { items, .. } | Draw::Rotated { items, .. } | Draw::Turned { items, .. } => pictures(items),
+                Draw::Figure { draws, .. } => pictures(draws),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    let (mut s, source, target) = create_link_fixture();
+    let data = super::super::insert::base64_encode(&png(19, 13));
+    s.run("insert.picture", &json!({"data": data, "width": 38})).unwrap();
+    assert_create_link_preserves_occupied_destination(s, source, target, |s, _| {
+        s.layout().pages.iter().map(|page| pictures(&page_display(&s.doc, page, &Default::default()))).sum()
+    });
+}
+
+#[test]
+fn create_link_refuses_a_table_with_empty_cells() {
+    use wordcraft_layout::Placed;
+
+    let (mut s, source, target) = create_link_fixture();
+    s.run("insert.table", &json!({"rows": 1, "cols": 2})).unwrap();
+    assert_create_link_preserves_occupied_destination(s, source, target, |s, story| {
+        s.layout().pages.iter().flat_map(|page| &page.items).filter(|it| matches!(it, Placed::Cell { story: st, .. } if *st == story)).count()
+    });
+}
+
+#[test]
+fn create_link_allows_empty_or_whitespace_destinations() {
+    for (text, can_link) in [("", true), ("  \u{a0}\t", true), ("Existing destination text", false)] {
+        let (mut s, source, target) = create_link_fixture();
+        if !text.is_empty() {
+            s.run("text.insert", &json!({"text": text})).unwrap();
+        }
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        let result = s.run("shape.link", &json!({"target": 1}));
+        if can_link {
+            assert!(result.is_ok(), "{text:?}: {result:?}");
+            assert_eq!(s.doc.text_box_chains(), vec![vec![source, target]]);
+        } else {
+            assert_eq!(result, Err(CmdError::Failed("the text box to link to must be empty".into())));
+            assert!(s.doc.text_box_chains().is_empty());
+        }
+    }
 }
