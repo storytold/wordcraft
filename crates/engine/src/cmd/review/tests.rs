@@ -2504,3 +2504,111 @@ fn new_comment_keeps_comments_pane_closed_when_balloons_show() {
     inline.run("review.newComment", &json!({})).unwrap();
     assert!(inline.view.comments_pane, "Inline mode opens the Comments pane so the comment has a box");
 }
+
+/// Regression (FredApps 6321205760 / 6322061137): imported `w:trPrChange` row-offset snapshots
+/// survive DOCX serialize -> import -> save/reopen, appear in `review.changes`, and resolve
+/// consistently under navigated Accept/Reject and Accept All/Reject All (verified after another
+/// DOCX save/reopen) across changed offsets, default-to-present additions, and the trailing side.
+#[test]
+fn imported_row_offset_changes_round_trip_through_docx_and_resolve() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::{PropChange, RowProps};
+    use wordcraft_doc::table::{Cell, Row, Table};
+    use wordcraft_doc::{Block, Paragraph, Pos, Revision, RevisionKind, para_block};
+
+    type Offsets = (u32, Option<f32>, u32, Option<f32>);
+
+    let offsets_of = |doc: &Document| -> (Offsets, bool) {
+        let row = &doc.body[0].as_table().expect("table").rows[0];
+        let p = &row.props;
+        ((p.grid_before, p.w_before, p.grid_after, p.w_after), p.fmt_change.is_some())
+    };
+    let round_trip = |doc: &Document| -> Document {
+        let bytes = wordcraft_docx::write(doc).expect("write docx");
+        wordcraft_docx::read(&bytes).expect("read docx")
+    };
+
+    let cases: &[(&str, Offsets, Offsets, &[(&str, serde_json::Value)])] = &[
+        ("leading_width_change_with_grid_before", (1, Some(100.0), 0, None), (1, Some(80.0), 0, None), &[("wBefore", json!(80.0))]),
+        ("leading_width_only_zero_grid", (0, Some(100.0), 0, None), (0, Some(80.0), 0, None), &[("wBefore", json!(80.0))]),
+        ("leading_default_to_present_width_only", (0, None, 0, None), (0, Some(80.0), 0, None), &[("wBefore", json!(80.0))]),
+        (
+            "leading_default_to_present_grid_and_width",
+            (0, None, 0, None),
+            (1, Some(80.0), 0, None),
+            &[("gridBefore", json!(1)), ("wBefore", json!(80.0))],
+        ),
+        ("trailing_width_change_with_grid_after", (0, None, 1, Some(100.0)), (0, None, 1, Some(80.0)), &[("wAfter", json!(80.0))]),
+        ("trailing_default_to_present_width_only", (0, None, 0, None), (0, None, 0, Some(60.0)), &[("wAfter", json!(60.0))]),
+        (
+            "trailing_default_to_present_grid_and_width",
+            (0, None, 0, None),
+            (0, None, 1, Some(60.0)),
+            &[("gridAfter", json!(1)), ("wAfter", json!(60.0))],
+        ),
+    ];
+
+    for &(label, old_off, live_off, expected_props) in cases {
+        let mut src = Document::from_text("x");
+        src.revisions.push(Revision::new(RevisionKind::Format, "Importer", "2026-01-01T00:00:00Z"));
+        let old_props = RowProps { grid_before: old_off.0, w_before: old_off.1, grid_after: old_off.2, w_after: old_off.3, ..Default::default() };
+        let live_props = RowProps {
+            grid_before: live_off.0,
+            w_before: live_off.1,
+            grid_after: live_off.2,
+            w_after: live_off.3,
+            fmt_change: PropChange::boxed(0, old_props),
+            ..Default::default()
+        };
+        let t = Table {
+            grid: vec![100.0, 100.0],
+            rows: vec![Row { props: live_props, cells: vec![Cell::with_text("Cell")], ..Default::default() }],
+            ..Default::default()
+        };
+        src.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+
+        // Serialize -> import -> save/reopen again to prove full DOCX round-trip preservation.
+        let imported = round_trip(&src);
+        let reopened = round_trip(&imported);
+        assert_eq!(offsets_of(&reopened), (live_off, true), "{label}: imported offsets and record survive save/reopen");
+
+        let mut review_session = Session::new(reopened.clone());
+        let listed = review_session.run("review.changes", &json!({})).unwrap();
+        let arr = listed.as_array().expect("changes array");
+        assert_eq!(arr.len(), 1, "{label}: one row format change listed: {listed}");
+        assert_eq!(arr[0]["kind"], "format", "{label}");
+        assert_ne!(arr[0]["description"], "Formatted", "{label}: description must not be empty: {listed}");
+        let props = arr[0]["props"].as_array().expect("props array");
+        for (prop, val) in expected_props {
+            assert!(props.iter().any(|p| p["prop"] == *prop && p["value"] == *val), "{label}: review.changes must report {prop}={val}: {props:?}");
+        }
+
+        // Navigated Accept, navigated Reject, Accept All, Reject All — each verified after another
+        // DOCX save/reopen.
+        for (mode, navigated, accept, want) in [
+            ("nav_accept", true, true, live_off),
+            ("nav_reject", true, false, old_off),
+            ("accept_all", false, true, live_off),
+            ("reject_all", false, false, old_off),
+        ] {
+            let mut s = Session::new(reopened.clone());
+            s.sel = crate::Selection::caret(Pos::body(1, 0));
+            if navigated {
+                s.run("review.nextChange", &json!({})).unwrap();
+                assert_eq!(
+                    s.review_target.as_ref().and_then(|t| t.scope),
+                    Some(super::changes::Scope::Row),
+                    "{label}/{mode}: navigated to row change"
+                );
+                s.run(if accept { "review.accept" } else { "review.reject" }, &json!({})).unwrap();
+            } else {
+                s.run(if accept { "review.acceptAll" } else { "review.rejectAll" }, &json!({})).unwrap();
+            }
+            let after_save = round_trip(&s.doc);
+            assert_eq!(offsets_of(&after_save), (want, false), "{label}/{mode}: offsets and cleared record after save/reopen");
+            let mut check = Session::new(after_save);
+            let remaining = check.run("review.changes", &json!({})).unwrap();
+            assert_eq!(remaining.as_array().unwrap().len(), 0, "{label}/{mode}: no remaining changes after save/reopen: {remaining}");
+        }
+    }
+}
