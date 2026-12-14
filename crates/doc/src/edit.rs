@@ -2125,34 +2125,45 @@ impl Document {
 }
 
 /// Stacks the floating objects `from..to` of `p`, just pasted into it, above everything else in
-/// the paragraph, in their own order, as Word puts a pasted object on top. Layout stacks floating
-/// objects by [`crate::para::Float::z`] within a paragraph, and one without an order takes that of
-/// the objects before it, so the others get theirs first (what layout would give them) and the
-/// pasted ones the next orders up: a copy pasted before an object stays in front of it.
+/// the paragraph, in the order they had, as Word puts a pasted object on top.
+///
+/// Layout stacks the visible floating objects of a paragraph by [`crate::para::Float::z`], one
+/// without an order taking that of the objects before it, and ties keep paragraph order. So the
+/// existing ones first get the order layout gives them (never 0), and the pasted ones the orders
+/// above, each distinct. Hidden drawings are not laid out: they neither count nor change.
 fn raise_pasted_floats(p: &mut Paragraph, from: usize, to: usize) {
-    let floating = |o: &InlineObject| o.frame().is_some_and(|(_, _, f)| f.wrap != crate::para::Wrap::Inline);
-    let mut pasted: Vec<usize> = (from..to.min(p.objects.len())).filter(|&i| p.objects.get(i).is_some_and(floating)).collect();
+    let visible = |o: &InlineObject| o.frame().is_some_and(|(_, _, f)| f.wrap != crate::para::Wrap::Inline && !f.hidden);
+    let (mut pasted, existing): (Vec<usize>, Vec<usize>) =
+        (0..p.objects.len()).filter(|&i| p.objects.get(i).is_some_and(visible)).partition(|i| (from..to).contains(i));
     if pasted.is_empty() {
         return;
     }
-    let mut top = 0u32;
-    for (i, o) in p.objects.iter_mut().enumerate() {
-        if (from..to).contains(&i) || !floating(o) {
-            continue;
-        }
-        if let Some(f) = o.float_mut() {
-            if f.z == 0 {
-                f.z = top.max(1);
-            }
-            top = top.max(f.z);
-        }
+    // What layout uses: its own order, or that of the objects before it, in paragraph order.
+    let order = |p: &Paragraph, idx: &[usize]| -> Vec<(u32, usize)> {
+        let mut top = 0u32;
+        idx.iter()
+            .map(|&i| {
+                let z = p.objects.get(i).and_then(|o| o.frame()).map_or(0, |(_, _, f)| f.z);
+                top = top.max(z);
+                (if z > 0 { z } else { top }, i)
+            })
+            .collect()
+    };
+    let mut have: Vec<(u32, usize)> = order(p, &existing).into_iter().map(|(z, i)| (z.max(1), i)).collect();
+    let mut stacked = order(p, &pasted);
+    stacked.sort();
+    pasted = stacked.into_iter().map(|(_, i)| i).collect();
+    let mut top = have.iter().map(|&(z, _)| z).max().unwrap_or(0);
+    if u64::from(top) + pasted.len() as u64 > u64::from(u32::MAX) {
+        // No room above: renumber the existing ones 1.. in their stacking order.
+        have.sort();
+        have = have.iter().zip(1u32..).map(|(&(_, i), z)| (z, i)).collect();
+        top = have.len().try_into().unwrap_or(u32::MAX);
     }
-    let z_of = |p: &Paragraph, i: usize| p.objects.get(i).and_then(|o| o.frame()).map_or(0, |(_, _, f)| f.z);
-    pasted.sort_by_key(|&i| (z_of(p, i), i));
-    for i in pasted {
-        top = top.saturating_add(1);
+    let new: Vec<(u32, usize)> = have.into_iter().chain(pasted.into_iter().zip(top.saturating_add(1)..).map(|(i, z)| (z, i))).collect();
+    for (z, i) in new {
         if let Some(f) = p.objects.get_mut(i).and_then(InlineObject::float_mut) {
-            f.z = top;
+            f.z = z;
         }
     }
     p.touch();

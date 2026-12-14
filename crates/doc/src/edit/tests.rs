@@ -1829,3 +1829,69 @@ fn copy_range_from_cell_into_para_after_table() {
         .collect();
     assert_eq!(texts, vec!["orld", "Foo", "Bar", "Trail"]);
 }
+
+/// A floating shape in front of text with stacking order `z` (0 = none), hidden or not.
+fn floating(z: u32, hidden: bool) -> InlineObject {
+    let mut o = box_shape(None);
+    if let Some(f) = o.float_mut() {
+        f.wrap = crate::para::Wrap::InFrontOfText;
+        f.z = z;
+        f.hidden = hidden;
+    }
+    o
+}
+
+/// A document of one paragraph holding these objects in order.
+fn doc_with(objects: Vec<InlineObject>) -> Document {
+    let mut d = Document::new();
+    for o in objects {
+        let at = d.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+        d.insert_object(&Pos::body(0, at), o, &CharProps::default()).unwrap();
+    }
+    d
+}
+
+/// The stacking orders of the objects of the first paragraph.
+fn zs(d: &Document) -> Vec<u32> {
+    d.para(StoryRef::Body, &Path::top(0)).unwrap().objects.iter().map(|o| o.frame().unwrap().2.z).collect()
+}
+
+/// Pastes `src`'s paragraph at the start of `dst`'s first paragraph; returns the pasted orders
+/// and the others (in the paragraph's order).
+fn paste_floats(dst: Vec<InlineObject>, src: Vec<InlineObject>) -> (Vec<u32>, Vec<u32>) {
+    let mut d = doc_with(dst);
+    let n = src.len();
+    d.insert_fragment(&Pos::body(0, 0), &doc_with(src).body_fragment()).unwrap();
+    let all = zs(&d);
+    (all[..n].to_vec(), all[n..].to_vec())
+}
+
+#[test]
+fn pasted_floats_go_above_existing_ones_not_hidden_and_keep_their_order() {
+    // A hidden object with a high order is not laid out: it neither raises the others nor changes.
+    let (pasted, rest) = paste_floats(vec![floating(500, true), floating(0, false)], vec![floating(0, false)]);
+    assert_eq!(rest[0], 500, "the hidden one is left as it was");
+    assert!(pasted[0] > rest[1] && rest[1] > 0, "the copy is above the visible one, which has an order now");
+    assert!(pasted[0] < 500, "the hidden one's order doesn't count");
+    // A hidden pasted one is left alone too.
+    let (pasted, _) = paste_floats(vec![floating(3, false)], vec![floating(7, true), floating(2, false)]);
+    assert_eq!(pasted[0], 7);
+    assert!(pasted[1] > 3);
+}
+
+#[test]
+fn pasted_floats_without_an_order_stack_above_those_before_them() {
+    // In the source the second one (no order) is drawn above the first (9).
+    let (pasted, rest) = paste_floats(vec![floating(4, false)], vec![floating(9, false), floating(0, false)]);
+    assert!(pasted[1] > pasted[0], "{pasted:?}");
+    assert!(pasted[0] > rest[0]);
+}
+
+#[test]
+fn pasted_floats_stay_distinct_and_on_top_near_the_largest_order() {
+    let (pasted, rest) = paste_floats(vec![floating(u32::MAX - 1, false), floating(3, false)], vec![floating(8, false), floating(5, false)]);
+    // Pasted: the first has the higher order (8), so it ends up above the second.
+    assert!(pasted[0] > pasted[1]);
+    assert!(rest.iter().all(|r| pasted.iter().all(|p| p > r)), "{pasted:?} above {rest:?}");
+    assert!(rest[0] > rest[1], "the existing ones keep their order: {rest:?}");
+}
