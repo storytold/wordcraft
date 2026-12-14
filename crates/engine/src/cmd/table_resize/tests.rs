@@ -249,6 +249,70 @@ fn a_floating_right_to_left_table_moved_to_the_next_page_keeps_its_right_edge() 
     assert!(last1.x < l0 - 30.0 && (first1.right() - r0).abs() < 1.0, "{l0} → {}, {r0} → {}", last1.x, first1.right());
 }
 
+/// A left-to-right table floating at an offset keeps that offset when a drag makes it too tall
+/// for its page and it moves to the next one, where mirrored margins put the same offset at
+/// another x: its offset places its start edge, so there's nothing to put back.
+#[test]
+fn a_floating_left_to_right_table_moved_to_the_next_page_keeps_its_offset() {
+    let mut d = Document::from_text("Text");
+    d.settings.mirror_margins = true;
+    let mut t = Table::new(2, 3, 300.0);
+    t.props.float = Some(wordcraft_doc::props::TableFloat {
+        h_rel: wordcraft_doc::para::Anchor::Margin,
+        v_rel: wordcraft_doc::para::Anchor::Paragraph,
+        x: 20.0,
+        ..Default::default()
+    });
+    d.insert_block(StoryRef::Body, &Path(vec![1]), wordcraft_doc::Block::Table(t)).unwrap();
+    let mut s = Session::new(d);
+    let cell = |s: &mut Session, row: usize, cell: usize| {
+        let l = s.layout();
+        l.pages
+            .iter()
+            .enumerate()
+            .find_map(|(p, pg)| {
+                pg.items.iter().find_map(|it| match it {
+                    Placed::Cell { rect, row: r, cell: c, .. } if *r == row && *c == cell => Some((p, *rect)),
+                    _ => None,
+                })
+            })
+            .unwrap()
+    };
+    let gap = s.layout().pages[0].body.bottom() - 20.0 - cell(&mut s, 1, 0).1.bottom();
+    s.doc.table_mut(StoryRef::Body, &Path(vec![1])).unwrap().props.float.as_mut().unwrap().y += gap;
+    s.touch();
+    let (p0, last) = cell(&mut s, 1, 2);
+    assert_eq!(p0, 0);
+    let (hx, hy) = (last.right() + 1.0 + HANDLE / 2.0, last.bottom() + 1.0 + HANDLE / 2.0);
+    s.run("table.resizeDrag", &json!({"page": 0, "x": hx, "y": hy, "toX": hx, "toY": hy + 60.0})).unwrap();
+    assert!(cell(&mut s, 1, 0).0 > 0, "it moves to the next page");
+    let offset = s.doc.table(StoryRef::Body, &Path(vec![1])).unwrap().props.float.as_ref().unwrap().x;
+    assert!((offset - 20.0).abs() < 0.01, "the offset is still its own: {offset}");
+}
+
+/// Dragging a selected cell's border moves it in the selected row only, though another row
+/// skips the first grid column: that row's cells keep their widths.
+#[test]
+fn a_selected_cells_border_leaves_a_row_that_skips_grid_columns_alone() {
+    let mut s = table_session(2, 3);
+    let i = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap();
+    let wordcraft_doc::Block::Table(t) = std::sync::Arc::make_mut(&mut s.doc.body[i]) else { panic!("no table") };
+    t.grid = vec![100.0; 3];
+    t.rows[1].props.grid_before = 1;
+    t.rows[1].cells.pop();
+    crate::cmd::table::sync_cell_widths(t);
+    s.touch();
+    let (b, r1a, r1b) = (cell_rect(&mut s, 0, 1), cell_rect(&mut s, 1, 0), cell_rect(&mut s, 1, 1));
+    select_one_cell(&mut s, "cell", 0, 1);
+    let y = b.y + b.h / 2.0;
+    s.run("table.resizeDrag", &json!({"page": 0, "x": b.right(), "y": y, "toX": b.right() + 15.0, "toY": y})).unwrap();
+    let (b1, a1, c1) = (cell_rect(&mut s, 0, 1), cell_rect(&mut s, 1, 0), cell_rect(&mut s, 1, 1));
+    assert!((b1.w - (b.w + 15.0)).abs() < 1.0, "the selected row's border moves: {b1:?}");
+    assert!((a1.x - r1a.x).abs() < 0.5 && (a1.w - r1a.w).abs() < 0.5, "{r1a:?} → {a1:?}");
+    assert!((c1.x - r1b.x).abs() < 0.5 && (c1.w - r1b.w).abs() < 0.5, "{r1b:?} → {c1:?}");
+    assert_eq!(first_table(&s).rows[1].first_grid(), 1, "it still skips a column");
+}
+
 /// A merged cell hides the border it covers: no column border to grab in its middle.
 #[test]
 fn merged_cells_have_no_border_inside() {
