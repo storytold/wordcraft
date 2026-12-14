@@ -262,7 +262,7 @@ pub fn process_raw_input(ctx: &Context, raw: &mut RawInput) {
                                 if pos.distance(*start_pos) > TOUCH_SLOP {
                                     let delta = pos - *start_pos;
                                     let step = pos - *last_pos;
-                                    let dt = (now - *last_time).max(1e-4) as f32;
+                                    let dt = if now > *last_time { (now - *last_time) as f32 } else { raw.predicted_dt.max(1.0 / 120.0) };
                                     let velocity = clamp_speed(step / dt, MAX_INERTIA_SPEED);
                                     if delta != Vec2::ZERO {
                                         out_events.push(wheel_event(delta, target.point_factor, MouseWheelSource::Trackpad));
@@ -307,7 +307,7 @@ pub fn process_raw_input(ctx: &Context, raw: &mut RawInput) {
                             }
                             TouchMode::Scrolling { id: sid, last_pos, last_time, velocity } if *sid == id => {
                                 let delta = pos - *last_pos;
-                                let dt = (now - *last_time).max(1e-4) as f32;
+                                let dt = if now > *last_time { (now - *last_time) as f32 } else { raw.predicted_dt.max(1.0 / 120.0) };
                                 if delta != Vec2::ZERO {
                                     out_events.push(wheel_event(delta, target.point_factor, MouseWheelSource::Trackpad));
                                     let inst = clamp_speed(delta / dt, MAX_INERTIA_SPEED);
@@ -418,8 +418,11 @@ pub fn process_raw_input(ctx: &Context, raw: &mut RawInput) {
         if dt > 0.0 {
             let delta = inertia.velocity * dt;
             if delta != Vec2::ZERO {
-                // Keep a routing position on momentum frames after PointerGone cleared latest_pos.
-                out_events.push(Event::PointerMoved(inertia.pos));
+                // Keep a routing position on momentum frames after PointerGone cleared latest_pos,
+                // without overriding a real mouse move in the same frame.
+                if !out_events.iter().any(|e| matches!(e, Event::PointerMoved(_))) {
+                    out_events.push(Event::PointerMoved(inertia.pos));
+                }
                 out_events.push(wheel_event(delta, target.point_factor, MouseWheelSource::Momentum));
             }
             inertia.velocity *= (-INERTIA_DECAY_RATE * dt).exp();
