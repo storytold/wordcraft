@@ -309,7 +309,9 @@ pub fn east_asian_substitute_face(doc: &Document, font_ea: &str, font: &str) -> 
     if font_ea.trim().is_empty() || !wordcraft_fonts::word::resolve(font_ea, false, false).substituted {
         return None;
     }
-    if let Some(stand_in) = wordcraft_fonts::word::east_asian_stand_in(font_ea, false, false) {
+    // Not where the font table's alternate for it is installed: layout draws that one.
+    let alternate_installed = !wordcraft_fonts::word::resolve(lookup_script_family(doc, font_ea), false, false).substituted;
+    if !alternate_installed && let Some(stand_in) = wordcraft_fonts::word::east_asian_stand_in(font_ea, false, false) {
         return Some(stand_in.face);
     }
     // 日: one ideograph stands for the text, which isn't known yet.

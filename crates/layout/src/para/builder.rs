@@ -475,7 +475,7 @@ impl<'a> Builder<'a> {
         // a run whose own font is a missing East Asian one and that names no other (a Japanese
         // document's ＭＳ 明朝 throughout).
         let stand_in = |f: &str| wordcraft_fonts::word::east_asian_stand_in(f, rc.bold, rc.italic).map(|s| s.face);
-        let own_ea = (wanted_ea.is_none() && requested_missing && text.chars().any(east_asian)).then(|| stand_in(&rc.font)).flatten();
+        let own_ea = (wanted_ea.is_none() && resolved.substituted && text.chars().any(east_asian)).then(|| stand_in(&rc.font)).flatten();
         let primary_ea = wanted_ea.and_then(|(f, r, _, _)| if r.substituted { stand_in(f) } else { Some(r.face) }).or(own_ea);
         // The levels by byte of `text`, from `lbase` on.
         let (levels, lbase): (&[u8], usize) = match dir {

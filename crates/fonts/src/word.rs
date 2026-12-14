@@ -641,7 +641,9 @@ fn east_asian_kind(f: &str) -> Option<(&'static str, bool)> {
         Some(("zh-Hant", false))
     } else if any(&["宋体", "仿宋", "楷体", "simsun", "fangsong", "kaiti", "stsong", "songti"]) || ends(&["serif sc", "serif cjk sc"]) {
         Some(("zh-Hans", true))
-    } else if any(&["黑体", "雅黑", "等线", "simhei", "yahei", "dengxian", "pingfang", "heiti"]) || ends(&["sans sc", "sans cjk sc"]) {
+    } else if any(&["黑体", "雅黑", "等线", "simhei", "yahei", "dengxian", "pingfang", "heiti", "hiragino sans gb"])
+        || ends(&["sans sc", "sans cjk sc"])
+    {
         Some(("zh-Hans", false))
     } else if any(&["明朝", "mincho"]) || ends(&["serif jp", "serif cjk jp"]) {
         Some(("ja", true))
@@ -663,10 +665,10 @@ fn east_asian_kind(f: &str) -> Option<(&'static str, bool)> {
     ]) || ends(&["sans jp", "sans cjk jp"])
     {
         Some(("ja", false))
-    } else if any(&["바탕", "명조", "궁서", "batang", "myeongjo", "myungjo", "gungsuh"]) || ends(&["serif kr", "serif cjk kr"]) {
+    } else if any(&["바탕", "명조", "궁서", "batang", "myeongjo", "myungjo", "gungsuh"]) || ends(&["serif kr", "serif cjk kr", "han serif k"]) {
         Some(("ko", true))
     } else if any(&["고딕", "굴림", "돋움", "gulim", "dotum", "malgun", "nanum gothic", "nanumgothic", "apple sd gothic"])
-        || ends(&["sans kr", "sans cjk kr"])
+        || ends(&["sans kr", "sans cjk kr", "han sans k"])
     {
         Some(("ko", false))
     } else {
@@ -723,8 +725,11 @@ fn east_asian_substitutes((language, serif): (&str, bool)) -> &'static [&'static
 pub fn east_asian_stand_in(family: &str, bold: bool, italic: bool) -> Option<Resolved> {
     let db = FontDb::global();
     let kind = family.split(';').find_map(|f| east_asian_kind(&charset_base_family(f.trim()).to_lowercase()))?;
-    let name = east_asian_substitutes(kind).iter().copied().find(|s| db.has_family(s))?;
-    let face = db.face(name, style_name(bold, italic));
+    // A cataloged face that doesn't load comes back as the generic fallback: try the next one.
+    let face = east_asian_substitutes(kind).iter().copied().filter(|s| db.has_family(s)).find_map(|s| {
+        let face = db.face(s, style_name(bold, italic));
+        face.named(s).then_some(face)
+    })?;
     Some(Resolved {
         synth_bold: bold && face.weight < 600.0,
         synth_italic: italic && !face.italic,
@@ -1064,6 +1069,10 @@ mod tests {
             ("맑은 고딕", ("ko", false)),
             ("Malgun Gothic", ("ko", false)),
             ("굴림", ("ko", false)),
+            ("Source Han Serif K", ("ko", true)),
+            ("Source Han Sans K", ("ko", false)),
+            ("Hiragino Sans GB", ("zh-Hans", false)),
+            ("Hiragino Sans", ("ja", false)),
         ] {
             assert_eq!(east_asian_kind(&font.to_lowercase()), Some(kind), "{font}");
         }
