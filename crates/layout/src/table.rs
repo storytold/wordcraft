@@ -875,13 +875,13 @@ impl TableLayout {
                 if delta.abs() <= 0.0 {
                     continue;
                 }
-                if let Some(slice) = items.get_mut(al.content.clone()) {
+                if let Some(slice) = items.get_mut(part.content.clone()) {
                     for it in slice {
                         it.translate(0.0, delta);
                     }
                 }
                 part.end = part.end.map(|e| e + delta);
-                part.align = (new_dy > 0.0).then_some(CellAlign { content: al.content.clone(), valign: al.valign, dy: new_dy, height: al.height });
+                part.align = (new_dy > 0.0).then_some(CellAlign { valign: al.valign, dy: new_dy, height: al.height });
             }
             return Some(RowLayout { height: row.height, items, bottom: row.bottom, edge: row.edge, cells, merge: row.merge.clone() });
         }
@@ -928,8 +928,8 @@ impl TableLayout {
             let content = (first + part.content.start.saturating_sub(part.items.start))..(first + part.content.end.saturating_sub(part.items.start));
             let mut end = part.end;
             let align = part.align.as_ref().and_then(|al| {
-                let rel_start = al.content.start.saturating_sub(part.items.start);
-                let rel_end = al.content.end.saturating_sub(part.items.start);
+                let rel_start = part.content.start.saturating_sub(part.items.start);
+                let rel_end = part.content.end.saturating_sub(part.items.start);
                 let content = (first + rel_start)..(first + rel_end);
                 if restart.is_some_and(|m| m.turned.is_none()) {
                     let new_dy = valign_offset(al.valign, room, al.height);
@@ -942,9 +942,9 @@ impl TableLayout {
                         }
                         end = end.map(|e| e + delta);
                     }
-                    (new_dy > 0.0).then_some(CellAlign { content, valign: al.valign, dy: new_dy, height: al.height })
+                    (new_dy > 0.0).then_some(CellAlign { valign: al.valign, dy: new_dy, height: al.height })
                 } else {
-                    Some(CellAlign { content, valign: al.valign, dy: al.dy, height: al.height })
+                    Some(CellAlign { valign: al.valign, dy: al.dy, height: al.height })
                 }
             });
             cells.push(CellPart { top: part.top, items: first..items.len(), content, end, align });
@@ -1374,7 +1374,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     row_merges.push(MergeRestart { ci, span_h, turned: None });
                 }
             }
-            let align = (dy > 0.0).then_some(CellAlign { content: content_range, valign: c.valign, dy, height: align_h });
+            let align = (dy > 0.0).then_some(CellAlign { valign: c.valign, dy, height: align_h });
             let content = content_range.clone();
             let b = c.borders;
             let (x0, x1, y0, y1) = (c.x, c.x + c.w, 0.0, rh);
