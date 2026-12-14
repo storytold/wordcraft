@@ -35,9 +35,9 @@ wordcraft-pdf = { path = "crates/pdf" }
 # `wordcraft-proof` name here so `wordcraft_proof::` paths are unchanged.
 # Khmer support is storytold/craft-libs#551, synchronized with current main.
 # Companion pin remains pending its merge; see docs/khmer-integration.md.
-wordcraft-proof = { package = "craft-proof", git = "https://github.com/storytold/craft-libs", rev = "5c47d460923dbc8683eb7a82a1f81416a2dc416d", version = "=0.1.0" }
+wordcraft-proof = { package = "craft-proof", git = "https://github.com/storytold/craft-libs", rev = "9fa35362dc514773a30253a52a88d5b88c1e3c1a", version = "=0.1.0" }
 # Document word counts share the boundary model without proofing packs.
-craft-khmer = { git = "https://github.com/storytold/craft-libs", rev = "5c47d460923dbc8683eb7a82a1f81416a2dc416d", version = "=0.1.0" }
+craft-khmer = { git = "https://github.com/storytold/craft-libs", rev = "9fa35362dc514773a30253a52a88d5b88c1e3c1a", version = "=0.1.0" }
 craft-font-store = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
 craft-font-catalog = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
 craft-ssip = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }

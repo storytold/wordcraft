@@ -1709,7 +1709,7 @@ dependencies = [
 [[package]]
 name = "craft-khmer"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=5c47d460923dbc8683eb7a82a1f81416a2dc416d#5c47d460923dbc8683eb7a82a1f81416a2dc416d"
+source = "git+https://github.com/storytold/craft-libs?rev=9fa35362dc514773a30253a52a88d5b88c1e3c1a#9fa35362dc514773a30253a52a88d5b88c1e3c1a"
 dependencies = [
  "brotli 8.0.4",
  "brotli-decompressor 5.0.3",
@@ -2029,7 +2029,7 @@ dependencies = [
 [[package]]
 name = "craft-proof"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=5c47d460923dbc8683eb7a82a1f81416a2dc416d#5c47d460923dbc8683eb7a82a1f81416a2dc416d"
+source = "git+https://github.com/storytold/craft-libs?rev=9fa35362dc514773a30253a52a88d5b88c1e3c1a#9fa35362dc514773a30253a52a88d5b88c1e3c1a"
 dependencies = [
  "craft-khmer",
  "log",
