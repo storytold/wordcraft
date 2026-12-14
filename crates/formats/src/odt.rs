@@ -80,7 +80,7 @@ pub fn import_flat_on(bytes: &[u8], page: &SectionProps) -> Result<Document, Str
 /// means UTC), so a tracked change is dated by its UTC time where it is known: its `date` is the
 /// local wall-clock time Word writes in `w:date` (#6851).
 fn odf_model(doc: &Document) -> Result<craft_wordmodel::Document, String> {
-    let mut shared = wordcraft_docx::to_shared_model(doc).map_err(|e| e.to_string())?;
+    let mut shared = crate::to_shared(doc)?;
     for r in &mut shared.revisions {
         if let Some(utc) = &r.date_utc {
             r.date = utc.clone();
