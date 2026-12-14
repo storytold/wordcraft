@@ -906,8 +906,7 @@ mod tests {
         let mut p = Paragraph::with_text("AC", CharProps::default());
         p.insert_object(1, field("one"), &CharProps::default()).unwrap();
         p.insert_object(1 + OBJ.len_utf8(), field("two"), &CharProps::default()).unwrap();
-        let mut deleted = CharProps::default();
-        deleted.del = Some(1);
+        let deleted = CharProps { del: Some(1), ..CharProps::default() };
         p.runs = vec![
             Run { len: 1, props: CharProps::default() },
             Run { len: OBJ.len_utf8(), props: deleted },

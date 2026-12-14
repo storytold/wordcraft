@@ -1061,8 +1061,7 @@ mod tests {
         let id = s.run("insert.pageNumber", &json!({"format": "plain"})).unwrap()["story"].as_u64().unwrap();
         let key = u32::try_from(id).unwrap();
         let c = CharProps::default();
-        let mut deleted = CharProps::default();
-        deleted.del = Some(1);
+        let deleted = CharProps { del: Some(1), ..CharProps::default() };
         let mut field = Paragraph::new();
         field
             .insert_object(
