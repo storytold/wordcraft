@@ -366,6 +366,177 @@ pub fn pair_events(events: &[ControlEvent]) -> (Vec<(usize, usize, usize)>, Vec<
     (pairs, orphans)
 }
 
+/// The controls of a run of rows (or of a row's cells), as the events of a block list: item `j`'s
+/// wrap opens its controls before it and closes `close` after it.
+fn wrap_events<'a>(wraps: impl Iterator<Item = &'a ControlWrap>) -> Vec<ControlEvent<'a>> {
+    let mut out = Vec::new();
+    for (j, w) in wraps.enumerate() {
+        out.extend(w.open.iter().map(|control| ControlEvent::Open { block: j, off: None, control }));
+        out.extend((0..w.close.min(10_000)).map(|_| ControlEvent::Close { block: j, off: None }));
+    }
+    out
+}
+
+/// The whole controls of one block list (or of a table's rows, or a row's cells), paired once so
+/// that the controls holding any item are a binary search and a walk up the nesting away, not a
+/// pass over the list.
+#[derive(Default)]
+struct ListControls<'a> {
+    /// Where each paired event is, in order: `(item, 0, 0)` for a control opening before a table
+    /// (row, cell), `(item, 1, off)` for a marker at byte `off` of a paragraph, `(item, 2, 0)` for
+    /// a control closing after a table. Events come in this order, so the keys are sorted.
+    keys: Vec<(usize, u8, usize)>,
+    /// For each of those events: the pair it opens or closes, and whether it opens it.
+    events: Vec<(usize, bool)>,
+    /// Each pair: its control, whether it is kept on a table, row or cell rather than having both
+    /// ends as paragraph markers, and the pair around it.
+    pairs: Vec<(&'a ContentControl, bool, Option<usize>)>,
+}
+
+impl<'a> ListControls<'a> {
+    fn new(events: &[ControlEvent<'a>]) -> Self {
+        let key = |e: &ControlEvent| match (e, e.off()) {
+            (_, Some(off)) => (e.block(), 1, off),
+            (ControlEvent::Open { .. }, None) => (e.block(), 0, 0),
+            (ControlEvent::Close { .. }, None) => (e.block(), 2, 0),
+        };
+        let mut out = ListControls::default();
+        let (pairs, _) = pair_events(events);
+        let mut pair_of = vec![None; events.len()];
+        for (o, c, _) in &pairs {
+            let (Some(open @ ControlEvent::Open { control, .. }), Some(close)) = (events.get(*o), events.get(*c)) else { continue };
+            let n = out.pairs.len();
+            if let Some(slot) = pair_of.get_mut(*o) {
+                *slot = Some(n);
+            }
+            if let Some(slot) = pair_of.get_mut(*c) {
+                *slot = Some(n);
+            }
+            out.pairs.push((*control, open.off().is_none() || close.off().is_none(), None));
+        }
+        // Paired events nest like brackets (an unpaired open between a pair's ends would have
+        // taken its close), so a stack of the pairs open so far finds each one's parent.
+        let mut open: Vec<usize> = Vec::new();
+        for (e, n) in events.iter().zip(pair_of) {
+            let Some(n) = n else { continue };
+            let opens = matches!(e, ControlEvent::Open { .. });
+            if opens {
+                if let Some(p) = out.pairs.get_mut(n) {
+                    p.2 = open.last().copied();
+                }
+                open.push(n);
+            } else {
+                open.pop();
+            }
+            out.keys.push(key(e));
+            out.events.push((n, opens));
+        }
+        out
+    }
+
+    /// Adds the controls holding item `at` (at byte `off` of it, when it is a paragraph, else
+    /// inside it) to `out`, outermost first: those whose open is before that place and whose
+    /// close is at or after it.
+    fn around(&self, at: usize, off: usize, out: &mut Vec<(&'a ContentControl, bool)>) {
+        let before = self.keys.partition_point(|k| *k < (at, 1, off));
+        let Some(&(n, opens)) = before.checked_sub(1).and_then(|i| self.events.get(i)) else { return };
+        // The last event before the place: an open is still open there; a close leaves its parent.
+        let mut cur = if opens { Some(n) } else { self.pairs.get(n).and_then(|p| p.2) };
+        let from = out.len();
+        while let Some(&(control, kept, parent)) = cur.and_then(|i| self.pairs.get(i)) {
+            out.push((control, kept));
+            cur = parent;
+        }
+        if let Some(added) = out.get_mut(from..) {
+            added.reverse();
+        }
+    }
+}
+
+/// The content controls around the positions of one story, found once for the whole story
+/// ([`Document::controls_index`]) so a walk over it asks in logarithmic time, or for one position
+/// ([`Document::controls_around`]). Built from the same events and pairing either way.
+#[derive(Default)]
+pub struct ControlsIndex<'a> {
+    /// The controls of each block list, keyed by its path: empty for the story's own, else the
+    /// table, row and cell steps of the cell holding it.
+    lists: HashMap<Vec<u32>, ListControls<'a>>,
+    /// The controls kept on a table's rows, keyed by the table's path.
+    rows: HashMap<Vec<u32>, ListControls<'a>>,
+    /// The controls kept on a row's cells, keyed by the row's path.
+    cells: HashMap<Vec<u32>, ListControls<'a>>,
+}
+
+impl<'a> ControlsIndex<'a> {
+    /// The controls of `bl` (at `prefix`) and of every table, row and cell inside it, or only those
+    /// on the way to `only`.
+    fn add(&mut self, bl: &'a Blocks, prefix: &mut Vec<u32>, only: Option<&[u32]>) {
+        self.lists.insert(prefix.clone(), ListControls::new(&control_events(bl)));
+        // `Document::para_paths` stops at the same depth.
+        if prefix.len() / 3 >= MAX_DEPTH {
+            return;
+        }
+        let on_way = |depth: usize, i: usize| only.is_none_or(|o| o.get(depth).is_some_and(|&x| usize::try_from(x).ok() == Some(i)));
+        for (b, block) in bl.iter().enumerate() {
+            let (Block::Table(t), Ok(b32)) = (&**block, u32::try_from(b)) else { continue };
+            if !on_way(prefix.len(), b) || only.is_some_and(|o| o.len() == prefix.len() + 1) {
+                continue;
+            }
+            prefix.push(b32);
+            self.rows.insert(prefix.clone(), ListControls::new(&wrap_events(t.rows.iter().map(|row| &row.controls))));
+            for (r, row) in t.rows.iter().enumerate() {
+                let Ok(r32) = u32::try_from(r) else { break };
+                if !on_way(prefix.len(), r) {
+                    continue;
+                }
+                prefix.push(r32);
+                self.cells.insert(prefix.clone(), ListControls::new(&wrap_events(row.cells.iter().map(|cell| &cell.controls))));
+                for (c, cell) in row.cells.iter().enumerate() {
+                    let Ok(c32) = u32::try_from(c) else { break };
+                    if on_way(prefix.len(), c) {
+                        prefix.push(c32);
+                        self.add(&cell.blocks, prefix, only);
+                        prefix.pop();
+                    }
+                }
+                prefix.pop();
+            }
+            prefix.pop();
+        }
+    }
+
+    /// Every content control around byte `off` of the paragraph at `path`, outermost first, each
+    /// with whether it is kept on a table, row or cell ([`ControlWrap`]) rather than having both
+    /// ends as markers in paragraph text. Unpaired markers and wraps enclose nothing.
+    pub fn around(&self, path: &Path, off: usize) -> Vec<(&'a ContentControl, bool)> {
+        let mut out = Vec::new();
+        let steps = &path.0;
+        let mut i = 0;
+        while let Some(&b) = steps.get(i) {
+            let b = usize::try_from(b).unwrap_or(usize::MAX);
+            let last = i + 1 == steps.len();
+            let Some(list) = steps.get(..i).and_then(|k| self.lists.get(k)) else { break };
+            list.around(b, if last { off } else { 0 }, &mut out);
+            if last {
+                break;
+            }
+            let (Some(&r), Some(&c)) = (steps.get(i + 1), steps.get(i + 2)) else { break };
+            let rows = steps.get(..=i).and_then(|k| self.rows.get(k));
+            let Some((rows, cells)) = rows.zip(steps.get(..i + 2).and_then(|k| self.cells.get(k))) else { break };
+            rows.around(usize::try_from(r).unwrap_or(usize::MAX), 0, &mut out);
+            cells.around(usize::try_from(c).unwrap_or(usize::MAX), 0, &mut out);
+            i += 3;
+        }
+        out
+    }
+
+    /// The innermost content control around byte `off` of the paragraph at `path`, with whether it
+    /// is kept on a table, row or cell.
+    pub fn innermost(&self, path: &Path, off: usize) -> Option<(&'a ContentControl, bool)> {
+        self.around(path, off).pop()
+    }
+}
+
 /// A whole content control around paragraph content.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ControlRange {
@@ -508,7 +679,8 @@ fn balance_list(bl: &mut Blocks) -> usize {
 }
 
 impl Document {
-    fn control_stories(&self) -> Vec<StoryRef> {
+    /// The stories that can hold content controls and form fields: the body and every part.
+    pub fn control_stories(&self) -> Vec<StoryRef> {
         std::iter::once(StoryRef::Body).chain(self.parts.keys().map(|k| StoryRef::Part(*k))).collect()
     }
 
@@ -540,6 +712,44 @@ impl Document {
             .into_iter()
             .filter(|r| r.contains(p))
             .max_by(|a, b| (&a.start.path, a.start.off).cmp(&(&b.start.path, b.start.off)))
+    }
+
+    /// Every content control around `p`, outermost first, each with whether it is kept on a
+    /// table, row or cell ([`ControlWrap`]) rather than having both ends as markers in paragraph
+    /// text. [`Document::control_at`] sees only the latter. Unpaired markers and wraps enclose
+    /// nothing. For many positions in one story, use [`Document::controls_index`].
+    pub fn controls_around(&self, p: &Pos) -> Vec<(&ContentControl, bool)> {
+        let mut index = ControlsIndex::default();
+        if let Some(bl) = self.story(p.story) {
+            index.add(bl, &mut Vec::new(), Some(&p.path.0));
+        }
+        index.around(&p.path, p.off)
+    }
+
+    /// The content controls around every position of story `s`, found in one pass over it.
+    pub fn controls_index(&self, s: StoryRef) -> ControlsIndex<'_> {
+        let mut index = ControlsIndex::default();
+        if let Some(bl) = self.story(s) {
+            index.add(bl, &mut Vec::new(), None);
+        }
+        index
+    }
+
+    /// Whether any table, row or cell of a story keeps a content control ([`ControlWrap`]).
+    pub fn story_has_wraps(&self, s: StoryRef) -> bool {
+        fn any(bl: &Blocks, depth: usize) -> bool {
+            depth <= MAX_DEPTH
+                && bl.iter().any(|b| match &**b {
+                    Block::Table(t) => {
+                        !t.controls.is_empty()
+                            || t.rows
+                                .iter()
+                                .any(|r| !r.controls.is_empty() || r.cells.iter().any(|c| !c.controls.is_empty() || any(&c.blocks, depth + 1)))
+                    }
+                    Block::Para(_) => false,
+                })
+        }
+        self.story(s).is_some_and(|bl| any(bl, 0))
     }
 
     fn story_has_controls(&self, s: StoryRef) -> bool {
