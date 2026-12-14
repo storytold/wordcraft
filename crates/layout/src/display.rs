@@ -153,7 +153,7 @@ impl Draw {
     pub fn turn_matrix(turn: TextDirection, x: f32, y: f32) -> [f32; 6] {
         match turn {
             TextDirection::Horizontal => [1.0, 0.0, 0.0, 1.0, x, y],
-            TextDirection::Down => [0.0, 1.0, -1.0, 0.0, x, y],
+            TextDirection::Down | TextDirection::DownLeftToRight => [0.0, 1.0, -1.0, 0.0, x, y],
             TextDirection::Up => [0.0, -1.0, 1.0, 0.0, x, y],
         }
     }

@@ -272,6 +272,7 @@ pub(crate) fn text_direction(s: &mut Session, v: &Value) -> CmdResult {
     let dir = match p::str(v, "value") {
         Some("horizontal" | "lrTb") => TextDirection::Horizontal,
         Some("down" | "tbRl") => TextDirection::Down,
+        Some("downLeftToRight" | "tbLrV") => TextDirection::DownLeftToRight,
         Some("up" | "btLr") => TextDirection::Up,
         Some(x) => return Err(CmdError::Params(format!("unknown text direction `{x}`"))),
         None => {

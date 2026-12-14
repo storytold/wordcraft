@@ -366,6 +366,7 @@ fn text_direction(s: &mut Session, v: &Value) -> CmdResult {
     let dir = match p::str(v, "value") {
         Some("horizontal" | "lrTb" | "horz") => Some(TextDirection::Horizontal),
         Some("down" | "tbRl" | "vert" | "rotate90") => Some(TextDirection::Down),
+        Some("downLeftToRight" | "tbLrV" | "mongolianVert" | "vertLeftToRight") => Some(TextDirection::DownLeftToRight),
         Some("up" | "btLr" | "vert270" | "rotate270") => Some(TextDirection::Up),
         Some(x) => return Err(CmdError::Params(format!("unknown text direction `{x}`"))),
         None => None,
@@ -378,6 +379,7 @@ fn text_direction(s: &mut Session, v: &Value) -> CmdResult {
         let vert = match dir {
             TextDirection::Horizontal => TextVert::Horz,
             TextDirection::Down => TextVert::Vert,
+            TextDirection::DownLeftToRight => TextVert::VertLeftToRight,
             TextDirection::Up => TextVert::Vert270,
         };
         return super::objects::set_text_body(s, |b| b.vert = vert);

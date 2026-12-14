@@ -423,7 +423,7 @@ fn para_down(s: &mut Session, p: &Pos) -> Pos {
 fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
     if let Some(t) = turn(s) {
         // Vertical text (#8986): Up/Down step along the line (top-to-bottom text runs down).
-        return lr_along(s, v, (dir < 0) == (t == TextDirection::Down));
+        return lr_along(s, v, (dir < 0) == t.is_down());
     }
     let ext = extend(v);
     let l = s.layout();

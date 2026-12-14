@@ -367,8 +367,8 @@ impl<'a, 'o> Walk<'a, 'o> {
 fn run_direction(turn: TextDirection, rtl: bool) -> RunDirection {
     match (turn, rtl) {
         (TextDirection::Horizontal, rtl) => RunDirection::horizontal(rtl),
-        (TextDirection::Down, false) | (TextDirection::Up, true) => RunDirection::TopToBottom,
-        (TextDirection::Down, true) | (TextDirection::Up, false) => RunDirection::BottomToTop,
+        (TextDirection::Down | TextDirection::DownLeftToRight, false) | (TextDirection::Up, true) => RunDirection::TopToBottom,
+        (TextDirection::Down | TextDirection::DownLeftToRight, true) | (TextDirection::Up, false) => RunDirection::BottomToTop,
     }
 }
 
@@ -626,6 +626,8 @@ mod tests {
         assert_eq!(run_direction(TextDirection::Horizontal, true), RunDirection::RightToLeft);
         assert_eq!(run_direction(TextDirection::Down, false), RunDirection::TopToBottom);
         assert_eq!(run_direction(TextDirection::Down, true), RunDirection::BottomToTop);
+        assert_eq!(run_direction(TextDirection::DownLeftToRight, false), RunDirection::TopToBottom);
+        assert_eq!(run_direction(TextDirection::DownLeftToRight, true), RunDirection::BottomToTop);
         assert_eq!(run_direction(TextDirection::Up, false), RunDirection::BottomToTop);
         assert_eq!(run_direction(TextDirection::Up, true), RunDirection::TopToBottom);
     }

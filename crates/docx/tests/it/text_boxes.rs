@@ -286,8 +286,7 @@ fn text_box_in_a_linked_nested_group_survives_pruning() {
     assert!(xml.contains("Inside"), "{xml}");
 }
 
-/// #9942: the shared model reads `mongolianVert` as its own left-to-right vertical layout. Until
-/// WordCraft lays that out, a file with one still opens and the box stays vertical.
+/// #9942: `mongolianVert` preserves its left-to-right vertical layout on text boxes.
 #[test]
 fn a_mongolian_vertical_text_box_still_opens() {
     let body = wsp(r#"<wps:txbx><w:txbxContent><w:p><w:r><w:t>Text</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr vert="mongolianVert"/>"#);
@@ -300,5 +299,6 @@ fn a_mongolian_vertical_text_box_still_opens() {
     let got = boxes(&r);
     assert_eq!(got.len(), 1, "the box is read");
     let vert = r.parts.get(&got[0]).unwrap().body.vert;
-    assert!(vert.turn().is_turned(), "the box stays vertical: {vert:?}");
+    assert_eq!(vert, wordcraft_doc::props::TextVert::VertLeftToRight);
+    assert_eq!(vert.turn(), wordcraft_doc::props::TextDirection::DownLeftToRight);
 }

@@ -30,6 +30,10 @@ pub(crate) fn unturned_sect(s: &SectionProps, body_top: f32) -> SectionProps {
             (v.margin_top, v.margin_left, v.margin_bottom, v.margin_right) = (right, top, left, bottom);
             v.page_borders = s.page_borders.as_ref().map(|b| Borders { top: b.right, left: b.top, bottom: b.left, right: b.bottom, ..*b });
         }
+        TextDirection::DownLeftToRight => {
+            (v.margin_top, v.margin_left, v.margin_bottom, v.margin_right) = (left, top, right, bottom);
+            v.page_borders = s.page_borders.as_ref().map(|b| Borders { top: b.left, left: b.top, bottom: b.right, right: b.bottom, ..*b });
+        }
         TextDirection::Up => {
             (v.margin_top, v.margin_left, v.margin_bottom, v.margin_right) = (left, bottom, right, top);
             v.page_borders = s.page_borders.as_ref().map(|b| Borders { top: b.left, left: b.bottom, bottom: b.right, right: b.top, ..*b });
@@ -41,7 +45,7 @@ pub(crate) fn unturned_sect(s: &SectionProps, body_top: f32) -> SectionProps {
 /// Where the unturned frame's origin lands on the real `w` × `h` page.
 fn origin(turn: TextDirection, w: f32, h: f32) -> (f32, f32) {
     match turn {
-        TextDirection::Horizontal => (0.0, 0.0),
+        TextDirection::Horizontal | TextDirection::DownLeftToRight => (0.0, 0.0),
         TextDirection::Down => (w, 0.0),
         TextDirection::Up => (0.0, h),
     }

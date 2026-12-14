@@ -135,6 +135,7 @@ fn place_turned(items: &mut [Placed], frame: TurnedFrame, len: f32, across: f32)
     let off = valign_offset(frame.valign, frame.cw, across);
     let (ox, oy) = match frame.turn {
         TextDirection::Up => (frame.x + frame.left_margin + off, frame.top + len),
+        TextDirection::DownLeftToRight => (frame.x + frame.left_margin + off, frame.top),
         _ => (frame.x + frame.left_margin + frame.cw - off, frame.top),
     };
     for it in items {

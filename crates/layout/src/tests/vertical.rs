@@ -70,6 +70,49 @@ fn top_to_bottom_section_stacks_lines_from_the_right() {
 }
 
 #[test]
+fn top_to_bottom_left_to_right_section_stacks_lines_from_the_left() {
+    crate::test_fonts();
+    let d = vertical_doc(TextDirection::DownLeftToRight);
+    let l = lay(&d);
+    let page = &l.pages[0];
+    assert_eq!((page.w, page.h), (d.last_section.page_w, d.last_section.page_h));
+    assert!(page.body.x >= d.last_section.margin_left - 0.5 && page.body.right() <= page.w - d.last_section.margin_right + 0.5);
+    assert!(body_lines(&l).iter().all(|(.., t)| *t == TextDirection::DownLeftToRight));
+    // The first paragraph's first line is the leftmost, the next paragraph right of it.
+    let c0 = l.caret(&Pos::body(0, 0)).unwrap();
+    let c1 = l.caret(&Pos::body(1, 0)).unwrap();
+    let c5 = l.caret(&Pos::body(0, 2)).unwrap();
+    assert!(c1.x > c0.x, "second paragraph right of the first: {c1:?} vs {c0:?}");
+    assert!(c5.top > c0.top && (c5.x - c0.x).abs() < 0.5, "characters progress downward: {c5:?} vs {c0:?}");
+    // Line two of the first paragraph is right of line one.
+    let p = d.para(StoryRef::Body, &Path::top(0)).unwrap();
+    let wrap = l.index.get(&(StoryRef::Body, Path::top(0))).map(|v| v[0]).unwrap();
+    let Placed::Lines { para, .. } = &l.pages[wrap.0].items[wrap.1] else { panic!() };
+    assert!(para.lines.len() >= 2 && para.lines[1].start < p.len());
+    let c_next = l.caret(&Pos::body(0, para.lines[1].start + 1)).unwrap();
+    assert!(c_next.x > c0.x + 1.0, "line two right of line one: {c_next:?} vs {c0:?}");
+    // Hit testing roundtrips on each line.
+    for off in [0, 2, para.lines[1].start + 1] {
+        let c = l.caret(&Pos::body(0, off)).unwrap();
+        let hit = l.hit(c.page, c.x + c.width / 2.0, c.top + 0.2, StoryRef::Body).unwrap();
+        assert_eq!(hit.off, off);
+    }
+    // Display draws each line rotated 90° clockwise (unmirrored) in left-to-right x order.
+    let draws = display::page_display(&d, page, &Default::default());
+    let xs: Vec<f32> = draws
+        .iter()
+        .filter_map(|it| match it {
+            display::Draw::Turned { x, turn, .. } => {
+                assert_eq!(*turn, TextDirection::Down);
+                Some(*x)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(xs.len() >= 3 && xs.windows(2).all(|w| w[1] > w[0]), "lines draw left to right: {xs:?}");
+}
+
+#[test]
 fn bottom_to_top_section_stacks_lines_from_the_left() {
     crate::test_fonts();
     let l = lay(&vertical_doc(TextDirection::Up));

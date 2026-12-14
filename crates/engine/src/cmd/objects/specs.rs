@@ -440,6 +440,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let vert = match dir {
                 "horz" | "horizontal" => TextVert::Horz,
                 "vert" | "rotate90" => TextVert::Vert,
+                "mongolianVert" | "vertLeftToRight" => TextVert::VertLeftToRight,
                 "vert270" | "rotate270" => TextVert::Vert270,
                 "wordArtVert" | "stacked" => TextVert::Stacked,
                 other => return Err(CmdError::Params(format!("unknown text direction `{other}`"))),

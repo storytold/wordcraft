@@ -557,6 +557,26 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
             spun(*spin, *rect, vec![Draw::Clip { rect: *rect, items: inner }], out)
         }
         Placed::Cell { .. } | Placed::Object { .. } => {}
+        Placed::Lines { story, path, para, l0, l1, x, y, turn } if *turn == TextDirection::DownLeftToRight => {
+            // Each line rotates 90° clockwise like `Down` (so glyphs stay unmirrored), while
+            // successive lines step left to right across the page.
+            let Some(first) = para.lines.get(*l0) else { return };
+            for li in *l0..*l1 {
+                let Some(line) = para.lines.get(li) else { continue };
+                let mut items = Vec::new();
+                lines(
+                    LineRender { doc, story: *story, path, pl: para, range: li..li + 1, origin: (0.0, 0.0), opts, authors, alpha, down: true },
+                    &mut items,
+                );
+                for d in &mut items {
+                    if let Draw::Glyphs { link, .. } = d {
+                        *link = None;
+                    }
+                }
+                items = upright_east_asian(items);
+                out.push(Draw::Turned { x: *x + (line.top - first.top) + line.height, y: *y, turn: TextDirection::Down, items });
+            }
+        }
         Placed::Lines { story, path, para, l0, l1, x, y, turn } if turn.is_turned() => {
             let mut items = Vec::new();
             lines(

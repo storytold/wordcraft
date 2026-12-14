@@ -20,19 +20,20 @@ pub enum TextDirection {
     #[default]
     Horizontal,
     /// Turned 90° clockwise: lines read top to bottom and stack from right to left (`tbRl`).
-    /// The shared model's left-to-right vertical text (`tbLrV`, #9942) turns this way until WordCraft lays it out.
-    #[serde(alias = "downLeftToRight")]
     Down,
+    /// Turned 90° clockwise: lines read top to bottom and stack from left to right (`tbLrV`).
+    DownLeftToRight,
     /// Turned 90° counter-clockwise: lines read bottom to top and stack from left to right (`btLr`).
     Up,
 }
 
 impl TextDirection {
     /// The direction an OOXML `ST_TextDirection` value names (transitional and strict names).
-    /// The East Asian vertical layouts turn like `Down`; unknown values are horizontal.
+    /// Unknown values are horizontal.
     pub fn from_ooxml(v: &str) -> TextDirection {
         match v {
-            "tbRl" | "tbRlV" | "tbLrV" | "rl" | "rlV" | "lrV" => TextDirection::Down,
+            "tbRl" | "tbRlV" | "rl" | "rlV" => TextDirection::Down,
+            "tbLrV" | "lrV" => TextDirection::DownLeftToRight,
             "btLr" | "lr" => TextDirection::Up,
             _ => TextDirection::Horizontal,
         }
@@ -42,6 +43,7 @@ impl TextDirection {
         match self {
             TextDirection::Horizontal => "lrTb",
             TextDirection::Down => "tbRl",
+            TextDirection::DownLeftToRight => "tbLrV",
             TextDirection::Up => "btLr",
         }
     }
@@ -49,12 +51,16 @@ impl TextDirection {
     pub fn next(self) -> TextDirection {
         match self {
             TextDirection::Horizontal => TextDirection::Down,
-            TextDirection::Down => TextDirection::Up,
+            TextDirection::Down | TextDirection::DownLeftToRight => TextDirection::Up,
             TextDirection::Up => TextDirection::Horizontal,
         }
     }
     pub fn is_turned(self) -> bool {
         self != TextDirection::Horizontal
+    }
+    /// Whether lines run top to bottom (`Down` or `DownLeftToRight`).
+    pub fn is_down(self) -> bool {
+        matches!(self, TextDirection::Down | TextDirection::DownLeftToRight)
     }
 }
 
@@ -66,10 +72,10 @@ pub enum TextVert {
     /// Upright, lines stacking downwards (`horz`).
     #[default]
     Horz,
-    /// Turned 90° clockwise (`vert`).
-    /// The shared model's `mongolianVert` (#9942) turns this way until WordCraft lays it out.
-    #[serde(alias = "vertLeftToRight")]
+    /// Turned 90° clockwise, lines stacking right to left (`vert`).
     Vert,
+    /// Turned 90° clockwise, lines stacking left to right (`mongolianVert`).
+    VertLeftToRight,
     /// Turned 270° (`vert270`).
     Vert270,
     /// Upright letters stacked one above the other (`wordArtVert`).
@@ -77,11 +83,11 @@ pub enum TextVert {
 }
 
 impl TextVert {
-    /// The direction an `ST_TextVerticalType` value names; the East Asian and Mongolian vertical
-    /// layouts turn like `vert`, unknown values are horizontal.
+    /// The direction an `ST_TextVerticalType` value names; unknown values are horizontal.
     pub fn from_ooxml(v: &str) -> TextVert {
         match v {
-            "vert" | "eaVert" | "mongolianVert" => TextVert::Vert,
+            "vert" | "eaVert" => TextVert::Vert,
+            "mongolianVert" => TextVert::VertLeftToRight,
             "vert270" => TextVert::Vert270,
             "wordArtVert" | "wordArtVertRtl" => TextVert::Stacked,
             _ => TextVert::Horz,
@@ -91,6 +97,7 @@ impl TextVert {
         match self {
             TextVert::Horz => "horz",
             TextVert::Vert => "vert",
+            TextVert::VertLeftToRight => "mongolianVert",
             TextVert::Vert270 => "vert270",
             TextVert::Stacked => "wordArtVert",
         }
@@ -99,6 +106,7 @@ impl TextVert {
     pub fn turn(self) -> TextDirection {
         match self {
             TextVert::Vert => TextDirection::Down,
+            TextVert::VertLeftToRight => TextDirection::DownLeftToRight,
             TextVert::Vert270 => TextDirection::Up,
             TextVert::Horz | TextVert::Stacked => TextDirection::Horizontal,
         }
