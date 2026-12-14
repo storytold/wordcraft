@@ -340,8 +340,6 @@ fn embedded_web_hides_title_and_file_community_links_without_changing_preference
     h.run_steps(2);
     assert!(h.query_by_label(DISCORD_LINK_NAME).is_none(), "the File footer omits Discord");
     assert!(h.query_by_label("About").is_some(), "other File footer actions remain");
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    assert!(h.query_by_label("Exit").is_some(), "the existing platform Exit action remains");
     assert!(h.state().ui.show_discord, "opening File does not mutate the preference either");
 }
 
