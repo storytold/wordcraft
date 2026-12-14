@@ -1418,8 +1418,21 @@ fn select_next_unresolved(s: &mut Session) -> CmdResult {
     sel_result(s)
 }
 
+/// The table, row and cell changes in the footnotes, then the endnotes, at their places in the
+/// note stories. Compare records them in paired notes and Accept All and Reject All resolve
+/// them, so the Reviewing Pane lists them; navigating to one is not supported yet.
+fn note_changes(s: &Session) -> Vec<Change> {
+    use wordcraft_doc::PartKind;
+    [PartKind::Footnote, PartKind::Endnote]
+        .into_iter()
+        .flat_map(|kind| s.doc.parts.iter().filter(move |(_, p)| p.kind == kind))
+        .flat_map(|(id, p)| container_changes(&p.blocks, StoryRef::Part(*id)))
+        .collect()
+}
+
 pub(super) fn list_changes(s: &mut Session, _: &Value) -> CmdResult {
-    let list = changes(s);
+    let mut list = changes(s);
+    list.extend(note_changes(s));
     Ok(Value::Array(
         list.iter()
             .map(|c| {

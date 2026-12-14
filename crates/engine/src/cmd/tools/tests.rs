@@ -6116,6 +6116,43 @@ fn nested_leaf(d: &Document, wrappers: usize) -> &wordcraft_doc::table::Table {
     t
 }
 
+/// The Reviewing Pane lists the table, row and cell changes Compare records in a paired footnote
+/// or endnote, at the note's table, and Accept All and Reject All resolve them.
+#[test]
+fn compare_lists_table_changes_in_footnotes_and_endnotes() {
+    use wordcraft_doc::props::Align;
+    for endnote in [false, true] {
+        let kind = if endnote { wordcraft_doc::PartKind::Endnote } else { wordcraft_doc::PartKind::Footnote };
+        let note_id = |d: &Document| d.parts.iter().find(|(_, p)| p.kind == kind).map(|(k, _)| *k).unwrap();
+        // The note with a one-cell table holding "A" before its paragraph.
+        let doc = |changed: bool| {
+            let mut s = session_with_note("Body paragraph.", "note text", endnote);
+            let id = note_id(&s.doc);
+            s.doc.parts.get_mut(&id).unwrap().blocks.insert(0, Arc::new(Block::Table(nested_leaf_table(0, changed))));
+            s.doc
+        };
+        let note_table = |d: &Document| d.parts[&note_id(d)].blocks[0].as_table().unwrap().clone();
+        for accept in [false, true] {
+            let tag = format!("note-list-{endnote}-{accept}");
+            let (mut s, r) = compare_saved_json(&tag, doc(false), &doc(true), json!({"author": "Comparer"}));
+            assert!(note_table(&s.doc).props.fmt_change.is_some(), "endnote {endnote}: the note table's change is recorded: {r}");
+            let list = s.run("review.changes", &json!({})).unwrap();
+            let list = list.as_array().unwrap();
+            let at = crate::cmd::pos_json(&Pos { story: StoryRef::Part(note_id(&s.doc)), path: wordcraft_doc::Path(vec![0, 0, 0, 0]), off: 0 });
+            assert_eq!(list.len(), 3, "endnote {endnote}: the table, row and cell changes list: {list:?}");
+            assert!(list.iter().all(|c| c["kind"] == "format" && c["start"] == at), "endnote {endnote}: at the note's table: {list:?}");
+
+            s.run(if accept { "review.acceptAll" } else { "review.rejectAll" }, &json!({})).unwrap();
+            let t = note_table(&s.doc);
+            assert!(t.props.fmt_change.is_none() && t.rows[0].props.fmt_change.is_none() && t.rows[0].cells[0].props.fmt_change.is_none());
+            assert_eq!(t.props.align == Some(Align::Center), accept, "endnote {endnote}, accept {accept}: alignment");
+            assert_eq!(t.rows[0].props.cant_split, accept, "endnote {endnote}, accept {accept}: cantSplit");
+            assert_eq!(t.rows[0].cells[0].props.shading.is_some(), accept, "endnote {endnote}, accept {accept}: shading");
+            assert!(s.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
+        }
+    }
+}
+
 /// The Reviewing Pane lists the table, row and cell changes Compare records on the deepest table
 /// Accept All and Reject All resolve (`MAX_DEPTH`), whose cell paragraphs lie past the paragraph
 /// walk, as well as one level up; Reject All and Accept All still resolve them at both depths.
