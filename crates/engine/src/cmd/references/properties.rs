@@ -58,20 +58,21 @@ pub const IF_UNKNOWN_OP: &str = "Error! Unknown op code for conditional.";
 /// `=` and `<>` the second expression may hold `?` (any one character) and `*` (any run). A
 /// missing text is empty. `None` for a code holding a field written out in braces
 /// (`IF { PAGE } = 1 …`, as mail merge rules are), which isn't evaluated here: it keeps its
-/// result. So does a code that doesn't read as an `IF` (fewer than three expressions, more than
-/// two texts, or a word where the operator should be): a field nested in a code read from
-/// DOCX is flattened into its result, which shifts the words when it is empty or has several.
+/// result.
+///
+/// A field nested in a code read from DOCX is flattened into its result, which shifts the words
+/// when that is empty or has several. So a code also keeps its result when it doesn't read as an
+/// `IF` (fewer than three expressions, more than two texts, a word where the operator should be),
+/// when doubled blanks show that a word may be missing, and, unless it compares two numbers, when
+/// the two texts aren't there or an unquoted word follows an unquoted second expression.
 ///
 /// An unquoted word that names a bookmark stands for its text in the two expressions, not in the
 /// result texts; `named` says what each is.
 pub(super) fn if_result(instr: &str, named: impl Fn(&str) -> IfName) -> Option<String> {
-    let words = if_words(instr);
+    let words = if_words(instr)?;
     if words.iter().any(|(w, quoted)| !quoted && w.contains(['{', '}'])) {
         return None;
     }
-    // The DOCX reader flattens a field nested in the code into its stored result, so an empty
-    // result or one of several words shifts the words below: a code that doesn't read as three
-    // expressions and at most two texts, or whose operator is no operator, keeps its result.
     let [left, op, right, rest @ ..] = words.as_slice() else { return None };
     if rest.len() > 2 {
         return None;
@@ -82,7 +83,14 @@ pub(super) fn if_result(instr: &str, named: impl Fn(&str) -> IfName) -> Option<S
         let tight = !left.1 && left.0.starts_with(|c: char| c.is_ascii_digit()) && left.0.contains(['=', '<', '>']);
         return tight.then(|| IF_UNKNOWN_OP.to_string());
     }
+    // An empty second expression lets the first text take its place (`= "yes" "no"`), and one of
+    // several words passes for a text (`= John Smith "yes"`).
+    let texts_in_place = matches!(rest, [first, _] if first.1 || right.1);
     let (left, right) = (if_operand(left, &named)?, if_operand(right, &named)?);
+    let numbers = [&left, &right].iter().all(|o| o.kind == IfKind::Word && o.number().is_some());
+    if !numbers && !texts_in_place {
+        return None;
+    }
     use std::cmp::Ordering::{Greater, Less};
     let holds = match op.0.as_str() {
         "=" => if_equal(&left, &right)?,
@@ -191,14 +199,26 @@ fn if_order(left: &IfOperand, right: &IfOperand) -> Option<std::cmp::Ordering> {
 /// The words of an `IF` code after its name and before its first switch: each a quoted text (the
 /// quotes dropped, `true`) or a run of non-blank characters. In a quoted text a backslash keeps
 /// the character after it from ending the text, and both stay in it, as Word for Windows shows
-/// them (`"He said \"yes\""` shows `He said \"yes\"`, `"a\\b"` shows `a\\b`).
-fn if_words(instr: &str) -> Vec<(String, bool)> {
+/// them (`"He said \"yes\""` shows `He said \"yes\"`, `"a\\b"` shows `a\\b`). `None` when two or
+/// more blanks separate two words, as they do around a nested field with an empty result.
+fn if_words(instr: &str) -> Option<Vec<(String, bool)>> {
     let mut out = Vec::new();
+    let mut blanks = 0usize;
     let mut chars = instr.trim_start().chars().skip_while(|c| !c.is_whitespace()).peekable();
     while let Some(&c) = chars.peek() {
         if c.is_whitespace() {
             chars.next();
-        } else if c == '"' {
+            blanks += 1;
+            continue;
+        }
+        if c == '\\' {
+            break;
+        }
+        if blanks > 1 && !out.is_empty() {
+            return None;
+        }
+        blanks = 0;
+        if c == '"' {
             chars.next();
             let mut w = String::new();
             while let Some(c) = chars.next() {
@@ -212,8 +232,6 @@ fn if_words(instr: &str) -> Vec<(String, bool)> {
                 }
             }
             out.push((w, true));
-        } else if c == '\\' {
-            break;
         } else {
             let mut w = String::new();
             while let Some(&c) = chars.peek().filter(|c| !c.is_whitespace()) {
@@ -223,7 +241,7 @@ fn if_words(instr: &str) -> Vec<(String, bool)> {
             out.push((w, false));
         }
     }
-    out
+    Some(out)
 }
 
 /// Word's order of two texts that differ in case alone, `None` for others: the first letter of

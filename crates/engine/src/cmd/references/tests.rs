@@ -676,6 +676,14 @@ fn update_fields_evaluates_if_fields_as_word_does() {
         (r#"IF  <> "" "x" "y""#, "stale"),
         (r#"IF John Smith = "John Smith" "a" "b""#, "stale"),
         (r#"IF "John Smith" = John Smith "a" "b""#, "stale"),
+        (r#"IF foo =  "same" "diff""#, "stale"),
+        (r#"IF foo = "same" "diff""#, "stale"),
+        (r#"IF "x" =  "yes" "no""#, "stale"),
+        (r#"IF "x" = John Smith "yes""#, "stale"),
+        (r#"IF "x" = John Smith"#, "stale"),
+        (r#"IF 1 = 1  "none""#, "stale"),
+        // Blanks before a switch hide nothing.
+        (r#"IF 1 = 1 "yes" "no"  \* Upper"#, "YES"),
         // A number in the code before a quoted one compares as a number, after it as text.
         (r#"IF 5 = "5.0" "T" "F""#, "T"),
         (r#"IF "5" = 5.0 "T" "F""#, "F"),
