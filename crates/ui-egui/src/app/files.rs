@@ -465,7 +465,7 @@ impl WordApp {
             }
             // The guard waits on this save when it asks about no one and its front document is
             // the one saved.
-            let waits = self.closing.as_ref().is_some_and(|c| c.prompt.is_none() && c.guard.current() == Some(&save.document));
+            let waits = save.marked_saved && self.closing.as_ref().is_some_and(|c| c.prompt.is_none() && c.guard.current() == Some(&save.document));
             if !waits {
                 continue;
             }

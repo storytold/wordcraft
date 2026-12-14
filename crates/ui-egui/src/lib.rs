@@ -129,19 +129,19 @@ pub(crate) struct Status {
 }
 
 /// A save the browser's picker hasn't finished.
-struct SaveInFlight {
-    ticket: craft::host::PickId,
+pub(crate) struct SaveInFlight {
+    pub(crate) ticket: craft::host::PickId,
     /// The file name it saves as.
-    name: String,
+    pub(crate) name: String,
     /// The document it saved ([`Session::document_id`]).
-    document: u64,
+    pub(crate) document: u64,
     /// Whether it marked the document saved (a Save in a format that keeps everything).
-    marked_saved: bool,
+    pub(crate) marked_saved: bool,
     /// The session revision when the save started: a later edit isn't in that save.
-    rev: u64,
+    pub(crate) rev: u64,
     /// Puts back what a Save stamped (zoom, author, dates, revision) and the dirty flag, when the
     /// save doesn't reach its destination and nothing was edited since. `None` for an export.
-    undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>>,
+    pub(crate) undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>>,
 }
 
 /// File › Options › Advanced › Linux display server (#2184, `ui.displayServer`): how the desktop
