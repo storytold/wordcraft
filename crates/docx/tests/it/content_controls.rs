@@ -1171,9 +1171,11 @@ fn custom_note_mark_stays_paired_with_reference_when_adjacent_text_is_repaired()
 }
 
 /// When a custom footnote/endnote reference (`w:customMarkFollows="1"`) is immediately followed by
-/// a `<w:t>` that itself contains nested elements (inline, block-lift, or MC run-child), the
-/// mark-bearing tag's leading direct text stays attached to the reference while recovered child
-/// content emits normally; `w:customMarkFollows="0"` does not consume the text.
+/// a `<w:t>` that itself contains nested elements (inline, block-lift, or MC run-child), all of
+/// the mark-bearing tag's significant direct text groups (leading, split across elements,
+/// trailing-only, or coalesced with CDATA) stay attached to the reference while recovered child
+/// content emits normally, XML indentation without `xml:space="preserve"` is dropped, an earlier
+/// unwrapped mark guards the next tag, and `w:customMarkFollows="0"` does not consume text.
 #[test]
 fn custom_note_mark_stays_attached_when_mark_bearing_text_tag_needs_repair() {
     use wordcraft_doc::InlineObject;
@@ -1187,10 +1189,25 @@ fn custom_note_mark_stays_attached_when_mark_bearing_text_tag_needs_repair() {
 
     let body = format!(
         concat!(
+            // Inline matrix: leading (*E), split (*E†), trailing-only (E*), CDATA (*<![CDATA[†]]>E), indentation filtering
             r#"<w:p><w:r><w:footnoteReference w:id="1" w:customMarkFollows="1"/><w:t>*<w:r><w:t>X</w:t></w:r></w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:footnoteReference w:id="1" w:customMarkFollows="1"/><w:t>*<w:r><w:t>X</w:t></w:r>†</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:footnoteReference w:id="1" w:customMarkFollows="1"/><w:t><w:r><w:t>X</w:t></w:r>*</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:footnoteReference w:id="1" w:customMarkFollows="1"/><w:t>*<![CDATA[†]]><w:r><w:t>X</w:t></w:r></w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:footnoteReference w:id="1" w:customMarkFollows="1"/><w:t>  <w:r><w:t>Indent</w:t></w:r>*<w:r><w:t>2</w:t></w:r>  </w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:footnoteReference w:id="1" w:customMarkFollows="1"/><w:t xml:space="preserve"> <w:r><w:t>Sp</w:t></w:r>*</w:t></w:r></w:p>"#,
+            // Block-lift: leading, split, trailing-only
             r#"<w:p><w:r><w:endnoteReference w:id="1" w:customMarkFollows="1"/><w:t>†<w:p><w:r><w:t>Lifted</w:t></w:r></w:p></w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:endnoteReference w:id="1" w:customMarkFollows="1"/><w:t>*<w:p><w:r><w:t>LiftedSplit</w:t></w:r></w:p>†</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:endnoteReference w:id="1" w:customMarkFollows="1"/><w:t><w:p><w:r><w:t>LiftedTrail</w:t></w:r></w:p>†</w:t></w:r></w:p>"#,
+            // Selected MC run-child: leading, split, trailing-only
             r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:footnoteReference w:id="1" w:customMarkFollows="1"/><w:t>‡<w:r><w:t>MC</w:t></w:r></w:t></mc:Choice></mc:AlternateContent></w:t></w:r></w:p>"#,
-            r#"<w:p><w:r><w:footnoteReference w:id="1" w:customMarkFollows="0"/><w:t>*<w:r><w:t>Plain</w:t></w:r></w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:footnoteReference w:id="1" w:customMarkFollows="1"/><w:t>*<w:r><w:t>MCSplit</w:t></w:r>‡</w:t></mc:Choice></mc:AlternateContent></w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t {mc}><mc:AlternateContent><mc:Choice Requires="w14"><w:footnoteReference w:id="1" w:customMarkFollows="1"/><w:t><w:r><w:t>MCTrail</w:t></w:r>‡</w:t></mc:Choice></mc:AlternateContent></w:t></w:r></w:p>"#,
+            // Guard: earlier unwrapped mark leaves following repaired w:t as ordinary body text
+            r#"<w:p><w:r><w:footnoteReference w:id="1" w:customMarkFollows="1"/><w:t>*</w:t><w:t>A<w:r><w:t>B</w:t></w:r>C</w:t></w:r></w:p>"#,
+            // Disabled customMarkFollows="0" leaves split direct text in body text
+            r#"<w:p><w:r><w:footnoteReference w:id="1" w:customMarkFollows="0"/><w:t>*<w:r><w:t>Plain</w:t></w:r>†</w:t></w:r></w:p>"#,
         ),
         mc = mc
     );
@@ -1207,37 +1224,51 @@ fn custom_note_mark_stays_attached_when_mark_bearing_text_tag_needs_repair() {
         zw.add(name, bytes, craft_zip::Compression::Deflated).unwrap();
     }
 
-    let d = read(&zw.finish().unwrap()).expect("document must read");
-    assert_eq!(d.body.len(), 5, "inline + endnote + lifted + mc + non-custom");
+    let assert_doc = |d: &Document, phase: &str| {
+        let notes_of = |p: &wordcraft_doc::para::Paragraph| -> Vec<(NoteKind, String)> {
+            p.objects
+                .iter()
+                .filter_map(|o| match o {
+                    InlineObject::NoteRef { kind, custom, .. } => Some((*kind, custom.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
 
-    let notes_of = |p: &wordcraft_doc::para::Paragraph| -> Vec<(NoteKind, String)> {
-        p.objects
-            .iter()
-            .filter_map(|o| match o {
-                InlineObject::NoteRef { kind, custom, .. } => Some((*kind, custom.clone())),
-                _ => None,
-            })
-            .collect()
+        let expected: &[(&str, &[(NoteKind, &str)])] = &[
+            ("X", &[(NoteKind::Footnote, "*")]),
+            ("X", &[(NoteKind::Footnote, "*†")]),
+            ("X", &[(NoteKind::Footnote, "*")]),
+            ("X", &[(NoteKind::Footnote, "*†")]),
+            ("Indent2", &[(NoteKind::Footnote, "*")]),
+            ("Sp", &[(NoteKind::Footnote, " *")]),
+            ("", &[(NoteKind::Endnote, "†")]),
+            ("Lifted", &[]),
+            ("", &[(NoteKind::Endnote, "*†")]),
+            ("LiftedSplit", &[]),
+            ("", &[(NoteKind::Endnote, "†")]),
+            ("LiftedTrail", &[]),
+            ("MC", &[(NoteKind::Footnote, "‡")]),
+            ("MCSplit", &[(NoteKind::Footnote, "*‡")]),
+            ("MCTrail", &[(NoteKind::Footnote, "‡")]),
+            ("ABC", &[(NoteKind::Footnote, "*")]),
+            ("*Plain†", &[(NoteKind::Footnote, "")]),
+        ];
+        assert_eq!(d.body.len(), expected.len(), "{phase}: paragraph count");
+        for (i, (want_text, want_notes)) in expected.iter().enumerate() {
+            let p = d.body[i].as_para().unwrap_or_else(|| panic!("{phase}: p{i}"));
+            assert_eq!(p.plain_text(), *want_text, "{phase}: p{i} plain_text");
+            let want_owned: Vec<(NoteKind, String)> = want_notes.iter().map(|(k, s)| (*k, (*s).to_string())).collect();
+            assert_eq!(notes_of(p), want_owned, "{phase}: p{i} notes");
+        }
     };
 
-    let p0 = d.body[0].as_para().expect("p0");
-    assert_eq!(p0.plain_text(), "X");
-    assert_eq!(notes_of(p0), vec![(NoteKind::Footnote, "*".to_string())]);
+    let d = read(&zw.finish().unwrap()).expect("document must read");
+    assert_doc(&d, "import");
 
-    let p1 = d.body[1].as_para().expect("p1");
-    assert_eq!(p1.plain_text(), "");
-    assert_eq!(notes_of(p1), vec![(NoteKind::Endnote, "†".to_string())]);
-
-    let p2 = d.body[2].as_para().expect("p2");
-    assert_eq!(p2.plain_text(), "Lifted");
-
-    let p3 = d.body[3].as_para().expect("p3");
-    assert_eq!(p3.plain_text(), "MC");
-    assert_eq!(notes_of(p3), vec![(NoteKind::Footnote, "‡".to_string())]);
-
-    let p4 = d.body[4].as_para().expect("p4");
-    assert_eq!(p4.plain_text(), "*Plain");
-    assert_eq!(notes_of(p4), vec![(NoteKind::Footnote, String::new())]);
+    let saved = write(&d).expect("document must save");
+    let reopened = read(&saved).expect("saved document must reopen");
+    assert_doc(&reopened, "reopen");
 }
 
 /// Flat OPC `<pkg:binaryData>` stories whose base64 text is split by ignored nested elements
