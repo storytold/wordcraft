@@ -1982,7 +1982,7 @@ fn quick_math_fraction_inserts_at_the_active_equation_and_undoes_once() {
     }
     let before = h.state_mut().run("equation.get", json!({})).unwrap()["linear"].as_str().unwrap_or_default().to_string();
     assert!(before.contains("x+y"));
-    h.get_by_role_and_label(Role::Button, "Fraction").click();
+    h.get_by_role_and_label(Role::Button, "Quick fraction").click();
     h.app_frame();
     assert!(h.state().session.math.is_some(), "the equation edit session remains active");
     assert!(h.state().canvas.focused(&h.ctx), "keyboard focus returns to the canvas");

@@ -281,7 +281,7 @@ fn quick_symbols_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
 /// Compact one-click equation tools and the full existing category galleries.
 pub(crate) fn quick_toolbar(ui: &mut Ui, app: &mut WordApp) {
     Row::new().wrap(true).gap(Gap::Tight).show(ui, |ui, _| {
-        quick_insert_button(ui, app, "frac.stacked", "Fraction", "⬚/⬚");
+        quick_insert_button(ui, app, "frac.stacked", "Quick fraction", "⬚/⬚");
         quick_insert_button(ui, app, "script.sup", "Superscript", "⬚^⬚");
         quick_insert_button(ui, app, "rad.sqrt", "Square Root", "√⬚");
         quick_insert_button(ui, app, "int.plain", "Integral", "∫▒⬚");
