@@ -2504,3 +2504,114 @@ fn new_comment_keeps_comments_pane_closed_when_balloons_show() {
     inline.run("review.newComment", &json!({})).unwrap();
     assert!(inline.view.comments_pane, "Inline mode opens the Comments pane so the comment has a box");
 }
+
+/// An ordinary tracked header edit NOT produced by Compare (native tracked change in a header,
+/// both when its author/date matches a tracked section break and when it carries its own
+/// independent author/date) must keep its header part and section slot intact on both Reject All
+/// (rejecting only its text) and Accept All (accepting its text), with no automatic slot removal
+/// or part stripping.
+#[test]
+fn ordinary_tracked_header_edit_preserves_slot_on_reject_and_accept_all() {
+    use std::sync::Arc;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Revision, RevisionKind};
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("wc-review-6276-ordinary-tracked-hdr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+
+    // Case A: native tracked header insertion sharing author/date with a tracked section break
+    // deletion in the body (the exact false-positive case where author/date matching must NOT
+    // strip the header slot on Reject All).
+    let mut same_rev_doc = Document::new();
+    same_rev_doc.revisions.push(Revision::new(RevisionKind::Delete, "Alice", "2026-12-01T10:00:00Z"));
+    same_rev_doc.revisions.push(Revision::new(RevisionKind::Insert, "Alice", "2026-12-01T10:00:00Z"));
+    let h_base = same_rev_doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text("Base Header", CharProps::default())))]);
+    let ins_props = CharProps { ins: Some(1), ..Default::default() };
+    let mut tracked_hdr_p = Paragraph::with_text("Draft Header Note", ins_props.clone());
+    tracked_hdr_p.mark = ins_props;
+    let h_edited = same_rev_doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(tracked_hdr_p))]);
+
+    let mut brk = Paragraph::new();
+    brk.section = Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h_base), ..Default::default() }, ..SectionProps::default() }));
+    brk.mark.del = Some(0);
+    same_rev_doc.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Section 1", CharProps::default()))),
+        Arc::new(Block::Para(brk)),
+        Arc::new(Block::Para(Paragraph::with_text("Section 2", CharProps::default()))),
+    ];
+    same_rev_doc.last_section.headers.default = Some(h_edited);
+
+    let same_path = dir.join("same-author-date.docx");
+    crate::io::save_path(&same_path, &same_rev_doc).unwrap();
+    let same_reopened = crate::io::open_path(&same_path).unwrap();
+
+    for (label, input) in [("same-author-mem", same_rev_doc.clone()), ("same-author-rt", same_reopened.clone())] {
+        let mut rej = Session::new(input.clone());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(rej.doc.sections().len(), 2, "{label}/reject: both sections survive");
+        let s0_id = rej.doc.sections()[0].1.headers.default.expect("section 0 keeps base header");
+        let s1_id = rej.doc.last_section.headers.default.expect("Reject All must preserve section 1 header slot");
+        assert_ne!(s0_id, s1_id, "{label}/reject: section 1 must not fall back to inheriting section 0");
+        let s1_part = rej.doc.parts.get(&s1_id).expect("section 1 header part survives in doc.parts");
+        let s1_para = s1_part.blocks[0].as_para().unwrap();
+        assert_eq!(s1_para.plain_text(), "", "{label}/reject: tracked insertion text is rejected");
+        assert!(s1_para.mark.ins.is_none() && s1_para.mark.del.is_none(), "{label}/reject: mark revisions cleared");
+
+        let mut acc = Session::new(input);
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(acc.doc.sections().len(), 1, "{label}/accept: deleted break resolves");
+        let acc_id = acc.doc.last_section.headers.default.expect("Accept All preserves header slot");
+        let acc_part = acc.doc.parts.get(&acc_id).expect("header part survives in doc.parts");
+        let acc_para = acc_part.blocks[0].as_para().unwrap();
+        assert_eq!(acc_para.plain_text(), "Draft Header Note", "{label}/accept: tracked insertion text is accepted");
+        assert!(acc_para.mark.ins.is_none() && acc_para.mark.del.is_none(), "{label}/accept: mark revisions cleared");
+    }
+
+    // Case B: independent native tracked header edit (its own author/date, no section break
+    // changes at all) — partial insertion plus wholly-inserted footer.
+    let mut indep_doc = Document::new();
+    indep_doc.revisions.push(Revision::new(RevisionKind::Insert, "Bob", "2026-12-02T14:30:00Z"));
+    let bob_ins = CharProps { ins: Some(0), ..Default::default() };
+    let mut hdr_p = Paragraph::with_text("Company Header ", CharProps::default());
+    let _ = hdr_p.insert_text(hdr_p.len(), "Confidential", &bob_ins);
+    let h_indep = indep_doc.add_part(PartKind::Header, vec![Arc::new(Block::Para(hdr_p))]);
+    let mut ftr_p = Paragraph::with_text("Draft Footer", bob_ins.clone());
+    ftr_p.mark = bob_ins;
+    let f_indep = indep_doc.add_part(PartKind::Footer, vec![Arc::new(Block::Para(ftr_p))]);
+    indep_doc.body = vec![Arc::new(Block::Para(Paragraph::with_text("Document body", CharProps::default())))];
+    indep_doc.last_section.headers.default = Some(h_indep);
+    indep_doc.last_section.footers.default = Some(f_indep);
+
+    let indep_path = dir.join("independent-tracked-hf.docx");
+    crate::io::save_path(&indep_path, &indep_doc).unwrap();
+    let indep_reopened = crate::io::open_path(&indep_path).unwrap();
+
+    for (label, input) in [("indep-mem", indep_doc), ("indep-rt", indep_reopened)] {
+        let mut rej = Session::new(input.clone());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        let h_id = rej.doc.last_section.headers.default.expect("Reject All preserves header slot");
+        let f_id = rej.doc.last_section.footers.default.expect("Reject All preserves footer slot");
+        let h_para = rej.doc.parts.get(&h_id).expect("header part exists").blocks[0].as_para().unwrap();
+        let f_para = rej.doc.parts.get(&f_id).expect("footer part exists").blocks[0].as_para().unwrap();
+        assert_eq!(h_para.plain_text(), "Company Header ", "{label}/reject: inserted span rejected");
+        assert_eq!(f_para.plain_text(), "", "{label}/reject: wholly-inserted footer text rejected while slot survives");
+        assert!(f_para.mark.ins.is_none());
+
+        let mut acc = Session::new(input);
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        let h_id = acc.doc.last_section.headers.default.expect("Accept All preserves header slot");
+        let f_id = acc.doc.last_section.footers.default.expect("Accept All preserves footer slot");
+        let h_para = acc.doc.parts.get(&h_id).expect("header part exists").blocks[0].as_para().unwrap();
+        let f_para = acc.doc.parts.get(&f_id).expect("footer part exists").blocks[0].as_para().unwrap();
+        assert_eq!(h_para.plain_text(), "Company Header Confidential", "{label}/accept: inserted span accepted");
+        assert_eq!(f_para.plain_text(), "Draft Footer", "{label}/accept: wholly-inserted footer accepted");
+        assert!(f_para.mark.ins.is_none());
+    }
+}
