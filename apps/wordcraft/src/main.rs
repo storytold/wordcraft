@@ -37,7 +37,7 @@ use craft::dialogs::service::{FilePanels, FileService};
 use craft::host::target::{Backend, ShellInfo};
 use craft::host::{Host, Wake};
 use craft::platform::appearance::SystemReader;
-use craft::platform::clipboard::{Clipboard, ClipboardImage, SystemClipboard};
+use craft::platform::clipboard::{ClipboardImage, SystemClipboard};
 use craft::platform::default_app::{DefaultApp, DefaultAppError};
 use craft::platform::logs::{self, LogNames, crash};
 use craft::platform::open::{DroppedFile, FileIntake, IntakeSender};
@@ -908,7 +908,7 @@ fn main() -> eframe::Result {
         let mut spec = InstallSpec::new(shell, Arc::new(SystemWindows))
             .app_id(wordcraft_ui_egui::os_window::app_id())
             .system(SystemReader::start(wake))
-            .clipboard(Clipboard::new(SystemClipboard::new().decoder(decode_png)))
+            .clipboard(wordcraft_ui_egui::system_clipboard::async_clipboard(&ctx, SystemClipboard::new().decoder(decode_png)))
             .placement(placement);
         // The runtime and eframe must agree on the root.
         if windowless_in_app.load(std::sync::atomic::Ordering::Relaxed) {

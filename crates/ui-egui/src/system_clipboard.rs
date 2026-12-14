@@ -7,8 +7,7 @@
 //! comes from other programs: the platform read bounds every size, and the text payloads are
 //! capped again before they reach the engine.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use craft::platform::clipboard::{ClipboardError, HTML, RTF, Written};
 // PLAN(app-hub): craft facade path of the framework's clipboard handle, and the craft-platform dependency
@@ -28,9 +27,11 @@ const MAX_BITMAP_SIDE: usize = 4_096;
 ///
 /// The platform encodes the bitmap as PNG synchronously inside `ClipboardHandle::offer` (arboard on
 /// X11 and Windows, the Wayland offer), which froze the window for multi-megapixel photos (#7137).
-/// A larger picture is therefore decoded and offered on a background thread, at its full size: it is
-/// not shrunk, because on X11 (and when the HTML is over [`MAX_PASTE_BYTES`]) the bitmap is all other
-/// programs get. Where there is no thread (the web build) it is offered at once.
+/// A larger picture is therefore decoded, PNG-encoded, and offered on a dedicated background
+/// publisher off the UI thread and outside craft's clipboard mutex, at its full size: it is not
+/// shrunk, because on X11 (and when the HTML is over [`MAX_PASTE_BYTES`]) the bitmap is all other
+/// programs get. Where there is no background publisher (the web build or direct test clipboards)
+/// it is offered at once.
 const MAX_BITMAP_PIXELS: usize = 4_000_000;
 
 /// The commands that paste the clipboard.
@@ -119,11 +120,15 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     if !is_paste(id) {
         return PasteFill::Continue;
     }
-    let (Some(clip), Some(o)) = (handle(app), params.as_object_mut()) else { return PasteFill::Continue };
+    let (Some(ctx), Some(o)) = (app.ctx.clone(), params.as_object_mut()) else { return PasteFill::Continue };
     let explicit = ["text", "html", "rtf", "picture"].iter().any(|k| o.contains_key(*k));
+    if !explicit && !o.contains_key("privateClipboard") {
+        settle_pending(app, &ctx);
+    }
+    let clip = ClipboardHandle::of(&ctx);
     // A caller that captured ownership already (Paste Special's dialog) keeps that value.
     if !o.contains_key("privateClipboard") {
-        let own = app.clipboard_published && clip.holds_ours();
+        let own = app.clipboard_published && holds_ours(&ctx, &clip);
         o.insert("privateClipboard".into(), Value::Bool(own));
     }
     let owned = app.session.clipboard.is_some() && o.get("privateClipboard").and_then(Value::as_bool) == Some(true);
@@ -207,43 +212,378 @@ pub(crate) fn offer_or_copy_text(ctx: &egui::Context, items: &[ClipItem], plain_
     if matches!(result, Err(ClipboardError::Unavailable)) && !plain_text.is_empty() {
         ctx.copy_text(plain_text.to_owned());
     }
+    if matches!(result, Ok(Written::Fenced)) {
+        cancel_pending(ctx);
+    }
     matches!(result, Ok(Written::Written))
 }
 
-/// What a background offer left for the UI thread: the generation of the copy it served, whether
-/// native ownership was published, and a problem to tell the user.
-struct Done {
-    generation: u64,
-    published: bool,
-    error: Option<String>,
-}
+#[cfg(not(target_arch = "wasm32"))]
+mod async_offer {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-/// The state of background picture offers, kept in the egui context: the newest copy's generation
-/// (a copy that finds a newer one gone by doesn't offer) and the last finished offer.
-#[derive(Clone, Default)]
-struct Background {
-    generation: Arc<AtomicU64>,
-    done: Arc<Mutex<Option<Done>>>,
-}
+    use craft::platform::clipboard::{
+        Clipboard, ClipboardBackend, ClipboardError, ClipboardImage, Flavor, HTML, LaterRead, PNG, TryLaterRead, Written,
+    };
 
-fn background(ctx: &egui::Context) -> Background {
-    ctx.data_mut(|d| d.get_temp_mut_or_insert_with(egui::Id::unique("wordcraft-clipboard-offers"), Background::default).clone())
-}
+    /// What a background offer left for the UI thread: the generation it served, whether native
+    /// ownership was published, any plain-text fallback when unavailable, and any error.
+    pub(super) struct Done {
+        pub(super) generation: u64,
+        pub(super) published: bool,
+        pub(super) fallback_text: Option<Arc<str>>,
+        pub(super) error: Option<String>,
+    }
 
-/// Take what a finished background offer left: ownership and any error, unless a newer copy has
-/// started since. Runs every frame.
-pub(crate) fn poll(app: &mut WordApp, ctx: &egui::Context) {
-    let bg = background(ctx);
-    let done = bg.done.lock().unwrap_or_else(PoisonError::into_inner).take();
-    if let Some(done) = done.filter(|d| d.generation == bg.generation.load(Ordering::SeqCst)) {
-        app.clipboard_published = done.published;
-        if let Some(e) = done.error {
-            app.status(e);
+    struct PictureJob {
+        generation: u64,
+        ctx: egui::Context,
+        bytes: Arc<Vec<u8>>,
+        html: Option<Arc<str>>,
+        text: Arc<str>,
+    }
+
+    #[derive(Default)]
+    struct Publication {
+        latest_gen: u64,
+        pending_gen: Option<u64>,
+        queued: Option<PictureJob>,
+        done: Option<Done>,
+        worker: Option<std::thread::JoinHandle<()>>,
+        shutdown: bool,
+    }
+
+    /// Thread-safe clipboard publication service registered on desktop contexts (#7137).
+    ///
+    /// Lock order is strictly `clipboard` before `pub_state`. `AsyncBackend::take_arrived` never
+    /// locks either, so per-frame `clipboard::begin_frame` never stalls while a picture encodes.
+    pub(super) struct AsyncState {
+        clipboard: Mutex<Clipboard>,
+        pub_state: Mutex<Publication>,
+        wake_worker: Condvar,
+        wake_settled: Condvar,
+    }
+
+    impl AsyncState {
+        pub(super) fn new(backend: impl ClipboardBackend + 'static) -> Self {
+            Self {
+                clipboard: Mutex::new(Clipboard::new(backend)),
+                pub_state: Mutex::new(Publication::default()),
+                wake_worker: Condvar::new(),
+                wake_settled: Condvar::new(),
+            }
+        }
+
+        fn clipboard(&self) -> MutexGuard<'_, Clipboard> {
+            self.clipboard.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn pub_state(&self) -> MutexGuard<'_, Publication> {
+            self.pub_state.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// Advance the generation and discard any pending or unpolled background picture copy.
+        pub(super) fn begin_sync_write(&self) -> u64 {
+            let mut s = self.pub_state();
+            s.latest_gen += 1;
+            s.pending_gen = None;
+            s.queued = None;
+            s.done = None;
+            self.wake_settled.notify_all();
+            s.latest_gen
+        }
+
+        fn is_current(&self, generation: u64) -> bool {
+            self.pub_state().latest_gen == generation
+        }
+
+        /// Store `done` only when its generation is still current, preserving newer results.
+        pub(super) fn store_done(&self, done: Done) {
+            let mut s = self.pub_state();
+            if s.latest_gen == done.generation {
+                s.pending_gen = None;
+                s.done = Some(done);
+                self.wake_settled.notify_all();
+            }
+        }
+
+        pub(super) fn take_done(&self) -> Option<Done> {
+            let mut s = self.pub_state();
+            let done = s.done.take()?;
+            (done.generation == s.latest_gen).then_some(done)
+        }
+
+        pub(super) fn wait_settled(&self) {
+            let mut s = self.pub_state();
+            while s.pending_gen.is_some() && !s.shutdown {
+                s = self.wake_settled.wait(s).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+
+        pub(super) fn holds_ours(&self) -> bool {
+            self.clipboard().holds_ours()
+        }
+
+        pub(super) fn enqueue_picture(self: &Arc<Self>, ctx: &egui::Context, bytes: Arc<Vec<u8>>, html: Option<Arc<str>>, text: Arc<str>) -> bool {
+            let mut s = self.pub_state();
+            if s.shutdown {
+                return false;
+            }
+            if s.worker.is_none() {
+                let state = Arc::clone(self);
+                let Ok(handle) = std::thread::Builder::new().name("wordcraft-clipboard-offer".into()).spawn(move || state.worker_loop()) else {
+                    return false;
+                };
+                s.worker = Some(handle);
+            }
+            s.latest_gen += 1;
+            let generation = s.latest_gen;
+            s.pending_gen = Some(generation);
+            s.done = None;
+            s.queued = Some(PictureJob { generation, ctx: ctx.clone(), bytes, html, text });
+            self.wake_worker.notify_one();
+            true
+        }
+
+        fn worker_loop(self: Arc<Self>) {
+            struct Guard<'a>(&'a AsyncState);
+            impl Drop for Guard<'_> {
+                fn drop(&mut self) {
+                    let mut s = self.0.pub_state();
+                    if !s.shutdown {
+                        s.worker = None;
+                        s.pending_gen = None;
+                        s.queued = None;
+                        self.0.wake_settled.notify_all();
+                    }
+                }
+            }
+            let _guard = Guard(&self);
+            loop {
+                let job = {
+                    let mut s = self.pub_state();
+                    loop {
+                        if let Some(job) = s.queued.take() {
+                            break job;
+                        }
+                        if s.shutdown {
+                            return;
+                        }
+                        s = self.wake_worker.wait(s).unwrap_or_else(PoisonError::into_inner);
+                    }
+                };
+                // Decode and PNG-encode off-lock so frames and other clipboard operations never stall.
+                let prepared = prepare_picture(&job.bytes);
+                if !self.is_current(job.generation) {
+                    continue;
+                }
+                let (flavors, error) = picture_flavors(prepared, job.html, &job.text);
+                let mut inner = self.clipboard();
+                if !self.is_current(job.generation) {
+                    continue;
+                }
+                let (published, fallback_text) = if flavors.is_empty() {
+                    (false, None)
+                } else {
+                    match inner.write(&flavors) {
+                        Ok(Written::Written) => (true, None),
+                        Ok(Written::Fenced) => (false, None),
+                        Err(e) => {
+                            log::warn!("clipboard: {e}");
+                            let fallback =
+                                matches!(e, ClipboardError::Unavailable).then(|| (!job.text.is_empty()).then(|| job.text.clone())).flatten();
+                            (false, fallback)
+                        }
+                    }
+                };
+                self.store_done(Done { generation: job.generation, published, fallback_text, error });
+                drop(inner);
+                job.ctx.request_repaint();
+            }
+        }
+    }
+
+    struct AsyncBackend {
+        state: Arc<AsyncState>,
+        readable_any_time: bool,
+    }
+
+    impl Drop for AsyncBackend {
+        fn drop(&mut self) {
+            let worker = {
+                let mut s = self.state.pub_state();
+                s.shutdown = true;
+                s.queued = None;
+                s.pending_gen = None;
+                self.state.wake_worker.notify_all();
+                self.state.wake_settled.notify_all();
+                s.worker.take()
+            };
+            if let Some(worker) = worker {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    impl ClipboardBackend for AsyncBackend {
+        fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+            let generation = self.state.begin_sync_write();
+            let mut inner = self.state.clipboard();
+            if !self.state.is_current(generation) {
+                return Ok(0);
+            }
+            let _ = inner.write(flavors)?;
+            Ok(0)
+        }
+
+        fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
+            self.state.clipboard().backend_mut().read(mimes, limit)
+        }
+
+        fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+            self.state.clipboard().backend_mut().read_image(limit)
+        }
+
+        fn read_files(&mut self, limit: usize) -> Result<Option<Vec<PathBuf>>, ClipboardError> {
+            self.state.clipboard().backend_mut().read_files(limit)
+        }
+
+        fn has(&mut self, mimes: &[&str]) -> bool {
+            self.state.clipboard().backend_mut().has(mimes)
+        }
+
+        fn has_in_background(&mut self, mimes: &[&str]) -> bool {
+            self.state.clipboard().backend_mut().has_in_background(mimes)
+        }
+
+        fn read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<LaterRead>, ClipboardError> {
+            self.state.clipboard().backend_mut().read_later(mimes, limit)
+        }
+
+        fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
+            self.state.clipboard().backend_mut().try_read_later(mimes, limit)
+        }
+
+        fn readable_any_time(&self) -> bool {
+            self.readable_any_time
+        }
+
+        fn offer(&mut self, flavors: Vec<Flavor>) {
+            self.state.clipboard().backend_mut().offer(flavors);
+        }
+
+        fn formats(&mut self) -> Vec<String> {
+            self.state.clipboard().backend_mut().formats()
+        }
+
+        fn owns(&mut self) -> Option<bool> {
+            Some(self.state.clipboard().holds_ours())
+        }
+
+        fn take_arrived(&mut self) -> bool {
+            false
+        }
+    }
+
+    fn state_id() -> egui::Id {
+        egui::Id::unique("wordcraft-clipboard-offers")
+    }
+
+    pub(super) fn state(ctx: &egui::Context) -> Option<Arc<AsyncState>> {
+        ctx.data(|d| d.get_temp::<Arc<AsyncState>>(state_id()))
+    }
+
+    pub(super) fn wrap(ctx: &egui::Context, backend: impl ClipboardBackend + 'static) -> Clipboard {
+        let readable_any_time = backend.readable_any_time();
+        let state = Arc::new(AsyncState::new(backend));
+        ctx.data_mut(|d| d.insert_temp(state_id(), Arc::clone(&state)));
+        Clipboard::new(AsyncBackend { state, readable_any_time })
+    }
+
+    /// Decode and PNG-encode a large raster picture off-lock before acquiring the clipboard mutex.
+    fn prepare_picture(bytes: &[u8]) -> Result<(ClipboardImage, Option<Vec<u8>>), String> {
+        let img = super::decode_dynamic(bytes)?;
+        let png = wordcraft_geom::picture::encode_png(&img).ok();
+        let rgba = img.into_rgba8();
+        let image = ClipboardImage { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() };
+        if !image.is_whole() {
+            return Err("the picture's size doesn't match its pixels".into());
+        }
+        Ok((image, png))
+    }
+
+    fn picture_flavors(
+        prepared: Result<(ClipboardImage, Option<Vec<u8>>), String>,
+        html: Option<Arc<str>>,
+        text: &str,
+    ) -> (Vec<Flavor>, Option<String>) {
+        let rest = [html.map(|h| Flavor::new(HTML, h.as_bytes().to_vec())), (!text.is_empty()).then(|| Flavor::text(text))].into_iter().flatten();
+        match prepared {
+            Ok((image, png)) => {
+                let flavors = std::iter::once(Flavor::rgba8(&image)).chain(png.map(|p| Flavor::new(PNG, p))).chain(rest).collect();
+                (flavors, None)
+            }
+            Err(e) => (rest.collect(), Some(format!("Couldn't copy the picture to the system clipboard: {e}"))),
         }
     }
 }
 
-/// Offer a copied picture (or why it couldn't be decoded) with its HTML and text.
+/// Wrap `backend` in an ordered background-capable clipboard and register its publisher on `ctx`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn async_clipboard(
+    ctx: &egui::Context,
+    backend: impl craft::platform::clipboard::ClipboardBackend + 'static,
+) -> craft::platform::clipboard::Clipboard {
+    async_offer::wrap(ctx, backend)
+}
+
+fn holds_ours(ctx: &egui::Context, clip: &ClipboardHandle) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(state) = async_offer::state(ctx) {
+        return state.holds_ours();
+    }
+    clip.holds_ours()
+}
+
+fn cancel_pending(ctx: &egui::Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(state) = async_offer::state(ctx) {
+        let _ = state.begin_sync_write();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = ctx;
+}
+
+/// Wait for any pending background picture offer to settle, then apply its completion.
+fn settle_pending(app: &mut WordApp, ctx: &egui::Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(state) = async_offer::state(ctx) {
+        state.wait_settled();
+        poll(app, ctx);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, ctx);
+}
+
+/// Take what a finished background offer left: ownership, any fallback copy, and any error,
+/// unless a newer copy has started since. Runs every frame.
+pub(crate) fn poll(app: &mut WordApp, ctx: &egui::Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(done) = async_offer::state(ctx).and_then(|s| s.take_done()) {
+        app.clipboard_published = done.published;
+        if let Some(text) = done.fallback_text {
+            ctx.copy_text(text.to_string());
+        }
+        if let Some(e) = done.error {
+            app.status(e);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, ctx);
+}
+
+/// Offer a copied picture (or why it couldn't be decoded) with its HTML and text on the UI thread.
 fn offer_picture(ctx: &egui::Context, image: Result<egui::ColorImage, String>, html: Option<Arc<str>>, text: Arc<str>) -> (bool, Option<String>) {
     let rest = [html.map(ClipItem::Html), (!text.is_empty()).then(|| ClipItem::Text(text.clone()))].into_iter().flatten();
     match image {
@@ -255,7 +595,12 @@ fn offer_picture(ctx: &egui::Context, image: Result<egui::ColorImage, String>, h
             let error = Some(format!("Couldn't copy the picture to the system clipboard: {e}"));
             let items: Vec<ClipItem> = rest.collect();
             // An empty offer would clear the system clipboard; leave it alone instead.
-            (!items.is_empty() && offer_or_copy_text(ctx, &items, &text), error)
+            if items.is_empty() {
+                cancel_pending(ctx);
+                (false, error)
+            } else {
+                (offer_or_copy_text(ctx, &items, &text), error)
+            }
         }
     }
 }
@@ -264,8 +609,8 @@ fn offer_picture(ctx: &egui::Context, image: Result<egui::ColorImage, String>, h
 /// HTML and text; anything else as text, HTML and RTF (equations as MathML, #816; a lone
 /// equation in the MathML formats too, #1297; formatting for other programs, #1523).
 ///
-/// A large raster picture is decoded and offered on a background thread, at full size, so the PNG
-/// encoding doesn't freeze the window (#7137); [`poll`] takes the outcome.
+/// A large raster picture is decoded, PNG-encoded, and offered on the background publisher, at
+/// full size, so encoding doesn't freeze the window (#7137); [`poll`] takes the outcome.
 ///
 /// When `r` contains no copied content (e.g. Copy on a collapsed selection),
 /// this does nothing: it avoids overwriting external clipboard contents with
@@ -277,23 +622,12 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
     let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("");
     let item = |make: fn(Arc<str>) -> ClipItem, text: &str| (!text.is_empty()).then(|| make(Arc::from(text)));
     let html = (!s("html").is_empty() && s("html").len() <= MAX_PASTE_BYTES).then(|| Arc::<str>::from(s("html")));
-    // A newer copy than any background offer still running.
-    let bg = background(ctx);
-    let generation = bg.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let items: Vec<ClipItem> = match copied_image(app) {
-        Some(Copied::Large(bytes)) if !cfg!(target_arch = "wasm32") => {
-            let (ctx, text) = (ctx.clone(), Arc::<str>::from(s("text")));
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(Copied::Large(bytes))
+            if async_offer::state(ctx).is_some_and(|state| state.enqueue_picture(ctx, bytes.clone(), html.clone(), Arc::from(s("text")))) =>
+        {
             app.clipboard_published = false;
-            std::thread::spawn(move || {
-                let image = decode_image(&bytes);
-                // A copy made since has the clipboard, and this one's picture is out of date.
-                if bg.generation.load(Ordering::SeqCst) != generation {
-                    return;
-                }
-                let (published, error) = offer_picture(&ctx, image, html, text);
-                *bg.done.lock().unwrap_or_else(PoisonError::into_inner) = Some(Done { generation, published, error });
-                ctx.request_repaint();
-            });
             return;
         }
         Some(picture) => {
@@ -379,8 +713,8 @@ fn is_large_bitmap(w: u32, h: u32) -> bool {
     w as usize > MAX_BITMAP_SIDE || h as usize > MAX_BITMAP_SIDE || (w as usize).checked_mul(h as usize).is_none_or(|n| n > MAX_BITMAP_PIXELS)
 }
 
-/// Decode raster image bytes into an unpremultiplied RGBA8 image under bounded size limits.
-fn decode_image(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+/// Decode raster image bytes under bounded size limits.
+fn decode_dynamic(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     if bytes.len() as u64 > paste_picture::MAX_FILE_BYTES {
         return Err("the picture file is larger than 200 MB".into());
     }
@@ -390,8 +724,12 @@ fn decode_image(bytes: &[u8]) -> Result<egui::ColorImage, String> {
         return Err(format!("the picture is too large to copy ({w} × {h} pixels)"));
     }
     let budget = (MAX_PIXELS as u64).saturating_mul(8);
-    let img = wordcraft_geom::picture::decode_for_drawing(bytes, budget, MAX_SIDE as u32).map_err(|e| e.to_string())?;
-    let rgba = img.into_rgba8();
+    wordcraft_geom::picture::decode_for_drawing(bytes, budget, MAX_SIDE as u32).map_err(|e| e.to_string())
+}
+
+/// Decode raster image bytes into an unpremultiplied RGBA8 image under bounded size limits.
+fn decode_image(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+    let rgba = decode_dynamic(bytes)?.into_rgba8();
     let (w, h) = (rgba.width() as usize, rgba.height() as usize);
     color_image(w, h, &rgba.into_raw())
 }
@@ -445,7 +783,9 @@ pub(crate) fn explain(app: &mut WordApp, id: &str, r: Result<Value, String>) -> 
 pub(crate) mod testing {
     use std::path::PathBuf;
 
-    use craft::platform::clipboard::{Clipboard, ClipboardBackend, ClipboardError, ClipboardImage, Flavor, MemoryClipboard, RGBA8, URI_LIST};
+    #[cfg(target_arch = "wasm32")]
+    use craft::platform::clipboard::Clipboard;
+    use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, MemoryClipboard, RGBA8, URI_LIST};
     use wordcraft_engine::Session;
 
     use crate::{Services, WordApp};
@@ -497,11 +837,15 @@ pub(crate) mod testing {
 
     /// Supply a backend read error for bitmap offers the memory clipboard would treat as absent.
     pub(crate) fn app_holding_with_image_error(flavors: &[Flavor], image_error: Option<&'static str>) -> WordApp {
-        let mut clipboard = Clipboard::new(FilesClipboard(MemoryClipboard::default(), image_error));
+        let mut backend = FilesClipboard(MemoryClipboard::default(), image_error);
         if !flavors.is_empty() {
-            let _ = clipboard.write(flavors).unwrap();
+            let _ = backend.write(flavors).unwrap();
         }
         let ctx = egui::Context::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        let clipboard = super::async_clipboard(&ctx, backend);
+        #[cfg(target_arch = "wasm32")]
+        let clipboard = Clipboard::new(backend);
         // PLAN: assumed craft::ui::install(&Context, InstallSpec) and craft::ui::testing::install_spec() from craft-ui-contract
         craft::ui::install(&ctx, crate::test_harness::install_spec().clipboard(clipboard)).unwrap();
         let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
@@ -641,12 +985,7 @@ mod tests {
     /// Wait for a background picture offer to finish and take its outcome, as the frame loop does.
     fn settle(a: &mut WordApp) {
         let ctx = a.ctx.clone().unwrap();
-        let bg = background(&ctx);
-        let start = std::time::Instant::now();
-        while bg.done.lock().unwrap().is_none() && start.elapsed() < std::time::Duration::from_secs(30) {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        poll(a, &ctx);
+        settle_pending(a, &ctx);
     }
 
     fn app_with_copied_picture() -> WordApp {
@@ -757,10 +1096,197 @@ mod tests {
         let _ = handle(&a).unwrap().offer(&[ClipItem::Text(Arc::from("before"))]).unwrap();
         a.clipboard_published = true;
         put_result(&mut a, &ctx, &r);
+        settle(&mut a);
         assert!(!a.clipboard_published);
+        assert!(a.status.as_ref().is_some_and(|s| s.text.contains("too large")));
         let clip = handle(&a).unwrap();
         let text = clip.read(&[TEXT]).unwrap().unwrap();
         assert_eq!(text.data, b"before");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod async_tests {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        use super::*;
+        use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, MemoryClipboard, PNG, TEXT};
+
+        struct BlockingClipboard {
+            inner: MemoryClipboard,
+            gate: Arc<(Mutex<bool>, Condvar)>,
+            entered: Arc<(Mutex<bool>, Condvar)>,
+            saw_png: Arc<AtomicBool>,
+        }
+
+        impl ClipboardBackend for BlockingClipboard {
+            fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+                if flavors.iter().any(|f| f.mime == PNG) {
+                    self.saw_png.store(true, Ordering::SeqCst);
+                }
+                {
+                    let (lock, cv) = &*self.entered;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (lock, cv) = &*self.gate;
+                let mut blocked = lock.lock().unwrap();
+                while *blocked {
+                    blocked = cv.wait(blocked).unwrap();
+                }
+                self.inner.write(flavors)
+            }
+            fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
+                self.inner.read(mimes, limit)
+            }
+            fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+                self.inner.read_image(limit)
+            }
+            fn read_files(&mut self, limit: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+                self.inner.read_files(limit)
+            }
+            fn has(&mut self, mimes: &[&str]) -> bool {
+                self.inner.has(mimes)
+            }
+            fn formats(&mut self) -> Vec<String> {
+                self.inner.formats()
+            }
+        }
+
+        fn blocking_app(initial: &[Flavor]) -> (WordApp, Arc<(Mutex<bool>, Condvar)>, Arc<(Mutex<bool>, Condvar)>, Arc<AtomicBool>) {
+            let mut inner = MemoryClipboard::default();
+            if !initial.is_empty() {
+                let _ = inner.write(initial).unwrap();
+            }
+            let gate = Arc::new((Mutex::new(true), Condvar::new()));
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let saw_png = Arc::new(AtomicBool::new(false));
+            let ctx = egui::Context::default();
+            let clipboard = async_clipboard(
+                &ctx,
+                BlockingClipboard { inner, gate: Arc::clone(&gate), entered: Arc::clone(&entered), saw_png: Arc::clone(&saw_png) },
+            );
+            craft::ui::install(&ctx, crate::test_harness::install_spec().clipboard(clipboard)).unwrap();
+            let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+            a.ctx = Some(ctx);
+            (a, gate, entered, saw_png)
+        }
+
+        fn large_jpeg() -> Vec<u8> {
+            let rgb = vec![120u8; 3000 * 2000 * 3];
+            wordcraft_geom::picture::encode_jpeg(&rgb, 3000, 2000, 80).unwrap()
+        }
+
+        fn wait_flag(flag: &(Mutex<bool>, Condvar)) {
+            let (lock, cv) = flag;
+            let mut v = lock.lock().unwrap();
+            while !*v {
+                v = cv.wait(v).unwrap();
+            }
+        }
+
+        fn release_gate(gate: &(Mutex<bool>, Condvar)) {
+            let (lock, cv) = gate;
+            *lock.lock().unwrap() = false;
+            cv.notify_all();
+        }
+
+        /// While a large picture offer is writing on the worker thread, per-frame `before_input`
+        /// (`clipboard::begin_frame` -> `take_arrived_paste`) and UI passes neither block nor
+        /// trip pass-state checks, and PNG encoding is already prepared before the write lock.
+        #[test]
+        fn large_picture_background_write_does_not_block_frames_or_touch_pass_state() {
+            let (mut a, gate, entered, saw_png) = blocking_app(&[]);
+            let jpg = large_jpeg();
+            let data = wordcraft_engine::cmd::insert::base64_encode(&jpg);
+            a.run("insert.picture", json!({"data": data})).unwrap();
+            a.run("select.all", json!({})).unwrap();
+            a.run("edit.copy", json!({})).unwrap();
+            assert!(!a.clipboard_published, "unfinished native offer must not be marked published");
+
+            wait_flag(&entered);
+            assert!(saw_png.load(Ordering::SeqCst), "PNG should be pre-encoded before acquiring the write lock");
+
+            // A full frame setup (`embed::before_input` -> `clipboard::begin_frame`) must not block
+            // while the worker holds the backend write lock.
+            let ctx = a.ctx.clone().unwrap();
+            craft::ui::shell::embed::before_input(&ctx, |out| a.frame_input(out));
+            // Completing the worker write during an active UI pass must not access pass_state or fence.
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                release_gate(&gate);
+                settle_pending(&mut a, ui.ctx());
+            });
+            out.textures_delta.clear();
+            assert!(a.clipboard_published);
+            assert!(handle(&a).unwrap().read_image().unwrap().is_some());
+        }
+
+        /// Pasting while a large picture offer is still in flight settles the offer and pastes the
+        /// newly copied private fragment rather than the previous system clipboard contents.
+        #[test]
+        fn paste_during_pending_large_picture_uses_new_fragment_not_previous_clipboard() {
+            let (mut a, gate, entered, _) = blocking_app(&[Flavor::text("before")]);
+            let jpg = large_jpeg();
+            let data = wordcraft_engine::cmd::insert::base64_encode(&jpg);
+            a.run("insert.picture", json!({"data": data})).unwrap();
+            a.run("select.all", json!({})).unwrap();
+            a.run("edit.copy", json!({})).unwrap();
+            assert!(!a.clipboard_published);
+            wait_flag(&entered);
+
+            // Release the worker shortly after Paste starts so Paste must wait for it to settle.
+            let gate_bg = Arc::clone(&gate);
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                release_gate(&gate_bg);
+            });
+            a.run("document.setText", json!({"text": ""})).unwrap();
+            a.run("edit.paste", json!({})).unwrap();
+            releaser.join().unwrap();
+
+            assert!(a.clipboard_published);
+            assert_eq!(a.session.doc.media.len(), 1);
+            assert_eq!(a.session.doc.media.values().next().unwrap().as_slice(), jpg.as_slice());
+        }
+
+        /// A newer synchronous text copy ordered against an in-flight background picture wins on
+        /// the clipboard, and a stale completion cannot overwrite a newer completion or its error.
+        #[test]
+        fn newer_copy_wins_over_in_flight_picture_and_stale_done_is_rejected() {
+            let (mut a, gate, entered, _) = blocking_app(&[]);
+            let jpg = large_jpeg();
+            let data = wordcraft_engine::cmd::insert::base64_encode(&jpg);
+            a.run("insert.picture", json!({"data": data})).unwrap();
+            a.run("select.all", json!({})).unwrap();
+            a.run("edit.copy", json!({})).unwrap();
+            wait_flag(&entered);
+
+            let gate_bg = Arc::clone(&gate);
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                release_gate(&gate_bg);
+            });
+            a.run("document.setText", json!({"text": "newer"})).unwrap();
+            a.run("select.all", json!({})).unwrap();
+            a.run("edit.copy", json!({})).unwrap();
+            releaser.join().unwrap();
+
+            let ctx = a.ctx.clone().unwrap();
+            poll(&mut a, &ctx);
+            assert!(a.clipboard_published);
+            assert_eq!(handle(&a).unwrap().read(&[TEXT]).unwrap().unwrap().data, b"newer");
+
+            // Direct check: a stale Done must not replace the current generation's Done or error.
+            let state = async_offer::state(&ctx).unwrap();
+            let older = state.begin_sync_write();
+            let newer = state.begin_sync_write();
+            state.store_done(async_offer::Done { generation: newer, published: false, fallback_text: None, error: Some("newer error".into()) });
+            state.store_done(async_offer::Done { generation: older, published: true, fallback_text: None, error: None });
+            let kept = state.take_done().expect("current completion preserved");
+            assert_eq!(kept.generation, newer);
+            assert!(!kept.published);
+            assert_eq!(kept.error.as_deref(), Some("newer error"));
+        }
     }
 
     #[test]
