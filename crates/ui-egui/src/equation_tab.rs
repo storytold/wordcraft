@@ -209,6 +209,72 @@ fn structure_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp, gallery_i
     }
 }
 
+/// Inserts one frequently used template directly at the active equation caret.
+fn quick_insert_button(ui: &mut Ui, app: &mut WordApp, id: &str, label: &str, picture: &str) {
+    let thumbs = math_thumbnails(ui.ctx());
+    let source = MathSource::new(parse_linear(picture), false, 12.0, [5, 4], ink(ui));
+    let face = Button::new(tl!(label).to_string())
+        .picture(source.thumb_aspect(), math_picture(tl!(label).to_string(), math_key(&format!("quick:{id}")), &thumbs, &source))
+        .arrangement(Arrangement::Stacked)
+        .tooltip(tl!(label).to_string());
+    if face.show(ui).response.clicked() {
+        let _ = app.run("equation.insertStructure", json!({"id": id}));
+        app.canvas.focus_page(ui.ctx());
+    }
+}
+
+/// The compact toolbar's structures picker, with each existing gallery kept in its own menu.
+fn quick_structures_menu(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
+    for g in STRUCTURES {
+        let label = g.label.replace('\n', " ");
+        math_menu_button(ui, button_picture(g.id), &label, |ui, cx| structure_menu(ui, cx, app, g.id));
+    }
+}
+
+/// The compact toolbar's symbol menu, reusing the current per-window symbol set and the full set picker.
+fn quick_symbols_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
+    let set = app.equation_symbol_set.min(SYMBOL_SETS.len().saturating_sub(1));
+    let mut chosen = None;
+    Row::new().wrap(true).gap(Gap::Tight).show(ui, |ui, _| {
+        for (i, (name, _)) in SYMBOL_SETS.iter().enumerate() {
+            if ToggleButton::new(tl!(name).to_string(), Bind::given(i == set)).show(ui).response.clicked() {
+                chosen = Some(i);
+            }
+        }
+    });
+    if let Some(i) = chosen {
+        app.equation_symbol_set = i;
+    }
+    craft::ui::display::Divider::horizontal().show(ui);
+    let shown = app.equation_symbol_set.min(SYMBOL_SETS.len().saturating_sub(1));
+    let Some((name, chars)) = SYMBOL_SETS.get(shown) else { return };
+    let chars: Vec<char> = chars.chars().collect();
+    let ink = ink(ui);
+    let sources: Vec<MathSource> = chars.iter().map(|c| symbol_source(*c, ink)).collect();
+    let tiles: Vec<(String, String)> =
+        chars.iter().map(|c| (symbol_tooltip(*c, &math_placeholder(ui, &c.to_string())), format!("sym:{c}"))).collect();
+    let spec = TileSpec { columns: 12, caption: CaptionPlace::None, thumb_size: Some(ThumbSize::Medium), thumb_zoom: None, current: None };
+    if let Some(c) = math_grid(ui, name, spec, &tiles, &sources).and_then(|i| chars.get(i)) {
+        let _ = app.run("equation.insertSymbol", json!({"char": c.to_string()}));
+        app.canvas.focus_page(ui.ctx());
+        cx.request_close();
+    }
+}
+
+/// Compact one-click equation tools and the full existing category galleries.
+pub(crate) fn quick_toolbar(ui: &mut Ui, app: &mut WordApp) {
+    Row::new().wrap(true).gap(Gap::Tight).show(ui, |ui, _| {
+        quick_insert_button(ui, app, "frac.stacked", "Fraction", "⬚/⬚");
+        quick_insert_button(ui, app, "script.sup", "Superscript", "⬚^⬚");
+        quick_insert_button(ui, app, "rad.sqrt", "Square Root", "√⬚");
+        quick_insert_button(ui, app, "int.plain", "Integral", "∫▒⬚");
+        let structures = Button::new(tl!("More structures").to_string()).tooltip(tl!("More structures").to_string());
+        let _ = menu_button(ui, structures, tl!("More structures").to_string(), None, |ui, cx| quick_structures_menu(ui, cx, app));
+        let symbols = Button::new(tl!("Symbols").to_string()).icon(crate::icons::spec("symbol"));
+        let _ = menu_button(ui, symbols, tl!("Symbols").to_string(), None, |ui, cx| quick_symbols_menu(ui, cx, app));
+    });
+}
+
 /// The ready-made equations (Insert › Equation and Equation › Equation).
 fn builtin_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
     MenuItem::heading(tl!("Built-In").to_string()).show(ui);

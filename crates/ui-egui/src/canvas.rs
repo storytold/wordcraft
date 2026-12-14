@@ -39,6 +39,7 @@ pub(crate) mod context_menu;
 pub(crate) use context_menu::issue_heading;
 mod cursor;
 mod equation_frame;
+mod equation_toolbar;
 mod geometry;
 mod gridlines;
 mod hf_boundary;
@@ -926,6 +927,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             hf_boundary::show(app, ui, layout, body);
             crate::content_controls::show(app, ui, layout, body);
             strip_click = equation_frame::show(app, ui, layout, body);
+            equation_toolbar::show(app, ui, layout, body);
             crate::crop::show(app, ui, layout, body);
             crate::objects::show(app, ui, layout, body);
             // Shown after the selection areas: across controls the later one is on top of a press, and a border

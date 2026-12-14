@@ -6,6 +6,18 @@ fn app() -> WordApp {
     WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Services::default())
 }
 
+#[test]
+fn quick_math_toolbar_preference_defaults_visible_and_roundtrips_independently() {
+    let mut prefs = Prefs::default();
+    assert!(prefs.math_toolbar);
+    assert!(prefs.mini_toolbar);
+    prefs.math_toolbar = false;
+    let encoded = serde_json::to_vec(&prefs).unwrap();
+    let restored: Prefs = serde_json::from_slice(&encoded).unwrap();
+    assert!(!restored.math_toolbar);
+    assert!(restored.mini_toolbar, "hiding the math toolbar does not change text selection controls");
+}
+
 fn store_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("wc-prefs-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
