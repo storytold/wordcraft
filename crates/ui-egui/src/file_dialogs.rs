@@ -571,9 +571,11 @@ impl WordApp {
 
     /// An export failed or was refused: say so on the status bar and, for the Export page,
     /// there too, since Backstage's render loop skips the status bar (callers drop the result).
+    /// Screen readers hear it through the polite live region: focus stays on the format button.
     fn fail_export(&mut self, error: String) -> String {
         self.status(error.clone());
         self.export_error = error.clone();
+        crate::announce::say(self, error.clone());
         error
     }
 
