@@ -165,6 +165,12 @@ impl Windows {
         self.list.active().map(WindowId::get)
     }
 
+    /// The overlay layer the drawn window is itself, when it has one (every window but the root's
+    /// own viewport). It takes keys as a focus scope, yet it is the window, not something over it.
+    pub(crate) fn shown_layer(&self) -> egui::Id {
+        window_container_id(self.shown)
+    }
+
     /// The key of the window drawn now: `main` for the root entry, else one of its own, so two
     /// windows never share a placement or shell key.
     pub(crate) fn window_key(&self) -> WindowKey {
@@ -347,7 +353,11 @@ impl WordApp {
             return;
         }
         let view = self.session.copy_view();
+        // The copy has the caret of this window, which has published it: the new window doesn't
+        // offer it to the primary selection again.
+        let shared = self.shared_selection.clone();
         self.open_window(self.shown_document, Some(view));
+        self.shared_selection = shared;
     }
 
     /// The window that comes forward when the drawn window closes and other windows show its
@@ -365,7 +375,12 @@ impl WordApp {
     /// Whether command `id` (File › Close) closes the drawn window alone, asking nothing: other
     /// windows show its document. Quitting closes documents, not windows.
     pub(crate) fn closes_only_its_window(&self, id: &str, params: &Value) -> bool {
-        id == "file.close" && params.get("quit").and_then(Value::as_bool) != Some(true) && self.other_window_on_document().is_some()
+        (id == "file.close"
+            || (id == "ui.backstage"
+                && params.get("page").and_then(Value::as_str) == Some("close")
+                && params.get("value").and_then(Value::as_bool) != Some(false)))
+            && params.get("quit").and_then(Value::as_bool) != Some(true)
+            && self.other_window_on_document().is_some()
     }
 
     /// Close the drawn window alone: other windows show its document, which stays open as it is.

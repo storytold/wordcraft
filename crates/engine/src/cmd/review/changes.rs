@@ -376,6 +376,29 @@ fn resolved_offset(s: &Session, end: &Pos, accept: bool) -> usize {
     end.off - removed
 }
 
+/// After rejecting a paragraph at index 0 of a table cell, the following nested table slides
+/// into index 0. `saturating_sub(1)` then names that table, and `Document::clamp` moves the caret
+/// to the preceding paragraph *outside* the cell (#10131 review 4907467508). When no preceding
+/// sibling exists, pick an explicit text boundary inside the same cell instead. Only cell paths
+/// (a parent whose length is a nonzero multiple of three) at index 0 are redirected; nonzero
+/// indices keep the caller's preceding-paragraph behaviour.
+fn removed_first_cell_boundary(doc: &wordcraft_doc::Document, story: StoryRef, path: &wordcraft_doc::Path) -> Option<Pos> {
+    if path.last() != 0 {
+        return None;
+    }
+    let parent = path.parent();
+    if parent.is_empty() || !parent.len().is_multiple_of(3) {
+        return None;
+    }
+    let all = doc.para_paths(story);
+    // Prefer a direct paragraph of the cell; only fall back to one nested inside it.
+    let inside = all
+        .iter()
+        .find(|p| p.0.len() == parent.len() + 1 && p.0.starts_with(parent))
+        .or_else(|| all.iter().find(|p| p.0.len() > parent.len() && p.0.starts_with(parent)))?;
+    Some(Pos { story, path: (*inside).clone(), off: 0 })
+}
+
 /// The next paragraph has moved into `path` (empty removal) or been appended to its surviving
 /// prefix (join). Later siblings, including a table containing an endpoint, shift one block back.
 fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, prefix_len: usize, offsets: &mut [usize; 2]) {
@@ -404,10 +427,18 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
             if s.doc.para(story, path).is_none()
                 && s.doc.block(story, path).is_some_and(|b| matches!(b, wordcraft_doc::Block::Table(_)))
             {
-                let previous = path.with_last(path.last().saturating_sub(1));
-                let end_off = s.doc.para(story, &previous).map_or(0, Paragraph::len);
-                end.path = previous;
-                *offset = end_off;
+                // #10131 review 4907467508: at a cell's first block, saturating_sub(1) keeps the
+                // nested table's path, so clamping would jump outside the cell. Use a real text
+                // boundary inside it; nonzero indices still use the preceding paragraph's end.
+                if let Some(boundary) = removed_first_cell_boundary(&s.doc, story, path) {
+                    end.path = boundary.path;
+                    *offset = boundary.off;
+                } else {
+                    let previous = path.with_last(path.last().saturating_sub(1));
+                    let end_off = s.doc.para(story, &previous).map_or(0, Paragraph::len);
+                    end.path = previous;
+                    *offset = end_off;
+                }
             } else {
                 *offset = (*offset).min(prefix_len);
             }
@@ -1165,9 +1196,16 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     if s.doc.para(a.story, &a.path).is_none()
         && s.doc.block(a.story, &a.path).is_some_and(|b| matches!(b, wordcraft_doc::Block::Table(_)))
     {
-        let previous = a.path.with_last(a.path.last().saturating_sub(1));
-        if let Some(p) = s.doc.para(a.story, &previous) {
-            a = Pos { path: previous, off: p.len(), ..a };
+        // #10131 review 4907467508: rejecting the first block of a cell leaves a table at that
+        // path; use a text boundary inside the cell rather than clamping to the paragraph before
+        // the whole table (outside the cell). Nonzero indices keep the preceding paragraph.
+        if let Some(boundary) = removed_first_cell_boundary(&s.doc, a.story, &a.path) {
+            a = boundary;
+        } else {
+            let previous = a.path.with_last(a.path.last().saturating_sub(1));
+            if let Some(p) = s.doc.para(a.story, &previous) {
+                a = Pos { path: previous, off: p.len(), ..a };
+            }
         }
     }
     s.sel = Selection::caret(a);

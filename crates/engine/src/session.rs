@@ -93,11 +93,15 @@ pub struct Session {
     /// The list definitions at Copy or Cut, paired with [`Self::clipboard_styles`] so imported
     /// styles keep their numbering references.
     pub(crate) clipboard_numbering: Option<Arc<wordcraft_doc::Numbering>>,
-    /// Last numbering import keyed by the source `Arc` pointer. Two equivalent lists in one
-    /// snapshot must keep their destination mapping across repeated pastes instead of swapping
-    /// when a previously allocated id starts to look like a same-ID match (#10131 review 4904552758).
+    /// Last numbering import keyed by (destination document id, source `Arc` pointer). Two
+    /// equivalent lists in one snapshot must keep their destination mapping across repeated
+    /// pastes instead of swapping when a previously allocated id starts to look like a same-ID
+    /// match (#10131 review 4904552758). The destination id is part of the key because switching
+    /// documents keeps this cache: X's mapping must not be replayed into an equivalent Y
+    /// (#10131 review 4907331714).
     pub(crate) numbering_import_cache: Option<(
-        usize,
+        u64,   // destination document id
+        usize, // source numbering `Arc` pointer
         std::collections::BTreeMap<u32, u32>, // source abstract id → destination abstract id
         std::collections::BTreeMap<u32, u32>, // source num id → destination num id
     )>,
@@ -181,6 +185,8 @@ pub struct Session {
     untitled: u32,
     /// `rev` when the document was made, for [`Session::is_untouched_blank`].
     made_rev: u64,
+    /// Bumped by every password change ([`Session::password_rev`]); not a revision of the text.
+    password_rev: u64,
     /// What Restrict Editing's outright refusals depend on, for greying out commands
     /// ([`Session::why_disabled`]): computed once per document, revision and author instead of
     /// for every button on every frame.

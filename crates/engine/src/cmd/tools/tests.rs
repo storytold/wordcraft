@@ -2057,6 +2057,29 @@ fn macros_record_and_run() {
     s.run("edit.repeat", &json!({})).unwrap();
 }
 
+/// #10131 review 4907467470: nav.select is pure but must be recorded, or a macro replaying it
+/// applies the following format to the playback caret instead of the recorded section.
+#[test]
+fn macro_records_nav_select() {
+    let mut s = Session::new(Document::from_text("One\nTwo\nThree"));
+    // Two sections: a heading at block 0 and its body at block 1.
+    let at = crate::Selection::caret(wordcraft_doc::Pos::body(0, 0));
+    s.set_selection(at);
+    s.run("para.heading1", &json!({})).unwrap();
+    s.run("tools.recordMacro", &json!({"name": "centerSection"})).unwrap();
+    s.run("nav.select", &json!({"path": [0]})).unwrap();
+    s.run("para.alignCenter", &json!({})).unwrap();
+    s.run("tools.recordMacro", &json!({})).unwrap();
+    let macros = s.run("tools.macros", &json!({})).unwrap();
+    let cmds: Vec<_> = macros["centerSection"].as_array().unwrap().iter().map(|st| st["command"].as_str().unwrap()).collect();
+    assert_eq!(cmds, ["nav.select", "para.alignCenter"], "nav.select must be recorded: {macros}");
+    // Replay from a different paragraph. Without nav.select in the macro the selection would stay
+    // at the playback caret; with it, playback reselects the recorded section before formatting.
+    s.set_selection(crate::Selection::caret(wordcraft_doc::Pos::body(2, 0)));
+    s.run("tools.macros", &json!({"run": "centerSection"})).unwrap();
+    assert_eq!(s.sel.anchor.path, wordcraft_doc::Path::top(0), "playback reselects the recorded section");
+}
+
 #[test]
 fn autocorrect_on_space() {
     let mut s = Session::new(Document::new());
@@ -3638,4 +3661,31 @@ fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
     assert!(runs.iter().any(|(t, ins, _)| *t == "四" && ins.is_some()), "四 must be marked as inserted");
     assert!(runs.iter().any(|(t, ins, del)| t.contains("会议改到周") && ins.is_none() && del.is_none()));
     assert!(runs.iter().any(|(t, ins, del)| t.contains("下午。") && ins.is_none() && del.is_none()));
+}
+
+/// #5861: Verifies that WordBuilder borrows source text and CharProps references without cloning.
+#[test]
+fn compare_tokens_borrow_source_text_and_char_props_without_cloning() {
+    let mut p = Paragraph::with_text("alpha beta gamma", CharProps::default());
+    let _ = p.format(6, 8, &|c| c.bold = Some(true));
+    let (count, borrowed, single_run, tok_size) = super::token_borrowing_stats(&p, false);
+    assert_eq!(count, 3);
+    assert_eq!(borrowed, 3);
+    assert_eq!(single_run, 2);
+    assert!(tok_size < std::mem::size_of::<CharProps>());
+
+    let mut orig = Document::from_text("prepost keep");
+    if let Block::Para(para) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = para.insert_object(
+            3,
+            InlineObject::Field { instr: "DATE".into(), result: "X".into(), locked: false, dirty: false, code: false, form: String::new() },
+            &CharProps { bold: Some(true), ..Default::default() },
+        );
+    }
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"text": "other keep"})).unwrap();
+    let compared = s.doc.body[0].as_para().unwrap();
+    assert!(compared.run_ranges().any(|(r, c)| c.del.is_some() && compared.text[r].contains('X')));
+    assert!(compared.run_ranges().any(|(r, c)| c.del.is_some() && c.bold == Some(true) && compared.text[r].contains('X')));
+    assert!(compared.run_ranges().any(|(r, c)| c.ins.is_some() && compared.text[r].contains("other")));
 }

@@ -104,21 +104,23 @@ impl Session {
         // invalidates it below, as any other selection-changing edit does.
         let no_op_move = id == "nav.move"
             && result.as_ref().is_ok_and(|v| v.get("moved").and_then(Value::as_u64) == Some(0));
-        // #10131 review 4904552779: a Move rejected by validation (for example an out-of-range
-        // `before`) is rolled back with the document and selection intact. Keep the selected
-        // review change then too; only a real move should invalidate it.
-        let rolled_back_move = id == "nav.move"
+        // #10131 review 4907467508: every section edit clears the review target before validation.
+        // When validation refuses the edit (a locked control, a split bookmark, an out-of-range
+        // `before`), the document and selection are rolled back intact, so the navigated change
+        // must be restored too — not just for Move. A committed edit still invalidates it below.
+        let section_edit = matches!(id, "nav.move" | "nav.remove" | "nav.cut" | "nav.promote" | "nav.demote");
+        let rolled_back_section_edit = section_edit
             && result.is_err()
             && self.document_id == document_before
             && self.sel == sel_before;
-        let preserve_move_target = no_op_move || rolled_back_move;
-        if preserve_move_target {
+        let preserve_review_target = no_op_move || rolled_back_section_edit;
+        if preserve_review_target {
             self.review_target = review_target_before;
         }
         // A command that moves the selection (a caret or select command, Next Comment, Find…)
         // ends the change Next / Previous Change selected, unless it is that navigation or the
         // Accept or Reject that follows it, which set or end it themselves.
-        if !preserve_move_target
+        if !preserve_review_target
             && self.sel != sel_before
             && !matches!(
                 id,
@@ -387,9 +389,12 @@ impl Session {
         // Set As Default and Reset change the Normal template, not the document: Repeat or a macro
         // replaying one would rewrite the person's defaults unasked (#4237 review).
         let template_command = id.ends_with(".setDefault") || id == "defaults.reset";
+        // #10131 review 4907467470: nav.select is pure but selects a section, so a macro that
+        // records it must replay the same selection (otherwise the following format hits the
+        // playback caret). It stays pure — no undo step; only the recording rule includes it.
         let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat")
             && !template_command
-            && (mutates || id.starts_with("caret.") || id.starts_with("select."));
+            && (mutates || id.starts_with("caret.") || id.starts_with("select.") || id == "nav.select");
         // A password never lands in a recorded macro or Repeat.
         let kept = || {
             let mut p = params.clone();

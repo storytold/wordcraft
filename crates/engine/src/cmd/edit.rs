@@ -239,6 +239,9 @@ fn copy_with(s: &mut Session, whole: Option<&Path>, keep_empty_endpoint: bool) -
 pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResult {
     let mut d = f.to_document();
     d.styles = s.doc.styles.clone();
+    // The copy's list paragraphs point at the document's list definitions; without them the HTML
+    // and RTF writers see no lists, and other programs get plain paragraphs (#10296).
+    d.numbering = s.doc.numbering.clone();
     if d.media.is_empty() {
         d.media = s.doc.media.clone();
     }
@@ -339,7 +342,7 @@ fn paste(s: &mut Session, v: &Value) -> CmdResult {
                 return sel_result(s);
             }
             super::column::delete_cell_segments(s)?;
-            super::paste::insert(s, frag)?;
+            super::paste::insert_spaced(s, frag)?;
         }
         super::paste::Pasted::Text(text) => {
             super::column::delete_cell_segments(s)?;
@@ -356,7 +359,7 @@ fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
         (super::paste::Pasted::Fragment(mut frag), source_styles, source_numbering) => {
             let source_revisions = s.clipboard_revisions.clone();
             super::paste::adopt_fragment_styles(s, &mut frag, &source_styles, &source_numbering, &source_revisions);
-            super::paste::insert_as_is(s, frag)?;
+            super::paste::insert_as_is_spaced(s, frag)?;
         }
         (super::paste::Pasted::Text(text), _, _) => super::paste::insert_text(s, &text)?,
     }
@@ -367,7 +370,7 @@ fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
 fn paste_merge(s: &mut Session, v: &Value) -> CmdResult {
     let frag = super::paste::merge_fragment(s, v)?;
     if !super::paste_cells::paste_cells_merging_formatting(s, &frag)? {
-        super::paste::insert_as_is(s, frag)?;
+        super::paste::insert_as_is_spaced(s, frag)?;
     }
     sel_result(s)
 }
@@ -528,15 +531,20 @@ fn paste_clip_item(s: &mut Session, v: &Value) -> CmdResult {
 fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
     let all: Vec<ClipItem> = s.clip_history.items.iter().rev().cloned().collect();
     let multiple = all.len() > 1;
-    for item in &all {
+    for (i, item) in all.iter().enumerate() {
         if multiple {
             // Insert each item at the end of the last one. Cell paste can overwrite a
-            // previous item or insert rows ahead of it. The item still brings its own styles
-            // and list definitions, just like a single-item paste.
+            // previous item or insert rows ahead of it. The item still brings its own styles,
+            // numbering and revision ids, just like a single-item paste. Only the first item
+            // meets the text already there (and gets the space it may need).
             let mut frag = item.fragment.clone();
             let source_revisions = Some(item.revisions.clone());
             super::paste::adopt_fragment_styles(s, &mut frag, &item.styles, &item.numbering, &source_revisions);
-            super::paste::insert_as_is(s, frag)?;
+            if i == 0 {
+                super::paste::insert_as_is_spaced(s, frag)?;
+            } else {
+                super::paste::insert_as_is(s, frag)?;
+            }
         } else {
             return paste_clip(s, item);
         }
@@ -552,7 +560,7 @@ fn paste_text(s: &mut Session, v: &Value) -> CmdResult {
     if text.is_empty() {
         return Err(CmdError::Failed("the clipboard is empty".into()));
     }
-    super::paste_text(s, &text.replace("\r\n", "\r").replace('\n', "\r"))?;
+    super::paste_text_spaced(s, &text.replace("\r\n", "\r").replace('\n', "\r"))?;
     sel_result(s)
 }
 

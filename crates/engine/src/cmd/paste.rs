@@ -18,7 +18,7 @@ use wordcraft_doc::para::OBJ;
 use wordcraft_doc::props::{NumRef, ParaProps};
 use wordcraft_doc::resolve::ResolvedChar;
 use wordcraft_doc::styles::{StyleKind, StyleSheet};
-use wordcraft_doc::{Block, CharProps, Document, InlineObject, Numbering, Paragraph};
+use wordcraft_doc::{Block, CharProps, Document, InlineObject, Numbering, Paragraph, Pos};
 
 use super::{delete_selection, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
@@ -182,7 +182,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
     };
     let frag = match fmt {
         "text" => {
-            super::paste_text(s, &src.replace("\r\n", "\r").replace('\n', "\r"))?;
+            super::paste_text_spaced(s, &src.replace("\r\n", "\r").replace('\n', "\r"))?;
             let mut r = sel_result(s)?;
             r["pastedAs"] = json!(fmt);
             return Ok(r);
@@ -212,7 +212,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         }
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
-    insert(s, frag)?;
+    insert_spaced(s, frag)?;
     let mut r = sel_result(s)?;
     r["pastedAs"] = json!(fmt);
     Ok(r)
@@ -406,7 +406,13 @@ pub(crate) fn adopt_fragment_styles(
         }
     }
     let missing = used.iter().any(|id| s.doc.styles.get(id).is_none() && source_styles.get(id).is_some());
-    if !missing && !has_numbers {
+    // #10131 review 6332550334 (eliets2): pasted paragraphs/runs/marks keep source ins/del and
+    // fmt_change revision indices. When those indices come from a different revision table they
+    // attribute changes to the wrong author or dangle on Reject. Detect them here so a plain
+    // cross-document paste remaps them even when no style needs importing.
+    let frag_has_revisions = fragment_has_revisions(frag);
+    let revs_differ = || source_revisions.as_ref().is_some_and(|r| revisions_differ(s, r));
+    if !missing && !has_numbers && !(frag_has_revisions && revs_differ()) {
         return;
     }
     let num_map = import_numbering(s, source_numbering);
@@ -420,62 +426,126 @@ pub(crate) fn adopt_fragment_styles(
             }
         }
     }
-    if missing {
-        // #10131 review 6319107769: an imported style can carry its own tracked formatting
-        // change. Its `rev` indexes the source document's revision table, which is not the
-        // destination's. Carry the source records across and remap the references before the
-        // upsert, so Review attributes the change to the original author and date. The clipboard
-        // revision snapshot is paired with its styles/numbering snapshot at Copy or Cut.
-        // #10131 review 4903570779: the revision snapshot is paired with this styles/numbering
-        // snapshot at Copy or Cut and passed in explicitly, so Paste All can use each history
-        // item's own table instead of the live clipboard's.
-        let mut rev_map = BTreeMap::new();
-        if let Some(source_revisions) = source_revisions {
-            // #10131 review 4903570782: `used` holds only directly referenced styles, but
-            // `import_style_chain` also imports missing `based_on`/`next`/`linked` dependencies.
-            // A tracked change on such a dependency must join the closure, or its `rev` stays
-            // pointing at the source table and resolves to a wrong-author/dangling revision.
-            let mut closure: Vec<String> = used.clone();
-            let mut seen: HashSet<String> = closure.iter().cloned().collect();
-            let mut i = 0;
-            while i < closure.len() {
-                if let Some(st) = source_styles.get(&closure[i]) {
-                    for dep in [st.based_on.as_deref(), st.next.as_deref(), st.linked.as_deref()]
-                        .into_iter().flatten()
-                    {
-                        if seen.insert(dep.to_string()) {
-                            closure.push(dep.to_string());
-                        }
+    // #10131 review 6319107769: an imported style can carry its own tracked formatting change.
+    // Its `rev`, and a pasted paragraph/run/mark's ins/del/fmt_change, index the source's revision
+    // table, which is not the destination's. Carry the source records across once and map every
+    // reference to the appended slot so Review attributes changes to the original author/date.
+    // The clipboard revision snapshot is paired with its styles/numbering at Copy or Cut, and
+    // passed in explicitly so Paste All uses each history item's own table (#10131 review 4903570779).
+    let mut rev_map = BTreeMap::new();
+    if let Some(source_revisions) = source_revisions {
+        // #10131 review 4903570782: `used` holds only directly referenced styles, but a missing
+        // `based_on`/`next`/`linked` dependency can carry a tracked change whose `rev` must join
+        // the closure too, or it resolves against the wrong table on Reject.
+        let mut closure: Vec<String> = used.clone();
+        let mut seen: HashSet<String> = closure.iter().cloned().collect();
+        let mut i = 0;
+        while i < closure.len() {
+            if let Some(st) = source_styles.get(&closure[i]) {
+                for dep in [st.based_on.as_deref(), st.next.as_deref(), st.linked.as_deref()]
+                    .into_iter().flatten()
+                {
+                    if seen.insert(dep.to_string()) {
+                        closure.push(dep.to_string());
                     }
                 }
-                i += 1;
             }
-            // #10131 review 4904552752: follow the same stop rule as `import_style_chain`.
-            // A style the destination already keeps is not imported, so its tracked change and
-            // revision records are dead weight — appending them grows the table without any
-            // imported style referencing it. A missing base style still contributes its change
-            // so the author survives Reject.
-            let has_tracked = closure.iter().any(|id| {
-                s.doc.styles.get(id).is_none()
-                    && source_styles.get(id).is_some_and(|st| {
-                        st.para_change.is_some() || st.chr_change.is_some()
-                    })
-            });
-            // Only carry the table when a style being imported actually references it. A style
-            // with no tracked change must not grow the destination's revision table.
-            if has_tracked {
-                let offset = s.doc.revisions.len();
-                for (i, rev) in source_revisions.iter().enumerate() {
-                    let new_rev = u32::try_from(offset.saturating_add(i)).unwrap_or(u32::MAX);
-                    s.doc.revisions.push(rev.clone());
-                    rev_map.insert(i as u32, new_rev);
+            i += 1;
+        }
+        // Follow the same stop rule as `import_style_chain`: a style the destination keeps is
+        // not imported, so its tracked change is dead weight (#10131 review 4904552752). A pasted
+        // revision, however, is always live — `frag_has_revisions` forces the table across.
+        let has_tracked_style = closure.iter().any(|id| {
+            s.doc.styles.get(id).is_none()
+                && source_styles.get(id).is_some_and(|st| st.para_change.is_some() || st.chr_change.is_some())
+        });
+        let carry = (has_tracked_style || frag_has_revisions) && revisions_differ(s, source_revisions);
+        if carry {
+            let offset = s.doc.revisions.len();
+            for (i, rev) in source_revisions.iter().enumerate() {
+                let new_rev = u32::try_from(offset.saturating_add(i)).unwrap_or(u32::MAX);
+                s.doc.revisions.push(rev.clone());
+                rev_map.insert(i as u32, new_rev);
+            }
+        }
+    }
+    if missing {
+        let mut visited = HashSet::new();
+        for id in &used {
+            import_style_chain(s, source_styles, id, &num_map, &mut visited, &rev_map);
+        }
+    }
+    if !rev_map.is_empty() {
+        remap_fragment_revisions(frag, &rev_map);
+    }
+}
+
+/// Whether `c` names a revision: an ins/del mark or a retained format change.
+fn char_has_revision(c: &CharProps) -> bool {
+    c.ins.is_some() || c.del.is_some() || c.fmt_change.is_some()
+}
+
+/// Whether a pasted fragment carries any revision index into a source revision table.
+fn fragment_has_revisions(frag: &Fragment) -> bool {
+    fn block_has(b: &Block) -> bool {
+        let mut found = false;
+        walk_paras(b, &mut |p| {
+            found |= p.props.fmt_change.is_some()
+                || p.props.num_change.is_some()
+                || char_has_revision(&p.mark)
+                || p.runs.iter().any(|r| char_has_revision(&r.props));
+        });
+        found
+    }
+    frag.blocks.iter().any(block_has)
+        || frag.parts.values().flat_map(|part| part.blocks.iter()).any(|b| block_has(b))
+}
+
+/// Visit every paragraph of a block (tables included), without mutating it.
+fn walk_paras(b: &Block, f: &mut dyn FnMut(&Paragraph)) {
+    match b {
+        Block::Para(p) => f(p),
+        Block::Table(t) => {
+            for row in &t.rows {
+                for cell in &row.cells {
+                    for cb in &cell.blocks {
+                        walk_paras(cb, f);
+                    }
                 }
             }
         }
-        let mut visited = HashSet::new();
-        for id in used {
-            import_style_chain(s, source_styles, &id, &num_map, &mut visited, &rev_map);
-        }
+    }
+}
+
+/// Whether the source revision table differs from the destination's. When they are the same
+/// (a paste inside one document) the indices already resolve and must be left alone.
+fn revisions_differ(s: &Session, source: &Arc<Vec<wordcraft_doc::Revision>>) -> bool {
+    let dest = &s.doc.revisions;
+    if dest.len() != source.len() {
+        return true;
+    }
+    dest.iter().zip(source.iter()).any(|(a, b)| a != b)
+}
+
+/// Remap every revision index in the fragment from the source table to the appended slots.
+fn remap_fragment_revisions(frag: &mut Fragment, rev_map: &BTreeMap<u32, u32>) {
+    fn char(c: &mut CharProps, rev_map: &BTreeMap<u32, u32>) {
+        if let Some(v) = &mut c.ins { *v = rev_map.get(v).copied().unwrap_or(*v); }
+        if let Some(v) = &mut c.del { *v = rev_map.get(v).copied().unwrap_or(*v); }
+        if let Some(ch) = &mut c.fmt_change { ch.rev = rev_map.get(&ch.rev).copied().unwrap_or(ch.rev); }
+    }
+    fn block(b: &mut Block, rev_map: &BTreeMap<u32, u32>) {
+        let mut apply = |p: &mut Paragraph| {
+            char(&mut p.mark, rev_map);
+            if let Some(ch) = &mut p.props.fmt_change { ch.rev = rev_map.get(&ch.rev).copied().unwrap_or(ch.rev); }
+            if let Some(ch) = &mut p.props.num_change { ch.rev = rev_map.get(&ch.rev).copied().unwrap_or(ch.rev); }
+            for run in &mut p.runs { char(&mut run.props, rev_map); }
+        };
+        each_para(b, 0, &mut apply);
+    }
+    for b in &mut frag.blocks { block(b, rev_map); }
+    for part in frag.parts.values_mut() {
+        for b in &mut part.blocks { block(Arc::make_mut(b), rev_map); }
     }
 }
 
@@ -564,14 +634,19 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
     // #10131 review 4904552758: cache the source→destination mapping per clipboard snapshot so
     // repeated pastes of equivalent lists keep their identities instead of swapping when an id
     // allocated in the first paste becomes a same-ID candidate in the second.
+    // #10131 review 4907331714: scope the cache to the destination document too. Document
+    // switches keep this cache, and equivalent list definitions in another document do not mean
+    // the same counters — replaying X's map into Y picks Y's wrong list. Repeats within one
+    // document still reuse the map.
+    let dest = s.document_id();
     let key = Arc::as_ptr(source) as usize;
     let (prev_abs, prev_num) = s.numbering_import_cache.as_ref()
-        .filter(|(k, _, _)| *k == key)
-        .map(|(_, a, n)| (Some(a.clone()), Some(n.clone())))
+        .filter(|(d, k, _, _)| *d == dest && *k == key)
+        .map(|(_, _, a, n)| (Some(a.clone()), Some(n.clone())))
         .unwrap_or((None, None));
     let mut final_abstracts = BTreeMap::new();
     let map = import_numbering_with(s, source, prev_abs.as_ref(), prev_num.as_ref(), Some(&mut final_abstracts));
-    s.numbering_import_cache = Some((key, final_abstracts, map.clone()));
+    s.numbering_import_cache = Some((dest, key, final_abstracts, map.clone()));
     map
 }
 
@@ -753,6 +828,10 @@ fn push_style(out: &mut Vec<String>, id: Option<&str>) {
 fn collect_table_styles(b: &Block, out: &mut Vec<String>) {
     if let Block::Table(t) = b {
         push_style(out, t.props.style.as_deref());
+        // #10131 review 4907467482: a retained table-format revision restores its old style on
+        // Reject All. Import that definition too, as `scan_para_styles` does for paragraphs, or
+        // layout cannot resolve the OldTable id once the change is rejected.
+        push_style(out, t.props.fmt_change.as_ref().and_then(|c| c.old.style.as_deref()));
         for row in &t.rows {
             for cell in &row.cells {
                 for cb in &cell.blocks {
@@ -850,7 +929,7 @@ pub(super) fn merge_fragment(s: &mut Session, v: &Value) -> Result<Fragment, Cmd
 pub fn insert_text(s: &mut Session, text: &str) -> Result<(), CmdError> {
     // Only our own cut, pasted straight after it, becomes a move (see `insert`).
     s.pending_move = None;
-    super::paste_text(s, &text.replace("\r\n", "\r").replace('\n', "\r"))
+    super::paste_text_spaced(s, &text.replace("\r\n", "\r").replace('\n', "\r"))
 }
 
 /// Merge Formatting (#687): the pasted text takes the formatting where it lands — the paragraph's
@@ -966,6 +1045,193 @@ fn stored_field_text(object: &InlineObject) -> Option<&str> {
     }
 }
 
+/// Smart spacing (#6931): words pasted right after the end of a sentence get the space the
+/// full stop, `!` or `?` is missing, as Word does with its paste spacing option on (File ›
+/// Options › Advanced, `pasteAdjustsSpacing`; on by default). `first` is the first character about
+/// to be pasted. Call it after [`super::controls::prepare_edit`] (a placeholder about to be
+/// replaced is the selection, not the text before the caret) and before the selection is deleted;
+/// the paste then puts the space in front of the pasted text, in the same revision and undo step.
+///
+/// Nothing is added after `,` `;` `:` (the text goes on within the sentence), before a digit or
+/// symbol (`3.` + `14`), before a letter of a script written without spaces between words (Han,
+/// Hiragana, Katakana, Thai: `你好.` + `世界`), after punctuation that does not follow a word or a
+/// closing bracket or quote (`...`), in front of a letter or digit (inside `e.g`), or when the
+/// selection being replaced starts with a letter or digit (`com` in `www.example.com`; for a
+/// column or cell block, see [`block_starts_with_word`]). Tracked deletions and zero-width markers
+/// (fields, comments, bookmarks, permission ranges, content-control edges) are skipped: the text
+/// is read as it reads with the changes accepted, and a caret just before a field's end marker is
+/// read as just after it, where text goes. A tracked-deleted paragraph mark is skipped too: the
+/// paragraph reads as joined to the next one in its container.
+pub(super) fn wants_space(s: &Session, first: Option<char>) -> bool {
+    if !s.prefs.paste_adjusts_spacing || !first.is_some_and(|c| c.is_alphabetic() && !is_unspaced_script(c)) {
+        return false;
+    }
+    let (mut a, mut b) = s.sel.ordered();
+    if a == b {
+        a = s.doc.past_field_ends(&a);
+        b = a.clone();
+    }
+    if s.doc.para_at(&a).is_some() {
+        // The selection is replaced: a word replaced by a word keeps what is around it.
+        if a != b && read_after(&s.doc, &a, Some(&b), 1).first().is_some_and(|c| c.is_alphanumeric()) {
+            return false;
+        }
+        let mut before = read_before(&s.doc, &a, 2).into_iter();
+        if !(matches!(before.next(), Some('.' | '!' | '?'))
+            && before.next().is_some_and(|c| c.is_alphanumeric() || matches!(c, ')' | ']' | '}' | '"' | '\u{201D}' | '\u{2019}')))
+        {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    let inside_word = read_after(&s.doc, &b, None, 1).first().is_some_and(|c| c.is_alphanumeric());
+    !inside_word
+}
+
+/// Is `c` from a script that doesn't put spaces between words (Han, Hiragana, Katakana, Thai)?
+/// Text starting with one is not spaced from the sentence before it: `你好.` + `世界`.
+fn is_unspaced_script(c: char) -> bool {
+    matches!(u32::from(c),
+        0x0E00..=0x0E7F // Thai
+        | 0x3040..=0x309F // Hiragana
+        | 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9D // Katakana, halfwidth katakana
+        | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F) // Han
+}
+
+/// Does the first non-empty piece of a column or cell block start with a letter or digit? A paste
+/// that replaces the block (deleting it first) then adds no space, as for an ordinary selection.
+pub(super) fn block_starts_with_word(s: &Session, segs: &[(Pos, Pos)]) -> bool {
+    segs.iter()
+        .map(|(a, b)| (s.doc.clamp(a), s.doc.clamp(b)))
+        .find(|(a, b)| a != b && a.story == b.story && a.path == b.path)
+        .is_some_and(|(a, b)| read_after(&s.doc, &a, Some(&b), 1).first().is_some_and(|c| c.is_alphanumeric()))
+}
+
+/// The paragraph after the one at `at` in the same container, if there is one.
+fn next_sibling(doc: &Document, at: &Pos) -> Option<Pos> {
+    let path = at.path.with_last(at.path.last().saturating_add(1));
+    match doc.block(at.story, &path) {
+        Some(Block::Para(_)) => Some(Pos { story: at.story, path, off: 0 }),
+        _ => None,
+    }
+}
+
+/// Up to `n` shown characters before `at`, nearest first ([`shown_before`]), continuing at the end
+/// of the previous paragraph of the container while that paragraph's mark is tracked-deleted
+/// (accepted, it joins this one). A surviving mark or the container's start ends the walk.
+fn read_before(doc: &Document, at: &Pos, n: usize) -> Vec<char> {
+    let mut at = at.clone();
+    let mut out = Vec::new();
+    while let Some(p) = doc.para_at(&at) {
+        out.extend(shown_before(p, &p.deleted_ranges(), at.off, n - out.len()));
+        if out.len() >= n || at.path.last() == 0 {
+            break;
+        }
+        let path = at.path.with_last(at.path.last() - 1);
+        match doc.block(at.story, &path) {
+            Some(Block::Para(q)) if q.mark.del.is_some() => at = Pos { story: at.story, off: q.text.len(), path },
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Up to `n` shown characters from `at` on ([`shown_after`]), continuing into the next paragraph
+/// of the container while the paragraph's mark is tracked-deleted. With `end` (the end of a
+/// replaced selection) nothing at or past it is read.
+fn read_after(doc: &Document, at: &Pos, end: Option<&Pos>, n: usize) -> Vec<char> {
+    let mut at = at.clone();
+    let mut out = Vec::new();
+    while let Some(p) = doc.para_at(&at) {
+        let limit = end.filter(|e| e.story == at.story && e.path == at.path).map_or(usize::MAX, |e| e.off);
+        out.extend(shown_after(p, &p.deleted_ranges(), at.off, limit, n - out.len()));
+        if out.len() >= n || limit != usize::MAX || p.mark.del.is_none() {
+            break;
+        }
+        let Some(next) = next_sibling(doc, &at) else { break };
+        at = next;
+    }
+    out
+}
+
+/// Is object `k` of `p` one a reader doesn't see: a zero-width marker (field, comment, bookmark,
+/// permission range or content-control edge)? A control's edges count too: its placeholder is
+/// replaced before the text is read, so what is left of the control is its text, and the edges
+/// around it are no more visible than a field's.
+fn is_hidden_marker(p: &Paragraph, k: usize) -> bool {
+    p.objects.get(k).is_some_and(InlineObject::is_marker)
+}
+
+/// Up to `n` characters of `p` before byte `off`, nearest first, without tracked deletions
+/// (`deleted`, in order) and zero-width markers. It stops once it has them: a long paragraph with many
+/// deletions costs no more than the few characters it reads and the deletions it steps over.
+fn shown_before(p: &Paragraph, deleted: &[std::ops::Range<usize>], off: usize, n: usize) -> Vec<char> {
+    let mut out = Vec::with_capacity(n);
+    let Some(head) = p.text.get(..off) else { return out };
+    let mut j = deleted.partition_point(|r| r.start < off);
+    // The index of the next object back, walked with the characters: one count, not one per marker.
+    let mut k = head.chars().filter(|c| *c == OBJ).count();
+    for (i, c) in head.char_indices().rev() {
+        while j > 0 && deleted[j - 1].start > i {
+            j -= 1;
+        }
+        let marker = c == OBJ && {
+            k -= 1;
+            is_hidden_marker(p, k)
+        };
+        if (j > 0 && deleted[j - 1].end > i) || marker {
+            continue;
+        }
+        out.push(c);
+        if out.len() == n {
+            break;
+        }
+    }
+    out
+}
+
+/// Up to `n` characters of `p` from byte `off` on and before byte `limit`, without tracked
+/// deletions and zero-width markers; the mirror of [`shown_before`].
+fn shown_after(p: &Paragraph, deleted: &[std::ops::Range<usize>], off: usize, limit: usize, n: usize) -> Vec<char> {
+    let mut out = Vec::with_capacity(n);
+    let Some(tail) = p.text.get(off..) else { return out };
+    let mut k = deleted.partition_point(|r| r.end <= off);
+    // The index of the next object, walked with the characters (see `shown_before`).
+    let mut obj = p.text[..off].chars().filter(|c| *c == OBJ).count();
+    for (d, c) in tail.char_indices() {
+        let i = off + d;
+        if i >= limit {
+            break;
+        }
+        while k < deleted.len() && deleted[k].end <= i {
+            k += 1;
+        }
+        let marker = c == OBJ && {
+            obj += 1;
+            is_hidden_marker(p, obj - 1)
+        };
+        if (k < deleted.len() && deleted[k].start <= i) || marker {
+            continue;
+        }
+        out.push(c);
+        if out.len() == n {
+            break;
+        }
+    }
+    out
+}
+
+/// The first character a reader sees of the text a fragment starts with: tracked deletions and
+/// zero-width markers are skipped, so deleted text in front doesn't hide the first word, and a visible
+/// leading space still means no space is added.
+pub(super) fn first_char(frag: &Fragment) -> Option<char> {
+    match frag.blocks.first() {
+        Some(Block::Para(p)) => shown_after(p, &p.deleted_ranges(), 0, usize::MAX, 1).first().copied(),
+        _ => None,
+    }
+}
+
 /// Paste `frag` at the selection. A copied table pasted with the caret in a table cell goes the way
 /// Word's Paste does it (rows inserted or cells overwritten, #6739; see [`super::paste_cells`]);
 /// anything else is [`insert_as_is`].
@@ -976,13 +1242,36 @@ pub fn insert(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
     insert_as_is(s, frag)
 }
 
+/// [`insert`] for a paste: the pasted words get the space that sentence punctuation before them
+/// is missing (see [`wants_space`]).
+pub fn insert_spaced(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+    if super::paste_cells::paste_cells(s, &frag)? {
+        return Ok(());
+    }
+    insert_as_is_spaced(s, frag)
+}
+
 /// Replace the selection with `frag`, marking it as an insertion under Track Changes. A table pasted
 /// with the caret in a cell nests in that cell (Word's Paste as Nested Table).
-pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError> {
+pub fn insert_as_is(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+    insert_fragment(s, frag, false)
+}
+
+/// [`insert_as_is`] for a paste that may need the space after sentence punctuation (see [`wants_space`]).
+pub fn insert_as_is_spaced(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
+    insert_fragment(s, frag, true)
+}
+
+/// [`insert_as_is`]; `spaced` = add the space a paste right after sentence punctuation is missing.
+/// The space is added once the control placeholder is gone and the selection deleted, and gets the
+/// revision of the pasted text (also when that is a tracked move), so it is rejected, accepted and
+/// undone with it.
+fn insert_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<(), CmdError> {
     // The pasted text keeps its own formatting; what Backspace carried over is not for after it (#6518).
     s.forget_carried();
     super::controls::prepare_edit(s)?;
-    let at = delete_selection(s)?;
+    let space = spaced && wants_space(s, first_char(&frag));
+    let mut at = delete_selection(s)?;
     let track = s.doc.settings.track_changes;
     let mut rid = None;
     if track {
@@ -1003,6 +1292,10 @@ pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError>
                 p.mark.del = None;
             });
         }
+    }
+    if space {
+        super::paste_text_in(s, " ", rid)?;
+        at = s.sel.focus.clone();
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
     let (end, structural_breaks, structural, caret) = s.doc.insert_fragment_with_breaks(&at, &frag)?;
@@ -1111,6 +1404,13 @@ fn adopt(s: &mut Session, src: Document) -> Fragment {
         }
     }
     unlink_sections(&mut frag.blocks);
+    for b in &mut frag.blocks {
+        each_para(b, 0, &mut |p| {
+            for run in &mut p.runs {
+                bold_face_to_flag(&mut run.props);
+            }
+        });
+    }
     frag
 }
 
@@ -1152,6 +1452,70 @@ mod numbering_tests {
         let rev = imported.para_change.as_ref().unwrap().rev as usize;
         assert_eq!(s.doc.revisions[rev].author, "Alice", "the imported change keeps its own author");
         assert_ne!(rev, 0, "it must not resolve against the destination's index 0 (Bob)");
+    }
+
+    #[test]
+    fn table_retained_style_change_imports_the_old_table_style() {
+        // #10131 review 4907467482: a pasted table with a retained format change restores the old
+        // style on Reject All. Both the current and the old table style must be imported, or the
+        // rejected id cannot be resolved by layout.
+        use wordcraft_doc::props::TableProps;
+        use wordcraft_doc::{Path, Table};
+        let mut source = Document::from_text("before");
+        Arc::make_mut(&mut source.styles).upsert(wordcraft_doc::Style {
+            id: "OldTable".into(), name: "OldTable".into(), kind: StyleKind::Table, ..Default::default()
+        });
+        Arc::make_mut(&mut source.styles).upsert(wordcraft_doc::Style {
+            id: "CurrentTable".into(), name: "CurrentTable".into(), kind: StyleKind::Table, ..Default::default()
+        });
+        source.revisions.push(Revision::new(RevisionKind::Format, "Alice", "2026-01-01T00:00:00Z"));
+        let mut table = Table::new(1, 1, 100.0);
+        table.props.style = Some("CurrentTable".into());
+        table.props.fmt_change = wordcraft_doc::props::PropChange::boxed(
+            0, TableProps { style: Some("OldTable".into()), ..Default::default() },
+        );
+        source.body.push(Arc::new(Block::Table(table)));
+        let frag = source.copy_range(&Pos::body(0, 0), &Pos { story: StoryRef::Body, path: Path::top(1), off: 0 });
+
+        let mut s = Session::new(Document::from_text("target"));
+        s.clipboard = Some(frag);
+        s.clipboard_styles = Some(source.styles.clone());
+        s.clipboard_numbering = Some(source.numbering.clone());
+        s.clipboard_revisions = Some(Arc::new(source.revisions.clone()));
+        s.sel = Selection::caret(Pos::body(0, 3));
+        s.run("edit.pasteSpecial", &json!({"as": "formatted"})).unwrap();
+
+        assert!(s.doc.styles.get("CurrentTable").is_some(), "the current table style is imported");
+        assert!(s.doc.styles.get("OldTable").is_some(), "the old table style is imported for Reject All");
+    }
+
+    #[test]
+    fn cross_document_paste_remaps_pasted_revision_ids_to_the_source_author() {
+        // #10131 review 6332550334 (eliets2): a pasted tracked run keeps source `ins`, which
+        // indexes the source revision table. In the destination it must resolve to the source's
+        // author, not a coincidentally-indexed destination record.
+        let mut source = Document::from_text("tracked text");
+        source.revisions.push(Revision::new(RevisionKind::Insert, "Alice", "2026-01-01T00:00:00Z"));
+        source.format_range(&Pos::body(0, 0), &Pos::body(0, 7), &|c| c.ins = Some(0)).unwrap();
+        let frag = source.copy_range(&Pos::body(0, 0), &Pos::body(0, 12));
+
+        let mut dest = Document::from_text("target");
+        dest.revisions.push(Revision::new(RevisionKind::Insert, "Bob", "2026-02-02T00:00:00Z"));
+        let mut s = Session::new(dest);
+        s.clipboard = Some(frag);
+        s.clipboard_styles = Some(source.styles.clone());
+        s.clipboard_numbering = Some(source.numbering.clone());
+        s.clipboard_revisions = Some(Arc::new(source.revisions.clone()));
+        s.sel = Selection::caret(Pos::body(0, 3));
+        s.run("edit.pasteSpecial", &json!({"as": "formatted"})).unwrap();
+
+        // Find the pasted run carrying an `ins` index and check whose record it resolves to.
+        let ins = s.doc.para_paths(StoryRef::Body).into_iter()
+            .flat_map(|path| s.doc.para(StoryRef::Body, &path).unwrap().runs.iter())
+            .find_map(|r| r.props.ins)
+            .expect("the pasted tracked run keeps its ins index");
+        let author = &s.doc.revisions[ins as usize].author;
+        assert_eq!(author, "Alice", "the pasted revision resolves to the source author, not Bob");
     }
 
     #[test]
@@ -1565,6 +1929,43 @@ mod numbering_tests {
     }
 
     #[test]
+    fn numbering_import_cache_is_scoped_to_the_destination_document() {
+        // #10131 review 4907331714: the cache survives a document switch. X's mapping for a
+        // source snapshot must not be replayed into an equivalent Y, whose same-id list is the
+        // right target. Repeats within X keep reusing the mapping.
+        let mut source = Document::from_text("");
+        Arc::make_mut(&mut source.numbering).abstracts.push(AbstractNum { id: 1, nsid: Some("list".into()), ..Default::default() });
+        Arc::make_mut(&mut source.numbering).nums.push(Num { id: 1, abstract_id: 1, ..Default::default() });
+        let snapshot = source.numbering.clone();
+
+        let mut x = Document::from_text("");
+        Arc::make_mut(&mut x.numbering).abstracts.push(AbstractNum { id: 10, nsid: Some("list".into()), ..Default::default() });
+        Arc::make_mut(&mut x.numbering).nums.push(Num { id: 10, abstract_id: 10, ..Default::default() });
+        let mut s = Session::new(x);
+        let x_id = s.document_id();
+        let in_x = import_numbering(&mut s, &snapshot);
+        assert_eq!(in_x.get(&1).copied(), Some(10), "X has only its own equivalent list");
+        assert_eq!(import_numbering(&mut s, &snapshot), in_x, "repeats in X reuse the map");
+
+        // Y has the same two lists as the source: num 1 → abstract 1 and an independent
+        // equivalent num 10 → abstract 10. Switching keeps the cache; the destination scope
+        // must force a fresh selection that prefers Y's same-id list 1.
+        let mut y = Document::from_text("");
+        Arc::make_mut(&mut y.numbering).abstracts.push(AbstractNum { id: 1, nsid: Some("list".into()), ..Default::default() });
+        Arc::make_mut(&mut y.numbering).abstracts.push(AbstractNum { id: 10, nsid: Some("list".into()), ..Default::default() });
+        Arc::make_mut(&mut y.numbering).nums.push(Num { id: 1, abstract_id: 1, ..Default::default() });
+        Arc::make_mut(&mut y.numbering).nums.push(Num { id: 10, abstract_id: 10, ..Default::default() });
+        let y_id = s.add_document(y);
+        s.switch_document(y_id).unwrap();
+        assert_ne!(y_id, x_id, "a distinct destination document");
+
+        let in_y = import_numbering(&mut s, &snapshot);
+        let target_num = in_y.get(&1).copied().expect("source num 1 mapped in Y");
+        let target = s.doc.numbering.nums.iter().find(|n| n.id == target_num).unwrap();
+        assert_eq!(target.abstract_id, 1, "Y selects its same-id list, not X's list 10: {in_y:?}");
+    }
+
+    #[test]
     fn abstract_import_allocates_a_free_id_after_u32_max() {
         let mut source = Document::from_text("One");
         Arc::make_mut(&mut source.numbering).abstracts.push(AbstractNum {
@@ -1745,5 +2146,34 @@ mod numbering_tests {
             Some("Heading2"),
             "the pasted heading keeps its own style"
         );
+    }
+}
+
+/// Another program's bold face named as a font ("Arial-BoldMT", "LiberationSans-BoldItalic")
+/// becomes the face's family with the bold (and italic) flags, so the Bold button turns it off
+/// (#7724). Only when the family with those flags draws in the very face the name picked.
+fn bold_face_to_flag(c: &mut CharProps) {
+    const BOLD: [&str; 3] = ["-boldmt", "-bold", " bold"];
+    const BOLD_ITALIC: [&str; 7] = ["-bolditalicmt", "-bolditalic", "-boldobliquemt", "-boldoblique", "-boldit", " bold italic", " bold oblique"];
+    let Some(font) = c.font.as_deref() else { return };
+    let lower = font.to_ascii_lowercase();
+    let italic = BOLD_ITALIC.iter().any(|suffix| lower.ends_with(suffix));
+    if !italic && !BOLD.iter().any(|suffix| lower.ends_with(suffix)) {
+        return;
+    }
+    let named = wordcraft_fonts::word::resolve(font, false, false);
+    if named.substituted || named.face.weight < 600.0 {
+        return;
+    }
+    let family = named.face.family.to_string();
+    let with_flags = wordcraft_fonts::word::resolve(&family, true, italic).face;
+    if with_flags.id() == named.face.id() {
+        c.font = Some(family);
+        c.bold = Some(true);
+        c.bold_cs = Some(true);
+        if italic {
+            c.italic = Some(true);
+            c.italic_cs = Some(true);
+        }
     }
 }
