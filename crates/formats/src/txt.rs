@@ -4,7 +4,7 @@
 //! Export writes UTF-8 with CRLF line ends; list paragraphs get their label and a tab, table
 //! cells are separated by tabs.
 
-use wordcraft_doc::Document;
+use wordcraft_doc::{Document, Paragraph, para_block};
 
 pub use wordcraft_doc::encoding::cp1252;
 
@@ -13,23 +13,77 @@ use crate::model::{FBlock, ListCounter, from_doc};
 #[cfg(test)]
 mod legacy_oracle_tests;
 
+const UTF32_LE_BOM: &[u8] = &[0xFF, 0xFE, 0x00, 0x00];
+const UTF32_BE_BOM: &[u8] = &[0x00, 0x00, 0xFE, 0xFF];
+
+fn utf32(b: &[u8], le: bool) -> String {
+    let units: Vec<char> = b
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| {
+            let u = if le { u32::from_le_bytes(*c) } else { u32::from_be_bytes(*c) };
+            char::from_u32(u).unwrap_or('\u{FFFD}')
+        })
+        .collect();
+    units.into_iter().collect()
+}
+
+fn decode_utf32_bom(b: &[u8]) -> Option<String> {
+    if let Some(rest) = b.strip_prefix(UTF32_LE_BOM) {
+        return Some(utf32(rest, true));
+    }
+    b.strip_prefix(UTF32_BE_BOM).map(|rest| utf32(rest, false))
+}
+
 // Detection is shared with the other Craft apps. WordCraft's `cp1252` and encoding_rs agree on
 // every byte (pinned by `legacy_oracle_tests`), so a Windows-1252 guess needs no local mapping.
-pub use craft_mime::detect::{decode, is_text, legacy};
+pub use craft_mime::detect::legacy;
+
+/// Does `b` look like plain text ([`craft_mime::detect::is_text`])? A UTF-32 BOM counts as text.
+pub fn is_text(b: &[u8]) -> bool {
+    b.starts_with(UTF32_LE_BOM) || b.starts_with(UTF32_BE_BOM) || craft_mime::detect::is_text(b)
+}
+
+/// Decode text bytes: a UTF-32 BOM first, then [`craft_mime::detect::decode`] (other BOMs, UTF-16
+/// without BOM, UTF-8, the legacy encoding the bytes look like).
+pub fn decode(b: &[u8]) -> String {
+    decode_utf32_bom(b).unwrap_or_else(|| craft_mime::detect::decode(b))
+}
 
 /// Decode bytes in a named encoding (a WHATWG label such as `gbk`, `gb18030`, `big5`,
 /// `shift_jis`, `euc-kr`, `utf-16le`, `windows-1251`); `None` when the label isn't known.
+/// The generic `utf-32` label honors either BOM and defaults to little-endian without one.
 pub fn decode_as(b: &[u8], label: &str) -> Option<String> {
-    let enc = encoding_rs::Encoding::for_label(label.trim().as_bytes())?;
+    let clean = label.trim().to_ascii_lowercase();
+    match clean.as_str() {
+        "utf-32" => return Some(decode_utf32_bom(b).unwrap_or_else(|| utf32(b, true))),
+        "utf-32le" => return Some(utf32(b.strip_prefix(UTF32_LE_BOM).unwrap_or(b), true)),
+        "utf-32be" => return Some(utf32(b.strip_prefix(UTF32_BE_BOM).unwrap_or(b), false)),
+        _ => {}
+    }
+    let enc = encoding_rs::Encoding::for_label(clean.as_bytes())?;
     Some(enc.decode(b).0.into_owned())
 }
 
-/// A document with one paragraph per line.
+/// A document with one paragraph per line, with vertical tabs as manual line breaks.
 pub fn import(bytes: &[u8]) -> Document {
     let text = decode(bytes);
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let clean: String = text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t' | '\u{000C}')).collect();
-    Document::from_text(&clean)
+    let clean: String = text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t' | '\u{000B}' | '\u{000C}' | '\u{000E}')).collect();
+    let mut doc = Document::new();
+    doc.body = clean
+        .split('\n')
+        .map(|line| {
+            let paragraph = if line.contains('\u{000B}') {
+                Paragraph::with_text(&line.replace('\u{000B}', "\n"), Default::default())
+            } else {
+                Paragraph::with_text(line, Default::default())
+            };
+            para_block(paragraph)
+        })
+        .collect();
+    doc
 }
 
 /// [`import`] onto `page`: plain text gives no page size (#1381).
@@ -52,23 +106,39 @@ fn blocks_text(blocks: &[FBlock], out: &mut Vec<String>, lists: &mut ListCounter
                     }
                     None => lists.reset(),
                 }
-                line.push_str(&p.shown_text().replace('\n', "\r\n").replace(['\u{000C}', '\u{000E}'], ""));
+                let text = p.shown_text();
+                if depth == 0 {
+                    line.push_str(&text.replace('\n', "\r\n").replace(['\u{000C}', '\u{000E}'], ""));
+                } else {
+                    line.push_str(&text.replace('\u{000C}', ""));
+                }
                 out.push(line);
             }
             FBlock::Table(t) => {
                 lists.reset();
+                let cols = t.cols();
                 for row in &t.rows {
-                    let cells: Vec<String> = row
-                        .iter()
-                        .map(|c| {
-                            if depth > 8 {
-                                return String::new();
-                            }
-                            let mut v = Vec::new();
-                            blocks_text(&c.blocks, &mut v, &mut ListCounter::default(), depth + 1);
-                            v.join(" ")
-                        })
-                        .collect();
+                    let mut cells: Vec<String> = Vec::new();
+                    for c in row {
+                        if c.covered || depth > 8 {
+                            cells.push(String::new());
+                        } else {
+                            let mut parts = Vec::new();
+                            blocks_text(&c.blocks, &mut parts, &mut ListCounter::default(), depth + 1);
+                            parts.retain(|part| !part.is_empty());
+                            // Flatten structural separators while preserving spaces typed in the cell.
+                            cells.push(
+                                parts
+                                    .join(" ")
+                                    .replace("\r\n", " ")
+                                    .replace(['\t', '\r', '\n', '\u{000B}', '\u{000E}', '\u{0085}', '\u{2028}', '\u{2029}'], " "),
+                            );
+                        }
+                        for _ in 1..c.colspan.clamp(1, 63) {
+                            cells.push(String::new());
+                        }
+                    }
+                    cells.resize(cols, String::new());
                     out.push(cells.join("\t"));
                 }
             }
@@ -85,4 +155,128 @@ pub fn export(doc: &Document) -> Vec<u8> {
     let mut lines = Vec::new();
     blocks_text(&flow.blocks, &mut lines, &mut ListCounter::default(), 0);
     lines.join("\r\n").into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Cell, Fmt, Para};
+    use wordcraft_doc::para::{COLUMN_BREAK, LINE_BREAK, PAGE_BREAK};
+    use wordcraft_doc::{Block, CharProps, Paragraph, SectionProps, Table, para_block};
+
+    #[test]
+    fn test_utf32_bom_decode_and_sniffing() {
+        let mut u32le = vec![0xFF, 0xFE, 0x00, 0x00];
+        for c in "Hello 🦀".chars() {
+            u32le.extend((c as u32).to_le_bytes());
+        }
+        assert!(is_text(&u32le));
+        assert_eq!(decode(&u32le), "Hello 🦀");
+        assert_eq!(decode_as(&u32le, "utf-32"), Some("Hello 🦀".into()));
+        assert_eq!(decode_as(&u32le, "utf-32le"), Some("Hello 🦀".into()));
+        assert_eq!(decode_as(&u32le[4..], "utf-32"), Some("Hello 🦀".into()));
+
+        let mut u32be = vec![0x00, 0x00, 0xFE, 0xFF];
+        for c in "World 🌍".chars() {
+            u32be.extend((c as u32).to_be_bytes());
+        }
+        assert!(is_text(&u32be));
+        assert_eq!(decode(&u32be), "World 🌍");
+        assert_eq!(decode_as(&u32be, "utf-32"), Some("World 🌍".into()));
+        assert_eq!(decode_as(&u32be, "utf-32be"), Some("World 🌍".into()));
+    }
+
+    #[test]
+    fn test_import_preserves_soft_breaks() {
+        let page = SectionProps { page_w: 432.0, ..Default::default() };
+        let doc = import_on(b"A\x0BB\nC\x0CD\x0EE\r\nF", &page);
+        let first = format!("A{LINE_BREAK}B");
+        let second = format!("C{PAGE_BREAK}D{COLUMN_BREAK}E");
+        assert_eq!(doc.body.len(), 3);
+        assert_eq!(doc.body[0].as_para().map(|p| p.text.as_str()), Some(first.as_str()));
+        assert_eq!(doc.body[1].as_para().map(|p| p.text.as_str()), Some(second.as_str()));
+        assert_eq!(doc.body[2].as_para().map(|p| p.text.as_str()), Some("F"));
+        assert_eq!(doc.last_section, page);
+    }
+
+    #[test]
+    fn imported_vertical_tab_round_trips_as_docx_line_break() -> Result<(), wordcraft_docx::DocxError> {
+        let doc = import(b"A\x0BB\nC");
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&doc)?)?;
+        let first = format!("A{LINE_BREAK}B");
+        assert_eq!(reopened.body.len(), 2);
+        assert_eq!(reopened.body[0].as_para().map(|p| p.text.as_str()), Some(first.as_str()));
+        assert_eq!(reopened.body[1].as_para().map(|p| p.text.as_str()), Some("C"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_txt_export_preserves_spaces_inside_table_cells() {
+        let paragraph = |text| para_block(Paragraph::with_text(text, CharProps::default()));
+        let mut table = Table::new(2, 2, 200.0);
+        table.rows[0].cells[0].blocks = vec![paragraph("  A\u{00A0}B  C\tD\nE\u{000E}F"), paragraph("G\u{2009}H  ")];
+        table.rows[0].cells[1].blocks = vec![paragraph("Right")];
+        table.rows[1].cells[1].blocks = vec![paragraph("Last")];
+        let mut doc = Document::new();
+        doc.body = vec![std::sync::Arc::new(Block::Table(table))];
+
+        assert_eq!(export(&doc), "  A\u{00A0}B  C D E F G\u{2009}H  \tRight\r\n\tLast".as_bytes());
+    }
+
+    #[test]
+    fn txt_table_export_flattens_record_separators_without_adding_spaces_for_empty_paragraphs() {
+        let paragraph = |text| para_block(Paragraph::with_text(text, CharProps::default()));
+        let mut nested = Table::new(1, 2, 40.0);
+        nested.rows[0].cells[0].blocks = vec![paragraph("p")];
+        nested.rows[0].cells[1].blocks = vec![paragraph("q")];
+        let mut table = Table::new(2, 3, 200.0);
+        table.rows[0].cells[0].blocks = vec![paragraph("A"), paragraph(""), paragraph("B"), paragraph("")];
+        table.rows[0].cells[1].blocks = vec![paragraph("X"), std::sync::Arc::new(Block::Table(nested)), paragraph("")];
+        table.rows[0].cells[2].blocks = vec![paragraph("  C\u{00A0}D  E\u{0085}F\u{2028}G\u{2029}H\tI\nJ\u{000E}K  ")];
+        table.rows[1].cells[1].blocks = vec![paragraph("L"), paragraph("  "), paragraph("R")];
+        table.rows[1].cells[2].blocks = vec![paragraph("End")];
+        let mut doc = Document::new();
+        doc.body = vec![std::sync::Arc::new(Block::Table(table))];
+
+        assert_eq!(export(&doc), "A B\tX p q\t  C\u{00A0}D  E F G H I J K  \r\n\tL    R\tEnd".as_bytes());
+    }
+
+    #[test]
+    fn test_table_export_colspan_covered_and_newline_cleaning() {
+        let mut t = crate::model::FTable::default();
+        let mut c1 = Cell { colspan: 2, ..Default::default() };
+        let mut p1 = Para::default();
+        p1.push_text("Merged\r\nHeader\tItem\rWith\u{000B}Breaks", &Fmt::default());
+        c1.blocks.push(FBlock::Para(p1));
+
+        let mut c2 = Cell::default();
+        let mut p2 = Para::default();
+        p2.push_text("Col 3", &Fmt::default());
+        c2.blocks.push(FBlock::Para(p2));
+
+        let c3 = Cell { covered: true, ..Default::default() };
+
+        let mut c4 = Cell::default();
+        let mut p4 = Para::default();
+        p4.push_text("Row 2 Col 2", &Fmt::default());
+        c4.blocks.push(FBlock::Para(p4));
+
+        let mut c5 = Cell::default();
+        let mut p5 = Para::default();
+        p5.push_text("Row 2 Col 3", &Fmt::default());
+        c5.blocks.push(FBlock::Para(p5));
+
+        t.rows.push(vec![c1, c2]);
+        t.rows.push(vec![c3, c4, c5]);
+
+        let mut out = Vec::new();
+        let blocks = vec![FBlock::Table(t)];
+        blocks_text(&blocks, &mut out, &mut ListCounter::default(), 0);
+
+        assert_eq!(out.len(), 2);
+        // The second field pads the two-column span of the first cell.
+        assert_eq!(out[0], "Merged Header Item With Breaks\t\tCol 3");
+        // Row 2: Covered cell is empty -> "\tRow 2 Col 2\tRow 2 Col 3"
+        assert_eq!(out[1], "\tRow 2 Col 2\tRow 2 Col 3");
+    }
 }

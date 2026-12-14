@@ -1,6 +1,6 @@
 use super::{
-    BTreeMap, BTreeSet, CmdError, CmdResult, Comment, InlineObject, Paragraph, PartKind, Pos, Selection, Session, StoryRef, Value, json, now_iso, p,
-    para_block, pos_json, sel_result,
+    BTreeMap, BTreeSet, CmdError, CmdResult, Comment, Document, InlineObject, Paragraph, PartKind, Pos, Selection, Session, StoryRef, Value, json,
+    now_iso, p, para_block, pos_json, sel_result,
 };
 
 pub(super) fn new_comment(s: &mut Session, v: &Value) -> CmdResult {
@@ -39,7 +39,9 @@ pub(super) fn new_comment(s: &mut Session, v: &Value) -> CmdResult {
     let props = Default::default();
     s.doc.insert_object(&b, InlineObject::CommentEnd { id }, &props)?;
     s.doc.insert_object(&a, InlineObject::CommentStart { id }, &props)?;
-    s.view.comments_pane = true;
+    if !s.balloons_shown() || !s.prefs.markup.comments {
+        s.view.comments_pane = true;
+    }
     Ok(json!({"id": id, "story": part}))
 }
 
@@ -184,6 +186,45 @@ fn threads_of(s: &Session, roots: impl IntoIterator<Item = u32>) -> Vec<u32> {
         i += 1;
     }
     ids
+}
+
+/// Validates `review.resolveComment` parameters and resolves the target comment id (#9389).
+pub fn resolve_comment_target(s: &Session, v: &Value) -> Result<u32, CmdError> {
+    validate_comment_id(v)?;
+    let id = p::u64(v, "id").map(|x| x as u32).or_else(|| comment_at_caret(s)).ok_or_else(|| CmdError::Params("`id` required".into()))?;
+    if !s.doc.comments.contains_key(&id) {
+        return Err(CmdError::Params("no such comment".into()));
+    }
+    Ok(id)
+}
+
+/// The root comment of `id`'s discussion, walking `parent` links until a top-level comment
+/// (or a cycle / missing parent) is reached.
+pub fn discussion_root(doc: &Document, id: u32) -> u32 {
+    let mut root = id;
+    let mut seen = BTreeSet::new();
+    while seen.insert(root) {
+        match doc.comments.get(&root).and_then(|c| c.parent).filter(|p| doc.comments.contains_key(p)) {
+            Some(parent) => root = parent,
+            None => break,
+        }
+    }
+    root
+}
+
+/// Resolve or reopen the whole discussion, even when the target is a reply. A toggle uses
+/// the target's state, matching its Resolve/Reopen button even in a mixed-state file.
+pub(super) fn resolve_comment(s: &mut Session, v: &Value) -> CmdResult {
+    let id = resolve_comment_target(s, v)?;
+    let c = &s.doc.comments[&id];
+    let resolved = p::bool(v, "value").unwrap_or(!c.resolved);
+    let root = discussion_root(&s.doc, id);
+    for id in threads_of(s, [root]) {
+        if let Some(c) = s.doc.comments.get_mut(&id) {
+            c.resolved = resolved;
+        }
+    }
+    sel_result(s)
 }
 
 pub(super) fn delete_comment(s: &mut Session, v: &Value) -> CmdResult {

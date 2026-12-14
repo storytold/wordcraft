@@ -3,6 +3,7 @@
 
 #[allow(unused_imports)]
 use crate::*;
+use wordcraft_doc::Pos;
 use wordcraft_doc::props::LineSpacing;
 use wordcraft_doc::section::{DocGrid, DocGridType};
 
@@ -82,15 +83,54 @@ fn character_grid_places_east_asian_text_on_the_pitch() {
     let (g, p) = (first(&l), first(&plain));
     let line = &g.lines[0];
     let latin = text.find('a').unwrap();
+    let last_asian = text[..latin].char_indices().last().unwrap().0;
     for (k, c) in g.clusters.iter().enumerate() {
         let x = line.xs[k] - line.xs[0];
         if c.start < latin {
-            // Ideographs and kana sit on the pitch, one cell each.
+            // Ideographs and kana sit on the pitch, one cell each; the last one before the Latin
+            // text keeps the automatic space after it, as on a line grid (#6584).
             assert!((x - pitch * k as f32).abs() < 0.01, "cluster {k} at {x}, pitch {pitch}");
-            assert!((c.adv - pitch).abs() < 0.01);
+            let auto_space = if c.start == last_asian { size / 4.0 } else { 0.0 };
+            assert!((c.adv - pitch - auto_space).abs() < 0.01, "cluster {k} advances {}", c.adv);
         } else {
             // Latin text keeps its own advances.
             assert!((c.adv - p.clusters[k].adv).abs() < 0.01, "latin cluster {k}");
         }
+    }
+}
+
+#[test]
+fn an_exact_character_grid_line_fits_all_its_cells_with_kerning() {
+    crate::test_fonts();
+    let text = "AVAVAVAVAVAVAVAVAVAV";
+    let mut grid = with_grid(text, DocGridType::SnapToChars, 0);
+    let styles = std::sync::Arc::make_mut(&mut grid.styles);
+    styles.default_chr.font = Some("Inter".into());
+    styles.default_chr.kern = Some(1.0);
+
+    let set_width = |doc: &mut Document, width: f32| {
+        let indent = doc.last_section.text_width() - width;
+        doc.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| p.indent_right = Some(indent)).unwrap();
+    };
+
+    // In proportional text the fifth letter still needs its unkerned width at a line break.
+    let mut plain = grid.clone();
+    plain.last_section.doc_grid = None;
+    let wide = lay(&plain);
+    let para = wide.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { Some(para) } else { None }).unwrap();
+    let paired: f32 = para.clusters[..5].iter().map(|c| c.adv).sum();
+    let kern = para.clusters[4].kern;
+    assert!(kern < -0.02, "the test font must kern the pair across the break");
+    set_width(&mut plain, paired - kern / 2.0);
+    assert_eq!(super::body_lines(&lay(&plain), text)[0], "AVAV");
+
+    let size = para::Grid::of(&grid, &grid.last_section).font_size;
+    grid.last_section.doc_grid.as_mut().unwrap().char_space = DocGrid::char_space_for(20.0, size);
+    let pitch = grid.last_section.grid_char_pitch(size).unwrap();
+    set_width(&mut grid, 5.0 * pitch);
+    for kern in [0.0, 1.0] {
+        std::sync::Arc::make_mut(&mut grid.styles).default_chr.kern = Some(kern);
+        let got = super::body_lines(&lay(&grid), text);
+        assert_eq!(got[0], "AVAVA", "kerning threshold {kern}: {got:?}");
     }
 }

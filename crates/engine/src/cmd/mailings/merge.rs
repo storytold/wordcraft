@@ -60,8 +60,18 @@ pub(super) fn address_map(headers: &[String]) -> Value {
     })
 }
 
+pub(super) fn field_column(headers: &[String], field: &str) -> Option<usize> {
+    headers.iter().position(|header| header.eq_ignore_ascii_case(field)).or_else(|| {
+        // Word-authored fields can use underscores where the recipient header has spaces.
+        let normalize = |byte: u8| if byte == b' ' { b'_' } else { byte.to_ascii_lowercase() };
+        let mut matches = headers.iter().enumerate().filter(|(_, header)| header.bytes().map(normalize).eq(field.bytes().map(normalize)));
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    })
+}
+
 fn value(s: &Session, row: usize, field: &str) -> String {
-    let Some(i) = s.merge.headers.iter().position(|h| h.eq_ignore_ascii_case(field)) else { return String::new() };
+    let Some(i) = field_column(&s.merge.headers, field) else { return String::new() };
     s.merge.rows.get(row).and_then(|r| r.get(i)).cloned().unwrap_or_default()
 }
 
