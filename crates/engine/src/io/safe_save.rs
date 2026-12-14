@@ -47,8 +47,8 @@ pub(super) fn write_checked(path: &Path, bytes: &[u8], mut check: impl FnMut() -
     written.map_err(explain)
 }
 
-/// Mask for Windows `FILE_ATTRIBUTE_HIDDEN` (`0x2`) and `FILE_ATTRIBUTE_SYSTEM` (`0x4`), which
-/// `std::fs::Permissions` does not track and must be passed at file creation (#10034).
+/// Stage the Windows hidden and system attributes at creation, since a writable SMB share
+/// may refuse the later permission update (#10034).
 #[cfg(any(windows, test))]
 fn filter_kept_windows_attributes(raw_attributes: u32) -> u32 {
     const KEPT_ATTRIBUTES: u32 = 0x2 | 0x4;
@@ -68,9 +68,9 @@ fn kept_windows_attributes(meta: Option<&fs::Metadata>) -> u32 {
     }
 }
 
-/// On Windows, `Permissions` only tracks `FILE_ATTRIBUTE_READONLY`. Stop before creating a
-/// temporary file if the destination is read-only so `set_permissions` failures on writable
-/// SMB/NAS shares can be tolerated without hiding read-only files (#10034).
+/// On Windows, stop before creating a temporary file if the destination is read-only,
+/// so tolerating a permission-update failure on a writable share does not bypass the
+/// destination's read-only flag (#10034).
 fn check_writable_destination(windows: bool, permissions: Option<&fs::Permissions>, check: &mut impl FnMut() -> io::Result<()>) -> io::Result<()> {
     if windows && permissions.is_some_and(fs::Permissions::readonly) {
         check()?;
@@ -802,6 +802,30 @@ mod tests {
         assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
 
         let _ = fs::set_permissions(&path, orig_perms);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_save_preserves_hidden_and_system_attributes() {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+        const HIDDEN_AND_SYSTEM: u32 = 0x2 | 0x4;
+        let d = Scratch::new();
+        let path = d.target();
+        let mut file = OpenOptions::new().write(true).create_new(true).attributes(HIDDEN_AND_SYSTEM).open(&path).unwrap();
+        file.write_all(b"Original bytes.").unwrap();
+        drop(file);
+        let before = fs::metadata(&path).unwrap();
+        assert_eq!(before.file_attributes() & HIDDEN_AND_SYSTEM, HIDDEN_AND_SYSTEM);
+        assert!(!before.permissions().readonly());
+
+        write_checked(&path, b"Replacement bytes.", || Ok(())).unwrap();
+
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"Replacement bytes.");
+        assert_eq!(after.file_attributes() & HIDDEN_AND_SYSTEM, HIDDEN_AND_SYSTEM);
+        assert!(!after.permissions().readonly());
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
     }
 
     #[test]
