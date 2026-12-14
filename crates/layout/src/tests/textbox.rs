@@ -735,6 +735,24 @@ fn a_linked_box_in_a_first_page_header_of_an_odd_page_section_numbered_from_2_sp
     assert_eq!(drawn, own, "the first box takes the text that fits the width it is drawn at on page 3");
 }
 
+/// #10411 review: an even-page section with a different first page and no restart of its numbers
+/// begins on an even page, so a linked box in its first-page header, sized by the inside margin,
+/// splits the text at its size there (36 pt).
+#[test]
+fn a_linked_box_in_a_first_page_header_of_an_even_page_section_without_restart_splits_at_its_even_size() {
+    let place = |d: &mut Document, hid: u32| {
+        split_section(d, |_| {});
+        d.last_section.start = SectionStart::EvenPage;
+        d.last_section.title_page = true;
+        d.last_section.headers.first = Some(hid);
+    };
+    let (drawn_w, drawn) = first_header_box(true, 0.0, 1, place);
+    let (own_w, own) = first_header_box(false, 36.0, 1, place);
+    assert!((drawn_w - own_w).abs() < 0.01, "{drawn_w} {own_w}");
+    assert!(drawn > 0);
+    assert_eq!(drawn, own, "the first box takes the text that fits the width it is drawn at on page 2");
+}
+
 /// #10411 review: a first-page header named by a section without a different first page, so not
 /// shown there, takes its size from the later section that inherits it and shows it: there
 /// numbered from 1, an odd page (108 pt), not from 2 as the section naming it.

@@ -230,8 +230,8 @@ fn shared_box<'d>(o: &'d InlineObject, ids: Option<&BTreeSet<u32>>) -> Option<(u
 /// margins, tell the two apart. A first page's part takes the first section that shows it (one
 /// with a different first page, its own part or one it inherits, that starts a page: a continuous
 /// one only when no such section shows it), on an even page when that
-/// section's numbers restart at an even one once its odd- or even-page start has moved them, as
-/// pagination does ([`crate::headers::section_side`]). Other parts take the first section naming
+/// section's numbers restart at an even one once its odd- or even-page start has moved them, or
+/// when it starts on an even page without restarting, as pagination does ([`crate::headers::section_side`]). Other parts take the first section naming
 /// them, on an even page when that is the even pages' part (#9786).
 fn chain_sizes(ctx: &Ctx, ids: &BTreeSet<u32>) -> std::collections::BTreeMap<u32, (f32, f32)> {
     let mut sizes = ctx.doc.text_box_sizes(ids);
@@ -272,7 +272,9 @@ fn chain_sizes(ctx: &Ctx, ids: &BTreeSet<u32>) -> std::collections::BTreeMap<u32
                 }
                 let Some(part) = first.filter(|p| named.insert(*p)).and_then(|p| ctx.doc.parts.get(&p)) else { continue };
                 let restart = crate::headers::section_side(start, sect.page_num_start, 0, 0, false, false).1;
-                size_part(part, sect, restart.is_some_and(|n| n.is_multiple_of(2)));
+                // Without a restart, an even-page start still begins on an even page.
+                let even = restart.map_or(start == SectionStart::EvenPage, |n| n.is_multiple_of(2));
+                size_part(part, sect, even);
             }
         }
     }
