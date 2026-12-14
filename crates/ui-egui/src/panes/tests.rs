@@ -64,6 +64,60 @@ fn navigation_results_follow_edits_without_moving_the_caret() {
     assert!(h.state().session.find.results.is_empty(), "cleared Navigation results stay cleared after edits");
 }
 
+/// Refresh the ranges used to paint Navigation marks even when the Results list is not drawn (#10358).
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn navigation_page_highlights_refresh_after_edits_and_replace_on_every_tab() {
+    use craft::behavior::kurbo::Rect;
+    use craft::pages::ui::{MarkArea, MarkKind};
+    use serde_json::json;
+    use wordcraft_doc::{Document, Pos};
+
+    let assert_marks = |app: &mut crate::WordApp, ranges: &[(usize, usize)]| {
+        let layout = app.session.layout();
+        let expected: Vec<_> = ranges
+            .iter()
+            .flat_map(|&(start, end)| layout.selection_rects(&app.session.doc, &Pos::body(0, start), &Pos::body(0, end), app.session.page_hint))
+            .map(|(page, rect)| {
+                let bounds = Rect::new(f64::from(rect.x), f64::from(rect.y), f64::from(rect.x + rect.w), f64::from(rect.y + rect.h));
+                MarkArea::new(page, bounds, MarkKind::Found)
+            })
+            .collect();
+        assert_eq!(expected.len(), ranges.len(), "each match in this fixture is on one line");
+        let painted: Vec<_> = crate::canvas::mark_areas(app, &layout, &[]).into_iter().filter(|mark| mark.kind == MarkKind::Found).collect();
+        assert_eq!(painted, expected, "marks on {}", app.ui.nav_tab);
+    };
+
+    for tab in ["headings", "pages", "results"] {
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(Document::from_text("identity and identity")), crate::Services::default());
+        app.run("view.navigationPane", json!({"value": true})).unwrap();
+        app.run("edit.find", json!({"text": "identity"})).unwrap();
+        app.nav_query = "identity".into();
+        app.nav_results_gen = Some(app.session.find.results_gen);
+        app.ui.nav_tab = tab.into();
+        let mut h = pane_harness(app);
+        assert_eq!(h.state().ui.nav_tab, tab);
+        assert_marks(h.state_mut(), &[(0, 8), (13, 21)]);
+
+        h.state_mut().run("caret.set", json!({"pos": Pos::body(0, 0)})).unwrap();
+        h.state_mut().run("text.insert", json!({"text": "Earlier words "})).unwrap();
+        h.run_steps(2);
+        assert_eq!(h.state().ui.nav_tab, tab);
+        assert_marks(h.state_mut(), &[(14, 22), (27, 35)]);
+
+        h.state_mut().run("select.range", json!({"anchor": Pos::body(0, 14), "focus": Pos::body(0, 22)})).unwrap();
+        let result = h.state_mut().run("edit.replace", json!({"with": "other"})).unwrap();
+        assert_eq!(result["replaced"], 1);
+        h.run_steps(2);
+        assert_eq!(h.state().ui.nav_tab, tab);
+        assert_marks(h.state_mut(), &[(24, 32)]);
+
+        h.state_mut().run("view.navigationPane", json!({"value": false})).unwrap();
+        h.run_steps(2);
+        assert_marks(h.state_mut(), &[]);
+    }
+}
+
 /// Replace keeps selection-limited and explicitly cleared Navigation results (#4891).
 #[test]
 #[cfg(not(target_arch = "wasm32"))]

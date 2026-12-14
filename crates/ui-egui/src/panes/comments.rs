@@ -54,10 +54,12 @@ fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: 
     let open_key = egui::Id::unique(("comment_reply_open", document, id));
     let mut replying = ui.data(|d| d.get_temp::<bool>(open_key)).unwrap_or(false);
     Row::new().wrap(true).show(ui, |ui, _| {
-        if Button::new(tl!("Go to").to_owned()).show(ui).clicked()
-            && let Some(a) = c.get("anchor").filter(|a| !a.is_null())
-        {
-            let _ = app.run("caret.set", json!({"pos": a}));
+        if Button::new(tl!("Go to").to_owned()).show(ui).clicked() {
+            // A reply without its own markers goes to the text of the comment it answers.
+            if let Some(pos) = crate::canvas::go_to_anchor(&app.session, id) {
+                let _ = app.run("caret.set", json!({"pos": wordcraft_engine::cmd::pos_json(&pos)}));
+            }
+            crate::canvas::select_pane_comment(app, id, true);
         }
         if Button::new(tl!("Reply").to_owned()).show(ui).clicked() {
             replying = true;
@@ -225,6 +227,8 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolve
         .placeholder(tl!("Add a comment").to_owned())
         .enabled(editable)
         .show(ui);
+    // A click or Tab into the card's text picks its comment, so its range is outlined on the page (#10108).
+    pick_while_focused(app, ui, field, id);
     if resolved || draft_blocked {
         return;
     }
@@ -242,6 +246,24 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolve
             _ => {}
         }
     }
+}
+
+/// Picks comment `id` while its card's `field` has the focus. Each arrival of the focus announces it again, though the
+/// comment is already picked, so a return to the card is heard as the first visit was; the frames it stays are silent.
+fn pick_while_focused(app: &mut WordApp, ui: &Ui, field: egui::Id, id: u32) {
+    if !focus::has(ui.ctx(), field) {
+        return;
+    }
+    let pass = ui.ctx().cumulative_pass_nr();
+    let key = field.with("focused_pass");
+    let before = ui.data_mut(|d| {
+        let before = d.get_temp::<u64>(key);
+        d.insert_temp(key, pass);
+        before
+    });
+    // Focused in this pass or the one before: the focus stayed.
+    let arrived = !before.is_some_and(|before| before.saturating_add(1) >= pass);
+    crate::canvas::select_pane_comment(app, id, arrived);
 }
 
 /// Write a comment's draft text back, when it has one that differs from the comment. The draft
@@ -310,6 +332,7 @@ fn reply_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32) -> bool {
         .placeholder(tl!("Write a reply").to_owned())
         .enabled(editable)
         .show(ui);
+    pick_while_focused(app, ui, field, id);
     let mut done = false;
     for event in out.events.iter() {
         match event {
