@@ -3,7 +3,6 @@
 use craft::behavior::kurbo::Point;
 use craft::pages::ui::PageBody;
 use craft::ui::canvas_controls::TaskBar;
-use craft::ui::contract::Show as _;
 use egui::{Pos2, Rect, Ui};
 
 use super::{DocLayout, WordApp};
