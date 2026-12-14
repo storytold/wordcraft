@@ -10333,6 +10333,10 @@ fn one_page_is_restored_when_the_document_is_reopened() {
     assert!(s.view.single_column);
     run(&mut s, "file.save", json!({}));
     run(&mut s, "file.closeDocument", json!({}));
+    // The view we open from must not supply the missing zoom.
+    run(&mut s, "view.vertical", json!({}));
+    run(&mut s, "view.zoom", json!({"value": 40}));
+    assert!(s.view.single_column && (s.view.zoom - 0.4).abs() < 1e-6);
     run(&mut s, "file.open", json!({"path": path}));
     assert!(s.doc.settings.zoom.is_none());
     assert!((s.view.zoom - 1.0).abs() < 1e-6);

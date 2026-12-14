@@ -261,8 +261,10 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(z) = s.doc.settings.zoom {
         super::view::restore_zoom(s, z);
-    } else if s.view.fit.is_empty() {
-        // A plain 100% zoom has no saved entry. Don't carry Vertical across documents.
+    } else if s.view.single_column && s.view.fit.is_empty() {
+        // Files without a saved zoom include plain text and DOCX saved at 100%.
+        // Reset the inherited single-column view and its zoom together.
+        s.view.zoom = 1.0;
         s.view.single_column = false;
     }
     s.path = Some(path.into());
