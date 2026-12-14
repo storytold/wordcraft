@@ -283,8 +283,9 @@ pub(crate) fn quick_toolbar(ui: &mut Ui, app: &mut WordApp) {
     Row::new().wrap(true).gap(Gap::Tight).show(ui, |ui, _| {
         for (id, label) in [("frac.stacked", "Quick fraction"), ("script.sup", "Superscript"), ("rad.sqrt", "Square Root"), ("int.plain", "Integral")]
         {
-            let picture = structure_picture(id).expect("quick toolbar structure has a gallery template");
-            quick_insert_button(ui, app, id, label, picture);
+            if let Some(picture) = structure_picture(id) {
+                quick_insert_button(ui, app, id, label, picture);
+            }
         }
         let structures = Button::new(tl!("More structures").to_string()).tooltip(tl!("More structures").to_string());
         let _ = menu_button(ui, structures, tl!("More structures").to_string(), None, |ui, cx| quick_structures_menu(ui, cx, app));
