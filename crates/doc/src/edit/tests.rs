@@ -1991,7 +1991,7 @@ fn tracked_heading_paste_at_boundaries_tracks_the_new_break_only() {
         let mut d = doc(&["target"]);
         d.settings.track_changes = true;
         let at = Pos::body(0, if at_start { 0 } else { 6 });
-        let (end, breaks, structural) = d.insert_fragment_with_breaks(&at, &frag).unwrap();
+        let (end, breaks, structural, _caret) = d.insert_fragment_with_breaks(&at, &frag).unwrap();
         assert!(structural, "the heading fragment is a structural paste");
         let (from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
         for i in from..to {
@@ -2031,7 +2031,7 @@ fn tracked_heading_table_paste_at_start_keeps_the_original_mark_untracked() {
 
     let mut d = doc(&["target", "next"]);
     d.settings.track_changes = true;
-    let (end, breaks, structural) = d.insert_fragment_with_breaks(&Pos::body(0, 0), &frag).unwrap();
+    let (end, breaks, structural, _caret) = d.insert_fragment_with_breaks(&Pos::body(0, 0), &frag).unwrap();
     assert!(structural, "the heading-table fragment is a structural paste");
     let (from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
     assert_eq!((from, to), (0, 2), "only the pasted heading and table are new");
@@ -2067,7 +2067,7 @@ fn tracked_heading_table_with_endpoint_placeholder_keeps_the_original_mark_untra
 
     let mut d = doc(&["target", "next"]);
     d.settings.track_changes = true;
-    let (_end, breaks, structural) = d.insert_fragment_with_breaks(&Pos::body(0, 0), &frag).unwrap();
+    let (_end, breaks, structural, _caret) = d.insert_fragment_with_breaks(&Pos::body(0, 0), &frag).unwrap();
     assert!(structural, "the heading-table fragment is structural even with a trailing placeholder");
     let (_from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
     assert_eq!(to, 2, "the destination's original paragraph mark must stay out of the inserted bounds");

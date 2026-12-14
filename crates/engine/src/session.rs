@@ -93,6 +93,14 @@ pub struct Session {
     /// The list definitions at Copy or Cut, paired with [`Self::clipboard_styles`] so imported
     /// styles keep their numbering references.
     pub(crate) clipboard_numbering: Option<Arc<wordcraft_doc::Numbering>>,
+    /// Last numbering import keyed by the source `Arc` pointer. Two equivalent lists in one
+    /// snapshot must keep their destination mapping across repeated pastes instead of swapping
+    /// when a previously allocated id starts to look like a same-ID match (#10131 review 4904552758).
+    pub(crate) numbering_import_cache: Option<(
+        usize,
+        std::collections::BTreeMap<u32, u32>, // source abstract id → destination abstract id
+        std::collections::BTreeMap<u32, u32>, // source num id → destination num id
+    )>,
     /// The revision table at Copy or Cut, paired with `clipboard_styles` so an imported style's
     /// tracked change keeps its original author and date after switching documents (#10131).
     pub(crate) clipboard_revisions: Option<Arc<Vec<wordcraft_doc::Revision>>>,

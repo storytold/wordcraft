@@ -2078,7 +2078,7 @@ impl Document {
     /// callers keep their existing API; the paste command uses these bounds so a paste at the
     /// start or end of a paragraph does not leave the new break untracked or mark the original
     /// paragraph by mistake.
-    pub fn insert_fragment_with_breaks(&mut self, pos: &Pos, frag: &Fragment) -> Result<(Pos, Option<(usize, usize)>, bool)> {
+    pub fn insert_fragment_with_breaks(&mut self, pos: &Pos, frag: &Fragment) -> Result<(Pos, Option<(usize, usize)>, bool, Pos)> {
         // Decide structural from the fitted blocks and the real placeholder flag, so a copy that
         // ends in an empty endpoint cannot make a plain merge look structural (#10131 review).
         let fitted = fitted_fragment_blocks(frag, pos);
@@ -2087,6 +2087,7 @@ impl Document {
         let target_len = self.para(pos.story, &pos.path).map_or(0, Paragraph::len);
         let at_start = pos.off == 0;
         let at_end = pos.off >= target_len;
+        let split_middle = !at_start && !at_end;
         // #10131 review 4903013903: a heading+table paste at the end of the last paragraph
         // creates its own caret paragraph. Its mark is new and must be tracked, while an existing
         // paragraph after the table must stay untracked. Check before the insertion moves blocks.
@@ -2115,7 +2116,22 @@ impl Document {
         } else {
             None
         };
-        Ok((end, breaks, structural))
+        // #10131 review 4904552775: the returned `end` of a mid-paragraph structural paste under
+        // Track Changes is the *right half's* start — the exclusive bound for the inserted marks —
+        // not a caret after the pasted heading. Return that caret separately so Paste All puts its
+        // next item after the heading in both tracked and untracked mode. A fragment ending in a
+        // table already reports its caret in `end`, so it stays unchanged.
+        let caret = if structural && split_middle && self.settings.track_changes && !ends_with_table
+            && end.story == pos.story && end.path.parent() == pos.path.parent()
+        {
+            let last = end.path.last().saturating_sub(1);
+            let path = pos.path.with_last(last);
+            let off = self.para(pos.story, &path).map_or(0, Paragraph::len);
+            Pos { story: pos.story, path, off }
+        } else {
+            end.clone()
+        };
+        Ok((end, breaks, structural, caret))
     }
 
     fn insert_fragment_with<F>(&mut self, pos: &Pos, frag: &Fragment, add_part: &mut F) -> Result<Pos>
@@ -2276,8 +2292,14 @@ impl Document {
         }
         let story = pos.story;
         let target_len = self.para(story, &pos.path).map_or(0, Paragraph::len);
+        // #10131 review 4904552707: this structural path bypasses the `split_off` validation
+        // the ordinary merge takes, so an offset past the destination paragraph used to succeed.
+        // An offset exactly at the end (including 6 for a six-character paragraph) stays valid.
+        if pos.off > target_len {
+            return Err(crate::DocError::BadOffset(pos.off));
+        }
         let at_start = pos.off == 0;
-        let at_end = pos.off >= target_len;
+        let at_end = pos.off == target_len;
         let split_middle = !at_start && !at_end;
         let mut idx = if at_start {
             pos.path.last()

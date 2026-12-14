@@ -450,10 +450,16 @@ pub(crate) fn adopt_fragment_styles(
                 }
                 i += 1;
             }
+            // #10131 review 4904552752: follow the same stop rule as `import_style_chain`.
+            // A style the destination already keeps is not imported, so its tracked change and
+            // revision records are dead weight — appending them grows the table without any
+            // imported style referencing it. A missing base style still contributes its change
+            // so the author survives Reject.
             let has_tracked = closure.iter().any(|id| {
-                source_styles.get(id).is_some_and(|st| {
-                    st.para_change.is_some() || st.chr_change.is_some()
-                })
+                s.doc.styles.get(id).is_none()
+                    && source_styles.get(id).is_some_and(|st| {
+                        st.para_change.is_some() || st.chr_change.is_some()
+                    })
             });
             // Only carry the table when a style being imported actually references it. A style
             // with no tracked change must not grow the destination's revision table.
@@ -555,6 +561,27 @@ fn abstract_eq_ignoring_id(a: &AbstractNum, b: &AbstractNum) -> bool {
 }
 
 fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u32> {
+    // #10131 review 4904552758: cache the source→destination mapping per clipboard snapshot so
+    // repeated pastes of equivalent lists keep their identities instead of swapping when an id
+    // allocated in the first paste becomes a same-ID candidate in the second.
+    let key = Arc::as_ptr(source) as usize;
+    let (prev_abs, prev_num) = s.numbering_import_cache.as_ref()
+        .filter(|(k, _, _)| *k == key)
+        .map(|(_, a, n)| (Some(a.clone()), Some(n.clone())))
+        .unwrap_or((None, None));
+    let mut final_abstracts = BTreeMap::new();
+    let map = import_numbering_with(s, source, prev_abs.as_ref(), prev_num.as_ref(), Some(&mut final_abstracts));
+    s.numbering_import_cache = Some((key, final_abstracts, map.clone()));
+    map
+}
+
+fn import_numbering_with(
+    s: &mut Session,
+    source: &Arc<Numbering>,
+    prev_abstracts: Option<&BTreeMap<u32, u32>>,
+    prev_nums: Option<&BTreeMap<u32, u32>>,
+    mut out_abstracts: Option<&mut BTreeMap<u32, u32>>,
+) -> BTreeMap<u32, u32> {
     if Arc::ptr_eq(source, &s.doc.numbering) {
         return BTreeMap::new();
     }
@@ -579,9 +606,24 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
     // #10131 review 4903771211: abstract ID 0 is valid; only *num* ID 0 means no list.
     // Reserving an equivalent same-ID abstract must include ID 0 too, or a redefined
     // abstract 1 can consume destination abstract 0 and orphan the source's own abstract 0.
+    // #10131 review 4904552758: replay the previous mapping first. It pins each source list to
+    // the destination id it already owns, so a same-ID reservation cannot hand an equivalent
+    // list's id to a different source list on the next paste. Only replay when the destination
+    // still holds an equivalent definition at that id.
+    if let Some(previous) = prev_abstracts {
+        for a in source.abstracts.iter() {
+            if let Some(&dest_id) = previous.get(&a.id)
+                && existing_abstracts.iter().any(|d| d.id == dest_id && abstract_eq_ignoring_id(a, d))
+            {
+                consumed_abs.insert(dest_id);
+                abstracts.insert(a.id, dest_id);
+            }
+        }
+    }
     for a in source.abstracts.iter() {
+        if abstracts.contains_key(&a.id) { continue; }
         if existing_abstracts.iter().any(|d| {
-                d.id == a.id && abstract_eq_ignoring_id(a, d)
+                d.id == a.id && abstract_eq_ignoring_id(a, d) && !consumed_abs.contains(&d.id)
             })
         {
             consumed_abs.insert(a.id);
@@ -616,16 +658,44 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
     let mut taken: BTreeSet<u32> = existing_nums.iter().map(|n| n.id).collect();
     let mut consumed_nums: BTreeSet<u32> = BTreeSet::new();
     let mut nums = BTreeMap::new();
+    // #10131 review 4904552758: replay the previous num mapping before same-ID reservation,
+    // matching on the *remapped* abstract so a swap cannot reassign two equivalent lists.
+    if let Some(previous) = prev_nums {
+        for n in source.nums.iter() {
+            if n.id == 0 { continue; }
+            let Some(&remapped) = abstracts.get(&n.abstract_id) else { continue; };
+            if let Some(&dest_id) = previous.get(&n.id)
+                && dest_id != 0
+                && existing_nums.iter().any(|d| {
+                    d.id == dest_id && d.abstract_id == remapped
+                        && d.start_overrides == n.start_overrides && d.level_overrides == n.level_overrides
+                })
+            {
+                consumed_nums.insert(dest_id);
+                nums.insert(n.id, dest_id);
+            }
+        }
+    }
     for n in source.nums.iter() {
-        if n.id == 0 {
+        if n.id == 0 || nums.contains_key(&n.id) {
             continue;
         }
         // #10131 review 6318981512: compare the remapped abstract and the overrides, not just
         // the id. A source num that points at a decimal abstract must not be reserved onto a
         // destination num of the same id that points at a bullet abstract.
-        let remapped_abstract = abstracts.get(&n.abstract_id).copied().unwrap_or(0);
+        // #10131 review 4904552762: a source num whose abstract has no mapping must become
+        // num 0 (no list), not be backed by a coincidental abstract 0. Abstract ID 0 is a real
+        // definition and stays valid when it genuinely maps; only a *missing* mapping disables.
+        let Some(remapped_abstract) = abstracts.get(&n.abstract_id).copied() else {
+            nums.insert(n.id, 0);
+            continue;
+        };
+        // #10131 review 4904552768: num 0 means "no list" to layout regardless of its stored
+        // definition, so it can never be a reuse/reservation candidate even when equivalent.
         if existing_nums.iter().any(|d| {
-            d.id == n.id
+            d.id != 0
+                && !consumed_nums.contains(&d.id)
+                && d.id == n.id
                 && d.abstract_id == remapped_abstract
                 && d.start_overrides == n.start_overrides
                 && d.level_overrides == n.level_overrides
@@ -635,16 +705,20 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
         }
     }
     for n in source.nums.iter() {
-        if nums.contains_key(&n.id) {
+        if nums.contains_key(&n.id) || n.id == 0 {
             continue;
         }
-        let abstract_id = abstracts.get(&n.abstract_id).copied().unwrap_or(0);
+        // #10131 review 4904552762: a missing source abstract mapping disables the list; abstract
+        // 0 is only valid when it is a genuinely mapped definition, not a fallback.
+        let Some(abstract_id) = abstracts.get(&n.abstract_id).copied() else {
+            nums.insert(n.id, 0);
+            continue;
+        };
         // #10131 review 4903972828: compare the candidate against the *source* overrides directly.
-        // A default `probe` carries no start overrides, so `num_eq_ignoring_id(&probe, d)` rejects
-        // an equivalent destination list when the source has `start_overrides = [(0, 7)]`, making
-        // every later cross-document paste allocate a fresh id and restart the list.
+        // #10131 review 4904552768: num 0 is "no list" and never a reuse candidate.
         let reused = existing_nums.iter().find(|d| {
-            !consumed_nums.contains(&d.id)
+            d.id != 0
+                && !consumed_nums.contains(&d.id)
                 && d.abstract_id == abstract_id
                 && d.start_overrides == n.start_overrides
                 && d.level_overrides == n.level_overrides
@@ -661,6 +735,9 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
         taken.insert(id);
         nums.insert(n.id, id);
         Arc::make_mut(&mut s.doc.numbering).nums.push(Num { id, abstract_id, ..n.clone() });
+    }
+    if let Some(out) = out_abstracts {
+        *out = abstracts;
     }
     nums
 }
@@ -928,7 +1005,7 @@ pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError>
         }
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
-    let (end, structural_breaks, structural) = s.doc.insert_fragment_with_breaks(&at, &frag)?;
+    let (end, structural_breaks, structural, caret) = s.doc.insert_fragment_with_breaks(&at, &frag)?;
     // #10131 review (outside-diff paste.rs:789): a structural heading paste inserts whole
     // paragraphs around the destination; the first pasted paragraph does not replace the
     // original's properties. Apply the multi-block overwrite only to an ordinary inline merge.
@@ -971,7 +1048,9 @@ pub fn insert_as_is(s: &mut Session, mut frag: Fragment) -> Result<(), CmdError>
             }
         }
     }
-    s.sel = Selection::caret(end);
+    // #10131 review 4904552775: place the caret after the pasted content using the dedicated
+    // caret, not the tracked-break bound (`end`), so Paste All's next item follows the heading.
+    s.sel = Selection::caret(caret);
     Ok(())
 }
 
@@ -1039,6 +1118,7 @@ fn adopt(s: &mut Session, src: Document) -> Fragment {
 mod numbering_tests {
     use super::*;
     use wordcraft_doc::{Pos, Revision, RevisionKind, StoryRef};
+    use wordcraft_doc::numbering::Level;
 
     #[test]
     fn imported_style_revision_is_remapped_to_the_source_author() {
@@ -1420,6 +1500,68 @@ mod numbering_tests {
         mapped.sort_unstable();
         assert_eq!(mapped, [10, 20], "both existing destination lists must be consumed once");
         assert_eq!(s.doc.numbering.nums.len(), 2, "no new list was imported");
+    }
+
+    #[test]
+    fn destination_num_zero_is_never_a_reuse_candidate() {
+        // #10131 review 4904552768: num 0 means "no list" to layout, so even an equivalent
+        // destination num 0 must not capture a valid positive source num.
+        let mut source = Document::from_text("");
+        Arc::make_mut(&mut source.numbering).abstracts.push(AbstractNum { id: 1, ..Default::default() });
+        Arc::make_mut(&mut source.numbering).nums.push(Num { id: 1, abstract_id: 1, ..Default::default() });
+        let snapshot = source.numbering.clone();
+        let mut dest = Document::from_text("");
+        Arc::make_mut(&mut dest.numbering).abstracts.push(AbstractNum { id: 1, ..Default::default() });
+        Arc::make_mut(&mut dest.numbering).nums.push(Num { id: 1, abstract_id: 1, level_overrides: vec![(1, Level::default())], ..Default::default() });
+        Arc::make_mut(&mut dest.numbering).nums.push(Num { id: 0, abstract_id: 1, ..Default::default() });
+        let mut s = Session::new(dest);
+        let map = import_numbering(&mut s, &snapshot);
+        assert_ne!(map.get(&1).copied(), Some(0), "num 0 is not a list: {map:?}");
+    }
+
+    #[test]
+    fn a_num_with_a_missing_abstract_maps_to_zero_not_abstract_zero() {
+        // #10131 review 4904552762: a native num 1 pointing at absent abstract 5 must map to
+        // num 0 (no list), not be backed by a coincidental abstract 0 definition.
+        let mut source = Document::from_text("");
+        Arc::make_mut(&mut source.numbering).nums.push(Num { id: 1, abstract_id: 5, ..Default::default() });
+        let snapshot = source.numbering.clone();
+        let mut dest = Document::from_text("");
+        Arc::make_mut(&mut dest.numbering).abstracts.push(AbstractNum { id: 0, nsid: Some("bullet".into()), ..Default::default() });
+        Arc::make_mut(&mut dest.numbering).nums.push(Num { id: 10, abstract_id: 0, ..Default::default() });
+        let mut s = Session::new(dest);
+        let map = import_numbering(&mut s, &snapshot);
+        assert_eq!(map.get(&1).copied(), Some(0), "a dangling abstract reference disables the list: {map:?}");
+    }
+
+    #[test]
+    fn repeated_paste_of_equivalent_lists_keeps_each_sources_mapping() {
+        // #10131 review 4904552758: two equivalent source lists must not swap destinations on
+        // the second paste. Source abstract 1 and 2 have the same definition; the destination
+        // has an equivalent abstract 0. The first paste maps 1→0 and 2→a new id; the second
+        // paste must keep that mapping rather than reserving source 1 onto the id allocated for
+        // source 2.
+        let mut source = Document::from_text("");
+        for id in [1, 2] {
+            Arc::make_mut(&mut source.numbering).abstracts.push(AbstractNum {
+                id, nsid: Some("same-list".into()), ..Default::default()
+            });
+            Arc::make_mut(&mut source.numbering).nums.push(Num {
+                id, abstract_id: id, ..Default::default()
+            });
+        }
+        let snapshot = source.numbering.clone();
+        let mut dest = Document::from_text("");
+        Arc::make_mut(&mut dest.numbering).abstracts.push(AbstractNum {
+            id: 0, nsid: Some("same-list".into()), ..Default::default()
+        });
+        Arc::make_mut(&mut dest.numbering).nums.push(Num { id: 10, abstract_id: 0, ..Default::default() });
+        let mut s = Session::new(dest);
+
+        let first = import_numbering(&mut s, &snapshot);
+        let second = import_numbering(&mut s, &snapshot);
+        assert_eq!(first, second, "equivalent source lists must map consistently across pastes: {first:?} vs {second:?}");
+        assert_ne!(first.get(&1), first.get(&2), "the two source lists stay independent");
     }
 
     #[test]

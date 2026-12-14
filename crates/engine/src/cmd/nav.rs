@@ -546,17 +546,25 @@ fn splits_control(s: &Session, container: &[u32], first: usize, end: usize) -> b
 /// avoids). Match a `BookmarkStart` to its `BookmarkEnd` by name and refuse when exactly one of
 /// them falls inside the removed blocks. Both markers inside is fine: the bookmark is removed
 /// whole. An already-unpaired marker is not our concern here.
-/// Collect bookmark markers from every paragraph reachable in `bl`, descending tables to the
-/// editor's supported depth. `para_paths` stops at `PARA_WALK_DEPTH` (16), but editing supports
-/// `MAX_TABLE_DEPTH` (18), so a bookmark end in a depth-17 cell would otherwise be missed by the
-/// Delete Section preflight (#10131 review finding 4901301210).
+/// Existing documents can hold tables deeper than the editor is allowed to *insert*
+/// (`MAX_TABLE_DEPTH` 18): the native reader accepts tables ~24 deep. The preflight inspects
+/// existing structure, so it must walk past the insertion limit or it silently misses a marker
+/// in a deep cell and lets a whole-block removal leave its partner orphaned (#10131 review
+/// 4904552718). Stay well below the reader's own recursion bound (NATIVE_MAX_DEPTH 192) so the
+/// walk cannot exhaust the stack. Go To-depth checks still filter the collected markers by path
+/// depth afterwards, so widening the walk does not change that view.
+const MARKER_SCAN_MAX_DEPTH: usize = 48;
+
+/// Collect bookmark markers from every paragraph reachable in `bl`, descending tables to
+/// [`MARKER_SCAN_MAX_DEPTH`]. `para_paths` stops at `PARA_WALK_DEPTH` (16), but existing documents
+/// can be deeper, so the Delete Section preflight walks further (#10131 review 4901301210).
 fn bookmark_markers_at_depth(
     bl: &wordcraft_doc::Blocks,
     prefix: &mut Vec<u32>,
     depth: usize,
     out: &mut Vec<(wordcraft_doc::Path, wordcraft_doc::InlineObject)>,
 ) {
-    if depth > wordcraft_doc::table::MAX_TABLE_DEPTH {
+    if depth > MARKER_SCAN_MAX_DEPTH {
         return;
     }
     for (i, block) in bl.iter().enumerate() {
@@ -594,17 +602,24 @@ fn bookmark_markers_at_depth(
 /// marker leaves the other half of the field behind; Move can also put the end before the start.
 /// The shared preflight checks the same document-order walk used above for bookmarks.
 fn splits_field(s: &Session, container: &[u32], first: usize, end: usize) -> bool {
+    use std::collections::HashMap;
     let mut markers = Vec::new();
     if let Some(bl) = s.doc.story(StoryRef::Body) {
         bookmark_markers_at_depth(bl, &mut Vec::new(), 0, &mut markers);
     }
-    let mut open: Vec<bool> = Vec::new();
+    // #10131 review 4904552721: a field never crosses a block list. One shared stack would let
+    // an orphan FieldEnd in a table cell pop a body FieldStart, hiding a split. Key the stack by
+    // the containing block list (the path without the paragraph index).
+    let mut open: HashMap<Vec<u32>, Vec<bool>> = HashMap::new();
     for (path, obj) in markers {
+        let list = path.0[..path.0.len().saturating_sub(1)].to_vec();
         let removed = marker_in_blocks(&path, container, first, end);
         match obj {
-            wordcraft_doc::InlineObject::FieldStart { .. } => open.push(removed),
+            wordcraft_doc::InlineObject::FieldStart { .. } => {
+                open.entry(list).or_default().push(removed);
+            }
             wordcraft_doc::InlineObject::FieldEnd => {
-                if let Some(start_removed) = open.pop()
+                if let Some(start_removed) = open.get_mut(&list).and_then(Vec::pop)
                     && start_removed != removed
                 {
                     return true;
@@ -726,7 +741,10 @@ fn bookmark_pairs(
         let (name, endpoint) = match &obj {
             wordcraft_doc::InlineObject::BookmarkStart { name }
             | wordcraft_doc::InlineObject::BookmarkEnd { name } => {
-                let (name, endpoint) = name.split_once('\u{1}').unwrap_or((name.as_str(), ""));
+                // #10131 review 4904552725: the separator is appended by `stamp_bookmark_ids`, so
+                // split at the *last* one. A native bookmark name may itself contain `\u{1}`;
+                // `split_once` would truncate the name and merge distinct bookmarks' identities.
+                let (name, endpoint) = name.rsplit_once('\u{1}').unwrap_or((name.as_str(), ""));
                 (name.to_owned(), endpoint.to_owned())
             }
             _ => continue,
@@ -788,7 +806,10 @@ fn move_rebinds_bookmark(doc: &wordcraft_doc::Document, container: &[u32], first
 /// into an existing field is detected as a changed association (#10131 review 4903771199).
 #[derive(Clone, PartialEq)]
 struct FieldMarker {
-    block: usize,   // top-level block index in the body
+    /// The block list containing the paragraph: body is `[]`, a table cell is `[b,r,c,...]`.
+    /// A field never spans two block lists (#10131 review 4904552729).
+    list: Vec<u32>,
+    block: usize,   // block index within `list`
     id: usize,      // stable ordinal among field markers in the original document
     start: bool,
     instr: String,  // FieldStart instruction; empty for FieldEnd
@@ -810,28 +831,37 @@ fn field_markers(doc: &wordcraft_doc::Document) -> Vec<FieldMarker> {
                 wordcraft_doc::InlineObject::FieldEnd => (false, String::new()),
                 _ => continue,
             };
-            markers.push(FieldMarker { block: path.0.first().copied().unwrap_or(0) as usize, id, start, instr });
+            // The path is `[...block list..., paragraph index]`; the list is everything before
+            // the last component. Markers in different lists must never share a stack.
+            let block = path.0.last().copied().unwrap_or(0) as usize;
+            let list = path.0[..path.0.len().saturating_sub(1)].to_vec();
+            markers.push(FieldMarker { list, block, id, start, instr });
             id += 1;
         }
     }
     markers
 }
 
-/// Pair field markers with stack semantics and return each `FieldStart` id together with the
-/// `FieldEnd` id that closed it (id 0 when it stayed unpaired). Order-independent: a safe move
-/// that keeps every pair intact produces the same signature.
-fn field_pairs(markers: &[FieldMarker]) -> Vec<(usize, usize, String)> {
-    let mut open: Vec<&FieldMarker> = Vec::new();
+/// Pair field markers with stack semantics *within each block list* and return each `FieldStart`
+/// id with the `FieldEnd` id that closed it (id 0 when unpaired). Order-independent: a safe move
+/// that keeps every pair intact in its list produces the same signature. The list prefix is part
+/// of the signature so a cell end cannot close a body start (#10131 review 4904552729).
+fn field_pairs(markers: &[FieldMarker]) -> Vec<(Vec<u32>, usize, usize, String)> {
+    use std::collections::HashMap;
+    let mut open: HashMap<Vec<u32>, Vec<&FieldMarker>> = HashMap::new();
     let mut pairs = Vec::new();
     for m in markers {
+        let stack = open.entry(m.list.clone()).or_default();
         if m.start {
-            open.push(m);
-        } else if let Some(s) = open.pop() {
-            pairs.push((s.id, m.id, s.instr.clone()));
+            stack.push(m);
+        } else if let Some(s) = stack.pop() {
+            pairs.push((m.list.clone(), s.id, m.id, s.instr.clone()));
         }
     }
-    for s in open {
-        pairs.push((s.id, 0, s.instr.clone()));
+    for (list, stack) in open {
+        for s in stack {
+            pairs.push((list.clone(), s.id, 0, s.instr.clone()));
+        }
     }
     pairs.sort();
     pairs
@@ -866,19 +896,33 @@ fn field_rank_table(new_order: &[usize], total: usize) -> Vec<usize> {
 /// because the end was unpaired before the move. Reorder the field markers the way the block
 /// splice does and compare pair identities; a safe move keeps all pairs intact.
 fn move_rebinds_field(doc: &wordcraft_doc::Document, container: &[u32], first: usize, end: usize, to: usize) -> bool {
-    if !container.is_empty() {
-        return false; // body-level move only; nested containers keep the existing checks
-    }
     let markers = field_markers(doc);
     if markers.is_empty() {
         return false;
     }
-    let before = field_pairs(&markers);
-    let total = doc.story(StoryRef::Body).map(|b| b.len()).unwrap_or(0);
+    // #10131 review 4904552732: a same-cell move must be checked too. `first/end/to` are block
+    // indices within `container`, so read that list's length (body uses the whole story; a cell
+    // container uses a synthetic child index just like `container_len`).
+    let total = if container.is_empty() {
+        doc.story(StoryRef::Body).map(|b| b.len()).unwrap_or(0)
+    } else {
+        let mut probe = Path(container.to_vec());
+        probe.0.push(0);
+        doc.container(StoryRef::Body, &probe).map(Vec::len).unwrap_or(0)
+    };
     let Some(new_order) = field_reorder_blocks(total, first, end, to) else { return false; };
     let rank = field_rank_table(&new_order, total);
+    let before = field_pairs(&markers);
     let mut after = markers.clone();
-    after.sort_by_key(|m| (rank.get(m.block).copied().unwrap_or(usize::MAX), m.id));
+    // #10131 review 4904552729: only the moved list is reordered. Re-rank its markers by the new
+    // block order; every other list stays in place. Sorting by (list, block, id) keeps each
+    // list's document order stable for pairing (a cell end can never enter the body stack).
+    for m in &mut after {
+        if m.list.as_slice() == container {
+            m.block = rank.get(m.block).copied().unwrap_or(usize::MAX);
+        }
+    }
+    after.sort_by(|a, b| a.list.cmp(&b.list).then(a.block.cmp(&b.block)).then(a.id.cmp(&b.id)));
     before != field_pairs(&after)
 }
 
@@ -1008,7 +1052,10 @@ fn remove(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
     s.doc.ensure_nonempty();
-    let left = s.doc.container(StoryRef::Body, &Path(container.clone())).map(Vec::len).unwrap_or(0);
+    // #10131 review 4904552738: `container` can be a table-cell prefix `[b,r,c]`, which
+    // `Document::container` treats as a block path and returns None for, yielding a false zero.
+    // `container_len` appends the synthetic child so the cell's block list resolves.
+    let left = container_len(s, &container);
     // A story/container must end in a paragraph. After draining a section, add a terminator only
     // when the survivor is empty or ends in a table. A surviving plain paragraph such as Intro
     // already satisfies the invariant — adding another leaves a stray blank (#10131 finding 674).
@@ -1021,7 +1068,7 @@ fn remove(s: &mut Session, v: &Value) -> CmdResult {
         tail.0.push(left as u32);
         s.doc.insert_block(StoryRef::Body, &tail, Block::Para(Paragraph::new()))?;
     }
-    let left = s.doc.container(StoryRef::Body, &Path(container.clone())).map(Vec::len).unwrap_or(0);
+    let left = container_len(s, &container);
     let at = if first < left { first } else { left.saturating_sub(1) };
     let mut back = Path(container);
     back.0.push(at as u32);
@@ -1064,8 +1111,12 @@ fn move_to(s: &mut Session, v: &Value) -> CmdResult {
     // their success response even when the section ends in a break.
     {
         let blocks = s.doc.container(StoryRef::Body, &path).ok_or_else(|| CmdError::Params(format!("no block at {path:?}")))?;
+        // #10131 review 4904552745: inspect the whole affected span, not just the moved blocks.
+        // A break on a block crossed between the source and the destination changes the moved
+        // section's page settings, just as the paragraph move commands refuse (first/at are in
+        // the same container, so `min..max` covers both the moved span and the crossed blocks).
         if blocks
-            .get(first..end)
+            .get(first.min(at)..end.max(at))
             .is_some_and(|range| range.iter().any(|b| matches!(&**b, Block::Para(p) if p.section.is_some())))
         {
             return Err(CmdError::Failed("sections don't move across a page section break".into()));
@@ -1581,11 +1632,11 @@ mod tests {
         let rank = super::field_rank_table(&order, 4);
         assert_eq!(rank, vec![1, 2, 0, 3]);
         let mut markers = vec![
-            super::FieldMarker { block: 0, id: 1, start: true, instr: "A".into() },
-            super::FieldMarker { block: 2, id: 2, start: false, instr: String::new() },
-            super::FieldMarker { block: 1, id: 3, start: true, instr: "B".into() },
+            super::FieldMarker { list: vec![], block: 0, id: 1, start: true, instr: "A".into() },
+            super::FieldMarker { list: vec![], block: 2, id: 2, start: false, instr: String::new() },
+            super::FieldMarker { list: vec![], block: 1, id: 3, start: true, instr: "B".into() },
         ];
-        markers.sort_by_key(|m| (rank.get(m.block).copied().unwrap_or(usize::MAX), m.id));
+        markers.sort_by_key(|m| (m.list.clone(), rank.get(m.block).copied().unwrap_or(usize::MAX), m.id));
         assert_eq!(markers.iter().map(|m| m.id).collect::<Vec<_>>(), vec![2, 1, 3],
             "markers follow new block order: block 2, then 0, then 1");
     }

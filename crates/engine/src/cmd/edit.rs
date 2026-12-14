@@ -443,7 +443,17 @@ impl ClipHistory {
         // Text plus per-paragraph overhead, plus the picture bytes the fragment keeps alive.
         let paras = text.matches('\n').count().saturating_add(f.blocks.len()).saturating_add(f.parts.len()).saturating_add(1);
         let media = f.media.values().map(|m| m.len()).fold(0, usize::saturating_add);
-        let bytes = text.len().saturating_mul(2).saturating_add(paras.saturating_mul(256)).saturating_add(media);
+        // #10131 review 4904552710: each item retains independent metadata snapshots — the
+        // revision table Copy clones, plus the styles and numbering the fragment referenced.
+        // A tiny copy from a document with a huge revision table could otherwise retain hundreds
+        // of MiB without ever crossing the budget. Estimate their footprint from the serialized
+        // forms and include it in both admission and eviction, keeping the metadata intact for
+        // items that still fit.
+        let metadata = serde_json::to_string(&*revisions).map(|s| s.len()).unwrap_or(0)
+            .saturating_add(serde_json::to_string(&*styles).map(|s| s.len()).unwrap_or(0))
+            .saturating_add(serde_json::to_string(&*numbering).map(|s| s.len()).unwrap_or(0));
+        let bytes = text.len().saturating_mul(2).saturating_add(paras.saturating_mul(256)).saturating_add(media)
+            .saturating_add(metadata);
         if bytes > CLIP_ITEM_BYTES || f.blocks.is_empty() {
             return;
         }

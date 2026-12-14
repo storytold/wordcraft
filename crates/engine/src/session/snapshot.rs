@@ -94,6 +94,7 @@ impl Session {
             clipboard: _,
             clipboard_styles: _,
             clipboard_numbering: _,
+            numbering_import_cache: _,
             clipboard_revisions: _,
             // Like the clipboard: what the next paste can make a move of.
             pending_move: _,
