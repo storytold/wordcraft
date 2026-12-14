@@ -563,7 +563,7 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
                 app.canvas.ime_preedit_range = None;
             }
         }
-        EditorInput::Move(mv, m) => move_input(app, ctx, *mv, *m),
+        EditorInput::Move(mv, m) => move_input(app, *mv, *m),
         // Shift+Delete alone cuts the selection and does nothing without one, as in Word for Windows
         // (#1669); Shift+Backspace erases (#707).
         EditorInput::Delete { forward: true, by: Granularity::Unit, shift: true, .. } => {
@@ -608,22 +608,16 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
     }
 }
 
-fn move_input(app: &mut WordApp, ctx: &egui::Context, mv: NavMove, m: MoveMods) {
+fn move_input(app: &mut WordApp, mv: NavMove, m: MoveMods) {
     let mods = Modifiers { shift: m.extend, command: m.lead, ..Modifiers::NONE };
     if let Some(key) = move_key(mv)
         && crate::objects::key(app, key, mods)
     {
         return;
     }
-    // The shared input keeps Ctrl and Shift on a Windows vertical arrow but reports a unit
-    // move. In the document canvas those selection chords go to a paragraph boundary.
-    let by = if m.lead
-        && m.extend
-        && m.by == Granularity::Unit
-        && matches!(mv, NavMove::Up | NavMove::Down)
-        && app.session.math.is_none()
-        && craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Windows
-    {
+    // The shared input keeps Ctrl on a vertical arrow (with or without Shift) but reports a unit
+    // move. In the document canvas those chords go to a paragraph boundary.
+    let by = if m.lead && m.by == Granularity::Unit && matches!(mv, NavMove::Up | NavMove::Down) && app.session.math.is_none() {
         Granularity::Paragraph
     } else {
         m.by
