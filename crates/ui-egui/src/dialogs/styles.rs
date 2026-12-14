@@ -17,6 +17,7 @@ use craft::ui::runtime::env::{Env, Label};
 use craft::ui::sections::{DialogRole, FooterButton};
 use egui::{ColorImage, Context, Ui, Vec2, vec2};
 use serde_json::{Value, json};
+use wordcraft_doc::props::Borders;
 
 use super::host::{DialogHooks, Settle, open_with};
 use crate::WordApp;
@@ -338,17 +339,84 @@ fn describe(st: &Value) -> String {
     if f.get("italic").and_then(Value::as_bool) == Some(true) {
         parts.push(tl!("Italic").to_string());
     }
+    parts.extend(listed(&f, &["caps", "smallCaps", "strike", "doubleStrike", "underline", "highlight"]));
     if let Some(x) = fs("color") {
         parts.push(crate::i18n::fmt(tl!("Color: {color}"), &[("color", &format!("#{x}"))]));
     }
+    parts.extend(listed(&f, &["align", "indentLeft", "indentRight", "indentFirst"]));
     if let Some(x) = fnum("spaceBefore") {
         parts.push(crate::i18n::fmt(tl!("Space before: {pt} pt"), &[("pt", &pt(x))]));
     }
     if let Some(x) = fnum("spaceAfter") {
         parts.push(crate::i18n::fmt(tl!("Space after: {pt} pt"), &[("pt", &pt(x))]));
     }
+    const REST: [&str; 12] = [
+        "lineSpacing",
+        "lineAtLeast",
+        "lineExactly",
+        "contextualSpacing",
+        "keepNext",
+        "keepLines",
+        "pageBreakBefore",
+        "widowControl",
+        "outlineLevel",
+        "numbering",
+        "tabs",
+        "borders",
+    ];
+    parts.extend(listed(&f, &REST));
+    if let Some(x) = fs("shading") {
+        parts.push(format!("{}: #{x}", tl!("Shading")));
+    }
     if let Some(b) = st.get("basedOn").and_then(Value::as_str) {
         parts.push(crate::i18n::fmt(tl!("Based on: {style}"), &[("style", b)]));
     }
     parts.join(", ")
+}
+
+/// The `keys` a style's `format` sets, worded as the Style Inspector words those properties.
+fn listed(format: &Value, keys: &[&str]) -> Vec<String> {
+    let props: Vec<Value> = keys
+        .iter()
+        .filter_map(|&key| {
+            let v = format.get(key)?;
+            let line = |rule: &str| ("lineSpacing", json!({"rule": rule, "value": v}));
+            let (prop, value) = match key {
+                "underline" | "highlight" if v == "none" => (key, json!(false)),
+                "lineSpacing" => line("multiple"),
+                "lineAtLeast" => line("atLeast"),
+                "lineExactly" => line("exactly"),
+                // List 0 takes away the numbering a style inherits.
+                "numbering" if v["num"] == 0 => (key, json!(false)),
+                // Sides that are all off take away the borders a style inherits.
+                "borders" => (key, json!(serde_json::from_value::<Borders>(v.clone()).is_ok_and(|b| b.any_visible()))),
+                _ => (key, v.clone()),
+            };
+            Some(json!({"prop": prop, "value": value}))
+        })
+        .collect();
+    crate::panes::describe_props(&props)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #10817: the description lists pagination, line spacing, borders and shading too.
+    #[test]
+    fn description_lists_paragraph_settings_beyond_font_and_spacing() {
+        let text = describe(&json!({"type": "paragraph", "format": {
+            "keepNext": true,
+            "pageBreakBefore": true,
+            "lineExactly": 20.0,
+            "underline": "none",
+            "numbering": {"num": 0, "level": 0},
+            "borders": {"bottom": {"style": "single", "width": 0.75, "color": [31, 58, 95], "space": 0.0}},
+            "shading": "EEEEEE",
+        }}));
+        for part in ["Keep with next", "Page break before", "Line spacing: Exactly 20 pt", "Not Underline", "Not Numbering", "Borders", "#EEEEEE"] {
+            assert!(text.contains(part), "{part} in {text}");
+        }
+        assert!(!text.contains("Not Borders"), "a drawn side is a border: {text}");
+    }
 }
