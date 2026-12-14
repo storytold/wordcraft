@@ -25,6 +25,7 @@ use craft::ui::patterns::form_dialogs::AboutAppTab;
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::{DialogRole, FooterButton, GroupBox};
+use craft::ui::style::Span;
 use craft::ui::table::Table;
 use craft::ui::text::TextField;
 use egui::Ui;
@@ -614,6 +615,10 @@ fn status_text(row: &LanguageRow, running: Option<(u64, u64)>) -> String {
     .to_string()
 }
 
+/// Budget roughly three medium control widths for each of the table's six columns.
+/// Use the active density so larger buttons also get more room before the table takes over.
+const LANGUAGE_TABLE_CONTROLS: f32 = 18.0;
+
 /// File › Options › Language › Your languages: the languages in use and installed, each with
 /// where its proofing comes from and what can be done, and Add a language….
 pub(crate) fn your_languages(app: &mut WordApp, ui: &mut Ui) {
@@ -695,26 +700,29 @@ pub(crate) fn your_languages(app: &mut WordApp, ui: &mut Ui) {
         }
         (status_text(row, running), buttons)
     };
-    if ui.available_width() < 18.0 * env.tokens.size.control.md {
-        for (at, (_, detail, _)) in view.iter().enumerate() {
-            let line = language_name(at);
-            let _ = Stack::new().id_salt(("language", at)).label(line.clone()).show(ui, |ui, _| {
-                let (status, buttons) = controls(at);
-                Text::new(line.clone()).show(ui);
-                Text::new(detail.clone()).shade(Shade::Faint).show(ui);
-                if !status.is_empty() {
-                    Text::new(status).show(ui);
-                }
-                for (_, button, action) in buttons {
-                    if clicked(&button.show(ui)) {
-                        chosen.replace(Some(action));
+    if ui.available_width() < LANGUAGE_TABLE_CONTROLS * env.tokens.size.control.md {
+        let _ = Stack::new().id_salt("your_languages").label(tl!("Your languages")).show(ui, |ui, _| {
+            for (at, (_, detail, _)) in view.iter().enumerate() {
+                let line = language_name(at);
+                let _ = Stack::new().id_salt(("language", at)).label(line.clone()).show(ui, |ui, _| {
+                    let (status, buttons) = controls(at);
+                    // The group already speaks the name. Keep the visible span without a second accessible label.
+                    Text::styled(vec![Span::new(line.clone())]).label(Label::Empty).show(ui);
+                    Text::new(detail.clone()).shade(Shade::Faint).show(ui);
+                    if !status.is_empty() {
+                        Text::new(status).show(ui);
                     }
-                }
-                if let Some(Some(e)) = errors.get(at) {
-                    Notice::new(Tone::Bad, e.clone()).id_salt(("row_error", at)).show(ui);
-                }
-            });
-        }
+                    for (_, button, action) in buttons {
+                        if clicked(&button.show(ui)) {
+                            chosen.replace(Some(action));
+                        }
+                    }
+                    if let Some(Some(e)) = errors.get(at) {
+                        Notice::new(Tone::Bad, e.clone()).id_salt(("row_error", at)).show(ui);
+                    }
+                });
+            }
+        });
     } else {
         let order: Vec<usize> = (0..view.len()).collect();
         let source = keyed(&order[..], |at: &usize| *at).with_text(|at| Cow::Owned(view[*at].0.clone()));
@@ -1764,6 +1772,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_language_table_starts_at_the_density_scaled_boundary() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let _g = BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = ResetBackend;
+        for (offset, role) in [(-1.0, Role::Group), (0.0, Role::Table)] {
+            let (app, _, _) = options_app("language", false);
+            let mut h = crate::test_harness::builder().with_size(egui::vec2(1200.0, 750.0)).build_ui_state(
+                move |ui, app: &mut WordApp| {
+                    ui.set_width(super::LANGUAGE_TABLE_CONTROLS * super::Env::of(ui).tokens.size.control.md + offset);
+                    super::your_languages(app, ui);
+                },
+                app,
+            );
+            h.run_steps(4);
+            h.get_by_role_and_label(role, "Your languages");
+        }
+    }
+
     /// Without the table's cells, the group must still identify which language the button affects.
     #[test]
     fn narrow_language_actions_belong_to_the_named_language() {
@@ -1778,10 +1807,63 @@ mod tests {
             .with_size(egui::vec2(360.0, 750.0))
             .build_ui_state(|ui, app: &mut WordApp| super::your_languages(app, ui), app);
         h.run_steps(4);
-        h.get_by_role_and_label(Role::Group, "Dutch").get_by_role_and_label(Role::Button, "Set as default").click();
+        let languages = h.get_by_role_and_label(Role::Group, "Your languages");
+        assert_eq!(languages.query_all_by_label("Dutch").count(), 1, "only the group announces the name");
+        languages.get_by_role_and_label(Role::Group, "Dutch").get_by_role_and_label(Role::Button, "Set as default").click();
         h.run_steps(4);
         assert_eq!(h.state().session.prefs.default_language.as_deref(), Some("nl-NL"));
         h.get_by_role_and_label(Role::Group, "Dutch (default)");
+        h.get_by_role_and_label(Role::Group, "Dutch (default)").get_by_role_and_label(Role::Button, "Remove").click();
+        h.run_steps(4);
+        assert!(!packs::is_installed("nl"));
+        h.get_by_role_and_label(Role::Group, "Dutch (default)").get_by_label_contains("Install");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn narrow_language_install_needs_consent_and_can_be_cancelled() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        let _g = BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = ResetBackend;
+        let (mut app, _, _) = options_app("language", false);
+        app.session.set_editing_language(Some("nl-NL"));
+        // Hold the sample store before it commits the install so Cancel never races a fast machine.
+        let (release, wait) = mpsc::channel();
+        let backend = Arc::new(Uncached(FixedBackend::sample(), Some(Mutex::new(wait))));
+        packs::set_backend(Some(backend.clone() as Arc<dyn Backend>));
+        backend.enable_network().unwrap();
+        packs::refresh(&packs::Cancel::new()).unwrap();
+        backend.0.network.store(false, Ordering::Relaxed);
+        let (done, ended) = mpsc::channel();
+        packs::set_background(Some(Arc::new(move || {
+            let _ = done.send(());
+        })));
+        let mut h = crate::test_harness::builder()
+            .with_size(egui::vec2(360.0, 750.0))
+            .build_ui_state(|ui, app: &mut WordApp| super::your_languages(app, ui), app);
+        h.run_steps(4);
+        let host = super::WindowHost::of(&h.ctx);
+        let at = h.get_by_role_and_label(Role::Group, "Dutch (default)").get_by_label_contains("Install").rect().center();
+        host.inject_click(egui::ViewportId::ROOT, at, craft::behavior::PointerButton::Primary, 1, Default::default(), false);
+        h.run_steps(8);
+        host.end_injection();
+        h.run_steps(3);
+        assert!(!backend.network_on() && packs::installing().is_empty());
+        h.get_by_role_and_label(Role::Group, "Dutch (default)").get_by_label_contains("Only you");
+        h.get_by_role_and_label(Role::Group, "Dutch (default)").get_by_label_contains("Install").click();
+        h.run_steps(4);
+        assert!(backend.network_on());
+        h.get_by_role_and_label(Role::Group, "Dutch (default)").get_by_role_and_label(Role::Button, "Cancel").click();
+        h.run_steps(4);
+        assert!(packs::installing().is_empty());
+        release.send(()).unwrap();
+        ended.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(!packs::is_installed("nl") && packs::error("nl").is_none());
+        h.get_by_role_and_label(Role::Group, "Dutch (default)").get_by_label_contains("Install");
     }
 
     /// Set as default sets only the saved default proofing language (`review.language.preferred`); the
@@ -1831,7 +1913,7 @@ mod tests {
     }
 
     /// A font store that never fetched the list (a fresh install): `index` has nothing.
-    struct Uncached(FixedBackend);
+    struct Uncached(FixedBackend, Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>);
 
     impl Backend for Uncached {
         fn index(&self) -> Result<Vec<packs::Pack>, String> {
@@ -1847,6 +1929,9 @@ mod tests {
             self.0.enable_network()
         }
         fn install(&self, pack: &packs::Pack, cancel: &packs::Cancel, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
+            if let Some(wait) = &self.1 {
+                wait.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30)).map_err(|e| e.to_string())?;
+            }
             self.0.install(pack, cancel, progress)
         }
         fn remove(&self, locale: &str) -> Result<(), String> {
@@ -1881,7 +1966,7 @@ mod tests {
         let mut inner = FixedBackend::sample();
         let kl = packs::Pack { locale: "kl".into(), name: "Kalaallisut".into(), ..inner.packs[0].clone() };
         inner.packs.push(kl);
-        let backend = std::sync::Arc::new(Uncached(inner));
+        let backend = std::sync::Arc::new(Uncached(inner, None));
         packs::set_backend(Some(backend.clone() as std::sync::Arc<dyn Backend>));
         let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
         a.run("document.setText", json!({"text": "Aluu, qanoq ippit?"})).unwrap();

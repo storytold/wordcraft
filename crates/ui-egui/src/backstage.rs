@@ -198,8 +198,8 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         side_menu(ui, band, &current, has_document, show_discord, &choice);
         let print = current == "print";
         // Stacked rows' spacing between a page's controls, as production's (Browse… over Browse in WordCraft…).
-        // The page stands on the window's background (production's `t.ribbon`, #f9f9f9 light), not the white panel,
-        // a page's margin off the window and the side menu (production's 40 pt sides, 30 pt top).
+        // Options uses the canvas. Other pages use the window background (production's `t.ribbon`, #f9f9f9 light),
+        // all with a page's margin off the window and the side menu (production's 40 pt sides, 30 pt top).
         let body = Stack::new().fill().pad(Pad::Page).gap(Gap::Stack);
         let mut body = if current == "options" {
             body.surface(SurfaceKind::Canvas).theme(ThemeScope::new().density(craft::theme::Size::Comfortable))

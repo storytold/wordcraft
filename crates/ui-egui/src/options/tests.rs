@@ -149,6 +149,31 @@ fn a_unit_chosen_before_regions_survives_the_rename() {
     assert_eq!(a.session.units(), Unit::Millimeters);
 }
 
+/// Options keeps larger navigation and editing targets when the rest of File is compact.
+#[test]
+fn options_controls_stay_comfortable_in_a_compact_window() {
+    use craft::theme::Size;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let mut h = options_harness(app(), system_reducing_motion(false));
+    h.set_size(egui::vec2(1440.0, 900.0));
+    let ctx = h.ctx.clone();
+    for _ in 0..4 {
+        craft::ui::shell::embed::before_input(&ctx, |out| {
+            let mut input = h.state_mut().frame_input(out);
+            input.root = input.root.density(Size::Compact);
+            input
+        });
+        h.step();
+    }
+    let root = craft::ui::runtime::env::Env::of_root(&ctx);
+    let row = h.get_by_role_and_label(Role::ListItem, "Agents").rect();
+    let speed = h.get_by_role_and_label(Role::Slider, "Speed").rect();
+    assert!(row.height() > root.tokens.size.row.tree, "the page row stays taller than a compact row: {row:?}");
+    assert!(speed.height() > root.tokens.size.control.md, "the speed slider keeps a larger target: {speed:?}");
+}
+
 /// Switching to the last page keeps the visible controls and the accessible selection together.
 #[test]
 fn selecting_an_options_page_updates_its_controls_and_selection() {
