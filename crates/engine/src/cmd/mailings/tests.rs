@@ -542,6 +542,46 @@ fn record_navigation_and_merge_ranges() {
     assert!(s.ui_requests.is_empty(), "nothing to print, no Print dialog");
 }
 
+#[test]
+fn malformed_merge_bounds_do_not_expand_the_job() {
+    let mut s = people();
+    let id = s.document_id();
+    for command in ["mailings.finish", "mailings.printDocuments"] {
+        for bad in [
+            json!({"from": "2"}),
+            json!({"from": 0}),
+            json!({"to": -1}),
+            json!({"to": 1.5}),
+            json!({"records": false}),
+            json!({"from": 4_294_967_297_u64}),
+        ] {
+            assert!(s.run(command, &bad).is_err(), "{command} accepted {bad}");
+            assert_eq!(s.document_id(), id);
+            assert!(s.ui_requests.is_empty());
+        }
+    }
+}
+
+#[test]
+fn null_merge_parameters_count_as_not_given() {
+    let names = ["Alpha", "Beta", "Gamma", "Delta"];
+    let fresh = || {
+        let mut s = Session::new(Document::new());
+        s.run("mailings.recipients", &json!({"rows": names.map(|n| json!({"Name": n}))})).unwrap();
+        s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+        s.run("mailings.insertField", &json!({"field": "Name"})).unwrap();
+        s
+    };
+    for command in ["mailings.finish", "mailings.printDocuments"] {
+        let mut s = fresh();
+        let all = s.run(command, &json!({"records": "all", "from": null, "to": null})).unwrap();
+        assert_eq!(all["records"], 4, "{command}");
+        let mut s = fresh();
+        let range = s.run(command, &json!({"records": null, "from": 2, "to": 3})).unwrap();
+        assert_eq!(range["records"], 2, "{command}");
+    }
+}
+
 /// #429: an IF rule shows its true / false text in Preview Results, as Finish & Merge does.
 #[test]
 fn if_rule_previews_its_result() {
