@@ -193,7 +193,8 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         "html" => {
             // Without an HTML flavour `src` is the text itself, which says nothing about its line feeds.
             let text = p::str(v, "html").and(p::str(v, "text"));
-            adopt(s, import_html(&src, text).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?)
+            let doc = import_html(&src, text, s.remote_images).map_err(|e| CmdError::Failed(format!("bad HTML: {e}")))?;
+            adopt(s, doc)
         }
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
@@ -213,15 +214,22 @@ const BLOCKQUOTE_INDENT: f32 = 36.0;
 /// `<blockquote>` as Quote, so HTML round-trips.
 /// `text` is the plain text of the same copy: it tells the line breaks of the page from the line
 /// feeds of its source when the HTML came without the page's `white-space` (#6193).
-fn import_html(html: &str, text: Option<&str>) -> Result<Document, String> {
+/// `remote_images` lets `http://` and `https://` pictures in it be fetched ([`Session::remote_images`]);
+/// without it they stay as their alt text, and WASM builds never fetch.
+fn import_html(html: &str, text: Option<&str>, remote_images: bool) -> Result<Document, String> {
     let fragment = wordcraft_formats::html::keep_text_breaks(html_fragment(html), text.unwrap_or_default());
     #[cfg(not(target_arch = "wasm32"))]
-    let mut doc = {
+    let mut doc = if remote_images {
         let images = RemoteImages::new(source_url(html));
         wordcraft_formats::html::import_with(&fragment, &|src| images.load(src))?
+    } else {
+        wordcraft_formats::html::import(&fragment)?
     };
     #[cfg(target_arch = "wasm32")]
-    let mut doc = wordcraft_formats::html::import(&fragment)?;
+    let mut doc = {
+        let _ = remote_images;
+        wordcraft_formats::html::import(&fragment)?
+    };
     let (left, right) = blockquote_margins(html);
     for b in &mut doc.body {
         each_para(Arc::make_mut(b), 0, &mut |p| {
@@ -410,11 +418,26 @@ impl RemoteImages {
     const MAX_FILE: u64 = 32 << 20;
     const BUDGET: u64 = 128 << 20;
     const MAX_IMAGES: usize = 64;
+    /// How long a lookup, a connection, the response headers or any one read may stall.
     const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    /// The longest a response body may take once its headers are in: a ceiling for a server that
+    /// trickles bytes, not the bound for a big picture on a slow line.
+    const BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
     const TOTAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
     fn new(base: Option<&str>) -> Self {
-        let config = ureq::Agent::config_builder().timeout_global(Some(Self::TIMEOUT)).max_redirects(5).http_status_as_error(false).build();
+        // No whole-request timeout: it would also cover the body, so a large picture that is
+        // still arriving would be dropped. Stalls are bounded phase by phase instead.
+        let config = ureq::Agent::config_builder()
+            .timeout_resolve(Some(Self::TIMEOUT))
+            .timeout_connect(Some(Self::TIMEOUT))
+            .timeout_send_request(Some(Self::TIMEOUT))
+            .timeout_recv_response(Some(Self::TIMEOUT))
+            .timeout_per_read(Some(Self::TIMEOUT))
+            .timeout_recv_body(Some(Self::BODY_TIMEOUT))
+            .max_redirects(5)
+            .http_status_as_error(false)
+            .build();
         Self {
             agent: config.into(),
             base: BaseUrl::parse(base),
@@ -491,13 +514,13 @@ fn has_content(d: &Document) -> bool {
 /// fragment of this document. `None` when neither is given, either is larger than
 /// [`MAX_PASTE_BYTES`], or it holds nothing to paste (the caller pastes the text then).
 pub fn rich_fragment(s: &mut Session, v: &Value) -> Option<Fragment> {
-    rich_document(v).map(|doc| adopt(s, doc))
+    rich_document(v, s.remote_images).map(|doc| adopt(s, doc))
 }
 
-fn rich_document(v: &Value) -> Option<Document> {
+fn rich_document(v: &Value, remote_images: bool) -> Option<Document> {
     let fits = |k: &str| p::str(v, k).filter(|t| !t.trim().is_empty() && t.len() <= MAX_PASTE_BYTES);
     let text = p::str(v, "text").filter(|t| t.len() <= MAX_PASTE_BYTES);
-    let doc = fits("html").and_then(|html| import_html(html, text).ok());
+    let doc = fits("html").and_then(|html| import_html(html, text, remote_images).ok());
     let doc = match doc.filter(has_content) {
         Some(d) => d,
         None => {
@@ -544,7 +567,7 @@ fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleShe
         let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
         return Ok((Pasted::Fragment(f.clone()), styles));
     }
-    if let Some(doc) = rich_document(v) {
+    if let Some(doc) = rich_document(v, s.remote_images) {
         let styles = doc.styles.clone();
         return Ok((Pasted::Fragment(adopt(s, doc)), styles));
     }

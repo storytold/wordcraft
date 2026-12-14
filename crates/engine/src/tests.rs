@@ -2956,15 +2956,25 @@ fn html_paste_fetches_remote_images_and_resolves_cf_html_source_url() {
         }
     });
 
+    // 0. A session that has not allowed remote pictures (an agent, a headless session) never
+    // requests the URL, in either paste command.
+    let mut s0 = s();
+    let html = format!(r#"<p>Hello <b>world</b></p><p><img src="http://127.0.0.1:{port}/photo.png" alt="pic"></p>"#);
+    run(&mut s0, "edit.paste", json!({"text": "Hello world", "html": html}));
+    run(&mut s0, "edit.pasteSpecial", json!({"as": "html", "html": html}));
+    assert_eq!(s0.doc.media.len(), 0, "remote <img> must not be fetched unless the session allows it");
+    assert!(s0.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Hello world"));
+
     // 1. Standard paste with formatted text + absolute remote <img>.
     let mut s1 = s();
-    let html = format!(r#"<p>Hello <b>world</b></p><p><img src="http://127.0.0.1:{port}/photo.png" alt="pic"></p>"#);
+    s1.remote_images = true;
     run(&mut s1, "edit.paste", json!({"text": "Hello world", "html": html}));
     assert_eq!(s1.doc.media.len(), 1, "remote <img> should be embedded");
     assert!(s1.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Hello world"));
 
     // 2. Paste Special (HTML) with CF_HTML SourceURL and root-relative <img src="/photo.png">.
     let mut s2 = s();
+    s2.remote_images = true;
     let frag = r#"<p>Caption</p><img src="/photo.png" alt="rel">"#;
     let cf = format!(
         "Version:0.9\r\nStartHTML:00000000\r\nEndHTML:00000000\r\nStartFragment:00000000\r\nEndFragment:00000000\r\nSourceURL:http://127.0.0.1:{port}/article/post.html\r\n"
@@ -2979,6 +2989,7 @@ fn html_paste_fetches_remote_images_and_resolves_cf_html_source_url() {
 
     // 3. Missing remote image (404) and file:// URLs do not fail the paste or load local files.
     let mut s3 = s();
+    s3.remote_images = true;
     let html_err = format!(r#"<p>Still pasted</p><img src="http://127.0.0.1:{port}/missing.png" alt="miss"><img src="file:///etc/passwd" alt="no">"#);
     run(&mut s3, "edit.paste", json!({"text": "Still pasted", "html": html_err}));
     assert_eq!(s3.doc.media.len(), 0);

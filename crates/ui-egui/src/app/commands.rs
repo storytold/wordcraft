@@ -379,7 +379,11 @@ impl WordApp {
         let composing_before = !self.canvas.ime_preedit.is_empty();
         let old_path = self.session.path.clone();
         let stroke_history_keeps_view = self.stroke_history_keeps_view(id, &params);
+        // Only the person's own Paste may fetch the pictures of the HTML on their clipboard; a
+        // script or an agent (`execute`) never makes WordCraft request a URL it chose.
+        let remote_images = std::mem::replace(&mut self.session.remote_images, self.user_origin);
         let r = if self.ime_origin { self.session.run_ime(id, &params) } else { self.session.run(id, &params) };
+        self.session.remote_images = remote_images;
         // Only the engine's no-content result can fall back. Protection and insertion failures
         // still report their own error, and the empty paste did not create an undo step.
         if bitmap_if_empty
