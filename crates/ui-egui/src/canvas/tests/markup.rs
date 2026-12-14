@@ -1021,11 +1021,18 @@ fn right_click(h: &mut H, at: Pos2) {
     steps(h, 2);
 }
 
-/// Where the open context menu's entry holding `label` is (an entry's label also has its
-/// shortcut or submenu arrow, and the ribbon above the page may show the same name).
+use egui_kittest::kittest::NodeT;
+
+/// Where the open context menu's interactive entry holding `label` is (an entry's label also has
+/// its shortcut or submenu arrow, and the ribbon above the page may show the same name; non-interactive
+/// headings like "Paste Options:" are skipped).
 fn menu_entry(h: &H, label: &str) -> Option<Pos2> {
     let top = h.state().canvas.page_rects().next().map_or(0.0, |(_, r)| r.min.y);
-    h.query_all_by_label_contains(label).map(|n| n.rect()).find(|r| r.min.y >= top).map(|r| r.center())
+    h.query_all_by_label_contains(label)
+        .filter(|n| matches!(n.accesskit_node().role(), egui::accesskit::Role::MenuItem | egui::accesskit::Role::Button))
+        .map(|n| n.rect())
+        .find(|r| r.min.y >= top)
+        .map(|r| r.center())
 }
 
 /// Picks `path` in the open context menu with the mouse: over each submenu on the way, then a
@@ -1457,6 +1464,76 @@ fn context_menu_paste_inserts_system_clipboard_text() {
     pick(&mut h, &["Paste"]);
     steps(&mut h, 3);
     assert_eq!(h.state().session.doc.body[0].as_para().unwrap().plain_text(), "Hello pasted text");
+}
+
+/// #10925: Word 365 dynamic Paste Options adapt to clipboard contents (1 icon for plain text,
+/// 4 icons including Picture for rich formatted content) and live-preview each option on hover
+/// without mutating the document or undo stack.
+#[test]
+fn context_menu_paste_options_adapt_to_clipboard_and_live_preview_on_hover() {
+    use craft::platform::clipboard::{Clipboard, Flavor, MemoryClipboard};
+
+    // 1. Plain-text-only clipboard shows a single Paste icon (no Merge Formatting / Keep Text Only).
+    let mut clipboard = Clipboard::new(MemoryClipboard::default());
+    let _ = clipboard.write(&[Flavor::text("plain clip")]).unwrap();
+    let mut plain_h = crate::test_harness::builder_with(move || crate::test_harness::install_spec().clipboard(clipboard))
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello ")), Default::default()),
+        );
+    steps(&mut plain_h, 6);
+    let at = caret_point(&mut plain_h, &Pos::body(0, 6));
+    right_click(&mut plain_h, at);
+    assert_menu(&plain_h, &["Paste", "Paste Special…"], true);
+    assert_menu(&plain_h, &["Merge Formatting", "Keep Text Only", "Picture"], false);
+
+    // 2. Rich copied selection shows all 4 Paste Options icons (Keep Source Formatting, Merge
+    // Formatting, Picture, Keep Text Only) and hovering previews live without mutating doc/undo.
+    let (mut h, at) = paste_target();
+    let before_doc = h.state().session.doc.clone();
+    let before_undo = h.state().session.undo_depth();
+    right_click(&mut h, at);
+    assert_menu(&h, &["Paste — Keep Source Formatting", "Merge Formatting", "Picture", "Keep Text Only", "Paste Special…"], true);
+
+    let merge_pos = menu_entry(&h, "Merge Formatting").expect("Merge Formatting icon button");
+    h.event(egui::Event::PointerMoved(merge_pos));
+    steps(&mut h, 3);
+    assert_eq!(
+        h.state().canvas.command_previewed.as_ref().map(|(id, _)| id.as_str()),
+        Some("edit.pasteMerge"),
+        "hovering Merge Formatting live-previews edit.pasteMerge"
+    );
+    assert_eq!(h.state().session.doc, before_doc, "preview must not mutate the real document");
+    assert_eq!(h.state().session.undo_depth(), before_undo, "preview must not pollute undo history");
+
+    let text_only_pos = menu_entry(&h, "Keep Text Only").expect("Keep Text Only icon button");
+    h.event(egui::Event::PointerMoved(text_only_pos));
+    steps(&mut h, 3);
+    assert_eq!(
+        h.state().canvas.command_previewed.as_ref().map(|(id, _)| id.as_str()),
+        Some("edit.pasteText"),
+        "hovering Keep Text Only live-previews edit.pasteText"
+    );
+
+    let picture_pos = menu_entry(&h, "Picture").expect("Picture icon button");
+    h.event(egui::Event::PointerMoved(picture_pos));
+    steps(&mut h, 3);
+    assert_eq!(
+        h.state().canvas.command_previewed.as_ref().map(|(id, _)| id.as_str()),
+        Some("insert.picture"),
+        "hovering Picture live-previews insert.picture"
+    );
+
+    // Moving off the Paste Options strip clears the live preview.
+    let font_pos = menu_entry(&h, "Font…").expect("Font… row");
+    h.event(egui::Event::PointerMoved(font_pos));
+    steps(&mut h, 3);
+    assert_eq!(h.state().canvas.command_previewed, None, "moving off Paste Options clears preview");
 }
 
 /// #9190: resolving a comment while its balloon is being edited keeps what was typed.

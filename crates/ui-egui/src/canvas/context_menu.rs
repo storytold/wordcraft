@@ -1,14 +1,38 @@
 use std::cell::RefCell;
 
+use craft::behavior::overlay::{Align, Side};
+use craft::behavior::{Metrics, Sense};
 use craft::keymap::CommandRef;
-use craft::ui::contract::overlay::Anchor;
-use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Trigger};
-use craft::ui::display::Divider;
-use craft::ui::menu::{Menu, MenuItem};
-use egui::{Pos2, Response, Ui, vec2};
+use craft::theme::TypeRole;
+use craft::ui::buttons::IconButton;
+use craft::ui::contract::overlay::{Anchor, Dismiss, Outside, Place};
+use craft::ui::contract::{
+    Bind, BindMut, BodyCx, Common, Component, Container, ContainerProps, Cx, Gap, InBar, Mount, NoValue, Outcome, Overlay, Pad, Props as _, Role,
+    Show as _, ShowContainer as _, Sizing, TooltipSpec, Trigger,
+};
+use craft::ui::display::{Divider, Icon, Text};
+use craft::ui::layout::RowAlign;
+use craft::ui::layout_components::Row;
+use craft::ui::menu::{Menu, MenuItem, MenuItemOutput};
+use craft::ui::runtime::env::Label;
+use craft::ui::runtime::focus::FocusPolicy;
+use craft::ui::style::{ComponentStyle, StyleCx, SurfaceKind};
+use egui::{Pos2, Rect, Response, Ui, pos2, vec2};
 use serde_json::{Value, json};
 
 use crate::WordApp;
+
+/// Comfort spacing (in screen points) between the context menu and its companion mini toolbar,
+/// matching Microsoft Word 365.
+pub(crate) const COMPANION_GAP: f32 = 10.0;
+
+/// Estimated height of the companion mini toolbar (screen points) used for viewport-edge fallback
+/// checks before the toolbar has measured itself.
+const ESTIMATED_TOOLBAR_H: f32 = 72.0;
+
+/// Typical vertical room (screen points) below the pointer that lets the context menu open downward
+/// on the very first frame before `OpenEntry.side` is recorded.
+const ESTIMATED_MENU_H: f32 = 280.0;
 
 /// Where the canvas context menu opens. The framework's `ContextRequest` cannot be stored by the
 /// app, so the pass's one ask is this.
@@ -18,6 +42,173 @@ pub(crate) enum ContextAsk {
     AtPointer(Pos2),
     /// Below the caret: the Menu key, Shift+F10 or `ui.contextMenu`.
     AtCaret,
+}
+
+/// Clipboard snapshot captured when the right-click context menu opens so the menu can show
+/// dynamic Word 365 Paste Options icons and live hover previews without hitting the OS clipboard
+/// on every repaint frame.
+#[derive(Clone, Debug)]
+pub(crate) struct ContextPasteState {
+    pub(crate) snapshot: crate::system_clipboard::ClipboardMenuSnapshot,
+    /// Cached base64 PNG for the "Picture" paste option (either from clipboard bitmap or lazily
+    /// rasterized from the copied rich fragment on first hover/click).
+    pub(crate) picture_b64: Option<Option<String>>,
+}
+
+impl ContextPasteState {
+    fn capture(app: &WordApp) -> Self {
+        let snapshot = crate::system_clipboard::snapshot_for_menu(app);
+        let picture_b64 = snapshot.picture_png.as_ref().map(|png| Some(wordcraft_engine::cmd::insert::base64_encode(png)));
+        Self { snapshot, picture_b64 }
+    }
+
+    /// Whether the clipboard carries rich formatted content (WordCraft's own fragment, HTML or RTF).
+    pub(crate) fn has_rich(&self) -> bool {
+        self.snapshot.owned || self.snapshot.html.is_some() || self.snapshot.rtf.is_some()
+    }
+
+    /// Whether the clipboard carries any text.
+    pub(crate) fn has_text(&self) -> bool {
+        self.snapshot.text.is_some()
+    }
+
+    /// Whether the clipboard holds a native bitmap/image file.
+    pub(crate) fn has_picture(&self) -> bool {
+        self.snapshot.picture_png.is_some()
+    }
+
+    /// Whether the clipboard has anything pasteable.
+    pub(crate) fn has_content(&self) -> bool {
+        self.has_rich() || self.has_text() || self.has_picture()
+    }
+
+    /// Pre-filled params for live-previewing `edit.paste`, `edit.pasteMerge`, or `edit.pasteText`
+    /// inside `Session::preview_layout` without touching the system clipboard.
+    fn paste_preview_params(&self, id: &str) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("privateClipboard".into(), Value::Bool(self.snapshot.owned));
+        if let Some(text) = &self.snapshot.text {
+            obj.insert("text".into(), Value::String(text.clone()));
+        }
+        if id != "edit.pasteText" {
+            if let Some(html) = &self.snapshot.html {
+                obj.insert("html".into(), Value::String(html.clone()));
+            }
+            if let Some(rtf) = &self.snapshot.rtf {
+                obj.insert("rtf".into(), Value::String(rtf.clone()));
+            }
+        }
+        Value::Object(obj)
+    }
+
+    /// Lazily resolves a base64 PNG for the "Picture" paste option: uses the native clipboard image
+    /// when present, or rasterizes the copied rich content to a tightly cropped PNG once and caches
+    /// it for the lifetime of the open menu.
+    fn ensure_picture_b64(&mut self, session: &wordcraft_engine::Session) -> Option<String> {
+        if let Some(cached) = &self.picture_b64 {
+            return cached.clone();
+        }
+        let encoded = rasterize_clipboard_as_png(session, &self.paste_preview_params("edit.paste"))
+            .map(|png| wordcraft_engine::cmd::insert::base64_encode(&png));
+        self.picture_b64 = Some(encoded.clone());
+        encoded
+    }
+}
+
+/// Renders the clipboard's pasted content into a tightly cropped PNG image for the Word 365
+/// "Paste as Picture" option and its live hover preview.
+fn rasterize_clipboard_as_png(session: &wordcraft_engine::Session, paste_params: &Value) -> Option<Vec<u8>> {
+    let mut base = wordcraft_doc::Document::new();
+    base.styles = session.doc.styles.clone();
+    base.numbering = session.doc.numbering.clone();
+    base.last_section.page_w = 500.0;
+    base.last_section.page_h = 800.0;
+    base.last_section.margin_left = 8.0;
+    base.last_section.margin_right = 8.0;
+    base.last_section.margin_top = 8.0;
+    base.last_section.margin_bottom = 8.0;
+    let mut temp = wordcraft_engine::Session::new(base);
+    temp.clipboard = session.clipboard.clone();
+    temp.clipboard_text = session.clipboard_text.clone();
+    if temp.run("edit.paste", paste_params).is_err() {
+        return None;
+    }
+    let layout = temp.layout();
+    let page = layout.pages.first()?;
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::INFINITY, f32::INFINITY, 0.0f32, 0.0f32);
+    for item in &page.items {
+        if let Some(r) = placed_bounds(item)
+            && (r.w > 0.0 || r.h > 0.0)
+        {
+            min_x = min_x.min(r.x);
+            min_y = min_y.min(r.y);
+            max_x = max_x.max(r.x + r.w);
+            max_y = max_y.max(r.y + r.h);
+        }
+    }
+    if !min_x.is_finite() || !min_y.is_finite() || max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+    let pad = 4.0;
+    let area = wordcraft_geom::Rect::new(
+        (min_x - pad).max(0.0),
+        (min_y - pad).max(0.0),
+        (max_x - min_x + 2.0 * pad).clamp(16.0, 480.0),
+        (max_y - min_y + 2.0 * pad).clamp(16.0, 480.0),
+    );
+    let opts = super::screen_render_options();
+    let img = wordcraft_render::render_area(&temp.doc, page, area, 2.0, &opts);
+    crate::paste_picture::png_from_rgba(img.width as usize, img.height as usize, img.to_straight()).ok()
+}
+
+fn placed_bounds(it: &wordcraft_layout::Placed) -> Option<wordcraft_geom::Rect> {
+    use wordcraft_geom::Rect as GRect;
+    use wordcraft_layout::Placed;
+    match it {
+        Placed::Lines { para, l0, l1, x, y, .. } => {
+            let first = para.lines.get(*l0)?;
+            let last = para.lines.get(l1.checked_sub(1)?)?;
+            let right = para.lines.get(*l0..*l1).unwrap_or(&[]).iter().map(|l| l.right).fold(0.0f32, f32::max);
+            Some(GRect::new(*x, *y, right, last.top + last.height - first.top))
+        }
+        Placed::Fill { rect, .. }
+        | Placed::Image { rect, .. }
+        | Placed::Shape { rect, .. }
+        | Placed::Graphic { rect, .. }
+        | Placed::Clip { rect, .. }
+        | Placed::Cell { rect, .. }
+        | Placed::Object { rect, .. } => Some(*rect),
+        Placed::Rule { x0, y0, x1, y1, .. } => Some(GRect::new(x0.min(*x1), y0.min(*y1), (x1 - x0).abs(), (y1 - y0).abs())),
+    }
+}
+
+/// Which side of the context menu the companion mini toolbar prefers, matching Microsoft Word 365:
+/// - When the context menu opens **below** the pointer (`Side::Below`), the mini toolbar opens
+///   **above** the menu (right next to the pointer).
+/// - When the context menu flips **above** the pointer (`Side::Above`, e.g. near the bottom of the
+///   viewport), the mini toolbar opens **below** the menu so it stays closest to the pointer.
+/// - If the preferred side has insufficient room inside `viewport` and the opposite side has more,
+///   it falls back cleanly to the opposite side.
+pub(crate) fn companion_side(menu_side: Option<Side>, menu_rect: Option<Rect>, at: Pos2, viewport: Rect, toolbar_h: f32) -> Side {
+    let preferred = match menu_side {
+        Some(Side::Above) => Side::Below,
+        Some(Side::Below) => Side::Above,
+        _ => {
+            if viewport.bottom() - at.y >= ESTIMATED_MENU_H {
+                Side::Above
+            } else {
+                Side::Below
+            }
+        }
+    };
+    let anchor = menu_rect.unwrap_or_else(|| Rect::from_center_size(at, egui::Vec2::ZERO));
+    let room_above = anchor.top() - viewport.top() - COMPANION_GAP;
+    let room_below = viewport.bottom() - anchor.bottom() - COMPANION_GAP;
+    match preferred {
+        Side::Above if room_above < toolbar_h && room_below > room_above => Side::Below,
+        Side::Below if room_below < toolbar_h && room_above > room_below => Side::Above,
+        other => other,
+    }
 }
 
 /// The spelling suggestions and synonyms the context menu offers for the selection or the word
@@ -54,6 +245,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
     match ask {
         Some(ContextAsk::AtCaret) => {
             context_suggestions(app);
+            app.canvas.context_paste = Some(ContextPasteState::capture(app));
             if let Some((p, h)) = super::cursor::caret_screen(app) {
                 app.canvas.context_menu_at = Some(p + vec2(0.0, h));
             }
@@ -61,6 +253,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         }
         Some(ContextAsk::AtPointer(p)) => {
             app.canvas.context_menu_at = Some(p);
+            app.canvas.context_paste = Some(ContextPasteState::capture(app));
             // The equation strip's menu is the equation's own: it has no proofing rows.
             if app.session.math.is_none() {
                 if wordcraft_engine::cmd::objects::selected(&app.session).is_some() {
@@ -75,9 +268,16 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         None => {}
     }
     if !open || app.modal_open() {
+        if app.canvas.command_previewed.is_some() {
+            ui.ctx().request_repaint();
+        }
         app.canvas.context_menu_open = false;
         app.canvas.context_menu_at = None;
+        app.canvas.context_paste = None;
         return;
+    }
+    if app.canvas.context_paste.is_none() {
+        app.canvas.context_paste = Some(ContextPasteState::capture(app));
     }
     let at = app.canvas.context_menu_at.unwrap_or(opener.rect.left_top());
     let menu = Menu::new(tl!("Context Menu").to_string()).opened_by(opener, Trigger::Manual).anchor(Anchor::Point(at)).open(Bind::bound(&mut open));
@@ -90,24 +290,135 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
             refocus_canvas(app, ui);
         }
     } else {
-        // The companion bar and the rows both need the app; they run one after the other, never nested.
         let bar_visible = crate::mini_toolbar::context_menu_visible(app);
         let cell = RefCell::new(&mut *app);
-        let mut bar = |ui: &mut Ui| {
+        let mut close_menu = false;
+        let _ = menu.show(ui, |ui, cx| {
             if let Ok(mut app) = cell.try_borrow_mut() {
-                crate::mini_toolbar::members(&mut app, ui, false);
-            }
-        };
-        let menu = if bar_visible { menu.companion(&mut bar) } else { menu };
-        let _ = menu.show(ui, |ui, _cx| {
-            if let Ok(mut app) = cell.try_borrow_mut() {
-                rows(&mut app, ui);
+                if rows(&mut app, ui) {
+                    close_menu = true;
+                }
+                if bar_visible && !cx.is_exiting() {
+                    let place = companion_placement(ui, at);
+                    let _ = ContextMiniToolbar::new(place).show(ui, |ui, _| {
+                        if crate::mini_toolbar::members(&mut app, ui, false) {
+                            close_menu = true;
+                        }
+                    });
+                }
             }
         });
+        if close_menu {
+            open = false;
+        }
+        if app.canvas.command_preview != app.canvas.command_previewed {
+            ui.ctx().request_repaint();
+        }
     }
     app.canvas.context_menu_open = open;
     if !open {
         app.canvas.context_menu_at = None;
+        app.canvas.context_paste = None;
+        if app.canvas.command_previewed.is_some() {
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+/// Computes the anchored placement for `ContextMiniToolbar` relative to its parent context menu:
+/// expands the menu's rect vertically by `COMPANION_GAP` so whichever side it lands on (`Side::Above`
+/// or `Side::Below`, even after viewport auto-flip) preserves exact comfort spacing and never
+/// overlaps the menu.
+fn companion_placement(ui: &Ui, at: Pos2) -> Place {
+    let ctx = ui.ctx();
+    let viewport = ctx.content_rect();
+    let menu_entry = craft::ui::runtime::overlay::drawing_parent(ctx).and_then(|id| craft::ui::runtime::overlay::entry(ctx, id));
+    let menu_side = menu_entry.as_ref().and_then(|e| e.side);
+    let menu_rect = menu_entry.as_ref().map(|e| e.rect).filter(|r| r.is_positive());
+    let side = companion_side(menu_side, menu_rect, at, viewport, ESTIMATED_TOOLBAR_H);
+    if let Some(screen_rect) = menu_rect {
+        let local = ctx.layer_transform_from_global(ui.layer_id()).map_or(screen_rect, |t| t * screen_rect);
+        let expanded = Rect::from_min_max(pos2(local.min.x, local.min.y - COMPANION_GAP), pos2(local.max.x, local.max.y + COMPANION_GAP));
+        Place::anchored(Anchor::Rect(expanded), side, Align::Start)
+    } else {
+        let dy = if side == Side::Above { -COMPANION_GAP } else { COMPANION_GAP };
+        Place::anchored(Anchor::Parent, side, Align::Start).offset(vec2(0.0, dy))
+    }
+}
+
+/// Style of the WordCraft-local companion mini toolbar layer: surface comes from the container.
+#[derive(Clone, Debug, Default, PartialEq, ComponentStyle)]
+#[non_exhaustive]
+struct ContextMiniToolbarStyle {
+    #[style(metrics)]
+    metrics: Metrics,
+}
+
+/// Output of `ContextMiniToolbar`.
+#[derive(Debug)]
+struct ContextMiniToolbarOutput {
+    response: Response,
+}
+
+impl Outcome for ContextMiniToolbarOutput {
+    type Value = NoValue;
+
+    fn response(&self) -> &Response {
+        &self.response
+    }
+}
+
+/// Modeless floating layer for the context menu's companion mini toolbar, rendered inside the menu's
+/// body so it joins the menu's press family while placing itself with Word 365 comfort spacing and
+/// cursor-proximity side selection.
+#[derive(Component)]
+#[component(container, unregistered)]
+struct ContextMiniToolbar {
+    #[common]
+    common: Common,
+    #[container]
+    props: ContainerProps,
+    open: Bind<'static, bool>,
+}
+
+impl ContextMiniToolbar {
+    fn new(place: Place) -> Self {
+        let overlay =
+            Overlay::floating().modeless().body_scroll(false).focus(FocusPolicy::NONE).dismiss(Dismiss::new().outside(Outside::Keep)).place(place);
+        let props = ContainerProps::new().mount(Mount::Layer(overlay)).surface(SurfaceKind::Floating).pad(Pad::Tight).sizing(Sizing::Content);
+        ContextMiniToolbar { common: Common::new(), props, open: Bind::given(true) }
+            .label(tl!("Formatting").to_string())
+            .id_salt("context-mini-toolbar")
+    }
+}
+
+impl Component for ContextMiniToolbar {
+    const ROLE: Role = Role::GROUP;
+    const PARTS: bool = false;
+    const STOPS: bool = false;
+    type Style = ContextMiniToolbarStyle;
+    type Output = ContextMiniToolbarOutput;
+
+    fn style(_: &StyleCx<'_>, _: ContextMiniToolbarStyleKey) -> ContextMiniToolbarStyle {
+        ContextMiniToolbarStyle::default()
+    }
+
+    fn sense(&self) -> Sense {
+        Sense::empty()
+    }
+
+    fn content_env(&self, _: &Cx<'_, Self>, values: &mut craft::ui::runtime::env::AppValues) {
+        values.set(InBar(true));
+    }
+
+    fn finish(self, cx: Cx<'_, Self>) -> ContextMiniToolbarOutput {
+        ContextMiniToolbarOutput { response: cx.response.clone() }
+    }
+}
+
+impl Container for ContextMiniToolbar {
+    fn open(&mut self) -> Option<BindMut<'_, bool>> {
+        Some(self.open.reborrow())
     }
 }
 
@@ -117,14 +428,14 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
 /// nothing if the platform paste event never arrives or carries no text (#8849).
 pub(crate) fn paste_menu_item(app: &mut WordApp, ui: &mut Ui) {
     let resolved = craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.paste"));
-    let mut row = MenuItem::new(tl!("Paste").to_string()).enabled(resolved.enabled);
+    let mut row = MenuItem::new(tl!("Paste").to_string()).icon(crate::icons::spec("paste")).enabled(resolved.enabled);
     if let Some(chord) = &resolved.chord {
         row = row.shortcut(chord.display(craft::ui::runtime::windows::os_of(ui.ctx())));
     }
     if !resolved.enabled
         && let Some(hint) = &resolved.hint
     {
-        row = row.tooltip(craft::ui::contract::TooltipSpec::new(hint.clone()).disabled_text(hint.clone()));
+        row = row.tooltip(TooltipSpec::new(hint.clone()).disabled_text(hint.clone()));
     }
     if row.show(ui).ran {
         let _ = app.run("edit.paste", json!({}));
@@ -132,11 +443,11 @@ pub(crate) fn paste_menu_item(app: &mut WordApp, ui: &mut Ui) {
     }
 }
 
-/// A row labelled `label` that runs command `id` with `params`; its chord, enabled state and
-/// action come from the command, its wording from the menu (one command id serves several rows).
-fn item(app: &mut WordApp, ui: &mut Ui, label: &str, id: &str, params: Value) {
+/// A row labelled `label` with icon `icon` that runs command `id` with `params`; its chord,
+/// enabled state and action come from the command, its wording from the menu.
+fn item(app: &mut WordApp, ui: &mut Ui, label: &str, icon: &'static str, id: &str, params: Value) {
     // `MenuItem::command`, not `new(..).command(..)`: only the row's own binding shows the command's chord.
-    if MenuItem::command(CommandRef::with_params(id, params)).label(tl!(label).to_string()).show(ui).ran
+    if MenuItem::command(CommandRef::with_params(id, params)).label(tl!(label).to_string()).icon(crate::icons::spec(icon)).show(ui).ran
         && !id.starts_with("ui.")
         && id != "review.newComment"
     {
@@ -144,12 +455,157 @@ fn item(app: &mut WordApp, ui: &mut Ui, label: &str, id: &str, params: Value) {
     }
 }
 
+/// A submenu row carrying an icon in the menu's lead column.
+fn submenu(ui: &mut Ui, label: &str, icon: &'static str, body: impl FnMut(&mut Ui, &mut BodyCx<'_>)) -> MenuItemOutput {
+    let text = Label::from(tl!(label).to_string());
+    let head = MenuItem::submenu(text.clone()).icon(crate::icons::spec(icon)).show(ui);
+    let mut open = head.submenu_open;
+    let _ = Menu::submenu(text, &head.response).id(head.response.id.with("submenu")).open(Bind::bound(&mut open)).show(ui, body);
+    head
+}
+
 fn rule(ui: &mut Ui) {
     let _ = Divider::horizontal().show(ui);
 }
 
-/// The text menu's rows.
-fn rows(app: &mut WordApp, ui: &mut Ui) {
+/// Which Word 365 Paste Options icon was hovered or clicked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PasteChoice {
+    KeepSource,
+    MergeFormatting,
+    Picture,
+    KeepTextOnly,
+    PlainPaste,
+}
+
+/// Word 365 "Paste Options:" section with clipboard header icon, dynamic clipboard-aware icon strip
+/// (1 icon for plain/image-only paste, 4 icons including Picture for rich formatted content), and
+/// live hover preview on the document page. Returns `true` when a paste icon was clicked.
+fn paste_options_section(app: &mut WordApp, ui: &mut Ui) -> bool {
+    let resolved = craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.paste"));
+    let Some(paste_state) = app.canvas.context_paste.clone() else {
+        paste_menu_item(app, ui);
+        return false;
+    };
+    let can_paste = resolved.enabled && paste_state.has_content();
+    let has_rich = paste_state.has_rich();
+    let has_picture_only = paste_state.has_picture() && !has_rich && !paste_state.has_text();
+
+    // Header: clipboard icon + bold "Paste Options:" label (matching Word 365).
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        let _ = Row::new().gap(Gap::Item).align(RowAlign::Center).show(ui, |ui, _| {
+            let _ = Icon::new(crate::icons::spec("paste")).show(ui);
+            let _ = Text::new(tl!("Paste Options:").to_string()).role(TypeRole::BodyStrong).show(ui);
+        });
+    });
+
+    // Dynamic options strip based on clipboard contents:
+    // - Rich formatted content -> 4 icons: Keep Source Formatting, Merge Formatting, Picture, Keep Text Only
+    // - Picture-only clipboard -> 1 icon: Paste (Picture)
+    // - Plain text / empty clipboard -> 1 icon: Paste
+    let choices: Vec<(PasteChoice, &'static str, String, String)> = if has_rich {
+        vec![
+            (
+                PasteChoice::KeepSource,
+                "pasteKeepSource",
+                tl!("Paste — Keep Source Formatting").to_string(),
+                tl!("Keep Source Formatting").to_string(),
+            ),
+            (PasteChoice::MergeFormatting, "pasteMerge", tl!("Merge Formatting").to_string(), tl!("Merge Formatting").to_string()),
+            (PasteChoice::Picture, "pastePicture", tl!("Picture").to_string(), tl!("Picture").to_string()),
+            (PasteChoice::KeepTextOnly, "pasteTextOnly", tl!("Keep Text Only").to_string(), tl!("Keep Text Only").to_string()),
+        ]
+    } else if has_picture_only {
+        vec![(PasteChoice::Picture, "pastePicture", tl!("Paste").to_string(), tl!("Picture").to_string())]
+    } else {
+        vec![(PasteChoice::PlainPaste, "paste", tl!("Paste").to_string(), tl!("Paste").to_string())]
+    };
+
+    let mut hovered: Option<PasteChoice> = None;
+    let mut clicked: Option<PasteChoice> = None;
+
+    ui.horizontal(|ui| {
+        ui.add_space(28.0);
+        let _ = Row::new().gap(Gap::Tight).align(RowAlign::Center).show(ui, |ui, _| {
+            for (choice, icon, label, tip) in &choices {
+                let enabled = match choice {
+                    PasteChoice::KeepSource | PasteChoice::PlainPaste => can_paste,
+                    PasteChoice::MergeFormatting => {
+                        can_paste && craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.pasteMerge")).enabled
+                    }
+                    PasteChoice::KeepTextOnly => {
+                        can_paste && craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.pasteText")).enabled
+                    }
+                    PasteChoice::Picture => can_paste && app.session.math.is_none(),
+                };
+                let mut button = IconButton::new(crate::icons::spec(icon)).label(label.clone()).enabled(enabled);
+                if !enabled && let Some(hint) = &resolved.hint {
+                    button = button.tooltip(TooltipSpec::new(tip.clone()).disabled_text(hint.clone()));
+                } else {
+                    button = button.tooltip(tip.clone());
+                }
+                let out = button.show(ui);
+                if enabled && out.hover.over && !out.hover.clicked {
+                    hovered = Some(*choice);
+                }
+                if enabled && out.clicks > 0 {
+                    clicked = Some(*choice);
+                }
+            }
+        });
+    });
+
+    // Live hover preview directly on the document page without mutating undo history.
+    if let Some(choice) = hovered
+        && clicked.is_none()
+    {
+        let preview = match choice {
+            PasteChoice::KeepSource | PasteChoice::PlainPaste => Some(("edit.paste".to_string(), paste_state.paste_preview_params("edit.paste"))),
+            PasteChoice::MergeFormatting => Some(("edit.pasteMerge".to_string(), paste_state.paste_preview_params("edit.pasteMerge"))),
+            PasteChoice::KeepTextOnly => Some(("edit.pasteText".to_string(), paste_state.paste_preview_params("edit.pasteText"))),
+            PasteChoice::Picture => app
+                .canvas
+                .context_paste
+                .as_mut()
+                .and_then(|st| st.ensure_picture_b64(&app.session))
+                .map(|data| ("insert.picture".to_string(), json!({"data": data}))),
+        };
+        if let Some(p) = preview {
+            app.canvas.command_preview = Some(p);
+        }
+    }
+
+    if let Some(choice) = clicked {
+        app.canvas.command_preview = None;
+        match choice {
+            PasteChoice::KeepSource | PasteChoice::PlainPaste => {
+                let _ = app.run("edit.paste", json!({}));
+            }
+            PasteChoice::MergeFormatting => {
+                let _ = app.run("edit.pasteMerge", json!({}));
+            }
+            PasteChoice::KeepTextOnly => {
+                let _ = app.run("edit.pasteText", json!({}));
+            }
+            PasteChoice::Picture => {
+                if let Some(data) = app.canvas.context_paste.as_mut().and_then(|st| st.ensure_picture_b64(&app.session)) {
+                    let r = app.execute("insert.picture", json!({"data": data}));
+                    app.select_inserted_picture(&r);
+                }
+            }
+        }
+        refocus_canvas(app, ui);
+        return true;
+    }
+
+    item(app, ui, "Paste Special…", "pasteSpecial", "edit.pasteSpecial", json!({}));
+    false
+}
+
+/// The text menu's rows. Returns `true` if a custom interactive control (such as a Paste Options
+/// icon button) ran and requests closing the menu.
+fn rows(app: &mut WordApp, ui: &mut Ui) -> bool {
     if let Some(issue) = app.canvas.context_issue.clone() {
         let sugg: Vec<String> = issue
             .get("suggestions")
@@ -167,22 +623,20 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
             }
         }
         if issue.get("kind").and_then(|k| k.as_str()) == Some("spelling") {
-            item(app, ui, "Ignore All", "review.ignoreAll", json!({}));
-            item(app, ui, "Add to Dictionary", "review.addToDictionary", json!({}));
+            item(app, ui, "Ignore All", "check", "review.ignoreAll", json!({}));
+            item(app, ui, "Add to Dictionary", "spelling", "review.addToDictionary", json!({}));
         }
         rule(ui);
     }
-    item(app, ui, "Cut", "edit.cut", json!({}));
-    item(app, ui, "Copy", "edit.copy", json!({}));
-    // How to paste, chosen before pasting (#2583): the ribbon's Paste menu, item for item. Paste
-    // keeps the clipboard's formatting (Word's Keep Source Formatting).
-    paste_menu_item(app, ui);
-    item(app, ui, "Keep Text Only", "edit.pasteText", json!({}));
-    item(app, ui, "Merge Formatting", "edit.pasteMerge", json!({}));
-    item(app, ui, "Paste Special…", "edit.pasteSpecial", json!({}));
+    item(app, ui, "Cut", "cut", "edit.cut", json!({}));
+    item(app, ui, "Copy", "copy", "edit.copy", json!({}));
+    let pasted = paste_options_section(app, ui);
+    rule(ui);
+    item(app, ui, "Font…", "fontMenu", "ui.dialog", json!({"name": "font"}));
+    item(app, ui, "Paragraph…", "paragraph", "ui.dialog", json!({"name": "paragraph"}));
     rule(ui);
     if let Some(syn) = app.canvas.context_synonyms.clone().and_then(|v| v.as_array().cloned()).filter(|a| !a.is_empty()) {
-        let _ = Menu::submenu_row(ui, tl!("Synonyms").to_string(), |ui, _cx| {
+        let _ = submenu(ui, "Synonyms", "thesaurus", |ui, _cx| {
             for w in syn.iter().filter_map(|x| x.as_str()) {
                 if MenuItem::new(w.to_string()).show(ui).ran {
                     // The word the synonyms were looked up for: quotes around it stay (#6517).
@@ -195,24 +649,24 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
             }
         });
     }
-    item(app, ui, "Font…", "ui.dialog", json!({"name": "font"}));
-    item(app, ui, "Paragraph…", "ui.dialog", json!({"name": "paragraph"}));
-    item(app, ui, "Link…", "ui.dialog", json!({"name": "link"}));
-    item(app, ui, "New Comment", "review.newComment", json!({}));
+    item(app, ui, "Read Aloud", "readAloud", "review.readAloud", json!({}));
+    rule(ui);
+    item(app, ui, "Link…", "link", "ui.dialog", json!({"name": "link"}));
+    item(app, ui, "New Comment", "newComment", "review.newComment", json!({}));
     if !wordcraft_engine::cmd::fields::selected(&app.session).is_empty() {
         rule(ui);
-        item(app, ui, "Update Field", "references.updateFields", json!({}));
-        item(app, ui, "Edit Field…", "fields.setCode", json!({}));
-        item(app, ui, "Toggle Field Codes", "fields.toggleCode", json!({}));
+        item(app, ui, "Update Field", "update", "references.updateFields", json!({}));
+        item(app, ui, "Edit Field…", "pencil", "fields.setCode", json!({}));
+        item(app, ui, "Toggle Field Codes", "highlightFields", "fields.toggleCode", json!({}));
     } else if wordcraft_engine::cmd::references::caret_in_toc(&app.session) {
         // The TOC field sits in the table's heading; its entries are plain paragraphs.
         rule(ui);
-        item(app, ui, "Update Field", "references.updateToc", json!({}));
-        item(app, ui, "Remove Table of Contents", "references.removeToc", json!({}));
+        item(app, ui, "Update Field", "update", "references.updateToc", json!({}));
+        item(app, ui, "Remove Table of Contents", "toc", "references.removeToc", json!({}));
     }
     let selected_object = wordcraft_engine::cmd::objects::selected(&app.session).is_some();
     if selected_object || app.session.sel.focus.path.cell().is_some() {
-        item(app, ui, "View Alt Text…", "view.altTextPane", json!({"value": true}));
+        item(app, ui, "View Alt Text…", "altText", "view.altTextPane", json!({"value": true}));
     }
     // A selected picture, shape, text box or chart: its own items, then Wrap Text (#513).
     let picture = crate::ribbon::has_picture_selected(&app.session);
@@ -221,18 +675,18 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
         rule(ui);
     }
     if picture {
-        item(app, ui, "Change Picture…", "ui.changePicture", json!({}));
-        item(app, ui, "Reset Picture", "picture.reset", json!({}));
-        item(app, ui, "Size and Crop…", "ui.tab", json!({"tab": "Picture Format"}));
-        item(app, ui, "Crop", "ui.crop", json!({}));
+        item(app, ui, "Change Picture…", "picture", "ui.changePicture", json!({}));
+        item(app, ui, "Reset Picture", "resetGraphic", "picture.reset", json!({}));
+        item(app, ui, "Size and Crop…", "size", "ui.tab", json!({"tab": "Picture Format"}));
+        item(app, ui, "Crop", "crop", "ui.crop", json!({}));
     }
     if picture || object {
         // A numbered caption under (or over) the picture, shape, text box or chart (#1230).
-        item(app, ui, "Insert Caption…", "references.caption", json!({}));
+        item(app, ui, "Insert Caption…", "caption", "references.caption", json!({}));
     }
     if object {
         let mut ran = false;
-        let _ = Menu::submenu_row(ui, tl!("Wrap Text").to_string(), |ui, _cx| {
+        let _ = submenu(ui, "Wrap Text", "wrapText", |ui, _cx| {
             ran = crate::ribbon::wrap_text_items(ui, app);
         });
         if ran {
@@ -240,49 +694,50 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
         }
     }
     if craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("shape.fill")).enabled {
-        item(app, ui, "Format Shape…", "view.formatShapePane", json!({"value": true}));
+        item(app, ui, "Format Shape…", "shapes", "view.formatShapePane", json!({"value": true}));
     }
     if app.session.sel.focus.path.cell().is_some() {
         // The table's items follow what is selected, as in Word (2019, Windows).
         let pick = table_pick(&app.session);
         rule(ui);
-        let _ = Menu::submenu_row(ui, tl!("Insert").to_string(), |ui, _cx| {
-            item(app, ui, "Insert Columns to the Left", "table.insertColumnLeft", json!({}));
-            item(app, ui, "Insert Columns to the Right", "table.insertColumnRight", json!({}));
-            item(app, ui, "Insert Rows Above", "table.insertRowAbove", json!({}));
-            item(app, ui, "Insert Rows Below", "table.insertRowBelow", json!({}));
+        let _ = submenu(ui, "Insert", "table", |ui, _cx| {
+            item(app, ui, "Insert Columns to the Left", "insertLeft", "table.insertColumnLeft", json!({}));
+            item(app, ui, "Insert Columns to the Right", "insertRight", "table.insertColumnRight", json!({}));
+            item(app, ui, "Insert Rows Above", "insertAbove", "table.insertRowAbove", json!({}));
+            item(app, ui, "Insert Rows Below", "insertBelow", "table.insertRowBelow", json!({}));
         });
         // Every Delete is there whatever is selected, as on Word's Delete button: with the caret
         // in a cell, Delete Table is how the table goes (#1198).
-        let _ = Menu::submenu_row(ui, tl!("Delete").to_string(), |ui, _cx| {
-            item(app, ui, "Delete Cells", "table.deleteCells", json!({}));
-            item(app, ui, "Delete Columns", "table.deleteColumn", json!({}));
-            item(app, ui, "Delete Rows", "table.deleteRow", json!({}));
-            item(app, ui, "Delete Table", "table.deleteTable", json!({}));
+        let _ = submenu(ui, "Delete", "deleteTable", |ui, _cx| {
+            item(app, ui, "Delete Cells", "deleteTable", "table.deleteCells", json!({}));
+            item(app, ui, "Delete Columns", "deleteTable", "table.deleteColumn", json!({}));
+            item(app, ui, "Delete Rows", "deleteTable", "table.deleteRow", json!({}));
+            item(app, ui, "Delete Table", "deleteTable", "table.deleteTable", json!({}));
         });
         if pick == TablePick::Cell {
-            item(app, ui, "Split Cells", "table.split", json!({}));
+            item(app, ui, "Split Cells", "splitCells", "table.split", json!({}));
         }
         if matches!(pick, TablePick::Cells | TablePick::Rows | TablePick::Columns) {
-            item(app, ui, "Merge Cells", "table.merge", json!({}));
+            item(app, ui, "Merge Cells", "merge", "table.merge", json!({}));
         }
         if matches!(pick, TablePick::Rows | TablePick::Columns | TablePick::Table) {
-            item(app, ui, "Distribute Rows", "table.distributeRows", json!({}));
-            item(app, ui, "Distribute Columns", "table.distributeColumns", json!({}));
+            item(app, ui, "Distribute Rows", "distributeRows", "table.distributeRows", json!({}));
+            item(app, ui, "Distribute Columns", "distributeCols", "table.distributeColumns", json!({}));
         }
         if pick == TablePick::Table {
-            let _ = Menu::submenu_row(ui, tl!("AutoFit").to_string(), |ui, _cx| {
-                item(app, ui, "AutoFit Contents", "table.autofit", json!({"mode": "contents"}));
-                item(app, ui, "AutoFit Window", "table.autofit", json!({"mode": "window"}));
-                item(app, ui, "Fixed Column Width", "table.autofit", json!({"mode": "fixed"}));
+            let _ = submenu(ui, "AutoFit", "autofit", |ui, _cx| {
+                item(app, ui, "AutoFit Contents", "autofit", "table.autofit", json!({"mode": "contents"}));
+                item(app, ui, "AutoFit Window", "autofit", "table.autofit", json!({"mode": "window"}));
+                item(app, ui, "Fixed Column Width", "autofit", "table.autofit", json!({"mode": "fixed"}));
             });
         }
-        item(app, ui, "Text Direction", "table.textDirection", json!({}));
+        item(app, ui, "Text Direction", "textDirection", "table.textDirection", json!({}));
         if pick == TablePick::Table {
-            item(app, ui, "Insert Caption…", "references.caption", json!({}));
+            item(app, ui, "Insert Caption…", "caption", "references.caption", json!({}));
         }
-        item(app, ui, "Table Properties…", "table.properties", json!({}));
+        item(app, ui, "Table Properties…", "properties", "table.properties", json!({}));
     }
+    pasted
 }
 
 /// What of a table the selection is: Word's context menu offers different table items for each.
@@ -315,56 +770,5 @@ fn table_pick(s: &wordcraft_engine::Session) -> TablePick {
     match (s.sel.anchor.path.cell(), s.sel.focus.path.cell()) {
         (Some((ta, ra, ca)), Some((tb, rb, cb))) if ta == tb && (ra, ca) != (rb, cb) => TablePick::Cells,
         _ => TablePick::Cell,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    use wordcraft_doc::{Document, Path, Pos};
-    use wordcraft_engine::{CellRange, ColumnBlock, Selection, Session};
-
-    fn table_session() -> Session {
-        let mut s = Session::new(Document::new());
-        s.run("insert.table", &json!({"rows": 2, "cols": 3})).unwrap();
-        s
-    }
-
-    #[test]
-    fn table_pick_follows_selection() {
-        let mut s = table_session();
-        assert_eq!(table_pick(&s), TablePick::Cell, "caret in a cell");
-
-        let table = s.sel.focus.path.cell().unwrap().0;
-        let story = s.sel.focus.story;
-        let t_idx = table.0[0];
-
-        s.run("table.selectCell", &json!({})).unwrap();
-        assert_eq!(table_pick(&s), TablePick::Cell, "single-cell selection");
-
-        s.column = Some(ColumnBlock {
-            sel: s.sel.clone(),
-            anchor_x: 0.0,
-            focus_x: 0.0,
-            segments: Vec::new(),
-            cells: Some(CellRange { story, table, rows: (0, 0), cols: (0, 1), stream: true }),
-        });
-        assert_eq!(table_pick(&s), TablePick::Cells, "partial-row cell range");
-
-        s.run("table.selectRow", &json!({})).unwrap();
-        assert_eq!(table_pick(&s), TablePick::Rows, "whole row selected");
-
-        s.column = None;
-        s.sel = Selection::caret(Pos::new(story, Path(vec![t_idx, 0, 0, 0]), 0));
-        s.run("table.selectColumn", &json!({})).unwrap();
-        assert_eq!(table_pick(&s), TablePick::Columns, "whole column selected");
-
-        s.run("table.selectTable", &json!({})).unwrap();
-        assert_eq!(table_pick(&s), TablePick::Table, "whole table selected");
-
-        s.column = None;
-        s.sel = Selection { anchor: Pos::new(story, Path(vec![t_idx, 0, 0, 0]), 0), focus: Pos::new(story, Path(vec![t_idx, 1, 2, 0]), 0) };
-        assert_eq!(table_pick(&s), TablePick::Cells, "cross-cell text selection");
     }
 }

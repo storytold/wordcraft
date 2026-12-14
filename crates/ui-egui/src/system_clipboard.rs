@@ -33,6 +33,37 @@ const MAX_NAMES: usize = 6;
 /// Longest format name shown.
 const MAX_NAME_CHARS: usize = 60;
 
+/// Snapshot of the clipboard captured once when the right-click context menu opens, so the menu
+/// can choose dynamic Paste Options icons and preview each paste mode without re-reading the OS
+/// clipboard on every repaint frame.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClipboardMenuSnapshot {
+    pub(crate) owned: bool,
+    pub(crate) text: Option<String>,
+    pub(crate) html: Option<String>,
+    pub(crate) rtf: Option<String>,
+    pub(crate) picture_png: Option<Vec<u8>>,
+}
+
+/// Captures the current clipboard state for the context menu's dynamic Paste Options and previews.
+pub(crate) fn snapshot_for_menu(app: &WordApp) -> ClipboardMenuSnapshot {
+    let Some(clip) = handle(app) else {
+        let owned = app.session.clipboard.is_some();
+        let text = owned.then(|| app.session.clipboard_text.clone()).filter(|t| !t.is_empty());
+        return ClipboardMenuSnapshot { owned, text, html: None, rtf: None, picture_png: None };
+    };
+    let holds_ours = app.clipboard_published && clip.holds_ours();
+    let sys_text = if holds_ours { None } else { clip.read_text().ok().flatten().filter(|t| !t.is_empty()) };
+    let sys_html = if holds_ours { None } else { read_markup(&clip, HTML) };
+    let sys_rtf = if holds_ours { None } else { read_markup(&clip, RTF) };
+    let picture_png = paste_picture::clipboard_png(app);
+    let owned =
+        app.session.clipboard.is_some() && (holds_ours || (sys_text.is_none() && sys_html.is_none() && sys_rtf.is_none() && picture_png.is_none()));
+    let text = if owned { (!app.session.clipboard_text.is_empty()).then(|| app.session.clipboard_text.clone()) } else { sys_text };
+    let (html, rtf) = if owned { (None, None) } else { (sys_html, sys_rtf) };
+    ClipboardMenuSnapshot { owned, text, html, rtf, picture_png }
+}
+
 /// The clipboard of the app's window; `None` before the app has a context.
 pub(crate) fn handle(app: &WordApp) -> Option<ClipboardHandle> {
     app.ctx.as_ref().map(ClipboardHandle::of)

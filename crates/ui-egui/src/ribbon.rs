@@ -20,7 +20,7 @@ mod context_menu;
 mod design;
 mod draw;
 mod galleries;
-mod home;
+pub(crate) mod home;
 pub(crate) mod insert;
 mod language;
 mod layout;

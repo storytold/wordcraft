@@ -211,6 +211,8 @@ pub struct CanvasState {
     pub context_menu_open: bool,
     /// Where the open context menu is anchored: the framework keeps an anchor only for a context opening, and this menu opens by the app's one ask.
     pub(crate) context_menu_at: Option<Pos2>,
+    /// Clipboard snapshot captured when the right-click context menu opened, for dynamic Paste Options & hover preview.
+    pub(crate) context_paste: Option<context_menu::ContextPasteState>,
     /// Screen rect of the selection's first line, for the floating mini toolbar.
     pub mini_anchor: Option<Rect>,
     /// The selection the mini toolbar was put away for by a click outside the document (the
@@ -490,6 +492,7 @@ impl Default for CanvasState {
             context_synonyms: None,
             context_menu_open: false,
             context_menu_at: None,
+            context_paste: None,
             mini_anchor: None,
             mini_dismissed: None,
             crop: None,

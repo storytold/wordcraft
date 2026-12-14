@@ -1,15 +1,21 @@
-//! Word's floating mini toolbar: the bar over a non-collapsed text selection with the most-used
-//! formatting controls. The framework's selection task bar places it (above the selection, flipped
-//! and clamped inside the document area); this module decides when it shows and what it holds.
+//! Word's floating mini toolbar: the bar over a non-collapsed text selection (and alongside the
+//! right-click context menu) with the most-used formatting controls, Styles, and New Comment.
+//! The framework's selection task bar places it over a selection; `canvas/context_menu.rs` places
+//! it with Word 365 comfort spacing and cursor-proximity flipping beside the context menu.
 
 use craft::behavior::{EditEvent, EditPolicy, Preview};
 use craft::keymap::CommandRef;
+use craft::menu::ribbon::RibbonLook;
 use craft::pages::ui::PageBody;
-use craft::ui::buttons::{Button, ControlPlace, GroupLevel, ToggleButton};
+use craft::theme::variant::Tone;
+use craft::theme::{ControlSize, Emphasis, Variant};
+use craft::ui::buttons::{Arrangement, Button, ControlPlace, GroupLevel, SplitButton, SplitMenu, ToggleButton};
 use craft::ui::canvas_controls::TaskBar;
 use craft::ui::contract::{Bind, Entry, Gap, Hover, Props, Show as _, ShowContainer as _};
 use craft::ui::display::Divider;
+use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::{Row, Stack};
+use craft::ui::menu::MenuItem;
 use craft::ui::pickers::ComboBox;
 use craft::ui::runtime::env::{Label, with_env};
 use egui::{Rect, Ui, pos2};
@@ -17,6 +23,15 @@ use serde_json::{Value, json};
 
 use crate::WordApp;
 use crate::colors::{Remember, Target};
+
+/// Compact ribbon-style look for the floating mini toolbar so its two formatting rows and stacked
+/// `Styles` / `New Comment` buttons match Word 365 (2026)'s tight height and proportions.
+const MINI_LOOK: RibbonLook = RibbonLook::new(20, 15).arrow(8).row(22);
+
+/// Compact dimensions (width × height in screen points) for the Font family and Font Size boxes
+/// inside the mini toolbar so Row 1 and Row 2 match Word 365's tight proportions.
+const MINI_FONT_BOX: egui::Vec2 = egui::vec2(108.0, 22.0);
+const MINI_SIZE_BOX: egui::Vec2 = egui::vec2(44.0, 22.0);
 
 /// Distance from the selection's start (its left edge, or right in a right-to-left paragraph) at which the bar is centred.
 const ANCHOR_INSET: f32 = 4.0;
@@ -115,7 +130,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, body: &PageBody<'_>) {
     }
     if !app.ui.mini_toolbar || !visible(app) {
         app.canvas.list_preview = None;
-        if app.canvas.command_previewed.is_some() {
+        if !app.canvas.context_menu_open && app.canvas.command_previewed.is_some() {
             ui.ctx().request_repaint();
         }
         return;
@@ -129,7 +144,9 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, body: &PageBody<'_>) {
         .into_iter()
         .map(|corner| body.view.to_doc(corner))
         .collect();
-    let shown = TaskBar::selection(tl!("Formatting").to_string(), &points).show(ui, body.view.rect, |ui, _cx| members(app, ui, true));
+    let shown = TaskBar::selection(tl!("Formatting").to_string(), &points).show(ui, body.view.rect, |ui, _cx| {
+        let _ = members(app, ui, true);
+    });
     if shown.output.closed {
         app.canvas.mini_dismissed = Some(app.session.sel.clone());
     }
@@ -150,27 +167,27 @@ pub fn context_menu_visible(app: &WordApp) -> bool {
         && wordcraft_engine::cmd::objects::object_selection(&app.session).is_none()
 }
 
-/// The bar's controls in two rows, like Word's: font, size, grow and shrink; then B I U S, the
-/// highlight and font colour, and the four alignments. With `preview` the page shows a control's
-/// command while the pointer rests on it; the context menu's copy of the bar (which calls this
-/// from `canvas/context_menu.rs`) previews nothing.
-pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
+/// The bar's controls matching Word 365 (2026):
+/// - Formatting 2-row block:
+///   - Row 1: Font, Font Size, Increase Font Size, Decrease Font Size, Format Painter
+///   - Row 2: Bold, Italic, Underline, Text Highlight Color, Font Color, Bullets, Numbering
+/// - Vertical divider + stacked `Styles` dropdown button
+/// - Vertical divider + stacked `New Comment` button
+///
+/// With `preview` the page shows a control's command while the pointer rests on it; the context
+/// menu's copy of the bar previews nothing for formatting controls. Returns `true` when an action
+/// (such as `New Comment`) asks the hosting context menu to close.
+pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) -> bool {
     let st = wordcraft_engine::cmd::format::cached_state(&app.session);
     let flag = |k: &str| match st.get(k) {
         Some(Value::Bool(b)) => *b,
         Some(Value::String(s)) => !s.is_empty() && s != "none",
         _ => false,
     };
-    // As on the ribbon, the buttons show alignment as seen on the page (#3579).
-    let align = app
-        .session
-        .doc
-        .para_at(&app.session.sel.focus)
-        .map(|_| {
-            let r = wordcraft_engine::cmd::para::selection_para(&app.session);
-            r.align.visual(r.bidi)
-        })
-        .unwrap_or_default();
+    let rp = app.session.doc.para_at(&app.session.sel.focus).map(|_| wordcraft_engine::cmd::para::selection_para(&app.session));
+    let lists = wordcraft_engine::cmd::para::list_buttons(&app.session.doc, rp.as_ref().and_then(|r| r.numbering));
+    let current_style = st.get("style").and_then(Value::as_str).unwrap_or("Normal").to_string();
+    let mut close_menu = false;
 
     // A list's preview, started in an earlier frame, holds until its list ends it.
     if preview && let Some(held) = app.canvas.list_preview.clone() {
@@ -181,107 +198,185 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
         |overrides| {
             overrides.values.set(GroupLevel::Compact);
             overrides.values.set(ControlPlace::Ribbon);
+            overrides.values.set(MINI_LOOK);
         },
         |ui| {
-            Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-                Row::new().gap(Gap::Tight).show(ui, |ui, _| {
-                    let mut family = st.get("font").and_then(Value::as_str).unwrap_or("").to_string();
-                    let picked = crate::widgets::font_box::font_box(ui, app, tl!("Font").to_string(), &mut family);
-                    crate::ribbon::common::painted_ibeam_over(ui, &picked.edit.response);
-                    follow_list(app, preview, &picked.preview, |f| Some(("format.font".to_string(), json!({"name": f}))));
-                    if let Some(f) = &picked.picked {
-                        let _ = app.run("format.font", json!({"name": f}));
-                    }
+            Row::new().gap(Gap::Tight).align(RowAlign::Center).show(ui, |ui, _| {
+                Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+                    Row::new().gap(Gap::None).align(RowAlign::Center).show(ui, |ui, _| {
+                        let mut family = st.get("font").and_then(Value::as_str).unwrap_or("").to_string();
+                        let picked = crate::widgets::font_box::font_box_sized(
+                            ui,
+                            app,
+                            tl!("Font").to_string(),
+                            &mut family,
+                            Some(MINI_FONT_BOX),
+                            Some(ControlSize::Sm),
+                        );
+                        crate::ribbon::common::painted_ibeam_over(ui, &picked.edit.response);
+                        follow_list(app, preview, &picked.preview, |f| Some(("format.font".to_string(), json!({"name": f}))));
+                        if let Some(f) = &picked.picked {
+                            let _ = app.run("format.font", json!({"name": f}));
+                        }
+                        ui.add_space(2.0);
 
-                    let size = st.get("size").and_then(Value::as_f64).map(number_text).unwrap_or_default();
-                    let sizes: Vec<Entry<String>> = wordcraft_engine::cmd::format::SIZES
-                        .iter()
-                        .map(|s| Entry::new(number_text(f64::from(*s)), number_text(f64::from(*s))))
-                        .collect();
-                    let mut text = size.clone();
-                    // `text` is rebuilt from the selection on every pass: the box keeps what is typed until Enter.
-                    let combo = ComboBox::new(tl!("Font Size").to_string(), Bind::bound(&mut text).policy(EditPolicy::OnCommit), &sizes).show(ui);
-                    crate::ribbon::common::painted_ibeam_over(ui, &combo.edit.response);
-                    follow_list(app, preview, &combo.preview, |v| {
-                        v.trim().parse::<f64>().ok().map(|x| ("format.size".to_string(), json!({"size": x})))
+                        let size = st.get("size").and_then(Value::as_f64).map(number_text).unwrap_or_default();
+                        let sizes: Vec<Entry<String>> = wordcraft_engine::cmd::format::SIZES
+                            .iter()
+                            .map(|s| Entry::new(number_text(f64::from(*s)), number_text(f64::from(*s))))
+                            .collect();
+                        let mut text = size.clone();
+                        // `text` is rebuilt from the selection on every pass: the box keeps what is typed until Enter.
+                        let (_, size_rect) = ui.allocate_space(MINI_SIZE_BOX);
+                        let combo = ComboBox::new(tl!("Font Size").to_string(), Bind::bound(&mut text).policy(EditPolicy::OnCommit), &sizes)
+                            .size(ControlSize::Sm)
+                            .show_at(ui, size_rect);
+                        crate::ribbon::common::painted_ibeam_over(ui, &combo.edit.response);
+                        follow_list(app, preview, &combo.preview, |v| {
+                            v.trim().parse::<f64>().ok().map(|x| ("format.size".to_string(), json!({"size": x})))
+                        });
+                        // Only a pick or Enter applies the size: typing alone is an edit of the box's draft, and leaving the box
+                        // without either drops it.
+                        let committed = combo.edit.submitted || combo.edit.events.iter().any(|e| matches!(e, EditEvent::Set { .. }));
+                        if committed
+                            && text != size
+                            && let Ok(x) = text.trim().parse::<f64>()
+                        {
+                            let _ = app.run("format.size", json!({"size": x}));
+                        }
+                        ui.add_space(2.0);
+
+                        for (id, icon, tip) in
+                            [("format.growFont", "grow", tl!("Increase Font Size")), ("format.shrinkFont", "shrink", tl!("Decrease Font Size"))]
+                        {
+                            let b = Button::command(CommandRef::new(id))
+                                .variant(Variant::GHOST)
+                                .size(ControlSize::Sm)
+                                .icon(crate::icons::spec(icon))
+                                .tooltip(tip.to_string())
+                                .show(ui);
+                            preview_on_hover(app, b.hover, b.response.enabled(), id, json!({}), preview);
+                        }
+
+                        compact_format_painter(ui, app);
                     });
-                    // Only a pick or Enter applies the size: typing alone is an edit of the box's draft, and leaving the box
-                    // without either drops it.
-                    let committed = combo.edit.submitted || combo.edit.events.iter().any(|e| matches!(e, EditEvent::Set { .. }));
-                    if committed
-                        && text != size
-                        && let Ok(x) = text.trim().parse::<f64>()
-                    {
-                        let _ = app.run("format.size", json!({"size": x}));
-                    }
 
-                    for (id, icon, tip) in
-                        [("format.growFont", "grow", tl!("Increase Font Size")), ("format.shrinkFont", "shrink", tl!("Decrease Font Size"))]
-                    {
-                        let b = Button::command(CommandRef::new(id)).icon(crate::icons::spec(icon)).tooltip(tip.to_string()).show(ui);
-                        preview_on_hover(app, b.hover, b.response.enabled(), id, json!({}), preview);
-                    }
+                    Row::new().gap(Gap::None).align(RowAlign::Center).show(ui, |ui, _| {
+                        for (id, key, icon) in
+                            [("format.bold", "bold", "bold"), ("format.italic", "italic", "italic"), ("format.underline", "underline", "underline")]
+                        {
+                            toggle(ui, app, id, icon, flag(key), preview);
+                        }
+
+                        let hl = crate::colors::highlight_split(ui, app, tl!("Text Highlight Color").to_string());
+                        follow_list(app, preview, &hl.preview, |c| match c {
+                            Some(c) => wordcraft_doc::props::Highlight::ALL
+                                .iter()
+                                .find(|h| h.rgb().as_ref() == Some(c))
+                                .map(|h| ("format.highlight".to_string(), json!({"color": h.ooxml()}))),
+                            None => Some(("format.highlight".to_string(), json!({"color": "none"}))),
+                        });
+                        let color = app.canvas.last_highlight.clone();
+                        preview_on_hover(app, hl.hover, hl.response.enabled(), "format.highlight", json!({"color": color}), preview);
+                        if hl.picked.is_some() {
+                            app.canvas.focus_page(ui.ctx());
+                        }
+                        let fc = crate::colors::font_color_split(
+                            ui,
+                            app,
+                            tl!("Font Color").to_string(),
+                            Target::cmd("format.color").remember(Remember::FontColor),
+                        );
+                        follow_list(app, preview, &fc.preview, |c| {
+                            let color = match c {
+                                Some(c) => c.hex(),
+                                None => "auto".to_string(),
+                            };
+                            Some(("format.color".to_string(), json!({"color": color})))
+                        });
+                        let color = app.canvas.last_font_color.clone();
+                        preview_on_hover(app, fc.hover, fc.response.enabled(), "format.color", json!({"color": color}), preview);
+                        if fc.picked.is_some() {
+                            app.canvas.focus_page(ui.ctx());
+                        }
+
+                        let bullets = SplitButton::<String>::command(
+                            CommandRef::with_params("para.bullets", json!({})),
+                            SplitMenu::Body(Box::new(|ui, cx| crate::ribbon::home::bullets_menu(ui, cx, app))),
+                        )
+                        .variant(Variant::GHOST)
+                        .size(ControlSize::Sm)
+                        .icon(crate::icons::spec("bullets"))
+                        .selected(lists.bullets)
+                        .tooltip(tl!("Bullets").to_string())
+                        .show(ui);
+                        preview_on_hover(app, bullets.hover, bullets.response.enabled(), "para.bullets", json!({}), preview);
+
+                        let numbering = SplitButton::<String>::command(
+                            CommandRef::with_params("para.numbering", json!({})),
+                            SplitMenu::Body(Box::new(|ui, _| crate::ribbon::home::numbering_menu(ui))),
+                        )
+                        .variant(Variant::GHOST)
+                        .size(ControlSize::Sm)
+                        .icon(crate::icons::spec("numbering"))
+                        .selected(lists.numbering)
+                        .tooltip(tl!("Numbering").to_string())
+                        .show(ui);
+                        preview_on_hover(app, numbering.hover, numbering.response.enabled(), "para.numbering", json!({}), preview);
+                    });
                 });
 
-                Row::new().gap(Gap::Tight).show(ui, |ui, _| {
-                    for (id, key, icon) in [
-                        ("format.bold", "bold", "bold"),
-                        ("format.italic", "italic", "italic"),
-                        ("format.underline", "underline", "underline"),
-                        ("format.strikethrough", "strike", "strike"),
-                    ] {
-                        toggle(ui, app, id, icon, flag(key), preview);
-                    }
+                let _ = Divider::vertical().show(ui);
+
+                // Compact stacked Styles dropdown button & New Comment button (matching Word 365 2026).
+                crate::ribbon::common::labelled(ui, |ui| {
+                    let styles_face = Button::new(tl!("Styles").to_string())
+                        .variant(Variant::GHOST)
+                        .size(ControlSize::Sm)
+                        .icon(crate::icons::spec("styles"))
+                        .tooltip(tl!("Styles").to_string())
+                        .arrangement(Arrangement::Stacked);
+                    let _ = crate::ribbon::common::menu_button(ui, styles_face, tl!("Styles").to_string(), None, |ui, _| {
+                        let entries = app.previews.style_gallery(&app.session.doc, app.session.rev());
+                        for (id, name) in entries.iter().take(12) {
+                            let row = MenuItem::new(name.clone()).check(id == &current_style).show(ui);
+                            if preview && row.active {
+                                app.canvas.command_preview = Some(("para.style".to_string(), json!({"style": id})));
+                            }
+                            if row.ran {
+                                let _ = app.run("para.style", json!({"style": id}));
+                                app.canvas.focus_page(ui.ctx());
+                            }
+                        }
+                        let _ = Divider::horizontal().show(ui);
+                        MenuItem::command(CommandRef::new("format.clear"))
+                            .label(tl!("Clear Formatting").to_string())
+                            .icon(crate::icons::spec("clear"))
+                            .show(ui);
+                        MenuItem::command(CommandRef::with_params("view.stylesPane", json!({"value": true})))
+                            .label(tl!("Styles Pane").to_string())
+                            .icon(crate::icons::spec("stylesPane"))
+                            .show(ui);
+                    });
+
                     let _ = Divider::vertical().show(ui);
 
-                    let hl = crate::colors::highlight_split(ui, app, tl!("Text Highlight Color").to_string());
-                    follow_list(app, preview, &hl.preview, |c| match c {
-                        Some(c) => wordcraft_doc::props::Highlight::ALL
-                            .iter()
-                            .find(|h| h.rgb().as_ref() == Some(c))
-                            .map(|h| ("format.highlight".to_string(), json!({"color": h.ooxml()}))),
-                        None => Some(("format.highlight".to_string(), json!({"color": "none"}))),
-                    });
-                    // PLAN: assumed ColorPick::hover (ribbon-w11, S-L413)
-                    let color = app.canvas.last_highlight.clone();
-                    preview_on_hover(app, hl.hover, hl.response.enabled(), "format.highlight", json!({"color": color}), preview);
-                    if hl.picked.is_some() {
-                        app.canvas.focus_page(ui.ctx());
-                    }
-                    let fc = crate::colors::font_color_split(
-                        ui,
-                        app,
-                        tl!("Font Color").to_string(),
-                        Target::cmd("format.color").remember(Remember::FontColor),
-                    );
-                    follow_list(app, preview, &fc.preview, |c| {
-                        let color = match c {
-                            Some(c) => c.hex(),
-                            None => "auto".to_string(),
-                        };
-                        Some(("format.color".to_string(), json!({"color": color})))
-                    });
-                    // PLAN: assumed ColorPick::hover (ribbon-w11, S-L413)
-                    let color = app.canvas.last_font_color.clone();
-                    preview_on_hover(app, fc.hover, fc.response.enabled(), "format.color", json!({"color": color}), preview);
-                    if fc.picked.is_some() {
-                        app.canvas.focus_page(ui.ctx());
-                    }
-                    let _ = Divider::vertical().show(ui);
-
-                    use wordcraft_doc::Align as A;
-                    for (id, icon, a) in [
-                        ("para.alignLeft", "alignLeft", A::Left),
-                        ("para.alignCenter", "alignCenter", A::Center),
-                        ("para.alignRight", "alignRight", A::Right),
-                        ("para.justify", "justify", A::Justify),
-                    ] {
-                        toggle(ui, app, id, icon, align == a, preview);
+                    let comment = Button::command(CommandRef::new("review.newComment"))
+                        .variant(Variant::GHOST)
+                        .size(ControlSize::Sm)
+                        .label(tl!("New\nComment").to_string())
+                        .icon(crate::icons::spec("newComment"))
+                        .tooltip(tl!("New Comment").to_string())
+                        .arrangement(Arrangement::Stacked)
+                        .show(ui);
+                    if comment.clicks > 0 {
+                        close_menu = true;
                     }
                 });
             });
         },
     );
+    close_menu
 }
 
 /// Keeps a bar list's preview: the framework reports `Shows` once, when the pointer reaches an
@@ -295,10 +390,31 @@ fn follow_list<T>(app: &mut WordApp, preview: bool, event: &Preview<T>, command:
     }
 }
 
+/// Compact Format Painter button for the mini toolbar (preserves click / double-click sticky arming).
+fn compact_format_painter(ui: &mut Ui, app: &mut WordApp) {
+    let sticky = matches!(app.session.painter, Some((_, _, true)));
+    let armed = app.session.painter.is_some();
+    let mut button = Button::command(CommandRef::with_params("edit.formatPainter", json!({})))
+        .variant(Variant::GHOST)
+        .size(ControlSize::Sm)
+        .icon(crate::icons::spec("painter"))
+        .label(tl!("Format").to_string())
+        .tooltip(tl!("Format Painter").to_string())
+        .selected(sticky);
+    if armed && !sticky {
+        button = button.variant(Variant::look(Emphasis::Outline, Tone::Accent));
+    }
+    let clicks = button.show(ui).clicks;
+    if clicks > 0 && ui.input(|i| i.pointer.any_released()) {
+        app.note_format_painter_release(ui.ctx(), clicks == 2);
+    }
+}
+
 /// An icon toggle running command `id` and drawn `on`; while hovered it previews the command. The
 /// command carries no checked state, so the value is bound here and only draws the button.
 fn toggle(ui: &mut Ui, app: &mut WordApp, id: &str, icon: &'static str, on: bool, preview: bool) {
     let r = <ToggleButton as Props>::command(ToggleButton::new(Label::Empty, Bind::given(on)), CommandRef::new(id))
+        .size(ControlSize::Sm)
         .icon(crate::icons::spec(icon))
         .icon_only()
         .show(ui);
