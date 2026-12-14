@@ -24,7 +24,7 @@ mod launch_profile;
 mod native_menu;
 mod nightly_session;
 mod prefs;
-#[cfg(target_os = "linux")]
+#[cfg(all(unix, not(target_os = "macos")))]
 mod primary;
 mod process_identity;
 mod profile_root;
@@ -378,9 +378,9 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
         make_default_app,
         intake: Some(intake),
         // The primary selection, the mouse selection a middle click pastes on Linux (#1934).
-        #[cfg(target_os = "linux")]
+        #[cfg(all(unix, not(target_os = "macos")))]
         primary_selection_text: Some(Box::new(primary::text)),
-        #[cfg(target_os = "linux")]
+        #[cfg(all(unix, not(target_os = "macos")))]
         set_primary_text: Some(Box::new(primary::set)),
         ..Default::default()
     }

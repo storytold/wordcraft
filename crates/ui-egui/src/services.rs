@@ -14,7 +14,7 @@ pub struct Services {
     /// Web: forget a stored font (its stored file name) once the user removes it.
     pub forget_font: Option<Box<dyn Fn(&str)>>,
     /// Web: request browser to query and load local installed fonts (`window.queryLocalFonts()`).
-    pub load_system_fonts: Option<Box<dyn Fn()>>,
+    pub load_system_fonts: Option<Box<dyn Fn(std::collections::BTreeSet<String>)>>,
     /// Desktop: File › Options › General › Make WordCraft the default for Word documents (#295),
     /// only from that button (never a programmatic command). Windows opens the Settings app's
     /// Default apps page (apps can't set defaults themselves); Linux and BSD set it with
@@ -31,8 +31,6 @@ pub struct Services {
     /// Desktop: the text in the primary selection (the Linux mouse selection, shared by the
     /// programs of the session), if any. A middle click pastes it when the option is on (#1934).
     pub primary_selection_text: Option<Box<dyn Fn() -> Option<String>>>,
-    /// Desktop: put `text` on the primary selection — what a middle click pastes on Linux
-    /// (#1934) — so a copy here can be pasted with the middle button, as browsers do. `true` when
-    /// it was set; the copy still reaches the ordinary clipboard either way.
+    /// Desktop (Linux/BSD): publish `text` to the X11/Wayland primary selection (#6473).
     pub set_primary_text: Option<Box<dyn Fn(&str) -> bool>>,
 }

@@ -390,6 +390,8 @@ pub(crate) fn migrate_units(v: &mut Value) {
 pub struct WordApp {
     pub session: Session,
     pub ui: prefs::Prefs,
+    /// Shared like the recent list itself, so a change of agent access invalidates every window.
+    pub(crate) recent_details: backstage::RecentDetails,
     pub services: Services,
     /// The app's host: files, jobs, settings sections and the language, shared with the framework.
     pub(crate) host: std::sync::Arc<craft::host::Host>,
@@ -423,6 +425,9 @@ pub struct WordApp {
     pub(crate) fonts_frames: u8,
     /// Only a successfully published copy may reuse this window's private fragment.
     pub clipboard_published: bool,
+    /// Successful writes to the primary selection so far, from any window (#6473): a failed
+    /// write is retried only while no newer one has been published since.
+    pub(crate) primary_published: u64,
     pub printing: printing::State,
     print_feedback_seen: Option<printing::Feedback>,
     /// Which job message is current: bumped when a job starts and whenever the message changes,
@@ -464,6 +469,10 @@ pub struct WordApp {
     pub(crate) packs_rt: language_packs::Runtime,
     /// The control channel's requests and replies, once a host started it.
     pub(crate) control: Option<craft::automation::control::ControlChannel>,
+    /// Last document selection this window published to the primary selection (#6473), so it is
+    /// not republished every frame. Per window, as each window has its own caret: one shared
+    /// record would be replaced by another window's pass and publish again.
+    pub(crate) shared_selection: Option<system_clipboard::SharedSelection>,
     /// Agents in the open window: the agent link, the launcher's switch and the folders agent
     /// requests are confined to ([`agents`]); `None` in a window without them (tests, the web).
     #[cfg(not(target_arch = "wasm32"))]
@@ -479,10 +488,6 @@ pub struct WordApp {
     pub(crate) nav_query: String,
     /// The `FindState::results_gen` produced by the Navigation pane's last search (#9698).
     pub(crate) nav_results_gen: Option<u64>,
-    /// The document's selection last put on the primary selection (#1934), so the same selection
-    /// isn't put there again. App-wide: the primary selection is one for the whole screen, so
-    /// every window shares the one record of what was put there.
-    pub(crate) shared_selection: Option<system_clipboard::SharedSelection>,
     /// The display scale (native pixels per point) seen in the last frame, 1.0 before the first;
     /// `ui.interfaceSize` reports the size Auto draws at with it.
     native_scale: f32,

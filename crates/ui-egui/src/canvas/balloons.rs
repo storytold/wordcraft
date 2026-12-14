@@ -124,6 +124,7 @@ fn apply(app: &mut WordApp, cards: &[Card], edit: CommentEdit, addressed_message
             });
             if let Some(pos) = pos {
                 app.session.set_selection(wordcraft_engine::Selection::caret(pos));
+                super::comment_mark::announce(app);
             }
         }
         CommentEdit::Edit { text, .. } => {

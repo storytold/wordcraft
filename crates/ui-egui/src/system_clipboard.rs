@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use craft::platform::clipboard::{ClipboardError, HTML, RTF, Written};
+use craft::platform::clock::monotonic_ms;
 // PLAN(app-hub): craft facade path of the framework's clipboard handle, and the craft-platform dependency
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
 use serde_json::Value;
@@ -170,12 +171,18 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     if let Some(rtf) = read_markup(&clip, RTF) {
         o.insert("rtf".into(), Value::String(rtf));
     }
+    let merge_bitmap = id == "edit.pasteMerge" && !explicit && !owned;
+    if (ordinary || merge_bitmap) && o.get("text").is_none() && o.get("html").is_none() && !o.contains_key("rtf") {
+        // `insert.picture` doesn't leave an equation being edited the way the paste commands do
+        // (the caret sits at its start), so leave it first: the picture lands after it.
+        if app.session.math.is_some() {
+            let _ = app.run("equation.exit", serde_json::json!({}));
+        }
+        return paste_picture::paste(app, true).map_or(PasteFill::Continue, PasteFill::Handled);
+    }
     if ordinary {
         let text = o.get("text").and_then(Value::as_str);
         let html = o.get("html").and_then(Value::as_str);
-        if text.is_none() && html.is_none() && !o.contains_key("rtf") {
-            return paste_picture::paste(app, true).map_or(PasteFill::Continue, PasteFill::Handled);
-        }
         if text.is_none()
             && app.session.math.is_none()
             && let Some(r) = paste_picture::paste(app, false)
@@ -259,79 +266,135 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
         }
     };
     app.clipboard_published = offer_or_copy_text(ctx, &items, s("text"));
-    // Copy also publishes plain text to PRIMARY when middle-click paste is enabled.
-    if app.session.prefs.middle_click_paste
-        && let Some(set) = &app.services.set_primary_text
-    {
-        let _ = set(s("text"));
+    if app.services.set_primary_text.as_ref().is_some_and(|set| set(s("text"))) {
+        app.primary_published += 1;
     }
 }
 
-/// The document's selection last put on the primary selection (#1934): which document held it,
-/// its revision and the range it covered, so the same selection isn't put there again while an
-/// edit under the same range is.
-#[derive(Clone, PartialEq, Eq)]
+/// Soonest a failed publish is tried again, in milliseconds; each further failure doubles it.
+const PRIMARY_RETRY_MS: f64 = 500.0;
+/// Longest wait between tries of a publish that keeps failing, in milliseconds.
+const PRIMARY_RETRY_MAX_MS: f64 = 30_000.0;
+
+/// The selection a window last offered to the primary selection (#6473): which one it was, and
+/// whether the write took.
+#[derive(Clone)]
 pub(crate) struct SharedSelection {
-    /// Which document the selection was in ([`wordcraft_engine::Session::document_id`]).
     pub doc: u64,
-    /// The document's revision then ([`wordcraft_engine::Session::rev`]): an edit or a reformat
-    /// under the same range changes the text, so it is published again.
     pub rev: u64,
-    /// The selection's range, as the session orders it.
     pub range: (wordcraft_doc::Pos, wordcraft_doc::Pos),
+    /// The column block's line pieces: a stream and a column selection with the same corners
+    /// hold different text, and `select.column` doesn't bump `rev`.
+    pub column: Option<Vec<(wordcraft_doc::Pos, wordcraft_doc::Pos)>>,
+    /// Writes of this selection that failed in a row; `0` once it is published, skipped, or
+    /// superseded by a newer publication.
+    pub failures: u32,
+    /// The [`monotonic_ms`] reading from which a failed write is tried again.
+    pub retry_at: f64,
+    /// [`WordApp::primary_published`] when this record was made: once it has moved on, a newer
+    /// selection (from any window) holds the primary selection and a failed write isn't retried.
+    pub published: u64,
+    /// The text this selection last put on the primary selection, once the write took: a newer
+    /// revision that selects the same text (after making it bold, say) isn't offered again, as
+    /// that would take the primary selection back from another program.
+    pub text: Option<String>,
 }
 
-/// Put the document's selection on the primary selection (#1934).
-///
-/// The primary selection is the mouse selection programs share on Linux, and it is what a middle
-/// click pastes. The freedesktop clipboard spec makes it "the current selection": selecting text
-/// here puts it there, so a middle click in another program pastes what is selected here, as it
-/// does with a browser's selection. A copy puts it there too (see [`put_result`]), but that is not
-/// enough: a selection made without a copy is the current selection all the same.
-///
-/// Only with "Use the middle mouse button to paste instead of autoscroll" on: without it
-/// WordCraft never reads the primary selection, so it leaves the mouse selection to the programs
-/// that share it. The text is plain (a selection carries no formatting) and bounded by
-/// [`MAX_PASTE_BYTES`], as a paste from another program is.
-///
-/// A selection that is still moving isn't published: while a button is down it changes with the
-/// pointer, and it settles when the pointer comes up, which is when it is published. The same
-/// selection isn't published twice — but a different document, an edit or a reformat under the
-/// same range is, since the text changed, and a collapsed selection forgets the record, so a
-/// selection made again after another program took the primary selection is published again. A
-/// selection too large to paste isn't published at all, and is remembered as skipped so it isn't
-/// read afresh on every frame.
+impl SharedSelection {
+    /// Whether `other` is the same selection of the same document, whatever became of the write.
+    fn same(&self, other: &SharedSelection) -> bool {
+        (self.doc, self.rev, &self.range, &self.column) == (other.doc, other.rev, &other.range, &other.column)
+    }
+}
+
+/// Publish the current non-empty selection to the primary selection once it settles (#6473).
 pub(crate) fn share_selection(app: &mut WordApp, ctx: &egui::Context) {
-    if !app.session.prefs.middle_click_paste {
+    share_selection_at(app, ctx, monotonic_ms());
+}
+
+/// [`share_selection`] at time `now` ([`monotonic_ms`]): a write that fails is recorded with a
+/// growing wait before the next try, so an unavailable backend isn't written to every frame
+/// and a recovered one gets the same selection again.
+fn share_selection_at(app: &mut WordApp, ctx: &egui::Context, now: f64) {
+    // A press that collapses the selection forgets the record at once, so the same range
+    // selected again is published; the publication itself waits for the release.
+    if app.session.sel.is_collapsed() {
+        app.shared_selection = None;
         return;
     }
     if ctx.input(|i| i.pointer.any_down()) {
-        // The selection is still moving.
-        return;
-    }
-    if app.session.sel.is_collapsed() {
-        // Nothing is selected: what is on the primary selection stays until the next selection,
-        // and the record goes so selecting the same range again publishes it again.
-        app.shared_selection = None;
         return;
     }
     let Some(set) = &app.services.set_primary_text else {
         return;
     };
-    let doc = app.session.document_id();
-    let rev = app.session.rev();
-    let range = app.session.sel.ordered();
-    if app.shared_selection.as_ref().is_some_and(|s| s.doc == doc && s.rev == rev && s.range == range) {
+    let mut current = SharedSelection {
+        doc: app.session.document_id(),
+        rev: app.session.rev(),
+        range: app.session.sel.ordered(),
+        column: app.session.column_segments().map(<[_]>::to_vec),
+        failures: 0,
+        retry_at: 0.0,
+        published: app.primary_published,
+        text: None,
+    };
+    // Every window draws every frame. An edit made in another window (a new revision, perhaps
+    // shifting this range) isn't this window's selection change: an unfocused window takes it
+    // into its record without publishing, so it doesn't steal the primary selection back.
+    let focused = app.windows.active() == Some(app.windows.shown());
+    if !focused && let Some(last) = app.shared_selection.as_mut().filter(|l| l.doc == current.doc && l.rev != current.rev) {
+        last.rev = current.rev;
+        last.range = current.range.clone();
+        last.column = current.column.clone();
+        // The recorded text follows the revision and range, so a later focused pass compares
+        // against what this record now selects, not the text of the older revision.
+        if last.text.is_some() {
+            last.text = Some(app.session.selected_clipboard_text());
+        }
+    }
+    if let Some(last) = app.shared_selection.as_mut().filter(|s| s.same(&current)) {
+        if last.failures == 0 {
+            return;
+        }
+        // A newer selection has been published since: retrying would replace it with this
+        // older one. Keep the record, so this selection isn't taken for a fresh one either.
+        if last.published != app.primary_published {
+            last.failures = 0;
+            return;
+        }
+        if now < last.retry_at {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((last.retry_at - now) / 1000.0));
+            return;
+        }
+        current.failures = last.failures;
+    }
+    let text = app.session.selected_clipboard_text();
+    // The same range and text as the last write that took, under another revision (made bold,
+    // say): not a new selection, so the primary selection stays as it is.
+    if let Some(last) = app.shared_selection.as_ref().filter(|l| {
+        (l.doc, &l.range, &l.column) == (current.doc, &current.range, &current.column) && l.failures == 0 && l.text.as_deref() == Some(text.as_str())
+    }) {
+        current.published = last.published;
+        current.text = last.text.clone();
+        app.shared_selection = Some(current);
         return;
     }
-    // Recorded before the text is read: a selection too large to publish is not rebuilt on every
-    // frame while it stays selected.
-    app.shared_selection = Some(SharedSelection { doc, rev, range });
-    let text = app.session.selected_text();
-    if text.is_empty() || text.len() > MAX_PASTE_BYTES {
-        return;
+    // Empty and oversized selections are recorded as skipped, so they aren't read every frame.
+    let publish = !text.is_empty() && text.len() <= MAX_PASTE_BYTES;
+    if publish && !set(&text) {
+        current.failures = current.failures.saturating_add(1);
+        let wait = (PRIMARY_RETRY_MS * 2f64.powi(i32::try_from(current.failures - 1).unwrap_or(i32::MAX))).min(PRIMARY_RETRY_MAX_MS);
+        current.retry_at = now + wait;
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait / 1000.0));
+    } else {
+        current.failures = 0;
+        if publish {
+            app.primary_published += 1;
+            current.published = app.primary_published;
+            current.text = Some(text);
+        }
     }
-    let _ = set(&text);
+    app.shared_selection = Some(current);
 }
 
 /// RGBA8 pixels as an egui image, refused when the length doesn't match the size.
@@ -515,8 +578,10 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{app_holding, rgba8};
     use super::*;
+    use crate::Services;
     use craft::platform::clipboard::{Flavor, TEXT};
     use serde_json::json;
+    use wordcraft_engine::Session;
 
     fn bold_at(a: &WordApp, off: usize) -> bool {
         let focus = a.session.sel.focus.clone();
@@ -528,45 +593,11 @@ mod tests {
         a.session.doc.para_at(&focus).map(|p| p.text.clone()).unwrap_or_default()
     }
 
-    /// #1934: a copy also reaches the primary selection, so a middle click pastes what was
-    /// copied here — here or in another program, as it does from a browser — rather than only
-    /// what another program left there. It is plain text: the primary selection carries no
-    /// formatting.
+    /// #6473: selecting text publishes it to the primary selection without copying, avoids
+    /// redundant writes while unchanged, and republishes on new selections, collapse+reselect,
+    /// or edits under the same range.
     #[test]
-    fn copying_also_puts_the_text_on_the_primary_selection() {
-        let primary = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
-        let recorder = |primary: std::rc::Rc<std::cell::RefCell<Vec<String>>>| {
-            Some(Box::new(move |t: &str| {
-                primary.borrow_mut().push(t.to_string());
-                true
-            }) as Box<dyn Fn(&str) -> bool>)
-        };
-
-        let mut a = app_holding(&[]);
-        a.services.set_primary_text = recorder(primary.clone());
-        a.session.prefs.middle_click_paste = true;
-        a.run("document.setText", json!({"text": "Studio"})).unwrap();
-        a.run("select.all", json!({})).unwrap();
-        // The copy command publishes it (the app's command path calls put_result).
-        a.run("edit.copy", json!({})).unwrap();
-        assert_eq!(primary.borrow().as_slice(), ["Studio"], "the copy reached the primary selection");
-
-        // With the option off a copy leaves the primary selection alone, so the mouse selection
-        // other programs keep stays theirs.
-        let mut b = app_holding(&[]);
-        b.services.set_primary_text = recorder(primary.clone());
-        b.run("document.setText", json!({"text": "Studio"})).unwrap();
-        b.run("select.all", json!({})).unwrap();
-        b.run("edit.copy", json!({})).unwrap();
-        assert_eq!(primary.borrow().len(), 1, "with the option off the copy left the primary selection alone");
-    }
-
-    /// #1934: the document's selection goes on the primary selection, so a middle click in
-    /// another program pastes what is selected here — no copy needed, as the freedesktop
-    /// clipboard spec asks ("the current selection"). With the option off the mouse selection
-    /// other programs keep stays theirs.
-    #[test]
-    fn a_selection_goes_on_the_primary_selection_without_a_copy() {
+    fn selection_publishes_to_primary_without_copy() {
         let primary = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
         let mut a = app_holding(&[]);
         a.services.set_primary_text = Some(Box::new({
@@ -576,36 +607,327 @@ mod tests {
                 true
             }
         }));
-        a.session.prefs.middle_click_paste = true;
         let ctx = a.ctx.clone().unwrap();
-        a.run("document.setText", json!({"text": "Studio of text"})).unwrap();
+        a.run("document.setText", json!({"text": "happy world"})).unwrap();
 
-        // No selection yet: nothing to share.
         share_selection(&mut a, &ctx);
-        assert!(primary.borrow().is_empty(), "no selection, nothing on the primary selection");
+        assert!(primary.borrow().is_empty(), "collapsed selection publishes nothing");
 
-        // A selection, and no copy: it goes on the primary selection all the same.
-        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 6}})).unwrap();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
         share_selection(&mut a, &ctx);
-        assert_eq!(primary.borrow().as_slice(), ["Studio"], "the selection is on the primary selection");
+        assert_eq!(primary.borrow().as_slice(), ["happy"]);
 
-        // The same selection isn't put there again.
         share_selection(&mut a, &ctx);
-        assert_eq!(primary.borrow().len(), 1, "the same selection isn't put there twice");
+        assert_eq!(primary.borrow().len(), 1, "unchanged selection is not republished");
 
-        // A different selection replaces it.
-        a.run("select.range", json!({"anchor": {"block": 0, "off": 7}, "focus": {"block": 0, "off": 9}})).unwrap();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 11}})).unwrap();
         share_selection(&mut a, &ctx);
-        assert_eq!(primary.borrow().last().map(String::as_str), Some("of"), "the new selection is on it");
+        assert_eq!(primary.borrow().last().map(String::as_str), Some("world"));
 
-        // A collapsed selection forgets the record, so the same range selected again is published
-        // again, even when another program took the primary selection in between.
         a.run("select.collapse", json!({})).unwrap();
         share_selection(&mut a, &ctx);
-        let after_collapse = primary.borrow().len();
-        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 6}})).unwrap();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 11}})).unwrap();
         share_selection(&mut a, &ctx);
-        assert_eq!(primary.borrow().len(), after_collapse + 1, "a selection made again after a collapse is published again");
+        assert_eq!(primary.borrow().len(), 3, "collapse resets deduplication");
+
+        a.run("edit.copy", json!({})).unwrap();
+        assert_eq!(primary.borrow().len(), 4, "copy also publishes to primary");
+    }
+
+    /// An app whose primary-selection setter records what it is given; it fails while `ok` is
+    /// false.
+    fn app_with_primary() -> (WordApp, std::rc::Rc<std::cell::RefCell<Vec<String>>>, std::rc::Rc<std::cell::Cell<bool>>) {
+        let primary = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let ok = std::rc::Rc::new(std::cell::Cell::new(true));
+        let mut a = app_holding(&[]);
+        a.services.set_primary_text = Some(Box::new({
+            let (s, ok) = (primary.clone(), ok.clone());
+            move |t: &str| {
+                s.borrow_mut().push(t.to_string());
+                ok.get()
+            }
+        }));
+        (a, primary, ok)
+    }
+
+    /// #6473: each window keeps its own record, so another window's pass (with no selection, or
+    /// its own) doesn't make a window publish again over what another program has since put
+    /// in the primary selection.
+    #[test]
+    fn selection_is_published_once_per_window_not_again_after_other_windows_pass() {
+        let (mut a, primary, _) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "happy world"})).unwrap();
+        let first = a.windows.shown();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["happy"]);
+
+        // A second window on another document, with nothing selected.
+        a.run("file.new", json!({})).unwrap();
+        let second = a.windows.shown();
+        assert_ne!(first, second);
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 1, "a collapsed selection publishes nothing");
+
+        // Another program takes the primary selection; the first window passes again.
+        assert!(a.enter_window(first));
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 1, "the other window's pass didn't clear the first one's record");
+
+        // The second window selects its own text, publishes it, and the first still holds its record.
+        assert!(a.enter_window(second));
+        a.run("document.setText", json!({"text": "other"})).unwrap();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 2);
+        assert!(a.enter_window(first));
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 2, "the second window's selection didn't replace the first one's record");
+        assert!(a.enter_window(second));
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 2);
+    }
+
+    /// #6473: a stream and a column selection with the same corners are different selections,
+    /// though `select.column` leaves the revision alone.
+    #[test]
+    fn switching_between_stream_and_column_selection_republishes() {
+        let (mut a, primary, _) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "abcd\nefgh"})).unwrap();
+        let corners = json!({"anchor": {"block": 0, "off": 1}, "focus": {"block": 1, "off": 3}});
+        a.run("select.range", corners.clone()).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["bcd\nefg"]);
+
+        let rev = a.session.rev();
+        a.run("select.column", corners).unwrap();
+        assert_eq!(a.session.rev(), rev, "the column selection keeps the revision");
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["bcd\nefg", "bc\nfg"]);
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 2, "an unchanged column selection isn't republished");
+    }
+
+    /// #6473: a write that fails isn't recorded as published: the same selection is tried again
+    /// once the wait is over (not before, so an unavailable backend isn't written to every
+    /// frame), the wait grows, and a skipped (empty or oversized) selection isn't retried.
+    #[test]
+    fn failed_primary_write_is_retried_with_backoff() {
+        let (mut a, primary, ok) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "happy world"})).unwrap();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        ok.set(false);
+
+        share_selection_at(&mut a, &ctx, 1_000.0);
+        assert_eq!(primary.borrow().len(), 1);
+        share_selection_at(&mut a, &ctx, 1_100.0);
+        assert_eq!(primary.borrow().len(), 1, "no retry before the wait is over");
+        share_selection_at(&mut a, &ctx, 1_000.0 + PRIMARY_RETRY_MS);
+        assert_eq!(primary.borrow().len(), 2, "retried after the wait");
+        share_selection_at(&mut a, &ctx, 1_000.0 + PRIMARY_RETRY_MS + PRIMARY_RETRY_MS);
+        assert_eq!(primary.borrow().len(), 2, "the wait doubled");
+
+        ok.set(true);
+        let later = 1_000.0 + 3.0 * PRIMARY_RETRY_MS;
+        share_selection_at(&mut a, &ctx, later);
+        assert_eq!(primary.borrow().len(), 3, "published once the backend is back");
+        assert!(a.shared_selection.as_ref().is_some_and(|s| s.failures == 0));
+        share_selection_at(&mut a, &ctx, later + 10.0 * PRIMARY_RETRY_MAX_MS);
+        assert_eq!(primary.borrow().len(), 3, "published selections aren't written again");
+    }
+
+    /// #6473: a failed write isn't retried once a newer selection (here another window's) has
+    /// been published, as that would replace the newer one with the older; the older selection
+    /// stays recorded, so it isn't published as a fresh one either. Retries nothing has
+    /// superseded are kept, though another window's write failed meanwhile.
+    #[test]
+    fn failed_primary_write_is_not_retried_over_a_newer_publication() {
+        let (mut a, primary, ok) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "happy world"})).unwrap();
+        let first = a.windows.shown();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        ok.set(false);
+        share_selection_at(&mut a, &ctx, 1_000.0);
+        assert_eq!(primary.borrow().as_slice(), ["happy"]);
+
+        // The second window's write fails too: the first window's retry isn't superseded.
+        a.run("file.new", json!({})).unwrap();
+        let second = a.windows.shown();
+        a.run("document.setText", json!({"text": "other"})).unwrap();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        share_selection_at(&mut a, &ctx, 1_100.0);
+        assert_eq!(primary.borrow().len(), 2);
+        assert!(a.enter_window(first));
+        share_selection_at(&mut a, &ctx, 1_000.0 + PRIMARY_RETRY_MS);
+        assert_eq!(primary.borrow().last().map(String::as_str), Some("happy"), "an unsuperseded retry is kept");
+        assert_eq!(primary.borrow().len(), 3);
+
+        // The second window publishes; the first one's pending retry is then dropped.
+        ok.set(true);
+        assert!(a.enter_window(second));
+        share_selection_at(&mut a, &ctx, 1_200.0 + PRIMARY_RETRY_MS);
+        assert_eq!(primary.borrow().last().map(String::as_str), Some("other"));
+        assert_eq!(primary.borrow().len(), 4);
+        assert!(a.enter_window(first));
+        let later = 1_000.0 + 10.0 * PRIMARY_RETRY_MAX_MS;
+        share_selection_at(&mut a, &ctx, later);
+        assert_eq!(primary.borrow().len(), 4, "the older selection didn't replace the newer one");
+        share_selection_at(&mut a, &ctx, later + PRIMARY_RETRY_MAX_MS);
+        assert_eq!(primary.borrow().len(), 4, "the superseded selection isn't taken for a fresh one");
+
+        // A new selection in the first window is still published.
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 11}})).unwrap();
+        share_selection_at(&mut a, &ctx, later + 2.0 * PRIMARY_RETRY_MAX_MS);
+        assert_eq!(primary.borrow().last().map(String::as_str), Some("world"));
+    }
+
+    /// #6473: a press that collapses the selection forgets what was published even while the
+    /// pointer is down, so the same range selected again after the release is published.
+    #[test]
+    fn collapse_under_a_pressed_pointer_resets_the_record() {
+        let (mut a, primary, _) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "happy world"})).unwrap();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["happy"]);
+
+        let pos = egui::pos2(10.0, 10.0);
+        let pass = |a: &mut WordApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { focused: true, events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| share_selection(a, ui.ctx()));
+            out.textures_delta.clear();
+        };
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        pass(&mut a, vec![egui::Event::PointerMoved(pos)]);
+        a.run("select.collapse", json!({})).unwrap();
+        pass(&mut a, vec![button(true)]);
+        assert!(ctx.input(|i| i.pointer.any_down()), "the pointer is down");
+        assert!(a.shared_selection.is_none(), "the press cleared the record");
+
+        // The drag restores the range; nothing is published until the release.
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        pass(&mut a, Vec::new());
+        assert_eq!(primary.borrow().len(), 1, "nothing is published while the pointer is down");
+        pass(&mut a, vec![button(false)]);
+        assert_eq!(primary.borrow().as_slice(), ["happy", "happy"], "published again on release");
+    }
+
+    /// #6473: a window that isn't focused takes another window's edit (a new revision, perhaps
+    /// shifting its range) into its record without publishing; a selection change of its own
+    /// still publishes, and the focused window publishes on a new revision as before.
+    #[test]
+    fn unfocused_window_does_not_republish_after_another_windows_edit() {
+        let (mut a, primary, _) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "happy world"})).unwrap();
+        let first = a.windows.shown();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        a.new_window();
+        let second = a.windows.shown();
+        assert_ne!(first, second);
+        assert_eq!(a.windows.active(), Some(second));
+        // The new window has the caret of the first; it selects "world" and publishes it.
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 11}})).unwrap();
+        assert!(a.enter_window(first));
+        a.focus_window(first);
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["happy"]);
+
+        // The second window appends "!" and publishes "world".
+        assert!(a.enter_window(second));
+        a.focus_window(second);
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 11}, "focus": {"block": 0, "off": 11}})).unwrap();
+        a.run("text.insert", json!({"text": "!"})).unwrap();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 11}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["happy", "world"]);
+
+        // The first window, unfocused, draws: the revision changed, but it doesn't republish.
+        assert!(a.enter_window(first));
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 2, "an unfocused window leaves the primary selection alone");
+        // Its record follows the document, so an edit shifting its range doesn't steal either.
+        assert!(a.enter_window(second));
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+        a.run("text.insert", json!({"text": ">> "})).unwrap();
+        assert!(a.enter_window(first));
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 2, "a shifted range isn't republished by an unfocused window");
+
+        // A selection change of its own is published, focused or not.
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 3}, "focus": {"block": 0, "off": 8}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 3, "a genuine change publishes without focus");
+
+        // Focused, a new revision under the same selection publishes again, as before.
+        a.focus_window(first);
+        assert!(a.enter_window(second));
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+        a.run("text.insert", json!({"text": "?"})).unwrap();
+        assert!(a.enter_window(first));
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 4, "the focused window publishes on a new revision");
+    }
+
+    /// #6473: the primary selection gets the text a copy would give, so symbol-font characters
+    /// (Wingdings) arrive as their Unicode equivalents, not the stored codes.
+    #[test]
+    fn symbol_font_selection_is_published_as_unicode() {
+        let (mut a, primary, _) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "ok J\u{F0FC}"})).unwrap();
+        a.session.doc.format_range(&wordcraft_doc::Pos::body(0, 3), &wordcraft_doc::Pos::body(0, 7), &|c| c.font = Some("Wingdings".into())).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["ok \u{263A}\u{2713}"]);
+        assert_ne!(a.session.selected_text(), primary.borrow()[0], "the stored text differs");
+    }
+
+    /// #6473: a new revision that leaves the selected text as it was (making it bold) doesn't
+    /// take the primary selection back; a different text does publish.
+    #[test]
+    fn same_text_under_a_new_revision_is_not_republished() {
+        let (mut a, primary, _) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "happy world"})).unwrap();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["happy"]);
+        let (rev, published) = (a.session.rev(), a.primary_published);
+
+        a.run("format.bold", json!({})).unwrap();
+        assert_ne!(a.session.rev(), rev, "formatting is a new revision");
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 1, "the same text isn't written again");
+        assert_eq!(a.primary_published, published);
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 1);
+
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 11}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["happy", "world"]);
+    }
+
+    /// #6473: View > New Window starts with the source window's record, so the copy of an
+    /// already published selection isn't published again.
+    #[test]
+    fn new_window_does_not_republish_the_selection() {
+        let (mut a, primary, _) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "happy world"})).unwrap();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["happy"]);
+        let first = a.windows.shown();
+        a.new_window();
+        assert_ne!(a.windows.shown(), first);
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 1, "the new window didn't publish the copied selection");
     }
 
     /// Which flavours each paste command sends: HTML formatting for Paste and Merge Formatting,
@@ -733,6 +1055,99 @@ mod tests {
         assert!(String::from_utf8_lossy(&html.data).contains("<img src=\"data:image/png;base64,"));
     }
 
+    #[derive(Clone, Default)]
+    struct SharedMemoryClipboard(std::sync::Arc<std::sync::Mutex<craft::platform::clipboard::MemoryClipboard>>);
+
+    impl craft::platform::clipboard::ClipboardBackend for SharedMemoryClipboard {
+        fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+            self.0.lock().unwrap().write(flavors)
+        }
+
+        fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
+            self.0.lock().unwrap().read(mimes, limit)
+        }
+
+        fn read_image(&mut self, limit: u64) -> Result<Option<craft::platform::clipboard::ClipboardImage>, ClipboardError> {
+            self.0.lock().unwrap().read_image(limit)
+        }
+
+        fn read_files(&mut self, limit: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+            self.0.lock().unwrap().read_files(limit)
+        }
+
+        fn has(&mut self, mimes: &[&str]) -> bool {
+            self.0.lock().unwrap().has(mimes)
+        }
+
+        fn formats(&mut self) -> Vec<String> {
+            self.0.lock().unwrap().formats()
+        }
+    }
+
+    fn app_with_shared_clipboard(shared: SharedMemoryClipboard) -> WordApp {
+        let clipboard = craft::platform::clipboard::Clipboard::new(shared);
+        let ctx = egui::Context::default();
+        craft::ui::install(&ctx, crate::test_harness::install_spec().clipboard(clipboard)).unwrap();
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+        a.ctx = Some(ctx);
+        a
+    }
+
+    /// A copied picture whose HTML payload exceeds [`MAX_PASTE_BYTES`] still pastes into another
+    /// document via the system clipboard's image flavor (#3263).
+    #[test]
+    fn large_copied_picture_pastes_into_another_document_via_clipboard_image() {
+        let shared = SharedMemoryClipboard::default();
+        let mut source = app_with_shared_clipboard(shared.clone());
+        let png = paste_picture::png_from_rgba(4, 3, vec![200; 48]).unwrap();
+        source.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png)})).unwrap();
+        source.run("select.all", json!({})).unwrap();
+        let ctx = source.ctx.clone().unwrap();
+        let r = source.run("edit.copy", json!({})).unwrap();
+        put_result(&mut source, &ctx, &r);
+
+        // Cross-window paste works directly from the copied clipboard image.
+        let mut target = app_with_shared_clipboard(shared.clone());
+        target.run("edit.paste", json!({})).unwrap();
+        assert_eq!(target.session.doc.media.len(), 1);
+        let media = target.session.doc.media.values().next().unwrap();
+        assert_eq!(wordcraft_render::image_size(media), Some((4, 3)));
+
+        // Even when the clipboard's HTML flavor exceeds MAX_PASTE_BYTES (16 MiB), Paste,
+        // Merge Formatting, and Paste Special fall back to the clipboard's image flavor.
+        let oversized_html = format!("<img src=\"data:image/png;base64,{}\">", "A".repeat(MAX_PASTE_BYTES + 64));
+        let mut large_target = app_holding(&[rgba8(4, 3, 200), Flavor::new(HTML, oversized_html.into_bytes())]);
+        large_target.run("edit.paste", json!({})).unwrap();
+        assert_eq!(large_target.session.doc.media.len(), 1);
+
+        let mut merge_target =
+            app_holding(&[rgba8(4, 3, 200), Flavor::new(HTML, format!("<p>{}</p>", "x".repeat(MAX_PASTE_BYTES + 64)).into_bytes())]);
+        merge_target.run("edit.pasteMerge", json!({})).unwrap();
+        assert_eq!(merge_target.session.doc.media.len(), 1);
+
+        let mut special_target =
+            app_holding(&[rgba8(4, 3, 200), Flavor::new(HTML, format!("<p>{}</p>", "y".repeat(MAX_PASTE_BYTES + 64)).into_bytes())]);
+        let r = special_target.run("edit.pasteSpecial", json!({"as": "picture"})).unwrap();
+        assert_eq!(r["pastedAs"], "picture");
+        assert_eq!(special_target.session.doc.media.len(), 1);
+    }
+
+    /// A picture pasted or merged while an equation is being edited lands after the equation,
+    /// as pasted text does, not before it where the caret sits.
+    #[test]
+    fn bitmap_paste_and_merge_during_equation_editing_land_after_the_equation() {
+        for id in ["edit.paste", "edit.pasteMerge"] {
+            let mut a = app_holding(&[rgba8(4, 3, 200)]);
+            a.run("insert.equation", json!({"linear": "abc"})).unwrap();
+            let equation = a.session.math.as_ref().expect("the equation is being edited").at.clone();
+            a.run(id, json!({})).unwrap();
+            assert!(a.session.math.is_none(), "{id} leaves the equation");
+            assert_eq!(a.session.doc.media.len(), 1, "{id} inserts the picture");
+            let picture = a.session.sel.anchor.off.min(a.session.sel.focus.off);
+            assert!(a.session.sel.anchor.path == equation.path && picture > equation.off, "{id}: picture before the equation");
+        }
+    }
+
     /// After our own copy the paste keeps the fragment, not the clipboard's bitmap.
     #[test]
     fn pasting_own_image_uses_private_clipboard_fragment() {
@@ -821,7 +1236,7 @@ mod tests {
         let clipboard = craft::platform::clipboard::Clipboard::new(WriteErrorClipboard(error));
         let ctx = egui::Context::default();
         craft::ui::install(&ctx, crate::test_harness::install_spec().clipboard(clipboard)).unwrap();
-        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
         a.ctx = Some(ctx);
         a
     }
