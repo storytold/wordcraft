@@ -71,6 +71,9 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
         if app.windows.shown() != window {
             break;
         }
+        // The user's own Copy and Cut come first; the ones a synthetic step queued stay fenced (#10737).
+        let user_clip = matches!(e, EditorInput::Edit(EditCommand::Copy | EditCommand::Cut)) && app.canvas.user_clips > 0;
+        app.canvas.user_clips -= usize::from(user_clip);
         if stale_composition(app, e, &mut batch) {
             continue;
         }
@@ -101,7 +104,11 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
         if drop_refused_replacement(app, e, &mut batch) || equation_input(app, ctx, pass, e, &mut batch) {
             continue;
         }
-        handle_input(app, ctx, pass, e, &mut batch);
+        if user_clip {
+            app.with_synthetic_fence(ctx, false, |app| handle_input(app, ctx, pass, e, &mut batch));
+        } else {
+            handle_input(app, ctx, pass, e, &mut batch);
+        }
     }
     // A request refused during this pass leaves the platform's surrounding snapshot stale: the page asks the
     // framework for the interrupt itself, in the pass of the commit's receipt, so the commit keeps its input-method
@@ -205,7 +212,7 @@ fn read_mode_input(app: &mut WordApp, ctx: &egui::Context, inputs: &[EditorInput
             }
             EditorInput::Edit(EditCommand::Copy) => {
                 let selected = app.session.selected_text();
-                if !selected.is_empty() {
+                if !selected.is_empty() && !app.synthetic_clipboard_fenced(ctx) {
                     let _ = crate::system_clipboard::offer_or_copy_text(ctx, &[ClipItem::Text(selected.as_str().into())], &selected);
                 }
             }
