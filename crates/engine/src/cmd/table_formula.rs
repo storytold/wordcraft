@@ -1,6 +1,7 @@
 //! Table formulas (Table Layout › Data › Formula): `=SUM(ABOVE)`, cell references and ranges
 //! (`=SUM(B2:B4)`, `=A1*2`), arithmetic, and the functions Word offers in tables. A formula field
 //! is re-evaluated by Update Field (F9), so its result follows the cells it reads.
+//! A bookmark around a scalar in a body table cell can also be used as an operand.
 //!
 //! Cell references count rows from 1 at the top and columns from A at the left, by grid column.
 //! ABOVE, LEFT, RIGHT and BELOW sum the first run of numbers in that direction, as Word does: the
@@ -8,8 +9,11 @@
 //! the numbers are summed up to the next cell that holds none. A function needs its arguments:
 //! `=SUM()` is a syntax error, as it is in Word.
 
+use std::cell::OnceCell;
+use std::collections::HashMap;
+
 use wordcraft_doc::table::{MAX_COLS, MAX_ROWS};
-use wordcraft_doc::{Cell, Table};
+use wordcraft_doc::{Cell, Document, InlineObject, Path, Pos, StoryRef, Table};
 
 use crate::CmdError;
 
@@ -36,6 +40,18 @@ pub fn evaluate_with(
     c: usize,
     formula: &str,
 ) -> Result<f64, CmdError> {
+    evaluate_with_bookmarks(t, doc, default_lang, r, c, formula, &FormulaBookmarks::default())
+}
+
+fn evaluate_with_bookmarks(
+    t: &Table,
+    doc: Option<&Document>,
+    default_lang: Option<&str>,
+    r: usize,
+    c: usize,
+    formula: &str,
+    bookmarks: &FormulaBookmarks,
+) -> Result<f64, CmdError> {
     if formula.len() > MAX_FORMULA {
         return Err(syntax(format!("the formula is longer than {MAX_FORMULA} characters")));
     }
@@ -46,7 +62,7 @@ pub fn evaluate_with(
     if parser.pos != parser.toks.len() {
         return Err(syntax("unexpected text after the formula".into()));
     }
-    let here = Here { t, doc, default_lang, r, c, g: t.grid_col(r, c), visits: std::cell::Cell::new(0) };
+    let here = Here { t, doc, default_lang, r, c, g: t.grid_col(r, c), visits: std::cell::Cell::new(0), bookmarks };
     match eval(&expr, &here)? {
         Val::Num(x) => finite(x),
         Val::List(_) => Err(syntax("a range or ABOVE/LEFT/RIGHT/BELOW needs a function, such as SUM".into())),
@@ -73,8 +89,20 @@ pub fn evaluate_field_with(
     c: usize,
     instr: &str,
 ) -> Result<String, CmdError> {
+    evaluate_field_with_bookmarks(t, doc, default_lang, r, c, instr, &FormulaBookmarks::default())
+}
+
+pub(crate) fn evaluate_field_with_bookmarks(
+    t: &Table,
+    doc: Option<&Document>,
+    default_lang: Option<&str>,
+    r: usize,
+    c: usize,
+    instr: &str,
+    bookmarks: &FormulaBookmarks,
+) -> Result<String, CmdError> {
     let (formula, switch) = split_switch(instr);
-    let value = evaluate_with(t, doc, default_lang, r, c, formula)?;
+    let value = evaluate_with_bookmarks(t, doc, default_lang, r, c, formula, bookmarks)?;
     let text = match switch.and_then(picture_of) {
         Some(picture) => format_picture(value, &picture),
         None => {
@@ -386,7 +414,7 @@ fn finite(x: f64) -> Result<f64, CmdError> {
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
     Num(f64),
-    /// A name: a function, a keyword or a cell reference (letters then digits), upper-cased.
+    /// A function, keyword, cell reference or bookmark name, with ASCII letters upper-cased.
     Name(String),
     Op(char),
     /// A comparison: `=`, `<>`, `<`, `<=`, `>` or `>=`.
@@ -410,7 +438,7 @@ fn parse_num_token(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Resu
 fn parse_name_token(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Tok {
     let mut name = String::new();
     while let Some(&d) = chars.peek() {
-        if d.is_ascii_alphanumeric() {
+        if d.is_alphanumeric() || d == '_' {
             name.push(d.to_ascii_uppercase());
             chars.next();
         } else {
@@ -445,7 +473,7 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, CmdError> {
             chars.next();
         } else if ch.is_ascii_digit() || ch == '.' {
             out.push(parse_num_token(&mut chars)?);
-        } else if ch.is_ascii_alphabetic() {
+        } else if ch.is_alphabetic() || ch == '_' {
             out.push(parse_name_token(&mut chars));
         } else if matches!(ch, '+' | '-' | '*' | '/' | '^' | '(' | ')' | ',' | ':') {
             out.push(Tok::Op(ch));
@@ -473,6 +501,7 @@ enum Expr {
     Num(f64),
     /// A cell: (row, grid column).
     Cell(usize, usize, String),
+    Bookmark(String),
     /// A rectangle of cells: (row0, grid col0, row1, grid col1), inclusive.
     Range(usize, usize, usize, usize),
     Side(Side),
@@ -626,20 +655,29 @@ impl Parser {
                 if matches!(name.as_str(), "TRUE" | "FALSE") {
                     return Ok(Expr::Call(name, Vec::new()));
                 }
-                let (row, col) = cell_ref(&name).ok_or_else(|| syntax(format!("`{name}` isn't a cell reference or a function")))?;
-                if self.eat_op(':') {
-                    let Some(Tok::Name(other)) = self.toks.get(self.pos).cloned() else {
-                        return Err(syntax("a range ends with a cell reference, such as B4".into()));
-                    };
-                    self.pos += 1;
-                    let (row2, col2) = cell_ref(&other).ok_or_else(|| syntax(format!("`{other}` isn't a cell reference")))?;
-                    return Ok(Expr::Range(row.min(row2), col.min(col2), row.max(row2), col.max(col2)));
-                }
-                Ok(Expr::Cell(row, col, name))
+                self.reference(name)
             }
             Tok::Op(c) => Err(syntax(format!("`{c}` is in the wrong place"))),
             Tok::Cmp(op) => Err(syntax(format!("`{op}` is in the wrong place"))),
         }
+    }
+
+    fn reference(&mut self, name: String) -> Result<Expr, CmdError> {
+        let Some((row, col)) = cell_ref(&name) else {
+            if self.peek_op(':') || !super::insert::bookmark_name_ok(&name) {
+                return Err(syntax(format!("`{name}` isn't a cell reference or a bookmark")));
+            }
+            return Ok(Expr::Bookmark(name));
+        };
+        if self.eat_op(':') {
+            let Some(Tok::Name(other)) = self.toks.get(self.pos).cloned() else {
+                return Err(syntax("a range ends with a cell reference, such as B4".into()));
+            };
+            self.pos += 1;
+            let (row2, col2) = cell_ref(&other).ok_or_else(|| syntax(format!("`{other}` isn't a cell reference")))?;
+            return Ok(Expr::Range(row.min(row2), col.min(col2), row.max(row2), col.max(col2)));
+        }
+        Ok(Expr::Cell(row, col, name))
     }
 }
 
@@ -655,6 +693,38 @@ fn cell_ref(name: &str) -> Option<(usize, usize)> {
     (col < MAX_COLS && row < MAX_ROWS).then_some((row, col))
 }
 
+/// Body bookmark names and their first paragraphs, only indexed if a formula reads a name.
+#[derive(Default)]
+pub(crate) struct FormulaBookmarks(OnceCell<HashMap<String, (String, Path)>>);
+
+impl FormulaBookmarks {
+    fn find(&self, doc: &Document, name: &str) -> Option<&(String, Path)> {
+        self.0
+            .get_or_init(|| {
+                let mut paths = HashMap::new();
+                for (name, pos) in doc.bookmarks() {
+                    paths.entry(name.to_ascii_uppercase()).or_insert((name, pos.path));
+                }
+                paths
+            })
+            .get(name)
+    }
+}
+
+/// Read the language of the first meaningful contribution to the bookmark's plain text.
+fn bookmark_operand_lang(doc: &Document, para: &wordcraft_doc::Paragraph) -> Option<String> {
+    let mut objects = para.objects.iter();
+    let off = para.text.char_indices().find_map(|(off, ch)| {
+        let contributes = if ch == wordcraft_doc::para::OBJ {
+            objects.next().is_some_and(|object| !object.plain_text().trim().is_empty())
+        } else {
+            !ch.is_whitespace()
+        };
+        contributes.then_some(off)
+    })?;
+    doc.styles.resolve_char(para.props.style.as_deref(), para.props_of_char(off)).lang
+}
+
 /// Where the formula's cell sits.
 struct Here<'a> {
     t: &'a Table,
@@ -665,6 +735,7 @@ struct Here<'a> {
     g: usize,
     /// Cells read so far in this evaluation (see [`MAX_CELL_VISITS`]).
     visits: std::cell::Cell<usize>,
+    bookmarks: &'a FormulaBookmarks,
 }
 
 impl Here<'_> {
@@ -686,6 +757,33 @@ impl Here<'_> {
         let lang = self.cell_lang(c);
         let text = super::table::cell_text(c);
         parse_number(&text, lang.as_deref())
+    }
+
+    /// Read a paired bookmark within one cell paragraph. Field results are read as stored,
+    /// just as they are for a cell reference. A bookmark in the formula's own cell is ignored.
+    fn bookmark_number(&self, name: &str) -> Result<Option<f64>, CmdError> {
+        self.visit(1)?;
+        Ok(self.bookmark_value(name))
+    }
+
+    fn bookmark_value(&self, name: &str) -> Option<f64> {
+        let doc = self.doc?;
+        let (name, path) = self.bookmarks.find(doc, name)?;
+        let (table_path, r, c) = path.cell()?;
+        let table = doc.table(StoryRef::Body, &table_path)?;
+        if self.r == r && self.c == c && std::ptr::eq(table, self.t) {
+            return None;
+        }
+        let para = doc.para(StoryRef::Body, path)?;
+        let start = para
+            .objects_with_offsets()
+            .find_map(|(off, obj)| matches!(obj, InlineObject::BookmarkStart { name: found } if found == name).then_some(off))?;
+        let end = super::insert::bookmark_end_in_paragraph(para, name, Some(start))?;
+        let from = Pos::new(StoryRef::Body, path.clone(), start + wordcraft_doc::para::OBJ.len_utf8());
+        let to = Pos::new(StoryRef::Body, path.clone(), end);
+        let marked = doc.copy_range(&from, &to);
+        let lang = marked.blocks.first().and_then(wordcraft_doc::Block::as_para).and_then(|p| bookmark_operand_lang(doc, p));
+        parse_number(&marked.plain_text(), lang.as_deref().or(self.default_lang))
     }
 
     /// The number in the cell covering grid column `g` of row `r`, counted against the budget.
@@ -713,6 +811,10 @@ fn eval(e: &Expr, here: &Here) -> Result<Val, CmdError> {
         Expr::Num(x) => Val::Num(*x),
         Expr::Cell(row, col, name) => {
             let x = here.number_at(*row, *col)?.ok_or_else(|| CmdError::Failed(format!("{name} doesn't hold a number")))?;
+            Val::Num(x)
+        }
+        Expr::Bookmark(name) => {
+            let x = here.bookmark_number(name)?.ok_or_else(|| CmdError::Failed(format!("Bookmark `{name}` doesn't hold a number")))?;
             Val::Num(x)
         }
         Expr::Range(r0, g0, r1, g1) => {
@@ -876,7 +978,7 @@ fn call(name: &str, args: &[Expr], here: &Here) -> Result<f64, CmdError> {
             }
             _ => Err(CmdError::Failed("IF takes three arguments: a condition, the value when it is true, and the value when it is false".into())),
         },
-        // DEFINED(cell) is 1 when the cell holds a value the formula can read, 0 when it doesn't.
+        // DEFINED is 1 when the operand evaluates and 0 when it fails.
         "DEFINED" => match args {
             [a] => Ok(truth(eval(a, here).is_ok())),
             _ => Err(CmdError::Failed("DEFINED takes one argument".into())),
@@ -1139,6 +1241,197 @@ mod tests {
         assert_eq!(ev(&t, 0, 0, "=DEFINED(B1)"), Ok(0.0), "text isn't a value");
         assert_eq!(ev(&t, 0, 0, "=DEFINED(C1)"), Ok(0.0), "an empty cell isn't");
         assert_eq!(ev(&t, 0, 0, "=IF(DEFINED(C1), C1, 7)"), Ok(7.0));
+    }
+
+    // Original synthetic table created with WordCraft's document model.
+    fn bookmarked_cells(number: &str) -> Document {
+        let mut doc = Document::from_text("After the table");
+        let table = table(&[&[number, "estimate", "", "", "", "", ""]]);
+        doc.body.insert(0, std::sync::Arc::new(wordcraft_doc::Block::Table(table)));
+        for (col, name) in [(0, "gross_Income"), (1, "estimate_text")] {
+            let path = Path(vec![0, 0, col, 0]);
+            let end = doc.para(StoryRef::Body, &path).unwrap().len();
+            let at_end = Pos::new(StoryRef::Body, path.clone(), end);
+            doc.insert_object(&at_end, InlineObject::BookmarkEnd { name: name.into() }, &Default::default()).unwrap();
+            let at_start = Pos::new(StoryRef::Body, path, 0);
+            doc.insert_object(&at_start, InlineObject::BookmarkStart { name: name.into() }, &Default::default()).unwrap();
+        }
+        doc
+    }
+
+    #[test]
+    fn table_formula_bookmarks_use_the_numeric_scalar_and_its_locale() {
+        let mut doc = bookmarked_cells("3,50");
+        let t = doc.table(StoryRef::Body, &Path::top(0)).unwrap();
+        assert!(evaluate_with(t, Some(&doc), Some("pl-PL"), 0, 2, "=gross_income*2").is_err());
+        assert!(evaluate_with(t, Some(&doc), Some("pl-PL"), 0, 2, "=A1*2").is_err());
+
+        // A new document has an English default. Clear it here to exercise the Polish fallback.
+        std::sync::Arc::make_mut(&mut doc.styles).default_chr.lang = None;
+        let t = doc.table(StoryRef::Body, &Path::top(0)).unwrap();
+        let eval = |f| evaluate_with(t, Some(&doc), Some("pl-PL"), 0, 2, f);
+        assert_eq!(eval("=gross_income*2"), Ok(7.0));
+        assert_eq!(eval("=DEFINED(gross_Income)"), Ok(1.0));
+        assert_eq!(eval("=DEFINED(missing_name)"), Ok(0.0));
+        assert_eq!(eval("=DEFINED(estimate_text)"), Ok(0.0));
+        assert!(eval("=estimate_text+1").is_err());
+        assert!(eval("=SUM(gross_income:B1)").is_err(), "bookmark operands do not denote ranges");
+        assert_eq!(eval("=SUM(A1:B1)"), Ok(3.5));
+        assert_eq!(evaluate_with(t, Some(&doc), Some("pl-PL"), 0, 0, "=DEFINED(gross_income)"), Ok(0.0));
+    }
+
+    #[test]
+    fn table_formula_bookmarks_take_language_from_the_marked_run() {
+        let mut doc = bookmarked_cells("3,50");
+        let path = Path(vec![0, 0, 0, 0]);
+        let para = doc.para_mut(StoryRef::Body, &path).unwrap();
+        let start = wordcraft_doc::para::OBJ.len_utf8();
+        let end = start + "3,50".len();
+        assert_eq!(para.text.get(start..end), Some("3,50"));
+        para.format(start, end, &|props| props.lang = Some("pl-PL".into())).unwrap();
+
+        let from = Pos::new(StoryRef::Body, path.clone(), start);
+        let to = Pos::new(StoryRef::Body, path.clone(), end);
+        assert_eq!(doc.copy_range(&from, &to).plain_text(), "3,50");
+        let para = doc.para(StoryRef::Body, &path).unwrap();
+        assert_eq!(crate::cmd::para_lang(&doc, para).as_deref(), Some("en-US"), "the leading marker uses the document default");
+        let t = doc.table(StoryRef::Body, &Path::top(0)).unwrap();
+        assert_eq!(evaluate_with(t, Some(&doc), Some("en-US"), 0, 2, "=gross_income*2"), Ok(7.0));
+    }
+
+    #[test]
+    fn table_formula_bookmarks_ignore_invisible_markers_for_operand_language() {
+        use serde_json::json;
+        use wordcraft_doc::para::OBJ;
+        use wordcraft_doc::{CharProps, Style, StyleKind};
+
+        for (text, use_field) in [(" 3,50", false), ("", true)] {
+            let mut doc = bookmarked_cells(text);
+            std::sync::Arc::make_mut(&mut doc.styles).upsert(Style {
+                id: "PolishOperand".into(),
+                name: "Polish operand".into(),
+                kind: StyleKind::Character,
+                chr: CharProps { lang: Some("pl-PL".into()), ..Default::default() },
+                ..Default::default()
+            });
+
+            let start = Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), OBJ.len_utf8());
+            let props = CharProps { style: Some("PolishOperand".into()), ..Default::default() };
+            let end = if use_field {
+                let field =
+                    InlineObject::Field { instr: "=7/2".into(), result: "3,50".into(), locked: true, dirty: false, code: false, form: String::new() };
+                doc.insert_object(&start, field, &props).unwrap()
+            } else {
+                let end = Pos { off: start.off + text.len(), ..start.clone() };
+                let para = doc.para_mut(StoryRef::Body, &start.path).unwrap();
+                para.format(start.off + 1, end.off, &|p| p.style.clone_from(&props.style)).unwrap();
+                end
+            };
+            doc.insert_object(&end, InlineObject::BookmarkEnd { name: "Inner".into() }, &CharProps::default()).unwrap();
+            doc.insert_object(&start, InlineObject::BookmarkStart { name: "Inner".into() }, &CharProps::default()).unwrap();
+
+            let end = Pos { off: end.off + 2 * OBJ.len_utf8(), ..end };
+            let marked = doc.copy_range(&start, &end);
+            assert_eq!(marked.plain_text(), if use_field { "3,50" } else { text });
+            let para = marked.blocks[0].as_para().unwrap();
+            assert_eq!(crate::cmd::para_lang(&doc, para).as_deref(), Some("en-US"), "the inner marker uses the document default");
+
+            let mut session = crate::Session::new(doc);
+            for (col, formula, expected) in [(2, "=gross_income*2", "7"), (3, "=DEFINED(gross_income)", "1")] {
+                session.sel = crate::Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 0, col, 0]), 0));
+                assert_eq!(session.run("table.formula", &json!({ "formula": formula })).unwrap()["result"], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn updating_docx_table_formulas_reads_bookmark_operands() {
+        use serde_json::json;
+
+        let mut doc = bookmarked_cells("27");
+        let fields = [
+            ("=DEFINED(gross_income)", "1"),
+            ("=DEFINED(missing_name)", "0"),
+            ("=DEFINED(estimate_text)", "0"),
+            ("=ROUND(GROSS_INCOME,0)*2", "54"),
+            ("=A1+1", "28"),
+        ];
+        for (i, (instr, _)) in fields.iter().enumerate() {
+            let path = Path(vec![0, 0, (i + 2) as u32, 0]);
+            doc.insert_object(
+                &Pos::new(StoryRef::Body, path, 0),
+                InlineObject::Field { instr: (*instr).into(), result: "stale".into(), locked: false, dirty: true, code: false, form: String::new() },
+                &Default::default(),
+            )
+            .unwrap();
+        }
+
+        let round_trip = |doc: &Document| {
+            let bytes = crate::io::save_bytes("bookmark-formulas.docx", doc).unwrap();
+            crate::io::open_bytes("bookmark-formulas.docx", &bytes).unwrap()
+        };
+        let mut session = crate::Session::new(round_trip(&doc));
+        let assert_fields = |doc: &Document, updated: bool| {
+            let table = doc.table(StoryRef::Body, &Path::top(0)).unwrap();
+            for (cell, (expected_instr, expected_result)) in table.rows[0].cells[2..].iter().zip(fields) {
+                let p = cell.blocks[0].as_para().unwrap();
+                let [InlineObject::Field { instr, result, dirty, .. }] = p.objects.as_slice() else { panic!("expected a single formula field") };
+                assert_eq!(instr, expected_instr);
+                if updated {
+                    assert_eq!(result, expected_result, "{instr}");
+                    assert!(!dirty, "{instr}");
+                } else {
+                    assert_eq!(result, "stale", "{instr}");
+                }
+            }
+        };
+        assert_fields(&session.doc, false);
+        session.run("references.updateFields", &json!({"all": true})).unwrap();
+        assert_fields(&session.doc, true);
+        assert_fields(&round_trip(&session.doc), true);
+    }
+
+    #[test]
+    fn updating_header_table_formulas_uses_the_fields_story() {
+        use serde_json::json;
+
+        let mut doc = bookmarked_cells("27");
+        let header_table = std::sync::Arc::new(wordcraft_doc::Block::Table(table(&[&["", "", ""]])));
+        let header = doc.add_part(wordcraft_doc::PartKind::Header, vec![header_table]);
+        doc.last_section.headers.default = Some(header);
+        let header = StoryRef::Part(header);
+        let cell_path = |col| Path(vec![0, 0, col, 0]);
+        let mut session = crate::Session::new(doc);
+
+        // Header A1 and the body bookmark occupy the same path in different stories.
+        session.sel = crate::Selection::caret(Pos::new(header, cell_path(0), 0));
+        let defined = json!({"formula": "=DEFINED(gross_income)"});
+        assert_eq!(session.run("table.formula", &defined).unwrap()["result"], "1");
+
+        let controls = [
+            (header, 1, "=A1+1", "stale", "2", false),
+            (header, 2, "=A1+1", "locked result", "locked result", true),
+            (StoryRef::Body, 0, "=DEFINED(gross_income)", "stale", "0", false),
+            (StoryRef::Body, 2, "=gross_income+1", "stale", "28", false),
+        ];
+        for (story, col, instr, initial, _, locked) in controls {
+            let path = cell_path(col);
+            let off = session.doc.para(story, &path).unwrap().len();
+            let field = InlineObject::Field { instr: instr.into(), result: initial.into(), locked, dirty: true, code: false, form: String::new() };
+            session.doc.insert_object(&Pos::new(story, path, off), field, &Default::default()).unwrap();
+        }
+
+        session.run("references.updateFields", &json!({"all": true})).unwrap();
+        let assert_field = |story, col, expected, expected_dirty| {
+            let para = session.doc.para(story, &cell_path(col)).unwrap();
+            let Some(InlineObject::Field { result, dirty, .. }) = para.objects.last() else { panic!("expected a formula field") };
+            assert_eq!(result, expected);
+            assert_eq!(*dirty, expected_dirty);
+        };
+        assert_field(header, 0, "1", false);
+        for (story, col, _, _, expected, locked) in controls {
+            assert_field(story, col, expected, locked);
+        }
     }
 
     #[test]

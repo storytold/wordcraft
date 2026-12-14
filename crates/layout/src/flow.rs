@@ -6,7 +6,7 @@ use super::floats::{
     fitting, float_rect, floating, late_floats, left_out_objects, place_late, place_objects, rel_exclusions, wrap_area,
 };
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
-use super::page::{PageBuilder, PageFrame, item_bottom};
+use super::page::{FrameColumn, PageBuilder, PageFrame, item_bottom};
 use super::placed::Placed;
 use super::table_flow::table_start_need;
 use super::{
@@ -15,11 +15,13 @@ use super::{
 };
 #[cfg(test)]
 use crate::WRAP_RELAYS;
+use wordcraft_doc::para::Float;
+use wordcraft_doc::props::TextFrame;
 
 /// A body paragraph. One after a paragraph whose mark is hidden goes on from that one's last line,
 /// as Word shows them, on one line (#3986): see [`Joint`].
 pub(crate) fn place_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: usize, body_top: f32) {
-    if place_page_text_frame(ctx, pb, p, block) {
+    if place_page_text_frame(ctx, pb, p, block, body_top) {
         return;
     }
     let joint = pb.joint.take().filter(|j| !pb.web && j.next == block && j.page == pb.pages.len() && j.col == pb.col);
@@ -69,6 +71,7 @@ fn place_para_joined(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, (block,
     // layouts are reused from one pass to the next: the cache tells them apart by `Joining`.
     let mut q = p.clone();
     q.props.space_before = Some(0.0);
+    q.props.space_before_lines = Some(0.0);
     q.props.space_before_auto = Some(false);
     let outer = ctx.joined.replace(Joining::new(q.rev, 0.0));
     let (gap, areas) = j.fit(ctx, &q, pb.col_w(), None);
@@ -86,7 +89,7 @@ fn place_para_joined(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, (block,
     // The shared line is at least as tall as the first paragraph's, with its bottom border: what
     // follows starts below it.
     if (pb.pages.len(), pb.col) == (j.page, j.col) {
-        pb.y = pb.y.max(j.bottom() + ctx.doc.styles.resolve_para(&q.props).space_after);
+        pb.y = pb.y.max(j.bottom() + ctx.resolve_spaced(&q.props).space_after);
     }
 }
 
@@ -101,8 +104,9 @@ fn unjoin(ctx: &mut Ctx, p: &Paragraph) {
 
 /// A body frame anchored to the page, placed at its page position. One with no vertical offset or
 /// alignment (`<w:framePr w:wrap="around"/>` reads as page anchors at 0) stays where its
-/// paragraph is, in the text flow, as Word lays it out (#10287).
-fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: usize) -> bool {
+/// paragraph is, in the text flow, as Word lays it out (#10287). There it still takes the place
+/// across its frame gives it ([`flow_frame_column`]).
+fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: usize, body_top: f32) -> bool {
     if pb.web {
         return false;
     }
@@ -112,7 +116,11 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     }
     let float = frame_float(&fr);
     if fr.y.abs() < 0.01 && float.v_align.is_none() {
-        return false;
+        let Some(column) = flow_frame_column(ctx, pb, &fr, &float) else { return false };
+        pb.frame_column = Some(column);
+        place_para_alone(ctx, pb, p, block, body_top);
+        pb.frame_column = None;
+        return true;
     }
     let width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
     let label = ctx.next_label(p);
@@ -193,6 +201,20 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     pb.framed.extend(own.iter().map(|a| a.0));
     pb.excl.extend(own);
     true
+}
+
+/// Where a page-anchored body frame that stays in the flow goes across: at its x offset or x
+/// alignment, and as wide as it says (#10379). `None` for a frame that says neither.
+fn flow_frame_column(ctx: &Ctx, pb: &PageBuilder, fr: &TextFrame, float: &Float) -> Option<FrameColumn> {
+    let w = fr.w.map(|w| w.clamp(1.0, 1584.0));
+    // Both kinds of page: the paragraph may move on to the next one.
+    let x = (fr.x.abs() >= 0.01 || float.h_align.is_some()).then(|| {
+        [1, 2].map(|number| {
+            let page = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number, mirror: ctx.mirror };
+            float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, w.unwrap_or_else(|| pb.col_w()), 0.0, float).x
+        })
+    });
+    (x.is_some() || w.is_some()).then_some(FrameColumn { x, w })
 }
 
 /// Most times a page-anchored framed paragraph is laid out again for its own floats' wrap areas:
@@ -413,7 +435,9 @@ impl<'a> Flow<'a> {
         // Floating objects anchored here join the page's wrap areas before the text is laid out; if
         // the paragraph then starts somewhere else (another column or page, or contextual spacing
         // drops its space before), they are placed again there.
-        let space_before = ctx.doc.styles.resolve_para(&p.props).space_before;
+        // Spacing in lines is a line of the section's grid, as the paragraph will be laid out.
+        let rp = ctx.resolve_spaced(&p.props);
+        let space_before = rp.space_before;
         let excl_mark = pb.excl.len();
         let guess = pb.y + space_before;
         let label = ctx.next_label(p);
@@ -1131,7 +1155,7 @@ fn line_numbers(ctx: &mut Ctx, pb: &mut PageBuilder, pl: &ParaLayout, (l0, l1): 
                 para: num.clone(),
                 l0: 0,
                 l1: 1,
-                x: pb.col_x() - dist - w,
+                x: pb.column_x() - dist - w,
                 y: ly,
                 turn: TextDirection::Horizontal,
             });
@@ -1357,7 +1381,8 @@ fn gap_after(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::ResolvedPara,
         return 0.0;
     }
     let Some(Block::Para(next)) = ctx.doc.body.get(block + 1).map(|b| &**b) else { return after };
-    let nrp = ctx.doc.styles.resolve_para(&next.props);
+    // Its space before in lines is of the section's grid, as it will be placed.
+    let nrp = ctx.resolve_spaced(&next.props);
     // The next paragraph's contextual spacing, and automatic spacing between two list items,
     // drop its own space before.
     let dropped = (nrp.style == rp.style && nrp.contextual_spacing) || (listed && nrp.before_auto && ctx.has_label(next));
@@ -1471,6 +1496,26 @@ mod tests {
     use wordcraft_doc::para::{Anchor, Float, LINE_BREAK, Wrap, WrapText};
     use wordcraft_doc::props::LineSpacing;
     use wordcraft_geom::Rect;
+
+    /// The room kept for the gap below a paragraph counts the next one's space before in lines
+    /// at the section's line pitch, as it is placed: 30 pt after less one 18 pt grid line.
+    #[test]
+    fn the_gap_after_counts_the_next_space_before_in_lines_at_the_grid_pitch() {
+        crate::test_fonts();
+        let mut doc = Document::from_text("Kept\nNext");
+        doc.last_section.doc_grid =
+            Some(wordcraft_doc::section::DocGrid { kind: wordcraft_doc::section::DocGridType::Lines, line_pitch: 18.0, char_space: 0 });
+        doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.space_after = Some(30.0);
+        let next = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        next.props.space_before = Some(5.0);
+        next.props.space_before_lines = Some(1.0);
+        crate::pass::with_flow_page(&doc, |ctx, _| {
+            ctx.grid = crate::para::Grid::of(ctx.doc, &doc.last_section);
+            let rp = ctx.resolve_spaced(&doc.body[0].as_para().unwrap().props);
+            let gap = gap_after(ctx, 0, &rp, false);
+            assert!((gap - 12.0).abs() < 0.01, "the gap left below is {gap}, not 30 - 18");
+        });
+    }
 
     #[test]
     fn kept_paragraphs_reserve_no_room_for_suppressed_spacing() {

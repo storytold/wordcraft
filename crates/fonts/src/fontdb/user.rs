@@ -413,8 +413,8 @@ fn stored_name(name: &str, sfnt: &[u8]) -> String {
 }
 
 impl FontDb {
-    /// A counter that changes whenever user fonts are added or removed: a UI caching the font
-    /// list or a layout redraws when it moves.
+    /// Changes when user fonts are added or removed, installed fonts are rescanned, or
+    /// system fallback is toggled. Font lists and layouts can refresh when it moves.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
@@ -559,9 +559,7 @@ impl FontDb {
     /// Forget cached fallback choices and tell watchers ([`FontDb::generation`]).
     fn fonts_changed(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        *self.fallbacks.write().unwrap_or_else(|e| e.into_inner()) = super::FallbackCache::default();
-        *self.run_fallbacks.write().unwrap_or_else(|e| e.into_inner()) = super::RunFallbackCache::default();
-        *self.diagram_fallbacks.write().unwrap_or_else(std::sync::PoisonError::into_inner) = super::DiagramFallbackCache::default();
+        self.clear_fallback_caches();
     }
 
     /// Remove the user fonts that added `family` (a typographic or legacy family name): their

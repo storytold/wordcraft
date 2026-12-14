@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn inline_csv_signature_is_not_a_field_character() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"csv": "\u{feff}\r\nName,City\r\nAna,Bled"})).unwrap();
+    s.run("mailings.insertField", &json!({"field": "Name"})).unwrap();
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Ana");
+    s.run("mailings.recipients", &json!({"csv": "\u{feff}Ana,Bl\u{feff}ed", "headers": false})).unwrap();
+    assert_eq!(s.merge.rows[0], ["Ana", "Bl\u{feff}ed"]);
+}
+
+#[test]
 fn csv_parsing() {
     let r = parse_csv("Name,City\n\"Smith, Ann\",Paris\r\nBo,\"Oslo \"\"N\"\"\"\n\n", &RECIPIENT_LIMITS).unwrap();
     assert_eq!(r, vec![vec!["Name", "City"], vec!["Smith, Ann", "Paris"], vec!["Bo", "Oslo \"N\""]]);
@@ -263,6 +274,21 @@ fn merge_fields_reject_ambiguous_underscore_fallback_in_either_column_order() {
     }
 }
 
+#[test]
+fn merge_rules_read_unquoted_numbers() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"csv": "Age\n17\n18\n21"})).unwrap();
+    s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+    s.run("insert.field", &json!({"instr": r#"IF { MERGEFIELD Age } >=18 "Adult" "Minor""#})).unwrap();
+    s.run("mailings.first", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Minor");
+    s.run("mailings.next", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Adult");
+    s.run("insert.field", &json!({"instr": "SKIPIF { MERGEFIELD Age } = 21"})).unwrap();
+    s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Minor\nAdult");
+}
+
 /// An IF, NEXTIF or SKIPIF compares the tested merge field after its capitalization switch.
 #[test]
 fn rule_conditions_apply_the_tested_fields_capitalization_switch() {
@@ -396,6 +422,21 @@ fn merged_text(rule: Option<Value>, rows: Value) -> String {
     s.run("mailings.insertField", &json!({"field": "Name"})).unwrap();
     s.run("mailings.finish", &json!({})).unwrap();
     s.doc.plain_text(StoryRef::Body)
+}
+
+#[test]
+fn unknown_merge_rules_leave_the_selection_intact() {
+    let mut s = Session::new(Document::from_text("Keep this"));
+    s.run("select.text", &json!({"text": "this"})).unwrap();
+    let selection = s.sel.clone();
+    for rule in [json!("NXT"), json!(""), json!(5), Value::Null] {
+        assert!(matches!(s.run("mailings.rules", &json!({"rule": rule})), Err(CmdError::Params(_))));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Keep this");
+        assert_eq!(s.sel, selection);
+    }
+    s.run("mailings.rules", &json!({})).unwrap();
+    s.run("mailings.rules", &json!({"rule": "next"})).unwrap();
+    assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().objects.len(), 2);
 }
 
 /// #427: SKIPIF leaves out the recipients that match its condition.
