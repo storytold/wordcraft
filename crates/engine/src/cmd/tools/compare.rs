@@ -659,6 +659,48 @@ fn textbox_para_marks_reversible(blocks: &[Arc<Block>]) -> bool {
     true
 }
 
+/// Reconciles a matched `(pa, pb)` paragraph pair in [`diff_blocks`], checking object/position
+/// equality via [`NormalizedPara`] (`ParaKey` mode), recording formatting changes (or falling back
+/// to reversible in-place `Del + Ins` run slices on [`FormatConflict`]), and merging section breaks.
+fn diff_matched_para(doc: &mut Document, pa: &Paragraph, pb: &Paragraph, ctx: &mut DiffCtx<'_>) -> Paragraph {
+    let (same_obj, norm_pair) = if pa.text == pb.text && pa.objects.is_empty() && pb.objects.is_empty() {
+        (true, None)
+    } else {
+        let np_a = NormalizedPara::build(pa, ctx.opts.case, ctx.opts.white_space, NormMode::ParaKey);
+        let np_b = NormalizedPara::build(pb, ctx.opts.case, ctx.opts.white_space, NormMode::ParaKey);
+        let ok = same_objects(&doc.parts, ctx.opts, ctx.opts.formatting && !ctx.plain_revised, pa, &np_a, pb, &np_b);
+        (ok, Some((np_a, np_b)))
+    };
+    if !same_obj {
+        ctx.changes = ctx.changes.saturating_add(1);
+        return word_diff(doc, pa, pb, ctx);
+    }
+    let mut p = pb.clone();
+    if !ctx.plain_revised {
+        strip_para_revisions(&mut p);
+    }
+    let mut fmt_changed = false;
+    if ctx.opts.formatting {
+        if pa.text == p.text {
+            fmt_changed = crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date);
+        } else if let Some((np_a, np_b)) = &norm_pair {
+            match compare_normalized_formatting(pa, np_a, &mut p, np_b, &mut doc.revisions, ctx.author, ctx.date) {
+                Ok(changed) => fmt_changed = changed,
+                Err(FormatConflict) => {
+                    ctx.changes = ctx.changes.saturating_add(1);
+                    return para_format_conflict_fallback(doc, pa, pb, ctx);
+                }
+            }
+        }
+    }
+    let (section, sec_changed) = merge_matched_section(doc, pa, pb, ctx);
+    p.section = section;
+    if fmt_changed || sec_changed {
+        ctx.changes = ctx.changes.saturating_add(1);
+    }
+    p
+}
+
 /// Compare two block slices (`old` vs `new`) at table nesting `depth`, emitting tracked changes.
 fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: &mut DiffCtx<'_>, depth: usize) -> Vec<Arc<Block>> {
     if ctx.tx_aborted {
@@ -693,49 +735,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         out.push(para_block(mark_para_for_section_split(pb, true, ctx.ins)));
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
-                        // Fast path: raw-identical plain paragraphs need no NormalizedPara.
-                        let (same_obj, norm_pair) = if pa.text == pb.text && pa.objects.is_empty() && pb.objects.is_empty() {
-                            (true, None)
-                        } else {
-                            let np_a = NormalizedPara::build(pa, ctx.opts.case, ctx.opts.white_space, NormMode::ParaKey);
-                            let np_b = NormalizedPara::build(pb, ctx.opts.case, ctx.opts.white_space, NormMode::ParaKey);
-                            let ok = same_objects(&doc.parts, ctx.opts, ctx.opts.formatting && !ctx.plain_revised, pa, &np_a, pb, &np_b);
-                            (ok, Some((np_a, np_b)))
-                        };
-                        if !same_obj {
-                            // Same plain text, but objects (text boxes, pictures…) or object
-                            // positions differ: diffed, so the original's objects aren't lost.
-                            out.push(para_block(word_diff(doc, pa, pb, ctx)));
-                            ctx.changes = ctx.changes.saturating_add(1);
-                        } else {
-                            let mut p = pb.clone();
-                            if !ctx.plain_revised {
-                                strip_para_revisions(&mut p);
-                            }
-                            let mut fmt_changed = false;
-                            let mut fmt_conflict = false;
-                            if ctx.opts.formatting {
-                                if pa.text == p.text {
-                                    fmt_changed = crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date);
-                                } else if let Some((np_a, np_b)) = &norm_pair {
-                                    match compare_normalized_formatting(pa, np_a, &mut p, np_b, &mut doc.revisions, ctx.author, ctx.date) {
-                                        Ok(changed) => fmt_changed = changed,
-                                        Err(FormatConflict) => fmt_conflict = true,
-                                    }
-                                }
-                            }
-                            if fmt_conflict {
-                                out.push(para_block(para_format_conflict_fallback(doc, pa, pb, ctx)));
-                                ctx.changes = ctx.changes.saturating_add(1);
-                            } else {
-                                let (section, sec_changed) = merge_matched_section(doc, pa, pb, ctx);
-                                p.section = section;
-                                if fmt_changed || sec_changed {
-                                    ctx.changes = ctx.changes.saturating_add(1);
-                                }
-                                out.push(para_block(p));
-                            }
-                        }
+                        out.push(para_block(diff_matched_para(doc, pa, pb, ctx)));
                     }
                 } else if let (Some(Block::Table(ta)), Some(Block::Table(tb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
                     diff_matched_table(doc, (a, ta), (b, tb), ctx, depth, &mut out);
@@ -2270,7 +2270,7 @@ enum Key {
 #[derive(PartialEq)]
 enum FmtSegment {
     /// `norm_len` bytes of normalized text with uniform `CharProps`.
-    Uniform(usize, CharProps),
+    Uniform(usize, Box<CharProps>),
     /// A collapsed interior whitespace run (`norm_len == 1`) whose raw whitespace spans multiple
     /// distinct `CharProps` slices (e.g., `"A  B"` with bold on the second space).
     SplitWhitespace { norm_len: usize, raw_runs: Vec<(usize, CharProps)> },
@@ -2412,11 +2412,11 @@ fn para_fmt_key_from_norm(p: &Paragraph, np: &NormalizedPara) -> ParaFmtKey {
             return;
         }
         if let Some(FmtSegment::Uniform(prev_len, prev_fmt)) = runs.last_mut()
-            && *prev_fmt == fmt
+            && **prev_fmt == fmt
         {
             *prev_len = prev_len.saturating_add(len);
         } else {
-            runs.push(FmtSegment::Uniform(len, fmt));
+            runs.push(FmtSegment::Uniform(len, Box::new(fmt)));
         }
     };
 
@@ -3944,7 +3944,7 @@ impl<'a> SideProps<'a> {
         if range.start >= range.end {
             return;
         }
-        if self.cursor < self.ranges.len() && self.ranges[self.cursor].0.start > range.start {
+        if self.cursor >= self.ranges.len() || self.ranges[self.cursor].0.start > range.start {
             self.cursor = self.ranges.partition_point(|(r, _)| r.end <= range.start);
         } else {
             while self.cursor < self.ranges.len() && self.ranges[self.cursor].0.end <= range.start {

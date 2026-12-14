@@ -2429,3 +2429,726 @@ fn normalized_formatting_applies_many_disjoint_run_edits_in_single_pass_with_exa
     assert_eq!(rev_rej.runs.len(), 1, "rev rejectAll: should coalesce to 1 regular run");
     assert_eq!(rev_rej.runs[0].props.bold, None);
 }
+
+// --- PR #8106 UNIFY verification suite (Sections 7.4 & 7.5) -------------------------------------
+
+fn make_body_or_vml_doc(para: &Paragraph, in_vml: bool, template: &InlineObject, media: Option<(&str, Vec<u8>)>) -> Document {
+    let mut d = Document::new();
+    if let Some((key, bytes)) = media {
+        d.media.insert(key.to_string(), Arc::new(bytes));
+    }
+    if in_vml {
+        let sid = d.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(para.clone())]);
+        let mut host = Paragraph::new();
+        host.insert_object(0, shape_with_story(template, sid), &CharProps::default()).unwrap();
+        d.body = vec![para_block(host)];
+    } else {
+        d.body = vec![para_block(para.clone())];
+    }
+    d
+}
+
+fn extract_target_para(doc: &Document, in_vml: bool) -> Paragraph {
+    if in_vml {
+        let shapes = body_shapes(doc);
+        assert_eq!(shapes.len(), 1, "expected single in-place VML shape: {shapes:?}");
+        doc.parts.get(&shapes[0].2.unwrap()).unwrap().blocks[0].as_para().unwrap().clone()
+    } else {
+        doc.body[0].as_para().unwrap().clone()
+    }
+}
+
+fn run_compare_endpoints(
+    orig: &Document,
+    rev: &Document,
+    in_vml: bool,
+    params: &serde_json::Value,
+    dir: &TempTestDir,
+    tag: &str,
+) -> (u64, Paragraph, Paragraph, Paragraph) {
+    let rev_path = dir.path(&format!("{tag}-rev.docx"));
+    crate::io::save_path(&rev_path, rev).unwrap();
+    let mut s = if in_vml {
+        let orig_path = dir.path(&format!("{tag}-orig.docx"));
+        crate::io::save_path(&orig_path, orig).unwrap();
+        Session::new(crate::io::open_path(&orig_path).unwrap())
+    } else {
+        Session::new(orig.clone())
+    };
+    let mut full_params = params.clone();
+    full_params["path"] = json!(rev_path.to_string_lossy());
+    let res = s.run("review.compare", &full_params).unwrap();
+    let changes = res["changes"].as_u64().unwrap();
+    let compared = extract_target_para(&s.doc, in_vml);
+
+    let (accepted, rejected) = if in_vml {
+        let bytes = wordcraft_docx::write(&s.doc).unwrap();
+        let mut acc = Session::new(wordcraft_docx::read(&bytes).unwrap());
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        let mut rej = Session::new(wordcraft_docx::read(&bytes).unwrap());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        (extract_target_para(&acc.doc, true), extract_target_para(&rej.doc, true))
+    } else {
+        let mut acc = Session::new(s.doc.clone());
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        let mut rej = Session::new(s.doc.clone());
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        (extract_target_para(&acc.doc, false), extract_target_para(&rej.doc, false))
+    };
+    (changes, compared, accepted, rejected)
+}
+
+fn char_bolds(p: &Paragraph) -> Vec<Option<bool>> {
+    p.text.char_indices().map(|(off, _)| p.props_of_char(off).bold).collect()
+}
+
+fn char_italics(p: &Paragraph) -> Vec<Option<bool>> {
+    p.text.char_indices().map(|(off, _)| p.props_of_char(off).italic).collect()
+}
+
+fn has_text_revision(p: &Paragraph) -> bool {
+    p.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some())
+}
+
+fn make_para_runs(runs: &[(&str, CharProps)]) -> Paragraph {
+    let mut p = Paragraph::new();
+    for (text, props) in runs {
+        let at = p.len();
+        p.insert_text(at, text, props).unwrap();
+    }
+    p
+}
+
+#[test]
+fn unify_reproducer_final_sigma_plain_and_bold() {
+    // Sections 7.4 / 7.5 item 1:
+    // "ΟΣ" <-> "οσ" (plain, bold 2nd letter on both sides, and bold-only-on-revised),
+    // caseChanges=false, level=character & word, formatting=true & false, both directions,
+    // body & VML DOCX round-trip.
+    let template = vml_shape_template();
+    let dir = TempTestDir::new("wc-6257-unify-sigma");
+    let reg = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..Default::default() };
+
+    let os_plain = Paragraph::with_text("ΟΣ", reg.clone());
+    let os_nonfinal_plain = Paragraph::with_text("οσ", reg.clone());
+    let os_bold2 = make_para_runs(&[("Ο", reg.clone()), ("Σ", bold.clone())]);
+    let os_nonfinal_bold2 = make_para_runs(&[("ο", reg.clone()), ("σ", bold.clone())]);
+
+    let mut tag_n = 0usize;
+    for in_vml in [false, true] {
+        for (dir_label, orig_p, rev_p, orig_norm, rev_text) in
+            [("fwd", &os_plain, &os_nonfinal_plain, "ος", "οσ"), ("rev", &os_nonfinal_plain, &os_plain, "οσ", "ΟΣ")]
+        {
+            let orig_doc = make_body_or_vml_doc(orig_p, in_vml, &template, None);
+            let rev_doc = make_body_or_vml_doc(rev_p, in_vml, &template, None);
+            for fmt in [true, false] {
+                for level in ["word", "character"] {
+                    tag_n += 1;
+                    let (changes, compared, acc, rej) = run_compare_endpoints(
+                        &orig_doc,
+                        &rev_doc,
+                        in_vml,
+                        &json!({ "caseChanges": false, "formatting": fmt, "level": level }),
+                        &dir,
+                        &format!("s1a-{tag_n}"),
+                    );
+                    assert!(changes > 0, "plain sigma {dir_label} vml={in_vml} fmt={fmt} level={level}: must report changes");
+                    assert!(
+                        has_text_revision(&compared),
+                        "plain sigma {dir_label} vml={in_vml} fmt={fmt} level={level}: must emit tracked revisions"
+                    );
+                    assert_eq!(acc.plain_text(), rev_text, "plain sigma {dir_label} vml={in_vml} fmt={fmt} level={level} accept");
+                    assert_eq!(rej.plain_text().to_lowercase(), orig_norm, "plain sigma {dir_label} vml={in_vml} fmt={fmt} level={level} reject");
+                    if level == "word" {
+                        assert_eq!(rej.plain_text(), orig_p.plain_text());
+                    }
+                }
+            }
+        }
+
+        for (label, orig_p, rev_p, want_orig_bold, want_rev_bold) in [
+            ("both-bold-fwd", &os_bold2, &os_nonfinal_bold2, vec![None, Some(true)], vec![None, Some(true)]),
+            ("both-bold-rev", &os_nonfinal_bold2, &os_bold2, vec![None, Some(true)], vec![None, Some(true)]),
+            ("rev-only-bold-fwd", &os_plain, &os_nonfinal_bold2, vec![None, None], vec![None, Some(true)]),
+            ("rev-only-bold-rev", &os_nonfinal_bold2, &os_plain, vec![None, Some(true)], vec![None, None]),
+        ] {
+            let orig_doc = make_body_or_vml_doc(orig_p, in_vml, &template, None);
+            let rev_doc = make_body_or_vml_doc(rev_p, in_vml, &template, None);
+            for fmt in [true, false] {
+                for level in ["word", "character"] {
+                    tag_n += 1;
+                    let (changes, compared, acc, rej) = run_compare_endpoints(
+                        &orig_doc,
+                        &rev_doc,
+                        in_vml,
+                        &json!({ "caseChanges": false, "formatting": fmt, "level": level }),
+                        &dir,
+                        &format!("s1b-{tag_n}"),
+                    );
+                    assert!(changes > 0, "{label} vml={in_vml} fmt={fmt} level={level}");
+                    assert!(has_text_revision(&compared), "{label} vml={in_vml} fmt={fmt} level={level}: non-empty diff");
+                    assert_eq!(acc.plain_text(), rev_p.plain_text(), "{label} vml={in_vml} fmt={fmt} level={level} accept text");
+                    assert_eq!(char_bolds(&acc), want_rev_bold, "{label} vml={in_vml} fmt={fmt} level={level} accept bold");
+                    assert_eq!(char_bolds(&rej), want_orig_bold, "{label} vml={in_vml} fmt={fmt} level={level} reject bold");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unify_reproducer_final_sigma_context_pairs() {
+    // Sections 7.4 / 7.5 item 2:
+    // "ΟΣ A" <-> "ος B" and "Ος B" <-> "ΟΣ B" (caseChanges=false, level=character & word,
+    // formatting=true & false, both directions, body & VML DOCX round-trip).
+    let template = vml_shape_template();
+    let dir = TempTestDir::new("wc-6257-unify-sigma-ctx");
+    let reg = CharProps::default();
+
+    let os_a = Paragraph::with_text("ΟΣ A", reg.clone());
+    let os_b = Paragraph::with_text("ος B", reg.clone());
+    let mixed_os_b = Paragraph::with_text("Ος B", reg.clone());
+    let upper_os_b = Paragraph::with_text("ΟΣ B", reg.clone());
+
+    let mut tag_n = 0usize;
+    for in_vml in [false, true] {
+        for (dir_label, orig_p, rev_p, want_acc, want_rej) in [("fwd", &os_a, &os_b, "ος B", "ος A"), ("rev", &os_b, &os_a, "ΟΣ A", "ΟΣ B")] {
+            let orig_doc = make_body_or_vml_doc(orig_p, in_vml, &template, None);
+            let rev_doc = make_body_or_vml_doc(rev_p, in_vml, &template, None);
+            for fmt in [true, false] {
+                for level in ["word", "character"] {
+                    tag_n += 1;
+                    let (changes, compared, acc, rej) = run_compare_endpoints(
+                        &orig_doc,
+                        &rev_doc,
+                        in_vml,
+                        &json!({ "caseChanges": false, "formatting": fmt, "level": level }),
+                        &dir,
+                        &format!("s2a-{tag_n}"),
+                    );
+                    assert!(changes > 0, "os-a-b {dir_label} vml={in_vml} fmt={fmt} level={level}");
+                    let del_text: String = compared.run_ranges().filter(|(_, c)| c.del.is_some()).map(|(r, _)| &compared.text[r]).collect();
+                    let ins_text: String = compared.run_ranges().filter(|(_, c)| c.ins.is_some()).map(|(r, _)| &compared.text[r]).collect();
+                    assert!(!del_text.contains('Σ') && !del_text.contains('ς'), "no spurious sigma edit: del={del_text:?} ins={ins_text:?}");
+                    assert_eq!(acc.plain_text(), want_acc, "os-a-b {dir_label} vml={in_vml} fmt={fmt} level={level} accept");
+                    assert_eq!(rej.plain_text(), want_rej, "os-a-b {dir_label} vml={in_vml} fmt={fmt} level={level} reject");
+                }
+            }
+        }
+
+        for (dir_label, orig_p, rev_p) in [("fwd", &mixed_os_b, &upper_os_b), ("rev", &upper_os_b, &mixed_os_b)] {
+            let orig_doc = make_body_or_vml_doc(orig_p, in_vml, &template, None);
+            let rev_doc = make_body_or_vml_doc(rev_p, in_vml, &template, None);
+            for fmt in [true, false] {
+                for level in ["word", "character"] {
+                    tag_n += 1;
+                    let (changes, compared, acc, rej) = run_compare_endpoints(
+                        &orig_doc,
+                        &rev_doc,
+                        in_vml,
+                        &json!({ "caseChanges": false, "formatting": fmt, "level": level }),
+                        &dir,
+                        &format!("s2b-{tag_n}"),
+                    );
+                    assert_eq!(changes, 0, "equal-sigma {dir_label} vml={in_vml} fmt={fmt} level={level}");
+                    assert!(!has_text_revision(&compared));
+                    assert_eq!(acc.plain_text(), rev_p.plain_text());
+                    assert_eq!(rej.plain_text(), rev_p.plain_text());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unify_reproducer_same_token_intra_word_bold_and_shifted_eszett() {
+    // Sections 7.4 / 7.5 items 3 & 4:
+    // - "foo bar" <-> "baz bar" with bold "r" (Op::Same preserves intra-word bold in formatting=true & false).
+    // - "X aẞbcd" <-> "Y aßbcd" with intra-word bold/italic across shifted byte offsets (caseChanges=false & true).
+    let template = vml_shape_template();
+    let dir = TempTestDir::new("wc-6257-unify-intraword");
+    let reg = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..Default::default() };
+    let italic = CharProps { italic: Some(true), ..Default::default() };
+
+    let foo_bar_bold_r = make_para_runs(&[("foo ba", reg.clone()), ("r", bold.clone())]);
+    let baz_bar_bold_r = make_para_runs(&[("baz ba", reg.clone()), ("r", bold.clone())]);
+    let baz_bar_reg_r = Paragraph::with_text("baz bar", reg.clone());
+
+    let x_esz_bold_b = make_para_runs(&[("X aẞ", reg.clone()), ("b", bold.clone()), ("cd", reg.clone())]);
+    let y_esz_ital_d = make_para_runs(&[("Y aßbc", reg.clone()), ("d", italic.clone())]);
+
+    let mut tag_n = 0usize;
+    for in_vml in [false, true] {
+        // 3a. "foo ba[r]" <-> "baz ba[r]" (bold "r" on both sides)
+        for (dir_label, orig_p, rev_p) in [("fwd", &foo_bar_bold_r, &baz_bar_bold_r), ("rev", &baz_bar_bold_r, &foo_bar_bold_r)] {
+            let orig_doc = make_body_or_vml_doc(orig_p, in_vml, &template, None);
+            let rev_doc = make_body_or_vml_doc(rev_p, in_vml, &template, None);
+            for fmt in [true, false] {
+                for level in ["word", "character"] {
+                    tag_n += 1;
+                    let (changes, _, acc, rej) = run_compare_endpoints(
+                        &orig_doc,
+                        &rev_doc,
+                        in_vml,
+                        &json!({ "formatting": fmt, "level": level }),
+                        &dir,
+                        &format!("s3a-{tag_n}"),
+                    );
+                    assert!(changes > 0, "foo-bar {dir_label} vml={in_vml} fmt={fmt} level={level}");
+                    assert_eq!(acc.plain_text(), rev_p.plain_text());
+                    assert_eq!(rej.plain_text(), orig_p.plain_text());
+                    assert_eq!(char_bolds(&acc), vec![None, None, None, None, None, None, Some(true)], "accept keeps bold 'r'");
+                    assert_eq!(char_bolds(&rej), vec![None, None, None, None, None, None, Some(true)], "reject keeps bold 'r'");
+                }
+            }
+        }
+
+        // 3b. "foo ba[r]" <-> "baz bar" (bold "r" removed on revised, formatting=true tracks fmt_change)
+        for (dir_label, orig_p, rev_p, want_orig_bold, want_rev_bold) in [
+            ("fwd", &foo_bar_bold_r, &baz_bar_reg_r, vec![None, None, None, None, None, None, Some(true)], vec![None; 7]),
+            ("rev", &baz_bar_reg_r, &foo_bar_bold_r, vec![None; 7], vec![None, None, None, None, None, None, Some(true)]),
+        ] {
+            let orig_doc = make_body_or_vml_doc(orig_p, in_vml, &template, None);
+            let rev_doc = make_body_or_vml_doc(rev_p, in_vml, &template, None);
+            for level in ["word", "character"] {
+                tag_n += 1;
+                let (changes, _, acc, rej) =
+                    run_compare_endpoints(&orig_doc, &rev_doc, in_vml, &json!({ "formatting": true, "level": level }), &dir, &format!("s3b-{tag_n}"));
+                assert!(changes > 0, "foo-bar-fmt {dir_label} vml={in_vml} level={level}");
+                assert_eq!(char_bolds(&acc), want_rev_bold);
+                assert_eq!(char_bolds(&rej), want_orig_bold);
+            }
+        }
+
+        // 4. "X aẞ[b]cd" <-> "Y aßbc[d]" (caseChanges=false AND caseChanges=true)
+        for (dir_label, orig_p, rev_p, orig_b, orig_i, rev_b, rev_i) in [
+            (
+                "fwd",
+                &x_esz_bold_b,
+                &y_esz_ital_d,
+                vec![None, None, None, None, Some(true), None, None],
+                vec![None; 7],
+                vec![None; 7],
+                vec![None, None, None, None, None, None, Some(true)],
+            ),
+            (
+                "rev",
+                &y_esz_ital_d,
+                &x_esz_bold_b,
+                vec![None; 7],
+                vec![None, None, None, None, None, None, Some(true)],
+                vec![None, None, None, None, Some(true), None, None],
+                vec![None; 7],
+            ),
+        ] {
+            let orig_doc = make_body_or_vml_doc(orig_p, in_vml, &template, None);
+            let rev_doc = make_body_or_vml_doc(rev_p, in_vml, &template, None);
+            for case_flag in [false, true] {
+                for fmt in [true, false] {
+                    for level in ["word", "character"] {
+                        tag_n += 1;
+                        let (changes, _, acc, rej) = run_compare_endpoints(
+                            &orig_doc,
+                            &rev_doc,
+                            in_vml,
+                            &json!({ "caseChanges": case_flag, "formatting": fmt, "level": level }),
+                            &dir,
+                            &format!("s4-{tag_n}"),
+                        );
+                        assert!(changes > 0, "esz {dir_label} vml={in_vml} case={case_flag} fmt={fmt} level={level}");
+                        assert_eq!(acc.plain_text(), rev_p.plain_text());
+                        assert_eq!(char_bolds(&acc), rev_b, "esz accept bold");
+                        assert_eq!(char_italics(&acc), rev_i, "esz accept italic");
+                        if fmt || (case_flag && level == "word") {
+                            assert_eq!(char_bolds(&rej), orig_b, "esz {dir_label} vml={in_vml} case={case_flag} fmt={fmt} level={level} reject bold");
+                            assert_eq!(
+                                char_italics(&rej),
+                                orig_i,
+                                "esz {dir_label} vml={in_vml} case={case_flag} fmt={fmt} level={level} reject italic"
+                            );
+                        } else {
+                            // fmt=false and 'b'/'d' are Op::Same (word+case=false, or char): revised formatting wins
+                            assert_eq!(char_bolds(&rej), rev_b);
+                            assert_eq!(char_italics(&rej), rev_i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unify_reproducer_whitespace_bookmark_trailing_word_and_tab() {
+    // Sections 7.4 / 7.5 items 5, 6, 7:
+    // - "A " + Bookmark + "B" <-> "A" + Bookmark + "B" (whiteSpace=false)
+    // - "hello world" <-> "hello" (whiteSpace=false; Reject must restore "hello world", not "helloworld")
+    // - "A\tB X" <-> "A B Y" (whiteSpace=false; "A\tB" aligns cleanly against "A B")
+    let template = vml_shape_template();
+    let dir = TempTestDir::new("wc-6257-unify-ws");
+    let reg = CharProps::default();
+
+    let make_bmk_para = |prefix: &str| -> Paragraph {
+        let mut p = Paragraph::with_text(prefix, reg.clone());
+        let at = p.len();
+        p.insert_object(at, InlineObject::BookmarkStart { name: "bm1".into() }, &reg).unwrap();
+        let at = p.len();
+        p.insert_object(at, InlineObject::BookmarkEnd { name: "bm1".into() }, &reg).unwrap();
+        let at = p.len();
+        p.insert_text(at, "B", &reg).unwrap();
+        p
+    };
+
+    let bmk_space = make_bmk_para("A ");
+    let bmk_tight = make_bmk_para("A");
+    let hw_two = Paragraph::with_text("hello world", reg.clone());
+    let hw_one = Paragraph::with_text("hello", reg.clone());
+    let tab_x = Paragraph::with_text("A\tB X", reg.clone());
+    let spc_y = Paragraph::with_text("A B Y", reg.clone());
+
+    let mut tag_n = 0usize;
+    for in_vml in [false, true] {
+        // 5. "A " + Bookmark + "B" <-> "A" + Bookmark + "B"
+        for (dir_label, orig_p, rev_p) in [("fwd", &bmk_space, &bmk_tight), ("rev", &bmk_tight, &bmk_space)] {
+            let orig_doc = make_body_or_vml_doc(orig_p, in_vml, &template, None);
+            let rev_doc = make_body_or_vml_doc(rev_p, in_vml, &template, None);
+            for fmt in [true, false] {
+                for level in ["word", "character"] {
+                    tag_n += 1;
+                    let (changes, compared, acc, rej) = run_compare_endpoints(
+                        &orig_doc,
+                        &rev_doc,
+                        in_vml,
+                        &json!({ "whiteSpace": false, "formatting": fmt, "level": level }),
+                        &dir,
+                        &format!("s5-{tag_n}"),
+                    );
+                    assert!(changes > 0, "bmk {dir_label} vml={in_vml} fmt={fmt} level={level}");
+                    assert!(has_text_revision(&compared), "bmk {dir_label} vml={in_vml} fmt={fmt} level={level}: no ghost 0-rev diff");
+                    assert_eq!(acc.plain_text(), rev_p.plain_text(), "bmk accept text");
+                    assert_eq!(rej.plain_text(), orig_p.plain_text(), "bmk reject text");
+                    assert!(acc.objects.iter().any(|o| matches!(o, InlineObject::BookmarkStart { .. })), "bmk accept keeps bookmark");
+                    assert!(rej.objects.iter().any(|o| matches!(o, InlineObject::BookmarkStart { .. })), "bmk reject keeps bookmark");
+                }
+            }
+        }
+
+        // 6. "hello world" <-> "hello"
+        for (dir_label, orig_p, rev_p) in [("fwd", &hw_two, &hw_one), ("rev", &hw_one, &hw_two)] {
+            let orig_doc = make_body_or_vml_doc(orig_p, in_vml, &template, None);
+            let rev_doc = make_body_or_vml_doc(rev_p, in_vml, &template, None);
+            for fmt in [true, false] {
+                for level in ["word", "character"] {
+                    tag_n += 1;
+                    let (changes, _, acc, rej) = run_compare_endpoints(
+                        &orig_doc,
+                        &rev_doc,
+                        in_vml,
+                        &json!({ "whiteSpace": false, "formatting": fmt, "level": level }),
+                        &dir,
+                        &format!("s6-{tag_n}"),
+                    );
+                    assert!(changes > 0, "hw {dir_label} vml={in_vml} fmt={fmt} level={level}");
+                    assert_eq!(acc.plain_text(), rev_p.plain_text(), "hw {dir_label} vml={in_vml} fmt={fmt} level={level} accept");
+                    assert_eq!(rej.plain_text(), orig_p.plain_text(), "hw {dir_label} vml={in_vml} fmt={fmt} level={level} reject");
+                }
+            }
+        }
+
+        // 7. "A\tB X" <-> "A B Y"
+        for (dir_label, orig_p, rev_p, want_acc, want_rej) in [("fwd", &tab_x, &spc_y, "A B Y", "A B X"), ("rev", &spc_y, &tab_x, "A\tB X", "A\tB Y")]
+        {
+            let orig_doc = make_body_or_vml_doc(orig_p, in_vml, &template, None);
+            let rev_doc = make_body_or_vml_doc(rev_p, in_vml, &template, None);
+            for fmt in [true, false] {
+                for level in ["word", "character"] {
+                    tag_n += 1;
+                    let (changes, compared, acc, rej) = run_compare_endpoints(
+                        &orig_doc,
+                        &rev_doc,
+                        in_vml,
+                        &json!({ "whiteSpace": false, "formatting": fmt, "level": level }),
+                        &dir,
+                        &format!("s7-{tag_n}"),
+                    );
+                    assert!(changes > 0, "tab {dir_label} vml={in_vml} fmt={fmt} level={level}");
+                    let del_text: String = compared.run_ranges().filter(|(_, c)| c.del.is_some()).map(|(r, _)| &compared.text[r]).collect();
+                    let ins_text: String = compared.run_ranges().filter(|(_, c)| c.ins.is_some()).map(|(r, _)| &compared.text[r]).collect();
+                    assert!(!del_text.contains('A') && !del_text.contains('B'), "A/B must match cleanly: del={del_text:?} ins={ins_text:?}");
+                    assert_eq!(acc.plain_text(), want_acc, "tab {dir_label} vml={in_vml} fmt={fmt} level={level} accept");
+                    assert_eq!(rej.plain_text(), want_rej, "tab {dir_label} vml={in_vml} fmt={fmt} level={level} reject");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unify_reproducer_combining_dot_conflict() {
+    // Sections 7.4 / 7.5 item 8 (fix3 silent loss #1) + word_diff token-level FormatConflict:
+    // - i + bold U+0307 <-> regular İ (caseChanges=false, formatting=true & false)
+    // - "X i"+bold("\u{307}") <-> "Y İ" (Op::Same FormatConflict inside word_diff)
+    let template = vml_shape_template();
+    let dir = TempTestDir::new("wc-6257-unify-dot");
+    let reg = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..Default::default() };
+
+    let i_bold_dot = make_para_runs(&[("i", reg.clone()), ("\u{307}", bold.clone())]);
+    let cap_i_dot = Paragraph::with_text("İ", reg.clone());
+    let x_i_dot = make_para_runs(&[("X i", reg.clone()), ("\u{307}", bold.clone())]);
+    let y_cap_i = Paragraph::with_text("Y İ", reg.clone());
+
+    let mut tag_n = 0usize;
+    for in_vml in [false, true] {
+        for (dir_label, orig_p, rev_p, want_acc_text, want_acc_bold, want_rej_text, want_rej_bold) in [
+            ("split-to-precomposed", &i_bold_dot, &cap_i_dot, "İ", vec![None], "i\u{307}", vec![None, Some(true)]),
+            ("precomposed-to-split", &cap_i_dot, &i_bold_dot, "i\u{307}", vec![None, Some(true)], "i\u{307}", vec![None, None]),
+        ] {
+            let orig_doc = make_body_or_vml_doc(orig_p, in_vml, &template, None);
+            let rev_doc = make_body_or_vml_doc(rev_p, in_vml, &template, None);
+            for level in ["word", "character"] {
+                tag_n += 1;
+                let (changes, _, acc, rej) = run_compare_endpoints(
+                    &orig_doc,
+                    &rev_doc,
+                    in_vml,
+                    &json!({ "caseChanges": false, "formatting": true, "level": level }),
+                    &dir,
+                    &format!("s8-fmt-{tag_n}"),
+                );
+                assert!(changes > 0, "dot {dir_label} vml={in_vml} level={level}: must detect formatting difference");
+                assert_eq!(acc.plain_text(), want_acc_text, "dot {dir_label} vml={in_vml} level={level} accept text");
+                assert_eq!(char_bolds(&acc), want_acc_bold, "dot {dir_label} vml={in_vml} level={level} accept bold");
+                assert_eq!(rej.plain_text(), want_rej_text, "dot {dir_label} vml={in_vml} level={level} reject text");
+                assert_eq!(char_bolds(&rej), want_rej_bold, "dot {dir_label} vml={in_vml} level={level} reject bold");
+
+                tag_n += 1;
+                let (changes_nf, _, acc_nf, rej_nf) = run_compare_endpoints(
+                    &orig_doc,
+                    &rev_doc,
+                    in_vml,
+                    &json!({ "caseChanges": false, "formatting": false, "level": level }),
+                    &dir,
+                    &format!("s8-nofmt-{tag_n}"),
+                );
+                assert_eq!(changes_nf, 0, "dot {dir_label} vml={in_vml} level={level} fmt=false: expected 0 changes");
+                assert_eq!(acc_nf.plain_text(), want_acc_text);
+                assert_eq!(rej_nf.plain_text(), want_acc_text);
+            }
+        }
+
+        // Token-level Op::Same FormatConflict inside word_diff: "X i"+bold("\u{307}") -> "Y İ"
+        tag_n += 1;
+        let (changes, _, acc, rej) = run_compare_endpoints(
+            &make_body_or_vml_doc(&x_i_dot, in_vml, &template, None),
+            &make_body_or_vml_doc(&y_cap_i, in_vml, &template, None),
+            in_vml,
+            &json!({ "caseChanges": false, "formatting": true, "level": "word" }),
+            &dir,
+            &format!("s9c-{tag_n}"),
+        );
+        assert!(changes > 0, "tok-conflict vml={in_vml}");
+        assert_eq!(acc.plain_text(), "Y İ");
+        assert_eq!(char_bolds(&acc), vec![None, None, None]);
+        assert_eq!(rej.plain_text(), "X i\u{307}");
+        assert_eq!(char_bolds(&rej), vec![None, None, None, Some(true)]);
+    }
+}
+
+#[test]
+fn unify_reproducer_second_space_and_edge_whitespace_bold() {
+    // Sections 7.4 / 7.5 item 9 (fix3 silent loss #2):
+    // - "A  B" (bold 2nd space) <-> regular "A  B" AND <-> regular "a  b" (whiteSpace=false, caseChanges=false)
+    // - "A  B" (bold 2nd space) <-> "A B" (reg) collapsed conflict
+    // - bold(" ")+"A" <-> "A" edge-whitespace conflict
+    let template = vml_shape_template();
+    let dir = TempTestDir::new("wc-6257-unify-sp2");
+    let reg = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..Default::default() };
+
+    let ab_bold_sp2 = make_para_runs(&[("A ", reg.clone()), (" ", bold.clone()), ("B", reg.clone())]);
+    let ab_reg = Paragraph::with_text("A  B", reg.clone());
+    let ab_lower_reg = Paragraph::with_text("a  b", reg.clone());
+    let ab_one_space_reg = Paragraph::with_text("A B", reg.clone());
+    let bold_lead = make_para_runs(&[(" ", bold.clone()), ("A", reg.clone())]);
+    let bare_a = Paragraph::with_text("A", reg.clone());
+
+    let mut tag_n = 0usize;
+    for in_vml in [false, true] {
+        for (label, orig_p, rev_p, orig_bold, rev_bold) in [
+            ("same-case-fwd", &ab_bold_sp2, &ab_reg, vec![None, None, Some(true), None], vec![None; 4]),
+            ("same-case-rev", &ab_reg, &ab_bold_sp2, vec![None; 4], vec![None, None, Some(true), None]),
+            ("diff-case-fwd", &ab_bold_sp2, &ab_lower_reg, vec![None, None, Some(true), None], vec![None; 4]),
+            ("diff-case-rev", &ab_lower_reg, &ab_bold_sp2, vec![None; 4], vec![None, None, Some(true), None]),
+        ] {
+            let orig_doc = make_body_or_vml_doc(orig_p, in_vml, &template, None);
+            let rev_doc = make_body_or_vml_doc(rev_p, in_vml, &template, None);
+            for level in ["word", "character"] {
+                tag_n += 1;
+                let (changes, _, acc, rej) = run_compare_endpoints(
+                    &orig_doc,
+                    &rev_doc,
+                    in_vml,
+                    &json!({ "caseChanges": false, "whiteSpace": false, "formatting": true, "level": level }),
+                    &dir,
+                    &format!("s9-fmt-{tag_n}"),
+                );
+                assert!(changes > 0, "sp2 {label} vml={in_vml} level={level}: must detect bold 2nd space");
+                assert_eq!(acc.plain_text(), rev_p.plain_text(), "sp2 {label} accept text");
+                assert_eq!(char_bolds(&acc), rev_bold, "sp2 {label} vml={in_vml} level={level} accept bold");
+                assert_eq!(char_bolds(&rej), orig_bold, "sp2 {label} vml={in_vml} level={level} reject bold");
+
+                tag_n += 1;
+                let (changes_nf, _, _, _) = run_compare_endpoints(
+                    &orig_doc,
+                    &rev_doc,
+                    in_vml,
+                    &json!({ "caseChanges": false, "whiteSpace": false, "formatting": false, "level": level }),
+                    &dir,
+                    &format!("s9-nofmt-{tag_n}"),
+                );
+                assert_eq!(changes_nf, 0, "sp2 {label} vml={in_vml} level={level} fmt=false: expected 0 changes");
+            }
+        }
+
+        for (dir_label, orig_p, rev_p, want_acc_bold, want_rej_bold) in [
+            ("2-to-1", &ab_bold_sp2, &ab_one_space_reg, vec![None; 3], vec![None, None, Some(true), None]),
+            ("1-to-2", &ab_one_space_reg, &ab_bold_sp2, vec![None, None, Some(true), None], vec![None; 4]),
+        ] {
+            tag_n += 1;
+            let (changes, _, acc, rej) = run_compare_endpoints(
+                &make_body_or_vml_doc(orig_p, in_vml, &template, None),
+                &make_body_or_vml_doc(rev_p, in_vml, &template, None),
+                in_vml,
+                &json!({ "whiteSpace": false, "formatting": true }),
+                &dir,
+                &format!("s9b-{tag_n}"),
+            );
+            assert!(changes > 0, "sp2-collapse {dir_label} vml={in_vml}");
+            assert_eq!(char_bolds(&acc), want_acc_bold, "sp2-collapse {dir_label} vml={in_vml} accept bold");
+            assert_eq!(char_bolds(&rej), want_rej_bold, "sp2-collapse {dir_label} vml={in_vml} reject bold");
+        }
+
+        for (dir_label, orig_p, rev_p, want_acc_bold, want_rej_bold) in [
+            ("lead-to-bare", &bold_lead, &bare_a, vec![None], vec![Some(true), None]),
+            ("bare-to-lead", &bare_a, &bold_lead, vec![Some(true), None], vec![None]),
+        ] {
+            tag_n += 1;
+            let (changes, _, acc, rej) = run_compare_endpoints(
+                &make_body_or_vml_doc(orig_p, in_vml, &template, None),
+                &make_body_or_vml_doc(rev_p, in_vml, &template, None),
+                in_vml,
+                &json!({ "whiteSpace": false, "formatting": true }),
+                &dir,
+                &format!("s9d-{tag_n}"),
+            );
+            assert!(changes > 0, "edge-ws {dir_label} vml={in_vml}");
+            assert_eq!(acc.plain_text(), rev_p.plain_text());
+            assert_eq!(rej.plain_text(), orig_p.plain_text());
+            assert_eq!(char_bolds(&acc), want_acc_bold, "edge-ws {dir_label} vml={in_vml} accept bold");
+            assert_eq!(char_bolds(&rej), want_rej_bold, "edge-ws {dir_label} vml={in_vml} reject bold");
+        }
+    }
+}
+
+#[test]
+fn unify_reproducer_moved_image_and_expanded_field_object_boundaries() {
+    // Section 7.5 item 10 + TokPiece::Expanded safety:
+    // - "A" + Image + " B" <-> "A " + Image + "B" in body and VML textbox (DOCX round-trip, both
+    //   directions, both formatting settings, both levels, both whiteSpace settings).
+    // - Expanded text-bearing object (Field + PositionalTab) never leaks U+FFFC or panics.
+    let template = vml_shape_template();
+    let dir = TempTestDir::new("wc-6257-unify-img");
+    let reg = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..Default::default() };
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0B, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60, 0x00,
+        0x02, 0x00, 0x00, 0x05, 0x00, 0x01, 0xE2, 0x26, 0x05, 0x9B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let img = InlineObject::Image {
+        media: "media/dot.png".into(),
+        w: 12.0,
+        h: 12.0,
+        alt: String::new(),
+        float: wordcraft_doc::para::Float::default(),
+        crop: [0.0; 4],
+        fx: wordcraft_doc::picfx::PicFx::default(),
+        ole: None,
+    };
+
+    let mut img_before_sp = Paragraph::with_text("A", reg.clone());
+    let at = img_before_sp.len();
+    img_before_sp.insert_object(at, img.clone(), &reg).unwrap();
+    let at = img_before_sp.len();
+    img_before_sp.insert_text(at, " B", &reg).unwrap();
+
+    let mut img_after_sp = Paragraph::with_text("A ", reg.clone());
+    let at = img_after_sp.len();
+    img_after_sp.insert_object(at, img.clone(), &reg).unwrap();
+    let at = img_after_sp.len();
+    img_after_sp.insert_text(at, "B", &reg).unwrap();
+
+    let img_prefix = |p: &Paragraph| -> String {
+        let off = p.object_offsets().first().copied().expect("image marker must exist");
+        p.text[..off].to_string()
+    };
+
+    let mut tag_n = 0usize;
+    for in_vml in [false, true] {
+        for (dir_label, orig_p, rev_p, want_orig_pref, want_rev_pref) in
+            [("fwd", &img_before_sp, &img_after_sp, "A", "A "), ("rev", &img_after_sp, &img_before_sp, "A ", "A")]
+        {
+            let orig_doc = make_body_or_vml_doc(orig_p, in_vml, &template, Some(("media/dot.png", png_bytes.clone())));
+            let rev_doc = make_body_or_vml_doc(rev_p, in_vml, &template, Some(("media/dot.png", png_bytes.clone())));
+            for ws in [true, false] {
+                for fmt in [true, false] {
+                    for level in ["word", "character"] {
+                        tag_n += 1;
+                        let (changes, compared, acc, rej) = run_compare_endpoints(
+                            &orig_doc,
+                            &rev_doc,
+                            in_vml,
+                            &json!({ "whiteSpace": ws, "formatting": fmt, "level": level }),
+                            &dir,
+                            &format!("s10-{tag_n}"),
+                        );
+                        assert!(changes > 0, "img {dir_label} vml={in_vml} ws={ws} fmt={fmt} level={level}: must detect moved image");
+                        assert!(has_text_revision(&compared), "img {dir_label} vml={in_vml} ws={ws} fmt={fmt} level={level}: non-empty diff");
+                        assert_eq!(acc.objects.len(), 1, "img accept object count");
+                        assert_eq!(rej.objects.len(), 1, "img reject object count");
+                        assert_eq!(img_prefix(&acc), want_rev_pref, "img {dir_label} vml={in_vml} ws={ws} fmt={fmt} level={level} accept prefix");
+                        assert_eq!(img_prefix(&rej), want_orig_pref, "img {dir_label} vml={in_vml} ws={ws} fmt={fmt} level={level} reject prefix");
+                    }
+                }
+            }
+        }
+    }
+
+    // Expanded object safety: Field mixed into a word alongside plain text never slices across OBJ.
+    let mut field_orig = Paragraph::with_text("pre", reg.clone());
+    let at = field_orig.len();
+    field_orig
+        .insert_object(
+            at,
+            InlineObject::Field { instr: "X".into(), result: "MID".into(), locked: false, dirty: false, code: false, form: String::new() },
+            &bold,
+        )
+        .unwrap();
+    let at = field_orig.len();
+    field_orig.insert_text(at, "post old", &reg).unwrap();
+
+    let field_rev = Paragraph::with_text("premidpost new", reg.clone());
+    let mut s = Session::new(make_body_or_vml_doc(&field_orig, false, &template, None));
+    let rev_path = dir.path("field-rev.docx");
+    crate::io::save_path(&rev_path, &make_body_or_vml_doc(&field_rev, false, &template, None)).unwrap();
+    let res = s
+        .run("review.compare", &json!({ "path": rev_path.to_string_lossy(), "caseChanges": false, "whiteSpace": false, "formatting": true }))
+        .unwrap();
+    assert!(res["changes"].as_u64().unwrap() > 0);
+    let p = s.doc.body[0].as_para().unwrap();
+    assert!(!p.text.contains(wordcraft_doc::para::OBJ), "expanded field tokens must never leak U+FFFC into text runs");
+    assert_eq!(p.final_text(), "premidpost new");
+}
