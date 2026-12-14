@@ -165,6 +165,8 @@ Ranked, to beta (detail and remaining milestones in [docs/roadmap.md](docs/roadm
 
 ## Progress log
 
+- 2026-11-17: GOST 7.32-2017 report template landed (File › New and `file.new {"template":"gost-report"}`): A4 with 30/15/20/20 mm fields, Times New Roman 14 pt, one-and-a-half spacing, title page, РЕФЕРАТ, СОДЕРЖАНИЕ, numbered sections, conclusion and sources, and a centred bottom page number; the template's own heading styles stay black and keep РЕФЕРАТ/СОДЕРЖАНИЕ out of the TOC.
+
 - 2026-11-23: A double-click in a footnote or endnote selects the word, and a triple-click the paragraph, as in the body (#6290). The canvas took any story other than the body or a text box, outside the header and footer area, for a header or footer being left: the press selected nothing and the release ran Close Header and Footer, putting the caret back in the body.
 - 2026-11-17: Review › Compare: a paragraph taken from the revised document keeps its list. Its list reference was the revised document's own id, which in the result named another list or none, so the number was lost or wrong; it now names the result's list, the original's where the definitions match, so the numbers continue (#6900). Readiness unchanged.
 
