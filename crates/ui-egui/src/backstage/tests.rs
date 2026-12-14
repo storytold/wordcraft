@@ -1172,6 +1172,29 @@ fn shown_rects(h: &egui_kittest::Harness<'static, WordApp>) -> Vec<(String, egui
         .collect()
 }
 
+/// Turns the wheel sideways by `step` over `at` until each of `targets` (role and label) has shown, at some scroll
+/// position, as wide as it gets inside the window. Returns that widest width per label (0 when it never shows).
+fn widest_reached<'a>(
+    h: &mut egui_kittest::Harness<'static, WordApp>,
+    at: egui::Pos2,
+    step: f32,
+    targets: &[(egui::accesskit::Role, &'a str)],
+) -> std::collections::HashMap<&'a str, f32> {
+    let mut best = std::collections::HashMap::new();
+    for _ in 0..30 {
+        for &(role, name) in targets {
+            for node in h.query_all_by_role_and_label(role, name) {
+                let rect = node.rect();
+                if rect.left() >= 7.5 && rect.right() <= 752.5 && rect.width() > best.get(name).copied().unwrap_or(0.0) {
+                    best.insert(name, rect.width());
+                }
+            }
+        }
+        wheel_at(h, at, step, 0.0);
+    }
+    best
+}
+
 /// #5396: Print in the smallest window shows the preview's zoom field and every other control inside the window,
 /// drawn left to right or right to left: nothing of the page lies beyond its edge where no scroll reaches it.
 #[test]
@@ -1183,6 +1206,31 @@ fn print_has_no_control_outside_the_smallest_window() {
         assert!(lo >= 7.5 && hi <= 752.5, "rtl={rtl}: every control is inside the window: x {lo}..{hi}");
         let zoom = rects.iter().find(|(name, _)| name.contains(',') || name.ends_with('%'));
         assert!(zoom.is_some(), "rtl={rtl}: the preview's zoom field is on the page: {rects:?}");
+    }
+}
+
+/// #5396: every control of the Print preview's bar (the sheet buttons, One Page, Zoom out, the zoom field and Zoom in)
+/// has its width in the smallest window, as it has in a wide one: it shows whole inside the window, or a sideways
+/// scroll over the bar brings it there, in either direction. None is squeezed to nothing.
+#[test]
+fn print_preview_bar_controls_all_show_whole_in_the_smallest_window() {
+    use egui::accesskit::Role;
+    let targets = [
+        (Role::Button, "Previous sheet"),
+        (Role::Button, "Next sheet"),
+        (Role::Button, "One Page"),
+        (Role::Button, "Zoom out"),
+        (Role::SpinButton, "Zoom"),
+        (Role::Button, "Zoom in"),
+    ];
+    for (rtl, step) in [(false, -40.0), (true, 40.0)] {
+        let mut h = narrow_page(wordcraft_doc::Document::from_text("Some text"), "print", "", rtl);
+        let over_bar = h.get_by_role_and_label(Role::Button, "Zoom out").rect().center();
+        let best = widest_reached(&mut h, over_bar, step, &targets);
+        for (_, name) in targets {
+            let width = best.get(name).copied().unwrap_or(0.0);
+            assert!(width >= 20.0, "rtl={rtl}: {name} shows whole at some scroll position of the bar, widest {width}");
+        }
     }
 }
 
@@ -1201,20 +1249,9 @@ fn your_languages_can_be_scrolled_sideways_to_every_column_in_the_smallest_windo
             wheel_page(&mut h, 0.0, -120.0);
         }
         let over_table = h.get_by_role_and_label(Role::ColumnHeader, "Language").rect().center();
-        let mut best = std::collections::HashMap::new();
-        for _ in 0..30 {
-            for (name, role) in
-                [("Set as default", Role::Button), ("Language", Role::ColumnHeader), ("Status", Role::ColumnHeader), ("Actions", Role::ColumnHeader)]
-            {
-                if let Some(node) = h.query_all_by_role_and_label(role, name).next() {
-                    let rect = node.rect();
-                    if rect.left() >= 7.5 && rect.right() <= 752.5 && rect.width() > best.get(name).copied().unwrap_or(0.0) {
-                        best.insert(name, rect.width());
-                    }
-                }
-            }
-            wheel_at(&mut h, over_table, step, 0.0);
-        }
+        let targets =
+            [(Role::Button, "Set as default"), (Role::ColumnHeader, "Language"), (Role::ColumnHeader, "Status"), (Role::ColumnHeader, "Actions")];
+        let best = widest_reached(&mut h, over_table, step, &targets);
         for (name, least) in [("Set as default", 100.0), ("Language", 40.0), ("Status", 40.0), ("Actions", 40.0)] {
             let width = best.get(name).copied().unwrap_or(0.0);
             assert!(width >= least, "rtl={rtl}: {name} shows whole at some scroll position, widest {width}");
