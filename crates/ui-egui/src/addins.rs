@@ -274,7 +274,7 @@ pub(crate) fn set_backstage(app: &mut WordApp, want: bool, page: Option<String>,
     if !leaving || app.leave_addin_page() {
         app.ui.backstage = want;
         if let Some(pg) = page {
-            app.ui.backstage_page = pg;
+            crate::backstage::go_to_page(app, &pg);
         }
         if let Some(pane) = pane {
             app.ui.options_pane = pane;
