@@ -103,6 +103,23 @@ impl Session {
         self.dirty = true;
     }
 
+    /// Current Find result ranges, refreshed after edits without moving the selection or
+    /// changing the document. Keep the original story even when the caret has moved elsewhere.
+    pub fn find_results(&mut self) -> &[(Pos, Pos)] {
+        if let Some((rev, story)) = self.find.results_revision
+            && rev != self.rev
+        {
+            let mut found = crate::cmd::edit::search(self, story).unwrap_or_default();
+            if let Some((a, b)) = &self.find.results_selection {
+                found.retain(|(x, y)| x >= a && y <= b);
+            }
+            self.find.current = self.find.current.min(found.len().saturating_sub(1));
+            self.find.results = found;
+            self.find.results_revision = Some((self.rev, story));
+        }
+        &self.find.results
+    }
+
     /// Reading Highlight ranges for the current document (searched again after edits); empty when it's off.
     pub fn find_highlights(&mut self) -> &[(Pos, Pos)] {
         if !self.find.highlight {
@@ -345,6 +362,17 @@ impl Session {
         }
         let (a, b) = self.sel.ordered();
         self.doc.copy_range(&a, &b).plain_text()
+    }
+
+    /// The selected text as a copy puts it on the clipboard: [`Session::selected_text`]'s pieces
+    /// with symbol-font characters (Wingdings…) as their Unicode equivalents
+    /// ([`wordcraft_doc::Fragment::clipboard_text`]).
+    pub fn selected_clipboard_text(&self) -> String {
+        if let Some(segs) = self.column_segments() {
+            return segs.iter().map(|(a, b)| self.doc.copy_range(a.min(b), a.max(b)).clipboard_text()).collect::<Vec<_>>().join("\n");
+        }
+        let (a, b) = self.sel.ordered();
+        self.doc.copy_range(&a, &b).clipboard_text()
     }
 }
 

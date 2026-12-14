@@ -130,7 +130,7 @@ fn deliver_open(intake: &IntakeSender, name: &str, data: &FileData) {
         log::warn!("host file is {} bytes, over the {} MiB host open limit; not opened", data.size(), MAX_OPEN_BYTES >> 20);
         return;
     }
-    let file = DroppedFile { path: None, name, bytes: Some(Arc::from(array.to_vec())) };
+    let file = DroppedFile { path: None, name, bytes: Some(Arc::from(array.to_vec())), handle: None };
     intake.dropped(vec![file]);
 }
 

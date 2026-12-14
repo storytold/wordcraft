@@ -33,6 +33,8 @@ pub(crate) use empty::empty_state;
 mod balloons;
 mod caret;
 mod column_ruler;
+mod comment_mark;
+pub(crate) use comment_mark::{go_to_anchor, select_pane_comment};
 pub(crate) mod context_menu;
 #[cfg(test)]
 pub(crate) use context_menu::issue_heading;
@@ -40,6 +42,7 @@ mod cursor;
 mod equation_frame;
 mod geometry;
 mod gridlines;
+mod hf_boundary;
 mod input;
 mod links;
 mod navigation;
@@ -125,6 +128,11 @@ pub struct CanvasState {
     pub(crate) comments: craft::review::ui::CommentsPanelState,
     /// Document comment ID of the inline draft; the shared editor stores only its current ordinal.
     pub(crate) comment_draft_id: Option<u32>,
+    /// `(document_id, comment_id)` whose edit field in the Comments pane should receive focus (#10027).
+    pub(crate) pending_comment_focus: Option<(u64, u32)>,
+    /// `(document_id, comment_id)` picked in the Comments pane: its range is outlined on the page while the pane shows
+    /// (#10108). A click on the page drops it, as it does a selected balloon.
+    pub(crate) pane_comment: Option<(u64, u32)>,
     /// The one context-menu ask waiting for the pass (`ui.contextMenu`).
     pub(crate) context_request: Option<ContextAsk>,
     /// A press on a table's selection area or move handle is held (`table_mouse`).
@@ -281,6 +289,8 @@ pub struct CanvasState {
     /// The paired browser paste arrived and was dropped in the same frame as Mod+Shift+V, before
     /// `run_fired` runs in the next frame.
     pub(crate) paste_event_consumed_same_frame: bool,
+    /// Mod+Shift+V was pressed in this frame, before `run_fired` runs in the next frame (#8547).
+    pub(crate) mod_shift_v_pressed: bool,
 }
 
 type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
@@ -337,6 +347,12 @@ impl CanvasState {
         let taken = self.shown.canvas.is_some_and(|id| focus::request(ctx, FocusTarget::Id(id)));
         self.focus_pending = !taken;
         taken
+    }
+
+    /// Clears any pending request to return keyboard focus to the page.
+    pub(crate) fn cancel_focus_page(&mut self) {
+        self.focus_pending = false;
+        self.focus_after_pass = None;
     }
 
     /// Asks for the page's keyboard focus once this pass is over, for a control whose press moves focus at the
@@ -436,6 +452,8 @@ impl Default for CanvasState {
             glide: crate::caret_glide::CaretGlide::default(),
             comments: Default::default(),
             comment_draft_id: None,
+            pending_comment_focus: None,
+            pane_comment: None,
             context_request: None,
             ruler_gesture: None,
             control_popup: None,
@@ -501,6 +519,7 @@ impl Default for CanvasState {
             paste_wait_since: None,
             paste_event_follows_chord: cfg!(target_arch = "wasm32"),
             paste_event_consumed_same_frame: false,
+            mod_shift_v_pressed: false,
         }
     }
 }
@@ -562,9 +581,13 @@ fn prepare_layout(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side:
     layout
 }
 
-/// A click on the page leaves the selected comment balloon.
+/// A click on the page leaves the selected comment balloon, and the comment picked in the Comments pane.
 fn dismiss_balloon_on_canvas_click(app: &mut WordApp, out: &craft::pages::ui::PageViewOutput) {
-    if app.canvas.selected_balloon().is_some() && out.canvas.click_at().is_some() {
+    if out.canvas.click_at().is_none() {
+        return;
+    }
+    app.canvas.pane_comment = None;
+    if app.canvas.selected_balloon().is_some() {
         deselect_balloon(app);
     }
 }
@@ -652,8 +675,8 @@ pub(crate) fn mark_areas(app: &mut WordApp, layout: &DocLayout, selected: &[(usi
         // Highlight Navigation pane search results across all tabs while the pane is open (#9229, #9408).
         let found: Vec<(Pos, Pos)> = if app.session.find.highlight {
             app.session.find_highlights().iter().take(5000).cloned().collect()
-        } else if app.session.view.nav_pane && crate::panes::results_match(app) && !app.session.find.results.is_empty() {
-            app.session.find.results.iter().take(5000).cloned().collect()
+        } else if app.session.view.nav_pane && crate::panes::results_match(app) {
+            app.session.find_results().iter().take(5000).cloned().collect()
         } else {
             Vec::new()
         };
@@ -896,6 +919,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         .bodies(&bodies)
         .navigation(navigation_options(animations))
         .editor(craft::ui::primitives::EditorPurpose::Text)
+        .keeps_tab(true)
         .inactive_edits(inactive_edits)
         .rulers(show_rulers)
         .snap(crate::objects::snap(app, layout))
@@ -906,7 +930,9 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             body_view = Some(body.view);
             // Canvas controls take their presses first, then the tool host runs, then the caret shows over them.
             TextMarks::over(body.pages).areas(&areas).show_at(ui, body.rect);
+            comment_mark::show(app, ui, layout, body);
             gridlines::show(app, ui, layout, body);
+            hf_boundary::show(app, ui, layout, body);
             crate::content_controls::show(app, ui, layout, body);
             strip_click = equation_frame::show(app, ui, layout, body);
             crate::crop::show(app, ui, layout, body);

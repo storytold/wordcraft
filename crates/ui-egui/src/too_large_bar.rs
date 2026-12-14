@@ -198,7 +198,7 @@ mod tests {
         assert!(live_text(&h).iter().any(|t| t == "1 picture is too large to show."), "{:?}", live_text(&h));
         assert!(h.query_all(By::new().role(Role::Image).label_contains("too large to show")).next().is_some(), "the picture's node says so");
 
-        h.get_by_role_and_label(Role::Link, "Reduce them to show").focus();
+        h.get_by_role_and_label(Role::Button, "Reduce them to show").focus();
         crate::test_harness::frames(&mut h, 1);
         h.key_press(egui::Key::Enter);
         crate::test_harness::frames(&mut h, 3);

@@ -21,7 +21,7 @@ mod design;
 mod draw;
 mod galleries;
 mod home;
-mod insert;
+pub(crate) mod insert;
 mod language;
 mod layout;
 mod mailings;

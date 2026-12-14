@@ -81,6 +81,7 @@ impl Exporter<'_> {
 
     /// Collect picture links from the same drawing and clips the PDF surface uses.
     pub(super) fn picture_links(&mut self, draws: &[Draw], page_bounds: kurbo::Rect) {
+        self.picture_link_at.clear();
         if self.opts.links {
             self.picture_links_in(draws, kurbo::Affine::IDENTITY, page_bounds);
         }
@@ -103,6 +104,7 @@ impl Exporter<'_> {
                         && y0 < y1
                         && self.link_target(target).is_some()
                     {
+                        self.picture_link_at.insert(std::ptr::from_ref(draw).addr(), self.links.len());
                         self.links.push(LinkRect { x0, y0, x1, y1, target: target.clone(), picture: true, tag: None, at: self.at });
                     }
                 }
