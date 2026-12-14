@@ -6086,6 +6086,75 @@ fn compare_block_honours_table_nesting_depth_boundary() {
     assert!(cur_acc.rows[0].cells[0].props.fmt_change.is_none());
 }
 
+/// A one-cell table holding "A" (center it, keep its row together and shade its cell red when
+/// `changed`), inside `wrappers` one-cell tables that each end their cell with a paragraph.
+fn nested_leaf_table(wrappers: usize, changed: bool) -> wordcraft_doc::table::Table {
+    use wordcraft_doc::props::{Align, Rgb};
+    use wordcraft_doc::table::{Cell, Row, Table};
+    let mut leaf = Table { grid: vec![40.0], rows: vec![Row { cells: vec![Cell::with_text("A")], ..Default::default() }], ..Default::default() };
+    if changed {
+        leaf.props.align = Some(Align::Center);
+        leaf.rows[0].props.cant_split = true;
+        leaf.rows[0].cells[0].props.shading = Some(Rgb(0xFF, 0, 0));
+    }
+    (0..wrappers).fold(leaf, |inner, _| Table {
+        grid: vec![60.0],
+        rows: vec![Row {
+            cells: vec![Cell { blocks: vec![Arc::new(Block::Table(inner)), para_block(Paragraph::new())], ..Cell::with_text("") }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+}
+
+/// The leaf table of [`nested_leaf_table`] in `d`'s body.
+fn nested_leaf(d: &Document, wrappers: usize) -> &wordcraft_doc::table::Table {
+    let mut t = d.body[0].as_table().unwrap();
+    for _ in 0..wrappers {
+        t = t.rows[0].cells[0].blocks[0].as_table().unwrap();
+    }
+    t
+}
+
+/// The Reviewing Pane lists the table, row and cell changes Compare records on the deepest table
+/// Accept All and Reject All resolve (`MAX_DEPTH`), whose cell paragraphs lie past the paragraph
+/// walk, as well as one level up; Reject All and Accept All still resolve them at both depths.
+#[test]
+fn compare_lists_table_changes_at_the_deepest_resolvable_level() {
+    use wordcraft_doc::props::Align;
+    let deepest = crate::cmd::fmt_revisions::MAX_DEPTH;
+    for wrappers in [deepest - 1, deepest] {
+        let doc = |changed: bool| {
+            let mut d = Document::from_text("x");
+            d.body = vec![Arc::new(Block::Table(nested_leaf_table(wrappers, changed))), para_block(Paragraph::new())];
+            d
+        };
+        for accept in [false, true] {
+            let tag = format!("deep-list-{wrappers}-{accept}");
+            let (mut s, _) = compare_saved_json(&tag, doc(false), &doc(true), json!({"author": "Comparer"}));
+            let leaf = nested_leaf(&s.doc, wrappers);
+            assert!(leaf.props.fmt_change.is_some(), "{wrappers} wrappers: the leaf table's change is recorded");
+            let list = s.run("review.changes", &json!({})).unwrap();
+            let list = list.as_array().unwrap();
+            assert_eq!(list.len(), 3, "{wrappers} wrappers: the table, row and cell changes list: {list:?}");
+            let leaf_para = list[0]["start"]["path"].as_array().unwrap().len();
+            assert!(
+                list.iter().all(|c| c["kind"] == "format" && c["start"]["path"].as_array().unwrap().len() == leaf_para),
+                "{wrappers} wrappers: every change is at the leaf cell: {list:?}"
+            );
+            assert_eq!(leaf_para, 3 * wrappers + 4, "{wrappers} wrappers: at the leaf cell's paragraph: {list:?}");
+
+            s.run(if accept { "review.acceptAll" } else { "review.rejectAll" }, &json!({})).unwrap();
+            let leaf = nested_leaf(&s.doc, wrappers);
+            assert!(leaf.props.fmt_change.is_none() && leaf.rows[0].props.fmt_change.is_none() && leaf.rows[0].cells[0].props.fmt_change.is_none());
+            assert_eq!(leaf.props.align == Some(Align::Center), accept, "{wrappers} wrappers, accept {accept}: alignment");
+            assert_eq!(leaf.rows[0].props.cant_split, accept, "{wrappers} wrappers, accept {accept}: cantSplit");
+            assert_eq!(leaf.rows[0].cells[0].props.shading.is_some(), accept, "{wrappers} wrappers, accept {accept}: shading");
+            assert!(s.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
+        }
+    }
+}
+
 /// Verifies that paired CJK paragraphs diff by character by default when within MAX_CHAR_DIFF.
 #[test]
 fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {

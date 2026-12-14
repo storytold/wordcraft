@@ -1146,6 +1146,68 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     if next { select_next_unresolved(s) } else { sel_result(s) }
 }
 
+/// The table, row and cell changes and tracked cell merges in `blocks`, in document order. Each
+/// sits at the start of its cell's first paragraph of its own (after a nested table that starts
+/// the cell, say). The walk goes as deep as Accept All and Reject All resolve them
+/// ([`fmt_revisions::resolve_containers`]), which is one table deeper than the paragraph walk: a
+/// change on the deepest table still lists, at a paragraph that walk doesn't reach.
+fn container_changes(blocks: &wordcraft_doc::Blocks, story: StoryRef) -> Vec<Change> {
+    fn walk(blocks: &wordcraft_doc::Blocks, story: StoryRef, prefix: &mut Vec<u32>, depth: usize, out: &mut Vec<Change>) {
+        if depth > fmt_revisions::MAX_DEPTH {
+            return;
+        }
+        for (i, b) in blocks.iter().enumerate() {
+            let Some(t) = b.as_table() else { continue };
+            prefix.push(i as u32);
+            for (r, row) in t.rows.iter().enumerate() {
+                for (c, cell) in row.cells.iter().enumerate() {
+                    prefix.extend([r as u32, c as u32]);
+                    if let Some(first) = cell.blocks.iter().position(|b| b.as_para().is_some()) {
+                        let mut path = prefix.clone();
+                        path.push(first as u32);
+                        let at = Pos { story, path: wordcraft_doc::Path(path), off: 0 };
+                        let found = [
+                            (r == 0 && c == 0)
+                                .then(|| t.props.fmt_change.as_ref().map(|ch| (Scope::Table, ch.rev, fmt_revisions::table_diff(&t.props))))
+                                .flatten(),
+                            (c == 0)
+                                .then(|| row.props.fmt_change.as_ref().map(|ch| (Scope::Row, ch.rev, fmt_revisions::row_diff(&row.props))))
+                                .flatten(),
+                            cell.props.fmt_change.as_ref().map(|ch| (Scope::Cell, ch.rev, fmt_revisions::cell_diff(&cell.props))),
+                        ];
+                        for (scope, rev, props) in found.into_iter().flatten() {
+                            out.push(Change { scope: Some(scope), ..Change::format(at.clone(), at.clone(), rev, props) });
+                        }
+                        // A tracked merge or split of the cell: merged cells when the cell is in a
+                        // merge after it, else split cells (Word for Windows).
+                        if let Some(m) = cell.props.merge_change {
+                            let kind = if m.v_merge.is_some() { "cellMerge" } else { "cellSplit" };
+                            out.push(Change {
+                                a: at.clone(),
+                                b: at,
+                                kind,
+                                rev: Some(m.rev),
+                                props: Vec::new(),
+                                style: None,
+                                scope: Some(Scope::Merge),
+                            });
+                        }
+                    }
+                    walk(&cell.blocks, story, prefix, depth + 1, out);
+                    prefix.truncate(prefix.len() - 2);
+                }
+            }
+            prefix.pop();
+        }
+    }
+    let mut out = Vec::new();
+    walk(blocks, story, &mut Vec::new(), 0, &mut out);
+    // A nested table that starts a cell comes before the cell's own first paragraph; the sort is
+    // stable, so the changes at one place keep their table, row, cell, merge order.
+    out.sort_by(|x, y| x.a.path.cmp(&y.a.path));
+    out
+}
+
 fn changes(s: &Session) -> Vec<Change> {
     let mut out: Vec<Change> = Vec::new();
     let mk = |path: &wordcraft_doc::Path, off| Pos { story: StoryRef::Body, path: path.clone(), off };
@@ -1156,43 +1218,11 @@ fn changes(s: &Session) -> Vec<Change> {
             out.push(Change { style: Some(st.id.clone()), ..Change::format(start.clone(), start.clone(), rev, props) });
         }
     }
+    let mut containers = container_changes(&s.doc.body, StoryRef::Body).into_iter().peekable();
     for path in s.doc.para_paths(StoryRef::Body) {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
-        // A table's, row's and cell's changes sit at the start of the cell's first paragraph.
-        // At the cell's first paragraph of its own: after a nested table that starts the cell, say.
-        if let Some((tp, r, c)) = path.cell()
-            && let Some(t) = s.doc.table(StoryRef::Body, &tp)
-            && let Some(cell) = t.rows.get(r).and_then(|x| x.cells.get(c))
-            && cell.blocks.iter().position(|b| b.as_para().is_some()) == Some(path.last())
-        {
-            let row = t.rows.get(r);
-            let cell = Some(cell);
-            let found = [
-                (r == 0 && c == 0)
-                    .then(|| t.props.fmt_change.as_ref().map(|ch| (Scope::Table, ch.rev, fmt_revisions::table_diff(&t.props))))
-                    .flatten(),
-                (c == 0)
-                    .then(|| row.and_then(|x| x.props.fmt_change.as_ref().map(|ch| (Scope::Row, ch.rev, fmt_revisions::row_diff(&x.props)))))
-                    .flatten(),
-                cell.and_then(|x| x.props.fmt_change.as_ref().map(|ch| (Scope::Cell, ch.rev, fmt_revisions::cell_diff(&x.props)))),
-            ];
-            for (scope, rev, props) in found.into_iter().flatten() {
-                out.push(Change { scope: Some(scope), ..Change::format(mk(&path, 0), mk(&path, 0), rev, props) });
-            }
-            // A tracked merge or split of the cell: merged cells when the cell is in a merge after
-            // it, else split cells (Word for Windows).
-            if let Some(m) = cell.and_then(|x| x.props.merge_change) {
-                let kind = if m.v_merge.is_some() { "cellMerge" } else { "cellSplit" };
-                out.push(Change {
-                    a: mk(&path, 0),
-                    b: mk(&path, 0),
-                    kind,
-                    rev: Some(m.rev),
-                    props: Vec::new(),
-                    style: None,
-                    scope: Some(Scope::Merge),
-                });
-            }
+        while let Some(c) = containers.next_if(|c| c.a.path <= path) {
+            out.push(c);
         }
         if let Some(ch) = &p.props.fmt_change {
             out.push(Change::format(mk(&path, 0), mk(&path, p.len()), ch.rev, fmt_revisions::para_diff(&p.props)));
@@ -1232,6 +1262,7 @@ fn changes(s: &Session) -> Vec<Change> {
             out.push(Change::format(end.clone(), end, ch.0, fmt_revisions::section_diff(ch.1)));
         }
     }
+    out.extend(containers);
     if let Some(ch) = &s.doc.last_section.fmt_change {
         let end = s.doc.end_of(StoryRef::Body);
         out.push(Change::format(end.clone(), end, ch.rev, fmt_revisions::section_diff(&s.doc.last_section)));
