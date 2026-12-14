@@ -530,8 +530,8 @@ impl DocLayout {
     }
 
     /// The object a press at (x, y) grabs: a picture or shape anywhere on it, a text box on its
-    /// border (within `edge` points either side, or only outside a box too small for that, such as
-    /// a one-line caption; inside is its text, whatever lies under the box). Topmost first; objects
+    /// border (within `edge` points either side; inside a box too small for that, such as a
+    /// one-line caption, a sixth of its size; inside is its text, whatever lies under the box). Topmost first; objects
     /// behind the text only where there's no text.
     pub fn object_at(&self, page: usize, x: f32, y: f32, edge: f32) -> Option<ObjectHit> {
         self.object_at_in(page, x, y, edge, StoryRef::Body)
@@ -545,7 +545,10 @@ impl DocLayout {
         // A rotated object is grabbed on its rotated shape: the point is taken into its frame.
         let grabs = |o: &ObjectHit| {
             let pt = o.unspin(x, y);
-            let inner = if o.rect.w.min(o.rect.h) <= edge * 3.0 { 0.0 } else { edge };
+            // A box too small for the full band keeps a sixth of its size each side, so its border
+            // line (drawn on the edge) still grabs it and the middle of its line is text.
+            let small = o.rect.w.min(o.rect.h);
+            let inner = if small <= edge * 3.0 { small / 6.0 } else { edge };
             o.rect.expand(edge).contains(pt) && (o.text_box.is_none() || !o.rect.expand(-inner).contains(pt))
         };
         let cands: Vec<ObjectHit> = match story {
