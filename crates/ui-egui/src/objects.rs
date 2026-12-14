@@ -25,8 +25,7 @@
 //! its own; a press in a text box member's text puts the caret there. The canvas itself is
 //! picked where no member is.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use craft::behavior::geometry::{BoxAllow, BoxRules, BoxState, ScaleRule, SnapKind, SnapOptions, SnapSuspend, SnapTarget};
@@ -74,9 +73,10 @@ struct Drop {
 struct Preview {
     /// The pixels-per-page-point bits used by the turn preview cache.
     scale_bits: u32,
-    /// The raster identifies the drag texture even if another object takes this anchor.
-    image_hash: u64,
     image: Arc<egui::ColorImage>,
+    /// The drag's own texture, loaded on the first paint and freed with the gesture, so turned
+    /// objects (whose pixels differ at each start) leave nothing in the shared cache.
+    texture: RefCell<Option<egui::TextureHandle>>,
 }
 
 /// The object the frame's turn handle is turning: its pixels, drawn once, turned live by the box's angle.
@@ -709,7 +709,11 @@ impl ObjectGesture {
         if let (Some(pv), Some(ctx)) = (&self.preview, app.ctx.as_ref())
             && let Some(pp) = placed(body, self.to_page)
         {
-            let tex = TextureCache::texture(ctx, ("object-drag", pv.image_hash), || (*pv.image).clone());
+            let tex = pv
+                .texture
+                .borrow_mut()
+                .get_or_insert_with(|| ctx.load_texture("object-drag", (*pv.image).clone(), egui::TextureOptions::LINEAR))
+                .id();
             // A turned object's pixels fill its rotated bounds, which move with it.
             let r = preview_bounds(object);
             let moved = wordcraft_geom::Rect::new(r.x + self.rect.x - self.start.x, r.y + self.rect.y - self.start.y, r.w, r.h);
@@ -1052,11 +1056,8 @@ fn preview(app: &WordApp, layout: &DocLayout, o: &ObjectHit, scale: f32, body: &
     }
     let size = [img.width as usize, img.height as usize];
     let pixels = img.to_straight();
-    let mut hash = DefaultHasher::new();
-    size.hash(&mut hash);
-    hash.write(&pixels);
     let image = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
-    Some(Preview { scale_bits: px.to_bits(), image_hash: hash.finish(), image: Arc::new(image) })
+    Some(Preview { scale_bits: px.to_bits(), image: Arc::new(image), texture: RefCell::new(None) })
 }
 
 /// Commit a finished move as one command.
