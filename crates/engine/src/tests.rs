@@ -5485,6 +5485,90 @@ fn tracked_forward_delete_advances_only_over_the_part_of_a_cluster_that_stays() 
 }
 
 #[test]
+fn tracked_forward_word_delete_advances_past_retained_words() {
+    let original = "café beta gamma";
+    for markup in ["allMarkup", "noMarkup"] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "review.markup", json!({"value": markup}));
+
+        // Ana already deleted the first word and its trailing space. Ben's first Ctrl+Delete
+        // must step over that all-deleted range; his next one must reach and delete "beta".
+        s.author = "Ana".into();
+        let first_word_end = "café ".len();
+        s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, first_word_end) };
+        run(&mut s, "text.delete", json!({}));
+        s.author = "Ben".into();
+        s.sel = crate::Selection::caret(Pos::body(0, 0));
+
+        run(&mut s, "text.deleteWordForward", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, first_word_end)), "{markup}");
+        assert_eq!(text(&s), original, "{markup}");
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], "beta gamma", "{markup}");
+
+        let second_word_end = "café beta ".len();
+        run(&mut s, "text.deleteWordForward", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, second_word_end)), "{markup}");
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], "gamma", "{markup}");
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, first_word_end)), "{markup}");
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], "beta gamma", "{markup}");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, second_word_end)), "{markup}");
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], "gamma", "{markup}");
+    }
+}
+
+#[test]
+fn tracked_forward_word_delete_counts_retained_unicode_but_not_own_insertions() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("café next"));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    s.author = "Ana".into();
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 3}}));
+    run(&mut s, "text.insert", json!({"text": "x"}));
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+
+    // The inserted x is removed, while the original Unicode word and its space remain marked.
+    run(&mut s, "text.deleteWordForward", json!({}));
+    assert_eq!(text(&s), "café next");
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, "café ".len())));
+    assert_eq!(run(&mut s, "document.text", json!({}))["text"], "next");
+    let para = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert!(!para.text.contains('x'));
+    assert!(para.run_ranges().any(|(range, props)| props.del.is_some() && para.text[range].contains("café")));
+
+    run(&mut s, "text.deleteWordForward", json!({}));
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, "café next".len())));
+    assert_eq!(run(&mut s, "document.text", json!({}))["text"], "");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, "café ".len())));
+    assert_eq!(run(&mut s, "document.text", json!({}))["text"], "next");
+}
+
+#[test]
+fn forward_word_delete_keeps_untracked_and_explicit_selection_behavior() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("alpha beta gamma"));
+    run(&mut s, "text.deleteWordForward", json!({}));
+    assert_eq!(text(&s), "beta gamma");
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, 0)));
+    run(&mut s, "text.deleteWordForward", json!({}));
+    assert_eq!(text(&s), "gamma");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text(&s), "beta gamma");
+    assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, 0)));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(text(&s), "gamma");
+
+    let mut selected = Session::new(wordcraft_doc::Document::from_text("alpha beta"));
+    run(&mut selected, "review.trackChanges", json!({"value": true}));
+    selected.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, "alpha".len()) };
+    run(&mut selected, "text.deleteWordForward", json!({}));
+    assert_eq!(selected.sel, crate::Selection::caret(Pos::body(0, 0)));
+    assert_eq!(text(&selected), "alpha beta");
+}
+
+#[test]
 fn tracked_split_gives_the_new_paragraph_mark_to_its_author() {
     // Ben presses Enter at the end of Ana's insertion, and in the middle of it.
     for off in [None, Some(8)] {

@@ -299,9 +299,20 @@ pub(super) fn delete_word_fwd(s: &mut Session, v: &Value) -> CmdResult {
     if f.off >= para.len() {
         return delete(s, v);
     }
+    let len = para.len();
     let b = Pos { off: para.word_end(f.off), ..f.clone() };
+    let selected_bytes = b.off.saturating_sub(f.off);
     s.sel = Selection { anchor: f, focus: b };
-    delete_selection(s)?;
+    let effect = delete_selection_effect(s)?;
+    if s.doc.settings.track_changes
+        && let Some(para) = s.doc.para_at(&effect.at)
+    {
+        // Step over bytes retained as tracked deletions. Current-author insertions are removed
+        // outright, so they do not contribute to the resulting caret offset.
+        let removed_bytes = len.saturating_sub(para.len());
+        let retained_bytes = selected_bytes.saturating_sub(removed_bytes);
+        s.sel = Selection::caret(Pos { off: effect.at.off + retained_bytes, ..effect.at.clone() });
+    }
     crate::cmd::controls::restore_placeholder(s)?;
     sel_result(s)
 }
