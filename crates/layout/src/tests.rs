@@ -22847,6 +22847,37 @@ fn a_body_frame_with_x_but_no_y_keeps_its_horizontal_place() {
     assert!(at.x > body.x + 300.0, "a right-aligned frame sits at the page's right, not the margin: {} vs {}", at.x, body.x);
 }
 
+/// Such frames with no vertical position stay in the flow where their paragraphs are, one below
+/// the other and above the text after them (#10379). One with only a width starts at the margin.
+#[test]
+fn successive_body_frames_with_no_y_stay_in_order_in_the_flow() {
+    crate::test_fonts();
+    use wordcraft_doc::props::TextFrame;
+    let text = "one two three four five six seven eight nine ten";
+    for x in [340.0, 0.0] {
+        let frame = TextFrame { w: Some(150.0), x, h_anchor: "page".into(), v_anchor: "page".into(), wrap: "around".into(), ..Default::default() };
+        let mut d = Document::new();
+        for (i, t) in ["Body line", text, text, "After line"].into_iter().enumerate() {
+            let mut p = wordcraft_doc::Paragraph::with_text(t, Default::default());
+            if t == text {
+                p.props.frame = Some(frame.clone());
+            }
+            d.insert_block(StoryRef::Body, &Path::top(i), (*wordcraft_doc::para_block(p)).clone()).unwrap();
+        }
+        let l = lay(&d);
+        let at = |i: usize, off: usize| l.caret(&Pos { story: StoryRef::Body, path: Path::top(i), off }).unwrap();
+        let body = at(0, 0);
+        let mut above = body.top;
+        for i in [1, 2] {
+            let (start, end) = (at(i, 0), at(i, text.len()));
+            assert!(start.top > above, "frame at {} is not below what is above it at {above}", start.top);
+            assert!((start.x - if x > 0.0 { x } else { body.x }).abs() < 0.5, "frame with x {x} starts at {}", start.x);
+            above = end.top;
+        }
+        assert!(at(3, 0).top > above, "the text after the frames is below them");
+    }
+}
+
 /// Body text after a page-anchored text frame wraps around the frame as its wrap mode says:
 /// below it for `notBeside`, beside it for `around`.
 #[test]

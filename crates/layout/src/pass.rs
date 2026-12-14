@@ -261,6 +261,7 @@ fn new_page_builder<'p>(
         framed: Vec::new(),
         settle,
         column_lines: None,
+        frame_column: None,
     }
 }
 

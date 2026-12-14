@@ -6,7 +6,7 @@ use super::floats::{
     fitting, float_rect, floating, late_floats, left_out_objects, place_late, place_objects, rel_exclusions, wrap_area,
 };
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
-use super::page::{PageBuilder, PageFrame, item_bottom};
+use super::page::{FrameColumn, PageBuilder, PageFrame, item_bottom};
 use super::placed::Placed;
 use super::table_flow::table_start_need;
 use super::{
@@ -15,11 +15,13 @@ use super::{
 };
 #[cfg(test)]
 use crate::WRAP_RELAYS;
+use wordcraft_doc::para::Float;
+use wordcraft_doc::props::TextFrame;
 
 /// A body paragraph. One after a paragraph whose mark is hidden goes on from that one's last line,
 /// as Word shows them, on one line (#3986): see [`Joint`].
 pub(crate) fn place_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: usize, body_top: f32) {
-    if place_page_text_frame(ctx, pb, p, block) {
+    if place_page_text_frame(ctx, pb, p, block, body_top) {
         return;
     }
     let joint = pb.joint.take().filter(|j| !pb.web && j.next == block && j.page == pb.pages.len() && j.col == pb.col);
@@ -100,11 +102,10 @@ fn unjoin(ctx: &mut Ctx, p: &Paragraph) {
 }
 
 /// A body frame anchored to the page, placed at its page position. One with no vertical offset or
-/// alignment and no horizontal placement either (`<w:framePr w:wrap="around"/>` reads as page
-/// anchors at 0) stays where its paragraph is, in the text flow, as Word lays it out (#10287).
-/// A frame that does place itself across (an x offset, an x alignment or a width) is placed at
-/// its x even with no vertical position, as it was before #10287's fix (#10379).
-fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: usize) -> bool {
+/// alignment (`<w:framePr w:wrap="around"/>` reads as page anchors at 0) stays where its
+/// paragraph is, in the text flow, as Word lays it out (#10287). There it still takes the place
+/// across its frame gives it ([`flow_frame_column`]).
+fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: usize, body_top: f32) -> bool {
     if pb.web {
         return false;
     }
@@ -113,8 +114,12 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         return false;
     }
     let float = frame_float(&fr);
-    if fr.y.abs() < 0.01 && float.v_align.is_none() && fr.x.abs() < 0.01 && float.h_align.is_none() && fr.w.is_none() {
-        return false;
+    if fr.y.abs() < 0.01 && float.v_align.is_none() {
+        let Some(column) = flow_frame_column(ctx, pb, &fr, &float) else { return false };
+        pb.frame_column = Some(column);
+        place_para_alone(ctx, pb, p, block, body_top);
+        pb.frame_column = None;
+        return true;
     }
     let width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
     let label = ctx.next_label(p);
@@ -195,6 +200,20 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     pb.framed.extend(own.iter().map(|a| a.0));
     pb.excl.extend(own);
     true
+}
+
+/// Where a page-anchored body frame that stays in the flow goes across: at its x offset or x
+/// alignment, and as wide as it says (#10379). `None` for a frame that says neither.
+fn flow_frame_column(ctx: &Ctx, pb: &PageBuilder, fr: &TextFrame, float: &Float) -> Option<FrameColumn> {
+    let w = fr.w.map(|w| w.clamp(1.0, 1584.0));
+    // Both kinds of page: the paragraph may move on to the next one.
+    let x = (fr.x.abs() >= 0.01 || float.h_align.is_some()).then(|| {
+        [1, 2].map(|number| {
+            let page = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number, mirror: ctx.mirror };
+            float_rect(Some(page), (pb.col_x(), pb.col_w()), pb.y, w.unwrap_or_else(|| pb.col_w()), 0.0, float).x
+        })
+    });
+    (x.is_some() || w.is_some()).then_some(FrameColumn { x, w })
 }
 
 /// Most times a page-anchored framed paragraph is laid out again for its own floats' wrap areas:
@@ -1133,7 +1152,7 @@ fn line_numbers(ctx: &mut Ctx, pb: &mut PageBuilder, pl: &ParaLayout, (l0, l1): 
                 para: num.clone(),
                 l0: 0,
                 l1: 1,
-                x: pb.col_x() - dist - w,
+                x: pb.column_x() - dist - w,
                 y: ly,
                 turn: TextDirection::Horizontal,
             });
