@@ -167,6 +167,8 @@ pub struct Session {
     untitled: u32,
     /// `rev` when the document was made, for [`Session::is_untouched_blank`].
     made_rev: u64,
+    /// Bumped by every password change ([`Session::password_rev`]); not a revision of the text.
+    password_rev: u64,
     /// What Restrict Editing's outright refusals depend on, for greying out commands
     /// ([`Session::why_disabled`]): computed once per document, revision and author instead of
     /// for every button on every frame.

@@ -98,6 +98,19 @@ impl Session {
         };
     }
 
+    /// How many times the save password changed ([`Session::note_password_change`]). A password
+    /// change is part of what a save writes, but not a new revision of the text, so windows on the
+    /// document keep their selections ([`Session::put_view`] checks only [`Session::rev`]).
+    pub fn password_rev(&self) -> u64 {
+        self.password_rev
+    }
+
+    /// Note that the save password changed: the document is unsaved, its text unchanged.
+    pub fn note_password_change(&mut self) {
+        self.password_rev = self.password_rev.wrapping_add(1);
+        self.dirty = true;
+    }
+
     pub fn touch(&mut self) {
         self.rev = self.rev.wrapping_add(1);
         self.dirty = true;
