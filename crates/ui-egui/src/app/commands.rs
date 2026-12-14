@@ -307,10 +307,16 @@ impl WordApp {
             // Like a failed native save, a failed serialization or delivery keeps the save stamps.
             // A Save while an earlier one of the same text is still unanswered finds the document
             // marked saved by that one: if both fail, it is as unsaved as before the first.
+            // An export is a copy, and so is a save in a format that doesn't keep everything (a
+            // page image, plain text): the document itself still has unsaved changes. So only a
+            // save that will itself be marked saved carries the in-flight flag over; a lossy one
+            // puts back the flag it saw.
+            let marked_saved = matches!(id, "file.save" | "file.saveAs") && !as_copy && keeps_everything(&name);
             let dirty_before = self.session.dirty
-                || self.saves_in_flight.iter().any(|s| {
-                    s.marked_saved && s.document == self.session.document_id() && s.rev == crate::save_state(&self.session) && s.dirty_before
-                });
+                || (marked_saved
+                    && self.saves_in_flight.iter().any(|s| {
+                        s.marked_saved && s.document == self.session.document_id() && s.rev == crate::save_state(&self.session) && s.dirty_before
+                    }));
             let before_stamp = (
                 self.session.doc.settings.zoom,
                 self.session.doc.core.last_modified_by.clone(),
@@ -341,9 +347,6 @@ impl WordApp {
                 }
             };
             self.restore_copy_stamps(as_copy, &before_stamp);
-            // An export is a copy, and so is a save in a format that doesn't keep everything (a
-            // page image, plain text): the document itself still has unsaved changes.
-            let marked_saved = matches!(id, "file.save" | "file.saveAs") && !as_copy && keeps_everything(&name);
             // The ticket's answer may be a failure: what the save stamped is put back then (`settle_saves`).
             // A copy already restored its stamps above, so settling it leaves the document's own stamps alone.
             let undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>> =
