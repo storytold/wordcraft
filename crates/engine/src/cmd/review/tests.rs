@@ -2615,3 +2615,101 @@ fn ordinary_tracked_header_edit_preserves_slot_on_reject_and_accept_all() {
         assert!(f_para.mark.ins.is_none());
     }
 }
+
+/// Accept/Reject All drops a header or footer part only when the section break holding its last
+/// reference goes with the resolution: afterwards the document's headers and footers are exactly
+/// the ones the resolved sections refer to (plus a part nothing referred to before, which stays),
+/// in memory. Shared parts, parts a following section inherits, and every live slot stay, and
+/// Undo brings the dropped parts back.
+#[test]
+fn resolve_all_reclaims_only_header_footer_parts_whose_last_section_went() {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+    use wordcraft_doc::{Block, CharProps, Paragraph, PartKind, Revision, RevisionKind};
+
+    let header = |d: &mut Document, kind: PartKind, text: &str| {
+        d.add_part(kind, vec![Arc::new(Block::Para(Paragraph::with_text(text, CharProps::default())))])
+    };
+    let sect = |headers: HeaderSet, footers: HeaderSet| Some(Box::new(SectionProps { headers, footers, ..SectionProps::default() }));
+    let hf_parts = |d: &Document| -> BTreeSet<u32> {
+        d.parts.iter().filter(|(_, p)| matches!(p.kind, PartKind::Header | PartKind::Footer)).map(|(id, _)| *id).collect()
+    };
+    let refs = |d: &Document| -> BTreeSet<u32> { d.header_footer_refs().into_iter().collect() };
+
+    // (label, document, part nothing refers to, parts referred to after Accept All, after Reject All)
+    let mut cases: Vec<(&str, Document, u32, BTreeSet<u32>, BTreeSet<u32>)> = Vec::new();
+
+    // Position: a deleted break between two sections with their own headers and footers and a
+    // shared first-page header.
+    {
+        let mut d = Document::new();
+        d.revisions.push(Revision::new(RevisionKind::Delete, "Ann", "2026-12-01T10:00:00Z"));
+        let (h0, f0, h1, f1) = (
+            header(&mut d, PartKind::Header, "H0"),
+            header(&mut d, PartKind::Footer, "F0"),
+            header(&mut d, PartKind::Header, "H1"),
+            header(&mut d, PartKind::Footer, "F1"),
+        );
+        let shared = header(&mut d, PartKind::Header, "Shared");
+        let stray = header(&mut d, PartKind::Header, "Stray");
+        let mut brk = Paragraph::with_text("one", CharProps::default());
+        brk.section = sect(HeaderSet { default: Some(h0), first: Some(shared), even: None }, HeaderSet { default: Some(f0), ..Default::default() });
+        brk.mark.del = Some(0);
+        d.body = vec![Arc::new(Block::Para(brk)), Arc::new(Block::Para(Paragraph::with_text("two", CharProps::default())))];
+        d.last_section.headers = HeaderSet { default: Some(h1), first: Some(shared), even: None };
+        d.last_section.footers.default = Some(f1);
+        cases.push(("position", d, stray, [h1, f1, shared].into(), [h0, f0, h1, f1, shared].into()));
+    }
+    // Position, inserted: an inserted break whose section owns its header; the following section
+    // links its footer to it, so that footer is inherited and stays.
+    {
+        let mut d = Document::new();
+        d.revisions.push(Revision::new(RevisionKind::Insert, "Ann", "2026-12-01T10:00:00Z"));
+        let (h0, f0, h1) = (header(&mut d, PartKind::Header, "H0"), header(&mut d, PartKind::Footer, "F0"), header(&mut d, PartKind::Header, "H1"));
+        let stray = header(&mut d, PartKind::Footer, "Stray");
+        let mut brk = Paragraph::with_text("one", CharProps::default());
+        brk.section = sect(HeaderSet { default: Some(h0), ..Default::default() }, HeaderSet { default: Some(f0), ..Default::default() });
+        brk.mark.ins = Some(0);
+        d.body = vec![Arc::new(Block::Para(brk)), Arc::new(Block::Para(Paragraph::with_text("two", CharProps::default())))];
+        d.last_section.headers.default = Some(h1);
+        cases.push(("position-inserted", d, stray, [h0, f0, h1].into(), [h1, f0].into()));
+    }
+    // Delete final: the last section break and the final section's text are deleted; the final
+    // section keeps its own header, the deleted section's goes.
+    {
+        let mut d = Document::new();
+        d.revisions.push(Revision::new(RevisionKind::Delete, "Ann", "2026-12-01T10:00:00Z"));
+        let (h0, f0, h1, h2) = (
+            header(&mut d, PartKind::Header, "H0"),
+            header(&mut d, PartKind::Footer, "F0"),
+            header(&mut d, PartKind::Header, "H1"),
+            header(&mut d, PartKind::Header, "H2"),
+        );
+        let stray = header(&mut d, PartKind::Header, "Stray");
+        let del = CharProps { del: Some(0), ..Default::default() };
+        let mut first = Paragraph::with_text("one", CharProps::default());
+        first.section = sect(HeaderSet { default: Some(h0), ..Default::default() }, HeaderSet { default: Some(f0), ..Default::default() });
+        let mut brk = Paragraph::with_text("two", del.clone());
+        brk.section = sect(HeaderSet { default: Some(h1), ..Default::default() }, HeaderSet::default());
+        brk.mark = del.clone();
+        d.body = vec![Arc::new(Block::Para(first)), Arc::new(Block::Para(brk)), Arc::new(Block::Para(Paragraph::with_text("three", del)))];
+        d.last_section.headers.default = Some(h2);
+        cases.push(("deletefinal", d, stray, [h0, f0, h2].into(), [h0, f0, h1, h2].into()));
+    }
+
+    for (label, doc, stray, accepted, rejected) in cases {
+        let before = hf_parts(&doc);
+        for (accept, want) in [(true, accepted.clone()), (false, rejected)] {
+            let what = if accept { "accept" } else { "reject" };
+            let mut s = Session::new(doc.clone());
+            s.run(if accept { "review.acceptAll" } else { "review.rejectAll" }, &json!({})).unwrap();
+            assert_eq!(refs(&s.doc), want, "{label}/{what}: the sections refer to the endpoint's parts");
+            let mut kept = want.clone();
+            kept.insert(stray);
+            assert_eq!(hf_parts(&s.doc), kept, "{label}/{what}: only parts whose last reference went are dropped");
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(hf_parts(&s.doc), before, "{label}/{what}: undo brings the parts back");
+        }
+    }
+}

@@ -575,6 +575,50 @@ impl Document {
         gone
     }
 
+    /// The header and footer part ids some section refers to: the body's section breaks (in
+    /// tables too), the last section, and the earlier properties a pending section change keeps.
+    /// One pass over the body's paragraphs.
+    pub fn header_footer_refs(&self) -> std::collections::HashSet<u32> {
+        let mut out = std::collections::HashSet::new();
+        let mut add = |mut sec: &SectionProps| {
+            loop {
+                for set in [&sec.headers, &sec.footers] {
+                    out.extend([set.default, set.first, set.even].into_iter().flatten());
+                }
+                match sec.fmt_change.as_deref() {
+                    Some(ch) => sec = &ch.old,
+                    None => break,
+                }
+            }
+        };
+        add(&self.last_section);
+        let mut stack: Vec<&Block> = self.body.iter().map(|b| &**b).collect();
+        while let Some(b) = stack.pop() {
+            match b {
+                Block::Para(p) => {
+                    if let Some(sec) = p.section.as_deref() {
+                        add(sec);
+                    }
+                }
+                Block::Table(t) => stack.extend(t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| c.blocks.iter().map(|b| &**b))),
+            }
+        }
+        out
+    }
+
+    /// Drop the header and footer parts among `was_referenced` (an earlier
+    /// [`Self::header_footer_refs`]) that no section refers to any more. Parts nothing referred to
+    /// before, and every part still referred to, stay. Returns how many went.
+    pub fn reclaim_header_footer_parts(&mut self, was_referenced: &std::collections::HashSet<u32>) -> usize {
+        if was_referenced.is_empty() {
+            return 0;
+        }
+        let live = self.header_footer_refs();
+        let before = self.parts.len();
+        self.parts.retain(|id, p| !(matches!(p.kind, PartKind::Header | PartKind::Footer) && was_referenced.contains(id) && !live.contains(id)));
+        before - self.parts.len()
+    }
+
     /// The chains of linked text boxes (Create Link), each in order from the box holding the
     /// text: every chain has two or more boxes. A link to a part that isn't a text box, a box
     /// already linked from another, or links running in a circle are ignored (those boxes show

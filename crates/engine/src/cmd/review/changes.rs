@@ -403,6 +403,7 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     let mut offsets = [&s.sel.anchor, &s.sel.focus].map(|end| resolved_offset(s, end, resolution));
     s.sel.anchor.off = offsets[0];
     s.sel.focus.off = offsets[1];
+    let hf_before = s.doc.header_footer_refs();
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
     for st in stories {
         for path in s.doc.para_paths(st).into_iter().rev() {
@@ -446,6 +447,9 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
             resolve_loose_blocks(blocks, resolution)?;
         }
     }
+    // Headers and footers whose last section went with a resolved section break go too; shared
+    // ones and those still in use stay.
+    s.doc.reclaim_header_footer_parts(&hf_before);
     // Keep revision entries still referenced by surviving stories or metadata (e.g., Ruby or
     // content-control run properties) and compact/remap the table; clear it directly when none
     // survive.
