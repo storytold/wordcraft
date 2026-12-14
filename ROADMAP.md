@@ -165,6 +165,7 @@ Ranked, to beta (detail and remaining milestones in [docs/roadmap.md](docs/roadm
 
 ## Progress log
 
+- 2026-12-06: Security: a hyperlink followed with Ctrl+click has the characters a Windows command line acts on (`|`, `<`, `>`, `(`, `)`, `^`, quotes and spaces) percent-encoded before it is handed to the system: under WSL the browser crate starts links through `cmd.exe /c start`, so `https://x/a|calc` would have run a program. Readiness unchanged.
 - 2026-11-23: A double-click in a footnote or endnote selects the word, and a triple-click the paragraph, as in the body (#6290). The canvas took any story other than the body or a text box, outside the header and footer area, for a header or footer being left: the press selected nothing and the release ran Close Header and Footer, putting the caret back in the body.
 - 2026-11-17: Review › Compare: a paragraph taken from the revised document keeps its list. Its list reference was the revised document's own id, which in the result named another list or none, so the number was lost or wrong; it now names the result's list, the original's where the definitions match, so the numbers continue (#6900). Readiness unchanged.
 
