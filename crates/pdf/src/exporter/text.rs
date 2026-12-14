@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 
 use super::{
-    ContentTag, Exporter, FaceRef, Fill, FillRule, KrillaGlyph, Node, Point, Rect, Rgb, Role, SpanTag, Stroke, Surface, Transform, baseline,
-    cluster_ends, fill, glyph_id, glyph_outlines, left_to_right, norm, ok, paint_of, rect_path, rgb, split_clusters_with_actual, visual_order,
+    ContentTag, Exporter, FaceRef, Fill, FillRule, KrillaGlyph, Point, Rect, Rgb, Role, SpanTag, Stroke, Surface, Transform, baseline, cluster_ends,
+    fill, glyph_id, glyph_outlines, left_to_right, norm, ok, paint_of, push_text, rect_path, rgb, split_clusters_with_actual, visual_order,
 };
 
 /// How a run of glyphs is painted: its colour, opacity and synthetic bold and italic.
@@ -92,7 +92,7 @@ impl Exporter<'_> {
         glyphs: &[(u32, f32, f32)],
         style: GlyphPaint,
         (text, known): (&str, &[std::ops::Range<usize>]),
-        para_tag: Option<usize>,
+        para_tag: Option<(usize, Option<&str>)>,
     ) {
         let GlyphPaint { color, alpha, bold, italic } = style;
         if !size.is_finite() || size <= 0.0 || size > 5000.0 {
@@ -185,14 +185,14 @@ impl Exporter<'_> {
         };
         match font {
             Some(font) => match para_tag.filter(|_| self.opts.tagged) {
-                Some(idx) => {
+                Some((idx, lang)) => {
                     for (seg_range, actual) in glyph_segments(&placed, &actual_spans) {
                         if let Some(seg) = placed.get(seg_range) {
                             let id = s.start_tagged(ContentTag::Span(SpanTag::empty().with_actual_text(actual)));
                             draw_segment(s, &font, seg);
                             s.end_tagged();
                             if let Some(e) = self.tags.get_mut(idx) {
-                                e.children.push(Node::Leaf(id));
+                                push_text(&mut e.children, id, lang);
                             }
                         }
                     }
@@ -206,7 +206,7 @@ impl Exporter<'_> {
                     }
                 };
                 match para_tag.filter(|_| self.opts.tagged) {
-                    Some(idx) => self.tagged(s, Role::Para(idx), None, |_, s| draw_outlines(s)),
+                    Some((idx, lang)) => self.tagged(s, Role::Para(idx, lang), None, |_, s| draw_outlines(s)),
                     None => draw_outlines(s),
                 }
             }

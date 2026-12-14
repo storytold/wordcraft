@@ -47,6 +47,8 @@ pub enum Draw {
         /// The text these glyphs show (for PDF text extraction), and the hyperlink.
         text: String,
         link: Option<String>,
+        /// Proofing language when it differs from the document language in a tagged export.
+        lang: Option<String>,
         /// Byte range of `text` each glyph shows (one per glyph; a ligature's range covers all
         /// its characters). Empty when unknown: the PDF writer then guesses from the font.
         ranges: Vec<std::ops::Range<usize>>,

@@ -1,6 +1,23 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::{ArtifactType, DocPath, Document, Draw, GraphicKind, Node, NonZeroU32, StoryRef, TableHeaderScope, Tag, TagGroup, TagKind, TagTree};
+use super::{
+    ArtifactType, DocPath, Document, Draw, GraphicKind, Identifier, Node, NonZeroU32, StoryRef, TableHeaderScope, Tag, TagGroup, TagKind, TagTree,
+};
+
+/// Keep adjacent pieces of the same language together under their paragraph or link.
+pub(crate) fn push_text(children: &mut Vec<Node>, id: Identifier, lang: Option<&str>) {
+    let Some(lang) = lang else {
+        children.push(Node::Leaf(id));
+        return;
+    };
+    if let Some(Node::Group(group)) = children.last_mut()
+        && matches!(&group.tag, TagKind::Span(tag) if tag.lang() == Some(lang))
+    {
+        group.push(id);
+    } else {
+        children.push(Node::Group(TagGroup::with_children(Tag::Span.with_lang(Some(lang.to_owned())), vec![Node::Leaf(id)])));
+    }
+}
 
 /// A chart's or diagram's alt text: its own, else what it is ("chart", "diagram").
 pub(crate) fn graphic_alt(alt: &str, kind: GraphicKind) -> &str {
@@ -49,7 +66,7 @@ pub(crate) struct TagEntry {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Role<'a> {
     /// Paragraph content of the structure entry at this index.
-    Para(usize),
+    Para(usize, Option<&'a str>),
     /// Header/footer, decorations: not part of the structure.
     Artifact(ArtifactType),
     /// A figure (its own `Figure`), optionally anchored to `(story, path)`.

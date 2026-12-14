@@ -3,7 +3,7 @@ use super::glyphs::{baseline, cluster_ends, glyph_id, glyph_outlines, left_to_ri
 use super::options::{PdfError, PdfOptions};
 use super::paint::{append_path, fill, grown, norm, ok, paint_fill, pdf_line_cap, rect_path, shape_effects, shape_path};
 use super::picture::{Vector, build_vector, load_image, paint_of, vector_picture};
-use super::tags::{Role, TagEntry, build_tag_tree, figure_alt, graphic_alt, holds_picture, holds_text};
+use super::tags::{Role, TagEntry, build_tag_tree, figure_alt, graphic_alt, holds_picture, holds_text, push_text};
 use super::{
     Annotation, Arc, Artifact, ArtifactType, ClKind, ContentTag, DocLayout, DocPath, Document, Draw, FaceRef, Fill, FillRule, Font, HashMap, HashSet,
     Identifier, Image, InlineObject, ItemDisplay, KrillaGlyph, LineCap, LineEnd, LineJoin, LineStyle, LinkAnnotation, Node, NonZeroU16, Outline,
@@ -170,12 +170,12 @@ impl Exporter<'_> {
                 f(self, s);
                 s.end_tagged();
             }
-            Role::Para(i) => {
+            Role::Para(i, lang) => {
                 let id = s.start_tagged(ContentTag::Span(SpanTag::empty()));
                 f(self, s);
                 s.end_tagged();
                 if let Some(e) = self.tags.get_mut(i) {
-                    e.children.push(Node::Leaf(id));
+                    push_text(&mut e.children, id, lang);
                 }
             }
             Role::Figure(source) => {
@@ -238,25 +238,27 @@ impl Exporter<'_> {
 
     /// Attach a paragraph's marked-content `id` to its `Tag::Link` group when `draw` recorded a
     /// link rectangle, or directly to the paragraph entry otherwise.
-    fn attach_para_link(&mut self, idx: usize, id: Identifier) {
+    fn attach_para_link(&mut self, idx: usize, id: Identifier, lang: Option<&str>) {
         if let Some(li) = self.last_link.take()
             && let Some(link) = self.links.get_mut(li)
         {
             if let Some((p_idx, c_idx)) = link.tag
                 && let Some(Node::Group(g)) = self.tags.get_mut(p_idx).and_then(|e| e.children.get_mut(c_idx))
             {
-                g.push(Node::Leaf(id));
+                push_text(&mut g.children, id, lang);
                 return;
             }
             if let Some(e) = self.tags.get_mut(idx) {
                 let c_idx = e.children.len();
-                e.children.push(Node::Group(TagGroup::with_children(Tag::Link, vec![Node::Leaf(id)])));
+                let mut group = TagGroup::new(Tag::Link);
+                push_text(&mut group.children, id, lang);
+                e.children.push(Node::Group(group));
                 link.tag = Some((idx, c_idx));
                 return;
             }
         }
         if let Some(e) = self.tags.get_mut(idx) {
-            e.children.push(Node::Leaf(id));
+            push_text(&mut e.children, id, lang);
         }
     }
 
@@ -281,15 +283,22 @@ impl Exporter<'_> {
     /// (structure entry `idx`), pictures and figures on their own, anything else an artifact.
     fn line_item(&mut self, s: &mut Surface, d: &Draw, idx: usize, story: StoryRef, path: &DocPath) {
         match d {
-            Draw::Glyphs { link: Some(_), .. } if self.opts.tagged && self.opts.links => {
+            Draw::Glyphs { link: Some(_), lang, .. } if self.opts.tagged && self.opts.links => {
                 self.last_link = None;
                 let id = s.start_tagged(ContentTag::Span(SpanTag::empty()));
                 self.draw(s, d);
                 s.end_tagged();
-                self.attach_para_link(idx, id);
+                self.attach_para_link(idx, id, lang.as_deref());
             }
             Draw::Glyphs { .. } => self.draw_glyphs_item(s, d, Some(idx)),
-            Draw::Turned { .. } => self.tagged(s, Role::Para(idx), None, |me, s| me.draw(s, d)),
+            Draw::Turned { x, y, turn, items } if ok(*x) && ok(*y) => {
+                let [a, b, c, d, e, f] = Draw::turn_matrix(*turn, *x, *y);
+                s.push_transform(&Transform::from_row(a, b, c, d, e, f));
+                for item in items {
+                    self.line_item(s, item, idx, story, path);
+                }
+                s.pop();
+            }
             // A picture marked decorative: an artifact screen readers skip.
             Draw::Image { decorative: true, .. } => self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| me.draw(s, d)),
             Draw::Image { alt, .. } => self.tagged(s, Role::Figure(Some((story, path))), Some(alt), |me, s| me.draw(s, d)),
@@ -308,7 +317,14 @@ impl Exporter<'_> {
             }
             // A turned text box's line: still the paragraph's text. A rotated shape
             // without text falls to the artifacts below.
-            Draw::Rotated { items, .. } if items.iter().any(holds_text) => self.tagged(s, Role::Para(idx), None, |me, s| me.draw(s, d)),
+            Draw::Rotated { cx, cy, spin, items } if ok(*cx) && ok(*cy) && items.iter().any(holds_text) => {
+                let [a, b, c, d, e, f] = spin.matrix(*cx, *cy);
+                s.push_transform(&Transform::from_row(a, b, c, d, e, f));
+                for item in items {
+                    self.line_item(s, item, idx, story, path);
+                }
+                s.pop();
+            }
             // An inline chart, diagram or described shape: its text is part of the figure, not the paragraph.
             Draw::Figure { alt, kind, draws: inner } => self.tagged(s, Role::Figure(Some((story, path))), Some(figure_alt(alt, *kind)), |me, s| {
                 for d in inner {

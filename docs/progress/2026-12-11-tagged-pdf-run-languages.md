@@ -1,0 +1,1 @@
+- 2026-12-11 · Tagged PDF exports mark proofing-language changes within paragraphs and links so a screen reader can switch pronunciation for those words (#7438).
