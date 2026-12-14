@@ -508,6 +508,46 @@ fn resolve_container_mark_deletions(blocks: &mut wordcraft_doc::Blocks, mut last
     *blocks = out_rev;
 }
 
+/// Records, in one iterative postorder pass over `root`, whether each block subtree contains
+/// a tracked-deleted run or paragraph mark (the predicate [`block_has_deletions`] computes by
+/// walking a whole subtree). Keyed by block address so the mutation pass in
+/// [`accept_container_deletions`] can consult the recorded result for each table instead of
+/// re-walking that table subtree: nested tables otherwise restart the search at every level.
+fn subtree_deletion_map(root: &wordcraft_doc::Blocks) -> std::collections::HashMap<usize, bool> {
+    let mut map: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
+    let mut stack: Vec<(&Block, bool)> = root.iter().map(|b| (&**b, false)).collect();
+    while let Some((blk, expanded)) = stack.pop() {
+        let key = std::ptr::from_ref(blk) as usize;
+        if !expanded {
+            if map.contains_key(&key) {
+                continue;
+            }
+            stack.push((blk, true));
+            if let Block::Table(t) = blk {
+                for cell in t.rows.iter().flat_map(|r| r.cells.iter()) {
+                    for child in cell.blocks.iter().map(|x| &**x) {
+                        if !map.contains_key(&(std::ptr::from_ref(child) as usize)) {
+                            stack.push((child, false));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let has = match blk {
+            Block::Para(p) => p.mark.del.is_some() || p.runs.iter().any(|r| r.props.del.is_some()),
+            Block::Table(t) => t
+                .rows
+                .iter()
+                .flat_map(|r| r.cells.iter())
+                .flat_map(|c| c.blocks.iter())
+                .any(|child| map.get(&(std::ptr::from_ref(&**child) as usize)).copied().unwrap_or(false)),
+        };
+        map.insert(key, has);
+    }
+    map
+}
+
 /// Accepts pre-existing tracked deletions across `root` and all nested table cells iteratively
 /// (without recursion depth caps): compacts deleted runs in one pass per paragraph and coalesces
 /// consecutive deleted-mark joins linearly.
@@ -518,6 +558,7 @@ fn accept_container_deletions(
     deleted_notes: &mut std::collections::HashSet<u32>,
     deleted_boxes: &mut std::collections::HashSet<u32>,
 ) {
+    let deletion_map = subtree_deletion_map(root);
     let mut stack: Vec<(&mut wordcraft_doc::Blocks, Option<&mut wordcraft_doc::section::SectionProps>)> = vec![(root, last_section)];
     while let Some((blocks, last_sect)) = stack.pop() {
         let mut any_mark_del = false;
@@ -538,7 +579,7 @@ fn accept_container_deletions(
         }
         for b in blocks.iter_mut() {
             if b.as_table().is_some()
-                && block_has_deletions(b)
+                && deletion_map.get(&(Arc::as_ptr(b) as usize)).copied().unwrap_or_else(|| block_has_deletions(b))
                 && let Block::Table(t) = Arc::make_mut(b)
             {
                 for row in &mut t.rows {
