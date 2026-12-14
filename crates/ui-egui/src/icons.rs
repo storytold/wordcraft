@@ -28,6 +28,7 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
     ("alignRight", include_bytes!("../icons/alignRight.svg")),
     ("alignText", include_bytes!("../icons/alignText.svg")),
     ("altText", include_bytes!("../icons/altText.svg")),
+    ("anchor", include_bytes!("../icons/anchor.svg")),
     ("arrangeAll", include_bytes!("../icons/arrangeAll.svg")),
     ("autofit", include_bytes!("../icons/autofit.svg")),
     ("bibliography", include_bytes!("../icons/bibliography.svg")),
