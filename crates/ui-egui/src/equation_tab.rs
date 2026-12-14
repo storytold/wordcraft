@@ -281,20 +281,25 @@ fn quick_symbols_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
 /// Compact one-click equation tools and the full existing category galleries.
 pub(crate) fn quick_toolbar(ui: &mut Ui, app: &mut WordApp) {
     Row::new().wrap(true).gap(Gap::Tight).show(ui, |ui, _| {
-        quick_insert_button(ui, app, "frac.stacked", "Quick fraction", "⬚/⬚");
-        quick_insert_button(ui, app, "script.sup", "Superscript", "⬚^⬚");
-        quick_insert_button(ui, app, "rad.sqrt", "Square Root", "√⬚");
-        let integral_picture = STRUCTURES
-            .iter()
-            .flat_map(|gallery| gallery.sections.iter().flat_map(|(_, templates)| templates.iter()))
-            .find(|template| template.id == "int.plain")
-            .map_or("∫", |template| template.linear);
-        quick_insert_button(ui, app, "int.plain", "Integral", integral_picture);
+        for (id, label) in [("frac.stacked", "Quick fraction"), ("script.sup", "Superscript"), ("rad.sqrt", "Square Root"), ("int.plain", "Integral")]
+        {
+            let picture = structure_picture(id).expect("quick toolbar structure has a gallery template");
+            quick_insert_button(ui, app, id, label, picture);
+        }
         let structures = Button::new(tl!("More structures").to_string()).tooltip(tl!("More structures").to_string());
         let _ = menu_button(ui, structures, tl!("More structures").to_string(), None, |ui, cx| quick_structures_menu(ui, cx, app));
         let symbols = Button::new(tl!("Symbols").to_string()).icon(crate::icons::spec("symbol"));
         let _ = menu_button(ui, symbols, tl!("Symbols").to_string(), None, |ui, cx| quick_symbols_menu(ui, cx, app));
     });
+}
+
+/// The compact toolbar reuses the canonical gallery preview for each insertion ID.
+fn structure_picture(id: &str) -> Option<&'static str> {
+    STRUCTURES
+        .iter()
+        .flat_map(|gallery| gallery.sections.iter().flat_map(|(_, templates)| templates.iter()))
+        .find(|template| template.id == id)
+        .map(|template| template.linear)
 }
 
 /// The ready-made equations (Insert › Equation and Equation › Equation).
@@ -477,6 +482,13 @@ pub fn show(row: &mut RibbonRow<'_>, app: &mut WordApp) {
 
 #[cfg(test)]
 mod placeholder_tests {
+    #[test]
+    fn quick_toolbar_previews_resolve_each_insertion_template() {
+        for id in ["frac.stacked", "script.sup", "rad.sqrt", "int.plain"] {
+            assert!(super::structure_picture(id).is_some(), "missing quick-toolbar template for {id}");
+        }
+    }
+
     #[test]
     fn compact_gallery_columns_fit_narrow_popups() {
         assert_eq!(super::fit_columns(240.0, 72.0, 5), 3);
