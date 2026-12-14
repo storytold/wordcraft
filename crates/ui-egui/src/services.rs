@@ -14,7 +14,7 @@ pub struct Services {
     /// Web: forget a stored font (its stored file name) once the user removes it.
     pub forget_font: Option<Box<dyn Fn(&str)>>,
     /// Web: request browser to query and load local installed fonts (`window.queryLocalFonts()`).
-    pub load_system_fonts: Option<Box<dyn Fn()>>,
+    pub load_system_fonts: Option<Box<dyn Fn(std::collections::BTreeSet<String>)>>,
     /// Desktop: File › Options › General › Make WordCraft the default for Word documents (#295),
     /// only from that button (never a programmatic command). Windows opens the Settings app's
     /// Default apps page (apps can't set defaults themselves); Linux and BSD set it with
@@ -32,4 +32,6 @@ pub struct Services {
     /// Google Drive can sign in and open and save documents; unset (tests, headless, web), every
     /// `ui.drive.*` command answers that Drive isn't available and nothing touches the network.
     pub drive_profile: Option<std::path::PathBuf>,
+    /// Desktop (Linux/BSD): publish `text` to the X11/Wayland primary selection (#6473).
+    pub set_primary_text: Option<Box<dyn Fn(&str) -> bool>>,
 }

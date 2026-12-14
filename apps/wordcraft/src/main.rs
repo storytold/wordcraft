@@ -24,6 +24,8 @@ mod launch_profile;
 mod native_menu;
 mod nightly_session;
 mod prefs;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod primary;
 mod process_identity;
 mod profile_root;
 mod region;
@@ -377,6 +379,8 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
         intake: Some(intake),
         // File › Google Drive reads its OAuth client from `google-drive.json` here (docs/google-drive.md).
         drive_profile: wordcraft_control_key::settings_dir(),
+        #[cfg(all(unix, not(target_os = "macos")))]
+        set_primary_text: Some(Box::new(primary::set)),
         ..Default::default()
     }
 }
