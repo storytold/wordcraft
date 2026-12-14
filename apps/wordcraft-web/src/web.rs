@@ -23,6 +23,7 @@ use wordcraft_ui_egui::prefs::Prefs;
 use wordcraft_ui_egui::{Services, WordApp};
 
 mod font_store;
+mod local_font_status;
 const CANVAS_ID: &str = "wordcraft_canvas";
 const LOADING_ID: &str = "wordcraft_loading";
 
@@ -384,11 +385,14 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>, pre
         let mut skipped = SkippedFonts::default();
         // Fonts read but left out by a byte limit or refused by the font database (not duplicates).
         let mut left_out = 0usize;
+        // Fonts looked at: a limit can stop the scan before the end of the list.
+        let mut examined = 0u32;
         for i in order {
             if loaded >= MAX_SYSTEM_FONTS || total_bytes >= MAX_SYSTEM_FONT_BYTES {
                 log::warn!("local fonts: stopped after {loaded} fonts ({total_bytes} bytes)");
                 break;
             }
+            examined += 1;
             let font_data = font_list.get(i);
             let blob_fn = match js_sys::Reflect::get(&font_data, &wasm_bindgen::JsValue::from_str("blob")) {
                 Ok(f) => f,
@@ -456,16 +460,17 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>, pre
             }
         }
         skipped.warn();
-        // "Already available" only when every font looked at was a duplicate, not when some were skipped.
-        let not_loaded = skipped.count.saturating_add(left_out);
-        if loaded > 0 {
-            let msg = wordcraft_ui_egui::i18n::fmt(wordcraft_ui_egui::i18n::t("Loaded {count} system fonts."), &[("count", &loaded.to_string())]);
-            messages.borrow_mut().push(msg);
-        } else if not_loaded > 0 {
-            messages.borrow_mut().push(wordcraft_ui_egui::i18n::t("No system fonts were loaded; some failed or were skipped.").to_string());
-        } else {
-            messages.borrow_mut().push(wordcraft_ui_egui::i18n::t("All system fonts are already available.").to_string());
-        }
+        // "Already available" only when every listed font was looked at and was a duplicate.
+        let msg = match local_font_status::local_font_status(font_list.length(), examined, loaded, skipped.count.saturating_add(left_out)) {
+            local_font_status::LocalFontStatus::Loaded(count) => {
+                wordcraft_ui_egui::i18n::fmt(wordcraft_ui_egui::i18n::t("Loaded {count} system fonts."), &[("count", &count.to_string())])
+            }
+            local_font_status::LocalFontStatus::NoneLoaded => {
+                wordcraft_ui_egui::i18n::t("No system fonts were loaded; some failed or were skipped.").to_string()
+            }
+            local_font_status::LocalFontStatus::AllAvailable => wordcraft_ui_egui::i18n::t("All system fonts are already available.").to_string(),
+        };
+        messages.borrow_mut().push(msg);
         ctx.request_repaint();
     });
 }
