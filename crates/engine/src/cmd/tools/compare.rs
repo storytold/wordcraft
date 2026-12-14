@@ -80,6 +80,9 @@ struct DiffCtx<'a> {
     author: &'a str,
     date: &'a str,
     budget: &'a mut u64,
+    /// Cumulative retained run-formatting bytes charged during this compare (see
+    /// [`MAX_COMPARE_FMT_BYTES`]).
+    fmt_bytes: usize,
     char_fallbacks: &'a mut usize,
     table_fallbacks: &'a mut usize,
     changes: usize,
@@ -91,9 +94,32 @@ struct DiffCtx<'a> {
     fmt_rev: Option<u32>,
 }
 
+impl DiffCtx<'_> {
+    /// Preflights and charges `bytes` of newly retained run-formatting payload against
+    /// [`MAX_COMPARE_FMT_BYTES`], returning an explicit compare failure before an oversized
+    /// result is materialized.
+    fn charge_fmt_bytes(&mut self, bytes: usize) -> Result<(), CmdError> {
+        let next = self.fmt_bytes.saturating_add(bytes);
+        if next > MAX_COMPARE_FMT_BYTES {
+            return Err(CmdError::Failed(format!("compare: retained formatting payload exceeds limit of {MAX_COMPARE_FMT_BYTES} bytes")));
+        }
+        self.fmt_bytes = next;
+        Ok(())
+    }
+}
+
 /// Changed paragraphs longer than this (in characters) are compared word by word even at
 /// character level, so the comparison table stays small.
 const MAX_CHAR_DIFF: usize = 2000;
+
+/// Cumulative retained run-formatting bytes allowed across one compare operation.
+///
+/// Pairing one large-property run (for example a long font name, style id, or hyperlink) with
+/// many alternating runs on the other side can amplify a linear input into quadratic retained
+/// formatting bytes across output runs and `PropChange<CharProps>` records in either direction.
+/// Charging each distinct output run's copied formatting payload before cloning bounds retained
+/// memory and serialized output size without silently dropping transitions.
+pub(super) const MAX_COMPARE_FMT_BYTES: usize = 4 << 20;
 
 /// Compare the current document (original, or `original` from a file) with a revised one: the
 /// result shows the differences as tracked insertions, deletions and formatting changes, labelled
@@ -183,15 +209,16 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
             author: &author,
             date: &date,
             budget: &mut budget,
+            fmt_bytes: 0,
             char_fallbacks: &mut char_fallbacks,
             table_fallbacks: &mut table_fallbacks,
             changes: 0,
             plain_revised,
             fmt_rev: None,
         };
-        let out = diff_blocks(&mut s.doc, &old, &new, &mut ctx, 0);
+        let out = diff_blocks(&mut s.doc, &old, &new, &mut ctx, 0)?;
         if compare_notes {
-            diff_notes(&mut s.doc, &revised, &mut raw_media, &mut media_map, &notes, &mut ctx);
+            diff_notes(&mut s.doc, &revised, &mut raw_media, &mut media_map, &notes, &mut ctx)?;
         }
         (out, ctx.changes)
     };
@@ -302,12 +329,12 @@ fn diff_notes(
     media_map: &mut BTreeMap<String, String>,
     notes: &NotePlan,
     ctx: &mut DiffCtx<'_>,
-) {
+) -> Result<(), CmdError> {
     for &(orig_id, rev_id) in &notes.paired {
         let orig_blocks = doc.parts.get(&orig_id).map(|p| p.blocks.clone()).unwrap_or_default();
         let rev_blocks_raw = revised.parts.get(&rev_id).map(|p| p.blocks.clone()).unwrap_or_default();
         let rev_blocks = adopt_revised_blocks(doc, revised, raw_media, media_map, &rev_blocks_raw);
-        let note_out = diff_blocks(doc, &orig_blocks, &rev_blocks, ctx, 0);
+        let note_out = diff_blocks(doc, &orig_blocks, &rev_blocks, ctx, 0)?;
         if let Some(part) = doc.parts.get_mut(&orig_id) {
             part.blocks = note_out;
         }
@@ -322,6 +349,7 @@ fn diff_notes(
             part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(ctx.del), &|_| {}))).collect();
         }
     }
+    Ok(())
 }
 
 /// Clears source revision metadata (`ins`, `del`, `fmt_change`) from character properties while
@@ -540,8 +568,35 @@ fn adopt_revised_blocks(
     doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
 }
 
+/// Preflights the cumulative formatting-byte budget for an equal-text paragraph pair before
+/// [`crate::cmd::fmt_revisions::compare_formatting`] clones and splits runs in `pb`.
+fn preflight_equal_text_formatting(pa: &Paragraph, pb: &Paragraph, ctx: &mut DiffCtx<'_>) -> Result<(), CmdError> {
+    let mut ra = pa.run_ranges().peekable();
+    let mut rb = pb.run_ranges().peekable();
+    while let (Some((x, props_a)), Some((y, props_b))) = (ra.peek(), rb.peek()) {
+        let (x, props_a) = (x.clone(), *props_a);
+        let (y, props_b) = (y.clone(), *props_b);
+        let (from, to) = (x.start.max(y.start), x.end.min(y.end));
+        if from < to && (!same_char_formatting(props_a, props_b) || props_a.fmt_change.is_some()) {
+            let old_heap =
+                char_props_heap_bytes(props_a, false).max(props_a.fmt_change.as_deref().map_or(0, |ch| char_props_heap_bytes(&ch.old, false)));
+            let cost = char_props_heap_bytes(props_b, true)
+                .saturating_add(std::mem::size_of::<wordcraft_doc::props::PropChange<CharProps>>())
+                .saturating_add(old_heap);
+            ctx.charge_fmt_bytes(cost)?;
+        }
+        if x.end <= y.end {
+            ra.next();
+        }
+        if y.end <= x.end {
+            rb.next();
+        }
+    }
+    Ok(())
+}
+
 /// Compare two block slices (`old` vs `new`) at table nesting `depth`, emitting tracked changes.
-fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: &mut DiffCtx<'_>, depth: usize) -> Vec<Arc<Block>> {
+fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: &mut DiffCtx<'_>, depth: usize) -> Result<Vec<Arc<Block>>, CmdError> {
     let key = |b: &Arc<Block>| match &**b {
         Block::Para(p) => ctx.opts.key(&p.plain_text()),
         // Tables match as a whole, by their text.
@@ -559,21 +614,22 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                     if !same_objects(&doc.parts, ctx.opts, pa, pb) {
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
-                        out.push(para_block(word_diff(doc, pa, pb, ctx)));
+                        out.push(para_block(word_diff(doc, pa, pb, ctx)?));
                         ctx.changes = ctx.changes.saturating_add(1);
-                    } else {
+                    } else if ctx.opts.formatting && pa.text == pb.text {
+                        preflight_equal_text_formatting(pa, pb, ctx)?;
                         let mut p = pb.clone();
-                        if ctx.opts.formatting && pa.text == pb.text {
-                            let before = doc.revisions.len();
-                            crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date);
-                            if doc.revisions.len() > before || p != *pb {
-                                ctx.changes = ctx.changes.saturating_add(1);
-                            }
+                        let before = doc.revisions.len();
+                        crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date);
+                        if doc.revisions.len() > before || p != *pb {
+                            ctx.changes = ctx.changes.saturating_add(1);
                         }
                         out.push(para_block(p));
+                    } else {
+                        out.push(para_block(pb.clone()));
                     }
                 } else if let (Some(Block::Table(ta)), Some(Block::Table(tb))) = (a.map(|x| &**x), b.map(|x| &**x)) {
-                    diff_matched_table(doc, (a, ta), (b, tb), ctx, depth, &mut out);
+                    diff_matched_table(doc, (a, ta), (b, tb), ctx, depth, &mut out)?;
                 } else if let Some(x) = b.or(a) {
                     out.push(x.clone());
                 }
@@ -590,7 +646,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 for x in 0..dels.max(inss) {
                     let (a, b) = (if x < dels { old.get(i + x) } else { None }, if x < inss { new.get(j + x) } else { None });
                     match (a.map(|x| &**x), b.map(|x| &**x)) {
-                        (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx))),
+                        (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx)?)),
                         _ => {
                             if let Some(x) = a {
                                 out.push(Arc::new(mark_block(
@@ -617,7 +673,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
             None => break,
         }
     }
-    out
+    Ok(out)
 }
 
 /// Collects the IDs of footnote or endnote parts in reading order: first walking all inline note
@@ -1476,19 +1532,20 @@ fn diff_matched_table(
     ctx: &mut DiffCtx<'_>,
     depth: usize,
     out: &mut Vec<Arc<Block>>,
-) {
+) -> Result<(), CmdError> {
     if ta == tb || table_media_keys(ta) == table_media_keys(tb) {
         if let Some(x) = b.or(a) {
             out.push(x.clone());
         }
     } else if depth < wordcraft_doc::table::MAX_TABLE_DEPTH && same_table_cells(ta, tb, ctx) {
-        out.push(Arc::new(Block::Table(diff_table(doc, ta, tb, ctx, depth))));
+        out.push(Arc::new(Block::Table(diff_table(doc, ta, tb, ctx, depth)?)));
     } else {
         if let Some(x) = a.or(b) {
             out.push(x.clone());
         }
         *ctx.table_fallbacks = ctx.table_fallbacks.saturating_add(1);
     }
+    Ok(())
 }
 
 /// Whether two control wrappers match up to source revision metadata in `run_props`, `rpr_xml`,
@@ -1593,7 +1650,7 @@ fn diff_table(
     b: &wordcraft_doc::table::Table,
     ctx: &mut DiffCtx<'_>,
     depth: usize,
-) -> wordcraft_doc::table::Table {
+) -> Result<wordcraft_doc::table::Table, CmdError> {
     let mut t = b.clone();
     t.props = strip_table_props(&t.props);
     t.props.fmt_change = record_prop_change(doc, ctx, strip_table_props(&a.props), &t.props);
@@ -1604,14 +1661,14 @@ fn diff_table(
             cb.props.fmt_change = None;
             cb.props.fmt_change = record_cell_change(doc, ctx, &ca.props, &cb.props);
             if ca.blocks != cb.blocks {
-                cb.blocks = diff_blocks(doc, &ca.blocks, &cb.blocks, ctx, depth + 1);
+                cb.blocks = diff_blocks(doc, &ca.blocks, &cb.blocks, ctx, depth + 1)?;
                 if cb.blocks.is_empty() {
                     cb.blocks.push(para_block(Paragraph::new()));
                 }
             }
         }
     }
-    t
+    Ok(t)
 }
 
 /// Find or create the formatting revision entry for the compare's author and date, caching
@@ -2964,80 +3021,423 @@ impl<'a> SideProps<'a> {
         }
     }
 
-    /// The formatting of the source run a token came from: the run holding the token's first
-    /// byte, with the revision metadata stripped. `ins`, `del` and `fmt_change` are indices into
-    /// the *source* document's own revision table, and the rebuilt paragraph lives in the result
-    /// document, whose table is a different one, so a source mark can never be carried across;
-    /// `word_diff` stamps the compare's own `ins`/`del` on the segments it marks. The consequence
-    /// is plain: a pre-existing pending revision inside a changed paragraph (say another author's
-    /// deletion) is superseded by the compare result rather than preserved. The hyperlink is
-    /// kept, because Reject restores it on a deleted run (at token granularity: the link is taken
-    /// from the token's first byte, so a token that starts unlinked can lose a mid-token link).
-    fn props_of(&mut self, t: &Tok<'_>) -> CharProps {
+    /// Borrows the source run properties holding the token's first byte without cloning.
+    ///
+    /// Revision metadata (`ins`, `del`, `fmt_change`) belongs to the source document's revision
+    /// table and is stripped when emitting into the rebuilt paragraph; hyperlinks are kept so
+    /// Reject restores them on deleted runs.
+    fn run_props_of(&mut self, t: &Tok<'_>) -> &'a CharProps {
         let off = match t {
             Tok::Text(_, range, _) | Tok::Obj(_, range) => range.start,
         };
-        let c = self.run_props(off);
-        CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
+        self.run_props(off)
     }
 }
 
-/// The props of an output token: those of the source run it came from, or — never expected, since
-/// [`tokens`] and [`lcs_ops`] consume both sides in step — the given fallback. A miss is loud.
-fn output_props(side: &mut SideProps<'_>, t: Option<&Tok<'_>>, fallback: &CharProps) -> CharProps {
+/// Whether `a` and `b` carry identical direct formatting (matching `a.formatting() == b.formatting()`
+/// without cloning owned strings or boxed text effects).
+fn same_char_formatting(a: &CharProps, b: &CharProps) -> bool {
+    let CharProps {
+        style: a_style,
+        font: a_font,
+        sym_font: a_sym_font,
+        size: a_size,
+        bold: a_bold,
+        italic: a_italic,
+        underline: a_underline,
+        underline_color: a_underline_color,
+        strike: a_strike,
+        double_strike: a_double_strike,
+        color: a_color,
+        highlight: a_highlight,
+        shading: a_shading,
+        border: a_border,
+        vert_align: a_vert_align,
+        caps: a_caps,
+        small_caps: a_small_caps,
+        hidden: a_hidden,
+        web_hidden: a_web_hidden,
+        snap_to_grid: a_snap_to_grid,
+        spacing: a_spacing,
+        scale: a_scale,
+        position: a_position,
+        kern: a_kern,
+        emphasis: a_emphasis,
+        ligatures: a_ligatures,
+        outline: a_outline,
+        shadow: a_shadow,
+        emboss: a_emboss,
+        engrave: a_engrave,
+        text_effects: a_text_effects,
+        lang: a_lang,
+        no_proof: a_no_proof,
+        rtl: a_rtl,
+        cs: a_cs,
+        font_cs: a_font_cs,
+        font_ea: a_font_ea,
+        font_ea_theme: a_font_ea_theme,
+        size_cs: a_size_cs,
+        bold_cs: a_bold_cs,
+        italic_cs: a_italic_cs,
+        lang_bidi: a_lang_bidi,
+        lang_ea: a_lang_ea,
+        east_asian_layout: a_east_asian_layout,
+        link: _,
+        ins: _,
+        del: _,
+        fmt_change: _,
+    } = a;
+    let CharProps {
+        style: b_style,
+        font: b_font,
+        sym_font: b_sym_font,
+        size: b_size,
+        bold: b_bold,
+        italic: b_italic,
+        underline: b_underline,
+        underline_color: b_underline_color,
+        strike: b_strike,
+        double_strike: b_double_strike,
+        color: b_color,
+        highlight: b_highlight,
+        shading: b_shading,
+        border: b_border,
+        vert_align: b_vert_align,
+        caps: b_caps,
+        small_caps: b_small_caps,
+        hidden: b_hidden,
+        web_hidden: b_web_hidden,
+        snap_to_grid: b_snap_to_grid,
+        spacing: b_spacing,
+        scale: b_scale,
+        position: b_position,
+        kern: b_kern,
+        emphasis: b_emphasis,
+        ligatures: b_ligatures,
+        outline: b_outline,
+        shadow: b_shadow,
+        emboss: b_emboss,
+        engrave: b_engrave,
+        text_effects: b_text_effects,
+        lang: b_lang,
+        no_proof: b_no_proof,
+        rtl: b_rtl,
+        cs: b_cs,
+        font_cs: b_font_cs,
+        font_ea: b_font_ea,
+        font_ea_theme: b_font_ea_theme,
+        size_cs: b_size_cs,
+        bold_cs: b_bold_cs,
+        italic_cs: b_italic_cs,
+        lang_bidi: b_lang_bidi,
+        lang_ea: b_lang_ea,
+        east_asian_layout: b_east_asian_layout,
+        link: _,
+        ins: _,
+        del: _,
+        fmt_change: _,
+    } = b;
+    a_style == b_style
+        && a_font == b_font
+        && a_sym_font == b_sym_font
+        && a_size == b_size
+        && a_bold == b_bold
+        && a_italic == b_italic
+        && a_underline == b_underline
+        && a_underline_color == b_underline_color
+        && a_strike == b_strike
+        && a_double_strike == b_double_strike
+        && a_color == b_color
+        && a_highlight == b_highlight
+        && a_shading == b_shading
+        && a_border == b_border
+        && a_vert_align == b_vert_align
+        && a_caps == b_caps
+        && a_small_caps == b_small_caps
+        && a_hidden == b_hidden
+        && a_web_hidden == b_web_hidden
+        && a_snap_to_grid == b_snap_to_grid
+        && a_spacing == b_spacing
+        && a_scale == b_scale
+        && a_position == b_position
+        && a_kern == b_kern
+        && a_emphasis == b_emphasis
+        && a_ligatures == b_ligatures
+        && a_outline == b_outline
+        && a_shadow == b_shadow
+        && a_emboss == b_emboss
+        && a_engrave == b_engrave
+        && a_text_effects == b_text_effects
+        && a_lang == b_lang
+        && a_no_proof == b_no_proof
+        && a_rtl == b_rtl
+        && a_cs == b_cs
+        && a_font_cs == b_font_cs
+        && a_font_ea == b_font_ea
+        && a_font_ea_theme == b_font_ea_theme
+        && a_size_cs == b_size_cs
+        && a_bold_cs == b_bold_cs
+        && a_italic_cs == b_italic_cs
+        && a_lang_bidi == b_lang_bidi
+        && a_lang_ea == b_lang_ea
+        && a_east_asian_layout == b_east_asian_layout
+}
+
+/// Heap payload bytes owned by `c`'s direct formatting fields (strings and boxed text effects,
+/// excluding revision marks and nested `fmt_change`).
+fn char_props_heap_bytes(c: &CharProps, include_link: bool) -> usize {
+    let CharProps {
+        style,
+        font,
+        sym_font,
+        lang,
+        font_cs,
+        font_ea,
+        lang_bidi,
+        lang_ea,
+        link,
+        text_effects,
+        size: _,
+        bold: _,
+        italic: _,
+        underline: _,
+        underline_color: _,
+        strike: _,
+        double_strike: _,
+        color: _,
+        highlight: _,
+        shading: _,
+        border: _,
+        vert_align: _,
+        caps: _,
+        small_caps: _,
+        hidden: _,
+        web_hidden: _,
+        snap_to_grid: _,
+        spacing: _,
+        scale: _,
+        position: _,
+        kern: _,
+        emphasis: _,
+        ligatures: _,
+        outline: _,
+        shadow: _,
+        emboss: _,
+        engrave: _,
+        no_proof: _,
+        rtl: _,
+        cs: _,
+        font_ea_theme: _,
+        size_cs: _,
+        bold_cs: _,
+        italic_cs: _,
+        east_asian_layout: _,
+        ins: _,
+        del: _,
+        fmt_change: _,
+    } = c;
+    let mut bytes = 0usize;
+    for s in [style, font, sym_font, lang, font_cs, font_ea, lang_bidi, lang_ea].into_iter().flatten() {
+        bytes = bytes.saturating_add(s.len());
+    }
+    if include_link && let Some(link) = link {
+        bytes = bytes.saturating_add(link.len());
+    }
+    if let Some(te) = text_effects {
+        bytes = bytes.saturating_add(std::mem::size_of::<wordcraft_doc::wordart::TextEffects>());
+        if let Some(wordcraft_doc::wordart::TextFill::Gradient { stops, .. }) = &te.fill {
+            bytes = bytes.saturating_add(stops.len().saturating_mul(std::mem::size_of::<wordcraft_doc::wordart::GradStop>()));
+        }
+    }
+    bytes
+}
+
+/// Whether `existing` equals `src` with revision marks `(ins, del)` and optional `fmt_change`
+/// `(rev, old_src.formatting())`, checked without cloning.
+fn run_matches_stripped(existing: &CharProps, src: &CharProps, rev: (Option<u32>, Option<u32>), fmt_change: Option<(u32, &CharProps)>) -> bool {
+    if existing.ins != rev.0 || existing.del != rev.1 || existing.link != src.link || !same_char_formatting(existing, src) {
+        return false;
+    }
+    match (existing.fmt_change.as_deref(), fmt_change) {
+        (None, None) => true,
+        (Some(ch), Some((fmt_rev, old_src))) => {
+            ch.rev == fmt_rev
+                && ch.old.link.is_none()
+                && ch.old.ins.is_none()
+                && ch.old.del.is_none()
+                && ch.old.fmt_change.is_none()
+                && same_char_formatting(&ch.old, old_src)
+        }
+        _ => false,
+    }
+}
+
+/// Borrows the props of an output token: those of the source run it came from, or — never
+/// expected, since [`tokens`] and [`lcs_ops`] consume both sides in step — the given fallback.
+fn output_props_ref<'a>(side: &mut SideProps<'a>, t: Option<&Tok<'_>>, fallback: &'a CharProps) -> &'a CharProps {
     if t.is_none() {
         log::warn!("compare: a token range lookup missed; `tokens` and `lcs_ops` are out of step");
     }
-    t.map(|t| side.props_of(t)).unwrap_or_else(|| fallback.clone())
+    t.map(|t| side.run_props_of(t)).unwrap_or(fallback)
 }
 
-/// Add a token at the end of `p` with `props`.
+/// Extends `p.runs.last_mut()` when it already carries `src` stripped with revision marks `rev`,
+/// or preflights `ctx`'s cumulative formatting-byte budget before cloning and pushing a new run.
+fn push_run_stripped(
+    ctx: &mut DiffCtx<'_>,
+    p: &mut Paragraph,
+    byte_len: usize,
+    src: &CharProps,
+    rev: (Option<u32>, Option<u32>),
+) -> Result<(), CmdError> {
+    if let Some(last) = p.runs.last_mut()
+        && run_matches_stripped(&last.props, src, rev, None)
+    {
+        last.len += byte_len;
+        return Ok(());
+    }
+    ctx.charge_fmt_bytes(char_props_heap_bytes(src, true))?;
+    let props = CharProps { ins: rev.0, del: rev.1, fmt_change: None, ..src.clone() };
+    p.runs.push(wordcraft_doc::para::Run { len: byte_len, props });
+    Ok(())
+}
+
+/// Extends `p.runs.last_mut()` or preflights `ctx`'s cumulative formatting-byte budget before
+/// materializing a `DiffOp::Same` run (and any `PropChange<CharProps>` old-formatting payload).
+fn push_run_same(
+    doc: &mut Document,
+    ctx: &mut DiffCtx<'_>,
+    p: &mut Paragraph,
+    byte_len: usize,
+    a_raw: Option<&CharProps>,
+    b_raw: &CharProps,
+) -> Result<(), CmdError> {
+    if ctx.plain_revised {
+        return push_run_stripped(ctx, p, byte_len, a_raw.unwrap_or(b_raw), (None, None));
+    }
+    if !ctx.opts.formatting {
+        return push_run_stripped(ctx, p, byte_len, b_raw, (None, None));
+    }
+    let a_src = a_raw.unwrap_or(b_raw);
+    if !same_char_formatting(a_src, b_raw) {
+        if let Some(fmt_rev) = ctx.fmt_rev
+            && let Some(last) = p.runs.last_mut()
+            && run_matches_stripped(&last.props, b_raw, (None, None), Some((fmt_rev, a_src)))
+        {
+            last.len += byte_len;
+            return Ok(());
+        }
+        let cost = char_props_heap_bytes(b_raw, true)
+            .saturating_add(std::mem::size_of::<wordcraft_doc::props::PropChange<CharProps>>())
+            .saturating_add(char_props_heap_bytes(a_src, false));
+        ctx.charge_fmt_bytes(cost)?;
+        let fmt_rev = format_revision(doc, ctx);
+        let mut props = CharProps { ins: None, del: None, fmt_change: None, ..b_raw.clone() };
+        props.fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_rev, a_src.formatting());
+        p.runs.push(wordcraft_doc::para::Run { len: byte_len, props });
+        return Ok(());
+    }
+    push_run_stripped(ctx, p, byte_len, b_raw, (None, None))
+}
+
+/// Appends plain text `seg` (dropping any literal `OBJ` marker, matching [`Paragraph::insert_text`])
+/// directly onto `p.text`/`p.runs` by extending or pushing only the final run in O(1), preflighting
+/// `ctx`'s formatting-byte budget before cloning `src`.
+fn append_text_run_stripped(
+    ctx: &mut DiffCtx<'_>,
+    p: &mut Paragraph,
+    seg: &str,
+    src: &CharProps,
+    rev: (Option<u32>, Option<u32>),
+) -> Result<bool, CmdError> {
+    let clean: std::borrow::Cow<'_, str> = if seg.contains(OBJ) { seg.chars().filter(|c| *c != OBJ).collect::<String>().into() } else { seg.into() };
+    if clean.is_empty() {
+        return Ok(false);
+    }
+    push_run_stripped(ctx, p, clean.len(), src, rev)?;
+    wordcraft_doc::work::steps(1);
+    p.text.push_str(&clean);
+    Ok(true)
+}
+
+/// Appends plain text `seg` for a matched (`DiffOp::Same`) slice directly onto `p.text`/`p.runs`,
+/// preflighting `ctx`'s formatting-byte budget before cloning source properties.
+fn append_text_run_same(
+    doc: &mut Document,
+    ctx: &mut DiffCtx<'_>,
+    p: &mut Paragraph,
+    seg: &str,
+    a_raw: Option<&CharProps>,
+    b_raw: &CharProps,
+) -> Result<bool, CmdError> {
+    let clean: std::borrow::Cow<'_, str> = if seg.contains(OBJ) { seg.chars().filter(|c| *c != OBJ).collect::<String>().into() } else { seg.into() };
+    if clean.is_empty() {
+        return Ok(false);
+    }
+    push_run_same(doc, ctx, p, clean.len(), a_raw, b_raw)?;
+    wordcraft_doc::work::steps(1);
+    p.text.push_str(&clean);
+    Ok(true)
+}
+
+/// Add a token at the end of `p` with `src` stripped and revision marks `rev`.
 ///
 /// `p` is built sequentially from `Paragraph::new()` inside `word_diff`, so appending text or an
 /// inline object directly onto `p.text`/`p.objects`/`p.runs` preserves every `Paragraph` invariant
 /// in O(1) without rescanning the prefix through `Paragraph::insert_text` or `objects_before`.
-fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
+fn put_stripped(
+    ctx: &mut DiffCtx<'_>,
+    p: &mut Paragraph,
+    t: Option<&Tok<'_>>,
+    src: &CharProps,
+    rev: (Option<u32>, Option<u32>),
+) -> Result<(), CmdError> {
     match t {
         Some(Tok::Text(t, _, _)) => {
-            if append_text_run(p, t, props) {
+            if append_text_run_stripped(ctx, p, t, src, rev)? {
                 p.touch();
             }
         }
         Some(Tok::Obj(o, _)) => {
+            push_run_stripped(ctx, p, OBJ.len_utf8(), src, rev)?;
             let mut obj = (*o).clone();
             strip_object_revisions(&mut obj);
             p.text.push(OBJ);
             p.objects.push(obj);
-            match p.runs.last_mut() {
-                Some(r) if r.props == *props => r.len += OBJ.len_utf8(),
-                _ => p.runs.push(wordcraft_doc::para::Run { len: OBJ.len_utf8(), props: props.clone() }),
-            }
             p.touch();
         }
         None => {}
     }
+    Ok(())
 }
 
-/// Appends plain text `seg` (dropping any literal `OBJ` marker, matching [`Paragraph::insert_text`])
-/// directly onto `p.text`/`p.runs` by extending or pushing only the final run, maintaining
-/// `Paragraph`'s run normalization invariant in O(1) without rescanning existing runs.
-fn append_text_run(p: &mut Paragraph, seg: &str, props: &CharProps) -> bool {
-    let clean: std::borrow::Cow<'_, str> = if seg.contains(OBJ) { seg.chars().filter(|c| *c != OBJ).collect::<String>().into() } else { seg.into() };
-    if clean.is_empty() {
-        return false;
+/// Add a matched (`DiffOp::Same`) token at the end of `p`, preflighting `ctx`'s formatting-byte
+/// budget before cloning either side's properties.
+fn put_same(
+    doc: &mut Document,
+    ctx: &mut DiffCtx<'_>,
+    p: &mut Paragraph,
+    t: Option<&Tok<'_>>,
+    a_raw: Option<&CharProps>,
+    b_raw: &CharProps,
+) -> Result<(), CmdError> {
+    match t {
+        Some(Tok::Text(t, _, _)) => {
+            if append_text_run_same(doc, ctx, p, t, a_raw, b_raw)? {
+                p.touch();
+            }
+        }
+        Some(Tok::Obj(o, _)) => {
+            push_run_same(doc, ctx, p, OBJ.len_utf8(), a_raw, b_raw)?;
+            let mut obj = (*o).clone();
+            strip_object_revisions(&mut obj);
+            p.text.push(OBJ);
+            p.objects.push(obj);
+            p.touch();
+        }
+        None => {}
     }
-    wordcraft_doc::work::steps(1);
-    p.text.push_str(&clean);
-    match p.runs.last_mut() {
-        Some(r) if r.props == *props => r.len += clean.len(),
-        _ => p.runs.push(wordcraft_doc::para::Run { len: clean.len(), props: props.clone() }),
-    }
-    true
-}
-
-fn strip_run_props(side: &mut SideProps<'_>, off: usize) -> CharProps {
-    let c = side.run_props(off);
-    CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
+    Ok(())
 }
 
 /// Emits `tok`'s text slice `slice_range` at the end of `p` with source formatting from `side` (or
@@ -3045,30 +3445,29 @@ fn strip_run_props(side: &mut SideProps<'_>, off: usize) -> CharProps {
 /// `tok` carries source spans, each overlapping span takes its own source run's properties and
 /// appends directly onto `p.text`/`p.runs` in O(1) per segment without rescanning existing runs.
 fn emit_text_slice(
+    ctx: &mut DiffCtx<'_>,
     p: &mut Paragraph,
     tok: &Tok<'_>,
     slice_range: std::ops::Range<usize>,
     side: &mut SideProps<'_>,
     plain_fallback: Option<&CharProps>,
     rev: (Option<u32>, Option<u32>),
-) {
-    let Tok::Text(text, range, spans) = tok else { return };
+) -> Result<(), CmdError> {
+    let Tok::Text(text, range, spans) = tok else { return Ok(()) };
     let (lo_bound, hi_bound) = (slice_range.start, slice_range.end);
-    let Some(slice) = text.get(lo_bound..hi_bound).filter(|s| !s.is_empty()) else { return };
-    let (ins, del) = rev;
+    let Some(slice) = text.get(lo_bound..hi_bound).filter(|s| !s.is_empty()) else { return Ok(()) };
     if let Some(fallback) = plain_fallback {
-        let props = CharProps { ins, del, fmt_change: None, ..fallback.clone() };
-        if append_text_run(p, slice, &props) {
+        if append_text_run_stripped(ctx, p, slice, fallback, rev)? {
             p.touch();
         }
-        return;
+        return Ok(());
     }
     if spans.is_empty() {
-        let props = CharProps { ins, del, ..strip_run_props(side, range.start) };
-        if append_text_run(p, slice, &props) {
+        let src = side.run_props(range.start);
+        if append_text_run_stripped(ctx, p, slice, src, rev)? {
             p.touch();
         }
-        return;
+        return Ok(());
     }
     let mut appended = false;
     for sp in spans {
@@ -3077,13 +3476,14 @@ fn emit_text_slice(
         if lo < hi
             && let Some(seg) = text.get(lo..hi)
         {
-            let props = CharProps { ins, del, ..strip_run_props(side, sp.src) };
-            appended |= append_text_run(p, seg, &props);
+            let src = side.run_props(sp.src);
+            appended |= append_text_run_stripped(ctx, p, seg, src, rev)?;
         }
     }
     if appended {
         p.touch();
     }
+    Ok(())
 }
 
 /// Walks the normalized character positions of a text slice, yielding the starting byte offset
@@ -3129,7 +3529,8 @@ fn next_ws_chunk(s: &str, pos: usize, end: usize, ws: bool) -> std::ops::Range<u
 }
 
 /// Buffers contiguous revised-token characters that share the same `(ia, ib)` source span pair
-/// so each maximal constant-style slice emits in one O(1) run append.
+/// (or the same `ib` alone when formatting tracking is disabled on a document revised side) so
+/// each maximal constant-style slice emits in one O(1) run append.
 struct SpanEmitter<'t> {
     text_a: &'t str,
     text_b: &'t str,
@@ -3146,42 +3547,41 @@ impl<'t> SpanEmitter<'t> {
         Self { text_a, text_b, a_spans, b_spans, ia: 0, ib: 0, pending: None, appended: false }
     }
 
-    fn flush(&mut self, out: &mut SameTextEmit<'_, '_, '_, '_>) {
+    fn flush(&mut self, out: &mut SameTextEmit<'_, '_, '_, '_>) -> Result<(), CmdError> {
         if let Some((ia, ib, range)) = self.pending.take()
             && let Some(seg) = self.text_b.get(range)
         {
-            let old_props = strip_run_props(out.a_props, self.a_spans[ia].src);
-            let props = if out.ctx.plain_revised {
-                old_props
-            } else {
-                let mut p_b = strip_run_props(out.b_props, self.b_spans[ib].src);
-                p_b.fmt_change = fmt_prop_change(out.doc, out.ctx, old_props.formatting(), &p_b.formatting());
-                p_b
-            };
-            self.appended |= append_text_run(out.p, seg, &props);
+            let a_raw = if out.ctx.plain_revised || out.ctx.opts.formatting { Some(out.a_props.run_props(self.a_spans[ia].src)) } else { None };
+            let b_raw = out.b_props.run_props(self.b_spans[ib].src);
+            self.appended |= append_text_run_same(out.doc, out.ctx, out.p, seg, a_raw, b_raw)?;
         }
+        Ok(())
     }
 
-    fn push(&mut self, out: &mut SameTextEmit<'_, '_, '_, '_>, a_pos: usize, b_range: std::ops::Range<usize>) {
+    fn push(&mut self, out: &mut SameTextEmit<'_, '_, '_, '_>, a_pos: usize, b_range: std::ops::Range<usize>) -> Result<(), CmdError> {
         if b_range.is_empty() {
-            return;
+            return Ok(());
         }
-        while self.ia + 1 < self.a_spans.len() && self.a_spans[self.ia].text.end <= a_pos {
-            self.ia += 1;
+        let track_a = out.ctx.plain_revised || out.ctx.opts.formatting;
+        if track_a {
+            while self.ia + 1 < self.a_spans.len() && self.a_spans[self.ia].text.end <= a_pos {
+                self.ia += 1;
+            }
         }
         while self.ib + 1 < self.b_spans.len() && self.b_spans[self.ib].text.end <= b_range.start {
             self.ib += 1;
         }
         if let Some((ia, ib, ref mut range)) = self.pending
-            && ia == self.ia
+            && (!track_a || ia == self.ia)
             && ib == self.ib
             && range.end == b_range.start
         {
             range.end = b_range.end;
-            return;
+            return Ok(());
         }
-        self.flush(out);
+        self.flush(out)?;
         self.pending = Some((self.ia, self.ib, b_range));
+        Ok(())
     }
 }
 
@@ -3194,7 +3594,13 @@ struct SameTextEmit<'a, 'c, 'p, 'q> {
 }
 
 impl SameTextEmit<'_, '_, '_, '_> {
-    fn align_norm_text(&mut self, em: &mut SpanEmitter<'_>, a_range: std::ops::Range<usize>, b_range: std::ops::Range<usize>, fallback_a: usize) {
+    fn align_norm_text(
+        &mut self,
+        em: &mut SpanEmitter<'_>,
+        a_range: std::ops::Range<usize>,
+        b_range: std::ops::Range<usize>,
+        fallback_a: usize,
+    ) -> Result<(), CmdError> {
         let case_sensitive = self.ctx.opts.case;
         let slice_a = em.text_a.get(a_range.clone()).unwrap_or("");
         let slice_b = em.text_b.get(b_range.clone()).unwrap_or("");
@@ -3218,11 +3624,18 @@ impl SameTextEmit<'_, '_, '_, '_> {
                 }
                 first_a.unwrap_or(last_a)
             };
-            em.push(self, a_pos, b_start..b_end);
+            em.push(self, a_pos, b_start..b_end)?;
         }
+        Ok(())
     }
 
-    fn align_ws(&mut self, em: &mut SpanEmitter<'_>, a_range: std::ops::Range<usize>, b_range: std::ops::Range<usize>, fallback_a: usize) {
+    fn align_ws(
+        &mut self,
+        em: &mut SpanEmitter<'_>,
+        a_range: std::ops::Range<usize>,
+        b_range: std::ops::Range<usize>,
+        fallback_a: usize,
+    ) -> Result<(), CmdError> {
         let slice_a = em.text_a.get(a_range.clone()).unwrap_or("");
         let slice_b = em.text_b.get(b_range.clone()).unwrap_or("");
         let mut a_chars = slice_a.char_indices();
@@ -3233,13 +3646,14 @@ impl SameTextEmit<'_, '_, '_, '_> {
             if let Some((rel_a, _)) = a_chars.next() {
                 last_a = a_range.start + rel_a;
             }
-            em.push(self, last_a, b_start..b_end);
+            em.push(self, last_a, b_start..b_end)?;
         }
+        Ok(())
     }
 
-    fn emit_same_text(&mut self, tok_a: &Tok<'_>, tok_b: &Tok<'_>) {
+    fn emit_same_text(&mut self, tok_a: &Tok<'_>, tok_b: &Tok<'_>) -> Result<(), CmdError> {
         let (Tok::Text(text_a, range_a, spans_a), Tok::Text(text_b, range_b, spans_b)) = (tok_a, tok_b) else {
-            return;
+            return Ok(());
         };
         let single_a = [TokSpan { text: 0..text_a.len(), src: range_a.start }];
         let single_b = [TokSpan { text: 0..text_b.len(), src: range_b.start }];
@@ -3247,11 +3661,11 @@ impl SameTextEmit<'_, '_, '_, '_> {
         let b_spans = if spans_b.is_empty() { &single_b[..] } else { spans_b.as_slice() };
         let mut em = SpanEmitter::new(text_a, text_b, a_spans, b_spans);
         if self.ctx.opts.white_space {
-            self.align_norm_text(&mut em, 0..text_a.len(), 0..text_b.len(), 0);
+            self.align_norm_text(&mut em, 0..text_a.len(), 0..text_b.len(), 0)?;
         } else {
             let lead_a = next_ws_chunk(text_a, 0, text_a.len(), true);
             let lead_b = next_ws_chunk(text_b, 0, text_b.len(), true);
-            self.align_ws(&mut em, lead_a.clone(), lead_b.clone(), 0);
+            self.align_ws(&mut em, lead_a.clone(), lead_b.clone(), 0)?;
 
             let core_a_end = text_a.trim_end_matches(char::is_whitespace).len().max(lead_a.end);
             let core_b_end = text_b.trim_end_matches(char::is_whitespace).len().max(lead_b.end);
@@ -3263,9 +3677,9 @@ impl SameTextEmit<'_, '_, '_, '_> {
                 let chunk_b = next_ws_chunk(text_b, pos_b, core_b_end, in_ws);
                 let fallback_a = if chunk_a.is_empty() { core_a_end.saturating_sub(1).min(text_a.len().saturating_sub(1)) } else { chunk_a.start };
                 if in_ws {
-                    self.align_ws(&mut em, chunk_a.clone(), chunk_b.clone(), fallback_a);
+                    self.align_ws(&mut em, chunk_a.clone(), chunk_b.clone(), fallback_a)?;
                 } else {
-                    self.align_norm_text(&mut em, chunk_a.clone(), chunk_b.clone(), fallback_a);
+                    self.align_norm_text(&mut em, chunk_a.clone(), chunk_b.clone(), fallback_a)?;
                 }
                 pos_a = chunk_a.end;
                 pos_b = chunk_b.end;
@@ -3274,13 +3688,14 @@ impl SameTextEmit<'_, '_, '_, '_> {
 
             if core_b_end < text_b.len() {
                 let fallback_a = core_a_end.saturating_sub(1).min(text_a.len().saturating_sub(1));
-                self.align_ws(&mut em, core_a_end..text_a.len(), core_b_end..text_b.len(), fallback_a);
+                self.align_ws(&mut em, core_a_end..text_a.len(), core_b_end..text_b.len(), fallback_a)?;
             }
         }
-        em.flush(self);
+        em.flush(self)?;
         if em.appended {
             self.p.touch();
         }
+        Ok(())
     }
 }
 
@@ -3300,7 +3715,7 @@ fn para_exceeds_char_limit(p: &Paragraph, limit: usize) -> bool {
 /// to `ctx.opts.characters`. When character-level diff is requested but either paragraph exceeds
 /// [`MAX_CHAR_DIFF`] characters, falls back to word-level diff and increments `ctx.char_fallbacks`
 /// so callers can discover the fallback.
-fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>) -> Paragraph {
+fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>) -> Result<Paragraph, CmdError> {
     let chars = if ctx.opts.characters {
         if para_exceeds_char_limit(a, MAX_CHAR_DIFF) || para_exceeds_char_limit(b, MAX_CHAR_DIFF) {
             *ctx.char_fallbacks = ctx.char_fallbacks.saturating_add(1);
@@ -3338,10 +3753,10 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     }
     let mut p = Paragraph::new();
     // The revised paragraph's properties are used with its revision bookkeeping stripped, like runs
-    // (`SideProps::props_of`) and the mark, because `fmt_change`/`num_change` are indices into the revised
-    // document's own revision table and are meaningless in the result document. A plain-text
-    // revised side, which carries no paragraph properties of its own, falls back to the original's,
-    // stripped the same way, so pre-existing revision state never leaks into the rebuilt paragraph.
+    // and the mark, because `fmt_change`/`num_change` are indices into the revised document's own
+    // revision table and are meaningless in the result document. A plain-text revised side, which
+    // carries no paragraph properties of its own, falls back to the original's, stripped the same
+    // way, so pre-existing revision state never leaks into the rebuilt paragraph.
     p.props = if plain_revised && b.props.is_empty() { a.props.formatting() } else { b.props.formatting() };
     p.props.fmt_change = fmt_prop_change(doc, ctx, a.props.formatting(), &p.props);
     // The paragraph mark (the formatting typing into the paragraph's end would get) is the revised
@@ -3353,9 +3768,15 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     } else {
         CharProps { ins: None, del: None, fmt_change: None, ..b.mark.clone() }
     };
-    p.mark.fmt_change = fmt_prop_change(doc, ctx, a.mark.formatting(), &p.mark.formatting());
-    let fallback = a.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
-    let fallback_b = b.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
+    if ctx.opts.formatting && !plain_revised && !same_char_formatting(&a.mark, &p.mark) {
+        let cost = std::mem::size_of::<wordcraft_doc::props::PropChange<CharProps>>().saturating_add(char_props_heap_bytes(&a.mark, false));
+        ctx.charge_fmt_bytes(cost)?;
+        let fmt_rev = format_revision(doc, ctx);
+        p.mark.fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_rev, a.mark.formatting());
+    }
+    let default_props = CharProps::default();
+    let fallback: &CharProps = a.runs.first().map_or(&default_props, |r| &r.props);
+    let fallback_b: &CharProps = b.runs.first().map_or(&default_props, |r| &r.props);
     let (mut i, mut j) = (0, 0);
     for op in ops {
         match op {
@@ -3370,17 +3791,11 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 if let (Some(tok_a @ Tok::Text(_, _, spans_a)), Some(tok_b @ Tok::Text(_, _, spans_b))) = (ta.get(i), tb.get(j))
                     && (!spans_a.is_empty() || !spans_b.is_empty())
                 {
-                    SameTextEmit { doc, ctx, p: &mut p, a_props: &mut a_props, b_props: &mut b_props }.emit_same_text(tok_a, tok_b);
+                    SameTextEmit { doc, ctx, p: &mut p, a_props: &mut a_props, b_props: &mut b_props }.emit_same_text(tok_a, tok_b)?;
                 } else {
-                    let old_props = output_props(&mut a_props, ta.get(i), &fallback);
-                    let props = if plain_revised {
-                        old_props
-                    } else {
-                        let mut p_b = output_props(&mut b_props, tb.get(j), &fallback_b);
-                        p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
-                        p_b
-                    };
-                    put(&mut p, tb.get(j), &props);
+                    let a_raw = if plain_revised || ctx.opts.formatting { Some(output_props_ref(&mut a_props, ta.get(i), fallback)) } else { None };
+                    let b_raw = if plain_revised { fallback_b } else { output_props_ref(&mut b_props, tb.get(j), fallback_b) };
+                    put_same(doc, ctx, &mut p, tb.get(j), a_raw, b_raw)?;
                 }
                 i += 1;
                 j += 1;
@@ -3389,10 +3804,10 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 if let Some(tok @ Tok::Text(text, _, spans)) = ta.get(i)
                     && !spans.is_empty()
                 {
-                    emit_text_slice(&mut p, tok, 0..text.len(), &mut a_props, None, (None, Some(ctx.del)));
+                    emit_text_slice(ctx, &mut p, tok, 0..text.len(), &mut a_props, None, (None, Some(ctx.del)))?;
                 } else {
-                    let props = output_props(&mut a_props, ta.get(i), &fallback);
-                    put(&mut p, ta.get(i), &CharProps { del: Some(ctx.del), ..props });
+                    let src = output_props_ref(&mut a_props, ta.get(i), fallback);
+                    put_stripped(ctx, &mut p, ta.get(i), src, (None, Some(ctx.del)))?;
                 }
                 i += 1;
             }
@@ -3400,10 +3815,10 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 if let Some(tok @ Tok::Text(text, _, spans)) = tb.get(j)
                     && !spans.is_empty()
                 {
-                    emit_text_slice(&mut p, tok, 0..text.len(), &mut b_props, None, (Some(ctx.ins), None));
+                    emit_text_slice(ctx, &mut p, tok, 0..text.len(), &mut b_props, None, (Some(ctx.ins), None))?;
                 } else {
-                    let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
-                    put(&mut p, tb.get(j), &CharProps { ins: Some(ctx.ins), ..props });
+                    let src = tb.get(j).map(|t| b_props.run_props_of(t)).unwrap_or(fallback);
+                    put_stripped(ctx, &mut p, tb.get(j), src, (Some(ctx.ins), None))?;
                 }
                 j += 1;
             }
@@ -3414,10 +3829,10 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 if let Some(tok @ Tok::Text(text, _, spans)) = tb.get(j)
                     && !spans.is_empty()
                 {
-                    emit_text_slice(&mut p, tok, 0..text.len(), &mut b_props, plain_revised.then_some(&fallback), (None, None));
+                    emit_text_slice(ctx, &mut p, tok, 0..text.len(), &mut b_props, plain_revised.then_some(fallback), (None, None))?;
                 } else {
-                    let props = if plain_revised { fallback.clone() } else { output_props(&mut b_props, tb.get(j), &fallback_b) };
-                    put(&mut p, tb.get(j), &props);
+                    let src = if plain_revised { fallback } else { output_props_ref(&mut b_props, tb.get(j), fallback_b) };
+                    put_stripped(ctx, &mut p, tb.get(j), src, (None, None))?;
                 }
                 j += 1;
             }
@@ -3425,15 +3840,14 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 if let Some(tok) = ta.get(i)
                     && let Some(split) = text_trail_ws_split(tok)
                 {
-                    emit_text_slice(&mut p, tok, 0..split, &mut a_props, None, (None, Some(ctx.del)));
+                    emit_text_slice(ctx, &mut p, tok, 0..split, &mut a_props, None, (None, Some(ctx.del)))?;
                 } else if let Some(tok @ Tok::Text(text, _, spans)) = ta.get(i)
                     && !spans.is_empty()
                 {
-                    emit_text_slice(&mut p, tok, 0..text.len(), &mut a_props, None, (None, Some(ctx.del)));
+                    emit_text_slice(ctx, &mut p, tok, 0..text.len(), &mut a_props, None, (None, Some(ctx.del)))?;
                 } else {
-                    let props = output_props(&mut a_props, ta.get(i), &fallback);
-                    let del_props = CharProps { del: Some(ctx.del), ..props };
-                    put(&mut p, ta.get(i), &del_props);
+                    let src = output_props_ref(&mut a_props, ta.get(i), fallback);
+                    put_stripped(ctx, &mut p, ta.get(i), src, (None, Some(ctx.del)))?;
                 }
                 i += 1;
             }
@@ -3441,20 +3855,19 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 if let Some(tok @ Tok::Text(text, _, _)) = tb.get(j)
                     && let Some(split) = text_trail_ws_split(tok)
                 {
-                    emit_text_slice(&mut p, tok, 0..split, &mut b_props, None, (Some(ctx.ins), None));
-                    emit_text_slice(&mut p, tok, split..text.len(), &mut b_props, plain_revised.then_some(&fallback), (None, None));
+                    emit_text_slice(ctx, &mut p, tok, 0..split, &mut b_props, None, (Some(ctx.ins), None))?;
+                    emit_text_slice(ctx, &mut p, tok, split..text.len(), &mut b_props, plain_revised.then_some(fallback), (None, None))?;
                 } else if let Some(tok @ Tok::Text(text, _, spans)) = tb.get(j)
                     && !spans.is_empty()
                 {
-                    emit_text_slice(&mut p, tok, 0..text.len(), &mut b_props, None, (Some(ctx.ins), None));
+                    emit_text_slice(ctx, &mut p, tok, 0..text.len(), &mut b_props, None, (Some(ctx.ins), None))?;
                 } else {
-                    let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
-                    let ins_props = CharProps { ins: Some(ctx.ins), ..props };
-                    put(&mut p, tb.get(j), &ins_props);
+                    let src = tb.get(j).map(|t| b_props.run_props_of(t)).unwrap_or(fallback);
+                    put_stripped(ctx, &mut p, tb.get(j), src, (Some(ctx.ins), None))?;
                 }
                 j += 1;
             }
         }
     }
-    p
+    Ok(p)
 }

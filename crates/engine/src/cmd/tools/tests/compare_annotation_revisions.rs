@@ -4025,3 +4025,336 @@ fn compare_ruby_guide_on_one_side_only_preserves_same_token_formatting() {
         assert_eq!(resolve_para(&doc, "review.rejectAll").props_of_char(1).bold, Some(true), "{tag}: Reject All must keep x bold");
     }
 }
+
+fn build_single_big_font_para(n: usize, suffix: &str, guide: bool) -> Paragraph {
+    let font_props = CharProps { font: Some("F".repeat(8 * n)), ..CharProps::default() };
+    let mut p = Paragraph::new();
+    let text = format!("{}{suffix}", "x".repeat(n));
+    p.text.push_str(&text);
+    p.runs.push(wordcraft_doc::para::Run { len: text.len(), props: font_props });
+    if guide {
+        p.text.push(wordcraft_doc::para::OBJ);
+        p.objects.push(ruby_with_text("A", "read", false));
+        p.runs.push(wordcraft_doc::para::Run { len: wordcraft_doc::para::OBJ.len_utf8(), props: CharProps::default() });
+    }
+    p
+}
+
+fn build_alternating_runs_para(n: usize, suffix: &str, guide: bool) -> Paragraph {
+    let plain = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..CharProps::default() };
+    let italic = CharProps { italic: Some(true), ..CharProps::default() };
+    let mut p = Paragraph::new();
+    for k in 0..n {
+        p.text.push('x');
+        p.runs.push(wordcraft_doc::para::Run { len: 1, props: if k % 2 == 0 { bold.clone() } else { plain.clone() } });
+    }
+    if !suffix.is_empty() {
+        p.text.push_str(suffix);
+        p.runs.push(wordcraft_doc::para::Run { len: suffix.len(), props: italic });
+    }
+    if guide {
+        p.text.push(wordcraft_doc::para::OBJ);
+        p.objects.push(ruby_with_text("A", "read", false));
+        p.runs.push(wordcraft_doc::para::Run { len: wordcraft_doc::para::OBJ.len_utf8(), props: plain });
+    }
+    p
+}
+
+fn retained_font_bytes(doc: &Document) -> (usize, usize) {
+    let mut run_bytes = 0usize;
+    let mut old_fmt_bytes = 0usize;
+    for b in &doc.body {
+        if let Some(p) = b.as_para() {
+            for r in &p.runs {
+                run_bytes += r.props.font.as_deref().map_or(0, str::len);
+                old_fmt_bytes += r.props.fmt_change.as_deref().and_then(|c| c.old.font.as_deref()).map_or(0, str::len);
+            }
+        }
+    }
+    (run_bytes, old_fmt_bytes)
+}
+
+fn try_compare_paras(tag: &str, orig_p: Paragraph, rev_p: Paragraph, opts: Value) -> (Result<Value, crate::CmdError>, Document, Document) {
+    let mut orig = Document::new();
+    orig.body = vec![para_block(orig_p)];
+    let mut rev = Document::new();
+    rev.body = vec![para_block(rev_p)];
+    let rev_path = save_temp_json(tag, &rev);
+    let mut params = opts;
+    params.as_object_mut().unwrap().insert("path".into(), json!(rev_path.to_string_lossy()));
+    let mut s = Session::new(orig.clone());
+    let res = s.run("review.compare", &params);
+    let _ = std::fs::remove_file(&rev_path);
+    (res, s.doc, orig)
+}
+
+fn resolve_body_para(doc: &Document, cmd: &str) -> Paragraph {
+    let mut s = Session::new(doc.clone());
+    s.run(cmd, &json!({})).unwrap();
+    assert_all_revision_indices_valid(&s.doc);
+    s.doc.body[0].as_para().unwrap().clone()
+}
+
+/// #8137 fix2: scaling both run count N and property payload size (8N-byte font) on asymmetric
+/// `Same` tokens preserves transitions below `MAX_COMPARE_FMT_BYTES` and fails explicitly before
+/// materializing an oversized result above it, in BOTH directions (and on the equal-text path),
+/// rolling the session back cleanly with no partial output.
+#[test]
+fn compare_ruby_asymmetric_same_token_bounds_retained_formatting_bytes() {
+    use super::super::compare::MAX_COMPARE_FMT_BYTES;
+
+    let cases = [
+        ("asym-fmt-fwd-orig-guide", true, true),
+        ("asym-fmt-fwd-rev-guide", true, false),
+        ("asym-fmt-rev-orig-guide", false, true),
+        ("asym-fmt-rev-rev-guide", false, false),
+    ];
+
+    // 1. Below budget (N=128 -> ~132 KB, N=256 -> ~526 KB, N=512 -> ~2.1 MB): succeeds in both
+    //    directions, preserves every transition on Accept/Reject, and shares one Format revision id.
+    for n in [128usize, 256usize, 512usize] {
+        for (tag, orig_big, guide_on_orig) in cases {
+            let case = format!("{tag}-below-{n}");
+            let (orig_p, rev_p) = if orig_big {
+                (build_single_big_font_para(n, " old", guide_on_orig), build_alternating_runs_para(n, " new", !guide_on_orig))
+            } else {
+                (build_alternating_runs_para(n, " old", guide_on_orig), build_single_big_font_para(n, " new", !guide_on_orig))
+            };
+            let (res, doc, _) =
+                try_compare_paras(&case, orig_p, rev_p, json!({"whiteSpace": false, "caseChanges": true, "formatting": true, "level": "word"}));
+            assert!(res.is_ok(), "{case}: below-budget compare must succeed: {res:?}");
+            assert_all_revision_indices_valid(&doc);
+            let (run_bytes, old_bytes) = retained_font_bytes(&doc);
+            assert!(
+                run_bytes + old_bytes <= MAX_COMPARE_FMT_BYTES,
+                "{case}: retained bytes ({run_bytes}+{old_bytes}) exceed {MAX_COMPARE_FMT_BYTES}"
+            );
+            let p = doc.body[0].as_para().unwrap();
+            let fmt_revs: std::collections::BTreeSet<u32> = p.runs.iter().filter_map(|r| r.props.fmt_change.as_deref().map(|c| c.rev)).collect();
+            assert_eq!(fmt_revs.len(), 1, "{case}: all run formatting changes must share one revision id");
+            let acc = resolve_body_para(&doc, "review.acceptAll");
+            let rej = resolve_body_para(&doc, "review.rejectAll");
+            let (alt, big) = if orig_big { (&acc, &rej) } else { (&rej, &acc) };
+            assert_eq!(alt.props_of_char(0).bold, Some(true), "{case}: alternating endpoint preserves bold");
+            assert_eq!(alt.props_of_char(1).bold, None, "{case}: alternating endpoint preserves plain");
+            assert_eq!(big.props_of_char(0).font.as_deref().map(str::len), Some(8 * n), "{case}: big-font endpoint restores font");
+            assert_eq!(big.props_of_char(n - 1).font.as_deref().map(str::len), Some(8 * n));
+        }
+    }
+
+    // 2. Above budget (N=1024 -> ~8.4 MB unguarded, N=2048 -> ~33.6 MB): explicit failure + clean rollback.
+    for n in [1024usize, 2048usize] {
+        for (tag, orig_big, guide_on_orig) in cases {
+            let case = format!("{tag}-over-{n}");
+            let (orig_p, rev_p) = if orig_big {
+                (build_single_big_font_para(n, " old", guide_on_orig), build_alternating_runs_para(n, " new", !guide_on_orig))
+            } else {
+                (build_alternating_runs_para(n, " old", guide_on_orig), build_single_big_font_para(n, " new", !guide_on_orig))
+            };
+            let (res, after_doc, before_doc) =
+                try_compare_paras(&case, orig_p, rev_p, json!({"whiteSpace": false, "caseChanges": true, "formatting": true, "level": "word"}));
+            assert!(
+                matches!(res, Err(crate::CmdError::Failed(ref msg)) if msg.contains("retained formatting payload exceeds limit")),
+                "{case}: oversized retained formatting must fail explicitly, got {res:?}"
+            );
+            assert_eq!(after_doc, before_doc, "{case}: failed compare must leave original session document untouched");
+        }
+    }
+
+    // 3. Equal-text formatting diff (`compare_formatting` path) is also bounded in both directions.
+    for (tag, orig_big) in [("equal-text-over-fwd", true), ("equal-text-over-rev", false)] {
+        let (orig_p, rev_p) = if orig_big {
+            (build_single_big_font_para(1024, "", false), build_alternating_runs_para(1024, "", false))
+        } else {
+            (build_alternating_runs_para(1024, "", false), build_single_big_font_para(1024, "", false))
+        };
+        let (res, after_doc, before_doc) =
+            try_compare_paras(tag, orig_p, rev_p, json!({"whiteSpace": false, "caseChanges": true, "formatting": true, "level": "word"}));
+        assert!(
+            matches!(res, Err(crate::CmdError::Failed(ref msg)) if msg.contains("retained formatting payload exceeds limit")),
+            "{tag}: oversized equal-text formatting diff must fail explicitly, got {res:?}"
+        );
+        assert_eq!(after_doc, before_doc, "{tag}: failed equal-text compare must leave document untouched");
+    }
+}
+
+/// #8137 fix2: with `formatting: false` and a document revised side, asymmetric `Same` tokens
+/// never clone original properties per transition and never split a single-run revised word
+/// across original transitions, succeeding even at large N with linear retained bytes.
+#[test]
+fn compare_ruby_asymmetric_same_token_formatting_disabled_avoids_cloning_original() {
+    for n in [1024usize, 2048usize] {
+        // Forward: orig has 8N-byte font + Ruby, rev has N alternating bold/plain runs.
+        let (res_fwd, doc_fwd, _) = try_compare_paras(
+            &format!("asym-fmt-off-fwd-{n}"),
+            build_single_big_font_para(n, " old", true),
+            build_alternating_runs_para(n, " new", false),
+            json!({"whiteSpace": false, "caseChanges": true, "formatting": false, "level": "word"}),
+        );
+        assert!(res_fwd.is_ok(), "formatting=false forward N={n} must succeed: {res_fwd:?}");
+        assert_all_revision_indices_valid(&doc_fwd);
+        let (run_bytes_fwd, old_bytes_fwd) = retained_font_bytes(&doc_fwd);
+        assert_eq!(old_bytes_fwd, 0, "formatting=false forward N={n}: must retain 0 old-font bytes");
+        assert_eq!(run_bytes_fwd, 8 * n, "formatting=false forward N={n}: only the single deleted suffix run carries original font");
+        let p_fwd = doc_fwd.body[0].as_para().unwrap();
+        assert!(p_fwd.runs.iter().all(|r| r.props.fmt_change.is_none()), "formatting=false must not emit fmt_change");
+        assert!(
+            p_fwd.runs.iter().filter(|r| r.props.del.is_none() && r.props.ins.is_none()).all(|r| r.props.font.is_none()),
+            "formatting=false forward N={n}: matched Same runs must not retain original font"
+        );
+        assert_eq!(p_fwd.props_of_char(0).bold, Some(true), "formatting=false preserves revised transitions");
+        assert_eq!(p_fwd.props_of_char(1).bold, None);
+        assert_eq!(p_fwd.props_of_char(n - 2).bold, Some(true));
+        assert_eq!(p_fwd.props_of_char(n - 1).bold, None);
+
+        // Reversed: orig has N alternating bold/plain runs, rev has 1 run with 8N-byte font + Ruby.
+        let (res_rev, doc_rev, _) = try_compare_paras(
+            &format!("asym-fmt-off-rev-{n}"),
+            build_alternating_runs_para(n, " old", false),
+            build_single_big_font_para(n, " new", true),
+            json!({"whiteSpace": false, "caseChanges": true, "formatting": false, "level": "word"}),
+        );
+        assert!(res_rev.is_ok(), "formatting=false reversed N={n} must succeed: {res_rev:?}");
+        assert_all_revision_indices_valid(&doc_rev);
+        let (run_bytes_rev, old_bytes_rev) = retained_font_bytes(&doc_rev);
+        assert_eq!(old_bytes_rev, 0, "formatting=false reversed N={n}: must retain 0 old-font bytes");
+        assert!(
+            run_bytes_rev <= 2 * 8 * n,
+            "formatting=false reversed N={n}: revised font must not be amplified across original runs (retained {run_bytes_rev} bytes)"
+        );
+        let p_rev = doc_rev.body[0].as_para().unwrap();
+        assert!(p_rev.runs.iter().all(|r| r.props.fmt_change.is_none()), "formatting=false reversed must not emit fmt_change");
+        assert_eq!(p_rev.props_of_char(0).font.as_deref().map(str::len), Some(8 * n));
+        assert_eq!(p_rev.props_of_char(n - 1).font.as_deref().map(str::len), Some(8 * n));
+    }
+}
+
+fn build_one_space_asymmetric_para(word: &str, space_bold: bool, suffix: &str, guide: bool) -> Paragraph {
+    let plain = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..CharProps::default() };
+    let mut p = Paragraph::with_text(word, plain.clone());
+    let at = p.len();
+    p.insert_text(at, " ", if space_bold { &bold } else { &plain }).unwrap();
+    let at = p.len();
+    p.insert_text(at, suffix, &plain).unwrap();
+    if guide {
+        let at = p.len();
+        p.insert_object(at, ruby_with_text("A", "read", false), &plain).unwrap();
+    }
+    p
+}
+
+/// #8137: word-level primary one-space unsplit matrix covering asymmetric Ruby placement (guide
+/// on either side) across all 8 `(whiteSpace, caseChanges, formatting)` flag combinations and
+/// `P->B`, `B->P`, `B->B`, `P->P` style pairs (64 cases).
+#[test]
+fn compare_ruby_asymmetric_word_level_functional_matrix() {
+    for (guide_on_orig, white_space, case_changes, formatting) in [true, false]
+        .into_iter()
+        .flat_map(|g| [false, true].into_iter().map(move |w| (g, w)))
+        .flat_map(|(g, w)| [false, true].into_iter().map(move |c| (g, w, c)))
+        .flat_map(|(g, w, c)| [false, true].into_iter().map(move |f| (g, w, c, f)))
+    {
+        for (orig_bold, rev_bold) in [(false, true), (true, false), (true, true), (false, false)] {
+            let tag = format!("mat-g{guide_on_orig}-w{white_space}-c{case_changes}-f{formatting}-o{orig_bold}-r{rev_bold}");
+            let (_, doc) = compare_ruby_docs(
+                &tag,
+                build_one_space_asymmetric_para("same", orig_bold, "old", guide_on_orig),
+                build_one_space_asymmetric_para("same", rev_bold, "new", !guide_on_orig),
+                json!({"whiteSpace": white_space, "caseChanges": case_changes, "formatting": formatting, "level": "word"}),
+            );
+            let p = doc.body[0].as_para().unwrap();
+            let acc = resolve_body_para(&doc, "review.acceptAll");
+            let rej = resolve_body_para(&doc, "review.rejectAll");
+
+            assert_eq!(acc.plain_text(), if guide_on_orig { "same new" } else { "same newA" }, "{tag}: Accept text");
+            assert_eq!(rej.plain_text(), if guide_on_orig { "same oldA" } else { "same old" }, "{tag}: Reject text");
+            assert_eq!(acc.objects.len(), usize::from(!guide_on_orig), "{tag}: Accept guide count");
+            assert_eq!(rej.objects.len(), usize::from(guide_on_orig), "{tag}: Reject guide count");
+
+            let sp_off = "same".len();
+            let expected_fmt_mark = !white_space && formatting && orig_bold != rev_bold;
+            assert_eq!(p.props_of_char(sp_off).fmt_change.is_some(), expected_fmt_mark, "{tag}: formatting mark on target space");
+            let expected_acc_bold = (!white_space && rev_bold).then_some(true);
+            let expected_rej_bold = (!white_space && if formatting { orig_bold } else { rev_bold }).then_some(true);
+            assert_eq!(acc.props_of_char(sp_off).bold, expected_acc_bold, "{tag}: Accept space bold");
+            assert_eq!(rej.props_of_char(sp_off).bold, expected_rej_bold, "{tag}: Reject space bold");
+        }
+    }
+}
+
+/// #8137: asymmetric Ruby controls for case variation ("same" vs "SAME"), boundary-adjacent
+/// guide replacement (Del+Ins), and thread 4902646800's two-space construction.
+#[test]
+fn compare_ruby_asymmetric_word_level_controls_and_thread_4902646800() {
+    let plain = CharProps::default();
+    let bold = CharProps { bold: Some(true), ..CharProps::default() };
+    let ruby = ruby_with_text("A", "read", false);
+
+    // 1. Case variation ("same" vs "SAME") across guide placements and option combinations.
+    for (guide_on_orig, case_changes, formatting) in [true, false]
+        .into_iter()
+        .flat_map(|g| [false, true].into_iter().map(move |c| (g, c)))
+        .flat_map(|(g, c)| [false, true].into_iter().map(move |f| (g, c, f)))
+    {
+        let tag = format!("mat-case-g{guide_on_orig}-c{case_changes}-f{formatting}");
+        let (_, doc) = compare_ruby_docs(
+            &tag,
+            build_one_space_asymmetric_para("same", false, "old", guide_on_orig),
+            build_one_space_asymmetric_para("SAME", true, "new", !guide_on_orig),
+            json!({"whiteSpace": false, "caseChanges": case_changes, "formatting": formatting, "level": "word"}),
+        );
+        let acc = resolve_body_para(&doc, "review.acceptAll");
+        let rej = resolve_body_para(&doc, "review.rejectAll");
+        assert!(acc.plain_text().starts_with("SAME new"), "{tag}: Accept spelling");
+        let expected_rej = if case_changes { "same old" } else { "SAME old" };
+        assert!(rej.plain_text().starts_with(expected_rej), "{tag}: Reject spelling");
+    }
+
+    // 2. Guide immediately after the space makes boundary keys differ (Del + Ins), so each
+    //    endpoint keeps its own space style even with `formatting: false`.
+    let build_adj = |space_bold: bool, suffix: &str, guide: bool| -> Paragraph {
+        let mut p = Paragraph::with_text("same", plain.clone());
+        let at = p.len();
+        p.insert_text(at, " ", if space_bold { &bold } else { &plain }).unwrap();
+        if guide {
+            let at = p.len();
+            p.insert_object(at, ruby.clone(), &plain).unwrap();
+        }
+        let at = p.len();
+        p.insert_text(at, suffix, &plain).unwrap();
+        p
+    };
+    for (tag, orig_guide) in [("mat-adj-orig-guide", true), ("mat-adj-rev-guide", false)] {
+        let (_, doc) = compare_ruby_docs(
+            tag,
+            build_adj(false, "old", orig_guide),
+            build_adj(true, "new", !orig_guide),
+            json!({"whiteSpace": false, "formatting": false, "level": "word"}),
+        );
+        assert_eq!(resolve_body_para(&doc, "review.acceptAll").props_of_char(4).bold, Some(true), "{tag}: Accept keeps revised bold space");
+        assert_eq!(resolve_body_para(&doc, "review.rejectAll").props_of_char(4).bold, None, "{tag}: Reject keeps original plain space");
+    }
+
+    // 3. Thread 4902646800's construction: plain "same " + bold " " + Ruby(A, read) + " old"/" new"
+    //    retains the bold second space with no fmt_change before resolution and at both endpoints.
+    let build_4902646800 = |suffix: &str| -> Paragraph {
+        let mut p = Paragraph::with_text("same ", plain.clone());
+        let at = p.len();
+        p.insert_text(at, " ", &bold).unwrap();
+        let at = p.len();
+        p.insert_object(at, ruby.clone(), &plain).unwrap();
+        let at = p.len();
+        p.insert_text(at, suffix, &plain).unwrap();
+        p
+    };
+    for (tag, a_suf, b_suf) in [("thread-4902646800-fwd", " old", " new"), ("thread-4902646800-rev", " new", " old")] {
+        let (_, doc) = compare_ruby_docs(tag, build_4902646800(a_suf), build_4902646800(b_suf), json!({"whiteSpace": false, "formatting": true}));
+        let p = doc.body[0].as_para().unwrap();
+        assert_eq!(p.props_of_char(5).bold, Some(true), "{tag}: bold second space before resolution");
+        assert!(p.props_of_char(5).fmt_change.is_none(), "{tag}: no spurious fmt_change on unchanged bold second space");
+        assert_eq!(resolve_body_para(&doc, "review.acceptAll").props_of_char(5).bold, Some(true), "{tag}: Accept All keeps bold second space");
+        assert_eq!(resolve_body_para(&doc, "review.rejectAll").props_of_char(5).bold, Some(true), "{tag}: Reject All keeps bold second space");
+    }
+}
