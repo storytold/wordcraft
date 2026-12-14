@@ -244,9 +244,10 @@ const TIFF_COMPRESSIONS: [u16; 6] = [1, 4, 5, 8, 32946, 32773];
 /// Returns `Refusal::NotAPicture` for an unsupported format, `Refusal::Unsupported` for a TIFF
 /// whose compression cannot be read or budgeted (including truncation that prevents reading
 /// its compression metadata), `Refusal::TooLarge`
-/// on size arithmetic overflow or a CMYK JPEG whose conversion to RGBA8 (with what the decoder
-/// keeps) passes [`crate::MAX_DECODED_BYTES`], and `Refusal::Broken` for other header or inspection errors,
-/// including TIFF errors after compression metadata is accepted.
+/// on size arithmetic overflow, and `Refusal::Broken` for other header or inspection errors,
+/// including TIFF errors after compression metadata is accepted. A CMYK JPEG whose conversion to
+/// RGBA8 (with what the decoder keeps) passes [`crate::MAX_DECODED_BYTES`] is probed with a peak
+/// no budget fits, so [`Probe::fits`] and [`Probe::decode`] refuse it while its size stays readable.
 pub fn probe(bytes: &[u8]) -> Result<Probe<'_>, Refusal> {
     let codec_fmt = detect(bytes).ok_or(Refusal::NotAPicture)?;
     let format = from_codec_format(codec_fmt).ok_or(Refusal::NotAPicture)?;
@@ -279,9 +280,11 @@ pub fn probe(bytes: &[u8]) -> Result<Probe<'_>, Refusal> {
     let native = u64::from(info.channels.max(1)) * u64::from(info.bits_per_sample.max(8) / 8);
     let (width, height, mut peak) = sized(info.width, info.height, native, held)?;
     if format == ImageFormat::Jpeg && info.channels == 4 && info.bits_per_sample == 8 {
-        // Decode refuses a conversion over the cap, so the probe does too rather than fail late.
+        // Decode refuses a conversion over the cap, so such a peak fits no budget and `fits()`
+        // refuses it before decoding. The probe still succeeds: callers that read only the size
+        // (inserting or changing a picture) keep the width and height.
         let cmyk = cmyk_peak_bytes(width, height, held).filter(|&b| b <= crate::MAX_DECODED_BYTES);
-        peak = peak.max(cmyk.ok_or(Refusal::TooLarge { width, height })?);
+        peak = peak.max(cmyk.unwrap_or(u64::MAX));
     }
     let alpha = matches!(info.color_type, RasterColorType::GrayAlpha | RasterColorType::Rgba | RasterColorType::CmykAlpha)
         || info.transparent_index.is_some();
@@ -545,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn cmyk_jpeg_whose_conversion_passes_the_cap_is_refused_by_the_probe() {
+    fn cmyk_jpeg_whose_conversion_passes_the_cap_fits_no_budget_but_keeps_its_size() {
         let cmyk = &[1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x11, 0];
         let (w, h) = (8200u16, 8200u16);
         let jpeg = jpeg_headers(&[(0xC0, 8, w, h, cmyk)], Some(4));
@@ -554,7 +557,12 @@ mod tests {
         assert!(pixels * 4 + jpeg_worst_case_coefficients(&jpeg) <= crate::MAX_DECODED_BYTES);
         assert!(cmyk_conversion_bytes(u32::from(w), u32::from(h)).unwrap() > crate::MAX_DECODED_BYTES);
         let refusal = Refusal::TooLarge { width: u32::from(w), height: u32::from(h) };
-        assert_eq!(probe(&jpeg).unwrap_err(), refusal);
+        let p = probe(&jpeg).unwrap();
+        assert_eq!((p.width, p.height), (u32::from(w), u32::from(h)));
+        assert!(!p.fits(crate::MAX_DECODED_BYTES));
+        assert!(!p.fits(u64::MAX - 1));
+        assert_eq!(p.decode(crate::MAX_DECODED_BYTES).unwrap_err(), refusal);
+        assert_eq!(decode_for_drawing(&jpeg, crate::MAX_DECODED_BYTES, u32::from(w)).unwrap_err(), refusal);
     }
 
     // Hand-written reader the shared probe replaced; kept as the oracle.
