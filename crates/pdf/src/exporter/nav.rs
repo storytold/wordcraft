@@ -113,6 +113,7 @@ impl Exporter<'_> {
                             quad: None,
                             target: target.clone(),
                             merge_horizontal: false,
+                            merge_turned: false,
                             tag: None,
                             at: self.at,
                         });

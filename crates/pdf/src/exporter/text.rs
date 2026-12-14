@@ -265,16 +265,27 @@ impl Exporter<'_> {
             return;
         }
         let continues = self.links.last().is_some_and(|prev| prev.at == self.at && self.link_run_continues(prev.tag));
-        if turn.is_none()
-            && let Some(prev) = self.links.last_mut()
-            && prev.merge_horizontal
+        if let Some(prev) = self.links.last_mut()
             && prev.target == link
-            && (prev.y0 - y0).abs() < 0.5
-            && x0 - prev.x1 < size
             && continues
+            && if turn.is_none() {
+                prev.merge_horizontal && (prev.y0 - y0).abs() < 0.5 && x0 - prev.x1 < size
+            } else {
+                // Upright characters of one turned run are drawn one by one, each with its own
+                // rectangle: a neighbour with the same cross-axis extent and no gap along the
+                // line continues the link.
+                prev.merge_turned
+                    && quad.is_none()
+                    && prev.quad.is_none()
+                    && turned_neighbours((prev.x0, prev.y0, prev.x1, prev.y1), (x0, y0, x1, y1), size)
+            }
         {
             prev.x0 = prev.x0.min(x0);
             prev.x1 = prev.x1.max(x1);
+            if turn.is_some() {
+                prev.y0 = prev.y0.min(y0);
+                prev.y1 = prev.y1.max(y1);
+            }
             self.last_link = Some(self.links.len() - 1);
             return;
         }
@@ -287,6 +298,7 @@ impl Exporter<'_> {
                 quad,
                 target: link.to_string(),
                 merge_horizontal: turn.is_none(),
+                merge_turned: turn.is_some(),
                 tag: None,
                 at: self.at,
             });
@@ -365,6 +377,15 @@ impl Exporter<'_> {
         s.set_fill(None);
         s.pop();
     }
+}
+
+/// Whether two axis-aligned rectangles `(x0, y0, x1, y1)` of turned text sit one after the other
+/// along the page's x or y axis: equal extent on the other axis, and a gap under one `size`.
+fn turned_neighbours(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32), size: f32) -> bool {
+    let same = |p: f32, q: f32| (p - q).abs() < 0.5;
+    let stacked = same(a.0, b.0) && same(a.2, b.2) && (b.1 - a.3).max(a.1 - b.3) < size;
+    let beside = same(a.1, b.1) && same(a.3, b.3) && (b.0 - a.2).max(a.0 - b.2) < size;
+    stacked || beside
 }
 
 /// Partitions `placed` into contiguous glyph slices paired with an optional `/ActualText` override

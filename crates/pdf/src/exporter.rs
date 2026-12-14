@@ -37,8 +37,10 @@ pub(crate) struct LinkRect {
     pub(crate) y1: f32,
     pub(crate) quad: Option<krilla::geom::Quadrilateral>,
     pub(crate) target: String,
-    /// Adjacent horizontal text can share a rectangle. Pictures and turned runs keep their own.
+    /// Adjacent horizontal text can share a rectangle. Pictures keep their own.
     pub(crate) merge_horizontal: bool,
+    /// Neighbouring axis-aligned turned text with the same target can share a rectangle.
+    pub(crate) merge_turned: bool,
     /// `(para_idx, child_idx)` in `Exporter::tags` for this link's `Tag::Link` group.
     pub(crate) tag: Option<(usize, usize)>,
     /// Reading-order position ([`TagEntry::at`]) where this link was drawn.

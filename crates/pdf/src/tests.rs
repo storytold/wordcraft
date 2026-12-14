@@ -1329,6 +1329,19 @@ mod turned_cell_link_bounds {
     }
 
     #[test]
+    fn one_link_over_upright_characters_is_one_annotation() {
+        let mut table = table("日本語", 100.0, false, 120.0);
+        table.rows[0].cells[0].props.text_direction = TextDirection::Down;
+        let doc = body(table);
+        for tagged in [false, true] {
+            let pdf = Pdf::new(export(&doc, &PdfOptions { tagged, ..Default::default() }).unwrap()).unwrap();
+            let [x0, y0, x1, y1] = bounds(&pdf);
+            // One annotation (checked by `annotation`) covering all three characters in a column.
+            assert!(y1 - y0 > 2.0 * (x1 - x0), "tagged {tagged}: {x0}, {y0}, {x1}, {y1}");
+        }
+    }
+
+    #[test]
     fn turned_link_follows_character_scale() {
         let opts = PdfOptions::default();
         let height = |scale| {
