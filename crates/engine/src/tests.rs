@@ -5535,7 +5535,7 @@ fn tracked_forward_word_delete_counts_retained_unicode_but_not_own_insertions() 
     assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, "café ".len())));
     assert_eq!(run(&mut s, "document.text", json!({}))["text"], "next");
     let para = s.doc.para_at(&Pos::body(0, 0)).unwrap();
-    assert!(!para.text.contains('x'));
+    assert_eq!(para.text, "café next");
     assert!(para.run_ranges().any(|(range, props)| props.del.is_some() && para.text[range].contains("café")));
 
     run(&mut s, "text.deleteWordForward", json!({}));
