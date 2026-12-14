@@ -4162,7 +4162,7 @@ fn compare_ruby_asymmetric_same_token_bounds_retained_formatting_bytes() {
         }
     }
 
-    // 3. Equal-text formatting diff (`compare_formatting` path) is also bounded in both directions.
+    // 3. Equal-text formatting diff (`compare_equal_text_formatting` path) is also bounded in both directions.
     for (tag, orig_big) in [("equal-text-over-fwd", true), ("equal-text-over-rev", false)] {
         let (orig_p, rev_p) = if orig_big {
             (build_single_big_font_para(1024, "", false), build_alternating_runs_para(1024, "", false))
@@ -4356,5 +4356,218 @@ fn compare_ruby_asymmetric_word_level_controls_and_thread_4902646800() {
         assert!(p.props_of_char(5).fmt_change.is_none(), "{tag}: no spurious fmt_change on unchanged bold second space");
         assert_eq!(resolve_body_para(&doc, "review.acceptAll").props_of_char(5).bold, Some(true), "{tag}: Accept All keeps bold second space");
         assert_eq!(resolve_body_para(&doc, "review.rejectAll").props_of_char(5).bold, Some(true), "{tag}: Reject All keeps bold second space");
+    }
+}
+
+fn build_equal_text_alternating_para(
+    text: &str,
+    even_props: &CharProps,
+    odd_props: &CharProps,
+    first_even_override: Option<&CharProps>,
+) -> Paragraph {
+    let mut p = Paragraph::new();
+    p.text.push_str(text);
+    for (idx, _) in text.as_bytes().iter().enumerate() {
+        let props = if idx == 0 {
+            first_even_override.unwrap_or(even_props).clone()
+        } else if idx % 2 == 0 {
+            even_props.clone()
+        } else {
+            odd_props.clone()
+        };
+        p.runs.push(wordcraft_doc::para::Run { len: 1, props });
+    }
+    p
+}
+
+fn build_equal_text_single_run_para(text: &str, props: &CharProps) -> Paragraph {
+    let mut p = Paragraph::new();
+    p.text.push_str(text);
+    p.runs.push(wordcraft_doc::para::Run { len: text.len(), props: props.clone() });
+    p
+}
+
+fn retained_link_bytes(doc: &Document) -> (usize, usize) {
+    let mut run_bytes = 0usize;
+    let mut old_fmt_bytes = 0usize;
+    for b in &doc.body {
+        if let Some(p) = b.as_para() {
+            for r in &p.runs {
+                run_bytes += r.props.link.as_deref().map_or(0, str::len);
+                old_fmt_bytes += r.props.fmt_change.as_deref().and_then(|c| c.old.link.as_deref()).map_or(0, str::len);
+            }
+        }
+    }
+    (run_bytes, old_fmt_bytes)
+}
+
+/// #8137 fix3: equal-text formatting comparison must charge EVERY resulting post-split output run
+/// (including unchanged gaps and tails of a split revised run and untouched runs in the modified
+/// paragraph) plus `PropChange<CharProps>` old-formatting payloads before materializing.
+#[test]
+fn compare_equal_text_split_run_preflight_charges_unchanged_pieces_and_links() {
+    let text = "xxxxxx a";
+    assert_eq!(text.len(), 8);
+    let bold_only = CharProps { bold: Some(true), ..CharProps::default() };
+    let plain_big_font = CharProps { font: Some("F".repeat(900_000)), ..CharProps::default() };
+    let opts = json!({"whiteSpace": false, "caseChanges": true, "formatting": true, "level": "word"});
+
+    // 1. Astra review blocking construction: eight 1-byte alternating runs (even = bold/no-font,
+    //    odd = plain/900KB font) vs one 8-byte plain/900KB-font run, in BOTH directions.
+    //    Forward would retain 8 * 900KB = 7.2MB direct font bytes across split pieces; swapped
+    //    would retain 4 * 900KB direct + 4 * 900KB old = 7.2MB. Both exceed the 4 MiB cap and
+    //    must fail explicitly with the session document unchanged.
+    for (tag, orig_p, rev_p) in [
+        (
+            "equal-text-split-900k-font-fwd",
+            build_equal_text_alternating_para(text, &bold_only, &plain_big_font, None),
+            build_equal_text_single_run_para(text, &plain_big_font),
+        ),
+        (
+            "equal-text-split-900k-font-rev",
+            build_equal_text_single_run_para(text, &plain_big_font),
+            build_equal_text_alternating_para(text, &bold_only, &plain_big_font, None),
+        ),
+    ] {
+        let (res, after_doc, before_doc) = try_compare_paras(tag, orig_p, rev_p, opts.clone());
+        assert!(
+            matches!(res, Err(crate::CmdError::Failed(ref msg)) if msg.contains("retained formatting payload exceeds limit")),
+            "{tag}: split-run equal-text compare exceeding cap must fail explicitly, got {res:?}"
+        );
+        assert_eq!(after_doc, before_doc, "{tag}: failed equal-text compare must leave session document unchanged");
+    }
+
+    // 2. Formatting disabled on the same 900KB construction does not split or emit fmt_change.
+    for (tag, orig_p, rev_p) in [
+        (
+            "equal-text-split-900k-font-off-fwd",
+            build_equal_text_alternating_para(text, &bold_only, &plain_big_font, None),
+            build_equal_text_single_run_para(text, &plain_big_font),
+        ),
+        (
+            "equal-text-split-900k-font-off-rev",
+            build_equal_text_single_run_para(text, &plain_big_font),
+            build_equal_text_alternating_para(text, &bold_only, &plain_big_font, None),
+        ),
+    ] {
+        let (res, doc, _) =
+            try_compare_paras(tag, orig_p, rev_p, json!({"whiteSpace": false, "caseChanges": true, "formatting": false, "level": "word"}));
+        assert!(res.is_ok(), "{tag}: formatting=false equal-text compare must succeed: {res:?}");
+        let p = doc.body[0].as_para().unwrap();
+        assert!(p.runs.iter().all(|r| r.props.fmt_change.is_none()), "{tag}: formatting=false must not record fmt_change");
+    }
+
+    // 3. Astra review hyperlink variant: no fonts, alternating bold/plain vs one 900KB hyperlink.
+    //    Forward splits the revised hyperlink run into 8 pieces (7.2MB direct link bytes -> fails).
+    //    Swapped puts the link on the original, where CharProps::formatting() drops links, so the
+    //    result retains 0 link bytes and succeeds cleanly.
+    let plain = CharProps::default();
+    let link_prefix = "https://example.invalid/";
+    let big_link = CharProps { link: Some(format!("{link_prefix}{}", "a".repeat(900_000 - link_prefix.len()))), ..CharProps::default() };
+    let (res_link_fwd, after_link_fwd, before_link_fwd) = try_compare_paras(
+        "equal-text-split-900k-link-fwd",
+        build_equal_text_alternating_para(text, &bold_only, &plain, None),
+        build_equal_text_single_run_para(text, &big_link),
+        opts.clone(),
+    );
+    assert!(
+        matches!(res_link_fwd, Err(crate::CmdError::Failed(ref msg)) if msg.contains("retained formatting payload exceeds limit")),
+        "equal-text-split-900k-link-fwd: splitting a 900KB hyperlink into 8 pieces must fail explicitly, got {res_link_fwd:?}"
+    );
+    assert_eq!(after_link_fwd, before_link_fwd, "equal-text-split-900k-link-fwd: failed compare must leave session document unchanged");
+
+    let (res_link_rev, doc_link_rev, _) = try_compare_paras(
+        "equal-text-split-900k-link-rev",
+        build_equal_text_single_run_para(text, &big_link),
+        build_equal_text_alternating_para(text, &bold_only, &plain, None),
+        opts.clone(),
+    );
+    assert!(res_link_rev.is_ok(), "equal-text-split-900k-link-rev: link on original is stripped from fmt_change and must succeed: {res_link_rev:?}");
+    assert_all_revision_indices_valid(&doc_link_rev);
+    assert_eq!(retained_link_bytes(&doc_link_rev), (0, 0), "equal-text-split-900k-link-rev: result must retain zero link bytes");
+    let p_link_rev = doc_link_rev.body[0].as_para().unwrap();
+    assert_eq!(p_link_rev.runs.iter().filter(|r| r.props.fmt_change.is_some()).count(), 4);
+    assert_eq!(resolve_body_para(&doc_link_rev, "review.acceptAll").props_of_char(0).bold, Some(true));
+    assert_eq!(resolve_body_para(&doc_link_rev, "review.rejectAll").props_of_char(0).bold, None);
+
+    // 4. Single middle change splitting one revised run into leading gap + changed middle +
+    //    trailing tail (3 * 1.5MB = 4.5MB > 4 MiB) must fail explicitly and roll back.
+    let font_1_5m = CharProps { font: Some("F".repeat(1_500_000)), ..CharProps::default() };
+    let mut orig_mid = Paragraph::new();
+    orig_mid.text.push_str("abc");
+    orig_mid.runs.push(wordcraft_doc::para::Run { len: 1, props: font_1_5m.clone() });
+    orig_mid.runs.push(wordcraft_doc::para::Run { len: 1, props: bold_only });
+    orig_mid.runs.push(wordcraft_doc::para::Run { len: 1, props: font_1_5m.clone() });
+    let rev_mid = build_equal_text_single_run_para("abc", &font_1_5m);
+    let (res_mid, after_mid, before_mid) = try_compare_paras("equal-text-split-gap-and-tail", orig_mid, rev_mid, opts);
+    assert!(
+        matches!(res_mid, Err(crate::CmdError::Failed(ref msg)) if msg.contains("retained formatting payload exceeds limit")),
+        "equal-text-split-gap-and-tail: 3-piece split exceeding cap must fail explicitly, got {res_mid:?}"
+    );
+    assert_eq!(after_mid, before_mid, "equal-text-split-gap-and-tail: failed compare must leave session document unchanged");
+}
+
+/// #8137 fix3: equal-text split-run accounting boundary — succeeds at exactly
+/// `MAX_COMPARE_FMT_BYTES` and fails explicitly with rollback at `MAX_COMPARE_FMT_BYTES + 1` in
+/// both directions.
+#[test]
+fn compare_equal_text_split_run_exact_budget_boundary() {
+    use super::super::compare::MAX_COMPARE_FMT_BYTES;
+
+    let text = "xxxxxx a";
+    let pc_size = std::mem::size_of::<wordcraft_doc::props::PropChange<CharProps>>();
+    let remaining_for_fonts = MAX_COMPARE_FMT_BYTES - 4 * pc_size;
+    let exact_font_len = remaining_for_fonts / 8;
+    let rem = remaining_for_fonts % 8;
+
+    let bold_only = CharProps { bold: Some(true), ..CharProps::default() };
+    let bold_rem = if rem > 0 { CharProps { bold: Some(true), font: Some("r".repeat(rem)), ..CharProps::default() } } else { bold_only.clone() };
+    let bold_plus_one = CharProps { bold: Some(true), font: Some("r".repeat(rem + 1)), ..CharProps::default() };
+    let plain_exact_font = CharProps { font: Some("F".repeat(exact_font_len)), ..CharProps::default() };
+    let opts = json!({"whiteSpace": false, "caseChanges": true, "formatting": true, "level": "word"});
+
+    // 1. Exactly at MAX_COMPARE_FMT_BYTES: succeeds in both directions, retains exact expected
+    //    bytes (no more than MAX_COMPARE_FMT_BYTES), and preserves every transition on Accept/Reject.
+    for (tag, fwd) in [("equal-text-boundary-exact-fwd", true), ("equal-text-boundary-exact-rev", false)] {
+        let alt = build_equal_text_alternating_para(text, &bold_only, &plain_exact_font, Some(&bold_rem));
+        let single = build_equal_text_single_run_para(text, &plain_exact_font);
+        let (orig_p, rev_p) = if fwd { (alt, single) } else { (single, alt) };
+        let (res, doc, _) = try_compare_paras(tag, orig_p, rev_p, opts.clone());
+        assert!(res.is_ok(), "{tag}: compare at exact limit {MAX_COMPARE_FMT_BYTES} must succeed: {res:?}");
+        assert_all_revision_indices_valid(&doc);
+        let p = doc.body[0].as_para().unwrap();
+        assert_eq!(p.runs.len(), 8, "{tag}: alternating equal-text result must have 8 runs");
+        assert_eq!(p.runs.iter().filter(|r| r.props.fmt_change.is_some()).count(), 4, "{tag}: 4 even runs must carry fmt_change");
+        let (run_bytes, old_bytes) = retained_font_bytes(&doc);
+        if fwd {
+            assert_eq!(run_bytes, 8 * exact_font_len, "{tag}: forward retains 8 copies of revised font");
+            assert_eq!(old_bytes, rem, "{tag}: forward retains remainder in old font");
+        } else {
+            assert_eq!(run_bytes, 4 * exact_font_len + rem, "{tag}: reverse retains 4 odd direct fonts + remainder");
+            assert_eq!(old_bytes, 4 * exact_font_len, "{tag}: reverse retains 4 even old fonts");
+        }
+        assert_eq!(run_bytes + old_bytes + 4 * pc_size, MAX_COMPARE_FMT_BYTES, "{tag}: retained formatting bytes must hit the exact budget");
+        let acc = resolve_body_para(&doc, "review.acceptAll");
+        let rej = resolve_body_para(&doc, "review.rejectAll");
+        let (alt_end, single_end) = if fwd { (&rej, &acc) } else { (&acc, &rej) };
+        for off in 0..8 {
+            assert_eq!(alt_end.props_of_char(off).bold, (off % 2 == 0).then_some(true), "{tag}: alternating endpoint bold at {off}");
+            assert_eq!(single_end.props_of_char(off).bold, None, "{tag}: single-run endpoint plain at {off}");
+            assert_eq!(single_end.props_of_char(off).font.as_deref().map(str::len), Some(exact_font_len), "{tag}: single-run endpoint font at {off}");
+        }
+    }
+
+    // 2. MAX_COMPARE_FMT_BYTES + 1 byte: fails explicitly and leaves session document untouched
+    //    in both directions.
+    for (tag, fwd) in [("equal-text-boundary-over1-fwd", true), ("equal-text-boundary-over1-rev", false)] {
+        let alt = build_equal_text_alternating_para(text, &bold_only, &plain_exact_font, Some(&bold_plus_one));
+        let single = build_equal_text_single_run_para(text, &plain_exact_font);
+        let (orig_p, rev_p) = if fwd { (alt, single) } else { (single, alt) };
+        let (res, after_doc, before_doc) = try_compare_paras(tag, orig_p, rev_p, opts.clone());
+        assert!(
+            matches!(res, Err(crate::CmdError::Failed(ref msg)) if msg.contains("retained formatting payload exceeds limit")),
+            "{tag}: compare at MAX_COMPARE_FMT_BYTES + 1 must fail explicitly, got {res:?}"
+        );
+        assert_eq!(after_doc, before_doc, "{tag}: failed boundary compare must leave session document unchanged");
     }
 }

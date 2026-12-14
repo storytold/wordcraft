@@ -568,31 +568,263 @@ fn adopt_revised_blocks(
     doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
 }
 
-/// Preflights the cumulative formatting-byte budget for an equal-text paragraph pair before
-/// [`crate::cmd::fmt_revisions::compare_formatting`] clones and splits runs in `pb`.
-fn preflight_equal_text_formatting(pa: &Paragraph, pb: &Paragraph, ctx: &mut DiffCtx<'_>) -> Result<(), CmdError> {
-    let mut ra = pa.run_ranges().peekable();
-    let mut rb = pb.run_ranges().peekable();
-    while let (Some((x, props_a)), Some((y, props_b))) = (ra.peek(), rb.peek()) {
-        let (x, props_a) = (x.clone(), *props_a);
-        let (y, props_b) = (y.clone(), *props_b);
-        let (from, to) = (x.start.max(y.start), x.end.min(y.end));
-        if from < to && (!same_char_formatting(props_a, props_b) || props_a.fmt_change.is_some()) {
-            let old_heap =
-                char_props_heap_bytes(props_a, false).max(props_a.fmt_change.as_deref().map_or(0, |ch| char_props_heap_bytes(&ch.old, false)));
-            let cost = char_props_heap_bytes(props_b, true)
-                .saturating_add(std::mem::size_of::<wordcraft_doc::props::PropChange<CharProps>>())
-                .saturating_add(old_heap);
-            ctx.charge_fmt_bytes(cost)?;
+/// Resolved `fmt_change` slot for one planned output piece of an equal-text paragraph comparison,
+/// held by reference so the entire post-split run list can be merged and preflighted before
+/// cloning any `CharProps` or `PropChange`.
+#[derive(Clone, Copy)]
+enum EffectiveFmtChange<'a> {
+    /// No tracked formatting change on this piece.
+    None,
+    /// Keeps an existing `PropChange<CharProps>` carried from `orig` or `rev`.
+    Existing(&'a wordcraft_doc::props::PropChange<CharProps>),
+    /// Records a new formatting change with the compare's formatting revision id and
+    /// `orig.formatting()` as `old`.
+    NewOld(&'a CharProps),
+}
+
+/// One normalized post-split output run planned by [`compare_equal_text_formatting`].
+struct PlannedRunPiece<'a> {
+    len: usize,
+    rev_props: &'a CharProps,
+    fmt_change: EffectiveFmtChange<'a>,
+}
+
+/// Planned replacement for `Paragraph::props.fmt_change` on an equal-text paragraph pair.
+enum ParaFmtPlan {
+    /// Carry `orig.props.fmt_change` unchanged.
+    Carry,
+    /// Record a new `PropChange` with the compare's formatting revision id and
+    /// `orig.props.formatting()`.
+    NewOld,
+}
+
+/// Whether `a` and `b` agree on every `CharProps` field except `fmt_change`, without cloning.
+fn same_char_props_except_fmt_change(a: &CharProps, b: &CharProps) -> bool {
+    std::ptr::eq(a, b) || (a.ins == b.ins && a.del == b.del && a.link == b.link && same_char_formatting(a, b))
+}
+
+/// Whether two [`EffectiveFmtChange`] values materialize to equal `Option<Box<PropChange<CharProps>>>`
+/// under compare formatting revision id `fmt_rev`, checked without cloning.
+fn same_effective_fmt_change(a: EffectiveFmtChange<'_>, b: EffectiveFmtChange<'_>, fmt_rev: u32) -> bool {
+    match (a, b) {
+        (EffectiveFmtChange::None, EffectiveFmtChange::None) => true,
+        (EffectiveFmtChange::Existing(x), EffectiveFmtChange::Existing(y)) => std::ptr::eq(x, y) || x == y,
+        (EffectiveFmtChange::NewOld(x), EffectiveFmtChange::NewOld(y)) => std::ptr::eq(x, y) || same_char_formatting(x, y),
+        (EffectiveFmtChange::Existing(ex), EffectiveFmtChange::NewOld(src)) | (EffectiveFmtChange::NewOld(src), EffectiveFmtChange::Existing(ex)) => {
+            ex.rev == fmt_rev
+                && ex.old.link.is_none()
+                && ex.old.ins.is_none()
+                && ex.old.del.is_none()
+                && ex.old.fmt_change.is_none()
+                && same_char_formatting(&ex.old, src)
         }
-        if x.end <= y.end {
-            ra.next();
+        _ => false,
+    }
+}
+
+/// Plans what `rev.fmt_change` should become when comparing equal-text `orig` against `rev`,
+/// returning `Some(change)` when `rev.fmt_change` changes or `None` when it stays as-is.
+fn plan_char_fmt_change<'a>(orig: &'a CharProps, rev: &'a CharProps, candidate_fmt_rev: u32) -> Option<EffectiveFmtChange<'a>> {
+    let has = rev.fmt_change.as_deref();
+    if same_char_formatting(orig, rev) {
+        if has.is_some() {
+            return None;
         }
-        if y.end <= x.end {
-            rb.next();
+        orig.fmt_change.as_deref().map(EffectiveFmtChange::Existing)
+    } else {
+        let want = EffectiveFmtChange::NewOld(orig);
+        let cur = has.map_or(EffectiveFmtChange::None, EffectiveFmtChange::Existing);
+        (!same_effective_fmt_change(want, cur, candidate_fmt_rev)).then_some(want)
+    }
+}
+
+/// Plans what `rev.fmt_change` should become for paragraph properties on an equal-text pair.
+fn plan_para_fmt_change(
+    orig: &wordcraft_doc::props::ParaProps,
+    rev: &wordcraft_doc::props::ParaProps,
+    candidate_fmt_rev: u32,
+) -> Option<ParaFmtPlan> {
+    let fb = orig.formatting();
+    let fa = rev.formatting();
+    let has = rev.fmt_change.as_deref();
+    if fb == fa {
+        if has.is_some() {
+            return None;
+        }
+        orig.fmt_change.as_ref().map(|_| ParaFmtPlan::Carry)
+    } else {
+        let already = has.is_some_and(|ch| ch.rev == candidate_fmt_rev && ch.old == fb);
+        (!already).then_some(ParaFmtPlan::NewOld)
+    }
+}
+
+/// Retained heap + `PropChange` bytes contributed by one [`EffectiveFmtChange`].
+fn effective_fmt_change_bytes(ch: EffectiveFmtChange<'_>) -> usize {
+    match ch {
+        EffectiveFmtChange::None => 0,
+        EffectiveFmtChange::Existing(ex) => {
+            std::mem::size_of::<wordcraft_doc::props::PropChange<CharProps>>().saturating_add(char_props_heap_bytes(&ex.old, true))
+        }
+        EffectiveFmtChange::NewOld(orig) => {
+            std::mem::size_of::<wordcraft_doc::props::PropChange<CharProps>>().saturating_add(char_props_heap_bytes(orig, false))
         }
     }
-    Ok(())
+}
+
+/// Materializes an [`EffectiveFmtChange`] into an owned `fmt_change` slot, creating or reusing
+/// the compare's formatting revision on demand.
+fn materialize_fmt_change(
+    doc: &mut Document,
+    ctx: &mut DiffCtx<'_>,
+    ch: EffectiveFmtChange<'_>,
+) -> Option<Box<wordcraft_doc::props::PropChange<CharProps>>> {
+    match ch {
+        EffectiveFmtChange::None => None,
+        EffectiveFmtChange::Existing(ex) => Some(Box::new(ex.clone())),
+        EffectiveFmtChange::NewOld(orig) => {
+            let fmt_rev = format_revision(doc, ctx);
+            wordcraft_doc::props::PropChange::boxed(fmt_rev, orig.formatting())
+        }
+    }
+}
+
+/// Appends one planned output piece, merging with the previous piece when both materialize to
+/// identical `CharProps` (matching [`Paragraph::normalize`]).
+fn push_planned_piece<'a>(
+    pieces: &mut Vec<PlannedRunPiece<'a>>,
+    len: usize,
+    rev_props: &'a CharProps,
+    fmt_change: EffectiveFmtChange<'a>,
+    candidate_fmt_rev: u32,
+) {
+    if len == 0 {
+        return;
+    }
+    if let Some(last) = pieces.last_mut()
+        && same_char_props_except_fmt_change(last.rev_props, rev_props)
+        && same_effective_fmt_change(last.fmt_change, fmt_change, candidate_fmt_rev)
+    {
+        last.len += len;
+        return;
+    }
+    pieces.push(PlannedRunPiece { len, rev_props, fmt_change });
+}
+
+/// Compares formatting on an equal-text paragraph pair (`pa` original vs `pb` revised) in a single
+/// forward pass:
+///
+/// 1. Computes the exact normalized post-split run list without cloning `CharProps`.
+/// 2. Charges every resulting output piece's retained direct formatting/link payload plus its
+///    `PropChange<CharProps>` old-formatting payload (and any mark `fmt_change`) against
+///    [`MAX_COMPARE_FMT_BYTES`] before allocating or mutating `doc.revisions`.
+/// 3. Materializes the resulting runs once, avoiding both split-run undercounting and repeated
+///    `Paragraph::format` clones.
+///
+/// Returns `(result_paragraph, recorded_change)`.
+fn compare_equal_text_formatting(doc: &mut Document, pa: &Paragraph, pb: &Paragraph, ctx: &mut DiffCtx<'_>) -> Result<(Paragraph, bool), CmdError> {
+    let candidate_fmt_rev: u32 = ctx
+        .fmt_rev
+        .or_else(|| {
+            doc.revisions
+                .iter()
+                .rposition(|r| r.kind == RevisionKind::Format && r.author == ctx.author && r.instant() == ctx.date)
+                .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
+        })
+        .unwrap_or_else(|| u32::try_from(doc.revisions.len()).unwrap_or(u32::MAX));
+
+    let mut pieces: Vec<PlannedRunPiece<'_>> = Vec::with_capacity(pb.runs.len());
+    let mut runs_changed = false;
+    let mut pa_runs = pa.run_ranges().filter(|(r, _)| r.start < r.end).peekable();
+    for (y, rev_props) in pb.run_ranges() {
+        if y.start >= y.end {
+            continue;
+        }
+        let mut cur = y.start;
+        let own_insert = rev_props.ins.and_then(|i| doc.revisions.get(i as usize)).is_some_and(|r| r.author == ctx.author);
+        let rev_existing = rev_props.fmt_change.as_deref().map_or(EffectiveFmtChange::None, EffectiveFmtChange::Existing);
+        while cur < y.end {
+            while let Some((x, _)) = pa_runs.peek() {
+                if x.end <= cur {
+                    pa_runs.next();
+                } else {
+                    break;
+                }
+            }
+            let Some((x, orig_props)) = pa_runs.peek().cloned() else {
+                push_planned_piece(&mut pieces, y.end - cur, rev_props, rev_existing, candidate_fmt_rev);
+                break;
+            };
+            if x.start > cur {
+                let seg_end = x.start.min(y.end);
+                push_planned_piece(&mut pieces, seg_end - cur, rev_props, rev_existing, candidate_fmt_rev);
+                cur = seg_end;
+                continue;
+            }
+            let seg_end = x.end.min(y.end);
+            let valid_bounds = pb.text.is_char_boundary(cur) && pb.text.is_char_boundary(seg_end);
+            let eff = if !own_insert && valid_bounds {
+                if let Some(ch) = plan_char_fmt_change(orig_props, rev_props, candidate_fmt_rev) {
+                    runs_changed = true;
+                    ch
+                } else {
+                    rev_existing
+                }
+            } else {
+                rev_existing
+            };
+            push_planned_piece(&mut pieces, seg_end - cur, rev_props, eff, candidate_fmt_rev);
+            cur = seg_end;
+            if x.end <= y.end {
+                pa_runs.next();
+            }
+        }
+    }
+
+    let mark_plan = plan_char_fmt_change(&pa.mark, &pb.mark, candidate_fmt_rev);
+    let props_plan = plan_para_fmt_change(&pa.props, &pb.props, candidate_fmt_rev);
+    if !runs_changed && mark_plan.is_none() && props_plan.is_none() {
+        return Ok((pb.clone(), false));
+    }
+
+    // Preflight the exact retained formatting payload of every output run (including unchanged
+    // gaps/tails of split runs and untouched runs in the modified paragraph) plus any mark change.
+    let mut cost = mark_plan.map_or(0, effective_fmt_change_bytes);
+    if runs_changed {
+        for piece in &pieces {
+            let piece_cost = char_props_heap_bytes(piece.rev_props, true).saturating_add(effective_fmt_change_bytes(piece.fmt_change));
+            cost = cost.saturating_add(piece_cost);
+        }
+    }
+    ctx.charge_fmt_bytes(cost)?;
+
+    let runs = if runs_changed {
+        let mut out_runs = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            let fmt_change = materialize_fmt_change(doc, ctx, piece.fmt_change);
+            out_runs.push(wordcraft_doc::para::Run { len: piece.len, props: CharProps { fmt_change, ..piece.rev_props.clone() } });
+        }
+        out_runs
+    } else {
+        pb.runs.clone()
+    };
+    let mut mark = pb.mark.clone();
+    if let Some(m) = mark_plan {
+        mark.fmt_change = materialize_fmt_change(doc, ctx, m);
+    }
+    let mut props = pb.props.clone();
+    if let Some(pr) = props_plan {
+        props.fmt_change = match pr {
+            ParaFmtPlan::Carry => pa.props.fmt_change.clone(),
+            ParaFmtPlan::NewOld => {
+                let fmt_rev = format_revision(doc, ctx);
+                wordcraft_doc::props::PropChange::boxed(fmt_rev, pa.props.formatting())
+            }
+        };
+    }
+    let mut p = Paragraph { text: pb.text.clone(), runs, props, mark, objects: pb.objects.clone(), section: pb.section.clone(), rev: pb.rev };
+    p.normalize();
+    p.touch();
+    Ok((p, true))
 }
 
 /// Compare two block slices (`old` vs `new`) at table nesting `depth`, emitting tracked changes.
@@ -617,11 +849,8 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         out.push(para_block(word_diff(doc, pa, pb, ctx)?));
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else if ctx.opts.formatting && pa.text == pb.text {
-                        preflight_equal_text_formatting(pa, pb, ctx)?;
-                        let mut p = pb.clone();
-                        let before = doc.revisions.len();
-                        crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date);
-                        if doc.revisions.len() > before || p != *pb {
+                        let (p, changed) = compare_equal_text_formatting(doc, pa, pb, ctx)?;
+                        if changed {
                             ctx.changes = ctx.changes.saturating_add(1);
                         }
                         out.push(para_block(p));
