@@ -323,6 +323,28 @@ fn the_community_button_off_hides_the_backstage_discord_link_too() {
     }
 }
 
+/// Web's `?embedded` hides only the title-bar and File footer community surfaces, without
+/// changing the user's saved title-bar preference or other File footer actions.
+#[test]
+fn embedded_web_hides_title_and_file_community_links_without_changing_preferences() {
+    let mut a = app();
+    a.ui.show_discord = true;
+    a.hide_web_embedded_community();
+    let mut h = harness(a);
+    h.run_steps(2);
+    assert!(h.query_by_label(DISCORD_TITLE_NAME).is_none(), "the embedded title bar omits Discord");
+    assert!(h.query_by_label(SEARCH_NAME).is_some(), "the rest of the title bar remains");
+    assert!(h.state().ui.show_discord, "the saved preference value is untouched");
+
+    h.state_mut().run("ui.backstage", json!({"value": true})).unwrap();
+    h.run_steps(2);
+    assert!(h.query_by_label(DISCORD_LINK_NAME).is_none(), "the File footer omits Discord");
+    assert!(h.query_by_label("About").is_some(), "other File footer actions remain");
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    assert!(h.query_by_label("Exit").is_some(), "the existing platform Exit action remains");
+    assert!(h.state().ui.show_discord, "opening File does not mutate the preference either");
+}
+
 /// #766: started with nothing to open, the app shows File › Home (the Start screen) as Word
 /// does. #1129: no document is open behind it, so Esc (or Back) shows an empty window, with
 /// no page, the ribbon greyed out but for Help, and nothing to save on close. With the setting

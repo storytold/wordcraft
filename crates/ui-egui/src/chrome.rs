@@ -14,6 +14,8 @@ pub(crate) mod title_bar;
 /// the window state so a popup stays open across passes.
 #[derive(Default)]
 pub(crate) struct ChromeOpen {
+    /// A Web host requested these controls be hidden; runtime-only and never saved with preferences.
+    pub(crate) hide_web_embedded_community: bool,
     /// The Undo drop-down.
     pub(crate) undo: bool,
     /// The actions marked in the open Undo drop-down; back to none whenever the drop-down is closed.
@@ -44,6 +46,14 @@ pub(crate) struct ChromeOpen {
     /// that does not bump `rev` (markup display, Read Mode sizing, hidden text) changes it, so the status
     /// bar's "Page x of y" replays only while it is current.
     pub(crate) page_total: usize,
+}
+
+impl WordApp {
+    /// Hides the title-bar community button and File footer link for Web `?embedded` startup.
+    /// This view rule leaves the user's saved title-bar preference unchanged.
+    pub fn hide_web_embedded_community(&mut self) {
+        self.chrome.hide_web_embedded_community = true;
+    }
 }
 
 /// The steps a bar's group of controls takes in a narrow window, from the fullest to the most compact.
