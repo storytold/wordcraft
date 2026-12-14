@@ -28,4 +28,6 @@ pub struct Services {
     pub templates_dir: Option<std::path::PathBuf>,
     /// Files the system asked the app to open, and files dropped on a window, read once per frame.
     pub intake: Option<craft::platform::open::FileIntake>,
+    /// Desktop (Linux/BSD): publish `text` to the X11/Wayland primary selection (#6473).
+    pub set_primary_text: Option<Box<dyn Fn(&str) -> bool>>,
 }
