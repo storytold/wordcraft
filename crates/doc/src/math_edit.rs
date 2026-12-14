@@ -1025,9 +1025,10 @@ fn bold_chars(a: &[MNode], out: &mut Vec<(char, bool)>, depth: usize) {
 }
 
 /// Set the runs of `a`, built up from the characters `src` (from `*i` on), bold as the
-/// characters they came from were, splitting a run built from bold and plain text. False when
-/// a character is not found in `src`. `upright`: whether `a` sets default-style letters upright.
-fn restyle_bold(a: &mut Arg, src: &[(char, bool)], i: &mut usize, upright: bool, depth: usize) -> bool {
+/// characters they came from were, splitting a run built from bold and plain text. Each
+/// character of `src` is taken once (`used`), in order from `*i` on, else from before it. False
+/// when a character is not found in `src`. `upright`: whether `a` sets default-style letters upright.
+fn restyle_bold(a: &mut Arg, src: &[(char, bool)], used: &mut [bool], i: &mut usize, upright: bool, depth: usize) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
@@ -1036,7 +1037,7 @@ fn restyle_bold(a: &mut Arg, src: &[(char, bool)], i: &mut usize, upright: bool,
         let MNode::Run(r) = &n else {
             for c in nav_children(&n) {
                 let up = child_upright(&n, c, upright);
-                if !child_mut(&mut n, c).is_some_and(|ch| restyle_bold(ch, src, i, up, depth + 1)) {
+                if !child_mut(&mut n, c).is_some_and(|ch| restyle_bold(ch, src, used, i, up, depth + 1)) {
                     return false;
                 }
             }
@@ -1051,9 +1052,17 @@ fn restyle_bold(a: &mut Arg, src: &[(char, bool)], i: &mut usize, upright: bool,
             |out: &mut Arg, p: MRun, b: bool| out.extend(if b { bolded_in(p, true, upright) } else { vec![p] }.into_iter().map(MNode::Run));
         let mut part: Option<(MRun, bool)> = None;
         for c in r.text.chars() {
-            let Some(k) = src.get(*i..).and_then(|s| s.iter().position(|&(sc, _)| sc == c)) else { return false };
-            let b = src.get(*i + k).is_some_and(|&(_, b)| b);
-            *i += k + 1;
+            // The next unused character from the cursor on; else an unused one before it, as
+            // `x^2_i` is read base, subscript, superscript but was typed x, 2, i.
+            let found = (*i..src.len()).chain(0..*i).find(|&k| src.get(k).is_some_and(|&(sc, _)| sc == c) && !used.get(k).copied().unwrap_or(true));
+            let Some(k) = found else { return false };
+            let b = src.get(k).is_some_and(|&(_, b)| b);
+            if let Some(u) = used.get_mut(k) {
+                *u = true;
+            }
+            if k >= *i {
+                *i = k + 1;
+            }
             match part.as_mut() {
                 Some((p, pb)) if *pb == b => p.text.push(c),
                 _ => {
@@ -1117,7 +1126,7 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
     bold_chars(&region, &mut src, 0);
     if !src.is_empty() && src.iter().all(|&(_, b)| b) {
         set_bold_all(&mut built, true);
-    } else if src.iter().any(|&(_, b)| b) && !restyle_bold(&mut built, &src, &mut 0, upright, 0) {
+    } else if src.iter().any(|&(_, b)| b) && !restyle_bold(&mut built, &src, &mut vec![false; src.len()], &mut 0, upright, 0) {
         tidy(root);
         return None;
     }
@@ -1753,6 +1762,20 @@ mod tests {
         assert!(eq.iter().filter(|n| matches!(n, MNode::Frac { .. })).count() == 2, "{eq:#?}");
         assert!(bold_runs(&eq).iter().any(|r| r == &("b".to_string(), true)), "{:?}", bold_runs(&eq));
         assert!(bold_runs(&eq).iter().any(|r| r.0.contains('d') && !r.1));
+    }
+
+    #[test]
+    fn build_up_with_bold_reads_a_superscript_typed_before_its_subscript() {
+        // Bold `x`, then plain `^2_i `: the script is read base, subscript, superscript, but
+        // was typed x, 2, i; it still builds up, with only `x` bold.
+        let mut eq: Arg = Vec::new();
+        let p = insert_text(&mut eq, &MathPos::default(), "x", TypeStyle { bold: Some(true), ..Default::default() });
+        let p = insert_text(&mut eq, &p, "^2_i", TypeStyle { bold: Some(false), ..Default::default() });
+        build_up(&mut eq, &p, false).unwrap();
+        assert!(matches!(eq.as_slice(), [MNode::Script { kind: ScriptKind::SubSup, .. }]), "{eq:#?}");
+        let runs = bold_runs(&eq);
+        assert!(runs.contains(&("x".to_string(), true)), "{runs:?}");
+        assert!(runs.iter().filter(|r| r.1).count() == 1, "{runs:?}");
     }
 
     #[test]
