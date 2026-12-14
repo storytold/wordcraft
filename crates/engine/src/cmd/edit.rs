@@ -473,11 +473,10 @@ fn clip_index(s: &Session, v: &Value) -> Result<usize, CmdError> {
 }
 
 /// Paste a collected item through the normal paste path. The clipboard itself stays as it was.
-fn paste_clip(s: &mut Session, f: Fragment) -> CmdResult {
-    let saved = s.clipboard.replace(f);
-    let r = paste(s, &json!({}));
-    s.clipboard = saved;
-    r
+fn paste_clip(s: &mut Session, mut f: Fragment) -> CmdResult {
+    s.remap_pasted_radio_forms(&mut f)?;
+    s.forget_carried();
+    insert_pasted(s, super::paste::Pasted::Fragment(f))
 }
 
 fn paste_clip_item(s: &mut Session, v: &Value) -> CmdResult {
