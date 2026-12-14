@@ -134,6 +134,23 @@ fn text_keeps_bullet_and_number_labels() {
     assert_eq!(listed_text(&doc).unwrap(), "\u{2022}\talpha\n\u{2022}\tbeta\n1.\tfirst\n2.\tsecond");
 }
 
+/// #9695: a saved .txt holds page and column breaks as control characters; `text` prints to a
+/// terminal or a pipe, where each break is a line end.
+#[test]
+fn text_prints_page_and_column_breaks_as_line_ends() {
+    let doc = wordcraft_engine::io::open_bytes("breaks.txt", b"A\x0CB\nC\x0ED").unwrap();
+    assert_eq!(listed_text(&doc).unwrap(), "A\nB\nC\nD");
+}
+
+/// A page break that starts a line follows a line end already, so it prints no extra blank line.
+#[test]
+fn text_prints_a_page_break_at_a_line_start_without_a_blank_line() {
+    let doc = wordcraft_engine::io::open_bytes("breaks.txt", b"A\n\x0CB").unwrap();
+    assert_eq!(listed_text(&doc).unwrap(), "A\nB");
+    let doc = wordcraft_engine::io::open_bytes("breaks.txt", b"A\n\x0C\nB").unwrap();
+    assert_eq!(listed_text(&doc).unwrap(), "A\n\nB");
+}
+
 #[test]
 fn author_flag_names_the_headless_session() {
     assert!(validate_options("run", &args(&["--author", "Claude (copyedit)", "--cmd", "edit.undo"]), RUN_OPTIONS).is_ok());
