@@ -558,20 +558,39 @@ impl Paragraph {
         self.touch();
     }
 
-    /// Append text slices, each with its own props, at the end in one pass and normalize once
-    /// (U+FFFC is dropped, as in [`Self::insert_text`]).
-    pub fn append_text_runs<'a>(&mut self, slices: impl IntoIterator<Item = (&'a str, CharProps)>) {
-        for (s, props) in slices {
-            let start = self.text.len();
-            if s.contains(OBJ) {
-                self.text.extend(s.chars().filter(|c| *c != OBJ));
-            } else {
-                self.text.push_str(s);
+    /// Append `text` with pre-segmented `(byte_len, CharProps)` runs, normalizing once.
+    ///
+    /// Drops any `U+FFFC` object markers just like [`Self::insert_text`].
+    pub fn append_text_runs<I>(&mut self, text: &str, runs: I)
+    where
+        I: IntoIterator<Item = (usize, CharProps)>,
+    {
+        if text.is_empty() {
+            return;
+        }
+        if !text.contains(OBJ) {
+            self.text.push_str(text);
+            for (len, props) in runs {
+                if len > 0 {
+                    self.runs.push(Run { len, props });
+                }
             }
-            let len = self.text.len() - start;
-            if len > 0 {
-                self.runs.push(Run { len, props });
+            self.normalize();
+            self.touch();
+            return;
+        }
+        let mut off = 0usize;
+        for (len, props) in runs {
+            let end = off.saturating_add(len).min(text.len());
+            if let Some(slice) = text.get(off..end) {
+                let clean: std::borrow::Cow<str> =
+                    if slice.contains(OBJ) { slice.chars().filter(|c| *c != OBJ).collect::<String>().into() } else { slice.into() };
+                if !clean.is_empty() {
+                    self.text.push_str(&clean);
+                    self.runs.push(Run { len: clean.len(), props });
+                }
             }
+            off = end;
         }
         self.normalize();
         self.touch();
