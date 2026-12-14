@@ -20070,6 +20070,35 @@ fn a_hyphen_before_an_opening_guillemet_is_a_break_opportunity_like_word() {
     assert_eq!(first_wrap("Office «North Ural»\u{2011}«Branch»"), ["Office «North ", "Ural»\u{2011}«Branch»"]);
 }
 
+/// In German and Danish quotes the « closes ("»Haupt-« und »Nebeneingang«"): a hyphen before it
+/// gains no break, so at no width does a line start with the closing « stranded from its hyphen.
+#[test]
+fn a_hyphen_before_a_closing_guillemet_is_not_a_break_opportunity() {
+    for text in ["Der Eingang »Haupt-« und", "Der Eingang »Haupt-«, dann"] {
+        let mut wrapped = false;
+        for m in 100..=540 {
+            let mut d = Document::from_text(text);
+            d.last_section.margin_right = m as f32;
+            let l = lay(&d);
+            let lines: Vec<String> = l.pages[0]
+                .items
+                .iter()
+                .filter_map(|it| if let Placed::Lines { para, l0, l1, .. } = it { Some(&para.lines[*l0..*l1]) } else { None })
+                .flatten()
+                .map(|line| text[line.start..line.stop].to_string())
+                .collect();
+            if lines.len() >= 4 {
+                break; // narrower than "»Haupt-«" itself: the word is split wherever it overflows
+            }
+            if lines.len() >= 2 {
+                wrapped = true;
+            }
+            assert!(lines.iter().all(|line| !line.starts_with('«')), "m={m}: a line starts with the closing «: {lines:?}");
+        }
+        assert!(wrapped, "no width in the sweep wrapped {text:?}");
+    }
+}
+
 /// A row of hyphens wraps at any hyphen in Word: after a gap, the row first fills the line and
 /// its rest goes on the next, where UAX #14 (LB21) keeps the hyphens together and the whole row
 /// moved to the next line. The first width that wraps must leave `Deed ` and part of the row on

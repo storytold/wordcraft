@@ -994,7 +994,10 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara, cs_sla
             match next.next() {
                 Some(n) if n.is_ascii_digit() => Some(i),
                 Some('/') => next.next().is_some_and(char::is_alphabetic).then_some(i),
-                Some('-' | '«') => Some(i),
+                Some('-') => Some(i),
+                // Only an opening «: a letter or digit follows it. In German and Danish quotes
+                // (»Haupt-« und) the « closes, and a break would strand it on the next line.
+                Some('«') => next.next().is_some_and(char::is_alphanumeric).then_some(i),
                 _ => None,
             }
         })
