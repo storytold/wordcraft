@@ -739,6 +739,36 @@ fn open_page_can_continue_the_pending_object_picker() {
     std::fs::remove_file(file).unwrap();
 }
 
+/// The recovery action also continues a pending Text from File pick, keeping
+/// its captured selection (#8843 review).
+#[test]
+#[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
+fn open_page_can_continue_the_pending_text_from_file_picker() {
+    let file = std::env::temp_dir().join(format!("wordcraft-recover-text-from-file-{}.docx", std::process::id()));
+    let bytes = wordcraft_engine::io::save_bytes("inserted.docx", &wordcraft_doc::Document::from_text("INSERTED")).unwrap();
+    std::fs::write(&file, &bytes).unwrap();
+    let files = Arc::new(ScriptedFiles::held());
+    let mut app = app_with_files(&files);
+    let document = app.session.document_id();
+    app.run("document.setText", json!({"text": "Hello world"})).unwrap();
+    app.session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 5));
+    app.run("insert.textFromFile", json!({})).unwrap();
+    let mut h = file_page(app, "open");
+    h.get_by_label("Continue Text from File…").click();
+    h.run_steps(4);
+    let requests = files.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].purpose, "textFromFile");
+    assert!(requests[1].fallback);
+    assert!(files.answer(Picked::Paths(vec![file.clone()])).is_some());
+    h.run_steps(4);
+    assert!(!h.state().file_dialog_open());
+    assert_eq!(h.state().session.document_id(), document);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "HelloINSERTED world");
+    assert!(files.answer(Picked::Cancelled).is_none());
+    std::fs::remove_file(file).unwrap();
+}
+
 /// #3535: File › Export offers WordCraft's own chooser as well, for its formats: the request
 /// asks for the fallback with the PDF type.
 #[test]

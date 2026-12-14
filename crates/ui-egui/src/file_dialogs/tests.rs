@@ -1908,3 +1908,157 @@ fn text_from_file_cancel_drops_column_mode_switched_on_while_it_was_open() {
     );
     assert!(!a.session.column_mode, "cancel restores column mode off");
 }
+
+/// An equation editing session started while the picker was open does not
+/// survive it: the pick captured a body caret, so cancelling (or inserting)
+/// restores that caret and typing goes there, not into the equation
+/// (#8843 review).
+#[test]
+fn text_from_file_drops_an_equation_session_started_while_it_was_open() {
+    let dir = scratch("text-from-file-math-stale");
+    let src = dir.join("inserted.docx");
+    std::fs::write(&src, wordcraft_engine::io::save_bytes("inserted.docx", &wordcraft_doc::Document::from_text("INSERTED")).unwrap()).unwrap();
+    for pick in [false, true] {
+        let (mut a, shown) = async_app();
+        a.run("document.setText", json!({"text": "Hello world"})).unwrap();
+        let captured = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 5));
+        a.session.sel = captured.clone();
+        assert!(a.session.math.is_none(), "the pick captures a body caret, no equation session");
+        a.pick_text_from_file();
+        // An equation is inserted and opened for editing while the picker waits.
+        a.run("caret.set", json!({"pos": {"block": 0, "off": 11}})).unwrap();
+        a.run("insert.equation", json!({"linear": "x"})).unwrap();
+        assert!(a.session.math.is_some(), "the equation is being edited while the picker waits");
+        answer(&shown, pick.then_some(src.to_string_lossy()).as_deref());
+        a.poll_file_dialog().unwrap().unwrap();
+        assert!(a.session.math.is_none(), "the interim equation session does not survive the restore (pick: {pick})");
+        if pick {
+            assert!(body_text(&a).starts_with("HelloINSERTED world"), "inserted at the captured caret: {}", body_text(&a));
+        } else {
+            assert_eq!(a.session.sel, captured, "cancel restores the selection");
+        }
+        a.run("text.insert", json!({"text": "X"})).unwrap();
+        let want = if pick { "HelloINSERTEDX world" } else { "HelloX world" };
+        assert!(body_text(&a).starts_with(want), "typing goes to the restored caret, not the equation: {}", body_text(&a));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A picker opened while an equation is being edited keeps that session when
+/// cancelled — the restored caret is the equation's — but a successful insert
+/// at that caret ends it, since the insertion moves the equation (#8843 review).
+#[test]
+fn text_from_file_keeps_the_equation_session_it_opened_with() {
+    let dir = scratch("text-from-file-math-kept");
+    let src = dir.join("inserted.docx");
+    std::fs::write(&src, wordcraft_engine::io::save_bytes("inserted.docx", &wordcraft_doc::Document::from_text("INSERTED")).unwrap()).unwrap();
+    let (mut a, shown) = async_app();
+    a.run("document.setText", json!({"text": "Hello world"})).unwrap();
+    a.run("caret.set", json!({"pos": {"block": 0, "off": 11}})).unwrap();
+    a.run("insert.equation", json!({"linear": "x"})).unwrap();
+    assert!(a.session.math.is_some(), "the equation is being edited when the picker opens");
+    let captured = a.session.sel.clone();
+    a.pick_text_from_file();
+    answer(&shown, None);
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap(), json!({"cancelled": true}));
+    assert_eq!(a.session.sel, captured, "cancel restores the equation caret");
+    assert!(a.session.math.is_some(), "cancel keeps the equation session it opened with");
+    a.pick_text_from_file();
+    answer(&shown, Some(&src.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert!(body_text(&a).starts_with("Hello worldINSERTED"), "inserted at the equation caret: {}", body_text(&a));
+    assert!(a.session.math.is_none(), "the insert ends the equation session it moved");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A column (block) selection whose corners no longer fit the document when
+/// the picker closes is not turned into a stream selection: clamping one
+/// corner would make the insert delete text outside the rectangle, so the
+/// restore falls back to a caret at the block's top-left corner (#8843 review).
+#[test]
+fn text_from_file_clamped_column_selection_does_not_delete_outside_the_block() {
+    let dir = scratch("text-from-file-column-clamped");
+    let src = dir.join("inserted.docx");
+    std::fs::write(&src, wordcraft_engine::io::save_bytes("inserted.docx", &wordcraft_doc::Document::from_text("INSERTED")).unwrap()).unwrap();
+    for pick in [false, true] {
+        let (mut a, shown) = async_app();
+        a.run("document.setText", json!({"text": "abcd\nefgh"})).unwrap();
+        let document = a.session.document_id();
+        let captured = wordcraft_engine::Selection { anchor: wordcraft_doc::Pos::body(0, 1), focus: wordcraft_doc::Pos::body(1, 3) };
+        a.session.sel = captured.clone();
+        a.session.column = Some(wordcraft_engine::ColumnBlock {
+            sel: captured,
+            anchor_x: 0.0,
+            focus_x: 10.0,
+            segments: vec![
+                (wordcraft_doc::Pos::body(0, 1), wordcraft_doc::Pos::body(0, 3)),
+                (wordcraft_doc::Pos::body(1, 1), wordcraft_doc::Pos::body(1, 3)),
+            ],
+            cells: None,
+        });
+        a.pick_text_from_file();
+        // The body shrinks under the same document while the picker waits, so
+        // the block's focus corner (1,3) clamps to (1,1).
+        a.run("document.setText", json!({"text": "abcd\ne"})).unwrap();
+        assert_eq!(a.session.document_id(), document, "setText keeps the document");
+        answer(&shown, pick.then_some(src.to_string_lossy()).as_deref());
+        a.poll_file_dialog().unwrap().unwrap();
+        if pick {
+            assert_eq!(body_text(&a), "aINSERTEDbcd\ne", "the insert lands at the block's top-left corner and deletes nothing");
+        } else {
+            assert_eq!(
+                a.session.sel,
+                wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 1)),
+                "cancel falls back to a caret at the block's top-left corner"
+            );
+            assert_eq!(body_text(&a), "abcd\ne", "cancel changes nothing");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Browse in WordCraft… continues a pending Text from File insertion in the
+/// built-in chooser, keeping its captured selection and Word-document filter,
+/// as it does for Insert Object (#8843 review).
+#[test]
+fn browse_in_wordcraft_keeps_the_pending_text_from_file_insertion() {
+    let dir = scratch("text-from-file-fallback");
+    let src = dir.join("inserted.docx");
+    std::fs::write(&src, wordcraft_engine::io::save_bytes("inserted.docx", &wordcraft_doc::Document::from_text("INSERTED")).unwrap()).unwrap();
+    let (mut a, files) = async_app();
+    a.run("document.setText", json!({"text": "Hello world"})).unwrap();
+    a.session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 5));
+    a.run("insert.textFromFile", json!({})).unwrap();
+    assert_eq!(request(&files, 0).purpose, "textFromFile");
+    a.run("ui.backstage", json!({"value": true, "page": "open"})).unwrap();
+    assert!(a.ui.backstage);
+    a.run("ui.fileBrowser", json!({"folder": dir})).unwrap();
+    assert!(!a.ui.backstage);
+    let fallback = request(&files, 1);
+    assert!(fallback.fallback, "recovery asks for the built-in chooser");
+    assert_eq!(fallback.purpose, "textFromFile", "recovery keeps the Text from File request");
+    assert_eq!(fallback.filters[0].extensions, ["docx"], "recovery keeps the Word-document filter first");
+    // The caret moves while the built-in chooser is open; the captured one wins.
+    a.session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 11));
+    answer(&files, Some(&src.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(body_text(&a), "HelloINSERTED world", "the recovered pick inserts at the captured caret");
+
+    // The object purpose continues the pending insertion too, rather than
+    // reporting that nothing is open.
+    let (mut a, files) = async_app();
+    a.run("document.setText", json!({"text": "Hello world"})).unwrap();
+    a.session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 5));
+    a.run("insert.textFromFile", json!({})).unwrap();
+    let r = a.run("ui.fileBrowser", json!({"purpose": "object"})).unwrap();
+    assert_eq!(r, json!({"open": true}), "the object purpose recovers the pending Text from File pick");
+    assert_eq!(request(&files, 1).purpose, "textFromFile");
+    answer(&files, None);
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap(), json!({"cancelled": true}));
+    assert_eq!(
+        a.session.sel,
+        wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 5)),
+        "cancelling the recovered pick restores the selection"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -330,10 +330,15 @@ impl WordApp {
         export
     }
 
-    /// Whether the system picker is waiting for a file to insert with Insert Object.
+    /// Whether the system picker is waiting for a file to insert (Insert Object or
+    /// Text from File), as the `ui.fileBrowser` purpose that continues it.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn object_pick_pending(&self) -> bool {
-        self.file_dialog.as_ref().is_some_and(|pending| matches!(pending.after, AfterPick::Object { .. }))
+    pub(crate) fn insert_pick_pending(&self) -> Option<&'static str> {
+        match self.file_dialog.as_ref()?.after {
+            AfterPick::Object { .. } => Some("object"),
+            AfterPick::TextFromFile { .. } => Some("textFromFile"),
+            _ => None,
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -349,17 +354,21 @@ impl WordApp {
     }
 
     /// Use the built-in chooser for the same insertion if the system picker is unavailable.
+    /// The pending follow-up is kept as it was — a Text from File pick keeps the selection
+    /// it captured — and the request keeps that pick's purpose and file types.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn recover_object_picker(&mut self, folder: Option<&str>) -> Option<Result<Value, String>> {
-        if !self.object_pick_pending() {
-            return None;
-        }
+    pub(crate) fn recover_insert_picker(&mut self, folder: Option<&str>) -> Option<Result<Value, String>> {
+        let (purpose, filters) = match self.file_dialog.as_ref()?.after {
+            AfterPick::Object { .. } => ("object", "document"),
+            AfterPick::TextFromFile { .. } => ("textFromFile", "textFromFile"),
+            _ => return None,
+        };
         let pending = self.file_dialog.take()?;
         self.forget_file_pick(pending.pick);
         self.ui.backstage = false;
         let folder = folder.filter(|path| wordcraft_engine::file_access::check_read(path).is_ok());
         Some(wordcraft_engine::file_access::confine(pending.roots.as_ref(), || {
-            let mut request = with_open_filters(PickRequest::open("object"), "document").fallback(true);
+            let mut request = with_open_filters(PickRequest::open(purpose), filters).fallback(true);
             if let Some(folder) = folder.filter(|path| wordcraft_engine::file_access::check_read(path).is_ok()) {
                 request = request.directory(folder);
             }
@@ -903,10 +912,16 @@ impl WordApp {
     /// trusts a block whose corners are the selection, so a block from another
     /// selection stays inert. A block made while the picker was open is dropped
     /// here, so a stream or caret selection captured at the pick is not treated
-    /// as a block when the picker closes. Column mode is restored with the block:
-    /// it is separate state, and leaving an interim mode on would make the next
-    /// caret move extend the restored selection. A mode whose block no longer
-    /// matches the clamped selection is dropped with the block.
+    /// as a block when the picker closes. If clamping moved a captured block's
+    /// corners, the block is gone but its stream range must not take its place:
+    /// inserting over that range would delete text outside the rectangle, so the
+    /// selection falls back to a caret at the block's top-left corner. Column mode
+    /// is restored with the block: it is separate state, and leaving an interim
+    /// mode on would make the next caret move extend the restored selection. A
+    /// mode whose block no longer matches the clamped selection is dropped with
+    /// the block. An equation editing session is kept only when it belongs to
+    /// the restored caret: one started while the picker was open would otherwise
+    /// take the next typed character instead of the restored body caret.
     pub(crate) fn restore_captured_selection(
         &mut self,
         sel: &wordcraft_engine::Selection,
@@ -915,7 +930,16 @@ impl WordApp {
     ) {
         self.session.sel = wordcraft_engine::Selection { anchor: self.session.doc.clamp(&sel.anchor), focus: self.session.doc.clamp(&sel.focus) };
         self.session.column = column.as_deref().filter(|c| c.sel == self.session.sel).cloned();
+        if self.session.column.is_none()
+            && let Some(block) = column.as_deref().filter(|c| c.sel == *sel)
+        {
+            let at = block.segments.first().map(|(start, _)| start.clone()).unwrap_or_else(|| sel.ordered().0);
+            self.session.sel = wordcraft_engine::Selection::caret(self.session.doc.clamp(&at));
+        }
         self.session.column_mode = column_mode && self.session.column.is_some();
+        if self.session.math.as_ref().is_some_and(|m| !self.session.sel.is_collapsed() || m.at != self.session.sel.focus) {
+            self.session.math = None;
+        }
     }
 
     /// Insert › Text › Object › Text from File: ask for a document and insert it at
