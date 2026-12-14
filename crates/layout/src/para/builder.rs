@@ -471,7 +471,12 @@ impl<'a> Builder<'a> {
                 let missing = resolved.substituted || !family.eq_ignore_ascii_case(f);
                 (f, resolved, missing, metric_notice(f, family, resolved, missing))
             });
-        let primary_ea = wanted_ea.filter(|(_, r, _, _)| !r.substituted).map(|(_, r, _, _)| r.face);
+        // A missing one: an installed face of its language and kind stands in for it. So it does for
+        // a run whose own font is a missing East Asian one and that names no other (a Japanese
+        // document's ＭＳ 明朝 throughout).
+        let stand_in = |f: &str| wordcraft_fonts::word::east_asian_stand_in(f, rc.bold, rc.italic).map(|s| s.face);
+        let own_ea = (wanted_ea.is_none() && requested_missing && text.chars().any(east_asian)).then(|| stand_in(&rc.font)).flatten();
+        let primary_ea = wanted_ea.and_then(|(f, r, _, _)| if r.substituted { stand_in(f) } else { Some(r.face) }).or(own_ea);
         // The levels by byte of `text`, from `lbase` on.
         let (levels, lbase): (&[u8], usize) = match dir {
             Dir::Para => (&self.levels, base),
@@ -521,8 +526,8 @@ impl<'a> Builder<'a> {
         let missing = MissingFonts {
             latin: requested_missing.then_some(rc.font.as_str()),
             complex: rc_cs.as_ref().filter(|_| resolved_cs.is_some_and(|(_, missing, _)| missing)).map(|r| r.font.as_str()),
-            east_asian: wanted_ea.filter(|(_, _, missing, _)| *missing).map(|(f, _, _, _)| f),
-            names_east_asian: wanted_ea.is_some(),
+            east_asian: wanted_ea.filter(|(_, _, missing, _)| *missing).map(|(f, _, _, _)| f).or(own_ea.map(|_| rc.font.as_str())),
+            names_east_asian: wanted_ea.is_some() || own_ea.is_some(),
         };
         let metric = MetricRun {
             latin: metric_notice(&rc.font, family, resolved, requested_missing),
