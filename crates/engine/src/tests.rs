@@ -10296,6 +10296,22 @@ fn zoom_after_one_page_keeps_single_column() {
     assert!(s.view.fit.is_empty() && s.view.single_column);
 }
 
+#[test]
+fn opening_text_resets_percentage_zoom_regardless_of_page_layout() {
+    for layout in [None, Some("view.onePage"), Some("view.pageWidth")] {
+        let mut s = s();
+        if let Some(command) = layout {
+            run(&mut s, command, json!({}));
+        }
+        run(&mut s, "view.zoom", json!({"value": 40}));
+        assert_eq!(s.view.single_column, layout.is_some());
+
+        run(&mut s, "file.open", json!({"path": "note.txt", "data": "aGk="}));
+        assert!((s.view.zoom - 1.0).abs() < 1e-6, "previous layout: {layout:?}");
+        assert!(s.view.fit.is_empty() && !s.view.single_column);
+    }
+}
+
 /// Issue #995: One Page is saved with the document (`w:zoom`, like Word) and restored when it is
 /// reopened; changing the zoom alone doesn't make the document unsaved.
 #[test]
