@@ -76,6 +76,10 @@ struct TileSpec {
     current: Option<usize>,
 }
 
+fn fit_columns(width: f32, card_width: f32, preferred: usize) -> usize {
+    if width.is_finite() && width > 0.0 { ((width / card_width).floor() as usize).clamp(1, preferred) } else { 1 }
+}
+
 /// A grid of `count` tiles in `spec.columns` columns, `spec.current` marked; returns the tile the
 /// user activated this pass (a click or Enter). Arrow keys only move the lead, so a keyboard user
 /// can browse the grid without running a tile.
@@ -185,13 +189,21 @@ fn math_grid(ui: &mut Ui, label: &str, spec: TileSpec, tiles: &[(String, String)
 
 /// A structure gallery's menu: a heading and a grid of tiles per section.
 fn structure_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp, gallery_id: &str) {
+    structure_menu_with_width(ui, cx, app, gallery_id, None);
+}
+
+/// The same gallery in the compact canvas menu, with its tile columns bounded by the popup width.
+fn structure_menu_with_width(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp, gallery_id: &str, max_width: Option<f32>) {
     let Some(g) = STRUCTURES.iter().find(|g| g.id == gallery_id) else { return };
     let ink = ink(ui);
     for (name, templates) in g.sections {
         MenuItem::heading(tl!(name).to_string()).show(ui);
         let wide = name.starts_with("Common") || templates.iter().all(|t| !t.linear.contains('⬚')) && templates.len() <= 3;
-        let (shape, columns, pt, thumb_size, thumb_zoom) =
-            if wide { ([79, 30], 2, 13.0, None, None) } else { ([15, 14], 5, 14.0, Some(ThumbSize::Large), Some(1.25)) };
+        let preferred_columns = if wide { 2 } else { 5 };
+        let card_width = if wide { 170.0 } else { 72.0 };
+        let columns = max_width.map_or(preferred_columns, |width| fit_columns(width, card_width, preferred_columns));
+        let (shape, pt, thumb_size, thumb_zoom) =
+            if wide { ([79, 30], 13.0, None, None) } else { ([15, 14], 14.0, Some(ThumbSize::Large), Some(1.25)) };
         let sources: Vec<MathSource> = templates
             .iter()
             .map(|t| {
@@ -227,7 +239,10 @@ fn quick_insert_button(ui: &mut Ui, app: &mut WordApp, id: &str, label: &str, pi
 fn quick_structures_menu(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
     for g in STRUCTURES {
         let label = g.label.replace('\n', " ");
-        math_menu_button(ui, button_picture(g.id), &label, |ui, cx| structure_menu(ui, cx, app, g.id));
+        math_menu_button(ui, button_picture(g.id), &label, |ui, cx| {
+            let width = ui.available_width().min(ui.clip_rect().width());
+            structure_menu_with_width(ui, cx, app, g.id, Some(width));
+        });
     }
 }
 
@@ -253,7 +268,9 @@ fn quick_symbols_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
     let sources: Vec<MathSource> = chars.iter().map(|c| symbol_source(*c, ink)).collect();
     let tiles: Vec<(String, String)> =
         chars.iter().map(|c| (symbol_tooltip(*c, &math_placeholder(ui, &c.to_string())), format!("sym:{c}"))).collect();
-    let spec = TileSpec { columns: 12, caption: CaptionPlace::None, thumb_size: Some(ThumbSize::Medium), thumb_zoom: None, current: None };
+    let width = ui.available_width().min(ui.clip_rect().width());
+    let columns = fit_columns(width, 30.0, 12);
+    let spec = TileSpec { columns, caption: CaptionPlace::None, thumb_size: Some(ThumbSize::Medium), thumb_zoom: None, current: None };
     if let Some(c) = math_grid(ui, name, spec, &tiles, &sources).and_then(|i| chars.get(i)) {
         let _ = app.run("equation.insertSymbol", json!({"char": c.to_string()}));
         app.canvas.focus_page(ui.ctx());
@@ -455,6 +472,14 @@ pub fn show(row: &mut RibbonRow<'_>, app: &mut WordApp) {
 
 #[cfg(test)]
 mod placeholder_tests {
+    #[test]
+    fn compact_gallery_columns_fit_narrow_popups() {
+        assert_eq!(super::fit_columns(240.0, 72.0, 5), 3);
+        assert_eq!(super::fit_columns(80.0, 72.0, 5), 1);
+        assert_eq!(super::fit_columns(900.0, 72.0, 5), 5);
+        assert_eq!(super::fit_columns(f32::INFINITY, 30.0, 12), 1);
+    }
+
     /// Named and unnamed missing glyphs appear once; covered glyphs retain their suffix.
     #[test]
     fn symbol_tooltips_do_not_repeat_missing_glyph_fallbacks() {

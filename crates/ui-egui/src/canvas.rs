@@ -213,6 +213,8 @@ pub struct CanvasState {
     /// The selection the mini toolbar was put away for by a click outside the document (the
     /// ribbon, a pane, the status bar); it comes back when the selection changes.
     pub mini_dismissed: Option<wordcraft_engine::Selection>,
+    /// Math editing session whose quick toolbar was dismissed with Escape or an outside press.
+    pub(crate) math_toolbar_dismissed: Option<u64>,
     /// Crop mode (Picture Format › Crop) is on for the picture here (`crop`).
     pub(crate) crop: Option<wordcraft_doc::Pos>,
     /// An ink stroke being drawn with a pen (Draw tab).
@@ -488,6 +490,7 @@ impl Default for CanvasState {
             context_menu_at: None,
             mini_anchor: None,
             mini_dismissed: None,
+            math_toolbar_dismissed: None,
             crop: None,
             ink: None,
             erasing: None,

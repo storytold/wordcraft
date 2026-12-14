@@ -13,7 +13,14 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
     if !app.ui.math_toolbar || app.modal_open() || app.ui.backstage || app.canvas.context_menu_open || app.keytips_active {
         return;
     }
-    let Some(m) = app.session.math.as_ref() else { return };
+    let Some(m) = app.session.math.as_ref() else {
+        app.canvas.math_toolbar_dismissed = None;
+        return;
+    };
+    if app.canvas.math_toolbar_dismissed == Some(m.session) {
+        return;
+    }
+    let session = m.session;
     let Some(bx) = layout.equation_box(&m.at, app.session.page_hint) else { return };
     let Some(page) = body.pages.iter().find(|p| p.page == bx.page) else { return };
 
@@ -30,6 +37,9 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
         .into_iter()
         .map(|corner| body.view.to_doc(corner))
         .collect();
-    let _ = TaskBar::selection(crate::tl!("Quick math").to_string(), &points)
+    let shown = TaskBar::selection(crate::tl!("Quick math").to_string(), &points)
         .show(ui, body.view.rect, |ui, _cx| crate::equation_tab::quick_toolbar(ui, app));
+    if shown.output.closed {
+        app.canvas.math_toolbar_dismissed = Some(session);
+    }
 }
