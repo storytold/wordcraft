@@ -171,6 +171,7 @@ impl WordApp {
             #[cfg(not(target_arch = "wasm32"))]
                 agents: _,
             pass_roots: _,
+            pass_injected: _,
             capture_token: _,
             file_panel_queue: _,
             fallback_chooser: _,

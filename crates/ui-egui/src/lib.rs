@@ -471,6 +471,10 @@ pub struct WordApp {
     /// The agent's folders while this pass plays input an agent sent ([`WordApp::logic`]); the
     /// commands its keys fired run inside them at the next `frame_input`.
     pub(crate) pass_roots: Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>,
+    /// Whether this pass plays input an automation client injected (a click or key, with or without
+    /// the agent link), carried to the commands it fires like `pass_roots`: such a command is not the
+    /// person's own, so it never fetches the pictures of pasted HTML.
+    pub(crate) pass_injected: bool,
     /// The last screenshot token handed out; tokens start at 1.
     pub(crate) capture_token: u64,
     /// The Navigation pane's search box takes the keyboard on its next frame (Ctrl+F, #712).

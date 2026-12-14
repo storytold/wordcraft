@@ -125,6 +125,7 @@ impl WordApp {
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
             pass_roots: None,
+            pass_injected: false,
             capture_token: 0,
             native_scale: 1.0,
             software_drawing: false,
@@ -277,6 +278,7 @@ impl WordApp {
             // run inside its folders, as that pass did.
             let roots = self.pass_roots.take();
             wordcraft_engine::file_access::confine(roots.as_ref(), || self.run_fired(&ctx, &out));
+            self.pass_injected = false;
             self.canvas.take_focus_after_pass(&ctx);
             self.native_scale = theme::usable_scale(ctx.native_pixels_per_point().unwrap_or(1.0));
             if let Some(native) = ctx.native_pixels_per_point()
@@ -347,6 +349,7 @@ impl WordApp {
     pub fn logic(&mut self, ctx: &egui::Context) {
         let roots = self.frame_roots(ctx);
         self.pass_roots = roots.clone();
+        self.pass_injected = !WindowHost::of(ctx).injected_idle();
         wordcraft_engine::file_access::confine(roots.as_ref(), || self.frame_logic(ctx));
     }
 
@@ -453,6 +456,8 @@ impl WordApp {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let roots = self.frame_roots(ui.ctx()).or_else(|| self.pass_roots.clone());
         self.pass_roots = roots.clone();
+        let host = WindowHost::of(ui.ctx());
+        self.pass_injected = self.pass_injected || host.injected_pass() || !host.injected_idle();
         wordcraft_engine::file_access::confine(roots.as_ref(), || self.frame_ui(ui));
     }
 

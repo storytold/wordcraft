@@ -380,8 +380,10 @@ impl WordApp {
         let old_path = self.session.path.clone();
         let stroke_history_keeps_view = self.stroke_history_keeps_view(id, &params);
         // Only the person's own Paste may fetch the pictures of the HTML on their clipboard; a
-        // script or an agent (`execute`) never makes WordCraft request a URL it chose.
-        let remote_images = std::mem::replace(&mut self.session.remote_images, self.user_origin);
+        // script or an agent never makes WordCraft request a URL it chose, whether it calls the
+        // command (`execute`) or injects the clicks and keys that run it (a Paste Special dialog it
+        // opened and filled, then Enter).
+        let remote_images = std::mem::replace(&mut self.session.remote_images, self.user_origin && !self.pass_injected);
         let r = if self.ime_origin { self.session.run_ime(id, &params) } else { self.session.run(id, &params) };
         self.session.remote_images = remote_images;
         // Only the engine's no-content result can fall back. Protection and insertion failures
