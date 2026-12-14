@@ -2576,7 +2576,15 @@ fn is_tree_ns_well_formed_with_limit(root: &El, max_attrs_total: usize) -> bool 
 }
 
 fn validate_tree_ns_in_scope(root: &El, outer_frames: &[NsFrame], max_attrs_total: usize) -> Option<usize> {
-    fn check(el: &El, ns: &mut NsScope, depth: usize, total_attrs: &mut usize, total_elements: &mut usize, max_attrs_total: usize) -> bool {
+    fn check(
+        el: &El,
+        ns: &mut NsScope,
+        depth: usize,
+        live_ns_decls: usize,
+        total_attrs: &mut usize,
+        total_elements: &mut usize,
+        max_attrs_total: usize,
+    ) -> bool {
         if depth > MAX_DEPTH || el.attrs.len() > MAX_ATTRS {
             return false;
         }
@@ -2603,6 +2611,12 @@ fn validate_tree_ns_in_scope(root: &El, outer_frames: &[NsFrame], max_attrs_tota
             }
         }
         ns.push(el);
+        let el_ns_decls = ns.frames.last().map_or(0, |f| f.as_slice().len());
+        let next_live_ns = live_ns_decls.saturating_add(el_ns_decls);
+        if next_live_ns > MAX_ATTRS {
+            ns.pop();
+            return false;
+        }
         let name_ok = match el.name.split_once(':') {
             Some((prefix, local)) => !prefix.is_empty() && !local.is_empty() && (prefix == "xml" || ns.uri_of(prefix).is_some()),
             None => !el.name.is_empty(),
@@ -2615,7 +2629,7 @@ fn validate_tree_ns_in_scope(root: &El, outer_frames: &[NsFrame], max_attrs_tota
             });
         let children_ok = attrs_ok
             && el.children.iter().all(|n| match n {
-                Node::El(c) => check(c, ns, depth + 1, total_attrs, total_elements, max_attrs_total),
+                Node::El(c) => check(c, ns, depth + 1, next_live_ns, total_attrs, total_elements, max_attrs_total),
                 _ => true,
             });
         ns.pop();
@@ -2628,7 +2642,7 @@ fn validate_tree_ns_in_scope(root: &El, outer_frames: &[NsFrame], max_attrs_tota
     let mut total_attrs = hoisted;
     let mut total_elements = 0usize;
     let mut ns = NsScope { frames: outer_frames.to_vec(), preserve_space: vec![false; outer_frames.len()] };
-    check(root, &mut ns, 0, &mut total_attrs, &mut total_elements, max_attrs_total).then_some(total_elements)
+    check(root, &mut ns, 0, hoisted, &mut total_attrs, &mut total_elements, max_attrs_total).then_some(total_elements)
 }
 
 fn is_block_root(local: &str) -> bool {
@@ -5297,5 +5311,79 @@ mod tests {
         dup_small.attrs.push(("y".into(), "2".into()));
         dup_small.attrs.push(("x".into(), "3".into()));
         assert!(!is_tree_ns_well_formed(&dup_small));
+    }
+
+    #[test]
+    fn validator_rejects_live_namespace_scope_over_max_attrs_including_shadowed_and_hoisted() {
+        let make_story = |extra_root_ns: usize| -> String {
+            let mut extra = String::new();
+            for i in 0..extra_root_ns {
+                extra.push_str(&format!(r#" xmlns:n{i}="urn:ns:{i}""#));
+            }
+            // Root declares `w`, `q` (bound to W_NS), plus `extra_root_ns` bindings.
+            // Outer run has `<w:rPr><q:b/></w:rPr>`; `<w:t xmlns:q="urn:other">` shadows `q`
+            // (peak 1 + root_ns in the original). Lifting copies `xmlns:q="urn:other"` onto the
+            // lifted `<w:p>` and restores `xmlns:q=W_NS` on the inherited `<w:rPr>` (+2 over root).
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="{W_NS}" xmlns:q="{W_NS}"{extra}><w:body><w:p><w:r><w:rPr><q:b/></w:rPr><w:t xmlns:q="urn:other"><w:p><w:r><w:t>Lifted</w:t></w:r></w:p></w:t></w:r></w:p></w:body></w:document>"#
+            )
+        };
+
+        // 1,023 root decls -> original peaks at 1,024; repaired peaks at 1,025 -> reject repair,
+        // keeping the original package readable through `crate::read`.
+        let over_story = make_story(1_021);
+        assert!(normalize_xml(over_story.as_bytes()).is_none(), "must reject repair whose live ns scope reaches 1,025");
+
+        let wrap_zip = |story: &str| -> Vec<u8> {
+            let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+            let mut zw = ZipWriter::new();
+            zw.add("_rels/.rels", rels, Compression::Deflated).expect("rels");
+            zw.add("word/document.xml", story.as_bytes(), Compression::Deflated).expect("doc");
+            zw.finish().expect("zip")
+        };
+        let over_zip = wrap_zip(&over_story);
+        assert!(normalize_package(&over_zip).is_none(), "package normalizer must keep original at 1,025");
+        assert!(crate::read(&over_zip).is_ok(), "original ZIP at 1,024 peak must remain readable");
+
+        // 1,022 root decls -> repaired peaks at exact 1,024 -> allow repair and verify full read.
+        let exact_story = make_story(1_020);
+        assert!(normalize_xml(exact_story.as_bytes()).is_some(), "must allow repair at exact 1,024 live ns scope");
+        let exact_zip = wrap_zip(&exact_story);
+        assert!(normalize_package(&exact_zip).is_some(), "package normalizer must publish repair at 1,024");
+        let doc = crate::read(&exact_zip).expect("repaired ZIP at 1,024 must read cleanly");
+        assert_eq!(doc.body.first().and_then(|b| b.as_para()).map(|p| p.plain_text()), Some("Lifted".to_string()));
+
+        // Flat OPC: spread declarations across `<pkg:package>`, `<pkg:part>`, `<pkg:xmlData>`
+        // (hoisted onto `<w:document>`), `<w:document>`, and `<w:body>` (each start tag <= 256
+        // decls for `quick-xml`'s `NsReader`) so hoisted + nested + shadowed crosses 1,024 -> 1,025.
+        let make_decls = |prefix: &str, count: usize| -> String {
+            let mut s = String::new();
+            for i in 0..count {
+                s.push_str(&format!(r#" xmlns:{prefix}{i}="urn:{prefix}:{i}""#));
+            }
+            s
+        };
+        let make_flat = |body_extra: usize| -> String {
+            let p_ns = make_decls("p", 248);
+            let part_ns = make_decls("r", 250);
+            let data_ns = make_decls("x", 250);
+            let doc_ns = make_decls("d", 250);
+            let body_ns = make_decls("b", body_extra);
+            // Hoisted onto `<w:document>`: 2 (w, q) + 248 + 250 + 250 = 750.
+            // Plus `<w:document>` (250) + `<w:body>` (body_extra) = 1,000 + body_extra.
+            format!(
+                r#"<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" xmlns:w="{W_NS}" xmlns:q="{W_NS}"{p_ns}><pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml"><pkg:xmlData><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships></pkg:xmlData></pkg:part><pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"{part_ns}><pkg:xmlData{data_ns}><w:document{doc_ns}><w:body{body_ns}><w:p><w:r><w:rPr><q:b/></w:rPr><w:t xmlns:q="urn:other"><w:p><w:r><w:t>Lifted</w:t></w:r></w:p></w:t></w:r></w:p></w:body></w:document></pkg:xmlData></pkg:part></pkg:package>"#
+            )
+        };
+        // 1,023 live decls at `<w:body>` -> original peaks at 1,024; repaired peaks at 1,025 at `<w:rPr>`.
+        let flat_over = make_flat(23);
+        assert!(normalize_flat_opc(flat_over.as_bytes()).is_none(), "Flat OPC must reject repair reaching 1,025 live ns decls");
+        crate::read_xml(flat_over.as_bytes()).expect("original Flat OPC at 1,024 peak must remain readable");
+
+        // One fewer `<w:body>` declaration -> 1,022 at `<w:body>` -> 1,024 at `<w:rPr>` -> repair published & readable.
+        let flat_exact = make_flat(22);
+        assert!(normalize_flat_opc(flat_exact.as_bytes()).is_some(), "Flat OPC must allow repair at exact 1,024 live ns decls");
+        let flat_doc = crate::read_xml(flat_exact.as_bytes()).expect("repaired Flat OPC at 1,024 must read cleanly");
+        assert_eq!(flat_doc.body.first().and_then(|b| b.as_para()).map(|p| p.plain_text()), Some("Lifted".to_string()));
     }
 }
