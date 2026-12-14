@@ -686,39 +686,30 @@ impl Paragraph {
         }
         (a, e)
     }
-    /// Sentence around `off` (Ctrl+click): ends after `.`, `!`, `?` and following spaces.
+    /// Sentence around `off` (Ctrl+click), including its terminator and following spaces.
     pub fn sentence_at(&self, off: usize) -> (usize, usize) {
         let off = self.clamp(off);
-        let t = &self.text;
-        let mut a = 0;
-        let mut prev_end = false;
-        for (i, c) in t.char_indices() {
-            if i > off {
-                break;
+        let mut start = 0;
+        let mut chars = self.text.char_indices().peekable();
+        while let Some((_, c)) = chars.next() {
+            match c {
+                '.' | '!' | '?' => {}
+                '。' | '｡' | '！' | '？' => {
+                    // Keep a pair like ？！ and a closing quote with the text they end.
+                    while chars.next_if(|(_, c)| matches!(c, '！' | '？' | '」' | '』' | '｣' | '”' | '’' | '）' | '】')).is_some() {}
+                }
+                _ => continue,
             }
-            if prev_end && c != ' ' {
-                a = i;
+            while chars.next_if(|(_, c)| matches!(c, ' ' | '　')).is_some() {}
+            // Sentences need no intervening space. At the next character the caret
+            // belongs to the new sentence, but at paragraph end it stays in the last.
+            let Some(&(next, _)) = chars.peek() else { break };
+            if off < next {
+                return (start, next);
             }
-            if matches!(c, '.' | '!' | '?') {
-                prev_end = true;
-            } else if c != ' ' {
-                prev_end = false;
-            }
+            start = next;
         }
-        let mut b = t.len();
-        // A caret on the space right after a sentence's end belongs to that sentence; a terminator
-        // directly followed by text ("Hello.World") doesn't end the sentence the caret is in.
-        let mut ended = t.get(..off).unwrap_or("").ends_with(['.', '!', '?']) && t.get(off..).unwrap_or("").starts_with(' ');
-        for (i, c) in t.get(off..).unwrap_or("").char_indices() {
-            if ended && c != ' ' {
-                b = off + i;
-                break;
-            }
-            if matches!(c, '.' | '!' | '?') {
-                ended = true;
-            }
-        }
-        (a, b)
+        (start, self.len())
     }
 }
 
@@ -737,6 +728,30 @@ mod tests {
         let p = Paragraph::with_text("Hello.World", CharProps::default());
         assert_eq!(p.sentence_at(6), (6, 11));
         assert_eq!(p.sentence_at(8), (6, 11));
+    }
+
+    #[test]
+    fn sentence_at_east_asian_punctuation() {
+        // Select Sentence and Delete Previous Sentence both use these byte ranges.
+        let sentences = ["第一句。", "「真的？！」　", "はい｡", "下一句！", "Last."];
+        let p = Paragraph::with_text(&sentences.concat(), CharProps::default());
+        let mut start = 0;
+        for sentence in sentences {
+            let end = start + sentence.len();
+            for (i, _) in sentence.char_indices() {
+                assert_eq!(p.sentence_at(start + i), (start, end), "{sentence} at byte {i}");
+            }
+            start = end;
+        }
+        assert_eq!(p.sentence_at(p.len()), (p.len() - "Last.".len(), p.len()));
+    }
+
+    #[test]
+    fn deleting_back_to_the_start_of_a_sentence_keeps_the_preceding_sentence() {
+        let mut p = Paragraph::with_text("保留。这句要删。", CharProps::default());
+        let start = p.sentence_at(p.prev_boundary(p.len())).0;
+        p.delete(start, p.len()).unwrap();
+        assert_eq!(p.text, "保留。");
     }
 
     fn bold() -> CharProps {
