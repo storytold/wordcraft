@@ -543,6 +543,8 @@ fn holds_ours(ctx: &egui::Context, clip: &ClipboardHandle) -> bool {
     if let Some(state) = async_offer::state(ctx) {
         return state.holds_ours();
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = ctx;
     clip.holds_ours()
 }
 
