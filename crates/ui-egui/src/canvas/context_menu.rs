@@ -98,9 +98,16 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         None => {}
     }
     if !open || app.modal_open() {
+        // Only a menu that was actually open owns the stored secondary press. The canvas pass runs
+        // every frame even when no canvas menu exists; clearing then would erase a navigation-menu
+        // press held across frames before its release can retarget that menu.
+        let was_open = app.canvas.context_menu_open;
         app.canvas.context_menu_open = false;
         app.canvas.context_menu_at = None;
         app.canvas.context_menu_pointer = false;
+        if was_open {
+            app.canvas.clear_secondary_press();
+        }
         return;
     }
     let at = app.canvas.context_menu_at.unwrap_or(opener.rect.left_top());
@@ -155,6 +162,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
     if !open {
         app.canvas.context_menu_at = None;
         app.canvas.context_menu_pointer = false;
+        app.canvas.clear_secondary_press();
     }
 }
 
@@ -197,6 +205,7 @@ fn rule(ui: &mut Ui) {
 
 /// The text menu's rows.
 fn rows(app: &mut WordApp, ui: &mut Ui) {
+    let reading = app.session.view.read_mode;
     if let Some(issue) = app.canvas.context_issue.clone() {
         let sugg: Vec<String> = issue
             .get("suggestions")
@@ -208,20 +217,33 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
             let _ = MenuItem::heading(tl!("(no suggestions)").to_string()).show(ui);
         }
         for sgt in sugg {
-            if MenuItem::new(sgt.clone()).show(ui).ran {
-                // Read Mode targets the clicked word for reading actions; applying a spelling
-                // replacement would edit the document while reading (#10132 review 6322943177).
-                if !app.session.view.read_mode {
-                    let _ = app.run("review.applySuggestion", json!({"text": sgt}));
-                    refocus_canvas(app, ui);
-                }
+            // Read Mode targets the clicked word for reading actions. A disabled row keeps the
+            // proofing information visible without letting a click close the menu and do nothing
+            // (#10132 review 6322943177).
+            let mut row = MenuItem::new(sgt.clone()).enabled(!reading);
+            if row.show(ui).ran {
+                let _ = app.run("review.applySuggestion", json!({"text": sgt}));
+                refocus_canvas(app, ui);
             }
         }
-        if issue.get("kind").and_then(|k| k.as_str()) == Some("spelling") {
+        // Ignore/Add change proofing state rather than the document, but a reading menu is
+        // read-only as a whole: leave those rows in Page View only.
+        if !reading && issue.get("kind").and_then(|k| k.as_str()) == Some("spelling") {
             item(app, ui, "Ignore All", "review.ignoreAll", json!({}));
             item(app, ui, "Add to Dictionary", "review.addToDictionary", json!({}));
         }
         rule(ui);
+        if reading {
+            item(app, ui, "Copy", "edit.copy", json!({}));
+            return;
+        }
+    }
+    // A pointer right-click in Read Mode selects text so Copy and Lookup act on what was clicked.
+    // The menu itself must stay reading-only: Link… and the other document edits below would turn
+    // that fresh caret into an insertion point without leaving Read Mode (#10132 review).
+    if reading {
+        item(app, ui, "Copy", "edit.copy", json!({}));
+        return;
     }
     item(app, ui, "Cut", "edit.cut", json!({}));
     item(app, ui, "Copy", "edit.copy", json!({}));
@@ -235,8 +257,10 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
     if let Some(syn) = app.canvas.context_synonyms.clone().and_then(|v| v.as_array().cloned()).filter(|a| !a.is_empty()) {
         let _ = Menu::submenu_row(ui, tl!("Synonyms").to_string(), |ui, _cx| {
             for w in syn.iter().filter_map(|x| x.as_str()) {
-                if MenuItem::new(w.to_string()).show(ui).ran && !app.session.view.read_mode {
-                    // Read Mode is read-only: a synonym replacement must not edit the document.
+                // Build the row read-only in Read Mode; a click on an enabled row could otherwise
+                // dismiss the menu without replacing anything (#10132 review 6322943177).
+                let mut row = MenuItem::new(w.to_string()).enabled(!reading);
+                if row.show(ui).ran {
                     // The word the synonyms were looked up for: quotes around it stay (#6517).
                     if let Some((a, b)) = wordcraft_engine::cmd::review::thesaurus_word(&app.session) {
                         app.session.set_selection(wordcraft_engine::Selection { anchor: a, focus: b });

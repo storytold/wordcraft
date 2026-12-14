@@ -16,7 +16,7 @@ mod comments;
 mod host;
 mod inspector;
 mod nav;
-pub(crate) use nav::clear_section_menu_state;
+pub(crate) use nav::{SectionMenuState, clear_section_menu_state, section_menu_open, section_menu_touch};
 mod side;
 mod state;
 

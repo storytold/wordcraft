@@ -4375,7 +4375,11 @@ fn a_cross_frame_release_keeps_the_previous_frames_press_as_its_origin() {
         "the frame-2 release belongs to the frame-1 menu press");
     assert_eq!(app.canvas.secondary_press_origin, Some((doc_press, 2.0)),
         "the new press becomes the origin for a later release");
-    let paired = super::secondary_release_at(&ctx, app.canvas.secondary_press_release_base, false);
+    let paired = super::secondary_release_at(
+        &ctx,
+        app.canvas.secondary_press_release_base,
+        app.canvas.secondary_press_release_pending,
+    );
     assert_eq!(paired, Some((release, menu_press)),
         "the fallback pairs the release with the preserved previous-frame press");
 
@@ -4390,7 +4394,11 @@ fn a_cross_frame_release_keeps_the_previous_frames_press_as_its_origin() {
     super::track_secondary_press(&mut app, &ctx);
     assert_eq!(app.canvas.secondary_press_release_base, Some((doc_press, 2.0)),
         "the frame-3 release belongs to the frame-2 document press");
-    let paired = super::secondary_release_at(&ctx, app.canvas.secondary_press_release_base, false);
+    let paired = super::secondary_release_at(
+        &ctx,
+        app.canvas.secondary_press_release_base,
+        app.canvas.secondary_press_release_pending,
+    );
     assert_eq!(paired, Some((doc_release, doc_press)),
         "the later document press is retained for its own release");
 }
@@ -4419,33 +4427,119 @@ fn a_same_timestamp_web_frame_still_rotates_the_release_base() {
     super::track_secondary_press(&mut app, &ctx);
     assert_eq!(app.canvas.secondary_press_release_base, Some((menu_press, 5.0)),
         "equal timestamps must not keep a stale release base");
-    let paired = super::secondary_release_at(&ctx, app.canvas.secondary_press_release_base, app.canvas.secondary_press_pending);
+    let paired = super::secondary_release_at(
+        &ctx,
+        app.canvas.secondary_press_release_base,
+        app.canvas.secondary_press_release_pending,
+    );
     assert_eq!(paired, Some((release, menu_press)));
 }
 
-/// A secondary press held longer than `SECONDARY_PRESS_MAX_AGE` must not expire while the button
-/// is still down; its release can still reposition the menu (#10132 finding 4901369388).
+/// A secondary press held across frames must survive until its release, however long the hold;
+/// once released, the stored base must never authorize a later unrelated pointer-up (#10132
+/// findings 4901369388 and 4907628712). Drive the real tracker instead of passing a synthetic
+/// `pending` flag: the test must fail if production stops carrying the held state to the fallback.
 #[test]
 fn a_held_secondary_press_does_not_expire() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("alpha beta")), Default::default());
     let ctx = egui::Context::default();
     let press = egui::pos2(120.0, 130.0);
     let release = egui::pos2(140.0, 150.0);
     let btn = |pos, pressed| egui::Event::PointerButton {
         pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
     };
-    // A press stored 3 seconds ago, still pending, released now: the fallback pairs it.
+
+    // Frame 1 at t=7: the document press is still held.
+    ctx.input_mut(|i| { i.time = 7.0; i.events = vec![btn(press, true)]; });
+    super::track_secondary_press(&mut app, &ctx);
+    assert!(app.canvas.secondary_press_pending, "the press is held across frames");
+
+    // Frame 2 at t=10, three seconds later: the release pairs with that press because the tracker
+    // says it was still pending, not because the stored press happens to be within an age limit.
     ctx.input_mut(|i| { i.time = 10.0; i.events = vec![btn(release, false)]; });
-    let stored = Some((press, 7.0)); // 3.0s old > 2.0s MAX_AGE
+    super::track_secondary_press(&mut app, &ctx);
     assert_eq!(
-        super::secondary_release_at(&ctx, stored, true),
+        super::secondary_release_at(
+            &ctx,
+            app.canvas.secondary_press_release_base,
+            app.canvas.secondary_press_release_pending,
+        ),
         Some((release, press)),
-        "a held (pending) press must not expire"
+        "a held press must not expire"
     );
-    // The same stale press, already released (not pending), is rejected by the age limit.
+
+    // A later pointer-up with no press of its own must not reuse the consumed press.
+    let stray = egui::pos2(260.0, 280.0);
+    ctx.input_mut(|i| { i.time = 10.1; i.events = vec![btn(stray, false)]; });
+    super::track_secondary_press(&mut app, &ctx);
     assert_eq!(
-        super::secondary_release_at(&ctx, stored, false),
+        super::secondary_release_at(
+            &ctx,
+            app.canvas.secondary_press_release_base,
+            app.canvas.secondary_press_release_pending,
+        ),
         None,
-        "a stale, no-longer-pending press is still rejected"
+        "an unconsumed press is required: a consumed one cannot authorize a second release"
+    );
+
+    // A fresh press arriving after an unrelated release in the same batch must not make that
+    // release look like a long hold: `release_pending` belongs to the release, not to the press.
+    let next_press = egui::pos2(300.0, 320.0);
+    ctx.input_mut(|i| { i.time = 10.2; i.events = vec![btn(release, false), btn(next_press, true)]; });
+    super::track_secondary_press(&mut app, &ctx);
+    assert_eq!(
+        super::secondary_release_at(&ctx, app.canvas.secondary_press_release_base, app.canvas.secondary_press_release_pending),
+        None,
+        "a later press must not authorize an earlier release"
+    );
+
+    // Now hold that press across a frame and release it alongside a newer press. The release pairs
+    // with the held press, not with the press that follows it in the batch.
+    let next_release = egui::pos2(330.0, 350.0);
+    let newer_press = egui::pos2(360.0, 380.0);
+    ctx.input_mut(|i| { i.time = 10.3; i.events = vec![btn(next_release, false), btn(newer_press, true)]; });
+    super::track_secondary_press(&mut app, &ctx);
+    assert_eq!(
+        super::secondary_release_at(&ctx, app.canvas.secondary_press_release_base, app.canvas.secondary_press_release_pending),
+        Some((next_release, next_press)),
+        "same-batch ordering still wins over the newer press"
+    );
+}
+
+/// Closing the menu must drop the secondary press that started on one of its rows; otherwise the
+/// still-held button could be released over the document after Escape and reopen the menu there
+/// (#10132 review finding 4907628725).
+#[test]
+fn closing_the_menu_clears_the_menu_row_secondary_press() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("alpha")), Default::default());
+    let at = egui::pos2(40.0, 60.0);
+    app.canvas.secondary_press_origin = Some((at, 1.0));
+    app.canvas.secondary_press_release_base = Some((at, 1.0));
+    app.canvas.secondary_press_base_seq = Some(1);
+    app.canvas.secondary_press_pending = true;
+    app.canvas.secondary_press_release_pending = true;
+
+    app.canvas.clear_secondary_press();
+
+    assert_eq!(app.canvas.secondary_press_origin, None);
+    assert_eq!(app.canvas.secondary_press_release_base, None);
+    assert_eq!(app.canvas.secondary_press_base_seq, None);
+    assert!(!app.canvas.secondary_press_pending);
+    assert!(!app.canvas.secondary_press_release_pending);
+    let ctx = egui::Context::default();
+    let release = egui::pos2(220.0, 240.0);
+    ctx.input_mut(|i| {
+        i.events = vec![egui::Event::PointerButton {
+            pos: release,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: Default::default(),
+        }];
+    });
+    assert_eq!(
+        super::secondary_release_at(&ctx, app.canvas.secondary_press_release_base, app.canvas.secondary_press_release_pending),
+        None,
+        "a row press cannot survive the close and authorize a document release"
     );
 }
 
@@ -4511,6 +4605,53 @@ fn secondary_release_on_menu_row_does_not_move_the_canvas_menu() {
         "a menu row release must not move the menu: {menu_before:?} -> {menu_after:?}"
     );
     assert_eq!(h.state().session.sel.focus, focus, "a menu row release must not select the text under it");
+}
+
+/// A spelling replacement row in Read Mode must be disabled when it is built. With the old
+/// post-`ran` guard, clicking the row dismissed the menu and left the document unchanged
+/// (#10132 review finding 4907536640).
+#[test]
+fn read_mode_spelling_replacement_is_disabled() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 1));
+    a.run("view.readMode", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    h.state_mut().canvas.context_request = Some(super::context_menu::ContextAsk::AtCaret);
+    steps(&mut h, 3);
+    let suggestion = h
+        .state()
+        .canvas
+        .context_issue
+        .as_ref()
+        .and_then(|v| v.get("suggestions"))
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .expect("spelling suggestion for 'teh'")
+        .to_string();
+    let row = h.get_by_label(&suggestion).rect().center();
+    h.event(egui::Event::PointerMoved(row));
+    steps(&mut h, 2);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: row, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    steps(&mut h, 3);
+    assert_eq!(
+        h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body),
+        "teh",
+        "a disabled replacement row must not apply a spelling edit in Read Mode"
+    );
 }
 
 /// The Read Mode fallback has the same overlay gap: a secondary release on a menu row lies inside

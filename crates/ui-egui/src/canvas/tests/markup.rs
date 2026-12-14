@@ -1187,6 +1187,37 @@ fn read_mode_hides_toc_editing_rows() {
     }
 }
 
+/// Read Mode's pointer menu is a reading menu: the right-click may select text so Copy acts on
+/// what was clicked, but none of the surrounding document-edit rows may turn that caret into an
+/// insertion point (#10132 review finding 4907628718).
+#[test]
+fn read_mode_pointer_menu_is_read_only() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("alpha beta gamma")), Default::default());
+    a.run("caret.set", json!({"pos": Pos::body(0, 10)})).unwrap();
+    a.run("view.readMode", json!({})).unwrap();
+    let mut h = window(a);
+    h.state_mut().canvas.context_request = Some(crate::canvas::context_menu::ContextAsk::AtCaret);
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "the Read Mode menu opens");
+    assert!(menu_has(&h, "Copy"), "Copy stays available for reading");
+    for label in [
+        "Cut",
+        "Paste",
+        "Keep Text Only",
+        "Merge Formatting",
+        "Paste Special…",
+        "Font…",
+        "Paragraph…",
+        "Link…",
+        "New Comment",
+        "Update Field",
+        "Remove Table of Contents",
+        "Delete Table",
+    ] {
+        assert!(!menu_has(&h, label), "{label} must not be in the Read Mode menu");
+    }
+}
+
 /// The field branch has the same read-only contract: an imported TOC is a range field, so a
 /// Read Mode caret inside it must not offer Update Field / Edit Field / Toggle Field Codes either
 /// (#10132 re-review). Copy stays available and Page View keeps every field row.

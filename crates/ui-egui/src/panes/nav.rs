@@ -33,6 +33,9 @@ fn places(rows: &[Place]) -> impl ItemSource<usize> + '_ {
 /// Draws the Navigation pane: search box and tabs, page list, find results and heading outline.
 pub(super) fn nav(app: &mut WordApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
+    // Event indices are only comparable inside the batch they came from. The app reads this touch
+    // before drawing the pane, so it is safe to drop the pane's previous value here (#10132 review).
+    clear_section_menu_touch(&ctx, app.window_id("nav_row_menu"));
     search(app, ui, &ctx);
     tabs(app, ui);
     match app.ui.nav_tab.as_str() {
@@ -130,36 +133,50 @@ fn move_before(shown: &[usize], items: &[(Path, u8, String)], moved: &ReorderMov
 /// The secondary release in this pass, when a context menu was opened by a right click. A
 /// collection's context request reports the row's rect, not the pointer: anchoring at that rect
 /// puts the menu at the row's left edge instead of under the pointer the user clicked.
-fn secondary_release_at(ctx: &egui::Context) -> Option<Pos2> {
+fn secondary_release_at(ctx: &egui::Context) -> Option<(usize, Pos2)> {
     ctx.input(|i| {
-        i.events.iter().rev().find_map(|event| match event {
+        i.events.iter().enumerate().rev().find_map(|(idx, event)| match event {
             egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Secondary,
                 pressed: false,
                 ..
-            } => Some(*pos),
+            } => Some((idx, *pos)),
             _ => None,
         })
     })
 }
 
-/// The origin of a secondary press in this pass. Retargeting an open menu must also check where
-/// the gesture started: a drag from A's menu onto heading B is not a right click on B
-/// (#10132 review 6322943177).
-fn secondary_press_at(ctx: &egui::Context) -> Option<Pos2> {
+/// The secondary press that precedes `release_idx` in this frame, if any. Retargeting an open menu
+/// must also check where the gesture started: a drag from the search field onto a heading is not a
+/// right click on that heading (#10132 review finding 4907628739).
+fn secondary_press_before(ctx: &egui::Context, release_idx: usize) -> Option<(usize, Pos2)> {
     ctx.input(|i| {
-        i.events.iter().find_map(|event| match event {
+        i.events.iter().take(release_idx).enumerate().rev().find_map(|(idx, event)| match event {
             egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Secondary,
                 pressed: true,
                 ..
-            } => Some(*pos),
+            } => Some((idx, *pos)),
             _ => None,
         })
     })
 }
+
+/// A secondary press held from an earlier frame and consumed by this frame's release, as recorded
+/// by the canvas tracker before any pane draws. A completed click leaves the base populated but
+/// clears `secondary_press_release_pending`; reusing that stale base could retarget a
+/// keyboard-opened Section menu without a new click (#10132 local review).
+fn held_secondary_press(app: &WordApp) -> Option<Pos2> {
+    app.canvas
+        .secondary_press_release_pending
+        .then(|| app.canvas.secondary_press_release_base.map(|(pos, _)| pos))
+        .flatten()
+}
+
+/// Maximum travel for a secondary press/release pair to count as a click on one heading row.
+const SECTION_SECONDARY_CLICK_MAX_DRAG: f32 = 6.0;
 
 /// A heading's context menu. The menu is opened by the list's context request and kept across
 /// passes in `id`'s temp slot, like the style pane's row menu. It hangs from a 1x1 point at the
@@ -176,7 +193,35 @@ pub(crate) fn clear_section_menu_state(ctx: &egui::Context, id: egui::Id) -> boo
     if present {
         ctx.data_mut(|d| d.remove::<SectionMenuState>(id));
     }
+    clear_section_menu_touch(ctx, id);
     present
+}
+
+/// Whether the navigation pane currently has a Section menu open under `id`.
+pub(crate) fn section_menu_open(ctx: &egui::Context, id: egui::Id) -> bool {
+    ctx.data(|d| d.get_temp::<SectionMenuState>(id).is_some())
+}
+
+/// The event index that opened this Section menu, if it came from a pointer in this frame. The
+/// pane's own right-click uses a secondary event; treating the last primary release as its opener
+/// let a later outside left click keep the menu open (#10132 review finding 4907628704).
+pub(crate) fn section_menu_touch(ctx: &egui::Context, id: egui::Id) -> Option<usize> {
+    ctx.data(|d| d.get_temp::<Option<usize>>(id.with("opening_touch"))).flatten()
+}
+
+fn set_section_menu_touch(ctx: &egui::Context, id: egui::Id, touch: Option<usize>) {
+    let slot = id.with("opening_touch");
+    ctx.data_mut(|d| {
+        if let Some(touch) = touch {
+            d.insert_temp(slot, Some(touch));
+        } else {
+            d.remove::<Option<usize>>(slot);
+        }
+    });
+}
+
+fn clear_section_menu_touch(ctx: &egui::Context, id: egui::Id) {
+    ctx.data_mut(|d| d.remove::<Option<usize>>(id.with("opening_touch")));
 }
 
 /// a primary click on a heading is swallowed instead of closing the menu.
@@ -184,7 +229,7 @@ fn heading_menu(
     ui: &mut Ui,
     label: &str,
     list: &egui::Response,
-    asked: Option<(Path, Pos2, bool)>,
+    asked: Option<(Path, Pos2, bool, Option<usize>)>,
     id: egui::Id,
     outline_key: u64,
 ) -> Option<(Path, &'static str)> {
@@ -200,9 +245,14 @@ fn heading_menu(
         ui.data_mut(|d| d.remove::<SectionMenuState>(id));
         return None;
     }
+    let asked_present = asked.is_some();
+    let asked_touch = asked.as_ref().and_then(|(_, _, _, touch)| *touch);
     let (path, at, from_pointer, key) = asked
-        .map(|(path, at, from_pointer)| (path, at, from_pointer, outline_key))
+        .map(|(path, at, from_pointer, _)| (path, at, from_pointer, outline_key))
         .or(stored)?;
+    if asked_present {
+        set_section_menu_touch(ui.ctx(), id, asked_touch);
+    }
     let entries = || {
         vec![
             Entry::new("nav.select", tl!("Select Section").to_owned()),
@@ -228,7 +278,7 @@ fn heading_menu(
     };
     let menu = Menu::context(label.to_owned(), &opener).id(id).anchor(anchor).pick(ui, &entries());
     if menu.closed.is_some() {
-        ui.data_mut(|d| d.remove::<SectionMenuState>(id));
+        clear_section_menu_state(ui.ctx(), id);
     } else {
         ui.data_mut(|d| d.insert_temp(id, (path.clone(), at, from_pointer, key)));
     }
@@ -402,7 +452,10 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     let groups: Vec<usize> = (0..items.len()).filter(|i| outline.has_children.get(*i).copied().unwrap_or(false)).collect();
     let mut go = None;
     let secondary = secondary_release_at(ctx);
-    let mut asked: Option<(Path, Pos2, bool)> = None;
+    let menu_id = app.window_id("nav_row_menu");
+    // (heading, anchor, from pointer, opening event index) — the index belongs to this menu, never
+    // to the canvas menu or to a primary release in the same batch.
+    let mut asked: Option<(Path, Pos2, bool, Option<usize>)> = None;
     let mut moved = None;
     for event in &out.events {
         match event {
@@ -422,9 +475,10 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
                 // click, keep the row key but anchor the menu at the raw secondary release;
                 // otherwise the 1x1 opener sits at the row corner and a later right click cannot
                 // re-fire it, leaving the menu at the first pointer.
-                let (at, from_pointer) = secondary.map_or((request.at, false), |at| (at, true));
+                let touch = request.pointer.and(secondary).map(|(idx, _)| idx);
+                let (at, from_pointer) = secondary.map_or((request.at, false), |(_, at)| (at, true));
                 if let Some((path, ..)) = items.get(request.key) {
-                    asked = Some((path.clone(), at, from_pointer));
+                    asked = Some((path.clone(), at, from_pointer, touch));
                 }
             }
             CollectionEvent::Reorder(EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) if !after.copy => moved = Some(after.clone()),
@@ -436,17 +490,20 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         }
     }
     // An already-open menu can absorb the secondary press, so the collection may not report a
-    // fresh context request. The raw secondary release is still delivered to the app; when it
-    // lands on a shown row outside the open menu body, move the menu to that row and point. A
-    // release on the menu itself must leave the original heading selected (#10132 review).
+    // fresh context request. Retarget only a real click on one shown row: both ends of the gesture
+    // must lie on that row and be close together. A drag from the search field onto a heading has
+    // a press outside every row and must not open the Section menu (#10132 review finding 4907628739).
     if asked.is_none()
-        && let Some(at) = secondary
+        && section_menu_open(ctx, menu_id)
+        && let Some((release_idx, at)) = secondary
         && !app.row_menu_body_contains(ui.ctx(), at)
-        && !secondary_press_at(ui.ctx()).is_some_and(|press| app.row_menu_body_contains(ui.ctx(), press))
-        && let Some(shown) = out.shown.iter().find(|shown| shown.rect.contains(at))
+        && let Some(press) = secondary_press_before(ctx, release_idx).map(|(_, p)| p).or_else(|| held_secondary_press(app))
+        && at.distance(press) <= SECTION_SECONDARY_CLICK_MAX_DRAG
+        && !app.row_menu_body_contains(ui.ctx(), press)
+        && let Some(shown) = out.shown.iter().find(|shown| shown.rect.contains(at) && shown.rect.contains(press))
         && let Some((path, ..)) = items.get(shown.key)
     {
-        asked = Some((path.clone(), at, true));
+        asked = Some((path.clone(), at, true, Some(release_idx)));
     }
     if let Some(after) = moved
         && let Some((path, ..)) = items.get(after.key)
@@ -455,27 +512,11 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         let _ = app.run("nav.move", json!({"path": path.0, "before": before}));
         app.canvas.focus_page(ctx);
     }
-    let menu_id = app.window_id("nav_row_menu");
     let outline_key = {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         items.hash(&mut hasher);
         hasher.finish()
     };
-    // A fresh section menu must survive a primary release earlier in the same event batch:
-    // the app's outside-release cleanup ignores releases at or before the menu's touch. Record
-    // this frame's last primary release as the touch when the menu is opening (#10132 review
-    // 6322943177). Releases after opening still dismiss it.
-    if asked.is_some() {
-        let last_primary = ctx.input(|i| {
-            i.events.iter().enumerate().rev().find_map(|(idx, event)| match event {
-                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => Some(idx),
-                _ => None,
-            })
-        });
-        if let Some(idx) = last_primary {
-            app.canvas.context_menu_touch = Some(idx);
-        }
-    }
     if let Some((path, picked)) = heading_menu(ui, tl!("Section"), &out.response, asked, menu_id, outline_key)
         && items.iter().any(|(item, ..)| item == &path)
     {
@@ -801,6 +842,108 @@ mod tests {
             second_rect,
             second,
             first
+        );
+    }
+
+    /// The canvas pass runs even when the canvas menu is closed; it must not erase a navigation
+    /// press held across frames. Without this, a second right click whose press and release land in
+    /// different frames cannot move an open Section menu (local CodeRabbit unverified concern).
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_cross_frame_nav_right_click_survives_the_canvas_pass() {
+        use egui_kittest::kittest::Queryable;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
+        app.ui.nav_tab = "headings".into();
+        let install = Rc::new(Cell::new(false));
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+            move |ui, app: &mut WordApp| {
+                if !install.get() {
+                    crate::app::fonts::install_ui_fonts(ui.ctx(), crate::i18n::Lang::EN);
+                    install.set(true);
+                    return;
+                }
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                crate::canvas::track_secondary_press(app, &ctx);
+                super::nav(app, ui);
+                crate::canvas::show(app, ui);
+            },
+            app,
+        );
+
+        h.get_by_label("Parent heading").click_secondary();
+        h.run_steps(3);
+        assert!(h.query_by_label("Select Section").is_some(), "the first right click opens the Section menu");
+        let first = h.get_by_role(egui::accesskit::Role::Menu).rect();
+
+        // Use the row's left edge: the open menu covers the middle of the rows below it.
+        let second = h.get_by_label("Leaf heading").rect().left_center() + egui::vec2(8.0, 0.0);
+        h.event(egui::Event::PointerMoved(second));
+        h.run_steps(1);
+        h.event(egui::Event::PointerButton {
+            pos: second,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: Default::default(),
+        });
+        h.run_steps(1);
+        assert!(
+            h.state().canvas.secondary_press_origin.is_some(),
+            "the canvas pass must keep a press held for the navigation menu"
+        );
+        h.event(egui::Event::PointerButton {
+            pos: second,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        h.run_steps(3);
+
+        assert!(h.query_by_label("Select Section").is_some(), "the Section menu stays open");
+        let moved = h.get_by_role(egui::accesskit::Role::Menu).rect();
+        assert!(
+            moved.left_top().distance(second) < 24.0 && moved.left_top().distance(first.left_top()) > 8.0,
+            "a cross-frame right click moves the menu: {first:?} -> {moved:?}, click {second:?}"
+        );
+    }
+
+    /// With no Section menu open, dragging Secondary from the search field onto a heading must not
+    /// open that heading's menu. The fallback is only for retargeting an existing menu, and it
+    /// requires a paired click that starts and ends on the same row (#10132 review finding 4907628739).
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn an_unrelated_secondary_drag_does_not_open_a_heading_menu() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
+        app.ui.nav_tab = "headings".into();
+        let mut h = nav_harness(app);
+        let search = h.get_by_label("Search document").rect().center();
+        let heading = h.get_by_label("Parent heading").rect().center();
+        assert!(h.query_by_label("Select Section").is_none(), "no Section menu is open yet");
+
+        h.event(egui::Event::PointerMoved(search));
+        h.run_steps(1);
+        h.event(egui::Event::PointerButton {
+            pos: search,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: Default::default(),
+        });
+        h.event(egui::Event::PointerButton {
+            pos: heading,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        h.run_steps(3);
+
+        assert!(
+            h.query_by_label("Select Section").is_none(),
+            "a drag from outside the heading list must not open a Section menu"
         );
     }
 

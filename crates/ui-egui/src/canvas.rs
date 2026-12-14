@@ -340,6 +340,17 @@ impl CanvasState {
         bodies
     }
 
+    /// Forget a secondary press that began on a menu row when that menu closes. Keeping it would
+    /// let a release over the document, after the button stayed down through Escape or another
+    /// close, pair with the old menu press and move the selection (#10132 review finding).
+    pub(crate) fn clear_secondary_press(&mut self) {
+        self.secondary_press_origin = None;
+        self.secondary_press_release_base = None;
+        self.secondary_press_base_seq = None;
+        self.secondary_press_pending = false;
+        self.secondary_press_release_pending = false;
+    }
+
     /// Another document is shown in the window: everything about the page that was shown (drags,
     /// menus, the input method's composition, a scroll in progress…) starts afresh. What belongs
     /// to the window or the user stays: the colours last applied, the ruler's tab kind and the
@@ -837,7 +848,7 @@ fn paper_color(app: &WordApp) -> Color32 {
 /// *later* release. Without the split, a new document press arriving in the same frame as the
 /// menu-row release overwrites the origin before the fallback reads it, and the menu moves
 /// (#10132 cross-frame finding 4897954041).
-fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
+pub(crate) fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
     let was_held = app.canvas.secondary_press_pending;
     let (press, _release, _time, held, consumed) = ctx.input(|i| {
         let time = i.time;
@@ -894,8 +905,8 @@ fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
 /// release, which is enough to move the open menu. A release alone is not proof of a click: a
 /// press on a menu row dragged onto the document also produces one, so the caller checks the press
 /// origin against the menu controls before acting (#10132 review). A press in an earlier pass is
-/// used only when it is recent (`SECONDARY_PRESS_MAX_AGE`).
-const SECONDARY_PRESS_MAX_AGE: f64 = 2.0;
+/// used only while it is still held: an age check alone would reuse a released press for an unrelated
+/// web pointer-up and move the menu and selection (#10132 review finding 4907628712).
 
 fn secondary_release_at(
     ctx: &egui::Context,
@@ -917,7 +928,6 @@ fn secondary_release_at(
             } => Some((idx, *pos)),
             _ => None,
         })?;
-        let time = i.time;
         let press = i
             .events
             .iter()
@@ -933,12 +943,10 @@ fn secondary_release_at(
                 _ => None,
             })
             .or_else(|| {
-                // A press that is still being held must not expire: releasing after a long hold
-                // should still reposition the menu. Only an already-released (stale) press is
-                // subject to the age limit (#10132 finding 4901369388).
-                stored_press.and_then(|(p, t)| {
-                    (press_pending || time - t <= SECONDARY_PRESS_MAX_AGE).then_some(p)
-                })
+                // Only an unconsumed press may authorize the release. `press_pending` is true for
+                // a press held across frames; an already-consumed press stays in the stored base
+                // for ordering checks but must never be paired again (#10132 finding 4907628712).
+                stored_press.and_then(|(p, _)| press_pending.then_some(p))
             })?;
         Some((release, press))
     })
@@ -988,7 +996,7 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
         let (at, press) = secondary_release_at(
             ui.ctx(),
             app.canvas.secondary_press_release_base,
-            app.canvas.secondary_press_release_pending || app.canvas.secondary_press_pending,
+            app.canvas.secondary_press_release_pending,
         )?;
         if !out.response.rect.contains(at) || app.row_menu_body_contains(ui.ctx(), at) {
             return None;
@@ -1016,9 +1024,8 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
 
 /// Render the document canvas for the current frame: the pages (or Read Mode's columns) and everything over them.
 pub fn show(app: &mut WordApp, ui: &mut Ui) {
-    // Remember a fresh secondary press before the fallbacks read it, so an open-menu drag that
-    // began on a menu control can be rejected even when the press was an earlier pass (#10132).
-    track_secondary_press(app, ui.ctx());
+    // Secondary press tracking runs once at the top of `window_ui`, with this window's state
+    // installed, before the navigation pane and canvas fallbacks read it (#10132 review).
     let full = ui.available_rect_before_wrap();
     let Some(metrics) = reading_metrics::read(ui) else { return };
     let side = app.canvas.page_side.unwrap_or(0.0);
@@ -1322,7 +1329,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         let (at, press) = secondary_release_at(
             ui.ctx(),
             app.canvas.secondary_press_release_base,
-            app.canvas.secondary_press_release_pending || app.canvas.secondary_press_pending,
+            app.canvas.secondary_press_release_pending,
         )?;
         if !out.canvas.response.rect.contains(at) || app.row_menu_body_contains(ui.ctx(), at) {
             return None;

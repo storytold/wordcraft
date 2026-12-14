@@ -523,23 +523,28 @@ impl WordApp {
         if self.row_menu_contains(ctx, at) {
             return;
         }
-        // A secondary release later in the same batch may have opened or moved the menu (the
-        // canvas fallback does that during paint). An equation strip's primary release opens the
-        // menu too, and then `touch == primary_idx`. Dismissing on that opening release would
-        // close the menu the user just opened (#10132 finding 4901369395 follow-up). Only a
-        // release after the menu's own touch may close it.
-        if self.canvas.context_menu_touch.is_some_and(|touch| touch >= primary_idx) {
+        // Each menu owns its opening event. A secondary release later in the same batch may have
+        // opened or moved the canvas menu, and an equation strip's primary release opens it too;
+        // `touch == primary_idx` then protects that menu. The navigation menu opens on a secondary
+        // event, so record its own touch and let a later outside primary release close it
+        // (#10132 review finding 4907628704).
+        let nav_menu = self.window_id("nav_row_menu");
+        let canvas_opening = self.canvas.context_menu_open
+            && self.canvas.context_menu_touch.is_some_and(|touch| touch >= primary_idx);
+        let nav_open = crate::panes::section_menu_open(ctx, nav_menu);
+        let nav_opening = nav_open && crate::panes::section_menu_touch(ctx, nav_menu).is_some_and(|touch| touch >= primary_idx);
+        if canvas_opening && nav_opening {
             return;
         }
         let mut dismissed = false;
-        if self.canvas.context_menu_open {
+        if self.canvas.context_menu_open && !canvas_opening {
             self.canvas.context_menu_open = false;
             self.canvas.context_menu_at = None;
             self.canvas.context_menu_touch = None;
+            self.canvas.clear_secondary_press();
             dismissed = true;
         }
-        let nav_menu = self.window_id("nav_row_menu");
-        if crate::panes::clear_section_menu_state(ctx, nav_menu) {
+        if nav_open && !nav_opening && crate::panes::clear_section_menu_state(ctx, nav_menu) {
             dismissed = true;
         }
         if dismissed {
@@ -566,6 +571,9 @@ impl WordApp {
         let moved = |app: &WordApp| app.windows.shown() != window;
         let t0 = monotonic_ms();
         let ctx = ui.ctx().clone();
+        // `enter_window` has installed this window's `CanvasState`. Pair secondary presses once
+        // here, before the navigation pane and canvas fallbacks consume the result (#10132 review).
+        crate::canvas::track_secondary_press(self, &ctx);
         self.escape_free = self.dialog_host.is_empty()
             && !self.ui.backstage
             && !self.keytips_active
@@ -623,5 +631,40 @@ mod tests {
         app.canvas.context_menu_touch = Some(0);
         app.dismiss_context_menus_after_primary_release(&ctx);
         assert!(app.canvas.context_menu_open, "the opening release must not close its own menu");
+    }
+
+    /// A Section menu opened by a secondary release records a secondary touch. A later primary
+    /// release in the same batch is outside that menu and must clear it; the canvas menu's touch
+    /// must not protect the navigation pane (#10132 review finding 4907628704).
+    #[test]
+    fn outside_primary_release_clears_nav_menu_opened_by_secondary() {
+        let mut app = WordApp::new(
+            wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("alpha")),
+            Default::default(),
+        );
+        let ctx = egui::Context::default();
+        let nav = app.window_id("nav_row_menu");
+        let at = egui::pos2(40.0, 60.0);
+        let state: crate::panes::SectionMenuState = (wordcraft_doc::Path::top(0), at, true, 0);
+        ctx.data_mut(|d| d.insert_temp(nav, state));
+        ctx.data_mut(|d| d.insert_temp(nav.with("opening_touch"), Some(0usize)));
+        ctx.input_mut(|i| {
+            i.events = vec![
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+                egui::Event::PointerButton {
+                    pos: egui::pos2(400.0, 400.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ];
+        });
+        app.dismiss_context_menus_after_primary_release(&ctx);
+        assert!(!crate::panes::section_menu_open(&ctx, nav), "an outside left release closes the nav menu");
     }
 }
