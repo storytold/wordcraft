@@ -56,9 +56,9 @@ mod story;
 
 pub use balloons::{deselect_balloon, select_balloon};
 use context_menu::ContextAsk;
-pub(crate) use cursor::caret_color_on;
 #[cfg(test)]
 pub(crate) use cursor::caret_contrast;
+pub(crate) use cursor::{caret_color_on, paper_caret_color};
 pub use cursor::{caret_screen, pos_from_screen};
 pub use geometry::{markup_width, sync_fit_zoom};
 use input::UnitDrag;
@@ -155,6 +155,9 @@ pub struct CanvasState {
     /// frame is the framework's `TransformBox`, not the page tool's [`ObjectGesture`], so it is recorded here, each
     /// pass, from the box's output.
     pub(crate) frame_held: bool,
+    /// While the frame resizes a floating object: the paragraph the resize will anchor it to, and
+    /// its page, kept from the last pass the box moved, for the anchor mark (#4195).
+    pub(crate) frame_anchor: Option<(wordcraft_doc::Pos, usize)>,
     /// The picture pixels of the object the frame's turn handle is turning, drawn once for the turn.
     pub(crate) turning: Option<crate::objects::Turning>,
     /// Page content fingerprints of the current layout, for the page revision.
@@ -462,6 +465,7 @@ impl Default for CanvasState {
             smart_art_run: None,
             object_gesture: None,
             frame_held: false,
+            frame_anchor: None,
             turning: None,
             page_keys: PageKeys::default(),
             page_bodies: None,

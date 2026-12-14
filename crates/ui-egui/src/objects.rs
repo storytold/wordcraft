@@ -115,6 +115,9 @@ pub(crate) struct ObjectGesture {
     last_at: (Pos2, bool),
     /// Moving an In Line with Text object: where it lands.
     drop_at: Option<Drop>,
+    /// Moving a floating object: the paragraph the drop will anchor it to, and its page, where the
+    /// anchor mark goes ([`anchor_mark`]).
+    anchor_at: Option<(Pos, usize)>,
     preview: Option<Preview>,
 }
 
@@ -181,6 +184,62 @@ impl Component for GlueSites {
             draw.fill(&site, if glued { style.edge } else { style.fill });
             draw.stroke(&site, StrokeWidth::Thin, style.edge);
         }
+    }
+
+    fn finish(self, cx: Cx<'_, Self>) -> egui::Response {
+        cx.response.clone()
+    }
+}
+
+/// Word's anchor mark: the anchor icon in `rect` (screen), in `color`, beside the paragraph a
+/// selected floating object is anchored to ([`anchor_mark`]).
+#[derive(Component, Props)]
+#[component(canvas_control)]
+struct AnchorMark {
+    #[common]
+    common: Common,
+    rect: Rect,
+    color: Color32,
+}
+
+impl AnchorMark {
+    /// The mark in `rect`, drawn in `color`, named `label`.
+    fn new(label: impl Into<Label>, rect: Rect, color: Color32) -> Self {
+        AnchorMark { common: Common::new(), rect, color }.label(label)
+    }
+}
+
+/// The look of the anchor mark: its colour is the caret's over the paper, worked out per document.
+#[derive(Clone, Debug, PartialEq, ComponentStyle)]
+struct AnchorMarkStyle {
+    #[style(metrics)]
+    metrics: Metrics,
+}
+
+impl Component for AnchorMark {
+    const ROLE: Role = Role::None;
+    const PARTS: bool = false;
+    const STOPS: bool = false;
+    const INPUT: Input = Input::Display;
+    const SHOWS_LABEL: bool = false;
+    const OVERLAYS: bool = false;
+    type Style = AnchorMarkStyle;
+    type Output = egui::Response;
+
+    fn style(_: &StyleCx<'_>, _: AnchorMarkStyleKey) -> AnchorMarkStyle {
+        AnchorMarkStyle { metrics: Metrics::new() }
+    }
+
+    fn measure(&mut self, _: &MeasureCx<'_, Self>) -> egui::Vec2 {
+        egui::Vec2::ZERO
+    }
+
+    fn sense(&self) -> Sense {
+        Sense::empty()
+    }
+
+    fn paint(&mut self, ui: &mut PaintUi<'_>, _: &Cx<'_, Self>) {
+        ui.draw().data_icon(self.rect, &crate::icons::spec("anchor"), DataColor::new(self.color));
     }
 
     fn finish(self, cx: Cx<'_, Self>) -> egui::Response {
@@ -477,6 +536,7 @@ impl ObjectGesture {
             last_mods: (false, false),
             last_at: (Pos2::ZERO, false),
             drop_at: None,
+            anchor_at: None,
             preview: None,
         }
     }
@@ -644,6 +704,7 @@ impl ObjectGesture {
         } else if object.member.is_none() {
             self.snap_move(body, cx, &object, lock);
         }
+        self.anchor_at = drop_anchor(app, layout, &object, self.to_page, self.rect);
         if self.preview.is_none() {
             self.preview = preview(app, layout, &object, pp.scale as f32, body);
         }
@@ -1109,7 +1170,20 @@ fn outline_path(pp: &PlacedPage, view: &CanvasView, o: &ObjectHit) -> BezPath {
 /// (Shift: 15° steps); a connector or line shows a handle at each end instead, and dragging one
 /// shows the connection sites it would glue to. The frame of a text box being edited is dashed, that
 /// of a fixed graphic solid without handles, and the other objects picked for Group are outlined.
+/// A selected floating object also shows its anchor mark ([`show_anchor`]).
 pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &PageBody) {
+    show_frame(app, ui, layout, body);
+    if !app.canvas.frame_held {
+        app.canvas.frame_anchor = None;
+    }
+    // Shown even when the object's own page is out of view, as when it's dragged to another page.
+    if crate::crop::active(app).is_none() {
+        show_anchor(app, ui, layout, body);
+    }
+}
+
+/// The frame of the selected object ([`show`]).
+fn show_frame(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &PageBody) {
     // Set again below while the frame's box has a press open.
     app.canvas.frame_held = false;
     let active = active(app, layout);
@@ -1166,6 +1240,13 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
     }
     let out = tbox.show_at(ui, body.rect);
     app.canvas.frame_held = out.held.is_some();
+    // Resizing places a floating object again, so its anchor follows the box, as for a move. The box
+    // reports a value only in a pass it moved, so the anchor is kept while the pointer rests.
+    if let Some(live) = out.held.and(out.edit.events.value()) {
+        let (r, deg) = box_rect(pp, view, live);
+        let resized = !size_only && movable(app, &o) && !turned(deg, &o);
+        app.canvas.frame_anchor = if resized { drop_anchor(app, layout, &o, o.page, r) } else { None };
+    }
     // The object's pixels follow the turn handle live (a text box's text does not turn with its frame yet, so it
     // keeps the outline until the release). The release and Escape end the preview.
     let ended = out.edit.events.committed().is_some() || matches!(out.edit.events.last(), Some(craft::behavior::EditEvent::Cancel { .. }));
@@ -1203,16 +1284,11 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
 /// floating one that can move: its far edges stay put) is `arrange.bounds`, or `picture.size` for a
 /// chart or SmartArt. A box that ended where it began changes nothing.
 fn commit_box(app: &mut WordApp, o: &ObjectHit, pp: &PlacedPage, view: &CanvasView, after: &BoxState) {
-    let c = after.quad.map(|q| pp.from_doc(view, q));
-    let (w, h) = ((c[1] - c[0]).hypot() as f32, (c[3] - c[0]).hypot() as f32);
-    let centre = ((c[0].x + c[2].x) / 2.0, (c[0].y + c[2].y) / 2.0);
-    let deg = wordcraft_geom::normalize_degrees((c[1].y - c[0].y).atan2(c[1].x - c[0].x).to_degrees() as f32);
-    let turned = (deg - o.spin.deg + 540.0).rem_euclid(360.0) - 180.0;
-    if turned.abs() > 0.05 {
+    let (r, deg) = box_rect(pp, view, after);
+    if turned(deg, o) {
         let _ = app.run("arrange.rotation", json!({"degrees": deg}));
         return;
     }
-    let r = wordcraft_geom::Rect::new((centre.0 - f64::from(w) / 2.0) as f32, (centre.1 - f64::from(h) / 2.0) as f32, w, h);
     let same = |a: f32, b: f32| (a - b).abs() < 0.01;
     if same(r.x, o.rect.x) && same(r.y, o.rect.y) && same(r.w, o.rect.w) && same(r.h, o.rect.h) {
         return;
@@ -1225,6 +1301,66 @@ fn commit_box(app: &mut WordApp, o: &ObjectHit, pp: &PlacedPage, view: &CanvasVi
     } else {
         let _ = app.run("arrange.bounds", json!({"width": r.w, "height": r.h}));
     }
+}
+
+/// The object's frame `b` on page `pp`: its unturned rect (points) and its angle, degrees.
+fn box_rect(pp: &PlacedPage, view: &CanvasView, b: &BoxState) -> (wordcraft_geom::Rect, f32) {
+    let c = b.quad.map(|q| pp.from_doc(view, q));
+    let (w, h) = ((c[1] - c[0]).hypot() as f32, (c[3] - c[0]).hypot() as f32);
+    let centre = ((c[0].x + c[2].x) / 2.0, (c[0].y + c[2].y) / 2.0);
+    let deg = wordcraft_geom::normalize_degrees((c[1].y - c[0].y).atan2(c[1].x - c[0].x).to_degrees() as f32);
+    (wordcraft_geom::Rect::new((centre.0 - f64::from(w) / 2.0) as f32, (centre.1 - f64::from(h) / 2.0) as f32, w, h), deg)
+}
+
+/// Whether a frame at `deg` degrees turns object `o` (a turn, not a resize).
+fn turned(deg: f32, o: &ObjectHit) -> bool {
+    ((deg - o.spin.deg + 540.0).rem_euclid(360.0) - 180.0).abs() > 0.05
+}
+
+/// The anchor mark's size on the page, points.
+const ANCHOR_MARK: f32 = 9.0;
+
+/// A floating object moved or resized to `r` on `page` (points), which places it again: the
+/// paragraph the drop will anchor it to, and the page. A drawing canvas member moves inside the
+/// canvas, which keeps its anchor.
+fn drop_anchor(app: &WordApp, layout: &DocLayout, object: &ObjectHit, page: usize, r: wordcraft_geom::Rect) -> Option<(Pos, usize)> {
+    if !object.floating() || object.member.is_some() {
+        return None;
+    }
+    let (_, at, _) = wordcraft_engine::cmd::objects::drop_anchor(&app.session.doc, layout, page, (r.x, r.y), (r.w, r.h), object.story)?;
+    Some((at, page))
+}
+
+/// Where the anchor mark sits, and its page: beside the first line of a selected floating
+/// object's paragraph, or while it's moved or resized, of the one the drop will anchor it to, as
+/// Word moves its anchor along (#4195). On a page the paragraph continues onto,
+/// beside its top line there, as Word does. None in Read Mode and for objects in table cells.
+fn anchor_mark(app: &WordApp, layout: &DocLayout) -> Option<(Pos, usize)> {
+    let (pos, obj) = selected(app)?;
+    if !obj.is_floating() || pos.path.depth() > 0 || app.session.view.read_mode {
+        return None;
+    }
+    let moving = app.canvas.object_gesture().filter(|g| g.moved).and_then(|g| g.anchor_at.clone());
+    let (pos, page) = match app.canvas.frame_anchor.clone().or(moving) {
+        Some(at) => at,
+        None => {
+            let page = layout.object(&pos, app.session.page_hint)?.page;
+            (pos, page)
+        }
+    };
+    let off = layout.para_start_on(&pos, page).unwrap_or(0);
+    Some((Pos { off, ..pos }, page))
+}
+
+/// Word's anchor mark, left of the text beside [`anchor_mark`]'s line.
+fn show_anchor(app: &WordApp, ui: &mut Ui, layout: &DocLayout, body: &PageBody) {
+    let Some((pos, page)) = anchor_mark(app, layout) else { return };
+    let Some(c) = layout.caret_on(&pos, page) else { return };
+    let Some(left) = layout.line_box_left(&pos, c.page) else { return };
+    let Some(pp) = placed(body, c.page) else { return };
+    let mark = wordcraft_geom::Rect::new(left - ANCHOR_MARK - 2.0, c.top, ANCHOR_MARK, ANCHOR_MARK);
+    let color = crate::canvas::paper_caret_color(app);
+    AnchorMark::new(tl!("Object anchor").to_string(), screen_rect(pp, mark), color).show_at(ui, body.rect);
 }
 
 /// The connection sites, on screen, of the shapes near a connector end dragged to `at` (page points),
