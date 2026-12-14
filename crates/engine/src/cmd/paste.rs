@@ -351,14 +351,14 @@ impl BaseUrl {
         }
         let parts = base.find("://").map(|i| i + 3).and_then(|scheme_end| {
             let after_scheme = base.get(scheme_end..)?;
-            let (authority, path_and_rest) = match after_scheme.find('/') {
-                Some(i) => (&base[..scheme_end + i], &after_scheme[i..]),
-                None => (base, "/"),
-            };
-            let path_and_query = path_and_rest.split('#').next().unwrap_or("/");
+            // The authority ends at the first `/`, `?` or `#`; a pathless base gets path `/`.
+            let end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+            let authority = &base[..scheme_end + end];
+            let rest = after_scheme[end..].split('#').next().unwrap_or("");
+            let path_and_query = if rest.starts_with('/') { rest.to_string() } else { format!("/{rest}") };
             let path = path_and_query.split('?').next().unwrap_or("/");
             let dir = path.rfind('/').map_or(0, |i| i + 1);
-            Some((authority.to_string(), path_and_query.to_string(), path.len(), dir))
+            Some((authority.to_string(), path_and_query.clone(), path.len(), dir))
         });
         Self { http, parts }
     }
@@ -862,6 +862,14 @@ mod tests {
         assert_eq!(r("#f").as_deref(), Some("http://example.com/a/post.html?x=1#f"));
         assert_eq!(r("//cdn.example.com/p.png").as_deref(), Some("http://cdn.example.com/p.png"));
         assert_eq!(r("data:image/png;base64,AAAA"), None);
+
+        // A pathless base's authority ends at its query or fragment, not at a later `/`.
+        let query = BaseUrl::parse(Some("https://example.com?next=/a/b"));
+        assert_eq!(resolve_remote_url("pic.png", &query).as_deref(), Some("https://example.com/pic.png"));
+        assert_eq!(resolve_remote_url("#f", &query).as_deref(), Some("https://example.com/?next=/a/b#f"));
+        let fragment = BaseUrl::parse(Some("https://example.com#/a/b"));
+        assert_eq!(resolve_remote_url("pic.png", &fragment).as_deref(), Some("https://example.com/pic.png"));
+        assert_eq!(resolve_remote_url("?y=2", &fragment).as_deref(), Some("https://example.com/?y=2"));
 
         // A clipboard `SourceURL` past the bound resolves no relative reference, so each one
         // costs no more than the bound, while absolute and protocol-relative ones still resolve.
