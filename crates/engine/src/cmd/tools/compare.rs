@@ -4040,6 +4040,123 @@ fn tok_raw_eq(a: &Paragraph, pa: &[TokPiece], b: &Paragraph, pb: &[TokPiece]) ->
     }
 }
 
+fn tok_is_word_boundary(p: &Paragraph, tok: &Tok<'_>) -> bool {
+    match tok {
+        Tok::Obj(_, _) => true,
+        Tok::Text { pieces, .. } => pieces.iter().all(|pc| tok_piece_str(p, pc).chars().all(char::is_whitespace)),
+    }
+}
+
+/// At character granularity, prevents an edited word from emitting unmarked revised characters
+/// whose raw bytes differ from the original (e.g. `ΟΣ` -> `οσ` under `caseChanges=false`, where
+/// leaving `ο` unmarked and only replacing `Σ` -> `σ` would make Reject produce the hybrid `οΣ`).
+///
+/// Unchanged words (segments containing no `Op::Del`/`Op::Ins`, such as `ΟΣ` in `ΟΣ A` -> `ος B`)
+/// keep `caseChanges=false` / `whiteSpace=false` semantics so no spurious edit is emitted on them.
+fn promote_raw_diff_in_changed_words(ops: &[Op], a: &Paragraph, ta: &[Tok<'_>], b: &Paragraph, tb: &[Tok<'_>]) -> Vec<Op> {
+    let mut out = Vec::with_capacity(ops.len());
+    let (mut k, mut i, mut j) = (0usize, 0usize, 0usize);
+
+    while k < ops.len() {
+        let is_boundary = match ops[k] {
+            Op::Same => ta.get(i).is_none_or(|t| tok_is_word_boundary(a, t)) || tb.get(j).is_none_or(|t| tok_is_word_boundary(b, t)),
+            Op::Del => ta.get(i).is_none_or(|t| tok_is_word_boundary(a, t)),
+            Op::Ins => tb.get(j).is_none_or(|t| tok_is_word_boundary(b, t)),
+        };
+        if is_boundary {
+            let op = ops[k];
+            out.push(op);
+            match op {
+                Op::Same => {
+                    i += 1;
+                    j += 1;
+                }
+                Op::Del => i += 1,
+                Op::Ins => j += 1,
+            }
+            k += 1;
+            continue;
+        }
+
+        let (seg_k0, seg_i0, seg_j0) = (k, i, j);
+        let mut has_edit = false;
+        let mut has_raw_diff_same = false;
+        while k < ops.len() {
+            let boundary = match ops[k] {
+                Op::Same => ta.get(i).is_none_or(|t| tok_is_word_boundary(a, t)) || tb.get(j).is_none_or(|t| tok_is_word_boundary(b, t)),
+                Op::Del => ta.get(i).is_none_or(|t| tok_is_word_boundary(a, t)),
+                Op::Ins => tb.get(j).is_none_or(|t| tok_is_word_boundary(b, t)),
+            };
+            if boundary {
+                break;
+            }
+            match ops[k] {
+                Op::Same => {
+                    if let (Some(Tok::Text { pieces: pa, .. }), Some(Tok::Text { pieces: pb, .. })) = (ta.get(i), tb.get(j))
+                        && !tok_raw_eq(a, pa, b, pb)
+                    {
+                        has_raw_diff_same = true;
+                    }
+                    i += 1;
+                    j += 1;
+                }
+                Op::Del => {
+                    has_edit = true;
+                    i += 1;
+                }
+                Op::Ins => {
+                    has_edit = true;
+                    j += 1;
+                }
+            }
+            k += 1;
+        }
+
+        if !has_edit || !has_raw_diff_same {
+            out.extend_from_slice(&ops[seg_k0..k]);
+            continue;
+        }
+
+        let (mut si, mut sj) = (seg_i0, seg_j0);
+        let (mut pending_dels, mut pending_inss) = (0usize, 0usize);
+        let flush_pending = |out: &mut Vec<Op>, dels: &mut usize, inss: &mut usize| {
+            out.extend(std::iter::repeat_n(Op::Del, *dels));
+            out.extend(std::iter::repeat_n(Op::Ins, *inss));
+            *dels = 0;
+            *inss = 0;
+        };
+        for &op in &ops[seg_k0..k] {
+            match op {
+                Op::Same => {
+                    let raw_eq = matches!(
+                        (ta.get(si), tb.get(sj)),
+                        (Some(Tok::Text { pieces: pa, .. }), Some(Tok::Text { pieces: pb, .. })) if tok_raw_eq(a, pa, b, pb)
+                    );
+                    if raw_eq {
+                        flush_pending(&mut out, &mut pending_dels, &mut pending_inss);
+                        out.push(Op::Same);
+                    } else {
+                        pending_dels += 1;
+                        pending_inss += 1;
+                    }
+                    si += 1;
+                    sj += 1;
+                }
+                Op::Del => {
+                    pending_dels += 1;
+                    si += 1;
+                }
+                Op::Ins => {
+                    pending_inss += 1;
+                    sj += 1;
+                }
+            }
+        }
+        flush_pending(&mut out, &mut pending_dels, &mut pending_inss);
+    }
+    out
+}
+
 /// Emits a token's per-run slices (or object) onto `dst`, stripping source revision metadata and
 /// optionally stamping `del` or `ins`, preserving intra-word formatting and mid-token hyperlinks.
 fn emit_tok_marked(dst: &mut Paragraph, src: &Paragraph, side: &mut SideProps<'_>, tok: Option<&Tok<'_>>, ins: Option<u32>, del: Option<u32>) {
@@ -4619,10 +4736,16 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         ctx.tx_aborted = true;
         return Paragraph::new();
     }
-    // Only at character granularity: a matched whole word almost never happens by coincidence,
-    // but a matched single character very often does (digits, punctuation), so only there does
-    // a short interior match need folding back into its surrounding edit.
-    let ops = if chars { collapse_noise_matches(&ops) } else { ops };
+    // Only at character granularity: first promote any raw-different `Op::Same` characters inside
+    // an edited word into tracked `Del + Ins` so Reject never produces hybrid spellings (e.g.
+    // `ΟΣ` -> `οσ` yielding `οΣ`), then fold short interior matches back into their surrounding
+    // edit.
+    let ops = if chars {
+        let promoted = promote_raw_diff_in_changed_words(&ops, a, &ta, b, &tb);
+        collapse_noise_matches(&promoted)
+    } else {
+        ops
+    };
     let mut p = Paragraph::new();
     // The revised paragraph's properties are used with its revision bookkeeping stripped, like runs
     // and the mark, because `fmt_change`/`num_change` are indices into the revised document's own

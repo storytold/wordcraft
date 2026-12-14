@@ -2524,14 +2524,19 @@ fn unify_reproducer_final_sigma_plain_and_bold() {
 
     let os_plain = Paragraph::with_text("ΟΣ", reg.clone());
     let os_nonfinal_plain = Paragraph::with_text("οσ", reg.clone());
+    let kalos_upper = Paragraph::with_text("ΚΑΛΟΣ.", reg.clone());
+    let kalos_nonfinal = Paragraph::with_text("καλοσ.", reg.clone());
     let os_bold2 = make_para_runs(&[("Ο", reg.clone()), ("Σ", bold.clone())]);
     let os_nonfinal_bold2 = make_para_runs(&[("ο", reg.clone()), ("σ", bold.clone())]);
 
     let mut tag_n = 0usize;
     for in_vml in [false, true] {
-        for (dir_label, orig_p, rev_p, orig_norm, rev_text) in
-            [("fwd", &os_plain, &os_nonfinal_plain, "ος", "οσ"), ("rev", &os_nonfinal_plain, &os_plain, "οσ", "ΟΣ")]
-        {
+        for (dir_label, orig_p, rev_p) in [
+            ("fwd", &os_plain, &os_nonfinal_plain),
+            ("rev", &os_nonfinal_plain, &os_plain),
+            ("kalos-fwd", &kalos_upper, &kalos_nonfinal),
+            ("kalos-rev", &kalos_nonfinal, &kalos_upper),
+        ] {
             let orig_doc = make_body_or_vml_doc(orig_p, in_vml, &template, None);
             let rev_doc = make_body_or_vml_doc(rev_p, in_vml, &template, None);
             for fmt in [true, false] {
@@ -2550,11 +2555,8 @@ fn unify_reproducer_final_sigma_plain_and_bold() {
                         has_text_revision(&compared),
                         "plain sigma {dir_label} vml={in_vml} fmt={fmt} level={level}: must emit tracked revisions"
                     );
-                    assert_eq!(acc.plain_text(), rev_text, "plain sigma {dir_label} vml={in_vml} fmt={fmt} level={level} accept");
-                    assert_eq!(rej.plain_text().to_lowercase(), orig_norm, "plain sigma {dir_label} vml={in_vml} fmt={fmt} level={level} reject");
-                    if level == "word" {
-                        assert_eq!(rej.plain_text(), orig_p.plain_text());
-                    }
+                    assert_eq!(acc.plain_text(), rev_p.plain_text(), "plain sigma {dir_label} vml={in_vml} fmt={fmt} level={level} accept raw");
+                    assert_eq!(rej.plain_text(), orig_p.plain_text(), "plain sigma {dir_label} vml={in_vml} fmt={fmt} level={level} reject raw");
                 }
             }
         }
@@ -2580,7 +2582,8 @@ fn unify_reproducer_final_sigma_plain_and_bold() {
                     );
                     assert!(changes > 0, "{label} vml={in_vml} fmt={fmt} level={level}");
                     assert!(has_text_revision(&compared), "{label} vml={in_vml} fmt={fmt} level={level}: non-empty diff");
-                    assert_eq!(acc.plain_text(), rev_p.plain_text(), "{label} vml={in_vml} fmt={fmt} level={level} accept text");
+                    assert_eq!(acc.plain_text(), rev_p.plain_text(), "{label} vml={in_vml} fmt={fmt} level={level} accept raw text");
+                    assert_eq!(rej.plain_text(), orig_p.plain_text(), "{label} vml={in_vml} fmt={fmt} level={level} reject raw text");
                     assert_eq!(char_bolds(&acc), want_rev_bold, "{label} vml={in_vml} fmt={fmt} level={level} accept bold");
                     assert_eq!(char_bolds(&rej), want_orig_bold, "{label} vml={in_vml} fmt={fmt} level={level} reject bold");
                 }
@@ -2591,9 +2594,14 @@ fn unify_reproducer_final_sigma_plain_and_bold() {
 
 #[test]
 fn unify_reproducer_final_sigma_context_pairs() {
-    // Sections 7.4 / 7.5 item 2:
-    // "ΟΣ A" <-> "ος B" and "Ος B" <-> "ΟΣ B" (caseChanges=false, level=character & word,
-    // formatting=true & false, both directions, body & VML DOCX round-trip).
+    // Sections 7.4 / 7.5 item 2 (suffix policy resolved explicitly for PR #8106 unify-fix2 §2):
+    // - "ΟΣ A" <-> "ος B" with caseChanges=false: the first word "ΟΣ"/"ος" is an UNCHANGED word
+    //   whose contextual lowercase keys both equal "ος", so it is NOT tracked as a text revision
+    //   (no spurious sigma edit) and retains the revised casing on Accept/Reject ("ος B" / "ος A"
+    //   forward, "ΟΣ A" / "ΟΣ B" reverse) — consistent with "Ος B" <-> "ΟΣ B" reporting 0 changes
+    //   and "A\tB X" <-> "A B Y" keeping the revised delimiter on Same. Only the edited word
+    //   ("A" <-> "B") is tracked; raw strings are verified after DOCX reopen in both body and VML.
+    // - "Ος B" <-> "ΟΣ B" with caseChanges=false: 0 changes, revised spelling at both endpoints.
     let template = vml_shape_template();
     let dir = TempTestDir::new("wc-6257-unify-sigma-ctx");
     let reg = CharProps::default();
