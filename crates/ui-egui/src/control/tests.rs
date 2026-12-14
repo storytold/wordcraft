@@ -612,3 +612,51 @@ fn user_cut_in_the_frame_after_a_synthetic_step_reaches_the_system_clipboard() {
     let system = ClipboardHandle::of(&h.ctx).read_text().unwrap();
     assert_eq!(system.as_deref(), Some("User cut"), "the user's Cut reaches the system clipboard");
 }
+
+/// #10737: a Copy a synthetic ribbon click queued for the next pass stays off the system clipboard even when the user
+/// presses a key in that pass.
+#[test]
+fn synthetic_ribbon_copy_stays_fenced_when_the_user_types_in_the_frame_after() {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+    use craft::ui::runtime::windows::WindowHost;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default()));
+    let mut a = app();
+    a.run("document.setText", json!({"text": "Agent copy"})).unwrap();
+    let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, a: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            crate::test_harness::logic(&ctx, a);
+            a.ui(ui);
+        },
+        a,
+    );
+    frames(&mut h, 6);
+    let _ = ClipboardHandle::of(&h.ctx).offer(&[ClipItem::Text("before".into())]).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("select.all", json!({})).unwrap();
+    frames(&mut h, 4);
+
+    let copy_center = h.get_by_role_and_label(Role::Button, "Copy").rect().center();
+    send(&mut h, "ui.click", json!({"x": copy_center.x, "y": copy_center.y}));
+    for _ in 0..20 {
+        frames(&mut h, 1);
+        if h.state().pass_synthetic && WindowHost::of(&ctx).injected_idle() {
+            break;
+        }
+    }
+    assert!(h.state().pass_synthetic, "the synthetic click ran in the last frame");
+
+    // A key with no command: it changes nothing in the document but is the user's own input.
+    h.key_press(egui::Key::F20);
+    frames(&mut h, 1);
+    assert!(h.state().deferred_synthetic, "the key came in the frame after the synthetic step");
+    frames(&mut h, 2);
+    assert_eq!(h.state().session.clipboard_text, "Agent copy", "the synthetic Copy reached WordCraft's clipboard");
+    let system = ClipboardHandle::of(&h.ctx).read_text().unwrap();
+    assert_eq!(system.as_deref(), Some("before"), "the synthetic Copy stays off the system clipboard");
+}

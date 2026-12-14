@@ -289,22 +289,13 @@ impl WordApp {
 
     /// Runs `f` with the synthetic-clipboard fence set to `active` (mirrored on `ctx` so host
     /// clipboard sinks such as `wordcraft-web` observe it too), restoring the previous state on return.
-    fn with_synthetic_fence<R>(&mut self, ctx: &egui::Context, active: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+    pub(crate) fn with_synthetic_fence<R>(&mut self, ctx: &egui::Context, active: bool, f: impl FnOnce(&mut Self) -> R) -> R {
         let prev = std::mem::replace(&mut self.synthetic_input, active);
         system_clipboard::set_fenced(ctx, active);
         let result = f(self);
         self.synthetic_input = prev;
         system_clipboard::set_fenced(ctx, prev);
         result
-    }
-
-    /// The frame after a synthetic step is fenced for the edits that step queued, not for a pass
-    /// that carries the user's own keys, clipboard events or clicks (#10737).
-    fn deferred_fence(&self, ctx: &egui::Context) -> bool {
-        // `keyed` also sees the keys and clipboard events the key stage took from egui's input.
-        self.deferred_synthetic
-            && !craft::ui::runtime::keys::keyed(ctx)
-            && !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. })))
     }
 
     /// Before each frame's passes, from `embed::before_input`: runs the commands the runtime
@@ -501,7 +492,7 @@ impl WordApp {
         self.pass_roots = roots.clone();
         let injected = WindowHost::of(&ctx).injected_pass();
         self.pass_synthetic |= injected;
-        let active = injected || self.pass_synthetic || self.deferred_fence(&ctx);
+        let active = injected || self.pass_synthetic || self.deferred_synthetic;
         self.with_synthetic_fence(&ctx, active, |app| {
             wordcraft_engine::file_access::confine(roots.as_ref(), || app.frame_ui(ui));
         });
@@ -535,7 +526,7 @@ impl WordApp {
         self.canvas.take_focus_after_pass(&ctx);
         let injected = WindowHost::of(&ctx).injected_pass();
         self.pass_synthetic |= injected;
-        let next_synthetic = injected || self.pass_synthetic || self.deferred_fence(&ctx);
+        let next_synthetic = injected || self.pass_synthetic || self.deferred_synthetic;
         let prev_synthetic = std::mem::replace(&mut self.synthetic_input, next_synthetic);
         system_clipboard::set_fenced(&ctx, next_synthetic);
         self.escape_free = self.dialog_host.is_empty()

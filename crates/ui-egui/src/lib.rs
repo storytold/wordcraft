@@ -514,7 +514,7 @@ pub struct WordApp {
     pub(crate) pass_synthetic: bool,
     /// True for the single follow-up frame after an injected pass, while commands fired or queued
     /// by that pass (`FrameOutput.fired` and `EditCommand`s from ribbon/menu clicks) are delivered (#10737);
-    /// a pass in it that carries the user's own input is not fenced (`deferred_fence`).
+    /// the Copy and Cut the page takes in it with an event of that frame are the user's own (`CanvasState::user_clips`).
     pub(crate) deferred_synthetic: bool,
     /// True while applying synthetic (control-channel) input or commands it fired: Copy and Cut
     /// update WordCraft's internal clipboard without replacing the user's system clipboard (#10737).
