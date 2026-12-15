@@ -64,11 +64,11 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
         })
         .collect();
     let scale = out.pages.first().map_or(1.0, |p| p.scale as f32);
-    let (place, width) = if mw > 0.0 {
-        (BalloonPlace::Column, (mw * scale - 20.0).max(60.0))
-    } else {
-        (BalloonPlace::Floating, (FLOAT_WIDTH * scale - 20.0).max(60.0))
-    };
+    // The cards start a theme gap right of the page edge (left of it in RTL); leaving the same gap at the far side keeps
+    // them inside the shaded column at every zoom, so there is no fixed minimum that could outgrow a narrow column.
+    let gap = Env::of(ui).tokens.space.gap.row;
+    let inset = |full: f32| (full - 2.0 * gap).max(gap);
+    let (place, width) = if mw > 0.0 { (BalloonPlace::Column, inset(mw * scale)) } else { (BalloonPlace::Floating, inset(FLOAT_WIDTH * scale)) };
     let editable = crate::app::command_board::command_enabled(app, "review.editComment");
     // The shared cards render an inline editor for any draft they receive. Keep a refused
     // draft off the cards until Reopen, even when selection changes to another balloon.

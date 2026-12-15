@@ -1796,3 +1796,16 @@ fn old_comment_balloon_does_not_show_just_now() {
     assert!(paints_inside(&h, card, "Original"), "the balloon paints its comment text");
     assert!(!paints_inside(&h, card, "Just now"), "an old comment must not show 'Just now'");
 }
+
+/// #10923: at a low zoom the markup column is narrow, and the balloon card still ends inside it rather than running on
+/// towards the next page.
+#[test]
+fn comment_balloon_card_stays_inside_narrow_markup_column() {
+    let (mut h, id) = comment_harness();
+    h.state_mut().run("view.zoom", json!({"value": 25})).unwrap();
+    h.run_steps(6);
+    let page = h.state().canvas.shown.pages.first().expect("a placed page");
+    let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+    let column_right = page.rect.max.x + super::super::geometry::markup_width(h.state()) * page.scale as f32;
+    assert!(card.max.x <= column_right + 0.5, "the card ends inside the markup column: {} vs {column_right}", card.max.x);
+}
