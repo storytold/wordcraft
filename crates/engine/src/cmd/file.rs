@@ -261,6 +261,10 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(z) = s.doc.settings.zoom {
         super::view::restore_zoom(s, z);
+    } else if s.view.fit.is_empty() {
+        // Plain text and DOCX saved at 100% have no zoom entry. Unless a fit mode is
+        // active, open them at 100% regardless of the previous page layout.
+        super::view::restore_zoom(s, wordcraft_doc::Zoom { percent: 100, fit: None });
     }
     s.path = Some(path.into());
     s.disk_stamp = disk_stamp;
