@@ -133,11 +133,20 @@ fn insert_caption(doc: &mut wordcraft_doc::Document, placement: &CaptionPlacemen
         }
         CaptionPlacement::InlinePictureAtStart { story, paragraph, split_after, above: false } => {
             let has_tail = doc.para(*story, paragraph).is_some_and(|p| p.len() > *split_after);
+            // The tail continues this paragraph, so do not repeat its break before the picture.
+            // Resolve first to cover a break inherited from the paragraph's style too.
+            let tail_needs_page_break_override =
+                has_tail && doc.para(*story, paragraph).is_some_and(|p| doc.styles.resolve_para(&p.props).page_break_before);
             let at = if has_tail {
                 doc.split_paragraph(&Pos { story: *story, path: paragraph.clone(), off: *split_after })?.path
             } else {
                 paragraph.with_last(paragraph.last().saturating_add(1))
             };
+            if tail_needs_page_break_override {
+                let tail = doc.para_mut(*story, &at)?;
+                tail.props.page_break_before = Some(false);
+                tail.touch();
+            }
             let picture = doc.para_mut(*story, paragraph)?;
             picture.props.keep_next = Some(true);
             picture.touch();

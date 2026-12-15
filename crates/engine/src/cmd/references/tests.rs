@@ -42,6 +42,41 @@ fn session_with_inline_picture_at_paragraph_start(tail: &str) -> Session {
     s
 }
 
+fn caption_pagination_filler_leaving(room: f32) -> wordcraft_doc::Document {
+    use wordcraft_doc::props::LineSpacing;
+
+    let count = 22;
+    let text = (1..=count).map(|i| format!("Filler {i}")).collect::<Vec<_>>().join("\n");
+    let mut doc = wordcraft_doc::Document::from_text(&text);
+    let styles = std::sync::Arc::make_mut(&mut doc.styles);
+    styles.default_chr.font = Some("Source Sans 3".into());
+    styles.default_chr.size = Some(12.0);
+    for i in 0..count {
+        let p = doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+        p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+        p.props.space_before = Some(0.0);
+        p.props.space_after = Some(8.0);
+    }
+    let last_after = doc.last_section.text_height() - room - count as f32 * 14.0 - (count - 1) as f32 * 8.0;
+    assert!(last_after >= 8.0, "the last gap may add room-taking space, not remove filler content");
+    doc.para_mut(StoryRef::Body, &Path::top(count - 1)).unwrap().props.space_after = Some(last_after);
+
+    let mut probe = Session::new(doc.clone());
+    let layout = probe.layout();
+    assert_eq!(layout.pages.len(), 1, "all filler precedes the picture on page one");
+    let (para, y) = layout.pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            wordcraft_layout::Placed::Lines { story: StoryRef::Body, path, para, y, .. } if *path == Path::top(count - 1) => Some((para, *y)),
+            _ => None,
+        })
+        .unwrap();
+    let remaining = layout.pages[0].body.bottom() - y - para.height - para.rp.space_after;
+    assert!((remaining - room).abs() < 0.02, "measured {remaining}pt of room, expected {room}pt");
+    doc
+}
+
 #[test]
 fn inline_picture_caption_below_splits_before_following_text_and_round_trips() {
     let mut s = session_with_inline_picture_at_paragraph_start("Text after the picture.");
@@ -113,6 +148,85 @@ fn inline_picture_caption_in_a_table_cell_keeps_existing_cell_placement() {
     assert_eq!(picture.text, wordcraft_doc::para::OBJ.to_string());
     assert_eq!(picture.objects.len(), 1);
     assert_eq!(blocks[1].as_para().unwrap().plain_text(), "Figure 1: Cell");
+}
+
+#[test]
+fn inline_picture_caption_below_keeps_picture_and_caption_together_near_page_bottom() {
+    let filler = 22;
+    let mut doc = caption_pagination_filler_leaving(40.0);
+    let mut following = wordcraft_doc::Paragraph::with_text("Text after the picture.", Default::default());
+    following.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(14.0));
+    following.props.space_before = Some(0.0);
+    following.props.space_after = Some(8.0);
+    doc.insert_block(StoryRef::Body, &Path::top(filler), wordcraft_doc::Block::Para(following)).unwrap();
+
+    let mut s = Session::new(doc);
+    s.sel = Selection::caret(Pos::body(filler, 0));
+    s.run("insert.picture", &json!({"data": caption_test_picture(), "width": 30.0})).unwrap();
+    let start = Pos::body(filler, 0);
+    let end = Pos { off: wordcraft_doc::para::OBJ.len_utf8(), ..start.clone() };
+    s.sel = Selection { anchor: start, focus: end };
+    assert!(crate::cmd::objects::object_selection(&s).is_some(), "the inline picture is selected at paragraph start");
+    s.run("references.caption", &json!({"label": "Figure", "text": "Below", "position": "below"})).unwrap();
+
+    let page_of = |layout: &wordcraft_layout::DocLayout, path: &Path| {
+        layout.pages.iter().position(|page| {
+            page.items.iter().any(|it| matches!(it, wordcraft_layout::Placed::Lines { story: StoryRef::Body, path: placed, .. } if placed == path))
+        })
+    };
+    let picture_path = Path::top(filler);
+    let caption_path = Path::top(filler + 1);
+    let layout = s.layout();
+    assert_eq!(page_of(&layout, &picture_path), Some(1), "the kept pair moves off the near-boundary page");
+    assert_eq!(page_of(&layout, &caption_path), Some(1), "the picture and caption are physically on the same page");
+
+    let mut control_doc = s.doc.clone();
+    control_doc.para_mut(StoryRef::Body, &picture_path).unwrap().props.keep_next = Some(false);
+    let mut control = Session::new(control_doc);
+    let control_layout = control.layout();
+    assert_eq!(page_of(&control_layout, &picture_path), Some(0), "the picture alone fits in the measured room");
+    assert_eq!(page_of(&control_layout, &caption_path), Some(1), "without keep-next, the caption follows on page two");
+}
+
+#[test]
+fn below_caption_split_keeps_page_break_before_only_on_the_picture() {
+    let page_of = |layout: &wordcraft_layout::DocLayout, path: &Path| {
+        layout.pages.iter().position(|page| {
+            page.items.iter().any(|it| matches!(it, wordcraft_layout::Placed::Lines { story: StoryRef::Body, path: placed, .. } if placed == path))
+        })
+    };
+
+    for inherited in [false, true] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Before\nText after the picture.\nExisting page break"));
+        s.sel = Selection::caret(Pos::body(1, 0));
+        s.run("insert.picture", &json!({"data": caption_test_picture(), "width": 30.0})).unwrap();
+        let start = Pos::body(1, 0);
+        let end = Pos { off: wordcraft_doc::para::OBJ.len_utf8(), ..start.clone() };
+        s.sel = Selection { anchor: start, focus: end };
+        assert!(crate::cmd::objects::object_selection(&s).is_some());
+
+        if inherited {
+            std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(wordcraft_doc::Style {
+                id: "PageBreakBefore".into(),
+                name: "Page Break Before".into(),
+                based_on: Some("Normal".into()),
+                para: wordcraft_doc::props::ParaProps { page_break_before: Some(true), ..Default::default() },
+                ..Default::default()
+            });
+            s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.style = Some("PageBreakBefore".into());
+        } else {
+            s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.page_break_before = Some(true);
+        }
+        s.doc.para_mut(StoryRef::Body, &Path::top(2)).unwrap().props.page_break_before = Some(true);
+        s.run("references.caption", &json!({"label": "Figure", "text": "Below", "position": "below"})).unwrap();
+
+        let layout = s.layout();
+        assert_eq!(page_of(&layout, &Path::top(0)), Some(0), "the preceding paragraph stays before the intentional break");
+        assert_eq!(page_of(&layout, &Path::top(1)), Some(1), "the picture retains the direct or inherited break");
+        assert_eq!(page_of(&layout, &Path::top(2)), Some(1), "the caption remains with the picture");
+        assert_eq!(page_of(&layout, &Path::top(3)), Some(1), "the split tail does not repeat the break");
+        assert_eq!(page_of(&layout, &Path::top(4)), Some(2), "a separate existing page break is preserved");
+    }
 }
 
 /// #775: body STYLEREF fields show the nearest paragraph of the style before them.
