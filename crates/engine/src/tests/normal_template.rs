@@ -208,6 +208,29 @@ fn language_is_not_stored() {
     assert_eq!(s.normal_document().styles.default_chr.lang.as_deref(), Some("de-DE"));
 }
 
+/// The saved "do not check spelling or grammar" default reaches a plain-text import by extension
+/// and by content: a `.log` or extensionless name the text importer takes gets it, while a format
+/// with its own importer (.docx, .rtf) does not.
+#[test]
+fn no_proof_default_applies_to_plain_text_imports() {
+    let mut s = Session::new(Document::new());
+    s.prefs.default_no_proof = Some(true);
+    let no_proof = |s: &Session| s.doc.styles.default_chr.no_proof;
+    run(&mut s, "file.open", json!({"path": "notes.txt", "data": crate::cmd::insert::base64_encode(b"Plain\n")}));
+    assert_eq!(no_proof(&s), Some(true), "a text file by extension");
+    run(&mut s, "file.open", json!({"path": "debug.log", "data": crate::cmd::insert::base64_encode(b"2026-01-01 start\n")}));
+    assert_eq!(no_proof(&s), Some(true), "a .log the text importer takes");
+    run(&mut s, "file.open", json!({"path": "notes", "data": crate::cmd::insert::base64_encode(b"An extensionless note\n")}));
+    assert_eq!(no_proof(&s), Some(true), "an extensionless text file");
+    // A format with its own importer keeps its own proofing, whatever its bytes look like.
+    run(
+        &mut s,
+        "file.open",
+        json!({"path": "theirs.docx", "data": crate::cmd::insert::base64_encode(&crate::io::save_bytes("x.docx", &Document::from_text("Theirs")).unwrap())}),
+    );
+    assert_eq!(no_proof(&s), None, "a .docx keeps its own proofing");
+}
+
 /// A damaged, oversized or unreadable template: built-in formatting and a status message, no
 /// crash; the next Set As Default replaces it.
 #[test]

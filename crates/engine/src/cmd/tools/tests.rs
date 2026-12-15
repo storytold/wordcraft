@@ -2155,6 +2155,10 @@ fn proofing_language_options() {
     s.run("review.language", &json!({"lang": "de-DE", "default": true})).unwrap();
     assert_eq!(s.doc.styles.default_chr.lang.as_deref(), Some("de-DE"));
     assert!(s.run("review.language", &json!({"lang": "<script>"})).is_err());
+    // `default` + `noProof` sets the saved default and persists it for file.open's plain-text imports.
+    s.run("review.language", &json!({"lang": "fr-FR", "default": true, "noProof": true})).unwrap();
+    assert_eq!(s.doc.styles.default_chr.no_proof, Some(true));
+    assert_eq!(s.prefs.default_no_proof, Some(true));
 }
 
 /// #2242: `insert.spreadsheet` fills a table from `values`, with a repeating header and a style.
