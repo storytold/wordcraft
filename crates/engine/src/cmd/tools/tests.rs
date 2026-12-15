@@ -6153,6 +6153,63 @@ fn compare_lists_table_changes_in_footnotes_and_endnotes() {
     }
 }
 
+/// The Reviewing Pane lists the paragraph and character formatting changes Compare records in a
+/// paired footnote's or endnote's table, with its text and the table unchanged, over the changed
+/// text in the cell; Accept All keeps the new formatting and Reject All restores the old.
+#[test]
+fn compare_lists_cell_formatting_in_footnotes_and_endnotes() {
+    use wordcraft_doc::props::Align;
+    use wordcraft_doc::table::Cell;
+    for endnote in [false, true] {
+        let kind = if endnote { wordcraft_doc::PartKind::Endnote } else { wordcraft_doc::PartKind::Footnote };
+        let note_id = |d: &Document| d.parts.iter().find(|(_, p)| p.kind == kind).map(|(k, _)| *k).unwrap();
+        for bold in [false, true] {
+            // The note with a one-cell table holding "A" before its paragraph; changed, the cell's
+            // paragraph is centred or its run bold.
+            let doc = |changed: bool| {
+                let mut s = session_with_note("Body paragraph.", "note text", endnote);
+                let id = note_id(&s.doc);
+                let mut para = Paragraph::with_text("A", CharProps::default());
+                // Only the run: its paragraph mark stays as it was.
+                para.runs[0].props.bold = (changed && bold).then_some(true);
+                if changed && !bold {
+                    para.props.align = Some(Align::Center);
+                }
+                let mut t = nested_leaf_table(0, false);
+                t.rows[0].cells[0] = Cell { blocks: vec![para_block(para)], ..Cell::with_text("") };
+                s.doc.parts.get_mut(&id).unwrap().blocks.insert(0, Arc::new(Block::Table(t)));
+                s.doc
+            };
+            let cell_para = |d: &Document| d.parts[&note_id(d)].blocks[0].as_table().unwrap().rows[0].cells[0].blocks[0].as_para().unwrap().clone();
+            for accept in [false, true] {
+                let tag = format!("note-cell-fmt-{endnote}-{bold}-{accept}");
+                let (mut s, r) = compare_saved_json(&tag, doc(false), &doc(true), json!({"author": "Comparer"}));
+                let p = cell_para(&s.doc);
+                let recorded = if bold { p.runs[0].props.fmt_change.is_some() } else { p.props.fmt_change.is_some() };
+                assert!(recorded, "endnote {endnote}, bold {bold}: the cell's formatting change is recorded: {r}");
+                let list = s.run("review.changes", &json!({})).unwrap();
+                let list = list.as_array().unwrap();
+                let at =
+                    |off| crate::cmd::pos_json(&Pos { story: StoryRef::Part(note_id(&s.doc)), path: wordcraft_doc::Path(vec![0, 0, 0, 0]), off });
+                assert_eq!(list.len(), 1, "endnote {endnote}, bold {bold}: one change lists: {list:?}");
+                let c = &list[0];
+                assert!(c["kind"] == "format" && c["start"] == at(0) && c["end"] == at(1), "endnote {endnote}, bold {bold}: over \"A\": {c}");
+                assert_eq!(c["text"], "A");
+
+                s.run(if accept { "review.acceptAll" } else { "review.rejectAll" }, &json!({})).unwrap();
+                let p = cell_para(&s.doc);
+                assert!(p.props.fmt_change.is_none() && p.runs.iter().all(|r| r.props.fmt_change.is_none()));
+                if bold {
+                    assert_eq!(p.props_of_char(0).bold == Some(true), accept, "endnote {endnote}, accept {accept}: bold");
+                } else {
+                    assert_eq!(p.props.align == Some(Align::Center), accept, "endnote {endnote}, accept {accept}: alignment");
+                }
+                assert!(s.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty());
+            }
+        }
+    }
+}
+
 /// The Reviewing Pane lists the table, row and cell changes Compare records on the deepest table
 /// Accept All and Reject All resolve (`MAX_DEPTH`), whose cell paragraphs lie past the paragraph
 /// walk, as well as one level up; Reject All and Accept All still resolve them at both depths.

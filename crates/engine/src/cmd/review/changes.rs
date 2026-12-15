@@ -1208,6 +1208,36 @@ fn container_changes(blocks: &wordcraft_doc::Blocks, story: StoryRef) -> Vec<Cha
     out
 }
 
+/// The changes on paragraph `p` at `path` in `story`, added to `out`: its paragraph formatting,
+/// its runs' formatting (and, with `text`, their insertions and deletions) and its mark's
+/// formatting.
+fn para_changes(doc: &wordcraft_doc::Document, story: StoryRef, path: &wordcraft_doc::Path, p: &Paragraph, text: bool, out: &mut Vec<Change>) {
+    let mk = |off| Pos { story, path: path.clone(), off };
+    if let Some(ch) = &p.props.fmt_change {
+        out.push(Change::format(mk(0), mk(p.len()), ch.rev, fmt_revisions::para_diff(&p.props)));
+    }
+    for (r, c) in p.run_ranges() {
+        let kind = if text { run_kind(doc, c.ins, c.del) } else { "" };
+        if !kind.is_empty() {
+            out.push(Change { a: mk(r.start), b: mk(r.end), kind, rev: c.ins.or(c.del), props: Vec::new(), style: None, scope: None });
+        }
+        let Some(ch) = &c.fmt_change else { continue };
+        let props = fmt_revisions::char_diff(c);
+        // Neighbouring runs changed the same way by the same revision are one change.
+        if let Some(last) =
+            out.last_mut().filter(|l| l.kind == "format" && l.scope.is_none() && l.rev == Some(ch.rev) && l.b == mk(r.start) && l.props == props)
+        {
+            last.b = mk(r.end);
+        } else {
+            out.push(Change::format(mk(r.start), mk(r.end), ch.rev, props));
+        }
+    }
+    if let Some(ch) = &p.mark.fmt_change {
+        let end = mk(p.len());
+        out.push(Change::format(end.clone(), end, ch.rev, fmt_revisions::char_diff(&p.mark)));
+    }
+}
+
 fn changes(s: &Session) -> Vec<Change> {
     let mut out: Vec<Change> = Vec::new();
     let mk = |path: &wordcraft_doc::Path, off| Pos { story: StoryRef::Body, path: path.clone(), off };
@@ -1224,38 +1254,7 @@ fn changes(s: &Session) -> Vec<Change> {
         while let Some(c) = containers.next_if(|c| c.a.path <= path) {
             out.push(c);
         }
-        if let Some(ch) = &p.props.fmt_change {
-            out.push(Change::format(mk(&path, 0), mk(&path, p.len()), ch.rev, fmt_revisions::para_diff(&p.props)));
-        }
-        for (r, c) in p.run_ranges() {
-            let kind = run_kind(&s.doc, c.ins, c.del);
-            if !kind.is_empty() {
-                out.push(Change {
-                    a: mk(&path, r.start),
-                    b: mk(&path, r.end),
-                    kind,
-                    rev: c.ins.or(c.del),
-                    props: Vec::new(),
-                    style: None,
-                    scope: None,
-                });
-            }
-            let Some(ch) = &c.fmt_change else { continue };
-            let props = fmt_revisions::char_diff(c);
-            // Neighbouring runs changed the same way by the same revision are one change.
-            if let Some(last) = out
-                .last_mut()
-                .filter(|l| l.kind == "format" && l.scope.is_none() && l.rev == Some(ch.rev) && l.b == mk(&path, r.start) && l.props == props)
-            {
-                last.b = mk(&path, r.end);
-            } else {
-                out.push(Change::format(mk(&path, r.start), mk(&path, r.end), ch.rev, props));
-            }
-        }
-        if let Some(ch) = &p.mark.fmt_change {
-            let end = mk(&path, p.len());
-            out.push(Change::format(end.clone(), end, ch.rev, fmt_revisions::char_diff(&p.mark)));
-        }
+        para_changes(&s.doc, StoryRef::Body, &path, p, true, &mut out);
         out.extend(mark_change(s, StoryRef::Body, &path));
         if let Some(ch) = p.section.as_ref().and_then(|x| x.fmt_change.as_ref().map(|ch| (ch.rev, x))) {
             let end = mk(&path, p.len());
@@ -1418,16 +1417,32 @@ fn select_next_unresolved(s: &mut Session) -> CmdResult {
     sel_result(s)
 }
 
-/// The table, row and cell changes in the footnotes, then the endnotes, at their places in the
-/// note stories. Compare records them in paired notes and Accept All and Reject All resolve
-/// them, so the Reviewing Pane lists them; navigating to one is not supported yet.
+/// The table, row and cell changes in the footnotes, then the endnotes, with the paragraph and
+/// character formatting changes of the paragraphs in their tables, at their places in the note
+/// stories. Compare records them in a paired note's matched tables and Accept All and Reject All
+/// resolve them, so the Reviewing Pane lists them; navigating to one is not supported yet.
 fn note_changes(s: &Session) -> Vec<Change> {
     use wordcraft_doc::PartKind;
-    [PartKind::Footnote, PartKind::Endnote]
-        .into_iter()
-        .flat_map(|kind| s.doc.parts.iter().filter(move |(_, p)| p.kind == kind))
-        .flat_map(|(id, p)| container_changes(&p.blocks, StoryRef::Part(*id)))
-        .collect()
+    let mut out = Vec::new();
+    let notes = [PartKind::Footnote, PartKind::Endnote].into_iter().flat_map(|kind| s.doc.parts.iter().filter(move |(_, p)| p.kind == kind));
+    for (id, part) in notes {
+        let story = StoryRef::Part(*id);
+        let mut containers = container_changes(&part.blocks, story).into_iter().peekable();
+        for path in s.doc.para_paths(story) {
+            while let Some(c) = containers.next_if(|c| c.a.path <= path) {
+                out.push(c);
+            }
+            // Only a table's paragraphs: the note's own paragraphs aren't listed yet.
+            if path.cell().is_none() {
+                continue;
+            }
+            if let Some(p) = s.doc.para(story, &path) {
+                para_changes(&s.doc, story, &path, p, false, &mut out);
+            }
+        }
+        out.extend(containers);
+    }
+    out
 }
 
 pub(super) fn list_changes(s: &mut Session, _: &Value) -> CmdResult {
