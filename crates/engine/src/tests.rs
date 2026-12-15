@@ -18357,6 +18357,68 @@ fn a_checked_save_writes_only_over_the_file_it_expects() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_table_style_cant_take_normal_tables_names() {
+    // Word reads a table style named Normal Table or Table Normal, in any case, as Normal Table,
+    // which gives a table nothing; Word refuses those names for other styles.
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+    let normal = s.doc.styles.styles.iter().find(|x| x.is_normal_table()).map(|x| x.name.clone()).expect("Normal Table");
+    for name in ["Normal Table", "Table Normal", "normal table", "TABLE NORMAL"] {
+        assert!(s.run("table.newStyle", &json!({"name": name})).is_err(), "table.newStyle `{name}`");
+    }
+    run(&mut s, "table.newStyle", json!({"name": "Mine", "basedOn": "Table Grid"}));
+    for name in ["Normal Table", "table normal"] {
+        assert!(s.run("table.modifyStyle", &json!({"style": "Mine", "name": name})).is_err(), "table.modifyStyle `{name}`");
+        assert!(s.run("styles.modify", &json!({"style": "Mine", "name": name})).is_err(), "styles.modify `{name}`");
+    }
+    assert!(s.run("styles.modify", &json!({"style": "Mine", "name": "Table Grid"})).is_err(), "another style's name");
+    // The Organizer's rename refuses them too, padded or not.
+    for name in ["Normal Table", "Table Normal", "table normal", " table normal "] {
+        assert!(s.run("styles.rename", &json!({"style": "Mine", "name": name})).is_err(), "styles.rename `{name}`");
+    }
+    assert!(s.doc.styles.find("Mine").is_some_and(|x| !x.is_normal_table()), "Mine keeps its name");
+    // Normal Table itself may still take either of its names, and other names stay free.
+    run(&mut s, "table.modifyStyle", json!({"style": normal, "name": "table normal"}));
+    assert!(s.doc.styles.styles.iter().any(|x| x.is_normal_table()));
+    run(&mut s, "styles.modify", json!({"style": "Mine", "name": "Mine Two"}));
+    assert!(s.doc.styles.find("Mine Two").is_some_and(|x| x.kind == wordcraft_doc::styles::StyleKind::Table));
+    // Blanks around a name don't count: the name stored is the one checked, so a padded one is
+    // refused alike, leaves Normal Table what it is, and can't be given twice.
+    assert!(s.run("styles.modify", &json!({"style": "Mine Two", "name": " Table Normal "})).is_err(), "a padded reserved name");
+    run(&mut s, "styles.modify", json!({"style": "table normal", "name": " normal table "}));
+    assert_eq!(s.doc.styles.styles.iter().find(|x| x.is_normal_table()).map(|x| x.name.as_str()), Some("normal table"));
+    run(&mut s, "styles.modify", json!({"style": "normal table", "name": "Normal Table"}));
+    run(&mut s, "styles.modify", json!({"style": "Mine Two", "name": " Padded "}));
+    assert_eq!(s.doc.styles.find("Padded").map(|x| x.name.as_str()), Some("Padded"));
+    assert!(s.run("styles.modify", &json!({"style": "Table Grid", "name": " Padded "})).is_err(), "a padded name already taken");
+    // A blank name still changes nothing.
+    run(&mut s, "styles.modify", json!({"style": "Padded", "name": "  "}));
+    assert!(s.doc.styles.find("Padded").is_some());
+}
+
+/// A style keeps its id when it is renamed, so a later one can have that id as its name, in
+/// another case. Renaming the first back must still see the other's name.
+#[test]
+fn a_renamed_style_cant_take_back_a_name_now_anothers() {
+    for command in ["styles.modify", "table.modifyStyle"] {
+        let mut s = s();
+        run(&mut s, "insert.table", json!({"rows": 2, "cols": 2}));
+        run(&mut s, "table.newStyle", json!({"name": "Mine", "apply": false}));
+        run(&mut s, command, json!({"style": "Mine", "name": "Other"}));
+        assert_eq!(s.doc.styles.get("Mine").map(|x| x.name.as_str()), Some("Other"), "{command}: the id stays");
+        // Its old name is free until another style has it.
+        run(&mut s, command, json!({"style": "Other", "name": "Mine"}));
+        run(&mut s, command, json!({"style": "Mine", "name": "Other"}));
+        run(&mut s, "table.newStyle", json!({"name": "mine", "apply": false}));
+        assert!(s.run(command, &json!({"style": "Other", "name": "Mine"})).is_err(), "{command}: another style's name");
+        let named = s.doc.styles.styles.iter().filter(|x| x.name.eq_ignore_ascii_case("mine")).count();
+        assert_eq!(named, 1, "{command}");
+        // A style may be given its own name, in another case too.
+        run(&mut s, command, json!({"style": "Other", "name": "OTHER"}));
+        assert_eq!(s.doc.styles.get("Mine").map(|x| x.name.as_str()), Some("OTHER"), "{command}");
+    }
+}
 /// #5345: a picture copied in one session and pasted into another (so its internal clipboard is
 /// out of reach) comes through the HTML Copy returns, with its bytes, not as a dropped image.
 #[test]
