@@ -502,6 +502,7 @@ fn drawn_text(object: &InlineObject) -> Option<&str> {
         InlineObject::Field { instr, result, code: false, form, .. } if form.is_empty() => {
             match wordcraft_layout::fields::field_name(instr).as_str() {
                 "ASK" | "SET" => None,
+                "STYLEREF" if !result.is_empty() => Some(result.as_str()),
                 "PAGE" | "NUMPAGES" | "SECTION" | "SECTIONPAGES" | "PAGEREF" | "STYLEREF" | "EQ" => Some("1"),
                 _ => Some(result.as_str()).filter(|r| !r.is_empty()),
             }

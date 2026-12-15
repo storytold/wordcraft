@@ -2536,6 +2536,48 @@ fn paste_merge_keeps_emphasis_on_note_marks_and_generated_fields() {
         let pasted = target.props_of_char("Target Z".len());
         assert_eq!((pasted.bold == Some(true), pasted.italic == Some(true)), (expected, expected), "{label}");
     }
+
+    // STYLEREF uses its stored result when non-empty (so complex-script results keep their own
+    // emphasis channel) and falls back to "1" when empty.
+    for (label, result, props, expected) in [
+        ("empty STYLEREF", "", json!({"bold": true, "italic": true}), (true, true)),
+        ("Latin STYLEREF", "Heading", json!({"bold": true, "italic": false}), (true, false)),
+        (
+            "Arabic STYLEREF",
+            "عنوان",
+            json!({"bold": true, "boldCs": false, "italic": false, "italicCs": true}),
+            (false, true),
+        ),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Source \nTarget Z"));
+        let start = "Source ".len();
+        s.doc
+            .insert_object(
+                &Pos::body(0, start),
+                wordcraft_doc::InlineObject::Field {
+                    instr: r#"STYLEREF "Heading 1""#.into(),
+                    result: result.into(),
+                    locked: false,
+                    dirty: false,
+                    code: false,
+                    form: String::new(),
+                },
+                &wordcraft_doc::CharProps::default(),
+            )
+            .unwrap();
+        let end = start + wordcraft_doc::para::OBJ.len_utf8();
+        let selection = json!({"anchor": Pos::body(0, start), "focus": Pos::body(0, end)});
+        run(&mut s, "select.range", selection.clone());
+        run(&mut s, "format.set", json!({"props": props}));
+        run(&mut s, "select.range", selection);
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "edit.pasteMerge", json!({}));
+
+        let target = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap();
+        let pasted = target.props_of_char("Target Z".len());
+        assert_eq!((pasted.bold == Some(true), pasted.italic == Some(true)), expected, "{label}");
+    }
 }
 
 #[test]
