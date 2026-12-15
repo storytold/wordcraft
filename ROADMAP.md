@@ -11,7 +11,7 @@
 
 > **Page Setup update:** 2026-11-07 · Page Setup number boxes keep long input inside the field, including accepted margin values after focus leaves (#5650); accepted ranges and readiness estimates are unchanged.
 
-**Stage: alpha** · next: beta, ~12 points (~63% → 75% ready for real work, 2026-11-28 re-measure) and ~175–275 h away (incl. #8993/#8994 port follow-ups)
+**Stage: alpha** · next: beta, ~12 points (~63% → 75% ready for real work, 2026-11-28 re-measure) and ~175–275 h away (incl. #8994/#10029 port follow-ups)
 
 > **CLI path update:** 2026-11-04 · Options before a non-Unicode input filename no longer make the CLI reject that filename; text option values still require Unicode; `run --file` and `run --script` retain native paths. No ranked gap or readiness estimate changes.
 
@@ -43,9 +43,9 @@ Table Sort refuses tables with vertically merged cells before moving any rows (#
 | **Ready for real work** (full target) | **~63%** (58–66%; was ~60%) | estimated (2026-11-28), additive weighted sum over the dimensions |
 | **Mainstream practitioner** | **~56%** (was ~55%) | estimated (2026-11-28): weekly-work depth × discounts for interaction (×0.93), stability (×0.87), file exchange (×0.92) |
 | **Essentials user** | **~62%** (was ~63%) | estimated (2026-11-28): core-feature depth × discounts for launch (×0.90), discoverability (×0.93), opening received files (×0.92) |
-| Remaining to **beta** | **~175–275 h** of Opus 5.5 agent wall-clock (#8993/#8994 + gaps #1–#7) | estimated (2026-11-28) |
+| Remaining to **beta** | **~175–275 h** of Opus 5.5 agent wall-clock (#8994/#10029 + gaps #1–#7) | estimated (2026-11-28) |
 | Remaining to **full parity** with Word desktop | **~775–1,300 h** (70–80% parallelizable) | estimated (2026-11-28) |
-| Commands / tests / code | 686 engine commands · 7,601 `#[test]` + 9 `proptest!` blocks · ~466,300 lines of Rust (466,329) | measured (source, 2026-12-14) |
+| Commands / tests / code | 686 engine commands · 7,595 `#[test]` + 5 `proptest!` blocks · ~466,300 lines of Rust (466,329) | measured (source, 2026-12-14) |
 | Releases | v0.21.0 (2026-12-09): signed macOS universal DMG, Windows MSI x64/x86/arm64, Linux AppImage/deb/rpm/Flatpak, FreeBSD, web | measured |
 
 Hours are calibrated from this repo's PRs (equations #191: ~9.7k lines in ~5 h; `.doc` reader
@@ -56,13 +56,14 @@ Hours are calibrated from this repo's PRs (equations #191: ~9.7k lines in ~5 h; 
 | Audience | Ready | Opus 5.5 agent wall-clock hours to ~95% | Work that dominates |
 |---|---|---|---|
 | Full target (ready for real work) | **~63%** | **~675–1,150 h** (70–80% parallelizes) | Breadth: charts/SmartArt/Draw, localization and proofing languages, East Asian and RTL typography, `.doc` writing, PDF Reflow, ecosystem; plus everything below |
-| Mainstream practitioner | **~56%** | **~325–550 h** (~65% parallelizes) | Finishing #8993/#8994 (multi-window data loss #7822 first), DOCX real-world fidelity and preserving charts/SmartArt, pagination fidelity, formatting revisions, dialog depth, objects, stability |
+| Mainstream practitioner | **~56%** | **~325–550 h** (~65% parallelizes) | Finishing #8994/#10029 (carrying over open items from closed #7671/#8993; multi-window data loss #7822 first), DOCX real-world fidelity and preserving charts/SmartArt, pagination fidelity, formatting revisions, dialog depth, objects, stability |
 | Essentials user | **~62%** | **~105–165 h** (~50% parallelizes) | Port regressions an essentials user meets (#7822, idle CPU #7674), install/launch stability, opening files people send (corpus subset, chart fallbacks), native printing, picture handling, English spelling depth |
 
 **Why alpha:** the core workflows (write, format, styles, lists, tables, references, review, mail
 merge, open and save .docx) work end to end and ship as signed builds on every desktop platform
-and the web. **Why not beta:** remaining craft-ui port regressions and v0.20.x bugs (#8993, #8994;
-replacing closed #7671) must land and the alpha gate needs re-verification after the port; DOCX has
+and the web. **Why not beta:** remaining craft-ui port regressions and v0.20.x bugs (#8994, #10029;
+carrying over open items from closed #7671 and #8993) must land and the alpha gate needs
+re-verification after the port; DOCX has
 not been tested on a real-world corpus yet (the opt-in `cargo xtask docx-corpus` harness can now run
 one locally, but no corpus or Word comparison is checked in); Word's native ink strokes and OLE
 editing remain unrendered/read-only (while charts, SmartArt and OLE objects are kept on save, and
@@ -79,8 +80,8 @@ before the craft-ui port (not re-run since).
 | Features (depth) | 71% | 200–325 | [target-app-parity.md](docs/target-app-parity.md#feature-areas) |
 | File formats | 65% | 185–300 | [file-format-parity.md](docs/file-format-parity.md) |
 | Layout and pagination fidelity | 60% | 90–145 | [layout-parity.md](docs/layout-parity.md) |
-| UI/UX fidelity | 62% | 65–100 + #8993 | [ui-parity.md](docs/ui-parity.md) · [typing-parity.md](docs/typing-parity.md) |
-| Stability | 45% | 25–45 + #8993/#8994 P0s | [gaps.md](docs/gaps.md) (#3) |
+| UI/UX fidelity | 62% | 65–100 + #8994 | [ui-parity.md](docs/ui-parity.md) · [typing-parity.md](docs/typing-parity.md) |
+| Stability | 45% | 25–45 + #8994 P0s | [gaps.md](docs/gaps.md) (#3) |
 | Performance | 70% | 10–20 | [layout-parity.md](docs/layout-parity.md#performance) |
 | Localization | 45% | 75–120 + native review | [localization-parity.md](docs/localization-parity.md) |
 | Platforms | 95% (beyond Word on Linux, BSD, web) | 5–10 | this page |
@@ -143,7 +144,7 @@ Proofing: English, Polish, Portuguese, Italian, Croatian, Turkish, Russian, Czec
 
 Ranked, to beta (detail and remaining milestones in [docs/roadmap.md](docs/roadmap.md)):
 
-1. Finish #8993 and #8994 (craft-ui port regressions and v0.20.x bugs, replacing closed #7671; #7822 and #7823 first).
+1. Finish #8994 and #10029 (live trackers for v0.20.x bugs and v0.20.2 QA, carrying over open items from closed #7671 and #8993; #7822, #7752 and #7823 first).
 2. One `craft-libs` repin PR (`main` rev move + follow-up option toggle PR).
 3. Beta gaps #1–#7 in [`docs/gaps.md`](docs/gaps.md): DOCX real-world corpus (30–50 h), unrendered native ink/OLE & chart/SmartArt editing (45–70 h), stability sweep (20–30 h), pagination fidelity (30–50 h + owner), formatting revisions/content controls (5–8 h), print dialog depth (5–8 h), and dialog depth (11–19 h).
 
