@@ -2,8 +2,8 @@
 //! [`BoxAccumulator`], which averages them into the smaller picture as they come.
 
 use craft_image_codecs::{
-    ChannelLayout, CodecError, DecodeOptions, Image, JpegBands, Limits, PngDecodeRows, SampleType, TiffBands, convert_samples, exif_orientation,
-    png_probe,
+    ChannelLayout, CodecError, DecodeOptions, Image, JpegBands, Limits, Metadata, PngDecodeRows, SampleType, TiffBands, convert_samples,
+    exif_orientation, png_probe,
 };
 
 use super::{charge, source_limits, stored};
@@ -182,7 +182,7 @@ pub(super) fn turn_bytes(target: (u32, u32), o: u16) -> u64 {
 
 /// `icc` when the reduced picture keeps the colour model of `layout` (grey or RGB): a CMYK or Lab
 /// profile doesn't describe the RGB the picture becomes.
-pub(super) fn profile(layout: ChannelLayout, icc: Option<Vec<u8>>) -> Option<Vec<u8>> {
+pub(super) fn profile<T>(layout: ChannelLayout, icc: Option<T>) -> Option<T> {
     icc.filter(|_| layout.is_gray() || layout.is_rgb())
 }
 
@@ -205,7 +205,8 @@ pub(super) fn png(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) -> Res
         return Ok(None);
     }
     // The caller's limits, except that the whole image needn't fit: only a group of rows is held.
-    let mut dec = PngDecodeRows::new_bounded_streaming(bytes, l)?;
+    // Half of `max_alloc`, as the reader counts its chunk buffer but not its copy of an EXIF block.
+    let mut dec = PngDecodeRows::new_bounded_streaming(bytes, &Limits { max_alloc: l.max_alloc / 2, ..*l })?;
     if !dec.streamable() {
         return Ok(None);
     }
@@ -217,8 +218,18 @@ pub(super) fn png(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) -> Res
     let converted = conversion_bytes(u64::from(h.width) * u64::from(group), h.layout, h.sample);
     // The expanded row bounds the stored one the reader works on.
     let reader = png_reader_bytes(row);
-    let all = held.saturating_add(band).saturating_add(converted).saturating_add(turn_bytes(stored_target, o)).saturating_add(reader);
+    let all = [band, converted, turn_bytes(stored_target, o), reader].into_iter().fold(held, u64::saturating_add);
     charge(all, l, "reducing the PNG")?;
+    if png_chunks(bytes).any(|kind| matches!(&kind, b"iCCP" | b"eXIf" | b"tEXt" | b"zTXt" | b"iTXt")) {
+        // Stand-in for craft-libs' `PngDecodeRows::new_pixel_streaming`, which leaves the text
+        // unread, and for `icc_profile`, whose size it charges. Here the reader is opened again
+        // with a share of what is left as its `max_alloc`, which bounds each of six things: its
+        // chunk buffer with the profile, its EXIF block, the extras' copy of both, and the text,
+        // which grows in a buffer that doubles (three). The first reader goes before the second.
+        // A profile past that share is left out, not refused: WordCraft keeps none.
+        drop(dec);
+        dec = PngDecodeRows::new_bounded_streaming(bytes, &Limits { max_alloc: (l.max_alloc - all) / 6, ..*l })?;
+    }
     let mut acc = BoxAccumulator::new((h.width, h.height), stored_target, h.layout)?;
     let row = usize::try_from(row).map_err(|_| CodecError::LimitExceeded("PNG row too wide".into()))?.max(1);
     let mut rows = |y0: u32, data: &[u8]| -> Result<(), CodecError> {
@@ -269,6 +280,16 @@ fn png_reader_bytes(row: u64) -> u64 {
     row.saturating_mul(8).max(256 << 10).saturating_add(row.saturating_mul(2)).saturating_add(40 << 10)
 }
 
+/// The type of each chunk of a PNG, as far as the file goes.
+fn png_chunks(bytes: &[u8]) -> impl Iterator<Item = [u8; 4]> + '_ {
+    let mut p = 8usize;
+    std::iter::from_fn(move || {
+        let (len, rest) = bytes.get(p..)?.split_first_chunk::<4>()?;
+        p = p.saturating_add(12).saturating_add(u32::from_be_bytes(*len) as usize);
+        rest.first_chunk::<4>().copied()
+    })
+}
+
 /// Rows of `row_bytes` each that make a group of about [`PNG_GROUP_BYTES`].
 fn group_rows(row_bytes: u64) -> u32 {
     u32::try_from(PNG_GROUP_BYTES / row_bytes.max(1)).unwrap_or(u32::MAX).max(1)
@@ -283,10 +304,14 @@ pub(super) fn jpeg(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) -> Re
     // A group is converted while the next decodes.
     let group_pixels = largest_group_bytes(&bands) / layout.channels().max(1) as u64;
     let converted = conversion_bytes(group_pixels, layout, SampleType::U8);
-    charge(held.saturating_add(bands.working_bytes()).saturating_add(converted), &opts.limits, "reducing the JPEG")?;
+    // The picture keeps the profile; the rest of the metadata goes before anything else is held.
+    bands.meta = Metadata::default();
+    let icc = profile(layout, bands.icc.take());
+    let all = [bands.working_bytes(), converted, icc.as_ref().map_or(0, Vec::len) as u64].into_iter().fold(held, u64::saturating_add);
+    charge(all, &opts.limits, "reducing the JPEG")?;
     let mut acc = BoxAccumulator::new((w, h), target, layout)?;
     bands.decode(|y0, img: &Image| acc.add(y0, &to_rgba8(img.data(), img.width(), img.height(), (img.layout(), img.sample_type()))?))?;
-    let mut img = acc.finish()?.with_icc(profile(layout, bands.icc.take()));
+    let mut img = acc.finish()?.with_icc(icc);
     img.warnings = std::mem::take(&mut bands.warnings);
     Ok(Some(img))
 }
@@ -312,8 +337,10 @@ pub(super) fn tiff(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) -> Re
     let (w, h) = page.dimensions();
     let (layout, sample) = (page.layout(), page.sample_type());
     let stored_target = stored(target, o);
+    let profile_bytes = profile(layout, page.icc.as_ref()).map_or(0, Vec::len) as u64;
     let held = BoxAccumulator::bytes((w, h), stored_target)
         .unwrap_or(u64::MAX)
+        .saturating_add(profile_bytes)
         .saturating_add(page.decode_scratch_bytes())
         .saturating_add(turn_bytes(stored_target, o));
     // A group is what is left beside the output, shared between the group and its conversion.
@@ -330,6 +357,10 @@ pub(super) fn tiff(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) -> Re
     } else {
         page
     };
+    // Opening copies the page's metadata, a layered file's layers among it (craft-libs'
+    // `TiffBands::open_pixels` doesn't): all but the profile goes before the output is held.
+    bands.meta = Metadata::default();
+    let icc = profile(layout, bands.icc.take());
     let group = u64::try_from(bands.group_bytes()?).unwrap_or(u64::MAX);
     charge(held.saturating_add(group).saturating_add(conversion_bytes(group / native, layout, sample)), l, "reducing the TIFF")?;
     let mut acc = BoxAccumulator::new((w, h), stored_target, layout)?;
@@ -339,7 +370,7 @@ pub(super) fn tiff(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) -> Re
         }
         acc.add(y0, &to_rgba8(img.data(), img.width(), img.height(), (img.layout(), img.sample_type()))?)
     })?;
-    let mut img = acc.finish()?.with_icc(profile(layout, bands.icc.take()));
+    let mut img = acc.finish()?.with_icc(icc);
     img.warnings = std::mem::take(&mut bands.warnings);
     upright(img, o, opts).map(Some)
 }

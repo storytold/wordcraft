@@ -199,8 +199,11 @@ pub(super) fn reduced(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) ->
     };
     let sample = if precision > 8 { SampleType::U16 } else { SampleType::U8 };
     let converted = conversion_bytes(u64::from(rw) * u64::from(rh), layout, sample);
-    let held = BoxAccumulator::bytes((rw, rh), (tw, th)).unwrap_or(u64::MAX).saturating_add(turn_bytes((tw, th), o));
-    charge(render.saturating_add(converted).saturating_add(held), l, "reducing the JPEG")?;
+    let held = BoxAccumulator::bytes((rw, rh), (tw, th)).unwrap_or(u64::MAX);
+    let icc = profile(layout, icc(hd.icc));
+    let profile_bytes = icc.as_ref().map_or(0, Vec::len) as u64;
+    let all = [converted, held, turn_bytes((tw, th), o), profile_bytes].into_iter().fold(render, u64::saturating_add);
+    charge(all, l, "reducing the JPEG")?;
     let mut lim = craft_jpeg::Limits::default();
     lim.max_pixels = l.max_pixels;
     lim.max_alloc = source_limits(l).max_alloc;
@@ -212,7 +215,7 @@ pub(super) fn reduced(bytes: &[u8], target: (u32, u32), opts: &DecodeOptions) ->
     let mut acc = BoxAccumulator::new((img.width(), img.height()), (tw, th), layout.without_alpha())?;
     acc.add(0, &to_rgba8(img.data(), img.width(), img.height(), (layout, img.sample_type()))?)?;
     drop(img);
-    let mut out = acc.finish()?.with_icc(profile(layout, icc(hd.icc)));
+    let mut out = acc.finish()?.with_icc(icc);
     if damaged {
         out.warnings.push(DecodeWarning::Truncated { format: Format::Jpeg });
     }

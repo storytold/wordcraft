@@ -7,7 +7,8 @@
 //! tests to them; WordCraft's policy (what size to ask for, what to do when there is no route)
 //! lives in [`super::decode_shrunk`]. It is kept the same as the craft-libs copy but for
 //! stand-ins for what that rev of image-codecs lacks: [`jpeg`]'s scan check and sample fix-up, and
-//! the TIFF group's cap and the JPEG group's size in [`bands`].
+//! the TIFF group's cap, the JPEG group's size and what keeps unused metadata in bounds in
+//! [`bands`].
 //!
 //! Routes, cheapest first:
 //! - PNG that isn't interlaced: [`craft_image_codecs::decode_png_rows`].
@@ -55,7 +56,9 @@ pub struct Reduced {
 /// `opts.limits` checks the source as the whole-picture decoder would (its sides, pixels and
 /// plausibility), and its `max_alloc` bounds what this holds at once: the output, the decoder's
 /// band and the conversion of that band, or a JPEG's coefficients on the [`Route::JpegReduced`]
-/// route. `opts.keep_orientation` keeps the pixels as stored.
+/// route, the ICC profile, and a PNG's text while it is read. A JPEG's or TIFF's other metadata
+/// is copied as the file is opened and let go before the rest is held.
+/// `opts.keep_orientation` keeps the pixels as stored.
 ///
 /// `Ok(None)`: the picture has no such route (another format, an interlaced PNG, a TIFF with
 /// extra samples, a JPEG that can't be reduced by at least half): decode it whole, if it fits.

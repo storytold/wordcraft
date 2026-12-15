@@ -261,3 +261,36 @@ fn an_rgba8_tiff_strip_is_not_charged_a_converted_copy() {
     let r = decode_reduced(&bytes, 8, 8, &opts(Limits { max_alloc: strip + strip / 4, ..Limits::default() }));
     assert!(matches!(r, Ok(Some(_))), "{r:?}");
 }
+
+/// The least `max_alloc` (to the nearest KiB above) `bytes` reduces to 16 × 12 within.
+fn least_limit(bytes: &[u8]) -> u64 {
+    let (mut low, mut high) = (0, 1 << 20);
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        let limits = Limits { max_alloc: mid << 10, ..Limits::default() };
+        if matches!(decode_reduced(bytes, 16, 12, &opts(limits)), Ok(Some(_))) { high = mid } else { low = mid }
+    }
+    high << 10
+}
+
+/// On every route what the picture keeps of the file, or the decoder holds beside the output, is
+/// counted against the limit: a JPEG's or
+/// TIFF's colour profile, an EXIF block after a PNG's pixels, and its text.
+#[test]
+fn what_is_held_of_the_file_counts_against_the_limit() {
+    let plain = picture(64, 48, false);
+    let noise: Vec<u8> = (0..1u32 << 20).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let profiled = plain.clone().with_icc(Some(noise.clone()));
+    let progressive = |o: &mut EncodeOptions| o.jpeg_format = JpegFormat::Progressive;
+    let png = encoded(&plain, Format::Png, |_| {});
+    for (name, without, with) in [
+        ("PNG, late EXIF", png.clone(), with_chunk_at_end(&png, b"eXIf", &noise)),
+        ("PNG, text", png.clone(), with_chunk_at_end(&png, b"tEXt", &[b"Comment\0", &[b'a'; 1 << 20][..]].concat())),
+        ("TIFF", encoded(&plain, Format::Tiff, |_| {}), encoded(&profiled, Format::Tiff, |_| {})),
+        ("baseline JPEG", encoded(&plain, Format::Jpeg, |_| {}), encoded(&profiled, Format::Jpeg, |_| {})),
+        ("progressive JPEG", encoded(&plain, Format::Jpeg, progressive), encoded(&profiled, Format::Jpeg, progressive)),
+    ] {
+        let (without, with) = (least_limit(&without), least_limit(&with));
+        assert!(with >= without + noise.len() as u64, "{name}: {with} with a block of {}, {without} without", noise.len());
+    }
+}
