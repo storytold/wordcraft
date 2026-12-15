@@ -25,7 +25,7 @@ use craft::ui::patterns::form_dialogs::AboutAppTab;
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::{DialogRole, FooterButton, GroupBox};
-use craft::ui::style::Span;
+use craft::ui::style::{Span, StyleCx};
 use craft::ui::table::Table;
 use craft::ui::text::TextField;
 use egui::Ui;
@@ -726,7 +726,9 @@ pub(crate) fn your_languages(app: &mut WordApp, ui: &mut Ui) {
                 widest[at] = widest[at].max(width_of(ui, &mut |ui| _ = button.take().map(|b| b.show(ui))));
             }
         }
-        widest.iter().sum::<f32>()
+        // Match the table header's two-control-height minimum, even for empty action columns.
+        let min_column = 2.0 * StyleCx::of_env(&ctx, &env).control().height;
+        widest.into_iter().map(|width| width.max(min_column)).sum::<f32>()
     };
     if ui.available_width() < table_needs {
         let _ = Stack::new().id_salt("your_languages").label(tl!("Your languages")).show(ui, |ui, _| {
@@ -1841,6 +1843,35 @@ mod tests {
             }
         }
         assert!(stacks > 0 && tables > 0, "both layouts occur across the widths: {stacks} stacked, {tables} tables");
+    }
+
+    /// With only English, the empty action columns must still leave room for the full language name.
+    #[test]
+    fn the_language_table_fits_english_without_installed_packs() {
+        use craft::ui::style::{StyleCx, TypeRole};
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let _g = BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = ResetBackend;
+        let (app, _, _backend) = options_app("language", false);
+        let mut h = crate::test_harness::builder()
+            .with_size(egui::vec2(1000.0, 750.0))
+            .build_ui_state(|ui, app: &mut WordApp| super::your_languages(app, ui), app);
+        h.run_steps(4);
+        h.get_by_role_and_label(Role::Table, "Your languages");
+        let name = "English (United States) (default)";
+        let needed = StyleCx::with_root(&h.ctx, |cx| cx.text_width(TypeRole::Body, name));
+        for width in (300..=1000).rev().step_by(10) {
+            h.set_size(egui::vec2(width as f32, 750.0));
+            h.run_steps(4);
+            if h.query_by_role_and_label(Role::Group, "Your languages").is_some() {
+                break;
+            }
+            let cell = h.get_by_role_and_label(Role::Cell, name).rect();
+            assert!(cell.width() >= needed, "{name} needs {needed} pt in the {width} pt pane, got {cell:?}");
+        }
+        h.get_by_role_and_label(Role::Group, "Your languages").get_by_role_and_label(Role::Group, name);
     }
 
     /// Without the table's cells, the group must still identify which language the button affects.
