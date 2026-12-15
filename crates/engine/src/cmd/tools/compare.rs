@@ -4267,23 +4267,35 @@ fn tok_is_word_boundary(p: &Paragraph, tok: &Tok<'_>) -> bool {
     }
 }
 
+/// Whether the cursor falls between two characters in the same word on this side.
+fn inside_word(p: &Paragraph, toks: &[Tok<'_>], cursor: usize) -> bool {
+    cursor > 0 && toks.get(cursor - 1..=cursor).is_some_and(|pair| pair.iter().all(|tok| !tok_is_word_boundary(p, tok)))
+}
+
 /// At character granularity, prevents an edited word from emitting unmarked revised characters
 /// whose raw bytes differ from the original (e.g. `ΟΣ` -> `οσ` under `caseChanges=false`, where
 /// leaving `ο` unmarked and only replacing `Σ` -> `σ` would make Reject produce the hybrid `οΣ`).
 ///
-/// Unchanged words (segments containing no `Op::Del`/`Op::Ins`, such as `ΟΣ` in `ΟΣ A` -> `ος B`)
-/// keep `caseChanges=false` / `whiteSpace=false` semantics so no spurious edit is emitted on them.
+/// A one-sided separator can split or join a word on the other side, so its edit belongs to that
+/// word. Matched separators still bound the affected span: `ΟΣ A` -> `ος B` keeps the first word
+/// unmarked.
 fn promote_raw_diff_in_changed_words(ops: &[Op], a: &Paragraph, ta: &[Tok<'_>], b: &Paragraph, tb: &[Tok<'_>]) -> Vec<Op> {
     let mut out = Vec::with_capacity(ops.len());
     let (mut k, mut i, mut j) = (0usize, 0usize, 0usize);
+    let separates_words = |op, i, j| match op {
+        Op::Same => ta.get(i).is_none_or(|t| tok_is_word_boundary(a, t)) || tb.get(j).is_none_or(|t| tok_is_word_boundary(b, t)),
+        Op::Del => match ta.get(i) {
+            Some(t @ Tok::Text { .. }) => tok_is_word_boundary(a, t) && !inside_word(b, tb, j),
+            _ => true,
+        },
+        Op::Ins => match tb.get(j) {
+            Some(t @ Tok::Text { .. }) => tok_is_word_boundary(b, t) && !inside_word(a, ta, i),
+            _ => true,
+        },
+    };
 
     while k < ops.len() {
-        let is_boundary = match ops[k] {
-            Op::Same => ta.get(i).is_none_or(|t| tok_is_word_boundary(a, t)) || tb.get(j).is_none_or(|t| tok_is_word_boundary(b, t)),
-            Op::Del => ta.get(i).is_none_or(|t| tok_is_word_boundary(a, t)),
-            Op::Ins => tb.get(j).is_none_or(|t| tok_is_word_boundary(b, t)),
-        };
-        if is_boundary {
+        if separates_words(ops[k], i, j) {
             let op = ops[k];
             out.push(op);
             match op {
@@ -4301,15 +4313,7 @@ fn promote_raw_diff_in_changed_words(ops: &[Op], a: &Paragraph, ta: &[Tok<'_>], 
         let (seg_k0, seg_i0, seg_j0) = (k, i, j);
         let mut has_edit = false;
         let mut has_raw_diff_same = false;
-        while k < ops.len() {
-            let boundary = match ops[k] {
-                Op::Same => ta.get(i).is_none_or(|t| tok_is_word_boundary(a, t)) || tb.get(j).is_none_or(|t| tok_is_word_boundary(b, t)),
-                Op::Del => ta.get(i).is_none_or(|t| tok_is_word_boundary(a, t)),
-                Op::Ins => tb.get(j).is_none_or(|t| tok_is_word_boundary(b, t)),
-            };
-            if boundary {
-                break;
-            }
+        while k < ops.len() && !separates_words(ops[k], i, j) {
             match ops[k] {
                 Op::Same => {
                     if let (Some(Tok::Text { pieces: pa, .. }), Some(Tok::Text { pieces: pb, .. })) = (ta.get(i), tb.get(j))

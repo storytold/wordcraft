@@ -2662,6 +2662,38 @@ fn unify_reproducer_final_sigma_context_pairs() {
 }
 
 #[test]
+fn character_compare_restores_sigma_across_word_splits_and_joins() {
+    let template = vml_shape_template();
+    let dir = TempTestDir::new("wc-6257-sigma-split-join");
+    for (case, (original, revised)) in [("οσ", "ο Σ"), ("ο Σ", "οσ"), ("ο ς", "ΟΣ"), ("ΟΣ", "ο αΣ")].into_iter().enumerate() {
+        let original_para = Paragraph::with_text(original, CharProps::default());
+        let revised_para = Paragraph::with_text(revised, CharProps::default());
+        for in_vml in [false, true] {
+            let orig_doc = make_body_or_vml_doc(&original_para, in_vml, &template, None);
+            let rev_doc = make_body_or_vml_doc(&revised_para, in_vml, &template, None);
+            for formatting in [false, true] {
+                let (_, _, accepted, rejected) = run_compare_endpoints(
+                    &orig_doc,
+                    &rev_doc,
+                    in_vml,
+                    &json!({ "caseChanges": false, "formatting": formatting, "level": "character" }),
+                    &dir,
+                    &format!("{case}-{in_vml}-{formatting}"),
+                );
+                assert_eq!(accepted.text, revised, "Accept {original:?} → {revised:?}, vml={in_vml}, formatting={formatting}");
+                assert_eq!(
+                    rejected.text,
+                    original,
+                    "Reject {original:?} → {revised:?}, vml={in_vml}, formatting={formatting}; lowercase {:?} vs {:?}",
+                    rejected.text.to_lowercase(),
+                    original.to_lowercase()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn unify_reproducer_same_token_intra_word_bold_and_shifted_eszett() {
     // Sections 7.4 / 7.5 items 3 & 4:
     // - "foo bar" <-> "baz bar" with bold "r" (Op::Same preserves intra-word bold in formatting=true & false).
