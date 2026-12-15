@@ -3000,6 +3000,30 @@ fn html_paste_fetches_remote_images_and_resolves_cf_html_source_url() {
     let _ = server.join();
 }
 
+/// Repeat and macros replay stored commands, whose HTML an agent may have chosen: even in a
+/// command the person ran (`remote_images` on) they never request its picture URLs (#3292).
+#[test]
+fn repeat_and_macros_never_fetch_the_pictures_an_agent_chose() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let html = format!(r#"<p>x</p><img src="http://127.0.0.1:{port}/photo.png" alt="pic">"#);
+
+    // The agent's paste is the last command; the person then repeats it.
+    let mut s = s();
+    run(&mut s, "edit.paste", json!({"text": "x", "html": html}));
+    s.remote_images = true;
+    run(&mut s, "edit.repeat", json!({}));
+    assert!(s.remote_images, "the person's setting is restored");
+
+    // A macro the agent defined, run by the person.
+    run(&mut s, "tools.macros", json!({"define": {"name": "m", "steps": [{"command": "edit.paste", "params": {"text": "x", "html": html}}]}}));
+    run(&mut s, "tools.macros", json!({"run": "m"}));
+    assert!(s.remote_images, "the person's setting is restored");
+    assert_eq!(s.doc.media.len(), 0);
+    assert!(listener.accept().is_err(), "no request reached the address the agent chose");
+}
+
 #[test]
 fn clipboard_pane_collects_copies_and_pastes_one_undoably() {
     let mut s = s();
