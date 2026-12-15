@@ -803,6 +803,83 @@ mod comment_wrapping {
         click_at(&mut h, page);
         assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Part(h.state().session.doc.comments[&new_id].part)), "Pane note");
     }
+
+    /// #10944: the Comments pane header shows the thread count and filters between All, Active only,
+    /// and Resolved only threads.
+    #[test]
+    fn comments_pane_filters_active_and_resolved_threads_and_shows_count() {
+        let mut h = pane(&["Open note".to_owned(), "Done note".to_owned()]);
+        let ids: Vec<u32> = {
+            let mut v: Vec<u32> = h.state().session.doc.comments.keys().copied().collect();
+            v.sort_unstable();
+            v
+        };
+        h.state_mut().run("review.resolveComment", serde_json::json!({"id": ids[1], "value": true})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+
+        let visible_comments = |h: &H| -> Vec<String> {
+            [Role::MultilineTextInput, Role::TextInput]
+                .into_iter()
+                .flat_map(|role| h.query_all_by_role_and_label(role, "Comment").filter_map(|n| n.value()).collect::<Vec<_>>())
+                .collect()
+        };
+        let pick_filter = |h: &mut H, option: &str| {
+            let btn = h.get_by_role_and_label(Role::Button, "Filter comments").rect().center();
+            click_at(h, btn);
+            crate::test_harness::frames(h, 2);
+            let item = h.get_by_label(option).rect().center();
+            click_at(h, item);
+            crate::test_harness::frames(h, 3);
+        };
+
+        assert!(h.query_by_label("2 items").is_some(), "header shows total thread count");
+        assert_eq!(visible_comments(&h).len(), 2);
+
+        pick_filter(&mut h, "Active only");
+        assert!(h.query_by_label("1 item").is_some(), "Active only updates count");
+        assert_eq!(visible_comments(&h), vec!["Open note"]);
+
+        pick_filter(&mut h, "Resolved only");
+        assert!(h.query_by_label("1 item").is_some(), "Resolved only updates count");
+        assert_eq!(visible_comments(&h), vec!["Done note"]);
+
+        pick_filter(&mut h, "Reset all");
+        assert!(h.query_by_label("2 items").is_some(), "Reset all restores all threads");
+        assert_eq!(visible_comments(&h).len(), 2);
+    }
+
+    /// #10944: a thread with multiple replies collapses intermediate replies behind a clickable
+    /// "N more replies" button while keeping the root and latest reply visible.
+    #[test]
+    fn comments_pane_collapses_intermediate_replies_and_expands_on_click() {
+        let mut h = pane(&["Root comment".to_owned()]);
+        let root = *h.state().session.doc.comments.keys().next().unwrap();
+        for text in ["Reply 1", "Reply 2", "Reply 3"] {
+            h.state_mut().run("review.reply", serde_json::json!({"id": root, "text": text})).unwrap();
+        }
+        crate::test_harness::frames(&mut h, 3);
+
+        let visible_comments = |h: &H| -> Vec<String> {
+            [Role::MultilineTextInput, Role::TextInput]
+                .into_iter()
+                .flat_map(|role| h.query_all_by_role_and_label(role, "Comment").filter_map(|n| n.value()).collect::<Vec<_>>())
+                .collect()
+        };
+
+        let collapsed = visible_comments(&h);
+        assert!(collapsed.contains(&"Root comment".to_owned()), "root is visible: {collapsed:?}");
+        assert!(collapsed.contains(&"Reply 3".to_owned()), "latest reply is visible: {collapsed:?}");
+        assert!(!collapsed.contains(&"Reply 1".to_owned()), "intermediate reply 1 starts collapsed: {collapsed:?}");
+        assert!(!collapsed.contains(&"Reply 2".to_owned()), "intermediate reply 2 starts collapsed: {collapsed:?}");
+
+        let expand = h.get_by_role_and_label(Role::Button, "2 more replies").rect().center();
+        click_at(&mut h, expand);
+        crate::test_harness::frames(&mut h, 3);
+
+        let expanded = visible_comments(&h);
+        assert!(expanded.contains(&"Reply 1".to_owned()) && expanded.contains(&"Reply 2".to_owned()) && expanded.contains(&"Reply 3".to_owned()));
+        assert!(h.query_by_role_and_label(Role::Button, "Hide replies").is_some(), "expanded thread offers Hide replies");
+    }
 }
 
 /// Numbered headings are listed with the number they show, and numbered body paragraphs in
