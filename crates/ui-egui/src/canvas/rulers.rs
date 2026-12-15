@@ -94,19 +94,27 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
     let unit = DocUnit::new(unit_kind(app.session.units()), 96.0);
     let kind = ruler_align(app.canvas.tab_kind).unwrap_or_default();
 
-    let output = PageRulers::new(tl!("Rulers"), placed, Bind::given(edges), Bind::given(values.clone()))
-        .id_salt(("page_rulers", format!("{:?}{:?}", focus.story, focus.path)))
-        .column((col_x, col_end))
-        .unit(unit)
-        .kind(Some(kind))
-        .right_to_left(Some(rtl))
-        .columns(&borders)
-        .gaps(&gaps)
-        .gaps_draggable(gaps_draggable)
-        .rows(&rows)
-        .gutter(f64::from(sect.gutter))
-        .mirrored_even(mirrored)
-        .show_at(ui, canvas_rect);
+    // `layout.margins` edits the caret's section, so the margin handles of a page of another section would drag and
+    // change nothing: the pinned rulers have no read-only handles, so they are shown disabled there.
+    let same_section = layout.pages.get(caret_pi).is_some_and(|p| p.section == page.section);
+    let margins_editable = on_caret_page || same_section;
+    let output = ui
+        .add_enabled_ui(margins_editable, |ui| {
+            PageRulers::new(tl!("Rulers"), placed, Bind::given(edges), Bind::given(values.clone()))
+                .id_salt(("page_rulers", format!("{:?}{:?}", focus.story, focus.path)))
+                .column((col_x, col_end))
+                .unit(unit)
+                .kind(Some(kind))
+                .right_to_left(Some(rtl))
+                .columns(&borders)
+                .gaps(&gaps)
+                .gaps_draggable(gaps_draggable)
+                .rows(&rows)
+                .gutter(f64::from(sect.gutter))
+                .mirrored_even(mirrored)
+                .show_at(ui, canvas_rect)
+        })
+        .inner;
 
     if crate::table_resize::measuring(app, ui.ctx(), pi) {
         let bar = output.ruler.edit.response.rect;
@@ -138,8 +146,7 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
             }
         });
     }
-    let same_section = layout.pages.get(caret_pi).is_some_and(|p| p.section == page.section);
-    if on_caret_page || same_section {
+    if margins_editable {
         drive(app, &output.margins.edit.events, |app, id, v, _| {
             if let Some(p) = margin_params(&edges, v) {
                 live(app, id, |a| {

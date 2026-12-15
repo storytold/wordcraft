@@ -267,6 +267,33 @@ fn rulers_stay_shown_when_caret_page_is_scrolled_out_of_view() {
     assert!(visible.min.x <= left && left < right && right <= visible.max.x, "rulers align with the visible page");
 }
 
+/// The margin handles over a page of another section than the caret's are disabled, as `layout.margins` edits the
+/// caret's section: a drag there would follow the pointer and change nothing.
+#[test]
+fn margin_handles_of_another_sections_page_are_disabled() {
+    use egui_kittest::kittest::NodeT;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "One"})).unwrap();
+    a.run("layout.break", json!({"kind": "nextPage"})).unwrap();
+    a.run("text.insert", json!({"text": "Two"})).unwrap();
+    a.run("view.ruler", json!({"value": true})).unwrap();
+    a.run("edit.goto", json!({"page": 1})).unwrap();
+    let mut h = window(a);
+    h.run_steps(4);
+    assert_eq!(h.state().session.page_hint, 0);
+    assert!(!h.get_by_label("Left Margin").accesskit_node().is_disabled(), "the caret's own page edits its margins");
+
+    // Scroll to the second page, which is the next section, leaving the caret in the first.
+    let page_h = h.state().canvas.shown.pages[0].rect.height();
+    h.state_mut().canvas.view.offset.1 += f64::from(page_h) * 1.5;
+    h.run_steps(4);
+    assert_eq!(h.state().session.page_hint, 0, "caret remains on page 1");
+    assert!(h.state().canvas.shown.pages.iter().all(|p| p.page != 0), "page 1 is scrolled out of view");
+    let layout_sections: Vec<usize> = h.state_mut().session.layout().pages.iter().map(|p| p.section).collect();
+    assert_ne!(layout_sections[0], layout_sections[1], "the pages are in different sections");
+    assert!(h.get_by_label("Left Margin").accesskit_node().is_disabled(), "another section's margins are not editable");
+}
+
 /// Tab stops on the ruler: the corner selector picks the kind, a click sets a stop, dragging
 /// moves it, dragging it off clears it, and each gesture is one undo step.
 #[test]
