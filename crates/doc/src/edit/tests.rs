@@ -651,7 +651,7 @@ fn cross_document_paste_combines_note_and_body_alloc_warnings_into_one() {
         crate::test_log::warnings(|| d.adopt_with_allocator(make_src(), false, &mut |_, _| Err(DocError::Invalid("no free part id".into()))));
     assert!(during_adopt.is_empty(), "adopt_with must defer note alloc warnings to paste: {during_adopt:?}");
     let (_, during_insert) = crate::test_log::warnings(|| {
-        d.insert_fragment_with(&Pos::body(0, 1), &frag, &mut |_, _| Err(DocError::Invalid("no free part id".into()))).unwrap()
+        d.insert_fragment_with(&Pos::body(0, 1), &frag, false, &mut |_, _| Err(DocError::Invalid("no free part id".into()))).unwrap()
     });
     assert_eq!(during_insert.len(), 1, "insert_fragment must log one combined warning: {during_insert:?}");
     assert!(during_insert[0].starts_with("adopt_text_box: 3 text boxes are left empty"), "{during_insert:?}");
@@ -729,8 +729,9 @@ fn deferred_adoptions_warn_only_for_the_fragment_inserted() {
     });
     assert!(during_adopt.is_empty(), "{during_adopt:?}");
 
-    let (_, first_paste) =
-        crate::test_log::warnings(|| d.insert_fragment_with(&Pos::body(0, 0), &first, &mut |_, _| Err(DocError::Invalid("body".into()))).unwrap());
+    let (_, first_paste) = crate::test_log::warnings(|| {
+        d.insert_fragment_with(&Pos::body(0, 0), &first, false, &mut |_, _| Err(DocError::Invalid("body".into()))).unwrap()
+    });
     assert_eq!(first_paste.len(), 1, "{first_paste:?}");
     assert!(first_paste[0].starts_with("adopt_text_box: 2 text boxes are left empty"), "{first_paste:?}");
     assert!(first_paste[0].contains("first note"), "{first_paste:?}");
@@ -1885,9 +1886,38 @@ fn pasted_floats_go_above_existing_ones_not_hidden_and_keep_their_order() {
 #[test]
 fn pasted_floats_without_an_order_stack_above_those_before_them() {
     // In the source the second one (no order) is drawn above the first (9).
-    let (pasted, rest) = paste_floats(vec![floating(4, false)], vec![floating(9, false), floating(0, false)]);
+    let (pasted, rest) = paste_floats(vec![floating(40, false)], vec![floating(9, false), floating(0, false)]);
     assert!(pasted[1] > pasted[0], "{pasted:?}");
     assert!(pasted[0] > rest[0]);
+}
+
+#[test]
+fn pasted_floats_already_on_top_and_unordered_ones_are_left_alone() {
+    // Nothing to put them above: they keep the order they have (none).
+    assert_eq!(paste_floats(vec![], vec![floating(0, false)]), (vec![0], vec![]));
+    // Pasted after unordered ones they are drawn on top, and saved above them in document order.
+    let (mut d, def) = (Document::new(), CharProps::default());
+    put_objects(&mut d, &Path::top(0), &[(floating(0, false), &def), (floating(0, false), &def)]);
+    let mut src = Document::new();
+    put_objects(&mut src, &Path::top(0), &[(floating(0, false), &def)]);
+    let end = d.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+    d.insert_fragment(&Pos::body(0, end), &src.body_fragment()).unwrap();
+    assert_eq!(zs(&d, &Path::top(0)), vec![0, 0, 0]);
+    // Already above the stored orders: not renumbered.
+    assert_eq!(paste_floats(vec![floating(3, false)], vec![floating(5, false)]), (vec![5], vec![3]));
+}
+
+#[test]
+fn pasted_floats_count_those_anchored_in_hidden_text_only_when_it_is_shown() {
+    let (hid, def) = (CharProps { hidden: Some(true), ..Default::default() }, CharProps::default());
+    let mut src = Document::new();
+    put_objects(&mut src, &Path::top(0), &[(floating(0, false), &def)]);
+    for (shown, want) in [(false, vec![2, 300, 1]), (true, vec![301, 300, 300])] {
+        let mut d = Document::new();
+        put_objects(&mut d, &Path::top(0), &[(floating(300, false), &hid), (floating(0, false), &def)]);
+        d.insert_fragment_shown(&Pos::body(0, 0), &src.body_fragment(), shown).unwrap();
+        assert_eq!(zs(&d, &Path::top(0)), want, "hidden text shown: {shown}");
+    }
 }
 
 #[test]
@@ -1909,7 +1939,7 @@ fn pasted_floats_follow_resolved_anchor_visibility_across_merge_paths() {
         (CharProps { hidden: Some(true), ..Default::default() }, CharProps { hidden: Some(false), ..Default::default() }, CharProps::default());
     let (p0, p1, p2, cell) = (Path::top(0), Path::top(1), Path::top(2), Path(vec![1, 0, 0, 0]));
     let mut src = Document::new();
-    put_objects(&mut src, &p0, &[(floating(0, false), &vis)]);
+    put_objects(&mut src, &p0, &[(floating(1, false), &vis)]);
     let mut d = Document::new();
     let mut ts = Style { id: "HiddenHdr".into(), kind: StyleKind::Table, ..Default::default() };
     ts.set_table_part(TablePart::FirstRow, PartFormat { chr: hid.clone(), ..Default::default() });
@@ -1932,7 +1962,7 @@ fn pasted_floats_follow_resolved_anchor_visibility_across_merge_paths() {
     assert!(cz[1] == 500 && cz[0] > cz[2] && cz[2] > 0 && cz[0] < 500, "{cz:?}");
     // Multi-block merge: left adopts HiddenPara; right excludes direct hidden anchors.
     d.insert_block(StoryRef::Body, &p2, Block::Para(Paragraph::new())).unwrap();
-    put_objects(&mut d, &p2, &[(floating(500, false), &def), (floating(0, false), &vis)]);
+    put_objects(&mut d, &p2, &[(floating(500, false), &def), (floating(3, false), &vis)]);
     let split = d.para(StoryRef::Body, &p2).unwrap().len();
     put_objects(&mut d, &p2, &[(floating(600, false), &hid), (floating(3, false), &def)]);
     src.para_mut(StoryRef::Body, &p0).unwrap().props.style = Some("HiddenPara".into());
@@ -1941,6 +1971,6 @@ fn pasted_floats_follow_resolved_anchor_visibility_across_merge_paths() {
     put_objects(&mut src, &p1, &[(floating(7, false), &hid), (floating(2, false), &def)]);
     d.insert_fragment(&Pos::body(2, split), &src.body_fragment()).unwrap();
     let (lz, rz) = (zs(&d, &p2), zs(&d, &Path::top(3)));
-    assert!(lz[0] == 500 && lz[2] > lz[1] && lz[1] > 0 && lz[2] < 500, "{lz:?}");
+    assert!(lz[0] == 500 && lz[1] == 3 && lz[2] > 3 && lz[2] < 500, "{lz:?}");
     assert!(rz[0] == 7 && rz[2] == 600 && rz[1] > rz[3] && rz[1] < 600, "{rz:?}");
 }
