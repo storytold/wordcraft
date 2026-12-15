@@ -478,11 +478,11 @@ impl WordApp {
         let eff = fired_mods.effective(platform);
         let mod_shift = eff.cmd && eff.shift && !eff.alt && !eff.ctrl;
         let default = Binding::parse("Mod+Shift+V").ok().map(|binding| binding.trigger.chord);
-        let chord = std::mem::take(&mut self.canvas.mod_shift_v_pressed)
-            && mod_shift
+        let chord = mod_shift
             && craft::ui::runtime::commands::bindings(ctx, &CommandRef::new("edit.pasteFormat"))
                 .iter()
-                .any(|binding| Some(binding.trigger.chord.effective(platform)) == default);
+                .any(|binding| Some(binding.trigger.chord.effective(platform)) == default)
+            && std::mem::take(&mut self.canvas.mod_shift_v_pressed);
         if formatting && chord && self.canvas.paste_event_follows_chord && !std::mem::take(&mut self.canvas.paste_event_consumed_same_frame) {
             self.canvas.ignore_next_paste = true;
             self.canvas.paste_wait_since = Some(ctx.input(|i| i.time));

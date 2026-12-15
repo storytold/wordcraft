@@ -478,6 +478,22 @@ fn mod_shift_f_alongside_mod_shift_v_with_copied_format_leaves_later_paste_alone
     assert_eq!(body(h.state()), "source !", "a standalone paste right after Mod+Shift+F is not swallowed");
 }
 
+/// #10994: another `edit.pasteFormat` shortcut (F4) firing before `Mod+Shift+V` in the same
+/// batch must not consume `mod_shift_v_pressed` before the `Mod+Shift+V` command runs.
+#[test]
+fn f4_and_mod_shift_v_in_same_frame_keeps_mod_shift_v_text_fallback() {
+    let mut h = alt_frame_app();
+    h.state_mut()
+        .session
+        .keymap_mut()
+        .insert(craft::keymap::CommandRef::new("edit.pasteFormat").key(), vec!["Mod+Shift+V".to_string(), "F4".to_string()]);
+    offer(&h, vec![ClipItem::Text("zzz".into())]);
+    let chord = Modifiers { shift: true, ..mod_held() };
+    batch_frame(&mut h, vec![key_event(Key::F4, true, Modifiers::NONE), key_event(Key::F4, false, Modifiers::NONE), key_event(Key::V, true, chord)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::V, false, Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "zzz", "Mod+Shift+V still falls back to pasting text after F4 in the same batch");
+}
+
 /// A delayed browser paste followed immediately by typing in the same frame after Mod+Shift+V
 /// still suppresses the paired paste before typing runs.
 #[test]
