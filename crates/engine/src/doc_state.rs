@@ -108,9 +108,10 @@ pub struct FindState {
     pub match_suffix: bool,
     pub ignore_punct: bool,
     pub ignore_space: bool,
-    /// Matches from the last search: (start, end).
+    /// Matches from the last search: (start, end). Shared: [`Self::scoped_results`] copies them
+    /// for every command.
     #[serde(skip)]
-    pub results: Vec<(Pos, Pos)>,
+    pub results: std::sync::Arc<Vec<(Pos, Pos)>>,
     /// Revision and story of `results`; absent when Navigation has cleared its results.
     #[serde(skip)]
     pub results_revision: Option<(u64, StoryRef)>,
@@ -169,14 +170,14 @@ impl FindState {
             self.results_from = Some(key);
             self.results_gen = self.results_gen.wrapping_add(1);
         }
-        self.results = results;
+        self.results = results.into();
     }
 
     pub fn clear_results(&mut self) {
         self.results_revision = None;
         self.results_selection = None;
         if self.results_from.take().is_some() || !self.results.is_empty() {
-            self.results.clear();
+            self.results = Default::default();
             self.results_gen = self.results_gen.wrapping_add(1);
         }
     }
@@ -222,7 +223,7 @@ impl FindState {
 /// Find results set aside by [`FindState::stash_results`].
 #[derive(Debug)]
 pub struct StashedResults {
-    results: Vec<(Pos, Pos)>,
+    results: std::sync::Arc<Vec<(Pos, Pos)>>,
     revision: Option<(u64, StoryRef)>,
     selection: Option<(Pos, Pos)>,
     current: usize,

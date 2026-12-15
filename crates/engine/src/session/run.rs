@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use super::doc_state::{ColumnBlock, MathEdit, Selection, StashedResults, TypedWord};
 use super::ime_state::ImeCaretState;
 use super::snapshot_types::RunSnapshot;
@@ -758,7 +761,7 @@ struct Before {
 }
 
 type Painter = Option<(CharProps, Option<wordcraft_doc::props::ParaProps>, bool)>;
-type Pictures = (std::collections::HashMap<String, String>, std::collections::HashMap<String, crate::cmd::objects::PictureLook>);
+type Pictures = (Arc<HashMap<String, String>>, Arc<HashMap<String, crate::cmd::objects::PictureLook>>);
 type Replaced = (Vec<(String, String, Document)>, Option<std::path::PathBuf>, Option<String>, Option<crate::io::Password>);
 
 impl Before {

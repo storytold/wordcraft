@@ -127,7 +127,7 @@ impl Session {
                 found.retain(|(x, y)| x >= a && y <= b);
             }
             self.find.current = self.find.current.min(found.len().saturating_sub(1));
-            self.find.results = found;
+            self.find.results = found.into();
             self.find.results_revision = Some((self.rev, story));
         }
         &self.find.results

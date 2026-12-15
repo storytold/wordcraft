@@ -70,8 +70,8 @@ const FIELDS: &[Field] = &[
     ("bib_style", Edit, |s| format!("{:?}", s.bib_style), |s| s.bib_style.clear()),
     ("merge.record", Edit, |s| format!("{:?}", s.merge.record), |s| s.merge.record = 0),
     ("merge.preview", Edit, |s| format!("{:?}", s.merge.preview), |s| s.merge.preview = false),
-    ("originals", Edit, |s| format!("{:?}", s.originals), |s| s.originals.clear()),
-    ("picture_looks", Edit, |s| format!("{:?}", s.picture_looks), |s| s.picture_looks.clear()),
+    ("originals", Edit, |s| format!("{:?}", s.originals), |s| s.originals = Default::default()),
+    ("picture_looks", Edit, |s| format!("{:?}", s.picture_looks), |s| s.picture_looks = Default::default()),
     (
         "find",
         Edit,
@@ -144,8 +144,8 @@ fn full_session() -> Session {
     s.pending_ime_application_change = false;
     s.undo_evicted = 3;
     s.bib_style = "MLA".into();
-    s.originals.insert("drawn".into(), "original".into());
-    s.picture_looks.insert("drawn".into(), Default::default());
+    Arc::make_mut(&mut s.originals).insert("drawn".into(), "original".into());
+    Arc::make_mut(&mut s.picture_looks).insert("drawn".into(), Default::default());
     s.versions.push(("saved".into(), String::new(), Document::new()));
     s.path = Some("file.docx".into());
     s.file_name = Some("name".into());
@@ -188,6 +188,15 @@ fn scramble(s: &mut Session, v: &Value) -> CmdResult {
         s.add_document(Document::from_text("Other"));
     }
     if fails { Err(CmdError::Failed("refused".into())) } else { Ok(json!({})) }
+}
+
+#[test]
+fn the_copies_kept_for_every_command_share_what_can_be_large() {
+    let mut s = full_session();
+    s.find.results_selection = Some((Pos::body(0, 0), Pos::body(0, 1)));
+    let before = super::Before::of(&s, None);
+    assert!(Arc::ptr_eq(&before.pictures.0, &s.originals) && Arc::ptr_eq(&before.pictures.1, &s.picture_looks));
+    assert_eq!(Arc::strong_count(&s.find.results), 2);
 }
 
 #[test]

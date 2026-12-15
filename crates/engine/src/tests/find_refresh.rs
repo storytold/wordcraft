@@ -110,7 +110,7 @@ fn replacement_keeps_cleared_navigation_results_empty() {
     for selected_match in [true, false] {
         let mut s = crate::Session::new(Document::from_text("cat cat cat"));
         run(&mut s, "edit.find", json!({"text": "cat"}));
-        s.find.results.clear();
+        s.find.results = Default::default();
         s.find.results_revision = None;
         if !selected_match {
             run(&mut s, "caret.docStart", json!({}));
