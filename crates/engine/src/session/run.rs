@@ -301,6 +301,7 @@ impl Session {
                 self.forget_note(spec.mutates, noted_before);
             }
             return self.finish_elsewhere(
+            return self.finish_elsewhere(
                 ElsewhereContext {
                     home,
                     mark,
@@ -312,6 +313,8 @@ impl Session {
                     pending_application_change_before,
                     move_before,
                 },
+                result,
+            );
                 result,
             );
         }
