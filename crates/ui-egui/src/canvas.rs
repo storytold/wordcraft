@@ -863,13 +863,26 @@ fn paper_color(app: &WordApp) -> Color32 {
 /// (#10132 cross-frame finding 4897954041).
 pub(crate) fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
     let was_held = app.canvas.secondary_press_pending;
-    let origin_before = app.canvas.secondary_press_origin.map(|(p, _)| p);
-    let (press, release, _time, held, consumed, max_drag, release_drag) = ctx.input(|i| {
+    let origin_state_before = app.canvas.secondary_press_origin;
+    let origin_before = origin_state_before.map(|(p, _)| p);
+    let (press, release, _time, held, consumed, max_drag, release_drag, eligible_pending, cancelled, release_completed) = ctx.input(|i| {
         let time = i.time;
         let mut press = None;
         let mut release = false;
         let mut held = was_held;
         let mut consumed = false;
+        // A release already completed in this batch is a separate gesture from a later press that
+        // focus loss may cancel (#10132 local review).
+        let mut release_completed = false;
+        // Only a press that has survived to this frame may authorize a stored-base release. A
+        // focus loss before the release invalidates the press held from the previous frame even
+        // though `was_held` was true on entry (#10132 local review).
+        let mut eligible_pending = was_held;
+        // egui-winit sends WindowFocused(false) on focus loss but no synthetic button release.
+        // Without this, a press made before switching windows survives and a later release pairs
+        // with it to move the menu. Cancel the held press and its travel on focus loss
+        // (#10132 re-review).
+        let mut cancelled = false;
         // The origin for this frame's movement is a fresh press if there is one, else the press
         // held from an earlier frame. Track the farthest the pointer got from it while held, so
         // an out-and-back drag (ends where it began) is still a drag (#10132 re-review).
@@ -897,6 +910,7 @@ pub(crate) fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
                         release = true;
                         if held {
                             release_drag = max_drag;
+                            release_completed = true;
                             consumed = true;
                             held = false;
                         }
@@ -907,10 +921,29 @@ pub(crate) fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
                         max_drag = max_drag.max(o.distance(*pos));
                     }
                 }
+                egui::Event::WindowFocused(false) if held => {
+                    // Cancel at the event's position, not after the loop: a fresh press later in
+                    // the same batch (after focus returns) must survive (#10132 local review).
+                    // A completed release earlier in the batch has no held press to cancel; its
+                    // locked travel must survive a later focus change.
+                    cancelled = true;
+                    origin = None;
+                    held = false;
+                    max_drag = 0.0;
+                    press = None;
+                    eligible_pending = false;
+                    // A release earlier in this batch has already locked its own travel and
+                    // eligibility. Cancelling this held press must not rewrite that gesture.
+                    if !release_completed {
+                        release = false;
+                        release_drag = 0.0;
+                        consumed = false;
+                    }
+                }
                 _ => {}
             }
         }
-        (press, release, time, held, consumed, max_drag, release_drag)
+        (press, release, time, held, consumed, max_drag, release_drag, eligible_pending, cancelled, release_completed)
     });
     app.canvas.secondary_press_max_drag = max_drag;
     if release {
@@ -924,16 +957,32 @@ pub(crate) fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
     // repeated layout passes in one pass never rotate the base twice.
     app.canvas.secondary_press_seq = app.canvas.secondary_press_seq.wrapping_add(1);
     let seq = app.canvas.secondary_press_seq;
-    if app.canvas.secondary_press_base_seq != Some(seq) {
+    if cancelled {
+        // Focus loss invalidates the currently held press, at the cancellation point rather than
+        // after the batch: a later press in the same batch is a new gesture and must survive
+        // (#10132 local review).
+        app.canvas.secondary_press_origin = None;
+    }
+    if release_completed {
+        // The release belongs to the press that was held on entry, even if a later press in the
+        // batch was cancelled by focus loss. Keep that pairing base for this frame's fallback.
+        if app.canvas.secondary_press_base_seq != Some(seq) {
+            app.canvas.secondary_press_release_base = origin_state_before;
+            app.canvas.secondary_press_base_seq = Some(seq);
+        }
+    } else if cancelled {
+        app.canvas.secondary_press_release_base = None;
+    } else if app.canvas.secondary_press_base_seq != Some(seq) {
         app.canvas.secondary_press_release_base = app.canvas.secondary_press_origin;
         app.canvas.secondary_press_base_seq = Some(seq);
     }
     // Track whether the button is still held so a long hold does not expire its press. A release
-    // consumes the pending press; cancellation is a release event too (#10132 finding 4901369388).
-    // Keep the consumed value separate from the state after the frame: a release followed by a
-    // fresh press in the same batch must not let the old release clear the new press's pending
-    // flag, nor should the new press make a three-second hold look stale (#10132 review 6322943177).
-    app.canvas.secondary_press_release_pending = was_held || consumed;
+    // consumes the pending press; a focus loss invalidates it even when `was_held` was true on
+    // entry (#10132 local review). Keep the consumed value separate from the state after the frame:
+    // a release followed by a fresh press in the same batch must not let the old release clear the
+    // new press's pending flag, nor should the new press make a three-second hold look stale
+    // (#10132 review 6322943177).
+    app.canvas.secondary_press_release_pending = eligible_pending || consumed;
     app.canvas.secondary_press_pending = held;
     if let Some(press) = press {
         app.canvas.secondary_press_origin = Some(press);
@@ -969,10 +1018,15 @@ fn secondary_release_at(
             } => Some((idx, *pos)),
             _ => None,
         })?;
-        let press = i
-            .events
+        // A focus loss breaks the gesture: a later release must not pair with a press from
+        // before it, whether that press was in this batch or held from an earlier frame
+        // (#10132 local review). A press after focus returns is still eligible.
+        let after_focus_loss = i.events[..release_idx]
             .iter()
-            .take(release_idx)
+            .rposition(|e| matches!(e, egui::Event::WindowFocused(false)))
+            .map_or(0, |idx| idx + 1);
+        let press = i.events[after_focus_loss..release_idx]
+            .iter()
             .rev()
             .find_map(|event| match event {
                 egui::Event::PointerButton {
@@ -984,10 +1038,11 @@ fn secondary_release_at(
                 _ => None,
             })
             .or_else(|| {
-                // Only an unconsumed press may authorize the release. `press_pending` is true for
-                // a press held across frames; an already-consumed press stays in the stored base
-                // for ordering checks but must never be paired again (#10132 finding 4907628712).
-                stored_press.and_then(|(p, _)| press_pending.then_some(p))
+                // Only an unconsumed press may authorize the release, and only when no focus
+                // loss came after it. `press_pending` is true for a press held across frames;
+                // an already-consumed press stays in the stored base for ordering checks but
+                // must never be paired again (#10132 finding 4907628712).
+                (after_focus_loss == 0).then_some(stored_press).flatten().and_then(|(p, _)| press_pending.then_some(p))
             })?;
         Some((release, press))
     })

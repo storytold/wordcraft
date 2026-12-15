@@ -1232,38 +1232,98 @@ fn read_mode_pointer_menu_is_read_only() {
     }
 }
 
-/// The field branch has the same read-only contract: an imported TOC is a range field, so a
-/// Read Mode caret inside it must not offer Update Field / Edit Field / Toggle Field Codes either
+/// A caret position whose selection holds a field. `range` asks for the imported field form:
+/// `FieldStart` … `FieldEnd`, as the DOCX reader keeps an imported TOC (#10132 re-review).
+fn caret_in_selected_field(h: &mut H, range: bool) -> Pos {
+    let paras: Vec<(usize, usize)> = h
+        .state()
+        .session
+        .doc
+        .body
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| b.as_para().map(|p| (i, p.len())))
+        .collect();
+    for (para, len) in paras {
+        for off in 0..=len {
+            let pos = Pos::body(para, off);
+            h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(pos.clone()));
+            let selected = wordcraft_engine::cmd::fields::selected(&h.state().session);
+            let hit = if range {
+                selected.iter().any(|f| f.end.is_some() && f.instr.starts_with("TOC"))
+            } else {
+                selected.iter().any(|f| f.end.is_none())
+            };
+            if hit {
+                return pos;
+            }
+        }
+    }
+    panic!("no {} field to select", if range { "range" } else { "simple" });
+}
+
+/// A document-shaped imported TOC: the markers the DOCX reader leaves around the cached result,
+/// with no engine TOC heading to convert it back on load (#10132 re-review).
+fn imported_toc_range_window() -> (H, Pos) {
+    use wordcraft_doc::para::InlineObject;
+    use wordcraft_doc::props::CharProps;
+
+    let mut doc = wordcraft_doc::Document::from_text("Imported TOC entry\nAlpha");
+    {
+        let p = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let n = p.len();
+        p.insert_object(n, InlineObject::FieldEnd, &CharProps::default()).unwrap();
+        p.insert_object(
+            0,
+            InlineObject::FieldStart { instr: r#"TOC \o "1-2" \h"#.into(), locked: false, dirty: false },
+            &CharProps::default(),
+        )
+        .unwrap();
+    }
+    let mut a = WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
+    a.run("view.readMode", json!({})).unwrap();
+    let mut h = window(a);
+    steps(&mut h, 2);
+    let at_field = caret_in_selected_field(&mut h, true);
+    (h, at_field)
+}
+
+/// With the caret on a field, Read Mode is a reading menu: Copy stays and every field-editing row
+/// stays out, whether the field is the simple one made by Insert TOC or an imported range.
+fn assert_read_mode_hides_field_editing_rows(h: &mut H, at_field: &Pos, range: bool) {
+    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(at_field.clone()));
+    steps(h, 2);
+    let selected = wordcraft_engine::cmd::fields::selected(&h.state().session);
+    if range {
+        assert!(
+            selected.iter().any(|f| f.end.is_some() && f.instr.starts_with("TOC")),
+            "the selected field is the imported TOC range: {selected:?}"
+        );
+    } else {
+        assert!(selected.iter().any(|f| f.end.is_none()), "the selected field is the simple TOC field: {selected:?}");
+    }
+    h.state_mut().canvas.context_request = Some(crate::canvas::context_menu::ContextAsk::AtCaret);
+    steps(h, 3);
+    assert!(h.state().canvas.context_menu_open, "the Read Mode menu opens");
+    assert!(menu_has(h, "Copy"), "Copy stays available in Read Mode");
+    for label in ["Update Field", "Edit Field…", "Toggle Field Codes"] {
+        assert!(!menu_has(h, label), "{label} must not be in the Read Mode menu");
+    }
+}
+
+/// The field branch has the same read-only contract as plain TOC text: a simple TOC field and an
+/// imported TOC range must not offer Update Field / Edit Field / Toggle Field Codes in Read Mode
 /// (#10132 re-review). Copy stays available and Page View keeps every field row.
 #[test]
 fn read_mode_hides_field_editing_rows() {
     let (mut h, _) = toc_window();
     h.state_mut().run("view.readMode", json!({})).unwrap();
     steps(&mut h, 6);
-    let paras: Vec<(usize, usize)> = h.state().session.doc.body.iter().enumerate()
-        .filter_map(|(i, b)| b.as_para().map(|p| (i, p.plain_text().len())))
-        .collect();
-    let mut at_field = None;
-    'search: for (para, len) in paras {
-        for off in 0..=len {
-            let pos = Pos::body(para, off);
-            h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(pos.clone()));
-            if !wordcraft_engine::cmd::fields::selected(&h.state().session).is_empty() {
-                at_field = Some(pos);
-                break 'search;
-            }
-        }
-    }
-    let at_field = at_field.expect("the TOC document has a field to select");
-    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(at_field.clone()));
-    steps(&mut h, 2);
-    h.state_mut().canvas.context_request = Some(crate::canvas::context_menu::ContextAsk::AtCaret);
-    steps(&mut h, 3);
-    assert!(h.state().canvas.context_menu_open, "the Read Mode menu opens");
-    assert!(menu_has(&h, "Copy"), "Copy stays available in Read Mode");
-    for label in ["Update Field", "Edit Field…", "Toggle Field Codes"] {
-        assert!(!menu_has(&h, label), "{label} must not be in the Read Mode menu");
-    }
+    let at_field = caret_in_selected_field(&mut h, false);
+    assert_read_mode_hides_field_editing_rows(&mut h, &at_field, false);
+
+    let (mut h, at_field) = imported_toc_range_window();
+    assert_read_mode_hides_field_editing_rows(&mut h, &at_field, true);
 }
 
 /// #2182: after Update Field has refreshed a table of contents once, the context menu on it

@@ -4427,6 +4427,119 @@ fn a_new_press_after_release_keeps_the_released_gestures_drag() {
     );
 }
 
+/// Losing window focus cancels a held secondary press: egui-winit sends no synthetic button
+/// release, so a later release must not pair with the pre-focus press to move the menu
+/// (#10132 re-review).
+#[test]
+fn losing_focus_cancels_the_held_secondary_press() {
+    let ctx = egui::Context::default();
+    let a = egui::pos2(200.0, 200.0);
+    let btn = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+    };
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    // Frame 1: press and hold at A.
+    ctx.input_mut(|i| i.events = vec![btn(a, true)]);
+    super::track_secondary_press(&mut app, &ctx);
+    assert!(app.canvas.secondary_press_pending, "the press is held");
+    // Frame 2: the window loses focus (no synthetic release).
+    ctx.input_mut(|i| i.events = vec![egui::Event::WindowFocused(false)]);
+    super::track_secondary_press(&mut app, &ctx);
+    assert!(!app.canvas.secondary_press_pending, "focus loss drops the held press");
+    assert!(app.canvas.secondary_press_origin.is_none(), "and its origin");
+    assert!(app.canvas.secondary_press_release_base.is_none(), "and its release base");
+    // Frame 3: a release after focus returns must pair with nothing.
+    ctx.input_mut(|i| i.events = vec![btn(a, false)]);
+    assert!(
+        super::secondary_release_at(&ctx, app.canvas.secondary_press_release_base, app.canvas.secondary_press_release_pending).is_none(),
+        "a post-focus release must not resurrect the cancelled press"
+    );
+}
+
+/// The release scanners must stop at the focus-loss boundary even when the event batch still
+/// contains the pre-focus press and a caller offers it as a stored base (#10132 local review).
+#[test]
+fn a_release_after_focus_loss_does_not_pair_across_the_cancellation() {
+    let ctx = egui::Context::default();
+    let a = egui::pos2(200.0, 200.0);
+    let btn = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+    };
+    ctx.input_mut(|i| {
+        i.events = vec![btn(a, true), egui::Event::WindowFocused(false), egui::Event::WindowFocused(true), btn(a, false)]
+    });
+    assert!(
+        super::secondary_release_at(&ctx, Some((a, 0.0)), true).is_none(),
+        "focus loss breaks the press/release pair"
+    );
+}
+
+/// Cancellation is applied where focus is lost, not as a trailing reset: a fresh press later in
+/// the same batch is a new gesture and can still authorize the next frame's release (#10132 local
+/// review).
+#[test]
+fn a_press_after_focus_return_survives_the_same_batch() {
+    let ctx = egui::Context::default();
+    let a = egui::pos2(200.0, 200.0);
+    let b = egui::pos2(500.0, 500.0);
+    let btn = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+    };
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    ctx.input_mut(|i| i.events = vec![btn(a, true)]);
+    super::track_secondary_press(&mut app, &ctx);
+    ctx.input_mut(|i| i.events = vec![egui::Event::WindowFocused(false), egui::Event::WindowFocused(true), btn(b, true)]);
+    super::track_secondary_press(&mut app, &ctx);
+    assert_eq!(app.canvas.secondary_press_origin.map(|(pos, _)| pos), Some(b), "the later press is the new origin");
+    assert!(app.canvas.secondary_press_pending, "and it stays held");
+
+    ctx.input_mut(|i| i.events = vec![btn(b, false)]);
+    super::track_secondary_press(&mut app, &ctx);
+    assert_eq!(
+        super::secondary_release_at(&ctx, app.canvas.secondary_press_release_base, app.canvas.secondary_press_release_pending),
+        Some((b, b)),
+        "the fresh press authorizes its own release"
+    );
+}
+
+/// A focus change after a completed release does not cancel that gesture: its out-and-back travel
+/// was already locked and the release scanners still pair it (#10132 local review).
+#[test]
+fn focus_loss_after_a_release_keeps_the_completed_drag() {
+    let ctx = egui::Context::default();
+    let a = egui::pos2(200.0, 200.0);
+    let far = egui::pos2(320.0, 200.0);
+    let btn = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+    };
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    ctx.input_mut(|i| i.events = vec![btn(a, true), egui::Event::PointerMoved(far), egui::Event::PointerMoved(a)]);
+    super::track_secondary_press(&mut app, &ctx);
+    ctx.input_mut(|i| i.events = vec![btn(a, false), egui::Event::WindowFocused(false)]);
+    super::track_secondary_press(&mut app, &ctx);
+    assert!(super::secondary_drag_exceeded(&app, a, a), "focus loss after the release keeps its travel");
+}
+
+/// A later press cancelled by focus loss must not erase an earlier completed drag in the same
+/// batch: the fallback still sees the first press/release pair and its locked travel
+/// (#10132 local review).
+#[test]
+fn cancelling_a_later_press_keeps_the_earlier_completed_drag() {
+    let ctx = egui::Context::default();
+    let a = egui::pos2(200.0, 200.0);
+    let far = egui::pos2(320.0, 200.0);
+    let b = egui::pos2(500.0, 500.0);
+    let btn = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+    };
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    ctx.input_mut(|i| i.events = vec![btn(a, true), egui::Event::PointerMoved(far), egui::Event::PointerMoved(a)]);
+    super::track_secondary_press(&mut app, &ctx);
+    ctx.input_mut(|i| i.events = vec![btn(a, false), btn(b, true), egui::Event::WindowFocused(false)]);
+    super::track_secondary_press(&mut app, &ctx);
+    assert!(super::secondary_drag_exceeded(&app, a, a), "cancelling the later press keeps the first gesture's drag");
+}
+
 /// A secondary release on a menu row is not a document click. The fallback that moves an already
 /// open canvas menu must exclude the row-menu overlay family, or right-clicking a row both moved
 /// A release pairs with the press BEFORE it in the same event batch, not a later press.

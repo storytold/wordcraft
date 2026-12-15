@@ -151,15 +151,25 @@ fn secondary_release_at(ctx: &egui::Context) -> Option<(usize, Pos2)> {
 /// right click on that heading (#10132 review finding 4907628739).
 fn secondary_press_before(ctx: &egui::Context, release_idx: usize) -> Option<(usize, Pos2)> {
     ctx.input(|i| {
-        i.events.iter().take(release_idx).enumerate().rev().find_map(|(idx, event)| match event {
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Secondary,
-                pressed: true,
-                ..
-            } => Some((idx, *pos)),
-            _ => None,
-        })
+        // Focus loss drops the gesture: only a press after the last cancellation may pair with
+        // this release. A press after focus returns is still eligible (#10132 local review).
+        let after_focus_loss = i.events[..release_idx]
+            .iter()
+            .rposition(|e| matches!(e, egui::Event::WindowFocused(false)))
+            .map_or(0, |idx| idx + 1);
+        i.events[after_focus_loss..release_idx]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, event)| match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    ..
+                } => Some((after_focus_loss + idx, *pos)),
+                _ => None,
+            })
     })
 }
 
@@ -167,7 +177,14 @@ fn secondary_press_before(ctx: &egui::Context, release_idx: usize) -> Option<(us
 /// by the canvas tracker before any pane draws. A completed click leaves the base populated but
 /// clears `secondary_press_release_pending`; reusing that stale base could retarget a
 /// keyboard-opened Section menu without a new click (#10132 local review).
-fn held_secondary_press(app: &WordApp) -> Option<Pos2> {
+fn held_secondary_press(app: &WordApp, ctx: &egui::Context, release_idx: usize) -> Option<Pos2> {
+    // The stored base is from before this batch. A focus loss before the release invalidates it
+    // too, not just a press found in `i.events`; otherwise an unrelated old press could retarget
+    // the Section menu (#10132 local review).
+    let cancelled = ctx.input(|i| i.events[..release_idx].iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
+    if cancelled {
+        return None;
+    }
     app.canvas
         .secondary_press_release_pending
         .then(|| app.canvas.secondary_press_release_base.map(|(pos, _)| pos))
@@ -497,7 +514,7 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         && section_menu_open(ctx, menu_id)
         && let Some((release_idx, at)) = secondary
         && !app.row_menu_body_contains(ui.ctx(), at)
-        && let Some(press) = secondary_press_before(ctx, release_idx).map(|(_, p)| p).or_else(|| held_secondary_press(app))
+        && let Some(press) = secondary_press_before(ctx, release_idx).map(|(_, p)| p).or_else(|| held_secondary_press(app, ctx, release_idx))
         && !crate::canvas::secondary_drag_exceeded(app, at, press)
         && !app.row_menu_body_contains(ui.ctx(), press)
         && let Some(shown) = out.shown.iter().find(|shown| shown.rect.contains(at) && shown.rect.contains(press))
@@ -966,9 +983,13 @@ mod tests {
         h.run_steps(3);
         assert!(h.query_by_label("Select Section").is_some(), "right-clicking opens the menu");
 
-        let mut shifted = outline_doc();
-        shifted.body.remove(0);
-        h.state_mut().session = wordcraft_engine::Session::new(shifted);
+        // Edit the existing document in place so only the outline changes. Replacing the Session
+        // also changes document_id, which the sibling test covers, and would hide a regression
+        // where the outline hash guard is removed (#10132 re-review).
+        let id_before = h.state().session.document_id();
+        h.state_mut().session.doc.body.remove(0);
+        h.state_mut().session.relayout();
+        assert_eq!(h.state().session.document_id(), id_before, "an in-place edit keeps the document id");
         h.run_steps(3);
         assert!(h.query_by_label("Select Section").is_none(), "an outline change dismisses the stale section menu");
     }
@@ -1006,5 +1027,58 @@ mod tests {
         assert!(clear_section_menu_state(&ctx, id), "the shared helper finds the stored state");
         assert!(!clear_section_menu_state(&ctx, id), "and removes it");
         ctx.data(|d| assert!(d.get_temp::<SectionMenuState>(id).is_none()));
+    }
+
+    /// The nav fallback uses the same gesture boundary as the canvas: a focus loss drops the
+    /// pre-focus press, while a press after focus returns can still pair with its release
+    /// (#10132 local review).
+    #[test]
+    fn a_nav_release_does_not_pair_across_focus_loss() {
+        let ctx = egui::Context::default();
+        let a = egui::pos2(200.0, 200.0);
+        let btn = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+        };
+        ctx.input_mut(|i| {
+            i.events = vec![btn(a, true), egui::Event::WindowFocused(false), egui::Event::WindowFocused(true), btn(a, false)]
+        });
+        assert!(super::secondary_press_before(&ctx, 3).is_none(), "focus loss breaks the nav press/release pair");
+    }
+
+    #[test]
+    fn a_nav_press_after_focus_return_is_still_paired() {
+        let ctx = egui::Context::default();
+        let a = egui::pos2(200.0, 200.0);
+        let b = egui::pos2(500.0, 500.0);
+        let btn = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+        };
+        ctx.input_mut(|i| {
+            i.events = vec![btn(a, true), egui::Event::WindowFocused(false), egui::Event::WindowFocused(true), btn(b, true), btn(b, false)]
+        });
+        assert_eq!(
+            super::secondary_press_before(&ctx, 4),
+            Some((3, b)),
+            "the nav fallback pairs the later press with its own release"
+        );
+    }
+
+    /// The stored press is also unusable after focus loss: an old heading origin must not be
+    /// borrowed to retarget the Section menu when a cancelled gesture releases elsewhere
+    /// (#10132 local review).
+    #[test]
+    fn a_nav_held_press_is_not_borrowed_across_focus_loss() {
+        let ctx = egui::Context::default();
+        let a = egui::pos2(200.0, 200.0);
+        let btn = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+        };
+        let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
+        app.canvas.secondary_press_release_base = Some((a, 0.0));
+        app.canvas.secondary_press_release_pending = true;
+        ctx.input_mut(|i| i.events = vec![egui::Event::WindowFocused(false), egui::Event::WindowFocused(true), btn(a, false)]);
+        assert!(super::held_secondary_press(&app, &ctx, 2).is_none(), "focus loss invalidates the stored base");
+        ctx.input_mut(|i| i.events = vec![btn(a, false)]);
+        assert_eq!(super::held_secondary_press(&app, &ctx, 0), Some(a), "an uninterrupted release may still borrow it");
     }
 }
