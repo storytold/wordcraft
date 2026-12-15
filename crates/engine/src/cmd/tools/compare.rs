@@ -2398,9 +2398,21 @@ struct TableBlockKey {
 }
 
 enum BlockKey {
-    Para { text: String, objects: Vec<ObjKey>, fmt: Option<Box<ParaFmtKey>>, links: Vec<(std::ops::Range<usize>, String)> },
+    Para { text: String, objects: Vec<ObjKey>, fmt: Option<Box<ParaFmtKey>>, links: Vec<LinkSegment> },
     Table(Box<TableBlockKey>),
     RawTable(Box<wordcraft_doc::table::Table>),
+}
+
+#[derive(PartialEq)]
+enum LinkSegment {
+    Text(std::ops::Range<usize>, String),
+    Object(usize, String),
+    /// Mixed targets on collapsed whitespace, or trimmed whitespace with a distinct target.
+    /// Only mixed runs retain their raw lengths, to distinguish where each target applies.
+    Whitespace {
+        offset: usize,
+        raw_runs: Vec<(usize, Option<String>)>,
+    },
 }
 
 fn obj_key_eq(a: &ObjKey, b: &ObjKey, seen: &mut std::collections::HashMap<(usize, usize), bool>) -> bool {
@@ -2665,6 +2677,78 @@ fn para_fmt_key_from_norm(p: &Paragraph, np: &NormalizedPara) -> ParaFmtKey {
         }
     }
     ParaFmtKey { props: p.props.formatting(), mark: p.mark.formatting(), runs }
+}
+
+/// Projects hyperlink targets onto the same normalized spans as the textbox paragraph key.
+fn para_link_key_from_norm(p: &Paragraph, np: &NormalizedPara) -> Vec<LinkSegment> {
+    fn push_text(links: &mut Vec<LinkSegment>, range: std::ops::Range<usize>, target: Option<&str>) {
+        if let Some(target) = target {
+            if let Some(LinkSegment::Text(prev, prev_target)) = links.last_mut()
+                && prev.end == range.start
+                && prev_target == target
+            {
+                prev.end = range.end;
+            } else {
+                links.push(LinkSegment::Text(range, target.to_owned()));
+            }
+        }
+    }
+
+    let mut side = SideProps::new(p);
+    let mut links = Vec::new();
+    let mut whitespace_runs: Vec<(usize, Option<&str>)> = Vec::new();
+    for (idx, span) in np.spans.iter().enumerate() {
+        match &span.kind {
+            NormSpanKind::Verbatim => {
+                side.for_each_slice(span.raw.clone(), |sub, props| {
+                    let start = span.norm.start + (sub.start - span.raw.start);
+                    push_text(&mut links, start..start + sub.len(), props.link.as_deref());
+                });
+            }
+            NormSpanKind::Scalar => {
+                push_text(&mut links, span.norm.clone(), side.run_props(span.raw.start).link.as_deref());
+            }
+            NormSpanKind::Object(_) => {
+                if let Some(target) = &side.run_props(span.raw.start).link {
+                    links.push(LinkSegment::Object(span.norm.start, target.clone()));
+                }
+            }
+            NormSpanKind::Whitespace => {
+                whitespace_runs.clear();
+                side.for_each_slice(span.raw.clone(), |sub, props| {
+                    let target = props.link.as_deref();
+                    if let Some((len, prev)) = whitespace_runs.last_mut()
+                        && *prev == target
+                    {
+                        *len += sub.len();
+                    } else {
+                        whitespace_runs.push((sub.len(), target));
+                    }
+                });
+                if let [(_, target)] = whitespace_runs.as_slice() {
+                    if !span.norm.is_empty() {
+                        push_text(&mut links, span.norm.clone(), *target);
+                        continue;
+                    }
+                    let adjacent = if idx == 0 {
+                        np.spans.get(1).map(|next| side.run_props_at(next.raw.start))
+                    } else {
+                        Some(side.run_props_at(np.spans[idx - 1].raw.end - 1))
+                    };
+                    if *target == adjacent.unwrap_or(&p.mark).link.as_deref() {
+                        continue;
+                    }
+                    whitespace_runs[0].0 = 0;
+                }
+                links.push(LinkSegment::Whitespace {
+                    offset: span.norm.start,
+                    raw_runs: whitespace_runs.iter().map(|&(len, target)| (len, target.map(str::to_owned))).collect(),
+                });
+            }
+            NormSpanKind::Expanded { .. } => {} // `ParaKey` normalization never expands objects.
+        }
+    }
+    links
 }
 
 /// Mode controlling how [`NormalizedPara::build`] handles inline object (`OBJ`) markers.
@@ -3786,27 +3870,15 @@ impl KeyBuilder {
         match b {
             Block::Para(p) => {
                 let objects = p.objects.iter().map(|o| self.obj_key_inner(parts, o, depth)).collect();
-                let (text, fmt) = if !self.track_fmt {
-                    (normalize_str_spans::<false>(&p.text, self.case, self.white_space, &[]).0, None)
-                } else {
-                    let np = NormalizedPara::build(p, self.case, self.white_space, NormMode::ParaKey);
-                    let fmt = Some(Box::new(para_fmt_key_from_norm(p, &np)));
-                    (np.norm, fmt)
-                };
-                let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-                for (range, props) in p.run_ranges() {
-                    if let Some(target) = &props.link {
-                        if let Some((prev, prev_target)) = links.last_mut()
-                            && prev.end == range.start
-                            && prev_target == target
-                        {
-                            prev.end = range.end;
-                        } else {
-                            links.push((range, target.clone()));
-                        }
-                    }
+                let has_links = p.runs.iter().any(|run| run.props.link.is_some());
+                if !self.track_fmt && !has_links && p.objects.is_empty() {
+                    let text = normalize_str_spans::<false>(&p.text, self.case, self.white_space, &[]).0;
+                    return BlockKey::Para { text, objects, fmt: None, links: Vec::new() };
                 }
-                BlockKey::Para { text, objects, fmt, links }
+                let np = NormalizedPara::build(p, self.case, self.white_space, NormMode::ParaKey);
+                let fmt = self.track_fmt.then(|| Box::new(para_fmt_key_from_norm(p, &np)));
+                let links = if has_links { para_link_key_from_norm(p, &np) } else { Vec::new() };
+                BlockKey::Para { text: np.norm, objects, fmt, links }
             }
             Block::Table(t) if table_depth < wordcraft_doc::table::MAX_TABLE_DEPTH => BlockKey::Table(Box::new(TableBlockKey {
                 controls: t.controls.clone(),

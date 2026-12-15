@@ -95,6 +95,121 @@ fn assert_textbox_link_endpoints(doc: &Document, bytes: &[u8], old_suffix: &str,
 }
 
 #[test]
+fn vml_textbox_key_ignores_normalized_length_changes_in_links() {
+    let dir = TempTestDir::new("textbox-normalized-link-length");
+    let path = dir.path("revised.docx");
+    for (a, b, case, whitespace) in [("A B", "A  B", true, false), ("ẞ", "ß", false, true)] {
+        for (old, new) in [(a, b), (b, a)] {
+            for (old_host, new_host) in [("", ""), ("Alpha ", "Beta ")] {
+                let linked = |text| format!(r#"<w:hyperlink w:anchor="target"><w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:hyperlink>"#);
+                let base = vml_textbox_with_host(old_host, &linked(old));
+                std::fs::write(&path, vml_textbox_with_host(new_host, &linked(new))).unwrap();
+                for formatting in [false, true] {
+                    let mut s = Session::new(wordcraft_docx::read(&base).unwrap());
+                    let result = s
+                        .run(
+                            "review.compare",
+                            &json!({
+                                "path": path, "whiteSpace": whitespace, "caseChanges": case, "formatting": formatting, "level": "word"
+                            }),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        result["changes"],
+                        json!(usize::from(old_host != new_host)),
+                        "{old:?} -> {new:?}, {old_host:?}, formatting={formatting}: {result}"
+                    );
+                    let shapes = body_shapes(&s.doc);
+                    assert_eq!(shapes.len(), 1);
+                    assert!(!shapes[0].0 && !shapes[0].1);
+                    let p = s.doc.parts[&shapes[0].2.unwrap()].blocks[0].as_para().unwrap();
+                    assert!(p.run_ranges().all(|(_, props)| props.link.as_deref() == Some("#target")
+                        && props.ins.is_none()
+                        && props.del.is_none()
+                        && props.fmt_change.is_none()));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn vml_textbox_key_tracks_link_moves_in_normalized_text() {
+    let dir = TempTestDir::new("textbox-normalized-link-move");
+    let path = dir.path("revised.docx");
+    let on_b = r#"<w:r><w:t xml:space="preserve">A  </w:t></w:r><w:hyperlink w:anchor="target"><w:r><w:t>B</w:t></w:r></w:hyperlink><w:r><w:t>C</w:t></w:r>"#;
+    let on_c = r#"<w:r><w:t>A B</w:t></w:r><w:hyperlink w:anchor="target"><w:r><w:t>C</w:t></w:r></w:hyperlink>"#;
+    for (old, new, old_link, new_link) in [(on_b, on_c, "B", "C"), (on_c, on_b, "C", "B")] {
+        for (old_host, new_host) in [("", ""), ("Alpha ", "Beta ")] {
+            let base = vml_textbox_with_host(old_host, old);
+            std::fs::write(&path, vml_textbox_with_host(new_host, new)).unwrap();
+            for formatting in [false, true] {
+                let mut s = Session::new(wordcraft_docx::read(&base).unwrap());
+                let result = s
+                    .run(
+                        "review.compare",
+                        &json!({
+                            "path": path, "whiteSpace": false, "formatting": formatting, "level": "word"
+                        }),
+                    )
+                    .unwrap();
+                assert!(result["changes"].as_u64().unwrap() > 0, "{old_link} -> {new_link}, {old_host:?}, formatting={formatting}: {result}");
+                let shapes = body_shapes(&s.doc);
+                assert_eq!(shapes.len(), 1);
+                assert!(!shapes[0].0 && !shapes[0].1);
+                let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+                for doc in [s.doc, reopened] {
+                    for (cmd, want) in [("review.rejectAll", old_link), ("review.acceptAll", new_link)] {
+                        let mut resolved = Session::new(doc.clone());
+                        resolved.run(cmd, &json!({})).unwrap();
+                        let shapes = body_shapes(&resolved.doc);
+                        assert_eq!(shapes.len(), 1);
+                        let p = resolved.doc.parts[&shapes[0].2.unwrap()].blocks[0].as_para().unwrap();
+                        let linked: Vec<_> = p.run_ranges().filter_map(|(range, props)| Some((&p.text[range], props.link.as_deref()?))).collect();
+                        assert_eq!(linked, [(want, "#target")], "{old_link} -> {new_link}, {old_host:?}, formatting={formatting}, {cmd}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn vml_textbox_key_distinguishes_targets_inside_collapsed_whitespace() {
+    let dir = TempTestDir::new("textbox-mixed-whitespace-links");
+    let path = dir.path("revised.docx");
+    let make_doc = |first, second| {
+        vml_textbox_with_host(
+            "",
+            &format!(
+                r#"<w:r><w:t>A</w:t></w:r><w:hyperlink w:anchor="{first}"><w:r><w:t xml:space="preserve"> </w:t></w:r></w:hyperlink><w:hyperlink w:anchor="{second}"><w:r><w:t xml:space="preserve"> </w:t></w:r></w:hyperlink><w:r><w:t>B</w:t></w:r>"#
+            ),
+        )
+    };
+    std::fs::write(&path, make_doc("second", "first")).unwrap();
+    let mut s = Session::new(wordcraft_docx::read(&make_doc("first", "second")).unwrap());
+    let result = s.run("review.compare", &json!({"path": path, "whiteSpace": false, "formatting": false})).unwrap();
+    assert!(result["changes"].as_u64().unwrap() > 0, "{result}");
+    for (cmd, first, second) in [("review.rejectAll", "#first", "#second"), ("review.acceptAll", "#second", "#first")] {
+        let mut resolved = Session::new(s.doc.clone());
+        resolved.run(cmd, &json!({})).unwrap();
+        let shapes = body_shapes(&resolved.doc);
+        assert_eq!(shapes.len(), 1);
+        let p = resolved.doc.parts[&shapes[0].2.unwrap()].blocks[0].as_para().unwrap();
+        assert_eq!(p.text, "A  B");
+        assert_eq!(p.props_of_char(1).link.as_deref(), Some(first), "{cmd}");
+        assert_eq!(p.props_of_char(2).link.as_deref(), Some(second), "{cmd}");
+    }
+}
+
+// Handwritten test markup, packaged with the shared VML test helper.
+fn vml_textbox_with_host(host: &str, runs: &str) -> Vec<u8> {
+    build_vml_docx(&format!(
+        r#"<w:p><w:r><w:t xml:space="preserve">{host}</w:t></w:r><w:r><w:pict><v:rect id="Rect1" style="width:200pt;height:40pt" filled="f" stroked="t"><v:textbox><w:txbxContent><w:p>{runs}</w:p></w:txbxContent></v:textbox></v:rect></w:pict></w:r></w:p>"#
+    ))
+}
+
+#[test]
 fn compare_section_split_requires_a_follower_that_survives_rejection() {
     let dir = TempTestDir::new("compare-section-pending-follower");
     let revised_path = dir.path("revised.docx");
