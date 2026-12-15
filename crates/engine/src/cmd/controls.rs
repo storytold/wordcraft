@@ -352,9 +352,10 @@ pub fn prepare_edit(s: &mut Session) -> Result<Option<CharProps>, CmdError> {
     Ok(Some(props))
 }
 
-/// Enter in a one-line plain text control does nothing.
+/// Enter in a one-line plain text control does nothing. A selection is replaced from its start,
+/// so that is where it counts, whichever way the selection was made.
 pub fn refuses_paragraph(s: &Session) -> bool {
-    s.doc.control_at(&s.sel.focus).is_some_and(|r| {
+    s.doc.control_at(&s.sel.ordered().0).is_some_and(|r| {
         matches!(r.control.kind, ControlKind::Text { multi_line: false } | ControlKind::CheckBox { .. } | ControlKind::DropDown { .. })
     })
 }
@@ -893,6 +894,25 @@ mod editing_tests {
             assert_eq!(s.doc.body.len(), paragraphs, "multi-line control: {multi_line}");
             let r = s.doc.control_at(&s.sel.focus).unwrap();
             assert_eq!(r.control.tag, "name", "still inside the control");
+        }
+    }
+
+    /// #9943 review: Shift+Enter (`text.lineBreak`) in a one-line control adds no line, and in a
+    /// multi-line one it breaks the line.
+    #[test]
+    fn a_line_break_does_nothing_in_a_one_line_control() {
+        for (multi_line, breaks) in [(false, 0), (true, 1)] {
+            let mut s = Session::new(wordcraft_doc::Document::new());
+            run(&mut s, "text.insert", json!({"text": "Name: "}));
+            run(&mut s, "developer.plainText", json!({"title": "Name", "tag": "name"}));
+            run(&mut s, "developer.properties", json!({"control": "name", "multiLine": multi_line}));
+            run(&mut s, "caret.right", json!({}));
+            run(&mut s, "text.insert", json!({"text": "Ada"}));
+            run(&mut s, "text.lineBreak", json!({}));
+            run(&mut s, "text.insert", json!({"text": "Lovelace"}));
+            let text = s.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().plain_text();
+            assert_eq!(text.matches('\n').count(), breaks, "multi-line control: {multi_line}: {text:?}");
+            assert!(text.contains("Ada") && text.contains("Lovelace"));
         }
     }
 

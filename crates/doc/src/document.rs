@@ -49,35 +49,6 @@ impl std::fmt::Debug for MediaIndex {
     }
 }
 
-/// Failed text-box part allocations recorded while adopting notes/comments, waiting to be merged
-/// into the body adoption summary of the same paste (#9918).
-#[derive(Clone, Default)]
-pub(crate) struct PendingBoxAlloc {
-    pub(crate) failed: usize,
-    pub(crate) error: Option<String>,
-}
-
-impl PendingBoxAlloc {
-    pub(crate) fn merge(&mut self, other: PendingBoxAlloc) {
-        self.failed = self.failed.saturating_add(other.failed);
-        if self.error.is_none() {
-            self.error = other.error;
-        }
-    }
-}
-
-impl PartialEq for PendingBoxAlloc {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-impl std::fmt::Debug for PendingBoxAlloc {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PendingBoxAlloc")
-    }
-}
-
 impl Default for Document {
     fn default() -> Self {
         Document::new()
@@ -105,7 +76,6 @@ impl Document {
             passthrough: BTreeMap::new(),
             glossary: Vec::new(),
             media_index: MediaIndex::default(),
-            pending_box_alloc: PendingBoxAlloc::default(),
             kept: Default::default(),
             missing_pictures: Default::default(),
             fit_state: None,
@@ -185,7 +155,6 @@ impl Document {
             passthrough,
             glossary,
             media_index: _,
-            pending_box_alloc: _,
             kept: _,
             missing_pictures: _,
             fit_state: _,
@@ -208,7 +177,6 @@ impl Document {
             passthrough: other_passthrough,
             glossary: other_glossary,
             media_index: _,
-            pending_box_alloc: _,
             kept: _,
             missing_pictures: _,
             fit_state: _,
@@ -510,7 +478,7 @@ impl Document {
     /// The body, then the text boxes, footnotes and endnotes it shows (nested ones too), in
     /// document order. Headers, footers, comments and stories nothing points at aren't included.
     pub fn counted_stories(&self) -> Vec<StoryRef> {
-        self.reachable(vec![StoryRef::Body], &notes_and_boxes)
+        self.reachable(vec![StoryRef::Body], &mut notes_and_boxes)
     }
 
     /// The stories a reader sees, in reading order: the body, then the headers and footers in
@@ -518,13 +486,18 @@ impl Document {
     /// a first-page or even-page header whose option is off, a linked text box's own text) and
     /// comment text aren't included.
     pub fn shown_stories(&self) -> Vec<StoryRef> {
+        self.shown_stories_with_text_boxes(InlineObject::text_boxes)
+    }
+
+    /// The same reading order and note/header reachability as [`Self::shown_stories`], with a
+    /// caller-provided list of text boxes to follow at each encountered drawing.
+    pub fn shown_stories_with_text_boxes(&self, mut text_boxes: impl FnMut(&InlineObject) -> Vec<u32>) -> Vec<StoryRef> {
         let followers: std::collections::BTreeSet<u32> = self.text_box_chains().into_iter().flat_map(|c| c.into_iter().skip(1)).collect();
-        let follow = |o: &InlineObject| {
-            let mut v = notes_and_boxes(o);
-            v.retain(|(id, _)| !followers.contains(id));
-            v
+        let mut follow = |o: &InlineObject| match o {
+            InlineObject::NoteRef { .. } => notes_and_boxes(o),
+            _ => text_boxes(o).into_iter().filter(|id| !followers.contains(id)).map(|id| (id, &[PartKind::TextBox][..])).collect(),
         };
-        let mut out = self.reachable(vec![StoryRef::Body], &follow);
+        let mut out = self.reachable(vec![StoryRef::Body], &mut follow);
         let mut seen: std::collections::BTreeSet<StoryRef> = out.iter().copied().collect();
         let mut roots = Vec::new();
         let mut root_seen = std::collections::BTreeSet::new();
@@ -546,12 +519,37 @@ impl Document {
                 }
             }
         }
-        for st in self.reachable(roots, &follow) {
+        for st in self.reachable(roots, &mut follow) {
             if seen.insert(st) {
                 out.push(st);
             }
         }
         out
+    }
+
+    /// The text box stories some box shows (in the body, another part or a shown text box),
+    /// nested ones too: the ones [`Document::prune_text_boxes`] keeps.
+    pub fn shown_text_boxes(&self) -> std::collections::BTreeSet<u32> {
+        self.shown_text_boxes_in(false)
+    }
+
+    /// [`Document::shown_text_boxes`] with every tracked change accepted: a box whose anchor is
+    /// only in a tracked deletion isn't counted.
+    pub fn accepted_text_boxes(&self) -> std::collections::BTreeSet<u32> {
+        self.shown_text_boxes_in(true)
+    }
+
+    fn shown_text_boxes_in(&self, accepted: bool) -> std::collections::BTreeSet<u32> {
+        let roots = std::iter::once(StoryRef::Body)
+            .chain(self.parts.iter().filter(|(_, p)| p.kind != PartKind::TextBox).map(|(id, _)| StoryRef::Part(*id)))
+            .collect();
+        let live = self.reachable_in(roots, &mut |o| o.text_boxes().into_iter().map(|id| (id, &[PartKind::TextBox][..])).collect(), accepted);
+        live.into_iter()
+            .filter_map(|s| match s {
+                StoryRef::Part(id) if self.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox) => Some(id),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Drop the text box stories no box shows any more (a deleted or cut box's text), nested
@@ -561,12 +559,9 @@ impl Document {
         if !self.parts.values().any(|p| p.kind == PartKind::TextBox) {
             return 0;
         }
-        let roots = std::iter::once(StoryRef::Body)
-            .chain(self.parts.iter().filter(|(_, p)| p.kind != PartKind::TextBox).map(|(id, _)| StoryRef::Part(*id)))
-            .collect();
-        let live = self.reachable(roots, &|o| o.text_boxes().into_iter().map(|id| (id, &[PartKind::TextBox][..])).collect());
+        let live = self.shown_text_boxes();
         let before = self.parts.len();
-        self.parts.retain(|id, p| p.kind != PartKind::TextBox || live.contains(&StoryRef::Part(*id)));
+        self.parts.retain(|id, p| p.kind != PartKind::TextBox || live.contains(id));
         let gone = before - self.parts.len();
         if gone > 0 {
             // A link to a box that went ends the chain there (its id may be reused).
@@ -717,7 +712,17 @@ impl Document {
 
     /// `roots`, then every story their objects lead to (`follow`: an object's story id and the
     /// part kinds that count), transitively, in the order found.
-    fn reachable(&self, roots: Vec<StoryRef>, follow: &dyn Fn(&InlineObject) -> Vec<(u32, &'static [PartKind])>) -> Vec<StoryRef> {
+    fn reachable(&self, roots: Vec<StoryRef>, follow: &mut dyn FnMut(&InlineObject) -> Vec<(u32, &'static [PartKind])>) -> Vec<StoryRef> {
+        self.reachable_in(roots, follow, false)
+    }
+
+    /// [`Self::reachable`]; `accepted`: the objects in tracked deletions don't lead anywhere.
+    fn reachable_in(
+        &self,
+        roots: Vec<StoryRef>,
+        follow: &mut dyn FnMut(&InlineObject) -> Vec<(u32, &'static [PartKind])>,
+        accepted: bool,
+    ) -> Vec<StoryRef> {
         let mut out = roots;
         let mut seen: std::collections::BTreeSet<StoryRef> = out.iter().copied().collect();
         let mut i = 0;
@@ -726,7 +731,11 @@ impl Document {
             let mut found = Vec::new();
             for b in self.story(s).into_iter().flatten() {
                 edit::each_para(b, 0, &mut |p| {
-                    found.extend(p.objects.iter().flat_map(follow));
+                    if accepted {
+                        found.extend(p.live_objects().into_iter().flat_map(&mut *follow));
+                    } else {
+                        found.extend(p.objects.iter().flat_map(&mut *follow));
+                    }
                 });
             }
             for (id, kinds) in found {

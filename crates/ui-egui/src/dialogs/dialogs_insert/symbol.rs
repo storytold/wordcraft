@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use super::{select_index, settled, word};
 use crate::WordApp;
 use crate::dialogs::host::{DialogHooks, Settle, open_with};
-use crate::widgets::font_box::font_picker;
+use crate::widgets::font_box::{font_picker, name_picked_face};
 
 // ---------------------------------------------------------------------------------------------
 // Symbol
@@ -600,7 +600,8 @@ fn symbol_page(ui: &mut Ui, form: &mut SymbolForm, catalog: Option<&Arc<Catalog>
         let mut family = form.shown_font().to_string();
         let shown = family.clone();
         Field::new(word("Font:")).show(ui, |ui, _| {
-            font_picker(word("Font:"), Bind::bound(&mut family), catalog, Bind::bound(settings), &[], None).show(ui);
+            let mut out = font_picker(word("Font:"), Bind::bound(&mut family), catalog, Bind::bound(settings), &[], None).show(ui);
+            name_picked_face(&mut out, &mut family, catalog);
         });
         if family != shown {
             form.font = if family == form.text_font { String::new() } else { family.trim().to_string() };
@@ -663,7 +664,8 @@ fn recent_row(ui: &mut Ui, form: &mut SymbolForm, dark: bool) -> bool {
             .show_items(ui, &source, &mut |r, _| {
                 let ch = r.ch.chars().next().unwrap_or(' ');
                 let font = r.font.clone();
-                Tile::new(r.ch.clone()).thumb(ThumbAspect::SQUARE, move |cx, rect| paint_glyph(cx, rect, ch, &font, dark))
+                let tip = crate::ribbon::insert::symbol_tip(&r.ch, &font);
+                Tile::new(r.ch.clone()).thumb(ThumbAspect::SQUARE, move |cx, rect| paint_glyph(cx, rect, ch, &font, dark)).tooltip(tip)
             })
             .response
             .events;
@@ -721,7 +723,9 @@ fn glyph_grid(ui: &mut Ui, form: &mut SymbolForm, dark: bool) -> bool {
         grid.show_items(ui, &source, &mut |at, _| {
             let ch = chars.get(*at).copied().unwrap_or(' ');
             let font = font.clone();
-            Tile::new(ch.to_string()).thumb(ThumbAspect::SQUARE, move |cx, rect| paint_glyph(cx, rect, ch, &font, dark))
+            let ch_str = ch.to_string();
+            let tip = crate::ribbon::insert::symbol_tip(&ch_str, &font);
+            Tile::new(ch_str).thumb(ThumbAspect::SQUARE, move |cx, rect| paint_glyph(cx, rect, ch, &font, dark)).tooltip(tip)
         })
         .response
         .events
