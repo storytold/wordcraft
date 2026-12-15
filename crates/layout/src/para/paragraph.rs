@@ -61,10 +61,10 @@ impl Slot {
             break_after: false,
             obj_h,
             obj_d,
+            run_h: 0.0,
             dot: false,
             kern: 0.0,
-            metric_notice: 0,
-            substituted_mask: 0,
+            font_notice: 0,
         }
     }
 }
@@ -238,7 +238,7 @@ impl<'a> Shaped<'a> {
             Some(last) if last.end == range.start => last.end = range.end,
             _ => self.left.push(range.clone()),
         }
-        let si = self.b.style(rc, None, false);
+        let si = self.b.style(rc, None, false, false);
         let g = self.b.glyphs.len() as u32;
         // Word still prints the note of a hidden reference mark (and numbers it); a deleted
         // reference is gone from the final text, note and all.
@@ -283,7 +283,7 @@ impl<'a> Shaped<'a> {
             }
             before = "";
             seg = i + c.len_utf8();
-            let style = self.b.style(rc, None, false);
+            let style = self.b.style(rc, None, false, false);
             let slot = Slot { start: range.start + i, end: range.start + i + c.len_utf8(), style, g: self.b.glyphs.len() as u32 };
             self.special(cx, c, slot, (rc, props));
         }
@@ -564,8 +564,35 @@ fn mark_break_opportunities(clusters: &mut [Cluster], bt: &BreakText, rp: &Resol
         .collect();
     let cs_slash = |i: usize| !cs_slashes.is_empty() && bt.to_para(i + 1).is_some_and(|end| cs_slashes.contains(&(end - 1)));
     let opps: std::collections::HashSet<usize> = break_positions(&bt.text, rp, &cs_slash).into_iter().filter_map(|i| bt.to_para(i)).collect();
-    for c in clusters {
+    for c in clusters.iter_mut() {
         c.break_after = opps.contains(&c.end) || matches!(c.kind, ClKind::Object(_) | ClKind::Tab);
+    }
+    glue_objects(clusters);
+}
+
+/// An inline object that takes room on the line (an inline picture, equation, legacy form check
+/// box or inline shape) is a character of the word it touches: Word keeps it and the text right
+/// after it (no space between) on one line. Zero-size objects (float anchors, empty separators)
+/// keep their break.
+///
+/// Touching sized objects (only markers between them) go with that word as one unit, as in Word:
+/// `glue` is where the run of sized objects starts while only objects and markers follow it;
+/// markers between them and the text keep no break either.
+pub(crate) fn glue_objects(clusters: &mut [Cluster]) {
+    let mut glue: Option<usize> = None;
+    for i in 0..clusters.len() {
+        let Some(kind) = clusters.get(i).map(|c| (c.kind, c.adv > 0.0 || c.obj_h > 0.0)) else { break };
+        match kind {
+            (ClKind::Marker, _) => {}
+            (ClKind::Text, _) => {
+                for c in glue.and_then(|g| clusters.get_mut(g..i)).into_iter().flatten() {
+                    c.break_after = false;
+                }
+                glue = None;
+            }
+            (ClKind::Object(_), true) => glue = glue.or(Some(i)),
+            _ => glue = None,
+        }
     }
 }
 
@@ -618,9 +645,8 @@ fn list_label(cx: &Cx, b: &mut Builder, mark_style: u32) -> Option<Label> {
         }
         x += c.adv;
     }
-    let metric_notice = b.merge_metric_notices(cl.clusters.iter().map(|cluster| cluster.metric_notice));
-    let substituted_mask = cl.clusters.iter().fold(0u64, |acc, cluster| acc | cluster.substituted_mask);
-    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x, metric_notice, substituted_mask })
+    let font_notice = b.merge_font_notices(cl.clusters.iter().map(|cluster| cluster.font_notice));
+    Some(Label { text: shown(text), ascent, style, glyphs, runs, x: 0.0, width: x, font_notice })
 }
 
 /// A label's clusters (in visual order) and the glyphs they index, shaped and taken back out of
@@ -723,14 +749,14 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
         levels,
         shown: Vec::new(),
         substituted: Vec::new(),
-        metric_notices: Default::default(),
+        font_notices: Default::default(),
     };
     let mut cx =
         Cx { p, env, rp: &rp, res, math_props: doc.settings.math.clone().unwrap_or_default(), drop_first: drop_cap_char(p, &rp), shown: None };
     cx.shown = shown_text(&cx);
     let mut sh = Shaped::new(b, env.eq_number);
     let mark_rc = cx.res.char(&p.mark);
-    let mark_style = sh.b.style(&mark_rc, None, false);
+    let mark_style = sh.b.style(&mark_rc, None, false, false);
     for (range, props) in p.run_ranges() {
         sh.run(&cx, range, props);
     }
@@ -775,7 +801,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     let mut pl = ParaLayout {
         rp,
         substituted: b.substituted,
-        metric_notices: b.metric_notices.sets,
+        font_notices: b.font_notices.sets,
         styles: b.styles,
         glyphs: b.glyphs,
         clusters: b.clusters,
@@ -880,7 +906,7 @@ fn collapse(pl: &mut ParaLayout) {
     pl.label = None;
     // It draws nothing, so no font it asks for is shown in another (its label was shaped).
     pl.substituted.clear();
-    pl.metric_notices.clear();
+    pl.font_notices.clear();
     // Its shading and borders would be drawn across the page at no height.
     pl.rp.shading = None;
     pl.rp.borders = None;

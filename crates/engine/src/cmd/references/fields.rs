@@ -1,3 +1,5 @@
+use crate::cmd::table_formula::{FormulaBookmarks, evaluate_field_with_bookmarks};
+
 use super::numbers::{body_bookmark_paths, para_numbers, ref_number};
 use super::properties::{
     bookmark_ends_in_its_paragraph, bookmark_text, bookmark_text_at, count_text, date_picture, doc_property, doc_property_arg, new_property_value,
@@ -413,6 +415,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     // Build each body lookup once, only when a supported numeric REF needs it.
     let mut numbers = None;
     let mut bookmark_paths = None;
+    let formula_bookmarks = FormulaBookmarks::default();
     let paths: Vec<(StoryRef, Path)> = stories.into_iter().flat_map(|st| s.doc.para_paths(st).into_iter().map(move |p| (st, p))).collect();
     // SET <name> "<text>" (ECMA-376 §17.16.5.58): the values it gives, which REF <name> shows; a
     // REF before the SET shows the last value set, as Word's bookmark does after an update.
@@ -429,10 +432,10 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
             // A table formula reads the cells around its own cell again.
             if instr.trim_start().starts_with('=') {
                 if let Some((tp, r, c)) = path.cell()
-                    && let Some(t) = s.doc.table(StoryRef::Body, &tp)
+                    && let Some(t) = s.doc.table(story, &tp)
                 {
                     let default_lang = crate::cmd::default_lang(s);
-                    let text = match crate::cmd::table_formula::evaluate_field_with(t, Some(&s.doc), default_lang.as_deref(), r, c, instr) {
+                    let text = match evaluate_field_with_bookmarks(t, Some(&s.doc), default_lang.as_deref(), r, c, instr, &formula_bookmarks) {
                         Ok(text) => text,
                         Err(e) => format!("!{e}"),
                     };
