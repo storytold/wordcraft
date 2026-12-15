@@ -244,6 +244,9 @@ fn headless_mcp(
     author: Option<&str>,
 ) -> Result<wordcraft_mcp::Headless, String> {
     let mut headless = wordcraft_mcp::Headless::default().with_automation_roots(Some(roots));
+    // The CLI's region, as every other headless session has it, so the first document and `file.new` share its paper (#4728).
+    headless.session.system_region = system_region();
+    headless.session.doc = headless.session.normal_document();
     if let Some(name) = author {
         set_author(&mut headless.session, name)?;
     }
@@ -1034,6 +1037,7 @@ fn run_mcp(rest: &[String]) -> Result<(), Failure> {
             config.bind_roots = !flag;
             config.when_closed = when_closed;
             config.author = author;
+            config.system_region = Some(system_region());
             config.launch = std::env::current_exe().ok().and_then(|exe| wordcraft_mcp::live::launcher(&exe));
             let while_on = if flag { "AI agents are on in ArtCraft Launcher" } else { "File › Options › Agents lets AI agents use it" };
             eprintln!(

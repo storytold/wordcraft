@@ -117,6 +117,10 @@ fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
     if rp.indent_chars.iter().any(|c| *c != 0.0) {
         rp.set_char_unit(doc.styles.resolve_char_in(p.props.style.as_deref(), env.table.map(|t| &t.chr), &p.mark).size);
     }
+    // Spacing in lines: a line is the section's line pitch when it has a line grid.
+    if rp.space_lines.iter().any(|l| *l != 0.0) {
+        rp.set_line_unit(env.grid.line.unwrap_or(wordcraft_doc::resolve::LINE_UNIT));
+    }
     list_indents(&mut rp, p, env);
     // An empty paragraph that ends a section shows no shading and no borders, whether the next
     // section is continuous or starts a new page; one with text shows both, as does any other
@@ -410,11 +414,10 @@ impl<'a> Shaped<'a> {
                 },
                 _ => w,
             };
-            // Word keeps the height in whole twips and drops the rest of the EMUs: 2007874 EMU
-            // (3161.99tw) is drawn 158.05pt high, and only that has to fit above the bottom margin
-            // (Word for Mac and Windows). Back to whole EMUs first: f32 points keep them to the EMU
-            // for pictures up to a page high.
-            let h = (((h as f64 * 12_700.0).round() / 635.0).floor() / 20.0) as f32;
+            // ODF uses the drawing's full height. Word drops the EMUs past a whole twip
+            // (2,661,310 EMU becomes 4,191 twips, or 209.55 pt). Recover whole EMUs first
+            // so a rounding error in the stored points cannot cost a whole twip.
+            let h = if env.doc.settings.odf.is_some() { h } else { (((h as f64 * 12_700.0).round() / 635.0).floor() / 20.0) as f32 };
             let (w, h) = (w.clamp(1.0, 4000.0), h.clamp(1.0, 4000.0));
             let s = if env.fit_objects && w > maxw { maxw / w } else { 1.0 };
             // The line makes room for effects (shadows) around the picture too, and

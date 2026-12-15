@@ -128,6 +128,15 @@ pub(crate) struct Status {
     pub tone: craft::theme::variant::Tone,
 }
 
+/// What a save of a document writes: its text revision ([`Session::rev`]) and how many times its
+/// password changed ([`Session::password_rev`]). A password change isn't a text revision, so other
+/// windows keep their selections, but a save started before it doesn't have it (#8349 review).
+type SaveState = (u64, u64);
+
+fn save_state(s: &Session) -> SaveState {
+    (s.rev(), s.password_rev())
+}
+
 /// A save the browser's picker hasn't finished.
 struct SaveInFlight {
     ticket: craft::host::PickId,
@@ -137,9 +146,19 @@ struct SaveInFlight {
     document: u64,
     /// Whether it marked the document saved (a Save in a format that keeps everything).
     marked_saved: bool,
-    /// The session revision when the save started: a later edit isn't in that save.
-    rev: u64,
-    /// Puts back what a Save stamped (zoom, author, dates, revision) and the dirty flag, when the
+    /// What the save writes ([`save_state`]): a later edit or password change isn't in it.
+    rev: SaveState,
+    /// Whether the document had unsaved changes before this save, or before an earlier save of
+    /// the same text still unanswered when this one began: what a failed save puts back.
+    dirty_before: bool,
+    /// An earlier save of the same text failed and marked the document unsaved again: when this
+    /// one writes the file, the document is saved. Otherwise a written save leaves `dirty` as it
+    /// is, since a change that doesn't advance the revision (Markdown Source text) isn't in the file.
+    after_failed: bool,
+    /// The revision a later save of this document wrote while this one was unanswered: if this
+    /// one fails while the document is still at that revision, its text is in a file.
+    written_rev: Option<SaveState>,
+    /// Puts back what a Save stamped (zoom, author, dates, revision), with `dirty_before`, when the
     /// save doesn't reach its destination and nothing was edited since. `None` for an export.
     undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>>,
 }
