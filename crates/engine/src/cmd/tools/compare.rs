@@ -659,16 +659,24 @@ fn plan_para_fmt_change(
     }
 }
 
-/// Retained heap + `PropChange` bytes contributed by one [`EffectiveFmtChange`].
-fn effective_fmt_change_bytes(ch: EffectiveFmtChange<'_>) -> usize {
-    match ch {
-        EffectiveFmtChange::None => 0,
-        EffectiveFmtChange::Existing(ex) => {
-            std::mem::size_of::<wordcraft_doc::props::PropChange<CharProps>>().saturating_add(char_props_heap_bytes(&ex.old, true))
+/// Retained heap bytes for a formatting change, including its inline old value's allocations.
+fn effective_fmt_change_bytes(mut change: EffectiveFmtChange<'_>) -> usize {
+    let record_bytes = std::mem::size_of::<wordcraft_doc::props::PropChange<CharProps>>();
+    let mut bytes = 0usize;
+    // The chain uses constant stack space. Each step adds at least one record's size, so
+    // traversal stops after at most MAX_COMPARE_FMT_BYTES / record_bytes + 1 records.
+    loop {
+        let (old, include_link, nested) = match change {
+            EffectiveFmtChange::None => return bytes,
+            EffectiveFmtChange::Existing(ex) => (&ex.old, true, ex.old.fmt_change.as_deref()),
+            // Newly captured old formatting strips both the link and the revision history.
+            EffectiveFmtChange::NewOld(orig) => (orig, false, None),
+        };
+        bytes = bytes.saturating_add(record_bytes).saturating_add(char_props_heap_bytes(old, include_link));
+        if bytes > MAX_COMPARE_FMT_BYTES {
+            return bytes;
         }
-        EffectiveFmtChange::NewOld(orig) => {
-            std::mem::size_of::<wordcraft_doc::props::PropChange<CharProps>>().saturating_add(char_props_heap_bytes(orig, false))
-        }
+        change = nested.map_or(EffectiveFmtChange::None, EffectiveFmtChange::Existing);
     }
 }
 
@@ -3571,9 +3579,7 @@ fn push_run_same(
             last.len += byte_len;
             return Ok(());
         }
-        let cost = char_props_heap_bytes(b_raw, true)
-            .saturating_add(std::mem::size_of::<wordcraft_doc::props::PropChange<CharProps>>())
-            .saturating_add(char_props_heap_bytes(a_src, false));
+        let cost = char_props_heap_bytes(b_raw, true).saturating_add(effective_fmt_change_bytes(EffectiveFmtChange::NewOld(a_src)));
         ctx.charge_fmt_bytes(cost)?;
         let fmt_rev = format_revision(doc, ctx);
         let mut props = CharProps { ins: None, del: None, fmt_change: None, ..b_raw.clone() };
@@ -4013,7 +4019,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         CharProps { ins: None, del: None, fmt_change: None, ..b.mark.clone() }
     };
     if ctx.opts.formatting && !plain_revised && !same_char_formatting(&a.mark, &p.mark) {
-        let cost = std::mem::size_of::<wordcraft_doc::props::PropChange<CharProps>>().saturating_add(char_props_heap_bytes(&a.mark, false));
+        let cost = effective_fmt_change_bytes(EffectiveFmtChange::NewOld(&a.mark));
         ctx.charge_fmt_bytes(cost)?;
         let fmt_rev = format_revision(doc, ctx);
         p.mark.fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_rev, a.mark.formatting());

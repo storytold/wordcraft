@@ -4547,6 +4547,37 @@ fn compare_equal_text_split_run_preflight_charges_unchanged_pieces_and_links() {
     assert_eq!(after_mid, before_mid, "equal-text-split-gap-and-tail: failed compare must leave session document unchanged");
 }
 
+#[test]
+fn compare_equal_text_charges_nested_formatting_changes() {
+    let make_doc = |font_char: &str| {
+        let old_font = CharProps { font: Some(font_char.repeat(4_500_000)), ..CharProps::default() };
+        let old = CharProps { fmt_change: PropChange::boxed(1, old_font), ..CharProps::default() };
+        let props = CharProps { fmt_change: PropChange::boxed(0, old), ..CharProps::default() };
+        let mut doc = Document::new();
+        doc.body = vec![para_block(build_equal_text_single_run_para("same text", &props))];
+        doc.revisions = source_revisions(2);
+        doc
+    };
+    // The revised side's history is stripped, so each document needs a nested record when it is the original.
+    let a = make_doc("A");
+    let b = make_doc("B");
+    for (tag, original, revised) in [("nested-formatting-fwd", &a, &b), ("nested-formatting-rev", &b, &a)] {
+        let path = save_temp_json(tag, revised);
+        let before = std::fs::read(&path).unwrap();
+        let mut session = Session::new(original.clone());
+        let res = session.run("review.compare", &json!({"path": path.to_string_lossy(), "formatting": true}));
+        let after = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(
+            matches!(res, Err(crate::CmdError::Failed(ref msg)) if msg.contains("retained formatting payload exceeds limit")),
+            "{tag}: an oversized nested font must fail explicitly, got {res:?}"
+        );
+        assert_eq!(&session.doc, original, "{tag}: original document changed");
+        assert!(after == before, "{tag}: revised file changed");
+    }
+}
+
 /// #8137 fix3: equal-text split-run accounting boundary — succeeds at exactly
 /// `MAX_COMPARE_FMT_BYTES` and fails explicitly with rollback at `MAX_COMPARE_FMT_BYTES + 1` in
 /// both directions.
