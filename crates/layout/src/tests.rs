@@ -22005,6 +22005,94 @@ fn a_bordered_three_line_paragraph_at_the_top_keeps_two_lines() {
     }
 }
 
+/// Paragraphs with the same text frame (equal `w:framePr`, one frame in OOXML) share one border
+/// box; one in another frame or in none has a box of its own. Where a frame doesn't count (a frame
+/// placed on the page, in a table cell), its paragraph shares the box of those around it.
+#[test]
+fn paragraphs_in_the_same_text_frame_share_one_border_box() {
+    use wordcraft_doc::para_block;
+    use wordcraft_doc::props::TextFrame;
+    let frame = |x: f32, anchor: &str| {
+        Some(TextFrame { w: Some(200.0), x, h_anchor: anchor.into(), v_anchor: anchor.into(), wrap: "around".into(), ..Default::default() })
+    };
+    let paras = |frames: &[Option<TextFrame>]| -> Vec<_> {
+        let para = |f: &Option<TextFrame>| {
+            let mut p = ruled_para("Text", boxed(1.0));
+            p.props.frame = f.clone();
+            para_block(p)
+        };
+        frames.iter().map(para).collect()
+    };
+    let body = |frames: &[Option<TextFrame>]| {
+        let mut d = Document::from_text("");
+        d.body = paras(frames);
+        let l = lay(&d);
+        (horizontal_rules(&l).len(), line_tops(&l))
+    };
+    let (_, plain) = body(&[None, None, None]);
+    for anchor in ["page", "text"] {
+        let (a, b) = (frame(100.0, anchor), frame(150.0, anchor));
+        let (rules, tops) = body(&[a.clone(), a.clone(), a.clone()]);
+        assert_eq!(rules, 2, "{anchor}: one box around one frame");
+        assert_eq!(tops, plain, "{anchor}: no border room between its paragraphs");
+        assert_eq!(body(&[a.clone(), b, a.clone()]).0, 6, "{anchor}: other frames");
+        assert_eq!(body(&[None, a, None]).0, 6, "{anchor}: in a frame and not");
+    }
+    let cell = |frames: &[Option<TextFrame>]| {
+        let mut t = Table::new(1, 1, 300.0);
+        t.rows[0].cells[0].blocks = paras(frames);
+        let mut d = Document::from_text("");
+        d.body = vec![Arc::new(wordcraft_doc::Block::Table(t))];
+        horizontal_rules(&lay(&d))
+    };
+    assert_eq!(cell(&[None, frame(100.0, "page"), None]), cell(&[None, None, None]));
+}
+
+/// An empty paragraph with a hidden mark (laid out as nothing) in a border group leaves the box
+/// whole: the member above it closes the box at the end of its page or of the group, the one
+/// below it opens the box, and between two members it takes no room.
+#[test]
+fn a_hidden_empty_paragraph_leaves_its_border_group_whole() {
+    use wordcraft_doc::para_block;
+    let build = |paras: &[(&str, bool)], shift: f32, after: f32| {
+        let mut d = Document::from_text("");
+        d.body = paras
+            .iter()
+            .map(|(t, b)| {
+                let mut p = ruled_para(t, if *b { boxed(1.0) } else { None });
+                p.mark.hidden = t.is_empty().then_some(true);
+                p.props.space_after = Some(after);
+                para_block(p)
+            })
+            .collect();
+        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| p.space_before = Some(shift)).unwrap();
+        lay(&d)
+    };
+    let rules = |l: &DocLayout| {
+        let mut r = horizontal_rules(l);
+        r.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        r
+    };
+    for (with, without) in [
+        (vec![("One", true), ("", true), ("Two", true)], vec![("One", true), ("Two", true)]),
+        (vec![("One", true), ("", true), ("After", false)], vec![("One", true), ("After", false)]),
+        (vec![("Text", false), ("", true), ("Two", true)], vec![("Text", false), ("Two", true)]),
+    ] {
+        for after in [0.0, 10.0] {
+            let (with_, without_) = (build(&with, 0.0, after), build(&without, 0.0, after));
+            assert_eq!(rules(&with_), rules(&without_), "{with:?}, {after}pt after");
+            assert_eq!(line_tops(&with_).last(), line_tops(&without_).last(), "{with:?}, {after}pt after");
+        }
+    }
+    // "Two" would end half a line past the margin: it starts the next page.
+    let paras = [("Text", false), ("One", true), ("", true), ("Two", true)];
+    let tops = line_tops(&build(&paras, 0.0, 0.0));
+    let h = tops[1] - tops[0] - 1.5;
+    let rules = rules(&build(&paras, 720.0 - tops[3] - h / 2.0, 0.0));
+    let on = |page: usize| rules.iter().filter(|r| r.0 == page).count();
+    assert_eq!((on(0), on(1)), (2, 2), "a top and a bottom rule on each page: {rules:?}");
+}
+
 /// A paragraph with a deleted mark ends a border group: in the final text a paragraph deleted
 /// whole takes no room, and the member above it keeps its bottom border (it lost it to the
 /// deleted one, which draws nothing), also when the next member starts the next page.

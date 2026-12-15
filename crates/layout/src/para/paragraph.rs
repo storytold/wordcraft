@@ -151,13 +151,14 @@ fn apply_indents(
 }
 
 /// A paragraph's properties as [`layout_para`] resolves them (list level and character-unit
-/// indents, spacing in lines of pitch `line`, table style), without laying it out or counting its
-/// list label: for comparing neighbouring paragraphs.
-pub(crate) fn effective_para(doc: &Document, line: Option<f32>, p: &Paragraph, table: Option<&CellText>) -> ResolvedPara {
+/// indents, spacing in lines of the section's pitch, table style), without laying it out or
+/// counting its list label: for comparing neighbouring paragraphs.
+pub(crate) fn effective_para(ctx: &crate::ctx::Ctx, p: &Paragraph, table: Option<&CellText>) -> ResolvedPara {
+    let doc = ctx.doc;
     let mut rp = doc.styles.resolve_para_in(&p.props, table.map(|t| &t.para));
     // The level whose label the paragraph would get (as `Counters::next_label` finds it).
-    let level = p.props.numbering.or(rp.numbering).filter(|n| n.num != 0).and_then(|n| doc.numbering.level(n.num, n.level.min(8)));
-    apply_indents(doc, line, p, &mut rp, table.map(|t| &t.chr), level);
+    let level = p.props.numbering.or(rp.numbering).filter(|n| n.num != 0).and_then(|n| ctx.numbering.level(n.num, n.level.min(8)));
+    apply_indents(doc, ctx.grid.line, p, &mut rp, table.map(|t| &t.chr), level);
     rp
 }
 

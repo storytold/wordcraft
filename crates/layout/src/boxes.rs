@@ -11,6 +11,7 @@ use super::{
     Anchor, Arc, Block, Blocks, Border, Borders, Float, FloatAlign, HashMap, ParaLayout, Paragraph, Path, Rect, StoryRef, TableFloat, TextDirection,
     Wrap, WrapText, display, para, table,
 };
+use wordcraft_doc::props::TextFrame;
 
 /// Cell identity is independent of optional table-style formatting.
 pub(crate) enum BoxContext<'a> {
@@ -375,7 +376,8 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 }
                 TakenUp::clear(taken.as_ref(), &mut excl);
                 // Bordered paragraphs: room for their borders, those of a group joined in one box.
-                let (above, below) = (joined(ctx, blocks, i, i.checked_sub(1), table), joined(ctx, blocks, i, Some(i + 1), table));
+                let group = |j: Option<usize>| joined(ctx, blocks, i, j, table, &|fr| frames && cell_frame(fr));
+                let (above, below) = (group(i.checked_sub(1)), group(Some(i + 1)));
                 let mut edges = Edges::grouped(&pl, above, below).sharing(&pl);
                 let lead = pl.lines.first().map_or(0.0, |l| l.top.max(0.0)) + edges.top;
                 if above {
@@ -676,28 +678,43 @@ pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
 /// Word joins neighbouring paragraphs with the same borders and indents into one box: the top
 /// border goes above the first of them only, the bottom one below the last, and the shading and
 /// side borders run on through the space between them (`table`: the cell's text properties).
-/// Indents are compared as laid out, list indents included; framed paragraphs stand apart.
-fn border_group(ctx: &Ctx, a: &Paragraph, b: &Paragraph, table: Option<&para::CellText>) -> bool {
+/// Indents are compared as laid out, list indents included. Paragraphs in the same text frame
+/// (equal `w:framePr`, ECMA-376 §17.3.1.11) may share a box; one in a frame stands apart from one
+/// in another frame or in none. `framed`: whether a frame counts here (a text box has none).
+fn border_group(ctx: &Ctx, (a, b): (&Paragraph, &Paragraph), table: Option<&para::CellText>, framed: &dyn Fn(&TextFrame) -> bool) -> bool {
     // An empty paragraph that ends a section has no borders (see `paragraph_props`), so it is no part of a group.
     if [a, b].iter().any(|p| p.section.is_some() && p.text.is_empty()) {
         return false;
     }
-    let a = para::effective_para(ctx.doc, ctx.grid.line, a, table);
-    if a.borders.is_none() || a.frame.is_some() {
+    // Most paragraphs have no borders: the indents are worked out only for those that do.
+    let resolve = |p: &Paragraph| ctx.doc.styles.resolve_para_in(&p.props, table.map(|t| &t.para));
+    let ra = resolve(a);
+    if ra.borders.is_none() {
         return false;
     }
-    let b = para::effective_para(ctx.doc, ctx.grid.line, b, table);
-    b.frame.is_none() && a.borders == b.borders && a.indent_left == b.indent_left && a.indent_right == b.indent_right
+    let rb = resolve(b);
+    if ra.borders != rb.borders || ra.frame.filter(|f| framed(f)) != rb.frame.filter(|f| framed(f)) {
+        return false;
+    }
+    let (a, b) = (para::effective_para(ctx, a, table), para::effective_para(ctx, b, table));
+    a.indent_left == b.indent_left && a.indent_right == b.indent_right
 }
 
 /// Whether paragraph `i` of `blocks` and the one at `j` are of one border group. A section
 /// break ends a group, and so does a paragraph mark tracked as deleted on either side (a
-/// paragraph deleted whole may be left out, drawing no borders).
-pub(crate) fn joined(ctx: &Ctx, blocks: &Blocks, i: usize, j: Option<usize>, table: Option<&para::CellText>) -> bool {
+/// paragraph deleted whole may be left out, drawing no borders). `framed`: see [`border_group`].
+pub(crate) fn joined(
+    ctx: &Ctx,
+    blocks: &Blocks,
+    i: usize,
+    j: Option<usize>,
+    table: Option<&para::CellText>,
+    framed: &dyn Fn(&TextFrame) -> bool,
+) -> bool {
     let Some(j) = j else { return false };
     match (blocks.get(i.min(j)).map(|b| &**b), blocks.get(i.max(j)).map(|b| &**b)) {
         (Some(Block::Para(a)), Some(Block::Para(b))) if i != j => {
-            a.section.is_none() && a.mark.del.is_none() && b.mark.del.is_none() && border_group(ctx, a, b, table)
+            a.section.is_none() && a.mark.del.is_none() && b.mark.del.is_none() && border_group(ctx, (a, b), table, framed)
         }
         _ => false,
     }

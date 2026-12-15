@@ -273,11 +273,17 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
             y_left -= above.2;
             above.2 = 0.0;
         }
+        // As the last of a border group it closes the box of the member above, whose bottom rule
+        // then takes its room here.
+        let rule_room = pb.para_end.filter(|_| !pb.group_close.0.is_empty()).map_or(0.0, |(_, _, end)| pb.group_close.1 - end);
         let drawn = pb.page().map_or(0, |page| page.items.len());
         pb.bottom = f32::MAX / 4.0;
         place_para_in_flow(ctx, pb, p, block, body_top);
         pb.bottom = bottom;
         if (pb.pages.len(), pb.col) == at {
+            if pb.group_close.0.is_empty() {
+                y_left += rule_room;
+            }
             (pb.y, pb.prev, pb.content_bottom) = (y_left, prev, content_bottom);
             if let Some(page) = pb.page() {
                 strip_mark(page, drawn, true);
@@ -368,8 +374,8 @@ struct Rooms {
 
 impl Rooms {
     fn of(ctx: &Ctx, pb: &PageBuilder, block: usize, pl: &ParaLayout) -> Self {
-        let above = joined(ctx, &ctx.doc.body, block, block.checked_sub(1), None);
-        let below = joined(ctx, &ctx.doc.body, block, Some(block + 1), None);
+        let above = joined(ctx, &ctx.doc.body, block, block.checked_sub(1), None, &|_| true);
+        let below = joined(ctx, &ctx.doc.body, block, Some(block + 1), None, &|_| true);
         let (group, lone) = (Edges::grouped(pl, above, below).sharing(pl), Edges::grouped(pl, false, below).sharing(pl));
         let head = if above && pb.para_end.is_some_and(|(page, col, _)| (page, col) == (pb.pages.len(), pb.col)) { group } else { lone };
         Rooms { above, below, group, lone, head }
@@ -943,10 +949,11 @@ impl<'a> Flow<'a> {
         }
         let end = push_para(&mut items, (StoryRef::Body, &[self.block as u32]), &self.pl, (l0, l1), (x, y), self.width, edges);
         // A paragraph all on the line it shares (#3986) drew no box (`push_para`): that line shows the
-        // box of the paragraph before. Of that one's group, it goes on in its box, keeping its end
-        // and its pending close (and ends it below, ending the group); else the next member draws
-        // its own top border.
-        let boxed = !(l0 == 0 && l1 <= 1 && self.pl.shares_line());
+        // box of the paragraph before. Nor did one laid out as nothing, its borders dropped (its mark
+        // hidden and its text empty or hidden, #3982). Of that one's group, it goes on in its box,
+        // keeping its end and its pending close (and ends it below, ending the group); else the next
+        // member draws its own top border.
+        let boxed = self.pl.rp.borders.is_some() && !(l0 == 0 && l1 <= 1 && self.pl.shares_line());
         if boxed {
             pb.para_end = Some((pb.pages.len(), pb.col, end));
             pb.group_close = if l1 >= n && rooms.below { group_end(&self.pl, x, self.width, end) } else { (Vec::new(), end) };
@@ -1536,8 +1543,8 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, hang_room: f32, dept
             };
             // Its border room, unless it joins the paragraph before (or after) in one box.
             let body = &ctx.doc.body;
-            let Edges { top, bottom, .. } =
-                Edges::grouped(&pl, joined(ctx, body, block + 1, Some(block), None), joined(ctx, body, block + 1, Some(block + 2), None));
+            let group = |j: usize| joined(ctx, body, block + 1, Some(j), None, &|_| true);
+            let Edges { top, bottom, .. } = Edges::grouped(&pl, group(block), group(block + 2));
             let notes = para_notes(ctx.doc, p, &pl);
             // Contextual spacing and automatic spacing between list items drop this paragraph's space before (#9208).
             let prev_para = ctx.doc.body.get(block).and_then(|b| match &**b {
@@ -1545,7 +1552,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, hang_room: f32, dept
                 _ => None,
             });
             // As laid out: its space after in lines is of the section's grid.
-            let prp = prev_para.map(|prev| para::effective_para(ctx.doc, ctx.grid.line, prev, None));
+            let prp = prev_para.map(|prev| para::effective_para(ctx, prev, None));
             let dropped_before = prev_para.zip(prp.as_ref()).is_some_and(|(prev, prp)| {
                 (pl.rp.style == prp.style && pl.rp.contextual_spacing) || (pl.rp.before_auto && ctx.has_label(prev) && ctx.has_label(p))
             });
