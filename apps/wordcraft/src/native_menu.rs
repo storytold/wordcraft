@@ -39,14 +39,15 @@ fn in_field(typing: bool, page_has_keys: bool) -> bool {
 }
 
 /// The enabled states of the commands in [`EDIT_ITEMS`]: all of them in a text field, which decides for itself, else
-/// as `enabled` says of each command.
-fn enabled_mask(field: bool, enabled: impl Fn(&str) -> bool) -> u8 {
+/// as `enabled` says of each command. In Read Mode the page ignores every editing key but Copy, so only Copy and
+/// Select All stay on.
+fn enabled_mask(field: bool, read_mode: bool, enabled: impl Fn(&str) -> bool) -> u8 {
     if field {
         return ALL_EDIT_ENABLED;
     }
     let mut mask = 0_u8;
     for (bit, (id, _, _)) in EDIT_ITEMS.into_iter().flatten().enumerate() {
-        if enabled(id) {
+        if enabled(id) && (!read_mode || matches!(id, "edit.copy" | "select.all")) {
             mask |= 1 << bit;
         }
     }
@@ -55,7 +56,7 @@ fn enabled_mask(field: bool, enabled: impl Fn(&str) -> bool) -> u8 {
 
 #[cfg(target_os = "macos")]
 fn edit_enabled_mask(app: &WordApp, field: bool) -> u8 {
-    enabled_mask(field, |id| app.command_enabled(id))
+    enabled_mask(field, app.session.view.read_mode, |id| app.command_enabled(id))
 }
 
 fn edit_chords(keymap: Option<&Keymap>) -> [Option<Chord>; 7] {
@@ -404,14 +405,28 @@ mod tests {
 
         // Nothing selected: Cut and Copy are off, Undo is on; a real field leaves all on.
         let no_selection = |id: &str| id != "edit.cut" && id != "edit.copy";
-        let mask = enabled_mask(field, no_selection);
+        let mask = enabled_mask(field, false, no_selection);
         let on = |mask: u8, id: &str| {
             let bit = EDIT_ITEMS.into_iter().flatten().position(|(item, ..)| item == id).unwrap();
             mask & (1 << bit) != 0
         };
         assert!(!on(mask, "edit.cut") && !on(mask, "edit.copy"), "Cut and Copy need a selection on the page");
         assert!(on(mask, "edit.undo"));
-        assert_eq!(enabled_mask(in_field(true, false), no_selection), ALL_EDIT_ENABLED);
+        assert_eq!(enabled_mask(in_field(true, false), false, no_selection), ALL_EDIT_ENABLED);
+    }
+
+    /// In Read Mode only Copy and Select All stay enabled, as the page ignores the other editing keys.
+    #[test]
+    fn read_mode_greys_every_edit_item_but_copy_and_select_all() {
+        let on = |mask: u8, id: &str| {
+            let bit = EDIT_ITEMS.into_iter().flatten().position(|(item, ..)| item == id).unwrap();
+            mask & (1 << bit) != 0
+        };
+        let mask = enabled_mask(false, true, |_| true);
+        for (id, ..) in EDIT_ITEMS.into_iter().flatten() {
+            assert_eq!(on(mask, id), matches!(id, "edit.copy" | "select.all"), "{id} in Read Mode");
+        }
+        assert_eq!(enabled_mask(false, false, |_| true), ALL_EDIT_ENABLED, "all stay on outside Read Mode");
     }
 
     /// A menu click's null params become `{}` so Paste reads the system clipboard, and Delete is `equation.delete` only while
