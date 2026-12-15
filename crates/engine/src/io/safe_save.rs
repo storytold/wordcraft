@@ -34,13 +34,23 @@ pub(super) fn write_checked(path: &Path, bytes: &[u8], check: impl FnOnce() -> i
     let written = replace_with(path, private, check, |file| {
         file.write_all(bytes)?;
         if let Some(permissions) = permissions {
-            keep_permissions(file.set_permissions(permissions))?;
+            preserve_permissions(file, permissions)?;
         }
         // Synchronize the prepared file before replacing the destination. Directory durability
         // and network-filesystem/power-loss guarantees are outside this operation's contract.
         sync_file(file)
     });
     written.map_err(explain)
+}
+
+fn preserve_permissions(file: &File, permissions: fs::Permissions) -> io::Result<()> {
+    // macOS SMB can reject even a no-op chmod when the server lets the user write and
+    // rename files but bars ACL changes (#10086). Skip it if the modes already match.
+    #[cfg(unix)]
+    if file.metadata().is_ok_and(|meta| meta.permissions() == permissions) {
+        return Ok(());
+    }
+    keep_permissions(file.set_permissions(permissions))
 }
 
 /// Flushes `file` to stable storage (`sync_all`). On Apple platforms that is a full flush

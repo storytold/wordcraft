@@ -220,33 +220,52 @@ fn resolve(path: &str) -> Result<PathBuf, String> {
     resolve_absolute(path, &absolute)
 }
 
-/// Whether `before` and `after` refer to the same filesystem entry.
-fn same_entry(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+/// Whether `canon` (`after`) is the filesystem entry `entry` (`before`). On Windows, `entry` is
+/// opened as it stands now, a link there itself, as `before` has no identity there.
+fn same_entry(entry: &Path, before: &std::fs::Metadata, canon: &Path, after: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = (entry, canon);
         (before.dev(), before.ino()) == (after.dev(), after.ino())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
         let _ = (before, after);
+        windows_identity(entry).is_some_and(|id| windows_identity(canon) == Some(id))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (entry, before, canon, after);
         true
     }
 }
 
-/// Only accept `canonicalize` (for on-disk case/normalization) when `canon` stays in
-/// `resolved_folder` and refers to the same entry (#9292, #9368, #9396). On Unix, file identity
-/// (`(dev, ino)`) covers non-ASCII case folding and Unicode normalization; elsewhere, compare
-/// Unicode-lowercased names.
-fn accept_canonical_entry(resolved_folder: &Path, name: &std::ffi::OsStr, entry_meta: &std::fs::Metadata, canon: &Path) -> bool {
-    accept_canonical_entry_with(resolved_folder, name, entry_meta, canon, cfg!(unix))
+/// The volume serial number and file index of the entry `path` names, a link there itself.
+#[cfg(windows)]
+fn windows_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // No data access; FILE_FLAG_BACKUP_SEMANTICS opens a folder, FILE_FLAG_OPEN_REPARSE_POINT a link.
+    let file = std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0200_0000 | 0x0020_0000).open(path).ok()?;
+    let info = winapi_util::file::information(winapi_util::HandleRef::from_file(&file)).ok()?;
+    Some((info.volume_serial_number(), info.file_index()))
 }
 
-fn accept_canonical_entry_with(resolved_folder: &Path, name: &std::ffi::OsStr, entry_meta: &std::fs::Metadata, canon: &Path, is_unix: bool) -> bool {
-    let name_ok = is_unix || canon.file_name().is_some_and(|c| c.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase());
+/// Only accept `canonicalize` (for on-disk case/normalization) when `canon` stays in
+/// `resolved_folder` and refers to the same entry (#9292, #9368, #9396). On Unix and Windows, file
+/// identity (`(dev, ino)`, or volume serial number and file index) covers case folding, Unicode
+/// normalization and Windows' short names (#9677, #9398); elsewhere, compare Unicode-lowercased
+/// names.
+fn accept_canonical_entry(resolved_folder: &Path, name: &std::ffi::OsStr, entry_meta: &std::fs::Metadata, canon: &Path) -> bool {
+    accept_canonical_entry_with(resolved_folder, name, entry_meta, canon, cfg!(any(unix, windows)))
+}
+
+fn accept_canonical_entry_with(resolved_folder: &Path, name: &std::ffi::OsStr, entry_meta: &std::fs::Metadata, canon: &Path, identity: bool) -> bool {
+    let name_ok = identity || canon.file_name().is_some_and(|c| c.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase());
     canon.parent() == Some(resolved_folder)
         && name_ok
-        && std::fs::symlink_metadata(canon).is_ok_and(|canon_meta| !canon_meta.file_type().is_symlink() && same_entry(entry_meta, &canon_meta))
+        && std::fs::symlink_metadata(canon)
+            .is_ok_and(|canon_meta| !canon_meta.file_type().is_symlink() && same_entry(&resolved_folder.join(name), entry_meta, canon, &canon_meta))
 }
 
 /// The directory entry `path` names: its folder resolved as [`resolve`] resolves it, then its own
@@ -489,8 +508,11 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let set = std::process::Command::new("fsutil").args(["file", "setCaseSensitiveInfo"]).arg(&base).arg("enable").output();
         if !set.as_ref().is_ok_and(|o| o.status.success()) {
+            let _ = std::fs::remove_dir_all(&base);
+            if std::env::var_os("CI").is_some() {
+                panic!("a case-sensitive folder could not be created in CI: {set:?}");
+            }
             eprintln!("skipped: a case-sensitive folder can't be made here: {set:?}");
-            let _ = std::fs::remove_dir_all(base);
             return;
         }
         std::fs::create_dir(base.join("in")).unwrap();
@@ -565,7 +587,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
-    /// #9368 / #9776: the non-Unix branch of `accept_canonical_entry` accepts Unicode-lowercased
+    /// #9368 / #9776: the name branch of `accept_canonical_entry` accepts Unicode-lowercased
     /// names (`ÜBER` vs `über`) and refuses a different name on all platforms.
     #[test]
     fn non_unix_accept_canonical_entry_checks_unicode_lowercase_name() {
@@ -597,6 +619,68 @@ mod tests {
                 !accept_canonical_entry(&resolved_folder, std::ffi::OsStr::new("OUT"), &entry_meta, &canon),
                 "swapped case-variant symlink should be rejected by file identity check"
             );
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// In a case-sensitive Windows folder, swapping a sibling `OUT` folder for a link `OUT -> out`
+    /// between `symlink_metadata` and `canonicalize` must not be accepted as the write root (#9677).
+    #[cfg(windows)]
+    #[test]
+    fn a_swapped_case_variant_link_is_not_the_entry_on_windows() {
+        let base = std::env::temp_dir().join(format!("wc-file-access-case-swap-windows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let set = std::process::Command::new("fsutil").args(["file", "setCaseSensitiveInfo"]).arg(&base).arg("enable").output();
+        std::fs::create_dir(base.join("out")).unwrap();
+        let sibling = base.join("OUT");
+        if set.as_ref().is_ok_and(|o| o.status.success()) && std::fs::create_dir(&sibling).is_ok() {
+            let entry_meta = std::fs::symlink_metadata(&sibling).unwrap();
+            std::fs::remove_dir(&sibling).unwrap();
+            if std::os::windows::fs::symlink_dir(base.join("out"), &sibling).is_ok() {
+                let resolved_folder = std::fs::canonicalize(&base).unwrap();
+                let canon = std::fs::canonicalize(&sibling).unwrap();
+                assert!(!accept_canonical_entry(&resolved_folder, std::ffi::OsStr::new("OUT"), &entry_meta, &canon));
+            } else {
+                eprintln!("skipped: symbolic links can't be made here");
+            }
+        } else {
+            eprintln!("skipped: a case-sensitive folder can't be made here: {set:?}");
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A canonical path to another folder whose name lowercases alike (`K`, the Kelvin sign, and
+    /// `k` are two names on NTFS) is not the entry, as when a link swapped in leads there (#9677,
+    /// #9775).
+    #[test]
+    fn a_folder_whose_name_lowercases_alike_is_not_the_entry() {
+        let (base, _roots) = folders("kelvin");
+        std::fs::create_dir(base.join("k")).unwrap();
+        let kelvin = base.join("\u{212A}");
+        let canon_k = std::fs::canonicalize(base.join("k")).unwrap();
+        // A file system that folds the two names together has one folder: nothing to swap.
+        if std::fs::create_dir(&kelvin).is_ok() && std::fs::canonicalize(&kelvin).is_ok_and(|c| c != canon_k) {
+            let resolved = super::resolve_entry_with(&s(kelvin), |_| Ok(canon_k.clone())).unwrap();
+            assert_ne!(resolved, canon_k);
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The write root named by its 8.3 short name is the root itself (#9398).
+    #[cfg(windows)]
+    #[test]
+    fn the_write_root_by_its_short_name_is_the_root() {
+        let (base, _roots) = folders("short-name");
+        let long = base.join("Long Write Root");
+        std::fs::create_dir(&long).unwrap();
+        let roots = AutomationRoots::new(None, Some(&long)).unwrap().unwrap();
+        use std::os::windows::process::CommandExt;
+        let short = std::process::Command::new("cmd").raw_arg(format!("/C for %I in (\"{}\") do @echo %~sI", long.display())).output();
+        let short = short.ok().map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+        match short.filter(|p| p.file_name() != long.file_name() && p.exists()) {
+            Some(short) => assert_eq!(roots.check(&s(short), Access::Write), Ok(())),
+            None => eprintln!("skipped: this volume gives no short names"),
         }
         let _ = std::fs::remove_dir_all(base);
     }
