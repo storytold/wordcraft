@@ -276,6 +276,19 @@ const PRIMARY_RETRY_MS: f64 = 500.0;
 /// Longest wait between tries of a publish that keeps failing, in milliseconds.
 const PRIMARY_RETRY_MAX_MS: f64 = 30_000.0;
 
+/// The text last published to the primary selection for a [`SharedSelection`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RecordedText {
+    /// No text has been recorded (write failed, or selection was empty/oversized).
+    #[default]
+    None,
+    /// The text this selection last put on the primary selection, up to date for `rev`.
+    Fresh(String),
+    /// A text was published, but `rev` changed while the window was unfocused; refresh on
+    /// focus regain instead of rebuilding `selected_clipboard_text()` on every background edit.
+    Stale,
+}
+
 /// The selection a window last offered to the primary selection (#6473): which one it was, and
 /// whether the write took.
 #[derive(Clone)]
@@ -297,7 +310,7 @@ pub(crate) struct SharedSelection {
     /// The text this selection last put on the primary selection, once the write took: a newer
     /// revision that selects the same text (after making it bold, say) isn't offered again, as
     /// that would take the primary selection back from another program.
-    pub text: Option<String>,
+    pub text: RecordedText,
 }
 
 impl SharedSelection {
@@ -336,7 +349,7 @@ fn share_selection_at(app: &mut WordApp, ctx: &egui::Context, now: f64) {
         failures: 0,
         retry_at: 0.0,
         published: app.primary_published,
-        text: None,
+        text: RecordedText::None,
     };
     // Every window draws every frame. An edit made in another window (a new revision, perhaps
     // shifting this range) isn't this window's selection change: an unfocused window takes it
@@ -346,14 +359,17 @@ fn share_selection_at(app: &mut WordApp, ctx: &egui::Context, now: f64) {
         last.rev = current.rev;
         last.range = current.range.clone();
         last.column = current.column.clone();
-        // The recorded text follows the revision and range, so a later focused pass compares
-        // against what this record now selects, not the text of the older revision.
-        if last.text.is_some() {
-            last.text = Some(app.session.selected_clipboard_text());
+        // Invalidate lazily while unfocused so edits in another window don't rebuild
+        // `selected_clipboard_text()` on every revision (#10998).
+        if !matches!(last.text, RecordedText::None) {
+            last.text = RecordedText::Stale;
         }
     }
     if let Some(last) = app.shared_selection.as_mut().filter(|s| s.same(&current)) {
         if last.failures == 0 {
+            if focused && matches!(last.text, RecordedText::Stale) {
+                last.text = RecordedText::Fresh(app.session.selected_clipboard_text());
+            }
             return;
         }
         // A newer selection has been published since: retrying would replace it with this
@@ -372,7 +388,9 @@ fn share_selection_at(app: &mut WordApp, ctx: &egui::Context, now: f64) {
     // The same range and text as the last write that took, under another revision (made bold,
     // say): not a new selection, so the primary selection stays as it is.
     if let Some(last) = app.shared_selection.as_ref().filter(|l| {
-        (l.doc, &l.range, &l.column) == (current.doc, &current.range, &current.column) && l.failures == 0 && l.text.as_deref() == Some(text.as_str())
+        (l.doc, &l.range, &l.column) == (current.doc, &current.range, &current.column)
+            && l.failures == 0
+            && matches!(&l.text, RecordedText::Fresh(prev) if prev == &text)
     }) {
         current.published = last.published;
         current.text = last.text.clone();
@@ -391,7 +409,7 @@ fn share_selection_at(app: &mut WordApp, ctx: &egui::Context, now: f64) {
         if publish {
             app.primary_published += 1;
             current.published = app.primary_published;
-            current.text = Some(text);
+            current.text = RecordedText::Fresh(text);
         }
     }
     app.shared_selection = Some(current);
@@ -872,6 +890,68 @@ mod tests {
         assert!(a.enter_window(first));
         share_selection(&mut a, &ctx);
         assert_eq!(primary.borrow().len(), 4, "the focused window publishes on a new revision");
+    }
+
+    /// #10998: an unfocused window on the same document marks its recorded text stale instead of
+    /// rebuilding `selected_clipboard_text()` on every edit in the focused window, refreshing it
+    /// only when the window regains focus.
+    #[test]
+    fn unfocused_window_defers_text_refresh_until_focus_regain() {
+        let (mut a, primary, _) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "happy world"})).unwrap();
+        let first = a.windows.shown();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        a.new_window();
+        let second = a.windows.shown();
+
+        assert!(a.enter_window(first));
+        a.focus_window(first);
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["happy"]);
+        assert_eq!(a.shared_selection.as_ref().map(|s| &s.text), Some(&RecordedText::Fresh("happy".into())));
+
+        // The second window edits inside the first window's selected range while the first is unfocused.
+        assert!(a.enter_window(second));
+        a.focus_window(second);
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        a.run("text.insert", json!({"text": "sadly"})).unwrap();
+
+        assert!(a.enter_window(first));
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 1, "unfocused window does not publish");
+        assert_eq!(
+            a.shared_selection.as_ref().map(|s| &s.text),
+            Some(&RecordedText::Stale),
+            "unfocused window marks recorded text stale instead of rebuilding it"
+        );
+
+        // Regaining focus refreshes the recorded text without republishing.
+        a.focus_window(first);
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 1, "focus regain alone does not republish");
+        assert_eq!(a.shared_selection.as_ref().map(|s| &s.text), Some(&RecordedText::Fresh("sadly".into())));
+
+        // Formatting the selection bold (same text) does not republish once refreshed.
+        a.run("format.bold", json!({})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().len(), 1, "same text after refresh is not republished");
+
+        // If the text is stale when a new focused revision arrives, stale text does not suppress
+        // publishing the updated selection.
+        assert!(a.enter_window(second));
+        a.focus_window(second);
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 5}})).unwrap();
+        a.run("text.insert", json!({"text": "sunny"})).unwrap();
+        assert!(a.enter_window(first));
+        share_selection(&mut a, &ctx);
+        assert_eq!(a.shared_selection.as_ref().map(|s| &s.text), Some(&RecordedText::Stale));
+
+        a.focus_window(first);
+        a.run("format.bold", json!({})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["happy", "sunny"]);
+        assert_eq!(a.shared_selection.as_ref().map(|s| &s.text), Some(&RecordedText::Fresh("sunny".into())));
     }
 
     /// #6473: the primary selection gets the text a copy would give, so symbol-font characters
