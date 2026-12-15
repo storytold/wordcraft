@@ -2505,6 +2505,61 @@ fn new_comment_keeps_comments_pane_closed_when_balloons_show() {
     assert!(inline.view.comments_pane, "Inline mode opens the Comments pane so the comment has a box");
 }
 
+#[test]
+fn row_snapshot_cancellation_keeps_pending_layout_changes() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::{PropChange, RowProps};
+    use wordcraft_doc::table::{Cell, Row, Table};
+    use wordcraft_doc::{Block, Pos, Revision, RevisionKind};
+
+    let live = RowProps { grid_before: 1, w_before: Some(72.0), ..Default::default() };
+    let row_props = |s: &Session| s.doc.body[0].as_table().unwrap().rows[0].props.clone();
+    let start = |pending_width: Option<f32>| {
+        let mut doc = Document::from_text("Tail");
+        let mut props = live.clone();
+        if let Some(width) = pending_width {
+            doc.revisions.push(Revision::new(RevisionKind::Format, "Editor", "2026-01-01T00:00:00Z"));
+            props.cant_split = true;
+            props.fmt_change = PropChange::boxed(0, RowProps { w_before: Some(width), ..live.clone() });
+        }
+        doc.body.insert(
+            0,
+            Arc::new(Block::Table(Table {
+                grid: vec![100.0, 100.0],
+                rows: vec![Row { props, cells: vec![Cell::with_text("Cell")], ..Default::default() }],
+                ..Default::default()
+            })),
+        );
+        doc.settings.track_changes = true;
+        let mut s = Session::new(doc);
+        s.prefs.markup.track_formatting = true;
+        s.author = "Editor".into();
+        s.sel = crate::Selection::caret(Pos { story: wordcraft_doc::StoryRef::Body, path: wordcraft_doc::Path(vec![0, 0, 0, 0]), off: 0 });
+        s
+    };
+
+    let mut local = start(None);
+    local.run("table.properties", &json!({"allowBreak": false})).unwrap();
+    assert!(row_props(&local).cant_split && row_props(&local).fmt_change.is_some());
+    let reopened = wordcraft_docx::read(&wordcraft_docx::write(&local.doc).unwrap()).unwrap();
+    for doc in [local.doc.clone(), reopened] {
+        let mut reject = Session::new(doc);
+        reject.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(row_props(&reject), live, "Reject restores formatting without changing the row layout");
+    }
+    local.run("table.properties", &json!({"allowBreak": true})).unwrap();
+    assert_eq!(row_props(&local), live, "reversing the only change cancels the snapshot");
+
+    let mut imported = start(Some(100.0));
+    imported.run("table.properties", &json!({"allowBreak": true})).unwrap();
+    let props = row_props(&imported);
+    assert!(!props.cant_split);
+    assert_eq!(props.w_before, live.w_before);
+    assert_eq!(props.fmt_change.unwrap().old.w_before, Some(100.0));
+    imported.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(row_props(&imported), RowProps { w_before: Some(100.0), ..live });
+}
+
 /// Regression (FredApps 6321205760 / 6322061137): imported `w:trPrChange` row-offset snapshots
 /// survive DOCX serialize -> import -> save/reopen, appear in `review.changes`, and resolve
 /// consistently under navigated Accept/Reject and Accept All/Reject All (verified after another

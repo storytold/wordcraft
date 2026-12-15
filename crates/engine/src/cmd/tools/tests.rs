@@ -3765,6 +3765,35 @@ fn compare_records_row_property_changes() {
     assert!(t.rows[1].props.fmt_change.is_none());
 }
 
+#[test]
+fn compare_row_formatting_reject_preserves_grid_gaps_after_docx_round_trip() {
+    use wordcraft_doc::props::{CellPicture, RowProps};
+
+    let build = |picture: &[u8], cant_split| {
+        let mut doc = table_doc(|t| {
+            t.grid = vec![100.0; 4];
+            t.rows[0].props = RowProps { grid_before: 1, w_before: Some(72.0), grid_after: 1, w_after: Some(60.0), cant_split, ..Default::default() };
+        });
+        let media = doc.add_media(picture.to_vec(), "png");
+        let Block::Table(table) = Arc::make_mut(&mut doc.body[0]) else { panic!("expected a table") };
+        table.rows[0].cells[0].props.picture = Some(Box::new(CellPicture { media, size: [10.0, 10.0], ..Default::default() }));
+        doc
+    };
+    let original = build(b"original", false);
+    let row_props = |doc: &Document| doc.body[0].as_table().unwrap().rows[0].props.clone();
+    for (name, picture) in [("same_media", b"original".as_slice()), ("changed_media", b"revised".as_slice())] {
+        let (compared, _) = compare_saved_json(name, original.clone(), &build(picture, true), json!({}));
+        let live = row_props(&compared.doc);
+        assert!(live.cant_split && live.fmt_change.is_some(), "{name}");
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&compared.doc).unwrap()).unwrap();
+        for doc in [compared.doc, reopened] {
+            let mut reject = Session::new(doc);
+            reject.run("review.rejectAll", &json!({})).unwrap();
+            assert_eq!(row_props(&reject.doc), row_props(&original), "{name}: Reject must retain both grid gaps");
+        }
+    }
+}
+
 /// A table style/alignment-only change: `w:tblPrChange` on the table.
 #[test]
 fn compare_records_table_property_changes() {
