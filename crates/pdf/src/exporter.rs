@@ -47,6 +47,14 @@ pub(crate) struct LinkRect {
     pub(crate) at: (usize, usize),
 }
 
+/// Resolve only names that links use. Cache a miss too, so repeated links don't keep
+/// walking the same list of undrawn bookmarks.
+#[derive(Default)]
+pub(crate) struct BookmarkCandidates {
+    positions: Vec<wordcraft_doc::Pos>,
+    destination: std::cell::OnceCell<Option<(usize, f32, f32)>>,
+}
+
 pub(crate) struct Exporter<'a> {
     pub(crate) doc: &'a Document,
     pub(crate) lay: &'a DocLayout,
@@ -80,12 +88,9 @@ pub(crate) struct Exporter<'a> {
     pub(crate) picture_link_at: HashMap<usize, usize>,
     /// Indices in `links` of the linked pictures drawn inside the figure being tagged.
     pub(crate) figure_links: Vec<usize>,
-    /// Bookmark positions by name (the first of a name wins), gathered once: looking each internal
-    /// link up by walking the whole document made a long document with a linked table of contents
-    /// take seconds to export.
-    /// Bookmarks by exact name, and by ASCII-lowercased name for the case-blind fallback; the
-    /// first in document order wins either way.
-    pub(crate) bookmarks: std::cell::OnceCell<(HashMap<String, wordcraft_doc::Pos>, HashMap<String, wordcraft_doc::Pos>)>,
+    /// Exact and ASCII-folded names, indexed once in document order. The first position
+    /// with a destination in the exported pages wins in either index.
+    pub(crate) bookmarks: std::cell::OnceCell<(HashMap<String, BookmarkCandidates>, HashMap<String, BookmarkCandidates>)>,
 }
 
 impl Exporter<'_> {

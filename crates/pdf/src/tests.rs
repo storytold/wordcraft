@@ -5703,3 +5703,87 @@ fn viewer_preferences_update_leaves_unexpected_files_alone() {
         assert_eq!(crate::viewer_prefs::display_doc_title(case.clone()), case);
     }
 }
+
+/// Original synthetic document: a covered cell, then the first drawn `dup` on page two.
+fn duplicate_bookmark_document() -> Document {
+    use wordcraft_doc::props::VMerge;
+
+    let mut links = Paragraph::new();
+    for (text, name) in [("Exact", "#dup"), (" Folded", "#DUP")] {
+        links.insert_text(links.len(), text, &CharProps { link: Some(name.into()), ..Default::default() }).unwrap();
+    }
+    let mark = |p: &mut Paragraph, name: &str| {
+        p.insert_object(p.len(), InlineObject::BookmarkStart { name: name.into() }, &CharProps::default()).unwrap();
+    };
+    let mut t = Table::new(2, 1, 400.0);
+    t.rows[0].cells[0].props.vmerge = VMerge::Restart;
+    let mut top = Paragraph::with_text("Top cell", CharProps::default());
+    mark(&mut top, "same");
+    t.rows[0].cells[0].blocks = vec![para_block(top)];
+    t.rows[1].cells[0].props.vmerge = VMerge::Continue;
+    let mut covered = Paragraph::new();
+    for name in ["dup", "Dup", "lost", "lost"] {
+        mark(&mut covered, name);
+    }
+    t.rows[1].cells[0].blocks = vec![para_block(covered)];
+    let mut visible = Paragraph::with_text("Visible target", CharProps::default());
+    visible.props.page_break_before = Some(true);
+    mark(&mut visible, "dup");
+    mark(&mut visible, "same");
+    let mut d = Document::new();
+    d.body = vec![para_block(links), Arc::new(Block::Table(t)), para_block(visible)];
+    d
+}
+
+#[test]
+fn duplicate_bookmark_in_undrawn_cell_falls_back_to_drawn_one() {
+    let d = duplicate_bookmark_document();
+    let lay = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    assert_eq!(lay.pages.len(), 2);
+    let pages: Vec<usize> = (0..lay.pages.len()).collect();
+    let outlined = HashSet::new();
+    let ex = Exporter {
+        doc: &d,
+        lay: &lay,
+        opts: &PdfOptions::default(),
+        out_index: pages.iter().enumerate().map(|(o, p)| (*p, (o, Fit::of(&lay.pages[*p], None)))).collect(),
+        fonts: HashMap::new(),
+        font_error: None,
+        outlined: &outlined,
+        cmaps: HashMap::new(),
+        images: HashMap::new(),
+        vectors: HashMap::new(),
+        tags: Vec::new(),
+        tag_index: HashMap::new(),
+        objects: crate::exporter::ObjectLookup::new(&d),
+        at: (0, 0),
+        links: Vec::new(),
+        last_link: None,
+        picture_link_at: HashMap::new(),
+        figure_links: Vec::new(),
+        bookmarks: std::cell::OnceCell::new(),
+    };
+    assert_eq!(ex.bookmark("dup").map(|b| b.0), Some(1), "skip the undrawn first occurrence");
+    assert_eq!(ex.bookmark("DUP"), ex.bookmark("dup"), "the folded index skips undrawn candidates too");
+    assert!(ex.bookmark("Dup").is_none(), "an exact but undrawn name still takes precedence over a folded match");
+    assert!(ex.bookmark("lost").is_none(), "neither duplicate has a destination");
+    assert!(ex.bookmark("absent").is_none());
+    assert_eq!(ex.bookmark("same").map(|b| b.0), Some(0), "the first drawn duplicate still wins");
+}
+
+#[test]
+fn pdf_link_to_duplicate_bookmark_skips_undrawn_cell() {
+    use hayro_syntax::object::{Array, Dict};
+
+    let d = duplicate_bookmark_document();
+    let bytes = export(&d, &PdfOptions { compress: false, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    assert_eq!(pdf.pages().len(), 2);
+    let annotations = pdf.pages()[0].raw().get::<Array>(b"Annots").expect("both links have annotations");
+    let destinations: Vec<_> = annotations.iter::<Dict>().filter_map(|a| a.get::<Array>(b"Dest")).collect();
+    assert_eq!(destinations.len(), 2, "both duplicate-name links have a destination");
+    for dest in destinations {
+        let linked_page = dest.raw_iter().next().unwrap().as_obj_ref().map(Into::into);
+        assert_eq!(linked_page, pdf.pages()[1].raw().obj_id(), "the link points at the drawn bookmark on page 2");
+    }
+}

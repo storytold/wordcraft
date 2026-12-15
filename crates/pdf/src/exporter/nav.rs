@@ -25,15 +25,22 @@ impl Exporter<'_> {
     /// in a paragraph split across pages need not be the paragraph's first page.
     pub(crate) fn bookmark(&self, name: &str) -> Option<(usize, f32, f32)> {
         let (exact, folded) = self.bookmarks.get_or_init(|| {
-            let (mut exact, mut folded) = (HashMap::new(), HashMap::new());
+            let mut exact = HashMap::<_, super::BookmarkCandidates>::new();
+            let mut folded = HashMap::<_, super::BookmarkCandidates>::new();
             for (n, pos) in self.doc.bookmarks() {
-                folded.entry(n.to_ascii_lowercase()).or_insert_with(|| pos.clone());
-                exact.entry(n).or_insert(pos);
+                folded.entry(n.to_ascii_lowercase()).or_default().positions.push(pos.clone());
+                exact.entry(n).or_default().positions.push(pos);
             }
             (exact, folded)
         });
-        let pos = exact.get(name).or_else(|| folded.get(&name.to_ascii_lowercase()))?.clone();
-        if let Some(c) = self.lay.caret(&pos)
+        // Only fall back to a folded name if there was no exact match, not if an exact
+        // match exists but has no destination.
+        let candidates = exact.get(name).or_else(|| folded.get(&name.to_ascii_lowercase()))?;
+        *candidates.destination.get_or_init(|| candidates.positions.iter().find_map(|pos| self.bookmark_at(pos)))
+    }
+
+    fn bookmark_at(&self, pos: &wordcraft_doc::Pos) -> Option<(usize, f32, f32)> {
+        if let Some(c) = self.lay.caret(pos)
             && let Some((out, fit)) = self.out_index.get(&c.page)
         {
             // The left edge of the paragraph's piece on that page, at the top of the line.
