@@ -647,7 +647,8 @@ fn adopt(s: &mut Session, src: Document) -> Fragment {
 
 /// Another program's bold face named as a font ("Arial-BoldMT", "LiberationSans-BoldItalic")
 /// becomes the face's family with the bold (and italic) flags, so the Bold button turns it off
-/// (#7724). Only when the family with those flags draws in the very face the name picked.
+/// (#7724). Only when the family has a lighter regular face (#10993) and with those flags draws
+/// in the very face the name picked.
 fn bold_face_to_flag(c: &mut CharProps) {
     const BOLD: [&str; 3] = ["-boldmt", "-bold", " bold"];
     const BOLD_ITALIC: [&str; 7] = ["-bolditalicmt", "-bolditalic", "-boldobliquemt", "-boldoblique", "-boldit", " bold italic", " bold oblique"];
@@ -662,6 +663,10 @@ fn bold_face_to_flag(c: &mut CharProps) {
         return;
     }
     let family = named.face.family.to_string();
+    let regular = wordcraft_fonts::word::resolve(&family, false, false).face;
+    if regular.weight >= 600.0 {
+        return;
+    }
     let with_flags = wordcraft_fonts::word::resolve(&family, true, italic).face;
     if with_flags.id() == named.face.id() {
         c.font = Some(family);
