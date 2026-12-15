@@ -386,6 +386,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     }
     // For the move-on rule, the table's own header rows at the top of a page leave it empty.
     let table_at_top = pb.at_top();
+    // Whether the header rows stand at the top of the page they were placed on, nothing above them.
+    let mut headers_at_page_top = false;
     for (ri, row) in tl.rows.iter().enumerate() {
         // Word never splits a row of an exact height: it moves on whole.
         let splittable = ri >= header_rows.len()
@@ -418,10 +420,14 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let cur = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
             // A fitting kept row follows the next row when that row cannot start below it.
             // Move only the prefix's start; an oversized follower cannot separate its kept rows.
+            // Under the table's own header rows at the top of a page they already start as high
+            // as they can, however the header rows got there, so moving on again would only leave
+            // the header rows alone (#11041). A continuous section's top mid-page is not such a top.
             let defer_kept = pb.y + cur.height <= pb.bottom + 0.01
                 && !pb.web
                 && !pb.at_top()
                 && !fresh
+                && !(ri == first && headers_at_page_top)
                 && rest.is_none()
                 && ri.checked_sub(1).and_then(|prev| kept.get(prev)).is_none_or(|&(end, _)| end < ri)
                 && kept_moves_on(ctx.doc, ri, pb.bottom - pb.y, pb.bottom - body_top - repeated_height);
@@ -467,6 +473,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             fresh = true;
         }
         let last = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
+        if ri == 0 && !header_rows.is_empty() {
+            headers_at_page_top = pb.at_page_top();
+        }
         place(pb, last, true);
         table_notes(ctx, pb, &last.items);
     }
