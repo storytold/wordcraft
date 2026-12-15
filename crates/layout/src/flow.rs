@@ -10,8 +10,7 @@ use super::page::{FrameColumn, PageBuilder, PageFrame, item_bottom};
 use super::placed::Placed;
 use super::table_flow::table_start_need;
 use super::{
-    Arc, Block, Counters, Document, HashMap, InlineObject, Level, LineEnd, Page, ParaLayout, Paragraph, Path, StoryRef, TextDirection, ViewMode,
-    outline, para,
+    Arc, Block, Counters, Document, HashMap, Level, LineEnd, Page, ParaLayout, Paragraph, Path, StoryRef, TextDirection, ViewMode, outline, para,
 };
 #[cfg(test)]
 use crate::WRAP_RELAYS;
@@ -1279,7 +1278,30 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
 /// control boundaries…), or nothing at all: a line of them takes no room after a page break.
 pub(crate) fn only_markers(p: &Paragraph, range: std::ops::Range<usize>) -> bool {
     let Some(text) = p.text.get(range.clone()) else { return false };
-    text.char_indices().all(|(i, c)| c == wordcraft_doc::para::OBJ && p.object_at(range.start + i).is_some_and(InlineObject::is_marker))
+    if text.is_empty() {
+        return true;
+    }
+    if !text.chars().all(|c| c == wordcraft_doc::para::OBJ) {
+        return false;
+    }
+    let expected = text.len() / wordcraft_doc::para::OBJ.len_utf8();
+    let mut seen = 0usize;
+    for (off, obj) in p.objects_with_offsets() {
+        if off < range.start {
+            continue;
+        }
+        if off >= range.end {
+            break;
+        }
+        if !obj.is_marker() {
+            return false;
+        }
+        seen += 1;
+        if seen == expected {
+            break;
+        }
+    }
+    seen == expected
 }
 
 /// The outline of the body for an Outline view pass.

@@ -193,11 +193,10 @@ fn remove_exceptions(s: &mut Session, all: bool) -> Result<(), CmdError> {
         for path in s.doc.para_paths(story) {
             let Some(p) = s.doc.para(story, &path) else { continue };
             let marks: Vec<usize> = p
-                .object_offsets()
-                .into_iter()
-                .filter(
-                    |off| matches!(p.object_at(*off), Some(InlineObject::PermStart { id, .. } | InlineObject::PermEnd { id }) if ids.contains(id)),
-                )
+                .objects_with_offsets()
+                .filter_map(|(off, obj)| {
+                    matches!(obj, InlineObject::PermStart { id, .. } | InlineObject::PermEnd { id } if ids.contains(id)).then_some(off)
+                })
                 .collect();
             if marks.is_empty() {
                 continue;

@@ -339,8 +339,8 @@ fn collect(s: &mut Session, lang: Option<&str>) -> BTreeMap<Vec<SortKey>, Node> 
     let mut marks: Vec<(FieldCode, Pos)> = Vec::new();
     for path in s.doc.para_paths(StoryRef::Body) {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
-        for off in p.object_offsets() {
-            if let Some(InlineObject::Field { instr, .. }) = p.object_at(off) {
+        for (off, obj) in p.objects_with_offsets() {
+            if let InlineObject::Field { instr, .. } = obj {
                 let f = FieldCode::parse(instr);
                 if f.name == "XE" {
                     marks.push((f, Pos { story: StoryRef::Body, path: path.clone(), off }));
@@ -355,7 +355,7 @@ fn collect(s: &mut Session, lang: Option<&str>) -> BTreeMap<Vec<SortKey>, Node> 
     let bookmark_end = |name: &str| {
         s.doc.para_paths(StoryRef::Body).into_iter().find_map(|path| {
             let p = s.doc.para(StoryRef::Body, &path)?;
-            let off = p.object_offsets().into_iter().find(|o| matches!(p.object_at(*o), Some(InlineObject::BookmarkEnd { name: n }) if n == name))?;
+            let off = p.objects_with_offsets().find_map(|(o, obj)| matches!(obj, InlineObject::BookmarkEnd { name: n } if n == name).then_some(o))?;
             Some(Pos { story: StoryRef::Body, path, off })
         })
     };

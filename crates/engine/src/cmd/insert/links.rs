@@ -183,13 +183,13 @@ fn remove_bookmark(s: &mut Session, name: &str) -> Result<bool, CmdError> {
         for path in s.doc.para_paths(story) {
             let Some(p) = s.doc.para(story, &path) else { continue };
             let mut marks = Vec::new();
-            for off in p.object_offsets() {
-                match p.object_at(off) {
-                    Some(InlineObject::BookmarkStart { name: n }) if n == name => {
+            for (off, obj) in p.objects_with_offsets() {
+                match obj {
+                    InlineObject::BookmarkStart { name: n } if n == name => {
                         found = true;
                         marks.push(off);
                     }
-                    Some(InlineObject::BookmarkEnd { name: n }) if n == name => marks.push(off),
+                    InlineObject::BookmarkEnd { name: n } if n == name => marks.push(off),
                     _ => {}
                 }
             }

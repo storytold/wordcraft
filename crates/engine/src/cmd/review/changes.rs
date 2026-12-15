@@ -1043,7 +1043,14 @@ fn revision_span(p: &Paragraph, off: usize) -> Option<std::ops::Range<usize>> {
         return Some(start..end);
     }
     // Comment anchors split a revision's text into several runs; the revision goes on past them.
-    let is_anchor = |k: usize| matches!(p.object_at(runs[k].0.start), Some(InlineObject::CommentStart { .. } | InlineObject::CommentEnd { .. }));
+    let anchors: Vec<usize> = if p.objects.is_empty() {
+        Vec::new()
+    } else {
+        p.objects_with_offsets()
+            .filter_map(|(o, obj)| matches!(obj, InlineObject::CommentStart { .. } | InlineObject::CommentEnd { .. }).then_some(o))
+            .collect()
+    };
+    let is_anchor = |k: usize| anchors.binary_search(&runs[k].0.start).is_ok();
     let same = |k: usize| (runs[k].1.ins, runs[k].1.del) == key;
     let mut k = i;
     while k > 0 {

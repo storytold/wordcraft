@@ -135,10 +135,10 @@ fn break_before_object(s: &mut Session, insert: impl FnOnce(&mut Session) -> Res
     // The break goes in front of the object, or of the content control around it, so the object
     // is the first one after the caret.
     let caret = s.sel.focus.clone();
-    let found = s.doc.para_at(&caret).and_then(|p| {
-        let tail = p.text.get(caret.off..)?;
-        tail.match_indices(wordcraft_doc::para::OBJ).map(|(i, _)| caret.off + i).find(|off| p.object_at(*off) == Some(&object))
-    });
+    let found = s
+        .doc
+        .para_at(&caret)
+        .and_then(|p| p.objects_with_offsets().skip_while(|(off, _)| *off < caret.off).find_map(|(off, o)| (o == &object).then_some(off)));
     if let Some(off) = found {
         crate::cmd::objects::select_object(s, &Pos { off, ..caret });
     }

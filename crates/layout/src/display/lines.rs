@@ -432,10 +432,10 @@ fn comment_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     let Some(para) = ctx.para.filter(|_| ctx.opts.markup && ctx.opts.revisions.comments) else { return };
     let mut open: Option<usize> = None;
     let mut ranges = Vec::new();
-    for off in para.object_offsets() {
-        match para.object_at(off) {
-            Some(InlineObject::CommentStart { .. }) => open = open.or(Some(off)),
-            Some(InlineObject::CommentEnd { .. }) => ranges.push((open.take().unwrap_or(0), off)),
+    for (off, obj) in para.objects_with_offsets() {
+        match obj {
+            InlineObject::CommentStart { .. } => open = open.or(Some(off)),
+            InlineObject::CommentEnd { .. } => ranges.push((open.take().unwrap_or(0), off)),
             _ => {}
         }
     }

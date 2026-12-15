@@ -204,7 +204,19 @@ fn with_eq<R>(s: &mut Session, at: &Pos, f: impl FnOnce(&mut Math, &mut bool) ->
 /// first built from its linear text).
 fn edit_eq<R>(s: &mut Session, at: &Pos, restyle: bool, f: impl FnOnce(&mut Math, &mut bool) -> R) -> Result<(R, EquationEffect), CmdError> {
     let para = s.doc.para_mut(at.story, &at.path)?;
-    let Some(InlineObject::Equation { linear, display, math }) = para.object_at_mut(at.off) else {
+    let eq = para.object_at_mut(at.off).ok_or_else(|| CmdError::Failed("no equation there".into()))?;
+    let out = edit_eq_object(eq, at, restyle, f)?;
+    para.touch();
+    Ok(out)
+}
+
+fn edit_eq_object<R>(
+    eq: &mut InlineObject,
+    at: &Pos,
+    restyle: bool,
+    f: impl FnOnce(&mut Math, &mut bool) -> R,
+) -> Result<(R, EquationEffect), CmdError> {
+    let InlineObject::Equation { linear, display, math } = eq else {
         return Err(CmdError::Failed("no equation there".into()));
     };
     // Work on a candidate: even pure navigation can trigger build-up, and pure commands
@@ -239,7 +251,6 @@ fn edit_eq<R>(s: &mut Session, at: &Pos, restyle: bool, f: impl FnOnce(&mut Math
     candidate.omml.clear();
     *math = candidate;
     *display = next_display;
-    para.touch();
     Ok((r, EquationEffect { content_changed, state_changed }))
 }
 
@@ -528,14 +539,24 @@ pub(super) fn bold_selected_equations(s: &mut Session, on: bool) -> Result<(), C
         let Some(para) = s.doc.para_at(&Pos { story: a.story, path: path.clone(), off: 0 }) else { continue };
         let from = if path == a.path { a.off } else { 0 };
         let to = if path == b.path { b.off } else { para.text.len() };
-        for (off, _) in para.text.match_indices(OBJ).filter(|(off, _)| (from..to).contains(off)) {
-            if matches!(para.object_at(off), Some(InlineObject::Equation { .. })) {
-                at.push(Pos { story: a.story, path: path.clone(), off });
-            }
+        let indices: Vec<usize> = para
+            .objects_with_offsets()
+            .enumerate()
+            .take_while(|(_, (off, _))| *off < to)
+            .filter_map(|(k, (off, obj))| (off >= from && matches!(obj, InlineObject::Equation { .. })).then_some(k))
+            .collect();
+        if !indices.is_empty() {
+            at.push((path, indices));
         }
     }
-    for pos in at {
-        edit_eq(s, &pos, true, |math, _| me::set_bold_all(&mut math.nodes, on))?;
+    for (path, indices) in at {
+        let pos = Pos { story: a.story, path: path.clone(), off: 0 };
+        let para = s.doc.para_mut(a.story, &path)?;
+        for k in indices {
+            let Some(eq) = para.objects.get_mut(k) else { continue };
+            edit_eq_object(eq, &pos, true, |math, _| me::set_bold_all(&mut math.nodes, on))?;
+            para.touch();
+        }
     }
     Ok(())
 }
@@ -777,14 +798,25 @@ fn convert(s: &mut Session, v: &Value) -> CmdResult {
             std::iter::once(wordcraft_doc::StoryRef::Body).chain(s.doc.parts.keys().map(|k| wordcraft_doc::StoryRef::Part(*k))).collect();
         for story in stories {
             for path in s.doc.para_paths(story) {
-                let offs: Vec<usize> = s
+                let indices: Vec<usize> = s
                     .doc
                     .para(story, &path)
-                    .map(|p| p.object_offsets().into_iter().filter(|o| matches!(p.object_at(*o), Some(InlineObject::Equation { .. }))).collect())
+                    .map(|p| {
+                        p.objects_with_offsets()
+                            .enumerate()
+                            .filter_map(|(k, (_, obj))| matches!(obj, InlineObject::Equation { .. }).then_some(k))
+                            .collect()
+                    })
                     .unwrap_or_default();
-                for off in offs {
-                    let at = Pos { story, path: path.clone(), off };
-                    let (_, one) = with_eq(s, &at, |math, _| convert_math(math, professional, latex))?;
+                if indices.is_empty() {
+                    continue;
+                }
+                let at = Pos { story, path: path.clone(), off: 0 };
+                let para = s.doc.para_mut(story, &path)?;
+                for k in indices {
+                    let Some(eq) = para.objects.get_mut(k) else { continue };
+                    let (_, one) = edit_eq_object(eq, &at, false, |math, _| convert_math(math, professional, latex))?;
+                    para.touch();
                     effect.merge(one);
                     n += 1;
                 }

@@ -98,9 +98,7 @@ pub fn bookmark_text(doc: &wordcraft_doc::Document, name: &str) -> Option<String
 /// Does the bookmark `name` that starts at `start` end in the paragraph it starts in?
 pub(super) fn bookmark_ends_in_its_paragraph(doc: &wordcraft_doc::Document, name: &str, start: &Pos) -> bool {
     doc.para(start.story, &start.path).is_some_and(|para| {
-        para.object_offsets()
-            .into_iter()
-            .any(|o| o > start.off && matches!(para.object_at(o), Some(InlineObject::BookmarkEnd { name: n }) if n == name))
+        para.objects_with_offsets().any(|(o, obj)| o > start.off && matches!(obj, InlineObject::BookmarkEnd { name: n } if n == name))
     })
 }
 
@@ -109,9 +107,8 @@ pub(super) fn bookmark_ends_in_its_paragraph(doc: &wordcraft_doc::Document, name
 pub(super) fn bookmark_text_at(doc: &wordcraft_doc::Document, name: &str, start: &Pos) -> Option<String> {
     let para = doc.para(start.story, &start.path)?;
     let end = para
-        .object_offsets()
-        .into_iter()
-        .find(|o| *o > start.off && matches!(para.object_at(*o), Some(InlineObject::BookmarkEnd { name: n }) if n == name))
+        .objects_with_offsets()
+        .find_map(|(o, obj)| (o > start.off && matches!(obj, InlineObject::BookmarkEnd { name: n } if n == name)).then_some(o))
         .unwrap_or(para.len());
     Some(doc.copy_range(start, &Pos { off: end, ..start.clone() }).plain_text().trim().to_string())
 }

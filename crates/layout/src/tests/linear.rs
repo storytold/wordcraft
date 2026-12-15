@@ -32,6 +32,16 @@ pub(crate) fn assert_linear_steps<T>(what: &str, n: usize, make: impl Fn(usize) 
     assert!(ratio <= MAX_STEP_RATIO, "{what}: {SCALE}x the input took {ratio:.1}x the steps ({s} → {b}): not linear");
 }
 
+/// [`assert_linear_steps`] for document walks counted through [`wordcraft_doc::work`].
+fn assert_linear_doc_steps<T>(what: &str, n: usize, make: impl Fn(usize) -> T, f: impl Fn(&T)) {
+    let (small, big) = (make(n), make(SCALE * n));
+    let (s, b) = (wordcraft_doc::work::count(|| f(&small)), wordcraft_doc::work::count(|| f(&big)));
+    let ratio = b as f64 / s.max(1) as f64;
+    eprintln!("{what}: {s} steps for n, {b} for {SCALE}n, ratio {ratio:.1}");
+    assert!(s > 0, "{what}: no steps counted, so the walk this test watches no longer counts them (wordcraft_doc::work)");
+    assert!(ratio <= MAX_STEP_RATIO, "{what}: {SCALE}x the input took {ratio:.1}x the steps ({s} → {b}): not linear");
+}
+
 /// [`assert_linear_steps`] for laying out `doc(n)`.
 fn assert_layout_linear(what: &str, n: usize, doc: impl Fn(usize) -> Document, opts: &LayoutOptions) {
     assert_linear_steps(what, n, doc, |d| drop(std::hint::black_box(lay(d, opts))));
@@ -594,4 +604,51 @@ fn grouped_vertical_merges_across_page_breaks_lay_out_in_linear_time() {
     ] {
         assert_layout_linear(name, 80, |n| grouped(n, valign, dir), &opts);
     }
+}
+
+/// #3614: `comment_backgrounds` and `only_markers` walk a paragraph's inline objects in one pass
+/// instead of calling `object_at` per offset (which counted `objects_before` again each time).
+#[test]
+fn comment_backgrounds_and_only_markers_walk_objects_once() {
+    let make_comment_doc = |n: usize| {
+        let mut p = Paragraph::new();
+        p.text = format!("{}word{}", wordcraft_doc::para::OBJ.to_string().repeat(n + 1), wordcraft_doc::para::OBJ);
+        p.runs = vec![Run { len: p.text.len(), props: CharProps::default() }];
+        p.objects.push(InlineObject::CommentStart { id: 0 });
+        p.objects.extend(std::iter::repeat_with(|| InlineObject::BookmarkEnd { name: "m".into() }).take(n));
+        p.objects.push(InlineObject::CommentEnd { id: 0 });
+        let mut d = Document::new();
+        d.comments.insert(0, wordcraft_doc::Comment::default());
+        d.body = vec![wordcraft_doc::para_block(p)];
+        let l = lay(&d, &LayoutOptions::default());
+        (d, l)
+    };
+    let disp_opts = display::DisplayOptions::default();
+    let (sample_doc, sample_layout) = make_comment_doc(10);
+    let sample_draws = display::page_display(&sample_doc, &sample_layout.pages[0], &disp_opts);
+    assert!(
+        sample_draws.iter().any(|it| matches!(it, display::Draw::Fill { color: Rgb(0xEF, 0xE3, 0xF7), .. })),
+        "comment_backgrounds paints the comment span"
+    );
+    assert_linear_doc_steps("comment_backgrounds", 2_000, make_comment_doc, |(d, l)| {
+        drop(std::hint::black_box(display::page_display(d, &l.pages[0], &disp_opts)));
+    });
+
+    let make_markers_para = |n: usize| {
+        let mut p = Paragraph::new();
+        p.text = wordcraft_doc::para::OBJ.to_string().repeat(n);
+        p.runs = vec![Run { len: p.text.len(), props: CharProps::default() }];
+        p.objects = vec![InlineObject::BookmarkEnd { name: "m".into() }; n];
+        p
+    };
+    let mut mixed = make_markers_para(4);
+    mixed.text.push('x');
+    assert!(!crate::flow::only_markers(&mixed, 0..mixed.text.len()));
+    let mut missing = make_markers_para(4);
+    missing.objects.pop();
+    assert!(!crate::flow::only_markers(&missing, 0..missing.text.len()));
+
+    assert_linear_doc_steps("only_markers", 2_000, make_markers_para, |p| {
+        assert!(crate::flow::only_markers(p, 0..p.text.len()));
+    });
 }
