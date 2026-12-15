@@ -8,8 +8,10 @@ use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
 use quote::{ToTokens, quote};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     io::{self, BufRead, Write},
+    path::{Component, Path as FsPath, PathBuf},
 };
 use syn::{
     parse::Parser,
@@ -65,7 +67,23 @@ struct Template {
     // Preserve token spelling, including raw identifiers and literal forms, in cache seeds.
     text: String,
     matcher: Vec<TokenTree>,
+    fixed_matcher: Option<Vec<(String, bool)>>,
     body: TokenStream,
+}
+
+impl Template {
+    fn cache_fixed_matcher(&mut self) {
+        self.fixed_matcher = Some(
+            self.matcher
+                .iter()
+                .map(|token| {
+                    let spelling = tokens(token);
+                    let ascii = spelling.is_ascii();
+                    (spelling, ascii)
+                })
+                .collect(),
+        );
+    }
 }
 
 fn strip_spans(stream: TokenStream) -> TokenStream {
@@ -121,6 +139,7 @@ fn template_checked(mac: &Macro) -> std::result::Result<(Template, usize), (Temp
             let result = Template {
                 text: mac.tokens.to_string(),
                 matcher: strip_spans(matcher.stream()).into_iter().collect(),
+                fixed_matcher: None,
                 body: strip_spans(body.stream()),
             };
             // The definition-time dummy instantiation is substitution
@@ -146,10 +165,10 @@ fn match_captures(template: &Template, args: Option<TokenStream>) -> std::result
     let mut input = args.map(|a| a.into_iter());
     let mut captures = HashMap::new();
     let mut non_ascii_capture: Option<String> = None;
-    let mut matcher = template.matcher.iter();
-    while let Some(token) = matcher.next() {
+    let mut matcher = template.matcher.iter().enumerate();
+    while let Some((index, token)) = matcher.next() {
         if matches!(token, TokenTree::Punct(p) if p.as_char() == '$') {
-            let (Some(TokenTree::Ident(name)), Some(TokenTree::Punct(colon)), Some(TokenTree::Ident(kind))) =
+            let (Some((_, TokenTree::Ident(name))), Some((_, TokenTree::Punct(colon))), Some((_, TokenTree::Ident(kind)))) =
                 (matcher.next(), matcher.next(), matcher.next())
             else {
                 return Err(TemplateError::Unsupported("unsupported macro matcher".into()));
@@ -191,10 +210,11 @@ fn match_captures(template: &Template, args: Option<TokenStream>) -> std::result
                 let Some(arg) = args.next() else {
                     return Err(TemplateError::Unsupported("macro argument mismatch".into()));
                 };
-                let expected = tokens(token);
+                let fixed = template.fixed_matcher.as_ref().and_then(|fixed| fixed.get(index));
+                let expected = fixed.map_or_else(|| Cow::Owned(tokens(token)), |(spelling, _)| Cow::Borrowed(spelling.as_str()));
                 let actual = tokens(&arg);
-                if actual != expected {
-                    if !expected.is_ascii() || !actual.is_ascii() {
+                if actual != expected.as_ref() {
+                    if !fixed.map_or_else(|| expected.is_ascii(), |(_, ascii)| *ascii) || !actual.is_ascii() {
                         return Err(TemplateError::Identity("macro matcher token identity cannot be verified".into()));
                     }
                     return Err(TemplateError::Unsupported("macro argument mismatch".into()));
@@ -1060,11 +1080,880 @@ const MAX_MACRO_EXPANDED_BYTES: usize = 8_388_608;
 #[derive(Default)]
 struct FnSpansState {
     defined_macros: HashSet<String>,
+    opaque_signature_macros: HashSet<String>,
     templates: HashMap<String, Template>,
     macro_fns: Vec<String>,
     expansions: usize,
     emitted_items: usize,
     expanded_bytes: usize,
+    incomplete: bool,
+    // Macro and attribute names this file and its companions looked up in
+    // the inherited scope chain. A revisited companion compares only these.
+    queried: HashSet<String>,
+}
+
+fn has_attr(attrs: &[Attribute], name: &str) -> bool {
+    attrs.iter().any(|attr| attr.path().get_ident().is_some_and(|id| ident(id) == name))
+}
+
+fn has_condition(attrs: &[Attribute]) -> bool {
+    has_attr(attrs, "cfg") || has_attr(attrs, "cfg_attr")
+}
+
+fn inert_target_attr(attr: &Attribute) -> bool {
+    let Some(name) = attr.path().get_ident() else { return false };
+    match (&attr.meta, ident(name).as_str()) {
+        (Meta::NameValue(meta), "doc") => matches!(meta.value, Expr::Lit(ExprLit { lit: Lit::Str(_), .. })),
+        (Meta::List(_), "allow" | "expect" | "warn" | "deny" | "forbid") => true,
+        _ => false,
+    }
+}
+
+fn bare_cfg(attr: &Attribute, condition: &str) -> bool {
+    matches!(&attr.meta, Meta::List(meta) if meta.path.is_ident("cfg")
+        && syn::parse2::<Ident>(meta.tokens.clone()).is_ok_and(|name| name == condition))
+}
+
+// A source snapshot is optional; a bare span request never opens files. Paths
+// are relative to the snapshot root, and ambiguous or missing edges refuse.
+struct SpanSource<'a> {
+    path: PathBuf,
+    module_dir: PathBuf,
+    sources: &'a serde_json::Map<String, Value>,
+    observation_contract: Option<&'a Template>,
+    included: bool,
+    test_module: bool,
+}
+
+struct MacroNames<'a> {
+    local: HashSet<String>,
+    imports: &'a ImportPresence,
+    parent: Option<&'a MacroNames<'a>>,
+}
+
+// The evidence a companion scan depended on. A second edge to the same file
+// is admitted only when it would have supplied exactly the same evidence.
+#[derive(PartialEq, Eq)]
+struct CompanionContext {
+    module_dir: PathBuf,
+    test_module: bool,
+    contract: Option<String>,
+    // Names the companion subtree queried, with the parent chain's
+    // (definition, import) evidence for each. None while the scan runs.
+    conflicts: Option<Vec<(String, bool, bool)>>,
+}
+
+impl CompanionContext {
+    fn conflicts(&mut self, queried: &HashSet<String>, parent: Option<&MacroNames<'_>>) {
+        let mut conflicts: Vec<_> = queried
+            .iter()
+            .filter_map(|name| {
+                let definition = parent.is_some_and(|names| names.contains(name));
+                let import = parent.is_some_and(|names| names.imports.collides(name) || names.inherited_import(name));
+                (definition || import).then(|| (name.clone(), definition, import))
+            })
+            .collect();
+        conflicts.sort_unstable();
+        self.conflicts = Some(conflicts);
+    }
+}
+
+impl MacroNames<'_> {
+    fn contains(&self, name: &str) -> bool {
+        self.local.contains(name) || self.inherited(name)
+    }
+
+    fn inherited(&self, name: &str) -> bool {
+        self.parent.is_some_and(|parent| parent.contains(name))
+    }
+
+    fn nonempty(&self) -> Option<&Self> {
+        if self.local.is_empty() && self.imports.names.is_empty() && !self.imports.non_ascii { self.parent } else { Some(self) }
+    }
+
+    fn inherited_import(&self, name: &str) -> bool {
+        self.parent.is_some_and(|parent| parent.imports.collides(name) || parent.inherited_import(name))
+    }
+}
+
+fn source_path(path: &FsPath) -> Option<PathBuf> {
+    let mut clean = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => clean.push(name),
+            Component::CurDir => (),
+            Component::ParentDir if clean.pop() => (),
+            _ => return None,
+        }
+    }
+    Some(clean)
+}
+
+#[derive(Default)]
+struct ImportPresence {
+    names: HashSet<String>,
+    non_ascii: bool,
+    glob: bool,
+    root_glob: bool,
+    other_glob: bool,
+    includes: Vec<LitStr>,
+    macro_names: HashSet<String>,
+}
+
+impl ImportPresence {
+    fn use_tree(&mut self, tree: &UseTree, prefix: Option<&Ident>, from_super: bool) {
+        let name = match tree {
+            UseTree::Path(path) => {
+                self.use_tree(&path.tree, Some(&path.ident), from_super && prefix.is_none() && path.ident == "super");
+                return;
+            }
+            UseTree::Group(group) => {
+                for item in &group.items {
+                    self.use_tree(item, prefix, from_super);
+                }
+                return;
+            }
+            // Grouping does not change the name introduced by `path::{self}`.
+            UseTree::Name(name) if name.ident == "self" => prefix.unwrap_or(&name.ident),
+            UseTree::Name(name) => &name.ident,
+            UseTree::Rename(rename) => &rename.rename,
+            UseTree::Glob(_) => {
+                self.glob = true;
+                self.other_glob |= !from_super || prefix.is_none();
+                return;
+            }
+        };
+        let name = ident(name);
+        self.non_ascii |= !name.is_ascii();
+        self.names.insert(name);
+    }
+
+    fn collides(&self, name: &str) -> bool {
+        self.non_ascii || self.names.contains(name)
+    }
+}
+
+impl<'ast> Visit<'ast> for ImportPresence {
+    fn visit_item_use(&mut self, item: &'ast ItemUse) {
+        self.use_tree(&item.tree, None, item.leading_colon.is_none());
+    }
+
+    fn visit_item_macro(&mut self, item: &'ast ItemMacro) {
+        if let Some(name) = &item.ident {
+            self.macro_names.insert(ident(name));
+        } else if item.mac.path.get_ident().is_some_and(|id| ident(id) == "include")
+            && let Ok(path) = syn::parse2::<LitStr>(item.mac.tokens.clone())
+        {
+            self.includes.push(path);
+        }
+    }
+}
+
+fn include_path(file: &FsPath, literal: &LitStr) -> Option<PathBuf> {
+    source_path(&file.parent()?.join(literal.value()))
+}
+
+struct SpanSnapshot<'a> {
+    sources: &'a serde_json::Map<String, Value>,
+    files: HashMap<PathBuf, File>,
+}
+
+impl SpanSnapshot<'_> {
+    fn file(&mut self, path: &FsPath) -> Check<Option<&File>> {
+        if !self.files.contains_key(path) {
+            let Some(text) = path.to_str().and_then(|name| self.sources.get(name)).and_then(Value::as_str) else { return Ok(None) };
+            let file = syn::parse_file(text).map_err(|e| format!("Rust parse failed in span companion: {e}"))?;
+            self.files.insert(path.to_path_buf(), file);
+        }
+        Ok(self.files.get(path))
+    }
+}
+
+// Gather possible item-splice imports before admitting surrounding calls.
+// Discovery supplies vetoes only; the surface walk still admits each edge.
+fn splice_imports(
+    imports: &mut ImportPresence,
+    includes: Vec<LitStr>,
+    path: &FsPath,
+    sources: &mut SpanSnapshot<'_>,
+    seen: &mut HashSet<PathBuf>,
+    depth: usize,
+) -> Check<()> {
+    if depth >= MAX_MACRO_DEPTH {
+        return Ok(());
+    }
+    for literal in includes {
+        let Some(path) = include_path(path, &literal) else { continue };
+        if seen.insert(path.clone())
+            && let Some(file) = sources.file(&path)?
+        {
+            imports.visit_file(file);
+            let nested = std::mem::take(&mut imports.includes);
+            splice_imports(imports, nested, &path, sources, seen, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+// Opaque tokens can contain scope-moving syntax even when the surrounding AST
+// only sees macro arguments or metadata. Literals are never scanned as text.
+fn opaque_surface(stream: TokenStream, output: bool, definition: bool) -> bool {
+    let mut iter = stream.into_iter().peekable();
+    while let Some(tree) = iter.next() {
+        match tree {
+            TokenTree::Ident(id) => {
+                let name = ident(&id);
+                // These tokens are data in the template. If instantiated,
+                // the call itself must qualify for the stringify exception.
+                if definition && name == "stringify" && matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!') {
+                    iter.next();
+                    if matches!(iter.peek(), Some(TokenTree::Group(_))) {
+                        iter.next();
+                    }
+                }
+                if output && name == "use" || name == "macro_rules" && matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!') {
+                    return false;
+                }
+            }
+            TokenTree::Punct(p) if p.as_char() == '#' => {
+                if matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!') {
+                    iter.next();
+                }
+                if let Some(TokenTree::Group(g)) = iter.peek()
+                    && g.delimiter() == Delimiter::Bracket
+                    && !scope_free_meta(g.stream())
+                {
+                    return false;
+                }
+            }
+            TokenTree::Group(group) if !opaque_surface(group.stream(), output, definition) => return false,
+            _ => (),
+        }
+    }
+    true
+}
+
+// The signature exception requires inert input and, for a visible local
+// definition, a template with no nested invocation or scope-changing syntax.
+fn inert_signature_tokens(stream: TokenStream) -> bool {
+    let mut trees = stream.into_iter().peekable();
+    while let Some(tree) = trees.next() {
+        match tree {
+            TokenTree::Ident(id) if matches!(ident(&id).as_str(), "use" | "mod" | "macro_rules") => return false,
+            TokenTree::Ident(_) if matches!(trees.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!') => return false,
+            TokenTree::Group(group) if !inert_signature_tokens(group.stream()) => return false,
+            _ => (),
+        }
+    }
+    true
+}
+
+fn scope_free_meta(stream: TokenStream) -> bool {
+    stream.into_iter().all(|tree| match tree {
+        TokenTree::Ident(id) => !matches!(ident(&id).as_str(), "macro_use" | "macro_export"),
+        TokenTree::Group(group) => scope_free_meta(group.stream()),
+        _ => true,
+    })
+}
+
+// Syntax-only discovery. A separate pass over each sibling list handles its
+// root definitions/calls, so recursive calls in output use the same admission
+// even when the original call was in a block, module or associated item.
+struct SpanSurface<'a, 'src> {
+    state: &'a mut FnSpansState,
+    imports: &'a ImportPresence,
+    file_has_glob: bool,
+    source: Option<&'a SpanSource<'src>>,
+    macro_names: &'a MacroNames<'a>,
+    seen: &'a mut HashMap<(PathBuf, bool), (CompanionContext, HashSet<String>)>,
+    inline_modules: &'a mut Vec<String>,
+    depth: usize,
+    output: bool,
+    companion: bool,
+    included: bool,
+    signature: bool,
+    test_module: bool,
+    test_fn: bool,
+    macro_arguments: bool,
+    error: Check<()>,
+}
+
+impl SpanSurface<'_, '_> {
+    fn items(&mut self, items: &[Item], root: bool) -> Check<()> {
+        for item in items {
+            if self.output {
+                self.count_item()?;
+            }
+            match item {
+                Item::Macro(m) if let Some(name) = &m.ident => {
+                    let name = ident(name);
+                    if !name.is_ascii() {
+                        return Err("macro name identity cannot be verified".into());
+                    }
+                    if self.output && self.state.defined_macros.contains(&name) {
+                        return Err("macro shadowing is unsupported".into());
+                    }
+                    self.state.incomplete |= !opaque_surface(m.mac.tokens.clone(), self.output, !self.output);
+                    self.state.incomplete |= !root || self.included || self.output || has_condition(&m.attrs) || !m.mac.path.is_ident("macro_rules");
+                    for attr in &m.attrs {
+                        self.visit_attribute(attr);
+                    }
+                    reject_non_ascii_captures(m.mac.tokens.clone())?;
+                    if root && !self.output {
+                        self.state.collect_definition(m)?;
+                    }
+                }
+                Item::Macro(m) => self.call(&m.mac, &m.attrs, root, false)?,
+                Item::Fn(f) if root && self.output && !self.companion => {
+                    self.state.macro_fns.push(ident(&f.sig.ident));
+                    self.state.incomplete |= has_condition(&f.attrs);
+                    visit::visit_item(self, item);
+                }
+                Item::Verbatim(_) => self.state.incomplete = true,
+                Item::Use(item) if self.output || self.macro_arguments => {
+                    self.state.incomplete = true;
+                    for attr in &item.attrs {
+                        self.visit_attribute(attr);
+                    }
+                }
+                _ => visit::visit_item(self, item),
+            }
+            self.error.clone()?;
+        }
+        Ok(())
+    }
+
+    fn count_item(&mut self) -> Check<()> {
+        self.state.emitted_items += 1;
+        if self.state.emitted_items > MAX_MACRO_ITEMS {
+            return Err("macro expansion budget exceeded".into());
+        }
+        Ok(())
+    }
+
+    fn call(&mut self, mac: &Macro, attrs: &[Attribute], root: bool, statement: bool) -> Check<()> {
+        let path = mac.path.get_ident().map_or_else(|| tokens(&mac.path), ident);
+        if !path.is_ascii() {
+            return Err("non-ASCII item macro identity cannot be verified".into());
+        }
+        self.state.queried.insert(path.clone());
+        let inherited = self.macro_names.inherited(&path);
+        let local_definition = self.macro_names.local.contains(&path) || self.state.defined_macros.contains(&path);
+        let collision = self.imports.collides(&path)
+            || self.macro_names.inherited_import(&path)
+            || inherited && (path != "observation_contract" || local_definition);
+        let no_local_definition = !collision && !inherited && !local_definition;
+        let ordinary_statement = statement && ordinary_macro(&path) && (!self.output || matches!(path.as_str(), "format" | "matches"));
+        self.call_attrs(attrs, ordinary_statement && no_local_definition);
+        if path == "include"
+            && !root
+            && !statement
+            && !self.output
+            && !self.macro_arguments
+            && no_local_definition
+            && !self.file_has_glob
+            // The supplied test splice may import its inspected parent.
+            // The glob still vetoes all surrounding below-root templates.
+            && (!self.imports.glob || self.test_module && !self.imports.other_glob)
+        {
+            if let Ok(path) = syn::parse2::<LitStr>(mac.tokens.clone())
+                && let Some(source) = self.source
+                && let Some(path) = include_path(&source.path, &path)
+            {
+                let dir = path.parent().map(FsPath::to_path_buf);
+                return self.companion_file(path, dir, true);
+            }
+            self.state.incomplete = true;
+            return Ok(());
+        }
+        if no_local_definition {
+            if ordinary_statement {
+                return self.ordinary_arguments(&path, mac);
+            }
+            if root
+                && self.companion
+                && !self.included
+                && path == "thread_local"
+                && !self.imports.glob
+                && !has_condition(attrs)
+                && let Ok(item) = syn::parse2::<ItemStatic>(mac.tokens.clone())
+                && item.attrs.is_empty()
+            {
+                self.visit_item_static(&item);
+                return self.error.clone();
+            }
+        }
+        if statement && !collision && !local_definition && self.observation_contract(&path, mac) {
+            return Ok(());
+        }
+        let empty_contract = statement && path == "observation_contract" && self.state.templates.get(&path).is_some_and(|t| t.body.is_empty());
+        if collision || self.imports.root_glob || !root && self.imports.glob && !empty_contract {
+            self.state.incomplete = true;
+            return Ok(());
+        }
+        let Some(template) = self.state.templates.get(&path) else {
+            self.state.incomplete = true;
+            return Ok(());
+        };
+        self.state.expansions += 1;
+        if self.state.expansions > MAX_MACRO_EXPANSIONS {
+            return Err("macro expansion budget exceeded".into());
+        }
+        if self.depth >= MAX_MACRO_DEPTH {
+            return Err("macro expansion depth exceeded".into());
+        }
+        let budget = MAX_MACRO_EXPANSION_BYTES.min(MAX_MACRO_EXPANDED_BYTES.saturating_sub(self.state.expanded_bytes));
+        let (expanded, spent) = instantiate_with_budget(template, Some(mac.tokens.clone()), budget).map_err(TemplateError::into_message)?;
+        self.state.debit_expanded(spent)?;
+        let mut surface = SpanSurface {
+            state: self.state,
+            imports: self.imports,
+            file_has_glob: self.file_has_glob,
+            source: self.source,
+            seen: self.seen,
+            macro_names: self.macro_names,
+            inline_modules: self.inline_modules,
+            depth: self.depth + 1,
+            output: true,
+            companion: self.companion,
+            included: self.included,
+            signature: false,
+            test_module: self.test_module,
+            test_fn: false,
+            macro_arguments: self.macro_arguments,
+            error: Ok(()),
+        };
+        match syn::parse2::<File>(expanded.clone()) {
+            Ok(file) => {
+                surface.state.incomplete |= has_condition(&file.attrs);
+                for attr in &file.attrs {
+                    surface.visit_attribute(attr);
+                }
+                surface.items(&file.items, root)
+            }
+            Err(_) if statement => match Block::parse_within.parse2(expanded) {
+                Ok(stmts) => {
+                    for stmt in &stmts {
+                        surface.visit_stmt(stmt);
+                    }
+                    surface.error
+                }
+                Err(_) => {
+                    surface.state.incomplete = true;
+                    Ok(())
+                }
+            },
+            Err(e) => Err(format!("unsupported item macro expansion: {e}")),
+        }
+    }
+
+    fn call_attrs(&mut self, attrs: &[Attribute], ordinary: bool) {
+        for attr in attrs {
+            self.visit_attribute(attr);
+        }
+        if has_condition(attrs) {
+            // Even in isolated tests only the Unix guard on an admitted
+            // ordinary call is allowed. Its arguments still get visited.
+            self.state.incomplete |= !(ordinary
+                && self.companion
+                && self.test_module
+                && self.test_fn
+                && !self.output
+                && attrs.iter().all(|attr| bare_cfg(attr, "unix") || inert_target_attr(attr)));
+        }
+    }
+
+    fn ordinary_arguments(&mut self, path: &str, mac: &Macro) -> Check<()> {
+        let args = mac.tokens.clone();
+        if path == "stringify" {
+            self.state.incomplete |= self.imports.glob;
+            return Ok(());
+        }
+        if path == "cfg" {
+            self.state.incomplete |= syn::parse2::<Meta>(args).is_err() || !scope_free_meta(mac.tokens.clone());
+            return Ok(());
+        }
+        let previous = std::mem::replace(&mut self.macro_arguments, true);
+        if path == "matches" {
+            match matches_arguments.parse2(args) {
+                Ok((value, pattern, guard)) => {
+                    self.visit_expr(&value);
+                    self.visit_pat(&pattern);
+                    if let Some(guard) = &guard {
+                        self.visit_expr(guard);
+                    }
+                }
+                Err(_) => self.state.incomplete = true,
+            }
+        } else {
+            match (|input: parse::ParseStream<'_>| expression_arguments(input, path == "vec")).parse2(args) {
+                Ok(args) => {
+                    for expr in &args {
+                        self.visit_expr(expr);
+                    }
+                }
+                Err(_) => self.state.incomplete = true,
+            }
+        }
+        self.macro_arguments = previous;
+        self.error.clone()
+    }
+
+    fn observation_contract(&self, path: &str, mac: &Macro) -> bool {
+        if path != "observation_contract" || self.imports.root_glob {
+            return false;
+        }
+        let Some(template) = self.source.and_then(|source| source.observation_contract) else {
+            return false;
+        };
+        match_captures(template, Some(mac.tokens.clone())).is_ok()
+    }
+
+    fn companion_file(&mut self, path: PathBuf, module_dir: Option<PathBuf>, included: bool) -> Check<()> {
+        let Some(source) = self.source else {
+            self.state.incomplete = true;
+            return Ok(());
+        };
+        let Some(text) = path.to_str().and_then(|path| source.sources.get(path)).and_then(Value::as_str) else {
+            self.state.incomplete = true;
+            return Ok(());
+        };
+        if self.depth >= MAX_MACRO_DEPTH {
+            self.state.incomplete = true;
+            return Ok(());
+        }
+        let contract = if self.macro_names.local.contains("observation_contract") {
+            self.state.queried.insert("observation_contract".into());
+            self.state.templates.get("observation_contract").filter(|t| t.body.is_empty() && !self.macro_names.inherited("observation_contract"))
+        } else {
+            source.observation_contract
+        };
+        let mut context = CompanionContext {
+            module_dir: module_dir.unwrap_or_default(),
+            test_module: self.test_module,
+            contract: contract.map(|t| t.text.clone()),
+            conflicts: None,
+        };
+        let key = (path.clone(), included);
+        if let Some((previous, queried)) = self.seen.get(&key) {
+            // An edge reached again while its first scan is still running is
+            // a cycle; refuse it rather than compare partial evidence.
+            let parent = self.macro_names.nonempty();
+            context.conflicts(queried, parent);
+            self.state.incomplete |= previous.conflicts.is_none() || previous != &context;
+            self.state.queried.extend(queried.iter().cloned());
+            return Ok(());
+        }
+        let file = syn::parse_file(text).map_err(|e| format!("Rust parse failed in span companion: {e}"))?;
+        let child = SpanSource {
+            path,
+            module_dir: context.module_dir.clone(),
+            sources: source.sources,
+            included,
+            test_module: self.test_module,
+            observation_contract: contract,
+        };
+        self.seen.insert(key.clone(), (CompanionContext { conflicts: None, ..context }, HashSet::new()));
+        let mut state = FnSpansState {
+            expansions: self.state.expansions,
+            emitted_items: self.state.emitted_items,
+            expanded_bytes: self.state.expanded_bytes,
+            ..FnSpansState::default()
+        };
+        // A companion's top-level functions do not belong to the audited
+        // file. Its macros must independently pass the same presence checks.
+        scan_span_file(&mut state, &file, Some(&child), self.seen, self.macro_names.nonempty(), self.depth + 1)?;
+        self.state.expansions = state.expansions;
+        self.state.emitted_items = state.emitted_items;
+        self.state.expanded_bytes = state.expanded_bytes;
+        if let Some((context, queried)) = self.seen.get_mut(&key) {
+            context.conflicts(&state.queried, self.macro_names.nonempty());
+            queried.clone_from(&state.queried);
+        }
+        self.state.queried.extend(state.queried);
+        self.state.incomplete |= state.incomplete;
+        Ok(())
+    }
+
+    fn module(&mut self, item: &ItemMod) -> Check<()> {
+        let paths: Vec<_> = item.attrs.iter().filter(|attr| has_attr(std::slice::from_ref(attr), "path")).collect();
+        if let Some((_, items)) = &item.content {
+            self.state.incomplete |= !paths.is_empty() || has_attr(&item.attrs, "cfg_attr");
+            if self.source.is_none() {
+                return self.items(items, false);
+            }
+            self.inline_modules.push(ident(&item.ident));
+            let result = self.items(items, false);
+            self.inline_modules.pop();
+            return result;
+        }
+        let Some(source) = self.source else {
+            self.state.incomplete = true;
+            return Ok(());
+        };
+        if self.output || self.macro_arguments || has_attr(&item.attrs, "cfg_attr") {
+            self.state.incomplete = true;
+            return Ok(());
+        }
+        let name = ident(&item.ident);
+        let mut dir = source.module_dir.clone();
+        dir.extend(self.inline_modules.iter());
+        let exists = |path: &FsPath| path.to_str().is_some_and(|path| source.sources.contains_key(path));
+        match paths.as_slice() {
+            [] => {
+                let flat = dir.join(format!("{name}.rs"));
+                let nested_dir = dir.join(&name);
+                let nested = nested_dir.join("mod.rs");
+                match (exists(&flat), exists(&nested)) {
+                    (true, false) => return self.companion_file(flat, Some(nested_dir), false),
+                    (false, true) => return self.companion_file(nested, Some(nested_dir), false),
+                    _ => (),
+                }
+            }
+            [attr] => {
+                if let Meta::NameValue(meta) = &attr.meta
+                    && let Expr::Lit(ExprLit { lit: Lit::Str(path), .. }) = &meta.value
+                    && let Some(base) = if self.inline_modules.is_empty() { source.path.parent() } else { Some(dir.as_path()) }
+                    && let Some(path) = source_path(&base.join(path.value()))
+                {
+                    let module_dir = path.parent().map(FsPath::to_path_buf);
+                    return self.companion_file(path, module_dir, false);
+                }
+            }
+            _ => (),
+        }
+        self.state.incomplete = true;
+        Ok(())
+    }
+}
+
+fn ordinary_macro(path: &str) -> bool {
+    matches!(
+        path,
+        "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "cfg"
+            | "concat"
+            | "debug_assert"
+            | "env"
+            | "eprintln"
+            | "format"
+            | "include_str"
+            | "matches"
+            | "panic"
+            | "println"
+            | "stringify"
+            | "vec"
+            | "write"
+            | "writeln"
+    )
+}
+
+fn matches_arguments(input: parse::ParseStream<'_>) -> syn::Result<(Expr, Pat, Option<Expr>)> {
+    let value = input.parse()?;
+    input.parse::<Token![,]>()?;
+    let pattern = Pat::parse_multi_with_leading_vert(input)?;
+    let guard = if input.peek(Token![if]) {
+        input.parse::<Token![if]>()?;
+        Some(input.parse()?)
+    } else {
+        None
+    };
+    if input.peek(Token![,]) {
+        input.parse::<Token![,]>()?;
+    }
+    Ok((value, pattern, guard))
+}
+
+fn expression_arguments(input: parse::ParseStream<'_>, vec_repeat: bool) -> syn::Result<Vec<Expr>> {
+    if vec_repeat && !input.is_empty() {
+        let first = input.parse()?;
+        if input.peek(Token![;]) {
+            input.parse::<Token![;]>()?;
+            return Ok(vec![first, input.parse()?]);
+        }
+        let mut args = vec![first];
+        if !input.is_empty() {
+            input.parse::<Token![,]>()?;
+            args.extend(Punctuated::<Expr, Token![,]>::parse_terminated(input)?);
+        }
+        return Ok(args);
+    }
+    Ok(Punctuated::<Expr, Token![,]>::parse_terminated(input)?.into_iter().collect())
+}
+
+impl<'ast> Visit<'ast> for SpanSurface<'_, '_> {
+    fn visit_pat(&mut self, pat: &'ast Pat) {
+        self.state.incomplete |= (self.macro_arguments || self.output) && matches!(pat, Pat::Macro(_) | Pat::Verbatim(_));
+        visit::visit_pat(self, pat);
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        self.state.incomplete |= self.macro_arguments && matches!(expr, Expr::Verbatim(_));
+        visit::visit_expr(self, expr);
+    }
+
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        self.state.incomplete |= !scope_free_meta(attr.meta.to_token_stream());
+        if matches!(attr.style, AttrStyle::Inner(_)) {
+            self.state.incomplete |= has_condition(std::slice::from_ref(attr));
+        }
+    }
+
+    fn visit_token_stream(&mut self, stream: &'ast TokenStream) {
+        self.state.incomplete |= !opaque_surface(stream.clone(), self.output, false);
+    }
+
+    fn visit_item(&mut self, item: &'ast Item) {
+        if self.error.is_err() {
+            return;
+        }
+        self.error = self.items(std::slice::from_ref(item), false);
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast ItemMod) {
+        for attr in &item.attrs {
+            self.visit_attribute(attr);
+        }
+        if self.error.is_ok() {
+            let previous = self.test_module;
+            self.test_module |= item.attrs.iter().any(|attr| bare_cfg(attr, "test"));
+            self.error = self.module(item);
+            self.test_module = previous;
+        }
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast ItemFn) {
+        let previous = self.test_fn;
+        self.state.queried.insert("test".into());
+        let bare_test = |attr: &Attribute| matches!(&attr.meta, Meta::Path(path) if path.is_ident("test"));
+        self.test_fn = !self.imports.collides("test")
+            && !self.macro_names.inherited_import("test")
+            && item.attrs.iter().any(bare_test)
+            && item.attrs.iter().all(|attr| bare_test(attr) || inert_target_attr(attr));
+        visit::visit_item_fn(self, item);
+        self.test_fn = previous;
+    }
+
+    fn visit_stmt_macro(&mut self, item: &'ast StmtMacro) {
+        if self.error.is_ok() {
+            self.error = self.call(&item.mac, &item.attrs, false, true);
+        }
+    }
+
+    fn visit_impl_item_macro(&mut self, item: &'ast ImplItemMacro) {
+        if self.error.is_ok() {
+            self.error = self.call(&item.mac, &item.attrs, false, false);
+        }
+    }
+
+    fn visit_trait_item_macro(&mut self, item: &'ast TraitItemMacro) {
+        if self.error.is_ok() {
+            self.error = self.call(&item.mac, &item.attrs, false, false);
+        }
+    }
+
+    fn visit_foreign_item_macro(&mut self, item: &'ast ForeignItemMacro) {
+        if self.error.is_ok() {
+            self.error = self.call(&item.mac, &item.attrs, false, false);
+        }
+    }
+
+    fn visit_expr_macro(&mut self, item: &'ast ExprMacro) {
+        if self.error.is_err() {
+            return;
+        }
+        let path = item.mac.path.get_ident().map_or_else(|| tokens(&item.mac.path), ident);
+        self.state.queried.insert(path.clone());
+        let ordinary = ordinary_macro(&path)
+            && (!self.output || matches!(path.as_str(), "format" | "matches"))
+            && !self.macro_names.contains(&path)
+            && !self.state.defined_macros.contains(&path)
+            && !self.imports.collides(&path)
+            && !self.macro_names.inherited_import(&path);
+        self.call_attrs(&item.attrs, ordinary);
+        self.state.incomplete |= !ordinary;
+        if ordinary {
+            self.error = self.ordinary_arguments(&path, &item.mac);
+        }
+    }
+
+    fn visit_type_macro(&mut self, item: &'ast TypeMacro) {
+        if let Some(id) = item.mac.path.get_ident() {
+            self.state.queried.insert(ident(id));
+        }
+        let allowed = self.signature
+            && matches!(item.mac.delimiter, MacroDelimiter::Brace(_))
+            && !self.imports.glob
+            && !self.imports.non_ascii
+            && item.mac.path.get_ident().is_some_and(|id| {
+                let name = ident(id);
+                name.is_ascii()
+                    && !self.imports.names.contains(&name)
+                    && !self.state.opaque_signature_macros.contains(&name)
+                    && !self.macro_names.inherited(&name)
+                    && name != "include"
+            })
+            && inert_signature_tokens(item.mac.tokens.clone());
+        self.state.incomplete |= !allowed;
+        self.visit_macro(&item.mac);
+    }
+
+    fn visit_signature(&mut self, sig: &'ast Signature) {
+        let previous = std::mem::replace(&mut self.signature, true);
+        visit::visit_signature(self, sig);
+        self.signature = previous;
+    }
+}
+
+fn scan_span_file(
+    state: &mut FnSpansState,
+    file: &File,
+    source: Option<&SpanSource<'_>>,
+    seen: &mut HashMap<(PathBuf, bool), (CompanionContext, HashSet<String>)>,
+    parent_names: Option<&MacroNames<'_>>,
+    depth: usize,
+) -> Check<()> {
+    let mut imports = ImportPresence::default();
+    imports.visit_file(file);
+    let file_has_glob = imports.glob;
+    imports.root_glob = file.items.iter().any(|item| {
+        let Item::Use(_) = item else { return false };
+        let mut at_root = ImportPresence::default();
+        at_root.visit_item(item);
+        at_root.glob
+    });
+    if let Some(source) = source {
+        let includes = std::mem::take(&mut imports.includes);
+        let mut snapshot = SpanSnapshot { sources: source.sources, files: HashMap::new() };
+        splice_imports(&mut imports, includes, &source.path, &mut snapshot, &mut HashSet::new(), depth)?;
+    }
+    let local = std::mem::take(&mut imports.macro_names);
+    let macro_names = MacroNames { local, imports: &imports, parent: parent_names };
+    let mut surface = SpanSurface {
+        state,
+        imports: &imports,
+        file_has_glob,
+        source,
+        seen,
+        macro_names: &macro_names,
+        inline_modules: &mut Vec::new(),
+        depth,
+        output: false,
+        companion: depth != 0,
+        included: source.is_some_and(|source| source.included),
+        signature: false,
+        test_module: source.is_some_and(|source| source.test_module),
+        test_fn: false,
+        macro_arguments: false,
+        error: Ok(()),
+    };
+    for attr in &file.attrs {
+        surface.visit_attribute(attr);
+    }
+    surface.state.incomplete |= has_condition(&file.attrs);
+    surface.items(&file.items, true)
 }
 
 // Capture names bind the items a template emits, so they carry the same
@@ -1101,7 +1990,7 @@ impl FnSpansState {
         Ok(())
     }
 
-    fn handle_macro_item(&mut self, m: &ItemMacro, depth: usize) -> Check<()> {
+    fn collect_definition(&mut self, m: &ItemMacro) -> Check<()> {
         if let Some(name) = &m.ident {
             let path = tokens(&m.mac.path);
             if path == "macro_rules" {
@@ -1109,27 +1998,18 @@ impl FnSpansState {
                 if !self.defined_macros.insert(macro_name.clone()) {
                     return Err("macro shadowing is unsupported".into());
                 }
-                // Admitted macro identity is ASCII-only, here on the
-                // recognizer side and in generate.py's replace_in_fn alike:
-                // any non-ASCII macro_rules name fails closed. NFC is the
-                // identity on ASCII and every canonical decomposition
-                // involves a non-ASCII codepoint, so two byte-different but
-                // canonically equal spellings always include a non-ASCII
-                // spelling; refusing non-ASCII names therefore closes the
-                // whole canonical-identity class (Kelvin U+212A -> K, NFD/NFC
-                // pairs, singleton decompositions) with a codepoint test —
-                // no normalization table, and no Unicode-version divergence
-                // (the ASCII set is version-stable).
-                if !macro_name.is_ascii() {
-                    return Err("macro name identity cannot be verified".into());
+                if !inert_signature_tokens(m.mac.tokens.clone()) {
+                    self.opaque_signature_macros.insert(macro_name.clone());
                 }
-                reject_non_ascii_captures(m.mac.tokens.clone())?;
                 match template_checked(&m.mac) {
-                    Ok((t, dummy_spent)) => {
+                    Ok((mut t, dummy_spent)) => {
                         // The definition-time dummy instantiation is
                         // substitution output too: debit it against the
                         // cumulative request budget.
                         self.debit_expanded(dummy_spent)?;
+                        if macro_name == "observation_contract" && t.body.is_empty() {
+                            t.cache_fixed_matcher();
+                        }
                         self.templates.insert(macro_name, t);
                     }
                     Err((TemplateError::Identity(e), _)) => return Err(e),
@@ -1145,52 +2025,24 @@ impl FnSpansState {
             } else if !path.is_ascii() {
                 return Err("non-ASCII item macro identity cannot be verified".into());
             }
-        } else {
-            let path = tokens(&m.mac.path);
-            if let Some(t) = self.templates.get(&path).cloned() {
-                self.expansions += 1;
-                if self.expansions > MAX_MACRO_EXPANSIONS {
-                    return Err("macro expansion budget exceeded".into());
-                }
-                // Charge substitution against the remaining cumulative
-                // allowance as well as the per-substitution cap, and
-                // debit the substitution's own spent count (its counted
-                // output size) rather than recounting the emitted stream.
-                let budget = MAX_MACRO_EXPANSION_BYTES.min(MAX_MACRO_EXPANDED_BYTES.saturating_sub(self.expanded_bytes));
-                let (expanded, spent) = match instantiate_with_budget(&t, Some(m.mac.tokens.clone()), budget) {
-                    Ok(pair) => pair,
-                    Err(e) => return Err(e.into_message()),
-                };
-                self.debit_expanded(spent)?;
-                self.collect_macro_fns(expanded, depth + 1)?;
-            } else if !path.is_ascii() {
-                return Err("non-ASCII item macro identity cannot be verified".into());
-            }
         }
         Ok(())
     }
 
-    fn collect_macro_fns(&mut self, stream: TokenStream, depth: usize) -> Check<()> {
-        if depth > MAX_MACRO_DEPTH {
-            return Err("macro expansion depth exceeded".into());
-        }
-        let file = syn::parse2::<File>(stream).map_err(|e| format!("unsupported item macro expansion: {e}"))?;
-        self.emitted_items = self.emitted_items.saturating_add(file.items.len());
-        if self.emitted_items > MAX_MACRO_ITEMS {
-            return Err("macro expansion budget exceeded".into());
-        }
-        for item in &file.items {
-            match item {
-                Item::Fn(f) => self.macro_fns.push(ident(&f.sig.ident)),
-                Item::Macro(m) => self.handle_macro_item(m, depth)?,
-                _ => {}
-            }
-        }
-        Ok(())
-    }
+
 }
 
+// cannot certify unseen modules or source splices. A snapshot admits only
+// the explicit edges inspected below; their functions never become spans
+// of the requested file. Statement/value and braced signature controls
+// have narrower exceptions than item invocations (see SpanSurface).
+// Files outside the admitted surface receive no fn-span mutation coverage,
+// and the audit says so instead of editing.
 fn fn_spans(source: &str) -> Check<Value> {
+    fn_spans_for(source, None, None)
+}
+
+fn fn_spans_for(source: &str, target: Option<&str>, snapshot: Option<SpanSource<'_>>) -> Check<Value> {
     if source.strip_prefix('\u{feff}').is_some_and(|rest| rest.starts_with('\u{feff}')) {
         return Err("Rust parse failed: duplicate UTF-8 BOM".into());
     }
@@ -1199,24 +2051,71 @@ fn fn_spans(source: &str) -> Check<Value> {
     let prefix = bom_bytes + file.shebang.as_ref().map_or(0, String::len);
     let mut fns = Vec::new();
     let mut state = FnSpansState::default();
+    let mut target_conditional = false;
     for item in &file.items {
-        match item {
-            Item::Fn(f) => {
-                let open = prefix + f.block.brace_token.span.open().byte_range().end;
-                let close = prefix + f.block.brace_token.span.close().byte_range().start;
-                fns.push(json!([ident(&f.sig.ident), open, close]));
+        if let Item::Fn(f) = item {
+            let name = ident(&f.sig.ident);
+            if target == Some(name.as_str()) {
+                target_conditional |= f.attrs.iter().any(|attr| !inert_target_attr(attr));
             }
-            Item::Macro(m) => state.handle_macro_item(m, 0)?,
-            _ => {}
+            let open = prefix + f.block.brace_token.span.open().byte_range().end;
+            let close = prefix + f.block.brace_token.span.close().byte_range().start;
+            fns.push(json!([name, open, close]));
         }
     }
-    Ok(json!({"fns": fns, "macro_fns": state.macro_fns}))
+    scan_span_file(&mut state, &file, snapshot.as_ref(), &mut HashMap::new(), None, 0)?;
+    if target_conditional && let Some(target) = target {
+        let total = fns.iter().filter(|span| span[0].as_str() == Some(target)).count()
+            + state.macro_fns.iter().filter(|name| name.as_str() == target).count();
+        state.incomplete |= total == 1;
+    }
+    Ok(json!({"fns": fns, "macro_fns": state.macro_fns, "incomplete": state.incomplete}))
+}
+
+// Child files in the validator use an inherited, declaration-only macro. A
+// snapshot can supply its observed definition; only the empty supported
+// template is useful as evidence. It never contributes function spans.
+fn snapshot_contract(sources: &serde_json::Map<String, Value>) -> Check<Option<Template>> {
+    let Some(source) = sources.get("src/lib.rs").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let file = syn::parse_file(source).map_err(|e| format!("Rust parse failed in span snapshot: {e}"))?;
+    let mut definitions = file.items.iter().filter_map(|item| match item {
+        Item::Macro(m) if m.ident.as_ref().is_some_and(|id| ident(id) == "observation_contract") && tokens(&m.mac.path) == "macro_rules" => Some(m),
+        _ => None,
+    });
+    let Some(definition) = definitions.next() else { return Ok(None) };
+    if definitions.next().is_some() || !definition.attrs.iter().all(|attr| has_attr(std::slice::from_ref(attr), "doc")) {
+        return Ok(None);
+    }
+    let mut contract = template(&definition.mac).ok().filter(|t| t.body.is_empty());
+    if let Some(template) = &mut contract {
+        template.cache_fixed_matcher();
+    }
+    Ok(contract)
 }
 
 fn dispatch(cache: &mut Cache, value: Value) -> Check<Value> {
     if let Some(array) = value.as_array() {
         return match array.as_slice() {
             [Value::String(op), Value::String(source)] if op == "fn_spans" => fn_spans(source),
+            [Value::String(op), Value::String(source), Value::String(target)] if op == "fn_spans" => fn_spans_for(source, Some(target), None),
+            [Value::String(op), Value::String(source), target, Value::String(path), Value::Object(sources)] if op == "fn_spans" => {
+                let target = match target {
+                    Value::Null => None,
+                    Value::String(target) => Some(target.as_str()),
+                    _ => return Err("expected fn_spans target name".into()),
+                };
+                let path = source_path(FsPath::new(path)).ok_or("invalid span source path")?;
+                let module_dir = if path.file_name().is_some_and(|name| matches!(name.to_str(), Some("lib.rs" | "mod.rs" | "main.rs"))) {
+                    path.parent().unwrap_or(FsPath::new("")).to_path_buf()
+                } else {
+                    path.with_extension("")
+                };
+                let contract = if path == FsPath::new("src/lib.rs") { None } else { snapshot_contract(sources)? };
+                let snapshot = SpanSource { path, module_dir, sources, observation_contract: contract.as_ref(), included: false, test_module: false };
+                fn_spans_for(source, target, Some(snapshot))
+            }
             _ => Err("expected fn_spans request".into()),
         };
     }
