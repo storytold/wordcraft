@@ -28,19 +28,37 @@ const MIN_INDENT_ROOM: f32 = 18.0;
 /// a new paragraph is a new ruler, so an open gesture ends with the paragraph it began on.
 pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::PageViewOutput, layout: &DocLayout) {
     let Some(canvas_rect) = app.canvas.canvas_rect() else { return };
-    let pi = app.session.page_hint.min(layout.pages.len().saturating_sub(1));
-    let (Some(page), Some(placed)) = (layout.pages.get(pi), out.pages.iter().find(|p| p.page == pi)) else { return };
+    let caret_pi = app.session.page_hint.min(layout.pages.len().saturating_sub(1));
+    let placed = out.pages.iter().find(|p| p.page == caret_pi).or_else(|| {
+        // When the caret's page is scrolled out of view, fall back to the most-visible page so the
+        // ruler strips stay populated and aligned with the page on screen (#10908).
+        out.pages.iter().max_by(|a, b| {
+            let area = |r: egui::Rect| {
+                let r = r.intersect(canvas_rect);
+                if r.is_positive() { r.width() * r.height() } else { 0.0 }
+            };
+            area(a.rect).total_cmp(&area(b.rect))
+        })
+    });
+    let Some(placed) = placed else { return };
+    let pi = placed.page;
+    let on_caret_page = pi == caret_pi;
+    let Some(page) = layout.pages.get(pi) else { return };
     let sect = app.session.doc.sections().get(page.section).map(|(_, s)| (*s).clone()).unwrap_or_default();
     let focus = app.session.sel.focus.clone();
     // As the page draws it: a list level's indents are in the layout's formatting, not in the styles' (#8135).
-    let rp = layout
-        .para_props_at(&focus, pi)
-        .cloned()
-        .or_else(|| app.session.doc.para_at(&focus).map(|para| app.session.doc.styles.resolve_para(&para.props)));
+    let rp = on_caret_page
+        .then(|| {
+            layout
+                .para_props_at(&focus, pi)
+                .cloned()
+                .or_else(|| app.session.doc.para_at(&focus).map(|para| app.session.doc.styles.resolve_para(&para.props)))
+        })
+        .flatten();
     let padding = rp.as_ref().map_or((0.0, 0.0), |rp| side_padding(&app.session.doc, rp));
-    let rtl = rp.as_ref().is_some_and(|rp| rp.bidi);
+    let rtl = rp.as_ref().map_or(sect.rtl, |rp| rp.bidi);
     // The caret paragraph's column: in a table the cell's text, else the body.
-    let (col_x, w) = text_area(app, layout, pi).unwrap_or((page.body.x, page.body.w));
+    let (col_x, w) = if on_caret_page { text_area(app, layout, pi) } else { None }.unwrap_or((page.body.x, page.body.w));
     let col_end = col_x + w;
     let to_start = |x: f32| if rtl { col_end - x } else { x - col_x };
     let to_page = |d: f32| if rtl { col_end - d } else { col_x + d };
@@ -56,17 +74,17 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
         doc_tabs = rp.tabs.iter().filter(|t| t.align != TabAlign::Clear).copied().collect();
     }
 
-    let cg = super::column_ruler::column_gaps(app, layout, pi);
+    let cg = on_caret_page.then(|| super::column_ruler::column_gaps(app, layout, pi)).flatten();
     let gaps: Vec<(f32, f32)> = cg
         .as_ref()
         .map(|cg| cg.gaps.iter().map(|&(l, r)| if rtl { (col_end - r, col_end - l) } else { (l - col_x, r - col_x) }).collect())
         .unwrap_or_default();
 
-    let row = crate::table_resize::ruler_row(app, layout, pi);
+    let row = on_caret_page.then(|| crate::table_resize::ruler_row(app, layout, pi)).flatten();
     // Both the ruler markers and Alt widths use the preview of the caret row's actual grid lines.
     let mods = crate::table_resize::mods_now(ui.ctx());
     let borders: Vec<f32> = row.as_ref().map(|r| r.positions(app, pi, mods).into_iter().map(to_start).collect()).unwrap_or_default();
-    let bottoms = row_bottoms(app, layout, pi);
+    let bottoms = if on_caret_page { row_bottoms(app, layout, pi) } else { Vec::new() };
     let rows: Vec<f32> = bottoms.iter().map(|(_, b)| b.bottom()).collect();
     // A section whose columns `column_drag` refuses shows its gaps without grips.
     let gaps_draggable = cg.as_ref().is_none_or(|cg| super::column_ruler::draggable(&cg.sect));
@@ -76,19 +94,27 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
     let unit = DocUnit::new(unit_kind(app.session.units()), 96.0);
     let kind = ruler_align(app.canvas.tab_kind).unwrap_or_default();
 
-    let output = PageRulers::new(tl!("Rulers"), placed, Bind::given(edges), Bind::given(values.clone()))
-        .id_salt(("page_rulers", format!("{:?}{:?}", focus.story, focus.path)))
-        .column((col_x, col_end))
-        .unit(unit)
-        .kind(Some(kind))
-        .right_to_left(Some(rtl))
-        .columns(&borders)
-        .gaps(&gaps)
-        .gaps_draggable(gaps_draggable)
-        .rows(&rows)
-        .gutter(f64::from(sect.gutter))
-        .mirrored_even(mirrored)
-        .show_at(ui, canvas_rect);
+    // `layout.margins` edits the caret's section, so the margin handles of a page of another section would drag and
+    // change nothing: the pinned rulers have no read-only handles, so they are shown disabled there.
+    let same_section = layout.pages.get(caret_pi).is_some_and(|p| p.section == page.section);
+    let margins_editable = on_caret_page || same_section;
+    let output = ui
+        .add_enabled_ui(margins_editable, |ui| {
+            PageRulers::new(tl!("Rulers"), placed, Bind::given(edges), Bind::given(values.clone()))
+                .id_salt(("page_rulers", format!("{:?}{:?}", focus.story, focus.path)))
+                .column((col_x, col_end))
+                .unit(unit)
+                .kind(Some(kind))
+                .right_to_left(Some(rtl))
+                .columns(&borders)
+                .gaps(&gaps)
+                .gaps_draggable(gaps_draggable)
+                .rows(&rows)
+                .gutter(f64::from(sect.gutter))
+                .mirrored_even(mirrored)
+                .show_at(ui, canvas_rect)
+        })
+        .inner;
 
     if crate::table_resize::measuring(app, ui.ctx(), pi) {
         let bar = output.ruler.edit.response.rect;
@@ -108,23 +134,27 @@ pub(crate) fn page_rulers(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui
     if output.ruler.open_tabs_dialog {
         let _ = app.run("para.tabs", json!({}));
     }
-    drive(app, &output.ruler.edit.events, |app, id, v, last| {
-        if let Some(p) = indent_params(&values, v, col_x, w, padding) {
-            live(app, id, |a| {
-                let _ = a.run("para.indents", p);
-            });
-        }
-        if last && let Some(p) = tab_commands(&doc_tabs, &doc_stops(&v.stops)) {
-            let _ = app.run("para.tabs", p);
-        }
-    });
-    drive(app, &output.margins.edit.events, |app, id, v, _| {
-        if let Some(p) = margin_params(&edges, v) {
-            live(app, id, |a| {
-                let _ = a.run_keep_view("layout.margins", p);
-            });
-        }
-    });
+    if on_caret_page {
+        drive(app, &output.ruler.edit.events, |app, id, v, last| {
+            if let Some(p) = indent_params(&values, v, col_x, w, padding) {
+                live(app, id, |a| {
+                    let _ = a.run("para.indents", p);
+                });
+            }
+            if last && let Some(p) = tab_commands(&doc_tabs, &doc_stops(&v.stops)) {
+                let _ = app.run("para.tabs", p);
+            }
+        });
+    }
+    if margins_editable {
+        drive(app, &output.margins.edit.events, |app, id, v, _| {
+            if let Some(p) = margin_params(&edges, v) {
+                live(app, id, |a| {
+                    let _ = a.run_keep_view("layout.margins", p);
+                });
+            }
+        });
+    }
 
     if let Some(g) = output.ruler.gap
         && let Some(cg) = &cg
