@@ -1300,7 +1300,7 @@ impl Document {
                 pa.mark = mark;
             }
             let before = std::mem::replace(&mut pa.section, sect);
-            if a.story == crate::StoryRef::Body && a.path.0.len() == 1 {
+            if a.story == crate::StoryRef::Body && a.path.0.len() == 1 && (before.is_some() || !between.is_empty()) {
                 // Nearest first, as "link to previous" resolved them before the delete.
                 let following = self.section_mut(a.path.last());
                 for s in between.iter().rev().chain(before.iter()) {

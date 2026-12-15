@@ -368,6 +368,7 @@ impl Document {
     /// Section properties in effect for each top-level body block (index → section number), and
     /// the list of sections.
     pub fn sections(&self) -> Vec<(usize, &SectionProps)> {
+        crate::work::steps(self.body.len());
         let mut v = Vec::new();
         for (i, b) in self.body.iter().enumerate() {
             if let Block::Para(p) = &**b
