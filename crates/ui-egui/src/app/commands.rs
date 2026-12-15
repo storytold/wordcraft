@@ -35,6 +35,11 @@ impl WordApp {
         result
     }
 
+    /// Whether `id` can run right now.
+    pub fn command_enabled(&self, id: &str) -> bool {
+        command_enabled(self, id)
+    }
+
     /// Run a command the user asked for (ribbon, shortcut, Backstage, file drop). New, Open,
     /// Close, Envelopes, Labels and Finish & Merge on a document with unsaved changes first ask
     /// Save / Don't Save / Cancel, and the command runs once that is answered (`ui.saveChanges`).
@@ -384,6 +389,7 @@ impl WordApp {
                 name: name.clone(),
                 document,
                 marked_saved,
+                export_copy: as_copy,
                 rev,
                 dirty_before,
                 after_failed: false,

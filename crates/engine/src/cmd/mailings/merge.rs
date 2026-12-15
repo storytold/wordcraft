@@ -23,7 +23,10 @@ pub(super) fn merge_fields(doc: &Document) -> Vec<String> {
         if let Some(p) = doc.para(story, &path) {
             for o in &p.objects {
                 if let InlineObject::Field { instr, .. } = o
-                    && let Some(name) = mergefield_name(instr)
+                    && let Some(name) = mergefield_name(instr).or_else(|| match keyword(instr).as_str() {
+                        "IF" | "NEXTIF" | "SKIPIF" => rule_field(instr),
+                        _ => None,
+                    })
                     && !v.contains(&name)
                 {
                     v.push(name);
@@ -244,11 +247,15 @@ pub fn refresh(s: &mut Session) {
 /// all or current, or `from` and `to` by record number. A range with none is an error.
 pub fn merge_range(s: &Session, v: &Value) -> Result<(usize, usize), CmdError> {
     let n = s.merge.rows.len();
-    let (from, to) = match p::str(v, "records").map(str::trim) {
+    let given = |key: &str| v.get(key).filter(|x| !x.is_null());
+    let bound = |key: &str, default: usize| -> Result<usize, CmdError> {
+        let Some(value) = given(key) else { return Ok(default) };
+        let number = value.as_u64().filter(|&x| x > 0).ok_or_else(|| CmdError::Params(format!("`{key}` must be a positive record number")))?;
+        Ok(usize::try_from(number).unwrap_or(usize::MAX))
+    };
+    let (from, to) = match given("records").map(|x| x.as_str().unwrap_or_default().trim()) {
         Some("current") => (s.merge.record.min(n.saturating_sub(1)), s.merge.record.saturating_add(1).min(n)),
-        None | Some("all") => {
-            ((p::u64(v, "from").unwrap_or(1).max(1) as usize).saturating_sub(1), (p::u64(v, "to").unwrap_or(n as u64).min(n as u64)) as usize)
-        }
+        None | Some("all") => (bound("from", 1)?.saturating_sub(1), bound("to", n)?.min(n)),
         Some(_) => return Err(CmdError::Params("`records` must be all or current".into())),
     };
     if from >= to {
