@@ -25,6 +25,78 @@ fn fields(s: &Session) -> Vec<(String, String)> {
     out
 }
 
+fn caption_test_picture() -> String {
+    let pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([30, 60, 90, 255]));
+    let bytes = wordcraft_geom::picture::encode_format(
+        &image::DynamicImage::ImageRgba8(pixels),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    super::super::insert::base64_encode(&bytes)
+}
+
+fn session_with_inline_picture_at_paragraph_start(tail: &str) -> Session {
+    let mut s = Session::new(wordcraft_doc::Document::from_text(tail));
+    s.sel = Selection::caret(Pos::body(0, 0));
+    s.run("insert.picture", &json!({"data": caption_test_picture()})).unwrap();
+    let start = Pos::body(0, 0);
+    let end = Pos { off: wordcraft_doc::para::OBJ.len_utf8(), ..start.clone() };
+    s.sel = Selection { anchor: start, focus: end };
+    assert!(crate::cmd::objects::object_selection(&s).is_some(), "the inline picture is selected");
+    s
+}
+
+#[test]
+fn inline_picture_caption_below_splits_before_following_text_and_round_trips() {
+    let mut s = session_with_inline_picture_at_paragraph_start("Text after the picture.");
+    let before = s.doc.clone();
+    let depth = s.undo_depth();
+    let opts = json!({"label": "Figure", "text": "Below", "position": "below"});
+    let preview = super::caption_preview(&s, &opts).unwrap();
+    s.run("references.caption", &opts).unwrap();
+
+    assert_eq!(s.undo_depth(), depth + 1, "caption placement and paragraph split are one undo step");
+    assert_eq!(s.doc.body.len(), 3);
+    let picture = s.doc.body[0].as_para().unwrap();
+    assert_eq!(picture.objects.len(), 1);
+    assert_eq!(picture.text, wordcraft_doc::para::OBJ);
+    assert_eq!(picture.props.keep_next, Some(true), "the picture stays with its caption");
+    let caption = s.doc.body[1].as_para().unwrap();
+    assert_eq!(caption.props.style.as_deref(), Some("Caption"));
+    assert_eq!(caption.plain_text(), "Figure 1: Below");
+    assert_eq!(caption.plain_text(), preview, "the preview uses the actual insertion order");
+    let tail = s.doc.body[2].as_para().unwrap();
+    assert_eq!(tail.plain_text(), "Text after the picture.");
+
+    let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    assert_eq!(reopened.body.len(), 3);
+    let reopened_picture = reopened.para(StoryRef::Body, &Path::top(0)).unwrap();
+    assert_eq!(reopened_picture.text, wordcraft_doc::para::OBJ);
+    assert_eq!(reopened_picture.objects.len(), 1);
+    assert_eq!(reopened_picture.props.keep_next, Some(true));
+    assert_eq!(reopened.para(StoryRef::Body, &Path::top(1)).unwrap().plain_text(), "Figure 1: Below");
+    assert_eq!(reopened.para(StoryRef::Body, &Path::top(2)).unwrap().plain_text(), "Text after the picture.");
+
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc, before, "one undo restores the original paragraph, picture and text");
+}
+
+#[test]
+fn inline_picture_caption_above_keeps_the_original_paragraph_together() {
+    let mut s = session_with_inline_picture_at_paragraph_start("Text after the picture.");
+    let original = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().clone();
+    let opts = json!({"label": "Figure", "text": "Above", "position": "above"});
+    let preview = super::caption_preview(&s, &opts).unwrap();
+    s.run("references.caption", &opts).unwrap();
+
+    assert_eq!(s.doc.body.len(), 2, "Above does not split the picture paragraph");
+    let caption = s.doc.body[0].as_para().unwrap();
+    assert_eq!(caption.plain_text(), "Figure 1: Above");
+    assert_eq!(caption.plain_text(), preview);
+    assert_eq!(caption.props.keep_next, Some(true), "the caption stays with the picture paragraph");
+    assert_eq!(s.doc.para(StoryRef::Body, &Path::top(1)), Some(&original));
+}
+
 /// #775: body STYLEREF fields show the nearest paragraph of the style before them.
 #[test]
 fn body_styleref_finds_the_heading_before_it() {
