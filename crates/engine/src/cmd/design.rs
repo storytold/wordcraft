@@ -82,11 +82,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("design.pageBorders", "Page Borders", "Design › Page Background", page_borders).params(
             r#"{"kind"?: "box|none", "width"?: pt, "color"?: "RRGGBB", "style"?: "single|double|dotted|dashed|thick|triple|dotDash|wave", "sides"?: {"top"|"left"|"bottom"|"right": {"style"?, "width"?: pt, "color"?: "RRGGBB"} | null} (exactly these sides, instead of `kind`), "applyTo"?: "section|document"}"#,
         ),
-        CommandSpec::new("design.setDefault", "Set as Default", "Design › Document Formatting", |s, _| {
-            s.status = "These settings will be used for new documents.".into();
-            sel_result(s)
-        })
-        .pure(),
+        CommandSpec::new("design.setDefault", "Set as Default", "Design › Document Formatting", super::defaults::design_default)
+            .params(r#"{"scope"?: "document" (changes nothing) | "new" (the default)} — the document's style set, document defaults, theme fonts and colours and paragraph spacing, saved in the Normal template for new documents"#)
+            .pure(),
         CommandSpec::new("design.themes", "Theme List", "Design › Document Formatting", |_, _| {
             Ok(json!(THEMES.iter().map(|t| t.0).collect::<Vec<_>>()))
         })
@@ -95,12 +93,14 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn set_fonts(s: &mut Session, heading: &str, body: &str) {
+    // A style on the old heading font is a heading style, unless heading and body font are the same family.
+    let old_heading = (s.doc.settings.major_font != s.doc.settings.minor_font).then(|| s.doc.settings.major_font.clone());
     s.doc.settings.major_font = heading.into();
     s.doc.settings.minor_font = body.into();
     Arc::make_mut(&mut s.doc.styles).default_chr.font = Some(body.into());
     for st in &mut Arc::make_mut(&mut s.doc.styles).styles {
         if let Some(f) = &st.chr.font
-            && (f == styles::HEADING_FONT || st.id.starts_with("Heading") || st.id == "Title")
+            && (old_heading.as_deref() == Some(f.as_str()) || st.id.starts_with("Heading") || st.id == "Title")
         {
             st.chr.font = Some(heading.into());
         } else if st.chr.font.is_some() && st.chr.font.as_deref() != Some(heading) {
@@ -199,6 +199,9 @@ fn style_set(s: &mut Session, v: &Value) -> CmdResult {
     sel_result(s)
 }
 
+/// Design › Paragraph Spacing: a named preset sets the space before, space after and line spacing
+/// on the document defaults and built-in paragraph styles, clearing or cancelling any spacing in
+/// lines so the preset's points win.
 fn para_spacing(s: &mut Session, v: &Value) -> CmdResult {
     let (before, after, line) = match p::req_str(v, "value")? {
         "none" => (0.0, 0.0, 1.0),
@@ -213,11 +216,36 @@ fn para_spacing(s: &mut Session, v: &Value) -> CmdResult {
     let apply = |p: &mut wordcraft_doc::props::ParaProps| {
         p.space_before = Some(before);
         p.space_after = Some(after);
+        (p.space_before_lines, p.space_after_lines) = (None, None);
         p.line_spacing = Some(LineSpacing::Multiple(line));
     };
     apply(&mut st.default_para);
     for style in st.styles.iter_mut().filter(|style| style.builtin && style.kind == StyleKind::Paragraph) {
         apply(&mut style.para);
+    }
+    // A built-in style based on a custom style still inherits that custom style's spacing in lines
+    // when cleared with `None`; cancel any remaining inherited lines with `Some(0.0)` so the
+    // preset's points win.
+    let has_lines = |l: Option<f32>| l.is_some_and(|l| l.is_finite() && l > 0.0);
+    let cancel: Vec<(usize, bool, bool)> = st
+        .styles
+        .iter()
+        .enumerate()
+        .filter(|(_, style)| style.builtin && style.kind == StyleKind::Paragraph)
+        .filter_map(|(i, style)| {
+            let p = st.para_style_props(&style.id).0;
+            let (b, a) = (has_lines(p.space_before_lines), has_lines(p.space_after_lines));
+            (b || a).then_some((i, b, a))
+        })
+        .collect();
+    for (i, cancel_before, cancel_after) in cancel {
+        let p = &mut st.styles[i].para;
+        if cancel_before {
+            p.space_before_lines = Some(0.0);
+        }
+        if cancel_after {
+            p.space_after_lines = Some(0.0);
+        }
     }
     sel_result(s)
 }
@@ -331,5 +359,73 @@ mod tests {
         let custom = s.doc.styles.get("CustomSpacing").unwrap();
         assert_eq!(custom.para.space_after, Some(24.0));
         assert_eq!(custom.para.line_spacing, None);
+    }
+
+    #[test]
+    fn paragraph_spacing_preset_cancels_lines_inherited_from_custom_base_style() {
+        use wordcraft_doc::props::ParaProps;
+
+        let mut s = Session::new(Document::new());
+        {
+            let sheet = Arc::make_mut(&mut s.doc.styles);
+            sheet.default_para.space_before_lines = Some(2.0);
+            sheet.get_mut("Normal").unwrap().para.space_after_lines = Some(1.5);
+            sheet.styles.push(Style {
+                id: "CustomBase".into(),
+                name: "Custom Base".into(),
+                kind: StyleKind::Paragraph,
+                builtin: false,
+                para: ParaProps { space_before_lines: Some(1.0), space_after_lines: Some(0.5), ..Default::default() },
+                ..Default::default()
+            });
+            sheet.styles.push(Style {
+                id: "CustomBeforeOnly".into(),
+                name: "Custom Before Only".into(),
+                kind: StyleKind::Paragraph,
+                builtin: false,
+                para: ParaProps { space_before_lines: Some(1.0), ..Default::default() },
+                ..Default::default()
+            });
+            sheet.get_mut("Heading1").unwrap().based_on = Some("CustomBase".into());
+            sheet.get_mut("Heading2").unwrap().based_on = Some("Heading1".into());
+            sheet.get_mut("Subtitle").unwrap().based_on = Some("CustomBeforeOnly".into());
+        }
+
+        let resolve = |s: &Session, style: &str| {
+            let rp = s.doc.styles.resolve_para(&ParaProps { style: Some(style.into()), ..Default::default() });
+            (rp.space_before, rp.space_after)
+        };
+        assert_eq!(resolve(&s, "Heading1"), (12.0, 6.0));
+        assert_eq!(resolve(&s, "Heading2"), (12.0, 6.0));
+        assert_eq!(resolve(&s, "Subtitle"), (12.0, 8.0));
+
+        s.run("design.paragraphSpacing", &json!({"value": "open"})).unwrap();
+
+        // Defaults and plain built-in styles have no custom-inherited lines, so they stay `None`.
+        assert_eq!((s.doc.styles.default_para.space_before_lines, s.doc.styles.default_para.space_after_lines), (None, None));
+        let normal = s.doc.styles.get("Normal").unwrap();
+        assert_eq!((normal.para.space_before_lines, normal.para.space_after_lines), (None, None));
+        assert_eq!(resolve(&s, "Normal"), (0.0, 10.0));
+
+        // Built-in styles inheriting lines from a custom base cancel them with `Some(0.0)`.
+        let h1 = s.doc.styles.get("Heading1").unwrap();
+        assert_eq!((h1.para.space_before_lines, h1.para.space_after_lines), (Some(0.0), Some(0.0)));
+        assert_eq!(resolve(&s, "Heading1"), (0.0, 10.0));
+        assert_eq!(resolve(&s, "Heading2"), (0.0, 10.0));
+
+        let subtitle = s.doc.styles.get("Subtitle").unwrap();
+        assert_eq!((subtitle.para.space_before_lines, subtitle.para.space_after_lines), (Some(0.0), None));
+        assert_eq!(resolve(&s, "Subtitle"), (0.0, 10.0));
+
+        // Custom base styles themselves are left untouched.
+        let custom = s.doc.styles.get("CustomBase").unwrap();
+        assert_eq!((custom.para.space_before_lines, custom.para.space_after_lines), (Some(1.0), Some(0.5)));
+        assert_eq!(resolve(&s, "CustomBase"), (12.0, 6.0));
+
+        // Applying another preset remains idempotent and still cancels the inherited lines.
+        s.run("design.paragraphSpacing", &json!({"value": "none"})).unwrap();
+        assert_eq!(resolve(&s, "Heading1"), (0.0, 0.0));
+        assert_eq!(resolve(&s, "Heading2"), (0.0, 0.0));
+        assert_eq!(resolve(&s, "Subtitle"), (0.0, 0.0));
     }
 }
