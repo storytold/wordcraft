@@ -7994,6 +7994,43 @@ fn pasted_text_box_is_stacked_above_a_shape_after_it() {
     assert_eq!(copy.wrap, Wrap::InFrontOfText);
 }
 
+/// Pasting a box into an unordered paragraph when an earlier paragraph holds `[5, no order]`
+/// numbers that trailing shape below the box and its copy both in the model and in a saved `.docx`
+/// (#6660).
+#[test]
+fn pasted_text_box_stays_above_earlier_mixed_paragraph_trailing_shape_in_docx() {
+    let mut s = s();
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 40.0, "height": 40.0}));
+    run(&mut s, "arrange.bringForward", json!({}));
+    let end = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().len();
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, end)}));
+    run(&mut s, "insert.shape", json!({"kind": "ellipse", "width": 40.0, "height": 40.0}));
+    run(&mut s, "arrange.bringForward", json!({}));
+    s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().objects[0].float_mut().unwrap().z = 5;
+
+    let end = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().len();
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, end)}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "insert.textBox", json!({"text": "Box"}));
+    run(&mut s, "arrange.bringForward", json!({}));
+
+    let zs_of = |doc: &wordcraft_doc::Document, idx: usize| -> Vec<u32> {
+        doc.para(StoryRef::Body, &wordcraft_doc::Path::top(idx)).unwrap().objects.iter().filter_map(|o| o.frame().map(|(_, _, f)| f.z)).collect()
+    };
+    assert_eq!((zs_of(&s.doc, 0), zs_of(&s.doc, 1)), (vec![5, 0], vec![0]));
+
+    run(&mut s, "select.range", json!({"anchor": Pos::body(1, 0), "focus": Pos::body(1, wordcraft_doc::para::OBJ.len_utf8())}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(1, 0)}));
+    run(&mut s, "edit.paste", json!({}));
+
+    assert_eq!((zs_of(&s.doc, 0), zs_of(&s.doc, 1)), (vec![5, 6], vec![8, 7]));
+    let bytes = crate::io::save_bytes("z.docx", &s.doc).unwrap();
+    let reopened = crate::io::open_bytes("z.docx", &bytes).unwrap();
+    let (r0, r1) = (zs_of(&reopened, 0), zs_of(&reopened, 1));
+    assert!(r1[0] > r1[1] && r1[1] > r0[1] && r0[1] > r0[0], "saved order keeps copy > box > trailing > stored: {r0:?} {r1:?}");
+}
+
 /// Cut and Copy with a bare caret beside an object (collapsed selection) change nothing (#5859).
 #[test]
 fn cut_and_copy_with_bare_caret_beside_object_change_nothing() {

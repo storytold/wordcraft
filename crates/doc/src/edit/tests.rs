@@ -2320,6 +2320,37 @@ fn pasted_floats_story_scan_skips_hidden_keeps_mixed_order_and_bounds_max() {
     d.insert_fragment(&Pos::body(1, 0), &src.body_fragment()).unwrap();
     assert_eq!((zs(&d, &Path::top(0)), zs(&d, &Path::top(1))), (vec![0, 5], vec![7, 6]));
 
+    // An unordered float after all stored ones in another paragraph is numbered above the top order.
+    let mut d = Document::new();
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Para(Paragraph::new())).unwrap();
+    put_objects(&mut d, &Path::top(0), &[(floating(5, false), &def), (floating(0, false), &def)]);
+    put_objects(&mut d, &Path::top(1), &[(floating(0, false), &def)]);
+    d.insert_fragment(&Pos::body(1, 0), &src.body_fragment()).unwrap();
+    assert_eq!((zs(&d, &Path::top(0)), zs(&d, &Path::top(1))), (vec![5, 6], vec![8, 7]));
+
+    // Mixed paragraph with unordered floats both before and after stored ones: only the trailing one is numbered.
+    let mut d = Document::new();
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Para(Paragraph::new())).unwrap();
+    put_objects(&mut d, &Path::top(0), &[(floating(0, false), &def), (floating(5, false), &def), (floating(0, false), &def)]);
+    put_objects(&mut d, &Path::top(1), &[(floating(0, false), &def)]);
+    d.insert_fragment(&Pos::body(1, 0), &src.body_fragment()).unwrap();
+    assert_eq!((zs(&d, &Path::top(0)), zs(&d, &Path::top(1))), (vec![0, 5, 6], vec![8, 7]));
+
+    // An unordered float followed by a stored one equal to or below its layout order.
+    let mut d = Document::new();
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Para(Paragraph::new())).unwrap();
+    put_objects(&mut d, &Path::top(0), &[(floating(5, false), &def), (floating(0, false), &def), (floating(5, false), &def)]);
+    put_objects(&mut d, &Path::top(1), &[(floating(0, false), &def)]);
+    d.insert_fragment(&Pos::body(1, 0), &src.body_fragment()).unwrap();
+    assert_eq!((zs(&d, &Path::top(0)), zs(&d, &Path::top(1))), (vec![5, 0, 5], vec![7, 6]));
+
+    let mut d = Document::new();
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Para(Paragraph::new())).unwrap();
+    put_objects(&mut d, &Path::top(0), &[(floating(5, false), &def), (floating(0, false), &def), (floating(3, false), &def)]);
+    put_objects(&mut d, &Path::top(1), &[(floating(0, false), &def)]);
+    d.insert_fragment(&Pos::body(1, 0), &src.body_fragment()).unwrap();
+    assert_eq!((zs(&d, &Path::top(0)), zs(&d, &Path::top(1))), (vec![5, 6, 3], vec![8, 7]));
+
     // Story scan reaching u32::MAX for the pasted float does not overflow.
     let mut d = Document::new();
     d.insert_block(StoryRef::Body, &Path::top(1), Block::Para(Paragraph::new())).unwrap();

@@ -2517,12 +2517,13 @@ impl Document {
     /// object on top (see [`plan_pasted_floats`]).
     ///
     /// A saved file stacks across the whole page, with the objects that have no order above every
-    /// stored one, in document order. An unordered target paragraph gets a story-wide sequence:
-    /// floats in paragraphs without stored orders are numbered above every stored order, then the
-    /// pasted ones above them all. Other paragraphs that already have stored orders keep their
-    /// stacking. Hidden drawings and, unless hidden text is shown, floats anchored in hidden text
-    /// neither count nor change. A target paragraph with stored orders gives each of its laid-out
-    /// objects without one the order layout already gives it (never 0) instead.
+    /// stored one, in document order. So an unordered target paragraph numbers the story's laid-out
+    /// objects that have no order above the stored ones, then the pasted ones above them all—except
+    /// in other paragraphs, an unordered object followed by a stored one at or above its layout
+    /// order stays unordered so its stacking in that paragraph does not flip. Hidden drawings and,
+    /// unless hidden text is shown, floats anchored in hidden text neither count nor change. A
+    /// target paragraph with stored orders gives each of its laid-out objects without one the order
+    /// layout already gives it (never 0) instead.
     fn raise_pasted_floats(&mut self, story: crate::StoryRef, path: &Path, table_chr: Option<&CharProps>, show_hidden: bool, from: usize, to: usize) {
         let styles = Arc::clone(&self.styles);
         let Some(plan) = self.para(story, path).and_then(|p| plan_pasted_floats(p, &styles, table_chr, show_hidden, from, to)) else { return };
@@ -2544,21 +2545,27 @@ impl Document {
                 };
                 let anchor_hidden = hidden_anchors(para, &styles, tc, show_hidden);
                 let skip = if &q == path { plan.range.clone() } else { 0..0 };
-                let (mut unset, mut has_stored) = (Vec::new(), false);
+                let (mut para_top, mut unset) = (0u32, Vec::new());
                 for (i, o) in para.objects.iter().enumerate() {
                     if anchor_hidden.get(i).copied().unwrap_or(false) {
                         continue;
                     }
                     let Some(z) = float_z(o) else { continue };
                     base = base.max(z);
-                    has_stored |= z > 0;
-                    if z == 0 && !skip.contains(&i) {
-                        unset.push(i);
+                    if z == 0 {
+                        if !skip.contains(&i) {
+                            unset.push((i, para_top));
+                        }
+                    } else if &q != path || !skip.contains(&i) {
+                        para_top = para_top.max(z);
+                        if &q != path {
+                            unset.retain(|&(_, lz)| lz > z);
+                        }
                     }
                 }
-                if (&q == path || !has_stored) && !unset.is_empty() {
+                if !unset.is_empty() {
                     count += unset.len();
-                    todo.push((q, unset));
+                    todo.push((q, unset.into_iter().map(|(i, _)| i).collect::<Vec<_>>()));
                 }
             }
         }
