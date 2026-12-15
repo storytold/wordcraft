@@ -2504,6 +2504,41 @@ fn paste_merge_keeps_emphasis_on_stored_field_results() {
 }
 
 #[test]
+fn paste_merge_keeps_emphasis_on_note_marks_and_generated_fields() {
+    // #10000: a note reference's mark and the numbers or equations layout generates draw in the
+    // run's font, so a run made only of one keeps its bold and italic. ASK and SET draw nothing.
+    use wordcraft_doc::Path;
+
+    for (label, command, params, expected) in [
+        ("footnote", "references.footnote", json!({"text": "Note"}), true),
+        ("endnote", "references.endnote", json!({"text": "Note"}), true),
+        ("PAGE", "insert.field", json!({"instr": "PAGE"}), true),
+        ("NUMPAGES", "insert.field", json!({"instr": "NUMPAGES"}), true),
+        ("EQ", "insert.field", json!({"instr": r"EQ \f(1,2)"}), true),
+        ("ASK", "insert.field", json!({"instr": r#"ASK Name "Who?""#, "result": "Ada"}), false),
+        ("SET", "insert.field", json!({"instr": r#"SET Code "X""#, "result": "X"}), false),
+    ] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Source \nTarget Z"));
+        let start = "Source ".len();
+        s.set_selection(crate::Selection::caret(Pos::body(0, start)));
+        run(&mut s, command, params);
+        let end = start + wordcraft_doc::para::OBJ.len_utf8();
+        let selection = json!({"anchor": Pos::body(0, start), "focus": Pos::body(0, end)});
+        run(&mut s, "select.range", selection.clone());
+        run(&mut s, "format.set", json!({"props": {"bold": true, "italic": true}}));
+        run(&mut s, "select.range", selection);
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "edit.pasteMerge", json!({}));
+
+        let target = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap();
+        assert_eq!(target.text, format!("Target Z{}", wordcraft_doc::para::OBJ), "{label}");
+        let pasted = target.props_of_char("Target Z".len());
+        assert_eq!((pasted.bold == Some(true), pasted.italic == Some(true)), (expected, expected), "{label}");
+    }
+}
+
+#[test]
 fn paste_merge_uses_the_copied_documents_paragraph_style() {
     use wordcraft_doc::styles::{Style, StyleKind};
     use wordcraft_doc::{CharProps, Document, Path};
