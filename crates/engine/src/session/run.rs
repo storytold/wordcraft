@@ -286,7 +286,16 @@ impl Session {
             self.edit_after = edit_after_before;
             self.pending_template = template_before;
             return self.finish_elsewhere(
-                ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, default_no_proof_before, pending_application_change_before, move_before },
+                ElsewhereContext {
+                    home,
+                    mark,
+                    before_doc,
+                    blocks_before,
+                    default_language_before,
+                    default_no_proof_before,
+                    pending_application_change_before,
+                    move_before,
+                },
                 result,
             );
         }
@@ -628,8 +637,7 @@ impl Session {
             default_no_proof_before,
             pending_application_change_before,
             move_before,
-        } =
-            context;
+        } = context;
         // Another document is a state change the input method has to see, never an IME edit.
         self.ime_edit_outcome = ImeEditOutcome::default();
         match &result {
