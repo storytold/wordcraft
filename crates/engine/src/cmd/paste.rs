@@ -389,7 +389,16 @@ pub(crate) fn adopt_fragment_styles(
     source_numbering: &Arc<Numbering>,
     source_revisions: &Option<Arc<Vec<wordcraft_doc::Revision>>>,
 ) {
-    if Arc::ptr_eq(source_styles, &s.doc.styles) && Arc::ptr_eq(source_numbering, &s.doc.numbering) {
+    // #10131 review 4918756167: shared style/numbering snapshots are not proof that the
+    // revision tables agree. Accept All in the source can clear its live table while a copied
+    // fragment still refers to the older revision records; skipping adoption then resolves those
+    // indices against the destination's table. Only take the shortcut when the revision snapshot
+    // is absent or actually equal to the destination's.
+    let revisions_aligned = source_revisions.as_ref().map_or(true, |r| !revisions_differ(s, r));
+    if revisions_aligned
+        && Arc::ptr_eq(source_styles, &s.doc.styles)
+        && Arc::ptr_eq(source_numbering, &s.doc.numbering)
+    {
         return;
     }
     let mut used = Vec::new();
@@ -415,14 +424,21 @@ pub(crate) fn adopt_fragment_styles(
     if !missing && !has_numbers && !(frag_has_revisions && revs_differ()) {
         return;
     }
+    let numbering_shared = Arc::ptr_eq(source_numbering, &s.doc.numbering);
     let num_map = import_numbering(s, source_numbering);
-    if !num_map.is_empty() {
+    // #10131 review 4918756173: an empty import is not the same as shared numbering. A source
+    // whose numbering table is empty (so the heading shows no list label) can still hold a positive
+    // `num` reference; leaving it unchanged binds the pasted heading to an unrelated destination
+    // list that happens to own that id. For distinct tables, map unresolved positive references to
+    // 0 even when the import produced no entries; a genuinely shared snapshot keeps its references.
+    let force_zero = !numbering_shared && num_map.is_empty();
+    if !numbering_shared {
         for b in &mut frag.blocks {
-            each_para(b, 0, &mut |p| remap_para_props(&mut p.props, &num_map));
+            each_para(b, 0, &mut |p| remap_para_props(&mut p.props, &num_map, force_zero));
         }
         for part in frag.parts.values_mut() {
             for b in &mut part.blocks {
-                each_para(Arc::make_mut(b), 0, &mut |p| remap_para_props(&mut p.props, &num_map));
+                each_para(Arc::make_mut(b), 0, &mut |p| remap_para_props(&mut p.props, &num_map, force_zero));
             }
         }
     }
@@ -472,7 +488,7 @@ pub(crate) fn adopt_fragment_styles(
     if missing {
         let mut visited = HashSet::new();
         for id in &used {
-            import_style_chain(s, source_styles, id, &num_map, &mut visited, &rev_map);
+            import_style_chain(s, source_styles, id, &num_map, &mut visited, &rev_map, force_zero);
         }
     }
     if !rev_map.is_empty() {
@@ -495,10 +511,33 @@ fn fragment_has_revisions(frag: &Fragment) -> bool {
                 || char_has_revision(&p.mark)
                 || p.runs.iter().any(|r| char_has_revision(&r.props));
         });
-        found
+        // #10131 review 4918756183 / eliets2 6346158826: a retained table/row/cell format
+        // change carries a source revision index too. Detect it or a cross-document paste with
+        // only a structural tracked change never carries the source revision table across.
+        found || structural_has_revision(b)
     }
     frag.blocks.iter().any(block_has)
         || frag.parts.values().flat_map(|part| part.blocks.iter()).any(|b| block_has(b))
+}
+
+/// Whether a table, row or cell retains a tracked format change in its structural properties.
+/// These revisions index the source table just like paragraph/run changes (#10131 review 4918756183).
+fn structural_has_revision(b: &Block) -> bool {
+    let Block::Table(t) = b else { return false };
+    if t.props.fmt_change.is_some() {
+        return true;
+    }
+    for row in &t.rows {
+        if row.props.fmt_change.is_some() {
+            return true;
+        }
+        for cell in &row.cells {
+            if cell.props.fmt_change.is_some() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Visit every paragraph of a block (tables included), without mutating it.
@@ -542,6 +581,17 @@ fn remap_fragment_revisions(frag: &mut Fragment, rev_map: &BTreeMap<u32, u32>) {
             for run in &mut p.runs { char(&mut run.props, rev_map); }
         };
         each_para(b, 0, &mut apply);
+        // #10131 review 4918756183: the same remap must reach retained table, row and cell
+        // format changes or Reject All attributes them to the wrong author in the destination.
+        if let Block::Table(t) = b {
+            if let Some(ch) = &mut t.props.fmt_change { ch.rev = rev_map.get(&ch.rev).copied().unwrap_or(ch.rev); }
+            for row in &mut t.rows {
+                if let Some(ch) = &mut row.props.fmt_change { ch.rev = rev_map.get(&ch.rev).copied().unwrap_or(ch.rev); }
+                for cell in &mut row.cells {
+                    if let Some(ch) = &mut cell.props.fmt_change { ch.rev = rev_map.get(&ch.rev).copied().unwrap_or(ch.rev); }
+                }
+            }
+        }
     }
     for b in &mut frag.blocks { block(b, rev_map); }
     for part in frag.parts.values_mut() {
@@ -593,11 +643,13 @@ fn free_numbering_id(largest: Option<u32>, used: impl Iterator<Item = u32>, min:
     Some(want)
 }
 
-fn remap_num(n: &mut Option<NumRef>, map: &BTreeMap<u32, u32>) {
-    // An empty map means the clipboard and destination still share their numbering (or the
-    // import found nothing to add). The references are already valid; mapping them through an
-    // empty table would silently turn every list into num 0.
-    if map.is_empty() {
+fn remap_num(n: &mut Option<NumRef>, map: &BTreeMap<u32, u32>, force_unresolved_to_zero: bool) {
+    // An empty map normally means the clipboard and destination share their numbering, so the
+    // references are already valid and must be left alone (#10131 review 4903771211). But when a
+    // distinct source snapshot produced no importable list, positive references are unresolved and
+    // must be disabled to 0 rather than silently bind to an unrelated destination list
+    // (#10131 review 4918756173).
+    if map.is_empty() && !force_unresolved_to_zero {
         return;
     }
     if let Some(n) = n.as_mut()
@@ -607,10 +659,12 @@ fn remap_num(n: &mut Option<NumRef>, map: &BTreeMap<u32, u32>) {
     }
 }
 
-fn remap_para_props(p: &mut ParaProps, map: &BTreeMap<u32, u32>) {
-    remap_num(&mut p.numbering, map);
+fn remap_para_props(p: &mut ParaProps, map: &BTreeMap<u32, u32>, force_zero: bool) {
+    // A distinct source with an empty import must disable unresolved numbering everywhere,
+    // including the properties restored by Reject All.
+    remap_num(&mut p.numbering, map, force_zero);
     if let Some(c) = &mut p.fmt_change {
-        remap_num(&mut c.old.numbering, map);
+        remap_num(&mut c.old.numbering, map, force_zero);
     }
 }
 
@@ -639,14 +693,16 @@ fn import_numbering(s: &mut Session, source: &Arc<Numbering>) -> BTreeMap<u32, u
     // the same counters — replaying X's map into Y picks Y's wrong list. Repeats within one
     // document still reuse the map.
     let dest = s.document_id();
-    let key = Arc::as_ptr(source) as usize;
+    let weak = Arc::downgrade(source);
     let (prev_abs, prev_num) = s.numbering_import_cache.as_ref()
-        .filter(|(d, k, _, _)| *d == dest && *k == key)
+        .filter(|(d, k, _, _)| {
+            *d == dest && k.upgrade().is_some_and(|live| Arc::ptr_eq(&live, source))
+        })
         .map(|(_, _, a, n)| (Some(a.clone()), Some(n.clone())))
         .unwrap_or((None, None));
     let mut final_abstracts = BTreeMap::new();
     let map = import_numbering_with(s, source, prev_abs.as_ref(), prev_num.as_ref(), Some(&mut final_abstracts));
-    s.numbering_import_cache = Some((dest, key, final_abstracts, map.clone()));
+    s.numbering_import_cache = Some((dest, weak, final_abstracts, map.clone()));
     map
 }
 
@@ -842,7 +898,7 @@ fn collect_table_styles(b: &Block, out: &mut Vec<String>) {
     }
 }
 
-fn import_style_chain(s: &mut Session, source: &StyleSheet, id: &str, num_map: &BTreeMap<u32, u32>, visited: &mut HashSet<String>, rev_map: &BTreeMap<u32, u32>) {
+fn import_style_chain(s: &mut Session, source: &StyleSheet, id: &str, num_map: &BTreeMap<u32, u32>, visited: &mut HashSet<String>, rev_map: &BTreeMap<u32, u32>, force_zero: bool) {
     // Use an explicit post-order worklist instead of recursing once per missing dependency: a
     // long acyclic `based_on`/`next`/`linked` chain in a native document can otherwise exhaust
     // the thread stack. Dependencies are still inserted before the style that references them,
@@ -863,9 +919,9 @@ fn import_style_chain(s: &mut Session, source: &StyleSheet, id: &str, num_map: &
             }
             continue;
         }
-        remap_para_props(&mut st.para, num_map);
+        remap_para_props(&mut st.para, num_map, force_zero);
         if let Some(c) = &mut st.para_change {
-            remap_para_props(&mut c.old, num_map);
+            remap_para_props(&mut c.old, num_map, force_zero);
             c.rev = rev_map.get(&c.rev).copied().unwrap_or(c.rev);
         }
         if let Some(c) = &mut st.chr_change {
@@ -1298,7 +1354,11 @@ fn insert_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<
         at = s.sel.focus.clone();
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
-    let (end, structural_breaks, structural, caret) = s.doc.insert_fragment_with_breaks(&at, &frag)?;
+    // Cut from this document, a text box comes back linked as it was (#10051); a copy stands alone.
+    let link_source = frag.source == Some(s.document_id());
+    // Structural heading paste needs break/caret reports; ordinary insertion uses the linked/plain path.
+    let (end, structural_breaks, structural, caret) =
+        s.doc.insert_fragment_with_breaks(&at, &frag, link_source)?;
     // #10131 review (outside-diff paste.rs:789): a structural heading paste inserts whole
     // paragraphs around the destination; the first pasted paragraph does not replace the
     // original's properties. Apply the multi-block overwrite only to an ordinary inline merge.
@@ -1477,7 +1537,9 @@ mod numbering_tests {
         source.body.push(Arc::new(Block::Table(table)));
         let frag = source.copy_range(&Pos::body(0, 0), &Pos { story: StoryRef::Body, path: Path::top(1), off: 0 });
 
-        let mut s = Session::new(Document::from_text("target"));
+        let mut dest = Document::from_text("target");
+        dest.revisions.push(Revision::new(RevisionKind::Format, "Bob", "2026-02-02T00:00:00Z"));
+        let mut s = Session::new(dest);
         s.clipboard = Some(frag);
         s.clipboard_styles = Some(source.styles.clone());
         s.clipboard_numbering = Some(source.numbering.clone());
@@ -1487,6 +1549,17 @@ mod numbering_tests {
 
         assert!(s.doc.styles.get("CurrentTable").is_some(), "the current table style is imported");
         assert!(s.doc.styles.get("OldTable").is_some(), "the old table style is imported for Reject All");
+        // #10131 review 4918756183: the retained table format change's rev must resolve to the
+        // source author (Alice), not the destination's index 0 (Bob).
+        let pasted_rev = s.doc.body.iter().find_map(|b| {
+            if let Block::Table(t) = b.as_ref() {
+                t.props.fmt_change.as_ref().map(|c| c.rev as usize)
+            } else {
+                None
+            }
+        }).expect("the pasted table keeps its retained format change");
+        assert_eq!(s.doc.revisions[pasted_rev].author, "Alice",
+            "the table's retained revision must remap to the source author");
     }
 
     #[test]
@@ -2052,7 +2125,7 @@ mod numbering_tests {
         assert!(s.doc.styles.get("Base").is_none());
 
         let mut visited = HashSet::new();
-        import_style_chain(&mut s, &source, "Derived", &BTreeMap::new(), &mut visited, &BTreeMap::new());
+        import_style_chain(&mut s, &source, "Derived", &BTreeMap::new(), &mut visited, &BTreeMap::new(), false);
         assert!(s.doc.styles.get("Derived").is_some(), "the expanded entry must not be skipped by visited");
         assert!(s.doc.styles.get("Base").is_some(), "dependencies still arrive first");
     }
@@ -2060,11 +2133,11 @@ mod numbering_tests {
     #[test]
     fn a_shared_numbering_map_does_not_zero_existing_list_references() {
         let mut num = Some(NumRef { num: 1, level: 0 });
-        remap_num(&mut num, &BTreeMap::new());
+        remap_num(&mut num, &BTreeMap::new(), false);
         assert_eq!(num.map(|n| n.num), Some(1), "no import means no renumbering");
 
         let mut para = ParaProps { numbering: Some(NumRef { num: 1, level: 0 }), ..Default::default() };
-        remap_para_props(&mut para, &BTreeMap::new());
+        remap_para_props(&mut para, &BTreeMap::new(), false);
         assert_eq!(para.numbering.map(|n| n.num), Some(1));
     }
 
@@ -2146,6 +2219,73 @@ mod numbering_tests {
             Some("Heading2"),
             "the pasted heading keeps its own style"
         );
+    }
+
+    #[test]
+    fn empty_numbering_import_disables_unresolved_list_references() {
+        // #10131 review 4918756173: a source with no numbering table but a positive `num`
+        // reference must not bind the pasted heading to an unrelated destination list.
+        let mut source = Document::from_text("Heading\nnext");
+        source.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering =
+            Some(NumRef { num: 1, level: 0 });
+        let frag = source.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+
+        // The destination owns a valid list 1; the unresolved reference must be disabled to 0.
+        let mut dest = Document::from_text("target");
+        Arc::make_mut(&mut dest.numbering).abstracts.push(wordcraft_doc::numbering::AbstractNum { id: 1, ..Default::default() });
+        Arc::make_mut(&mut dest.numbering).nums.push(wordcraft_doc::numbering::Num { id: 1, abstract_id: 1, ..Default::default() });
+        let mut s = Session::new(dest);
+        s.clipboard = Some(frag);
+        s.clipboard_styles = Some(source.styles.clone());
+        s.clipboard_numbering = Some(source.numbering.clone());
+        s.clipboard_revisions = Some(Arc::new(source.revisions.clone()));
+        s.sel = Selection::caret(Pos::body(0, 3));
+        s.run("edit.pasteSpecial", &json!({"as": "formatted"})).unwrap();
+
+        let rebound = s.doc.para_paths(StoryRef::Body).into_iter().any(|path| {
+            s.doc.para(StoryRef::Body, &path)
+                .and_then(|p| p.props.numbering)
+                .is_some_and(|n| n.num == 1)
+        });
+        assert!(!rebound,
+            "an unresolved reference from an empty import must not bind to the destination list 1");
+    }
+
+    #[test]
+    fn accept_all_then_paste_remaps_revisions_even_with_shared_snapshots() {
+        // #10131 review 4918756167: shared style/numbering pointers do not mean the revision
+        // tables agree. A copied tracked run pasted into a document whose index 0 is another
+        // author must resolve to the source author despite equal styles/numbering snapshots.
+        let mut source = Document::from_text("tracked");
+        source.revisions.push(Revision::new(RevisionKind::Insert, "Alice", "2026-01-01T00:00:00Z"));
+        source.format_range(&Pos::body(0, 0), &Pos::body(0, 7), &|c| c.ins = Some(0)).unwrap();
+        let frag = source.copy_range(&Pos::body(0, 0), &Pos::body(0, 7));
+        let styles = source.styles.clone();
+        let numbering = source.numbering.clone();
+        // Simulate Accept All in the source: the live revision table is cleared, but the copy
+        // snapshot still holds Alice's record.
+        let clone_revisions = Arc::new(source.revisions.clone());
+
+        let mut dest = Document::from_text("target");
+        dest.revisions.push(Revision::new(RevisionKind::Insert, "Bob", "2026-02-02T00:00:00Z"));
+        // Genuinely share the style/numbering Arc with the source snapshot, so the old
+        // definition-only shortcut would skip revision handling. Only the revision tables differ.
+        dest.styles = styles.clone();
+        dest.numbering = numbering.clone();
+        let mut s = Session::new(dest);
+        s.clipboard = Some(frag);
+        s.clipboard_styles = Some(styles);
+        s.clipboard_numbering = Some(numbering);
+        s.clipboard_revisions = Some(clone_revisions);
+        s.sel = Selection::caret(Pos::body(0, 3));
+        s.run("edit.pasteSpecial", &json!({"as": "formatted"})).unwrap();
+
+        let ins = s.doc.para_paths(StoryRef::Body).into_iter()
+            .flat_map(|path| s.doc.para(StoryRef::Body, &path).unwrap().runs.iter())
+            .find_map(|r| r.props.ins)
+            .expect("the pasted run keeps its ins index");
+        assert_eq!(s.doc.revisions[ins as usize].author, "Alice",
+            "revision identity must override the shared snapshot shortcut");
     }
 }
 

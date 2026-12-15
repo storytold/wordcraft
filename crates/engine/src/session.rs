@@ -101,7 +101,10 @@ pub struct Session {
     /// (#10131 review 4907331714).
     pub(crate) numbering_import_cache: Option<(
         u64,   // destination document id
-        usize, // source numbering `Arc` pointer
+        // #10131 review 4918756193: a raw Arc address can be reused after the source is freed,
+        // applying a stale mapping to a new snapshot. A Weak keeps the identity check honest:
+        // a freed source can never compare equal, while a repeated live-source paste still hits.
+        std::sync::Weak<wordcraft_doc::Numbering>,
         std::collections::BTreeMap<u32, u32>, // source abstract id → destination abstract id
         std::collections::BTreeMap<u32, u32>, // source num id → destination num id
     )>,
@@ -152,6 +155,9 @@ pub struct Session {
     /// follows (`cmd::review`). It names its document and selection, so it is shared by the open
     /// documents and stops counting once either changes.
     pub(crate) review_target: Option<crate::cmd::review::ReviewTarget>,
+    /// Actual post-edit selection recorded by a command (e.g. `edit.replace`) before advancing
+    /// the caret to the next match, used to map scoped Find results accurately.
+    pub(crate) edit_after: Option<Selection>,
     /// Undo and redo steps. Shared so `run` can snapshot both stacks cheaply (a pointer per
     /// step) and put them back exactly when a command fails.
     history: Vec<Arc<Undo>>,

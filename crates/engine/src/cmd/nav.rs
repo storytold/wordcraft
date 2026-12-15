@@ -55,7 +55,10 @@ fn is_toc_style(s: &Session, id: &str) -> bool {
         lower.starts_with("toc")
             || (name.starts_with("目录")
                 && (name == "目录标题"
-                    || name["目录".len()..].trim_start().chars().next().is_some_and(|c| c.is_ascii_digit())))
+                    || {
+                        let suffix = name["目录".len()..].trim();
+                        suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_digit() && suffix.as_bytes()[0] != b'0'
+                    }))
     })
 }
 
@@ -2553,6 +2556,20 @@ mod tests {
             ..Default::default()
         });
         assert!(super::is_toc_style(&s, "LocalToc1"), "目录 1 is the built-in TOC style");
+
+        // #10131 review 4918756154: only a single digit 1..9 after 目录 is the built-in name.
+        // `目录 2026` is a custom heading and must stay a section boundary, and 目录 0 is not built-in.
+        std::sync::Arc::make_mut(&mut s.doc.styles).upsert(Style {
+            id: "YearCatalog".into(),
+            name: "目录 2026".into(),
+            kind: wordcraft_doc::StyleKind::Paragraph,
+            para: wordcraft_doc::props::ParaProps { outline_level: Some(0), ..Default::default() },
+            priority: Some(0),
+            ..Default::default()
+        });
+        assert!(!super::is_toc_style(&s, "YearCatalog"),
+            "目录 2026 is a custom style, not a built-in TOC name");
+        assert_eq!(super::level(&s, &Path::top(0)), Some(1), "目录 2026 stays a section boundary");
     }
 
     #[test]

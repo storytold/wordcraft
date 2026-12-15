@@ -820,6 +820,39 @@ fn a_file_date_is_written_as_read() {
     }
 }
 
+/// #10076: the Reviewing Pane calls text and paragraph marks carrying both indices insertions.
+#[test]
+fn accepting_a_listed_insertion_keeps_doubly_marked_text_and_mark() {
+    use wordcraft_doc::{Path, Revision, RevisionKind, StoryRef};
+
+    let mut doc = Document::from_text("North\nInserted then deleted\nSouth");
+    doc.revisions = vec![Revision::new(RevisionKind::Insert, "Ada", ""), Revision::new(RevisionKind::Delete, "Bea", "")];
+    let para = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    let len = para.len();
+    let mark_both = |props: &mut wordcraft_doc::CharProps| {
+        props.ins = Some(0);
+        props.del = Some(1);
+    };
+    para.format(0, len, &mark_both).unwrap();
+    mark_both(&mut para.mark);
+
+    let mut s = Session::new(doc.clone());
+    for remaining in [1, 0] {
+        let changes = s.run("review.changes", &json!({})).unwrap();
+        assert_eq!(changes[0]["kind"], "insert");
+        s.run("review.nextChange", &json!({})).unwrap();
+        s.run("review.accept", &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "North\nInserted then deleted\nSouth");
+        assert_eq!(s.run("review.changes", &json!({})).unwrap().as_array().unwrap().len(), remaining);
+    }
+
+    for command in ["review.acceptAll", "review.rejectAll"] {
+        let mut s = Session::new(doc.clone());
+        s.run(command, &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "North\nSouth", "{command}");
+    }
+}
+
 /// Accept and Move to Next, Reject and Move to Next: the change at the caret is resolved and
 /// the next one is selected; without `next` the caret stays where the change was.
 #[test]
