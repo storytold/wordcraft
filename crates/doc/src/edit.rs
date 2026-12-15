@@ -1997,6 +1997,22 @@ impl Document {
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
+        let mut pasted = Vec::new();
+        let end = self.merge_fragment(pos, frag, add_part, &mut pasted)?;
+        // Once the paragraphs are final: the stacking looks at the whole story.
+        let table_chr = table_style_chr(self, pos);
+        for (path, from, to) in pasted {
+            self.raise_pasted_floats(pos.story, &path, table_chr.as_ref(), show_hidden, from, to);
+        }
+        Ok(end)
+    }
+
+    /// [`Document::insert_fragment`]'s merge, noting in `pasted` the paragraphs (and the objects
+    /// of each, `from..to`) that came with the fragment.
+    fn merge_fragment<F>(&mut self, pos: &Pos, frag: &Fragment, add_part: &mut F, pasted: &mut Vec<(Path, usize, usize)>) -> Result<Pos>
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
         let media_remap = self.adopt_media(&frag.media);
         // Tables that would nest deeper than the limit here become their paragraphs (#1596).
         let room = MAX_TABLE_DEPTH.saturating_sub(pos.path.depth());
@@ -2012,9 +2028,7 @@ impl Document {
             return Err(DocError::BadPath(pos.path.to_string()));
         };
         let is_dest_empty = dest_para.is_empty();
-        let styles = Arc::clone(&self.styles);
         let table_para = table_style_para(self, pos);
-        let table_chr = table_style_chr(self, pos);
         let destination_shading = self.styles.resolve_para_in(&dest_para.props, table_para.as_ref()).shading;
         let mut parts = frag.parts.clone();
         remap_media_in(&mut blocks, &mut parts, &media_remap);
@@ -2047,7 +2061,7 @@ impl Document {
             target.append(src);
             target.append(tail);
             target.props = keep;
-            raise_pasted_floats(target, &styles, table_chr.as_ref(), show_hidden, from, from + n);
+            pasted.push((pos.path.clone(), from, from + n));
             // Paragraph shading is the pasted text's background (HTML container backgrounds
             // become paragraph shading), so an empty unshaded destination takes the source's.
             // A paste without a paragraph mark into an existing paragraph leaves the
@@ -2077,7 +2091,7 @@ impl Document {
                 let (from, n) = (l.objects.len(), p2.objects.len());
                 l.append(p2);
                 l.props = if keep_empty { pprops } else { keep };
-                raise_pasted_floats(l, &styles, table_chr.as_ref(), show_hidden, from, from + n);
+                pasted.push((left.clone(), from, from + n));
                 if destination_shading.is_some() {
                     // When adopting a source paragraph style into an empty destination,
                     // preserve the destination background as a direct override so the
@@ -2109,7 +2123,7 @@ impl Document {
                 let sect = tail.section.clone();
                 let n = r.objects.len();
                 r.append(tail);
-                raise_pasted_floats(r, &styles, table_chr.as_ref(), show_hidden, 0, n);
+                pasted.push((right.clone(), 0, n));
                 r.section = sect;
                 Ok(Pos { story: pos.story, path: right, off })
             }
@@ -2132,46 +2146,60 @@ impl Document {
     }
 }
 
-/// Stacks the floating objects `from..to` of `p`, just pasted into it, above everything else in
-/// the paragraph, in the order they had, as Word puts a pasted object on top.
+/// The stacking order of a floating (not inline) object; `None` for any other.
+fn float_z(o: &InlineObject) -> Option<u32> {
+    o.frame().filter(|(_, _, f)| f.wrap != crate::para::Wrap::Inline).map(|(_, _, f)| f.z)
+}
+
+/// What stacking the floating objects just pasted into a paragraph above its others takes.
+struct FloatPlan {
+    /// The pasted objects laid out, lowest first (the order they are given above the others).
+    pasted: Vec<usize>,
+    /// The other objects laid out with the order layout gives each, in paragraph order.
+    seen: Vec<(u32, usize)>,
+    /// The objects pasted (`from..to`).
+    range: std::ops::Range<usize>,
+    /// Some other floating object of the paragraph, laid out or not, has a stored order.
+    stored: bool,
+}
+
+/// How to stack the floating objects `from..to` of `p`, just pasted into it, above its others, or
+/// `None` when they need nothing: no other object is laid out with them, or they are above the
+/// others already.
 ///
 /// Layout stacks the visible floating objects of a paragraph by [`crate::para::Float::z`], one
 /// without an order taking that of the objects before it, and ties keep paragraph order. A saved
-/// file puts the objects without an order above every stored one, in document order, so an
-/// existing object is given an order only where the paste would otherwise lower it, and none is
-/// numbered up from 0 unless it has to be: when the pasted ones are above the others already
-/// (a stored order above every other, one without an order after them all), nothing changes.
-/// Otherwise the existing ones after the first pasted one that have no order get the one layout
-/// already gives them (never 0), and the pasted ones the orders above, each distinct. Hidden drawings (`Float::hidden`) and, unless hidden text is shown, floats anchored
-/// in hidden text (matching layout's `left_out_objects`) are not laid out: they neither count nor
-/// change.
-fn raise_pasted_floats(
-    p: &mut Paragraph,
+/// file puts the objects without an order above every stored one, in document order. So when the
+/// pasted ones are above the others already (a stored order above every other, one without an
+/// order after them all), nothing changes. Hidden drawings (`Float::hidden`) and, unless hidden
+/// text is shown, floats anchored in hidden text (matching layout's `left_out_objects`) are not
+/// laid out: they neither count nor change.
+fn plan_pasted_floats(
+    p: &Paragraph,
     styles: &crate::styles::StyleSheet,
     table_chr: Option<&CharProps>,
     show_hidden: bool,
     from: usize,
     to: usize,
-) {
+) -> Option<FloatPlan> {
     let end = to.min(p.objects.len());
     let floating = |o: &InlineObject| o.frame().is_some_and(|(_, _, f)| f.wrap != crate::para::Wrap::Inline && !f.hidden);
     if !(from..end).any(|i| p.objects.get(i).is_some_and(floating)) {
-        return;
+        return None;
     }
     let anchor_hidden = hidden_anchors(p, styles, table_chr, show_hidden);
     let visible = |i: usize| !anchor_hidden.get(i).copied().unwrap_or(false) && p.objects.get(i).is_some_and(floating);
     let (pasted, existing): (Vec<usize>, Vec<usize>) = (0..p.objects.len()).filter(|&i| visible(i)).partition(|i| (from..end).contains(i));
     // Nothing to stack them above: they keep the order they have.
-    let Some(&first) = pasted.first() else { return };
-    if existing.is_empty() {
-        return;
+    if pasted.is_empty() || existing.is_empty() {
+        return None;
     }
     // What layout uses: its own order, or that of the objects before it, in paragraph order.
-    let order = |p: &Paragraph, idx: &[usize]| -> Vec<(u32, usize)> {
+    let order = |idx: &[usize]| -> Vec<(u32, usize)> {
         let mut top = 0u32;
         idx.iter()
             .map(|&i| {
-                let z = p.objects.get(i).and_then(|o| o.frame()).map_or(0, |(_, _, f)| f.z);
+                let z = p.objects.get(i).and_then(float_z).unwrap_or(0);
                 top = top.max(z);
                 (if z > 0 { z } else { top }, i)
             })
@@ -2179,41 +2207,90 @@ fn raise_pasted_floats(
     };
     // Already on top, as laid out and as saved: the paste lowers nothing and raises nothing.
     let all: Vec<usize> = (0..p.objects.len()).filter(|&i| visible(i)).collect();
-    let stack = order(p, &all);
-    let (below, above): (Vec<_>, Vec<_>) = stack.into_iter().partition(|&(_, i)| !(from..end).contains(&i));
+    let (below, above): (Vec<_>, Vec<_>) = order(&all).into_iter().partition(|&(_, i)| !(from..end).contains(&i));
     // A stored order is saved as it is, so one equal to another's is no order above it.
     let top = below.iter().map(|&(z, _)| z).max();
-    let own = |i: usize| p.objects.get(i).and_then(|o| o.frame()).map_or(0, |(_, _, f)| f.z);
+    let own = |i: usize| p.objects.get(i).and_then(float_z).unwrap_or(0);
     if below.iter().max().zip(above.iter().min()).is_none_or(|(low, high)| low < high) && above.iter().all(|&(z, i)| own(i) == 0 || Some(z) > top) {
-        return;
+        return None;
     }
-    // The existing ones after the first pasted one would take its order: they get their own.
-    let seen = order(p, &existing);
-    let mut have: Vec<(u32, usize)> = seen
-        .iter()
-        .map(|&(z, i)| {
-            let own = p.objects.get(i).and_then(|o| o.frame()).map_or(0, |(_, _, f)| f.z);
-            (if own == 0 && i > first { z.max(1) } else { own }, i)
-        })
-        .collect();
-    let mut stacked = order(p, &pasted);
+    let mut stacked = order(&pasted);
     stacked.sort();
-    let pasted: Vec<usize> = stacked.into_iter().map(|(_, i)| i).collect();
-    let mut top = have.iter().map(|&(z, _)| z).max().unwrap_or(0);
-    if u64::from(top) + pasted.len() as u64 > u64::from(u32::MAX) {
-        // No room above: renumber the existing ones 1.. in their stacking order.
-        have = seen.into_iter().map(|(z, i)| (z.max(1), i)).collect();
-        have.sort();
-        have = have.iter().zip(1u32..=u32::MAX).map(|(&(_, i), z)| (z, i)).collect();
-        top = have.len().try_into().unwrap_or(u32::MAX);
-    }
-    let new: Vec<(u32, usize)> = have.into_iter().chain(pasted.into_iter().zip(top.saturating_add(1)..=u32::MAX).map(|(i, z)| (z, i))).collect();
-    for (z, i) in new {
-        if let Some(f) = p.objects.get_mut(i).and_then(InlineObject::float_mut) {
-            f.z = z;
+    let stored = p.objects.iter().enumerate().any(|(i, o)| !(from..end).contains(&i) && float_z(o).is_some_and(|z| z > 0));
+    Some(FloatPlan { pasted: stacked.into_iter().map(|(_, i)| i).collect(), seen: order(&existing), range: from..end, stored })
+}
+
+impl Document {
+    /// Stacks the floating objects `from..to` of paragraph `path` of `story`, just pasted into it,
+    /// above everything else in the paragraph, in the order they had, as Word puts a pasted
+    /// object on top (see [`plan_pasted_floats`]).
+    ///
+    /// A saved file stacks across the whole page, with the objects that have no order above every
+    /// stored one, in document order. So a paragraph whose objects have none gets the others of
+    /// the story that have none numbered above the stored orders, in document order, with the
+    /// pasted ones above them all: nothing is saved above or below what it was, and no object
+    /// keeps no order beside one that has. A paragraph with stored orders gives each of its
+    /// objects without one the order layout already gives it (never 0) instead.
+    fn raise_pasted_floats(&mut self, story: crate::StoryRef, path: &Path, table_chr: Option<&CharProps>, show_hidden: bool, from: usize, to: usize) {
+        let styles = Arc::clone(&self.styles);
+        let Some(plan) = self.para(story, path).and_then(|p| plan_pasted_floats(p, &styles, table_chr, show_hidden, from, to)) else { return };
+        let room = |top: u32| u64::from(top) + plan.pasted.len() as u64 <= u64::from(u32::MAX);
+        // The story's objects without an order, as the file numbers them, and the top order.
+        let (mut base, mut count, mut todo) = (0u32, 0usize, Vec::new());
+        if !plan.stored {
+            for q in self.para_paths(story) {
+                let Some(para) = self.para(story, &q) else { continue };
+                let skip = if &q == path { plan.range.clone() } else { 0..0 };
+                let (mut unset, mut stored) = (Vec::new(), false);
+                for (i, z) in para.objects.iter().enumerate().filter_map(|(i, o)| float_z(o).map(|z| (i, z))) {
+                    base = base.max(z);
+                    match z {
+                        _ if skip.contains(&i) => {}
+                        0 => unset.push(i),
+                        _ => stored = true,
+                    }
+                }
+                if !stored && !unset.is_empty() {
+                    count += unset.len();
+                    todo.push((q, unset));
+                }
+            }
         }
+        let set = |p: &mut Paragraph, new: &[(u32, usize)]| {
+            for &(z, i) in new {
+                if let Some(f) = p.objects.get_mut(i).and_then(InlineObject::float_mut) {
+                    f.z = z;
+                }
+            }
+            p.touch();
+        };
+        if !plan.stored && u32::try_from(count).is_ok_and(|n| base.checked_add(n).is_some_and(room)) {
+            let mut next = base;
+            for (q, idx) in todo {
+                let Ok(para) = self.para_mut(story, &q) else { continue };
+                let new: Vec<(u32, usize)> = idx.into_iter().zip(next + 1..).map(|(i, z)| (z, i)).collect();
+                next += new.len() as u32;
+                set(para, &new);
+            }
+            let new: Vec<(u32, usize)> = plan.pasted.iter().zip(next + 1..).map(|(&i, z)| (z, i)).collect();
+            if let Ok(para) = self.para_mut(story, path) {
+                set(para, &new);
+            }
+            return;
+        }
+        let Ok(para) = self.para_mut(story, path) else { return };
+        // The existing ones are given the order layout gives them (never 0), none left without one.
+        let mut have: Vec<(u32, usize)> = plan.seen.iter().map(|&(z, i)| (z.max(1), i)).collect();
+        let mut top = have.iter().map(|&(z, _)| z).max().unwrap_or(0);
+        if !room(top) {
+            // No room above: renumber the existing ones 1.. in their stacking order.
+            have.sort();
+            have = have.iter().zip(1u32..=u32::MAX).map(|(&(_, i), z)| (z, i)).collect();
+            top = have.len().try_into().unwrap_or(u32::MAX);
+        }
+        let new: Vec<(u32, usize)> = have.into_iter().chain(plan.pasted.iter().zip(top.saturating_add(1)..=u32::MAX).map(|(&i, z)| (z, i))).collect();
+        set(para, &new);
     }
-    p.touch();
 }
 
 /// Whether each object of `p` is anchored in text layout leaves out as hidden, matching

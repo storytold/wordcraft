@@ -1908,6 +1908,25 @@ fn pasted_floats_already_on_top_and_unordered_ones_are_left_alone() {
 }
 
 #[test]
+fn pasted_floats_before_unordered_ones_are_numbered_with_the_story_not_the_paragraph() {
+    let (def, one) = (CharProps::default(), floating(0, false));
+    let mut src = Document::new();
+    put_objects(&mut src, &Path::top(0), &[(one.clone(), &def)]);
+    // A shape in an earlier paragraph, two in the one pasted into (between them, then before them).
+    let mut d = Document::new();
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Para(Paragraph::new())).unwrap();
+    put_objects(&mut d, &Path::top(0), &[(one.clone(), &def)]);
+    put_objects(&mut d, &Path::top(1), &[(one.clone(), &def), (one.clone(), &def)]);
+    d.insert_fragment(&Pos::body(1, OBJ.len_utf8()), &src.body_fragment()).unwrap();
+    // The others are numbered in document order, as a file numbers them, the copy above all.
+    assert_eq!((zs(&d, &Path::top(0)), zs(&d, &Path::top(1))), (vec![1], vec![2, 4, 3]));
+    d.insert_fragment(&Pos::body(1, 0), &src.body_fragment()).unwrap();
+    assert_eq!(zs(&d, &Path::top(0)), vec![1]);
+    // Their orders are stored now: they stay, and the copy goes above them.
+    assert_eq!(zs(&d, &Path::top(1)), vec![5, 2, 4, 3]);
+}
+
+#[test]
 fn pasted_floats_count_those_anchored_in_hidden_text_only_when_it_is_shown() {
     let (hid, def) = (CharProps { hidden: Some(true), ..Default::default() }, CharProps::default());
     let mut src = Document::new();
