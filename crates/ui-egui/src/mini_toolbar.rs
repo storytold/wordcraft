@@ -2,7 +2,7 @@
 //! formatting controls. The framework's selection task bar places it (above the selection, flipped
 //! and clamped inside the document area); this module decides when it shows and what it holds.
 
-use craft::behavior::{EditEvent, EditPolicy, Preview};
+use craft::behavior::Preview;
 use craft::keymap::CommandRef;
 use craft::pages::ui::PageBody;
 use craft::ui::buttons::{Button, ControlPlace, GroupLevel, ToggleButton};
@@ -198,19 +198,25 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
                         .iter()
                         .map(|s| Entry::new(number_text(f64::from(*s)), number_text(f64::from(*s))))
                         .collect();
-                    let mut text = size.clone();
-                    // `text` is rebuilt from the selection on every pass: the box keeps what is typed until Enter.
-                    let combo = ComboBox::new(tl!("Font Size").to_string(), Bind::bound(&mut text).policy(EditPolicy::OnCommit), &sizes).show(ui);
-                    crate::ribbon::common::painted_ibeam_over(ui, &combo.edit.response);
-                    follow_list(app, preview, &combo.preview, |v| {
+                    // Like the Home box: a given binding keeps the typed draft until Enter or a pick,
+                    // instead of writing each keystroke through to a value rebuilt from the selection
+                    // on the next pass, which cancels the edit (#8214).
+                    let key = egui::Id::unique("mini.fontSize.wheelRun");
+                    let (edit, list_preview, _) = crate::ribbon::wheel_run_box(
+                        ui,
+                        key,
+                        &size,
+                        |ui, text| {
+                            let out = ComboBox::new(tl!("Font Size").to_string(), Bind::given(text.clone()), &sizes).show(ui);
+                            (out.edit, out.preview)
+                        },
+                        |_: &Preview<String>| None,
+                    );
+                    follow_list(app, preview, &list_preview, |v| {
                         v.trim().parse::<f64>().ok().map(|x| ("format.size".to_string(), json!({"size": x})))
                     });
-                    // Only a pick or Enter applies the size: typing alone is an edit of the box's draft, and leaving the box
-                    // without either drops it.
-                    let committed = combo.edit.submitted || combo.edit.events.iter().any(|e| matches!(e, EditEvent::Set { .. }));
-                    if committed
-                        && text != size
-                        && let Ok(x) = text.trim().parse::<f64>()
+                    if let Some(v) = edit.events.committed()
+                        && let Ok(x) = v.trim().parse::<f64>()
                     {
                         let _ = app.run("format.size", json!({"size": x}));
                     }

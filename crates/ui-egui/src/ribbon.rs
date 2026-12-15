@@ -42,6 +42,7 @@ pub(crate) use context_menu::command_menu;
 use design::design;
 use draw::draw;
 use home::home;
+pub(crate) use home::wheel_run_box;
 use insert::insert;
 #[cfg(test)]
 pub(crate) use language::PROOFING_LANGUAGES;
