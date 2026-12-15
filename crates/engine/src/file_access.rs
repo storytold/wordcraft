@@ -547,7 +547,7 @@ mod tests {
     }
 
     /// If a symlink is swapped in between `symlink_metadata` and `canonicalize`, `resolve_entry`
-    /// ignores any canonical path that leaves the entry's folder or changes its name (#9292, #9397).
+    /// ignores any canonical path that leaves the entry's folder or, off Unix, changes its name (#9292, #9397, #9368).
     #[test]
     fn canonicalize_leaving_the_folder_is_not_accepted_by_resolve_entry() {
         let (base, roots) = folders("canonicalize-race");
@@ -557,8 +557,10 @@ mod tests {
         let canon_out = std::fs::canonicalize(base.join("out")).unwrap();
 
         let outside_str = s(outside_file);
-        // Simulate canonicalize following a newly swapped symlink into `out/`: must still resolve to `outside/Doc.txt`.
+        // Simulate canonicalize following a newly swapped symlink into `out/`: create `out/Doc.txt` so
+        // `symlink_metadata(canon)` succeeds and only the folder/identity checks can reject it (#9726).
         let swapped_into_out = canon_out.join("Doc.txt");
+        std::fs::write(&swapped_into_out, "y").unwrap();
         let resolved = super::resolve_entry_with(&outside_str, |_| Ok(swapped_into_out.clone())).unwrap();
         assert_eq!(resolved, canon_outside.join("Doc.txt"));
         assert!(!super::inside(&resolved, &canon_out));

@@ -305,7 +305,9 @@ fn with_source_spacing(f: &Fragment, styles: &wordcraft_doc::StyleSheet, bare: &
 ///
 /// The copy goes on the clipboard whole or not at all: a copy whose HTML or RTF cannot be made
 /// is refused, and the clipboard keeps what it held.
-pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String, bare: &[bool]) -> CmdResult {
+pub(crate) fn copy_result(s: &mut Session, mut f: Fragment, text: String, bare: &[bool]) -> CmdResult {
+    // Pasted back into this document, a cut text box keeps its link (#10051).
+    f.source = Some(s.document_id());
     let mut d = with_source_spacing(&f, &s.doc.styles, bare);
     d.styles = s.doc.styles.clone();
     // The copy's list paragraphs point at the document's list definitions; without them the HTML
