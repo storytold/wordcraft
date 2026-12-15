@@ -4,6 +4,8 @@
 
 use craft::keymap::{Chord, Key, Keymap, Mods};
 use craft::menu::{CommandRef, Gate, Item, ItemRole, Layout, LayoutOptions, Menu, MenuBar, MenuRole, ModalRules, NativeMenu, Node, mac_layout};
+#[cfg(target_os = "macos")]
+use craft::ui::runtime::commands::ClipboardHandle;
 use craft::ui::runtime::windows::KeyEquivalent;
 #[cfg(target_os = "macos")]
 use craft::ui::runtime::windows::WindowHost;
@@ -172,12 +174,22 @@ fn route(field: bool, id: &str) -> Route {
 
 /// The command and parameters a click runs by id with the page focused. A menu click carries null params, but
 /// `edit.paste` fills them from the system clipboard only when they are an object, as `run_fired` does for the ribbon
-/// and shortcuts; and Delete in an equation is `equation.delete`, as the Delete key runs there (`equation_input`),
-/// since `text.delete` would leave the equation and delete the character after it.
-fn page_command(id: &str, params: serde_json::Value, editing_equation: bool) -> (String, serde_json::Value) {
+/// and shortcuts. While an equation is being edited, Delete is `equation.delete` (as the Delete key runs there) and
+/// Paste is `equation.type` with the clipboard's text (as Cmd+V runs in `equation_input`), since `text.delete` and
+/// `edit.paste` would leave the equation and act after it; if the clipboard has no text while editing an equation,
+/// Paste does nothing rather than leaving the equation.
+fn page_command(
+    id: &str,
+    params: serde_json::Value,
+    editing_equation: bool,
+    clipboard_text: impl FnOnce() -> Option<String>,
+) -> Option<(String, serde_json::Value)> {
+    if editing_equation && id == "edit.paste" {
+        return clipboard_text().map(|text| ("equation.type".to_owned(), json!({"text": text})));
+    }
     let params = if params.is_null() { json!({}) } else { params };
     let id = if editing_equation && id == "text.delete" { "equation.delete" } else { id };
-    (id.to_owned(), params)
+    Some((id.to_owned(), params))
 }
 
 /// Whether a real text field has the keys in the window that has them. egui keeps focus per viewport and the menu is
@@ -228,8 +240,10 @@ pub(super) fn update(menu: &mut NativeMenu, app: &mut WordApp, ctx: &egui::Conte
             send_to_field(ctx, input);
             continue;
         }
-        let (id, params) = page_command(&command.id, command.params, app.session.math.is_some());
-        if let Err(error) = app.run(&id, params) {
+        if let Some((id, params)) =
+            page_command(&command.id, command.params, app.session.math.is_some(), || ClipboardHandle::of(ctx).read_text().ok().flatten())
+            && let Err(error) = app.run(&id, params)
+        {
             log::warn!("application menu: {error}");
         }
     }
@@ -429,17 +443,21 @@ mod tests {
         assert_eq!(enabled_mask(false, false, |_| true), ALL_EDIT_ENABLED, "all stay on outside Read Mode");
     }
 
-    /// A menu click's null params become `{}` so Paste reads the system clipboard, and Delete is `equation.delete` only while
-    /// an equation is edited, as the Delete key is.
+    /// A menu click's null params become `{}` so Paste reads the system clipboard, and Delete and Paste in an equation
+    /// become `equation.delete` and `equation.type` (with clipboard text) so they stay inside the equation.
     #[test]
-    fn page_clicks_get_object_params_and_equation_delete() {
-        let (id, params) = page_command("edit.paste", serde_json::Value::Null, false);
+    fn page_clicks_get_object_params_and_equation_commands() {
+        let (id, params) = page_command("edit.paste", serde_json::Value::Null, false, || None).unwrap();
         assert_eq!((id.as_str(), &params), ("edit.paste", &json!({})));
-        assert_eq!(page_command("edit.copy", json!({"a": 1}), false).1, json!({"a": 1}), "given params are kept");
+        assert_eq!(page_command("edit.copy", json!({"a": 1}), false, || None).unwrap().1, json!({"a": 1}), "given params are kept");
 
-        assert_eq!(page_command("text.delete", json!({}), true).0, "equation.delete");
-        assert_eq!(page_command("text.delete", json!({}), false).0, "text.delete");
-        assert_eq!(page_command("edit.cut", json!({}), true).0, "edit.cut", "only Delete changes in an equation");
+        assert_eq!(page_command("text.delete", json!({}), true, || None).unwrap().0, "equation.delete");
+        assert_eq!(page_command("text.delete", json!({}), false, || None).unwrap().0, "text.delete");
+        assert_eq!(page_command("edit.cut", json!({}), true, || None).unwrap().0, "edit.cut", "only Delete and Paste change in an equation");
+
+        let (id, params) = page_command("edit.paste", serde_json::Value::Null, true, || Some("a/b".to_owned())).unwrap();
+        assert_eq!((id.as_str(), &params), ("equation.type", &json!({"text": "a/b"})));
+        assert_eq!(page_command("edit.paste", serde_json::Value::Null, true, || None), None);
     }
 
     /// Edit › Cut and Copy follow selection state and dispatch clicks to `WordApp::run` (#7712).
