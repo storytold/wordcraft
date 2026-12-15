@@ -731,3 +731,165 @@ fn control_characters_in_values_are_sanitized() {
     assert!(findings[0].detail.contains('\u{fffd}'));
     assert!(findings[0].detail.contains("Quill"));
 }
+
+/// Splice a second central-directory record for `name` into a finished
+/// package, pointing at the same local entry: what a package with two
+/// entries for one part name looks like to a reader. The `zip` writer
+/// refuses to build one, so the duplicate record is spliced in by hand.
+fn with_duplicate_central_entry(bytes: &[u8], name: &str) -> Vec<u8> {
+    // End of central directory: the last 22 bytes, no comment.
+    let eocd = bytes.len() - 22;
+    assert_eq!(&bytes[eocd..eocd + 4], b"PK\x05\x06");
+    let total = u16::from_le_bytes(bytes[eocd + 10..eocd + 12].try_into().unwrap());
+    let cd_size = u32::from_le_bytes(bytes[eocd + 12..eocd + 16].try_into().unwrap()) as usize;
+    let cd_offset = u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+    // Find the central-directory record for `name`.
+    let mut pos = cd_offset;
+    let mut record: Option<(usize, usize)> = None;
+    while pos < cd_offset + cd_size {
+        assert_eq!(&bytes[pos..pos + 4], b"PK\x01\x02");
+        let name_len = u16::from_le_bytes(bytes[pos + 28..pos + 30].try_into().unwrap()) as usize;
+        let extra_len = u16::from_le_bytes(bytes[pos + 30..pos + 32].try_into().unwrap()) as usize;
+        let comment_len = u16::from_le_bytes(bytes[pos + 32..pos + 34].try_into().unwrap()) as usize;
+        let len = 46 + name_len + extra_len + comment_len;
+        if &bytes[pos + 46..pos + 46 + name_len] == name.as_bytes() {
+            record = Some((pos, len));
+            break;
+        }
+        pos += len;
+    }
+    let (start, len) = record.expect("entry to duplicate not found");
+    let mut out = Vec::with_capacity(bytes.len() + len);
+    out.extend_from_slice(&bytes[..eocd]);
+    out.extend_from_slice(&bytes[start..start + len]);
+    out.extend_from_slice(&bytes[eocd..]);
+    // Bump the end-of-central-directory counts: one more entry, and the
+    // central directory is one record larger. Its offset is unchanged.
+    let new_eocd = out.len() - 22;
+    out[new_eocd + 8..new_eocd + 10].copy_from_slice(&(total + 1).to_le_bytes());
+    out[new_eocd + 10..new_eocd + 12].copy_from_slice(&(total + 1).to_le_bytes());
+    out[new_eocd + 12..new_eocd + 16].copy_from_slice(&((cd_size + len) as u32).to_le_bytes());
+    out
+}
+
+#[test]
+fn case_variant_header_part_is_scanned() {
+    // OPC part names are case-insensitive: `word/Header1.xml` is a header
+    // part. Selection used to match exact lower-case names, so this part
+    // landed in `not_scanned` and the audit exited clean with hidden text
+    // inside it. The finding reports the spelling found in the file.
+    let header = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="{W}"><w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>Draft</w:t></w:r></w:p></w:hdr>"#
+    );
+    let rels = doc_rels(
+        r#"<Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="Header1.xml"/>"#,
+    );
+    let bytes = package(&[
+        ("[Content_Types].xml", &content_types()),
+        ("_rels/.rels", &root_rels()),
+        ("word/document.xml", &plain_paragraph()),
+        ("word/_rels/document.xml.rels", &rels),
+        ("word/Header1.xml", &header.into_bytes()),
+    ]);
+    let report = audit_report(&bytes).unwrap();
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].id, "hidden-text");
+    assert_eq!(report.findings[0].location, "word/Header1.xml <w:vanish>");
+    assert!(report.scanned.contains(&"word/Header1.xml".to_string()));
+    assert!(!report.not_scanned.contains(&"word/Header1.xml".to_string()));
+}
+
+#[test]
+fn case_variant_comments_and_styles_parts_are_scanned() {
+    // The fixed-name lookups (comments, styles, properties) are
+    // case-insensitive too, not just story-part selection.
+    let comments = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:comments xmlns:w="{W}"><w:comment w:id="1" w:author="Quill Ramsey"><w:p><w:r><w:t>Check this.</w:t></w:r></w:p></w:comment></w:comments>"#
+    );
+    let styles = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="{W}"><w:style w:type="character" w:styleId="SecretStyle"><w:name w:val="Secret Style"/><w:rPr><w:vanish/></w:rPr></w:style></w:styles>"#
+    );
+    let rels = doc_rels(concat!(
+        r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="COMMENTS.XML"/>"#,
+        r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="Styles.XML"/>"#
+    ));
+    let bytes = package(&[
+        ("[Content_Types].xml", &content_types()),
+        ("_rels/.rels", &root_rels()),
+        ("word/document.xml", &plain_paragraph()),
+        ("word/_rels/document.xml.rels", &rels),
+        ("WORD/COMMENTS.XML", &comments.into_bytes()),
+        ("Word/Styles.XML", &styles.into_bytes()),
+    ]);
+    let findings = findings_of(&bytes);
+    assert_eq!(findings.len(), 2);
+    assert!(findings.iter().any(|f| f.id == "author-pii/comment" && f.location.starts_with("WORD/COMMENTS.XML")));
+    assert!(findings.iter().any(|f| f.id == "hidden-text/style" && f.location.starts_with("Word/Styles.XML")));
+}
+
+#[test]
+fn case_variant_document_part_is_recognized() {
+    // A document part spelled `WORD/DOCUMENT.XML` is the document part,
+    // not a missing one: the audit runs and scans it.
+    let body = r#"<w:p><w:ins w:id="10" w:author="Quill Ramsey"><w:r><w:t>Added</w:t></w:r></w:ins></w:p>"#;
+    let bytes = package(&[("[Content_Types].xml", &content_types()), ("_rels/.rels", &root_rels()), ("WORD/DOCUMENT.XML", &document(body))]);
+    let findings = findings_of(&bytes);
+    assert!(findings.iter().any(|f| f.id == "author-pii/revision" && f.location.starts_with("WORD/DOCUMENT.XML")));
+}
+
+#[test]
+fn duplicate_zip_part_names_are_rejected() {
+    // Two central-directory entries share one part name. The `zip` reader
+    // keys entries by name and silently keeps one copy, so the audit
+    // cross-checks the raw central-directory count against the distinct
+    // names the reader surfaces: a shortfall fails the audit closed
+    // instead of scanning one copy and blessing the other.
+    let bytes = with_duplicate_central_entry(&clean_package(), "word/document.xml");
+    assert!(matches!(audit_bytes(&bytes), Err(AuditError::Limit(_))));
+}
+
+#[test]
+fn case_variant_duplicate_names_are_rejected() {
+    // `word/header1.xml` and `word/Header1.xml` are the same OPC part.
+    // A reader may resolve either one's bytes, so the pair is rejected
+    // like an exact duplicate.
+    let header = format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="{W}"><w:p/></w:hdr>"#);
+    let rels = doc_rels(
+        r#"<Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+    );
+    let bytes = package(&[
+        ("[Content_Types].xml", &content_types()),
+        ("_rels/.rels", &root_rels()),
+        ("word/document.xml", &plain_paragraph()),
+        ("word/_rels/document.xml.rels", &rels),
+        ("word/header1.xml", &header.clone().into_bytes()),
+        ("word/Header1.xml", &header.into_bytes()),
+    ]);
+    assert!(matches!(audit_bytes(&bytes), Err(AuditError::Limit(_))));
+}
+
+#[test]
+fn not_scanned_is_sorted_regardless_of_archive_order() {
+    // `AuditReport` documents `not_scanned` as sorted; archive entry
+    // order is producer-chosen and must not leak into the report.
+    let rels = doc_rels(concat!(
+        r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>"#,
+        r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable" Target="fontTable.xml"/>"#,
+        r#"<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>"#
+    ));
+    let bytes = package(&[
+        ("word/theme/theme1.xml", br#"<a:theme/>"#),
+        ("word/numbering.xml", br#"<w:numbering/>"#),
+        ("[Content_Types].xml", &content_types()),
+        ("word/fontTable.xml", br#"<w:fonts/>"#),
+        ("_rels/.rels", &root_rels()),
+        ("word/document.xml", &plain_paragraph()),
+        ("word/_rels/document.xml.rels", &rels),
+    ]);
+    let report = audit_report(&bytes).unwrap();
+    let mut sorted = report.not_scanned.clone();
+    sorted.sort();
+    assert_eq!(report.not_scanned, sorted);
+    assert!(report.not_scanned.contains(&"word/numbering.xml".to_string()));
+    assert!(report.not_scanned.contains(&"word/theme/theme1.xml".to_string()));
+}

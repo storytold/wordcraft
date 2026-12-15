@@ -26,6 +26,13 @@
 //!   are listed under `not_scanned`.
 //! - The report lists the parts it scanned and the parts it did not, so
 //!   "no findings" never silently means "not looked at".
+//! - Part selection is case-insensitive, as OPC part names are
+//!   (ECMA-376 Part 2 §9.1.1): `word/Header1.xml` is scanned as a header
+//!   part, and findings report the spelling found in the file.
+//! - Duplicate part names — including names that collide only after
+//!   case normalization — are an error, checked against the raw ZIP
+//!   central directory, because a name-keyed reader collapses duplicates
+//!   and another reader may see the other copy's bytes.
 //! - A `dc:creator` / `cp:lastModifiedBy` value is reported as-is; producers
 //!   that anonymize (WordCraft writes `Author`) are reported too, since the
 //!   value is what a recipient sees.
@@ -228,15 +235,25 @@ pub fn audit_report(bytes: &[u8]) -> Result<AuditReport, AuditError> {
     // One archive for the whole scan: re-opening it per part would re-parse
     // the central directory each time (quadratic on hostile input).
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| AuditError::Zip(e.to_string()))?;
-    let names = part_names(&mut archive)?;
+    let names = part_names(&mut archive, bytes)?;
     let mut parts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut total: u64 = 0;
     for name in names.iter().filter(|n| is_scanned_part(n)) {
         let data = read_part(&mut archive, name, &mut total)?;
         parts.insert(name.clone(), data);
     }
+    // OPC part names are case-insensitive (ECMA-376 Part 2 §9.1.1), so a
+    // part spelled `word/Header1.xml` or `DOCPROPS/CORE.XML` is the same
+    // part as its lower-case spelling and must be selected and looked up
+    // by normalized name — the same normalization `scan_orphans` uses.
+    // Findings and coverage lists still report the original spelling.
+    let mut parts_by_norm: BTreeMap<String, (&String, &Vec<u8>)> = BTreeMap::new();
+    for (name, data) in &parts {
+        parts_by_norm.entry(normalize_part_name(name)).or_insert((name, data));
+    }
+    let get_part = |canonical: &str| parts_by_norm.get(canonical).copied();
 
-    if !parts.contains_key("word/document.xml") {
+    if get_part("word/document.xml").is_none() {
         return Err(AuditError::Xml("word/document.xml".to_string(), "missing: not a Word document package".to_string()));
     }
     let mut findings = Vec::new();
@@ -246,53 +263,62 @@ pub fn audit_report(bytes: &[u8]) -> Result<AuditReport, AuditError> {
             scan_story_part(xml, name, &mut findings)?;
         }
     }
-    if let Some(xml) = parts.get("word/comments.xml") {
-        scan_comments(xml, &mut findings)?;
+    if let Some((name, xml)) = get_part("word/comments.xml") {
+        scan_comments(xml, name, &mut findings)?;
         // Comment bodies are story content: tracked changes and hidden
         // text inside a comment are findings like anywhere else, and
         // `scan_comments` alone (attributes only) would miss them.
-        scan_story_part(xml, "word/comments.xml", &mut findings)?;
+        scan_story_part(xml, name, &mut findings)?;
     }
-    if let Some(xml) = parts.get("word/people.xml") {
-        scan_people(xml, &mut findings)?;
+    if let Some((name, xml)) = get_part("word/people.xml") {
+        scan_people(xml, name, &mut findings)?;
     }
-    if let Some(xml) = parts.get("word/styles.xml") {
-        scan_styles(xml, &mut findings)?;
+    if let Some((name, xml)) = get_part("word/styles.xml") {
+        scan_styles(xml, name, &mut findings)?;
     }
-    if let Some(xml) = parts.get("docProps/core.xml") {
-        scan_core_properties(xml, &mut findings)?;
+    if let Some((name, xml)) = get_part("docprops/core.xml") {
+        scan_core_properties(xml, name, &mut findings)?;
     }
-    if let Some(xml) = parts.get("docProps/app.xml") {
-        scan_extended_properties(xml, &mut findings)?;
+    if let Some((name, xml)) = get_part("docprops/app.xml") {
+        scan_extended_properties(xml, name, &mut findings)?;
     }
-    if let Some(xml) = parts.get("docProps/custom.xml") {
-        scan_custom_properties(xml, &mut findings)?;
+    if let Some((name, xml)) = get_part("docprops/custom.xml") {
+        scan_custom_properties(xml, name, &mut findings)?;
     }
     scan_active_content(&names, &parts, &mut findings)?;
     scan_orphans(&names, &parts, &mut findings)?;
 
     findings.sort_by(|a, b| (&a.id, &a.location, &a.detail).cmp(&(&b.id, &b.location, &b.detail)));
     let scanned: Vec<String> = parts.keys().cloned().collect();
-    let not_scanned: Vec<String> = names.iter().filter(|n| !parts.contains_key(*n)).cloned().collect();
+    let mut not_scanned: Vec<String> = names.iter().filter(|n| !parts.contains_key(*n)).cloned().collect();
+    // Documented as sorted (see `AuditReport`): archive entry order is
+    // producer-chosen and must not leak into the report.
+    not_scanned.sort();
     Ok(AuditReport { findings, scanned, not_scanned })
 }
 
 /// Parts the audit parses as XML. Everything else is only listed by name
-/// (and reported under [`AuditReport::not_scanned`]).
+/// (and reported under [`AuditReport::not_scanned`]). Selection compares
+/// normalized names: OPC part names are case-insensitive, so a part
+/// spelled `word/Header1.xml` is a header part and must be scanned, not
+/// listed as unexamined while the audit exits clean.
 fn is_scanned_part(name: &str) -> bool {
-    is_story_part(name)
+    let name = normalize_part_name(name);
+    is_story_part(&name)
         || name == "word/comments.xml"
         || name == "word/people.xml"
         || name == "word/styles.xml"
-        || name == "docProps/core.xml"
-        || name == "docProps/app.xml"
-        || name == "docProps/custom.xml"
+        || name == "docprops/core.xml"
+        || name == "docprops/app.xml"
+        || name == "docprops/custom.xml"
         || name.ends_with(".rels")
 }
 
 /// Story parts carry the document text — and with it, tracked changes and
 /// hidden text: the main document, headers, footers, footnotes, endnotes.
+/// `name` may be any spelling; it is compared normalized.
 fn is_story_part(name: &str) -> bool {
+    let name = normalize_part_name(name);
     if name == "word/document.xml" || name == "word/footnotes.xml" || name == "word/endnotes.xml" {
         return true;
     }
@@ -303,20 +329,145 @@ fn is_story_part(name: &str) -> bool {
 }
 
 /// Every non-directory entry name in the ZIP, in archive order.
-fn part_names(archive: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Result<Vec<String>, AuditError> {
-    let len = archive.len();
-    if len > MAX_PARTS {
-        return Err(AuditError::Limit(format!("too many ZIP entries: {len}")));
+///
+/// Duplicate names are an error, never silently deduped. The check has two
+/// layers: the raw central-directory count (see
+/// [`central_directory_entry_count`]) catches names the reader already
+/// collapsed, and the `seen` set below catches any the reader surfaces —
+/// including names that only collide after normalization, since OPC part
+/// names are case-insensitive (`word/header1.xml` and `word/Header1.xml`
+/// are the same part, and a reader may resolve either one's bytes).
+fn part_names(archive: &mut zip::ZipArchive<Cursor<&[u8]>>, bytes: &[u8]) -> Result<Vec<String>, AuditError> {
+    // The reader keys entries by name and silently collapses duplicates
+    // (last wins), so `archive.len()` alone cannot prove the names are
+    // unique: cross-check it against the raw central-directory count. A
+    // shortfall means a name appeared twice and one entry's bytes are
+    // unreachable by name, while a recipient using another unzipper may
+    // see the other entry's content. Fail closed.
+    let total = central_directory_entry_count(bytes)?;
+    if total > MAX_PARTS as u64 {
+        return Err(AuditError::Limit(format!("too many ZIP entries: {total}")));
     }
+    if total as usize != archive.len() {
+        return Err(AuditError::Limit(format!(
+            "duplicate ZIP entry names: central directory lists {total} entries but only {} distinct names",
+            archive.len()
+        )));
+    }
+    let len = archive.len();
     let mut names = Vec::with_capacity(len.min(1024));
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     for i in 0..len {
         let file = archive.by_index(i).map_err(|e| AuditError::Zip(e.to_string()))?;
         let name = file.name().to_string();
         if !name.ends_with('/') {
+            if !seen.insert(normalize_part_name(&name)) {
+                return Err(AuditError::Limit(format!("duplicate ZIP entry: {name}")));
+            }
             names.push(name);
         }
     }
     Ok(names)
+}
+
+/// Little-endian readers that fail softly on a short slice (no panics on
+/// hostile input): `None` means "not enough bytes".
+fn le_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    bytes.get(at..at + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    bytes.get(at..at + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn le_u64(bytes: &[u8], at: usize) -> Option<u64> {
+    bytes.get(at..at + 8).map(|s| u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+}
+
+/// Number of entries in the ZIP central directory, read from the raw
+/// end-of-central-directory record (and the ZIP64 record when the count
+/// does not fit in 16 bits).
+///
+/// The audit needs the raw count because the `zip` reader keys entries by
+/// name and silently collapses duplicates (last wins), so `archive.len()`
+/// alone cannot prove the part names are unique.
+fn central_directory_entry_count(bytes: &[u8]) -> Result<u64, AuditError> {
+    const EOCD_SIG: &[u8] = b"PK\x05\x06";
+    const EOCD_LEN: usize = 22;
+    // The EOCD record is 22 bytes plus a comment of at most 2^16-1 bytes,
+    // so it starts within the last 65557 bytes of the file. Scan backwards
+    // for its signature; a candidate inside a comment (or file data) fails
+    // the validation in `eocd_entry_count_at` and the search continues
+    // before it.
+    let search_from = bytes.len().saturating_sub(EOCD_LEN + u16::MAX as usize);
+    let mut end = bytes.len();
+    loop {
+        let Some(rel) = bytes[search_from..end].windows(EOCD_SIG.len()).rposition(|w| w == EOCD_SIG) else {
+            return Err(AuditError::Zip("missing end-of-central-directory record".to_string()));
+        };
+        let pos = search_from + rel;
+        if let Some(count) = eocd_entry_count_at(bytes, pos)? {
+            return Ok(count);
+        }
+        end = pos;
+    }
+}
+
+/// Entry count for one end-of-central-directory candidate at `pos`, or
+/// `Ok(None)` when the candidate fails validation (a `PK\x05\x06` inside a
+/// comment or file data, not the record).
+fn eocd_entry_count_at(bytes: &[u8], pos: usize) -> Result<Option<u64>, AuditError> {
+    const CD_SIG: &[u8] = b"PK\x01\x02";
+    const ZIP64_LOCATOR_SIG: &[u8] = b"PK\x06\x07";
+    const ZIP64_EOCD_SIG: &[u8] = b"PK\x06\x06";
+    // The comment length must reach exactly the end of the file.
+    let Some(comment_len) = le_u16(bytes, pos + 20) else { return Ok(None) };
+    if pos.checked_add(22).and_then(|e| e.checked_add(comment_len as usize)) != Some(bytes.len()) {
+        return Ok(None);
+    }
+    let Some(total) = le_u16(bytes, pos + 10) else { return Ok(None) };
+    if total != u16::MAX {
+        // Plain record: the central directory it points at must start with
+        // a `PK\x01\x02` record and end at or before this record.
+        let (Some(cd_offset), Some(cd_size)) = (le_u32(bytes, pos + 16), le_u32(bytes, pos + 12)) else {
+            return Ok(None);
+        };
+        if (cd_offset as u64).checked_add(cd_size as u64).is_none_or(|end| end > pos as u64) {
+            return Ok(None);
+        }
+        if cd_size > 0 {
+            let head = (cd_offset as usize).checked_add(4).and_then(|e| bytes.get(cd_offset as usize..e));
+            if head != Some(CD_SIG) {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(total as u64));
+    }
+    // ZIP64: the count lives in the ZIP64 end-of-central-directory record,
+    // located through the 20-byte locator immediately before this record.
+    let Some(locator) = pos.checked_sub(20) else { return Ok(None) };
+    if bytes.get(locator..locator + 4) != Some(ZIP64_LOCATOR_SIG) {
+        return Ok(None);
+    }
+    let Some(record_offset) = le_u64(bytes, locator + 8).map(|v| v as usize) else { return Ok(None) };
+    if bytes.get(record_offset..record_offset + 4) != Some(ZIP64_EOCD_SIG) {
+        return Ok(None);
+    }
+    let Some(total64) = le_u64(bytes, record_offset + 32) else { return Ok(None) };
+    // Validate the directory the ZIP64 record points at, as above.
+    let (Some(cd_offset), Some(cd_size)) = (le_u64(bytes, record_offset + 48), le_u64(bytes, record_offset + 40)) else {
+        return Ok(None);
+    };
+    if cd_offset.checked_add(cd_size).is_none_or(|end| end > pos as u64) {
+        return Ok(None);
+    }
+    if cd_size > 0 {
+        let head = cd_offset.checked_add(4).and_then(|e| bytes.get(cd_offset as usize..e as usize));
+        if head != Some(CD_SIG) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(total64))
 }
 
 /// Read one part, capped against decompression bombs, and charge it against
@@ -633,8 +784,8 @@ fn scan_story_part(xml: &[u8], part: &str, findings: &mut Vec<AuditFinding>) -> 
 }
 
 /// `w:comment` authors in `word/comments.xml` (ECMA-376 §17.13.4.2).
-fn scan_comments(xml: &[u8], findings: &mut Vec<AuditFinding>) -> Result<(), AuditError> {
-    for_each_element(xml, "word/comments.xml", &mut |el| {
+fn scan_comments(xml: &[u8], part: &str, findings: &mut Vec<AuditFinding>) -> Result<(), AuditError> {
+    for_each_element(xml, part, &mut |el| {
         if el.ns.as_slice() == NS_W
             && el.local == "comment"
             && let Some(author) = attr(el, NS_W, "author")
@@ -651,7 +802,7 @@ fn scan_comments(xml: &[u8], findings: &mut Vec<AuditFinding>) -> Result<(), Aud
             {
                 detail.push_str(&format!(" date=\"{date}\""));
             }
-            findings.push(AuditFinding::new(FindingKind::CommentAuthor, "word/comments.xml <w:comment>".to_string(), detail));
+            findings.push(AuditFinding::new(FindingKind::CommentAuthor, format!("{part} <w:comment>"), detail));
         }
         Ok(())
     })
@@ -682,7 +833,7 @@ fn style_vanish_detail(style: &Option<StyleContext>, in_defaults: bool) -> Strin
 /// The leaf elements [`scan_styles`] acts on inside a style or the document
 /// defaults: a style's `w:name` (which labels later findings) and `w:vanish`
 /// (the finding itself).
-fn scan_styles_leaf(el: &Element, style: &mut Option<StyleContext>, in_defaults: bool, findings: &mut Vec<AuditFinding>) {
+fn scan_styles_leaf(el: &Element, part: &str, style: &mut Option<StyleContext>, in_defaults: bool, findings: &mut Vec<AuditFinding>) {
     match el.local.as_str() {
         "name" => {
             if let Some(ctx) = style
@@ -693,11 +844,7 @@ fn scan_styles_leaf(el: &Element, style: &mut Option<StyleContext>, in_defaults:
             }
         }
         "vanish" if on_off_enabled(el) => {
-            findings.push(AuditFinding::new(
-                FindingKind::StyleHiddenText,
-                "word/styles.xml <w:vanish>".to_string(),
-                style_vanish_detail(style, in_defaults),
-            ));
+            findings.push(AuditFinding::new(FindingKind::StyleHiddenText, format!("{part} <w:vanish>"), style_vanish_detail(style, in_defaults)));
         }
         _ => {}
     }
@@ -710,8 +857,7 @@ fn scan_styles_leaf(el: &Element, style: &mut Option<StyleContext>, in_defaults:
 /// the enclosing `w:style` so the finding can name it; unlike
 /// [`for_each_element`] it needs end tags, so it drives its own reader (the
 /// same bookkeeping as [`texts_of`]).
-fn scan_styles(xml: &[u8], findings: &mut Vec<AuditFinding>) -> Result<(), AuditError> {
-    let part = "word/styles.xml";
+fn scan_styles(xml: &[u8], part: &str, findings: &mut Vec<AuditFinding>) -> Result<(), AuditError> {
     let mut reader = NsReader::from_reader(xml);
     {
         let config = reader.config_mut();
@@ -757,7 +903,7 @@ fn scan_styles(xml: &[u8], findings: &mut Vec<AuditFinding>) -> Result<(), Audit
                             style = Some(StyleContext { depth: open, style_id: attr(&el, NS_W, "styleId").unwrap_or("").to_string(), name: None });
                         }
                         "docDefaults" => defaults = Some(open),
-                        _ => scan_styles_leaf(&el, &mut style, defaults.is_some(), findings),
+                        _ => scan_styles_leaf(&el, part, &mut style, defaults.is_some(), findings),
                     }
                 }
             }
@@ -774,7 +920,7 @@ fn scan_styles(xml: &[u8], findings: &mut Vec<AuditFinding>) -> Result<(), Audit
                 }
                 let el = element_of(&mut reader, &ns, e, part)?;
                 if el.ns.as_slice() == NS_W {
-                    scan_styles_leaf(&el, &mut style, defaults.is_some(), findings);
+                    scan_styles_leaf(&el, part, &mut style, defaults.is_some(), findings);
                 }
             }
             Event::End(_) => {
@@ -804,26 +950,26 @@ fn scan_styles(xml: &[u8], findings: &mut Vec<AuditFinding>) -> Result<(), Audit
 /// `w15:person` author names in `word/people.xml`: the roster Word keeps of
 /// everyone who has commented, names included even when the comments
 /// themselves were later deleted.
-fn scan_people(xml: &[u8], findings: &mut Vec<AuditFinding>) -> Result<(), AuditError> {
-    for_each_element(xml, "word/people.xml", &mut |el| {
+fn scan_people(xml: &[u8], part: &str, findings: &mut Vec<AuditFinding>) -> Result<(), AuditError> {
+    for_each_element(xml, part, &mut |el| {
         if el.ns.as_slice() == NS_W15
             && el.local == "person"
             && let Some(author) = attr(el, NS_W15, "author")
             && !author.is_empty()
         {
-            findings.push(AuditFinding::new(FindingKind::PeopleAuthor, "word/people.xml <w15:person>".to_string(), format!("author=\"{author}\"")));
+            findings.push(AuditFinding::new(FindingKind::PeopleAuthor, format!("{part} <w15:person>"), format!("author=\"{author}\"")));
         }
         Ok(())
     })
 }
 
 /// `dc:creator` / `cp:lastModifiedBy` in `docProps/core.xml`.
-fn scan_core_properties(xml: &[u8], findings: &mut Vec<AuditFinding>) -> Result<(), AuditError> {
+fn scan_core_properties(xml: &[u8], part: &str, findings: &mut Vec<AuditFinding>) -> Result<(), AuditError> {
     for (ns, local, element) in [(NS_DC, "creator", "dc:creator"), (NS_CP, "lastModifiedBy", "cp:lastModifiedBy")] {
-        for value in texts_of(xml, "docProps/core.xml", ns, local)? {
+        for value in texts_of(xml, part, ns, local)? {
             let value = value.trim();
             if !value.is_empty() {
-                findings.push(AuditFinding::new(FindingKind::CorePropertiesAuthor, format!("docProps/core.xml <{element}>"), value.to_string()));
+                findings.push(AuditFinding::new(FindingKind::CorePropertiesAuthor, format!("{part} <{element}>"), value.to_string()));
             }
         }
     }
@@ -832,12 +978,12 @@ fn scan_core_properties(xml: &[u8], findings: &mut Vec<AuditFinding>) -> Result<
 
 /// `Company` / `Manager` in `docProps/app.xml`: organizational, not personal,
 /// but still identifying — reported at `info` severity.
-fn scan_extended_properties(xml: &[u8], findings: &mut Vec<AuditFinding>) -> Result<(), AuditError> {
+fn scan_extended_properties(xml: &[u8], part: &str, findings: &mut Vec<AuditFinding>) -> Result<(), AuditError> {
     for local in ["Company", "Manager"] {
-        for value in texts_of(xml, "docProps/app.xml", NS_EP, local)? {
+        for value in texts_of(xml, part, NS_EP, local)? {
             let value = value.trim();
             if !value.is_empty() {
-                findings.push(AuditFinding::new(FindingKind::ExtendedProperties, format!("docProps/app.xml <{local}>"), value.to_string()));
+                findings.push(AuditFinding::new(FindingKind::ExtendedProperties, format!("{part} <{local}>"), value.to_string()));
             }
         }
     }
@@ -863,8 +1009,7 @@ const CUSTOM_IDENTITY_NAMES: &[&str] = &[
     "manager",
 ];
 
-fn scan_custom_properties(xml: &[u8], findings: &mut Vec<AuditFinding>) -> Result<(), AuditError> {
-    let part = "docProps/custom.xml";
+fn scan_custom_properties(xml: &[u8], part: &str, findings: &mut Vec<AuditFinding>) -> Result<(), AuditError> {
     let mut reader = NsReader::from_reader(xml);
     {
         let config = reader.config_mut();
@@ -923,7 +1068,7 @@ fn scan_custom_properties(xml: &[u8], findings: &mut Vec<AuditFinding>) -> Resul
                 if in_property > 0 {
                     in_property -= 1;
                     if in_property == 0 {
-                        report_custom_property(&current_name, &current_value, findings);
+                        report_custom_property(part, &current_name, &current_value, findings);
                     }
                 }
             }
@@ -952,12 +1097,12 @@ fn scan_custom_properties(xml: &[u8], findings: &mut Vec<AuditFinding>) -> Resul
 
 /// Report one custom property when its name identifies a person or
 /// organization and its value is non-empty.
-fn report_custom_property(name: &str, value: &str, findings: &mut Vec<AuditFinding>) {
+fn report_custom_property(part: &str, name: &str, value: &str, findings: &mut Vec<AuditFinding>) {
     let value = value.trim();
     if value.is_empty() || !CUSTOM_IDENTITY_NAMES.contains(&name.trim().to_ascii_lowercase().as_str()) {
         return;
     }
-    findings.push(AuditFinding::new(FindingKind::CorePropertiesAuthor, format!("docProps/custom.xml <property name=\"{name}\">"), value.to_string()));
+    findings.push(AuditFinding::new(FindingKind::CorePropertiesAuthor, format!("{part} <property name=\"{name}\">"), value.to_string()));
 }
 
 /// Relationship types that mark active content: the VBA project part and
@@ -979,13 +1124,16 @@ fn scan_active_content(names: &[String], parts: &BTreeMap<String, Vec<u8>>, find
         }
     };
     for name in names {
-        if name == "word/vbaProject.bin" {
+        // Name fallback compares normalized: `WORD/VBAPROJECT.BIN` is the
+        // same part as `word/vbaProject.bin` to a case-insensitive reader.
+        let norm = normalize_part_name(name);
+        if norm == "word/vbaproject.bin" {
             report(FindingKind::VbaProject, name.clone(), "VBA macro project present", findings);
-        } else if name.starts_with("word/embeddings/") {
+        } else if norm.starts_with("word/embeddings/") {
             report(FindingKind::OleEmbedding, name.clone(), "embedded object present", findings);
         }
     }
-    for name in names.iter().filter(|n| n.ends_with(".rels")) {
+    for name in names.iter().filter(|n| normalize_part_name(n).ends_with(".rels")) {
         let Some(xml) = parts.get(name) else { continue };
         let source_dir = source_dir_of_rels(name);
         for_each_element(xml, name, &mut |el| {
@@ -1097,7 +1245,8 @@ fn percent_decode(text: &str) -> String {
 /// `word/_rels/document.xml.rels` describes `word/document.xml`, whose
 /// directory is `word`; `_rels/.rels` describes the package root.
 fn source_dir_of_rels(rels: &str) -> String {
-    let without_ext = rels.strip_suffix(".rels").unwrap_or(rels);
+    // The suffix may be spelled `.RELS`; strip it case-insensitively.
+    let without_ext = if rels.len() >= 5 && rels[rels.len() - 5..].eq_ignore_ascii_case(".rels") { &rels[..rels.len() - 5] } else { rels };
     match without_ext.rfind("/_rels/") {
         Some(i) => without_ext[..i].to_string(),
         None => String::new(),
