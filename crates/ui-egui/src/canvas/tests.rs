@@ -4272,6 +4272,67 @@ fn a_middle_click_off_the_canvas_pastes_nothing() {
     assert_eq!(h.state().session.doc, before, "a middle click off the canvas pastes nothing");
 }
 
+/// #1934: a middle click with nothing to paste leaves the document and its selection alone. The
+/// text is read before anything in the document changes, so a platform with no primary selection
+/// service — every platform but Linux — loses neither the selection nor the text.
+#[test]
+fn a_middle_click_with_nothing_to_paste_leaves_the_selection_alone() {
+    use egui::{Event, PointerButton};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A line of text.")), Default::default());
+    a.session.prefs.middle_click_paste = true;
+    a.services.primary_selection_text = Some(Box::new(|| None));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    // Select the start of the line, so a collapse would be visible.
+    h.state_mut().session.run("select.range", &json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 10}})).unwrap();
+    for _ in 0..2 {
+        h.app_frame();
+    }
+    let before = h.state().session.doc.clone();
+    let selection = h.state().session.sel.ordered();
+    let at = h.state().canvas.shown.rect.center();
+    h.event(Event::PointerMoved(at));
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Default::default() });
+    h.app_frame();
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: false, modifiers: Default::default() });
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert_eq!(h.state().session.doc, before, "nothing was pasted");
+    assert_eq!(h.state().session.sel.ordered(), selection, "the selection is still there");
+}
+
+/// #1934: a middle click that arrives as a press and a release in one frame is a click all the
+/// same, and it pastes. The harness delivers one event per frame, so the frame is built here:
+/// the press and the release are in one raw input, as a fast click arrives.
+#[test]
+fn a_middle_click_delivered_in_one_frame_pastes() {
+    use egui::{Event, PointerButton};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A line of text.")), Default::default());
+    a.session.prefs.middle_click_paste = true;
+    a.services.primary_selection_text = Some(Box::new(|| Some("pasted words".to_string())));
+    let ctx = egui::Context::default();
+    let at = egui::pos2(100.0, 100.0);
+    let mut input = egui::RawInput::default();
+    input.events.push(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Default::default() });
+    input.events.push(Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: false, modifiers: Default::default() });
+    ctx.run_ui(input, |ui| {
+        super::paste_primary_selection(&mut a, ui, egui::Rect::from_min_size(at, egui::vec2(50.0, 50.0)));
+    })
+    .drop_without_applying_deltas();
+    let text = a.session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(text.contains("pasted words"), "the selection's text is in the document: {text:?}");
+}
+
 /// #1455 (web): a browser can deliver a quick click, or a short drag, in one frame after a slow
 /// frame. With the Format Painter armed, the press and the release arriving together still paint
 /// the target and use the painter up. (Press and release in separate frames are covered by

@@ -885,7 +885,12 @@ fn paste_primary_selection(app: &mut WordApp, ui: &Ui, body: Rect) {
         // The press must be on the pages: a middle press elsewhere (the ribbon, a pane) is not the
         // canvas's.
         app.canvas.middle_press = pos.filter(|p| body.contains(*p));
-        return;
+        if !released {
+            // The release comes in a later frame.
+            return;
+        }
+        // A press and a release in one frame is a fast click, and it is a click all the same:
+        // carry on with the release below.
     }
     if !released {
         return;
@@ -895,19 +900,24 @@ fn paste_primary_selection(app: &mut WordApp, ui: &Ui, body: Rect) {
     if pos.is_none_or(|p| (p - start).length() > 4.0) {
         return;
     }
+    // Plain text, and only plain text: the primary selection carries no formatting, and it carries
+    // no owner either — another program's selection that merely reads like our copy cannot be
+    // told apart from ours, so no copy's formatting may be applied to it (#1934).
+    //
+    // The text is read before anything in the document changes: a middle click with nothing to
+    // paste — no primary selection, an empty one, or one too large to paste — leaves the document
+    // and the selection here exactly as they were. That is every platform but Linux, where no
+    // primary selection service is installed at all.
+    let Some(text) = app.services.primary_selection_text.as_ref().and_then(|f| f()).filter(|t| !t.is_empty()) else {
+        return;
+    };
     // The paste goes in at the caret, as a middle click does in X11 and GTK: text selected here is
     // not replaced by what another program's selection holds.
     if !app.session.sel.is_collapsed() {
         let end = app.session.sel.anchor <= app.session.sel.focus;
         let _ = app.run("select.collapse", json!({"end": end}));
     }
-    // Plain text, and only plain text: the primary selection carries no formatting, and it carries
-    // no owner either — another program's selection that merely reads like our copy cannot be
-    // told apart from ours, so no copy's formatting may be applied to it (#1934).
-    let text = app.services.primary_selection_text.as_ref().and_then(|f| f());
-    if let Some(text) = text {
-        let _ = app.run("edit.pasteText", json!({"text": text}));
-    }
+    let _ = app.run("edit.pasteText", json!({"text": text}));
 }
 
 /// The page view and everything shown over it.
