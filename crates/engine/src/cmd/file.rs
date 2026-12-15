@@ -1,7 +1,6 @@
 //! File tab (Backstage): new, open, save, export, print, properties; document inspection.
 
 use serde_json::{Value, json};
-use std::sync::Arc;
 use wordcraft_doc::{Block, Document, StoryRef};
 
 use super::{pos_json, sel_result};
@@ -186,7 +185,11 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"text": s.doc.final_text(story)}))
         })
         .pure(),
-        CommandSpec::new("document.paragraph", "Paragraph Details", "Agents", paragraph).params(r#"{"path": [n], "story"?: Story}"#).pure(),
+        CommandSpec::new("document.paragraph", "Paragraph Details", "Agents", paragraph)
+            .params(
+                r#"{"path": [n], "story"?: Story} → {"paragraph": Paragraph, "resolved": ResolvedPara, "revisionSpans"?: [{"start": byte, "end": byte, "ins"?: revision ID, "del"?: revision ID}]} — offsets are zero-based, half-open UTF-8 byte ranges in stored paragraph.text, including three bytes per inline object placeholder"#,
+            )
+            .pure(),
         CommandSpec::new("document.selection", "Selection", "Agents", |s, _| {
             let mut r = sel_result(s)?;
             if let Some(o) = r.as_object_mut() {
@@ -225,20 +228,10 @@ fn new(s: &mut Session, v: &Value) -> CmdResult {
         "letter" => crate::sample::letter(),
         "resume" => crate::sample::resume(),
         "report" => crate::sample::report(),
-        _ => normal_document(s),
+        _ => s.normal_document(),
     };
     s.add_document(doc);
     sel_result(s)
-}
-
-/// A blank document on the Normal template: the region's paper (#838), written in the editing
-/// language (the templates' text is English).
-pub(crate) fn normal_document(s: &Session) -> Document {
-    let mut d = s.blank_document();
-    if let Some(lang) = s.prefs.default_language.as_ref().or(s.editing_lang.as_ref()) {
-        Arc::make_mut(&mut d.styles).default_chr.lang = Some(lang.clone());
-    }
-    d
 }
 
 /// Open a document, using the saved proofing default only for plain text and Markdown. A file
@@ -272,6 +265,10 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(z) = s.doc.settings.zoom {
         super::view::restore_zoom(s, z);
+    } else if s.view.fit.is_empty() {
+        // Plain text and DOCX saved at 100% have no zoom entry. Unless a fit mode is
+        // active, open them at 100% regardless of the previous page layout.
+        super::view::restore_zoom(s, wordcraft_doc::Zoom { percent: 100, fit: None });
     }
     s.path = Some(path.into());
     s.disk_stamp = disk_stamp;
@@ -315,25 +312,24 @@ fn markdown_file_text(path: &str, v: &Value) -> super::md_source::FileText {
 /// `file.newFromTemplate` read. An empty file (File Explorer's New › Microsoft Word Document makes
 /// one) is a new blank document (#1384). Plain text and Markdown carry no language, so they are
 /// in the editing language.
-fn read_document(s: &Session, path: &str, v: &Value) -> Result<(Document, bool), CmdError> {
+fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bool), CmdError> {
     let password = p::str(v, "password");
     let (mut doc, encrypted) = if let Some(data) = p::str(v, "data") {
         let bytes = super::insert::base64_decode(data).ok_or_else(|| CmdError::Params("bad base64".into()))?;
         if bytes.is_empty() {
-            (normal_document(s), false)
+            (s.normal_document(), false)
         } else {
             crate::io::open_bytes_in(path, &bytes, password, &s.region()).map_err(CmdError::Failed)?
         }
     } else if crate::io::is_empty_file(std::path::Path::new(path)) {
-        (normal_document(s), false)
+        (s.normal_document(), false)
     } else {
         crate::io::open_path_in(std::path::Path::new(path), password, &s.region()).map_err(CmdError::Failed)?
     };
     let ext = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
-    if let Some(lang) = s.prefs.default_language.as_ref().or(s.editing_lang.as_ref())
-        && matches!(ext.as_str(), "txt" | "text" | "md" | "markdown")
-    {
-        Arc::make_mut(&mut doc.styles).default_chr.lang = Some(lang.clone());
+    // They also take the Normal template's formatting (#4237).
+    if matches!(ext.as_str(), "txt" | "text" | "md" | "markdown") {
+        s.apply_normal_to_import(&mut doc);
     }
     Ok((doc, encrypted))
 }
@@ -393,7 +389,9 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
             s.clear_recovery_before_password()?;
         }
         s.password = password;
-        s.dirty = true;
+        // Counted, not only `dirty`: the password is part of what a save writes, so a save tells
+        // whether it has it (#8349 review). Not a new text revision: other windows keep their selections.
+        s.note_password_change();
     }
     Ok(json!({"encrypted": s.password.is_some()}))
 }
@@ -851,7 +849,29 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
                     o["runs"] = json!(runs);
                 }
                 if !p.objects.is_empty() {
-                    o["objects"] = serde_json::to_value(&p.objects).unwrap_or(Value::Null);
+                    // Each with where it is: positions count an object as one placeholder character,
+                    // while `text` has the text it shows instead (a field's result) or nothing, so
+                    // without these nothing says where in the paragraph a piece of `text` is (#9928).
+                    // `off` is its position; `textAt` and `textLen` are the place and length of what
+                    // it shows in `text`. All in UTF-8 bytes, as positions are.
+                    let placeholder = wordcraft_doc::para::OBJ.len_utf8();
+                    let mut shown_before = 0;
+                    let objects: Vec<Value> = p
+                        .objects_with_offsets()
+                        .enumerate()
+                        .map(|(k, (off, ob))| {
+                            let shown = ob.plain_text().len();
+                            let mut j = serde_json::to_value(ob).unwrap_or(Value::Null);
+                            if let Some(m) = j.as_object_mut() {
+                                m.insert("off".into(), json!(off));
+                                m.insert("textAt".into(), json!(off - k * placeholder + shown_before));
+                                m.insert("textLen".into(), json!(shown));
+                            }
+                            shown_before += shown;
+                            j
+                        })
+                        .collect();
+                    o["objects"] = json!(objects);
                 }
                 if p.section.is_some() {
                     o["sectionBreak"] = json!(true);
@@ -913,7 +933,25 @@ fn paragraph(s: &mut Session, v: &Value) -> CmdResult {
     let story = super::story_param(s, v);
     let p = s.doc.para(story, &wordcraft_doc::Path(path)).ok_or_else(|| CmdError::Params("no paragraph there".into()))?;
     let resolved = s.doc.styles.resolve_para(&p.props);
-    Ok(json!({"paragraph": p, "resolved": resolved}))
+    let mut result = json!({"paragraph": p, "resolved": resolved});
+    let spans: Vec<_> = p
+        .run_ranges()
+        .filter(|(range, props)| !range.is_empty() && (props.ins.is_some() || props.del.is_some()))
+        .map(|(range, props)| {
+            let mut span = json!({"start": range.start, "end": range.end});
+            if let Some(id) = props.ins {
+                span["ins"] = json!(id);
+            }
+            if let Some(id) = props.del {
+                span["del"] = json!(id);
+            }
+            span
+        })
+        .collect();
+    if !spans.is_empty() {
+        result["revisionSpans"] = json!(spans);
+    }
+    Ok(result)
 }
 
 fn layout_summary(s: &mut Session, _: &Value) -> CmdResult {

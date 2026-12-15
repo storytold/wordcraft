@@ -1,0 +1,1 @@
+- 2026-12-10 · MOD now returns the remainder of a large finite number even when division loses the low digits. Readiness estimates unchanged.
