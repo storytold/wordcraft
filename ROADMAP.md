@@ -7,7 +7,7 @@
 > **2026-12-06 progress update:** Pasting tables keeps the author of a tracked cell merge held in earlier formatting (#9867).
 
 > **Validation status:** 2026-11-18 · trivial · DOCX validation warns once per duplicated folded font name, including case variants. Independent endpoint review remains open.
-> **Last reviewed:** 2026-10-31 · **Last updated:** 2026-11-18 · **Change:** trivial (progress log: TIFF picture chooser, drop and pasted-path routing, #6704); previously trivial (typed harakat attach to their letter in reopened text, #6766); previously minor (added layout.fitOnePage and its Layout › Page Setup ribbon button to condense a multi-page document by one page while preserving typography hierarchy); previously minor (#3398: persistent screen paper colors; parity estimates unchanged); previously minor (#3693: additional Delete Previous Sentence command and shortcut; Word-parity estimates unchanged)
+> **Last reviewed:** 2026-10-31 · **Last updated:** 2026-11-18 · **Change:** trivial (progress log: tables in a file with no default table style have no cell margins unless they or their style set some); previously trivial (progress log: TIFF picture chooser, drop and pasted-path routing, #6704); previously trivial (typed harakat attach to their letter in reopened text, #6766); previously minor (added layout.fitOnePage and its Layout › Page Setup ribbon button to condense a multi-page document by one page while preserving typography hierarchy); previously minor (#3398: persistent screen paper colors; parity estimates unchanged); previously minor (#3693: additional Delete Previous Sentence command and shortcut; Word-parity estimates unchanged)
 > **Security hardening update:** 2026-11-11 · The merged hardening PRs (#5332-#5471) are recorded in the gap #3 note and the parity revision histories; open ones add their entries when they merge. Readiness unchanged.
 > **Floating anchor row segments:** 2026-11-07 · A floating anchor after a manual page/column break counts visible content on the far side of the same wrapped row. Marker-only cover anchors retain their previous-page rule. Synthetic picture spacing, placement and history controls; no new native Word measurement. Readiness estimates unchanged.
 
@@ -167,6 +167,7 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 
 ## Progress log
 
+- 2026-11-17: Tables: a file with no default table style (no styles part, or none marked `w:default`) gives its tables no cell margins unless they or their style set some, as in Word (checked in Word 2013 mode) and its PDFs of the docxide-pdf fixtures; a cell that sets only its right margin no longer gets 5.4 pt on its left (a regression from #2434, docxide-pdf `case212`–`case219`; the reader change is craft-libs#1278).
 - 2026-11-17: Tables: a floating picture in front of the text counts in its cell's vertical alignment, as one behind it does, so a picture alone in a centred cell (merged down two rows in the report) stays inside the cell as in Word instead of running 9.6 pt over the next row (#6939). Readiness unchanged.
 
 - 2026-11-23: A double-click in a footnote or endnote selects the word, and a triple-click the paragraph, as in the body (#6290). The canvas took any story other than the body or a text box, outside the header and footer area, for a header or footer being left: the press selected nothing and the release ran Close Header and Footer, putting the caret back in the body.
@@ -1692,6 +1693,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 
 > 2026-10-23 · cu20we review follow-up: Only paragraph-relative box floats use the pre-spacing origin. Line-relative floats and page/margin fallbacks in cells and text boxes keep the text-top origin. Synthetic controls compare zero and 24 pt space-before across all four box contexts. New cap conversion helpers and regression tests document their contracts; readiness estimates unchanged.
 | 2026-11-12 | minor | Progress log: layout.fitOnePage condenses a multi-page document by one page while preserving typography hierarchy (#6433) |
+| 2026-11-17 | trivial | Progress log: tables in a file with no default table style have no cell margins unless they or their style set some |
 | 2026-11-03 | trivial | Progress log: a line breaks after a hyphen before a slash (#3408) |
 | 2026-11-03 | trivial | Progress log: a start-aligned, non-floating table nested in a cell of an older-mode document keeps its edge at its cell's text, offset by its indent and half its left border, as in mode 15 (measured in Word for Windows; floating case unverified) |
 | 2026-11-20 | trivial | Progress log: Word 6.0/95 .doc files open (#6307); readiness unchanged |
