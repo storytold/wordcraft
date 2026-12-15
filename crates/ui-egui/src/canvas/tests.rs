@@ -4316,6 +4316,117 @@ fn a_second_right_click_moves_the_open_canvas_menu() {
     );
 }
 
+/// A secondary drag (press and release at different document positions) is not a click and must not
+/// retarget the open menu. Only a stationary click moves it (#10132 re-review).
+#[test]
+fn a_secondary_drag_does_not_retarget_the_open_canvas_menu() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 1));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let page = h.state().canvas.page_rects().next().map(|(_, rect)| rect).expect("a laid-out page");
+    let first = page.left_top() + egui::vec2(120.0, 80.0);
+    let drag_press = page.left_top() + egui::vec2(400.0, 80.0);
+    let drag_release = page.left_top() + egui::vec2(520.0, 80.0);
+
+    // A stationary right click opens the menu at `first`.
+    h.event(egui::Event::PointerMoved(first));
+    h.app_frame();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: first, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() });
+        h.app_frame();
+    }
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "the first right click opens the menu");
+    let first_rect = h.get_by_role(egui::accesskit::Role::Menu).rect();
+
+    // A right-button drag inside the document: press, move, release at a different point.
+    h.event(egui::Event::PointerMoved(drag_press));
+    h.app_frame();
+    h.event(egui::Event::PointerButton { pos: drag_press, button: egui::PointerButton::Secondary, pressed: true, modifiers: Default::default() });
+    h.app_frame();
+    h.event(egui::Event::PointerMoved(drag_release));
+    h.app_frame();
+    h.event(egui::Event::PointerButton { pos: drag_release, button: egui::PointerButton::Secondary, pressed: false, modifiers: Default::default() });
+    steps(&mut h, 3);
+    let after_rect = h.get_by_role(egui::accesskit::Role::Menu).rect();
+    assert!(
+        after_rect.left_top().distance(first_rect.left_top()) < 1.0,
+        "a secondary drag must not move the menu: before {:?}, after {:?}",
+        first_rect,
+        after_rect
+    );
+}
+
+/// An out-and-back drag (press A, move far away, return to A, release) ends where it began, so
+/// endpoint distance is zero. The tracked maximum travel must still reject it as a drag
+/// (#10132 re-review).
+#[test]
+fn an_out_and_back_secondary_drag_does_not_retarget_the_menu() {
+    let ctx = egui::Context::default();
+    let a = egui::pos2(200.0, 200.0);
+    let far = egui::pos2(320.0, 200.0);
+    let btn = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+    };
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    // Frame 1: press at A and drag far away while held.
+    ctx.input_mut(|i| i.events = vec![btn(a, true), egui::Event::PointerMoved(far), egui::Event::PointerMoved(a)]);
+    super::track_secondary_press(&mut app, &ctx);
+    // Frame 2: release back at A. Endpoints coincide; only the tracked maximum catches it.
+    ctx.input_mut(|i| i.events = vec![btn(a, false)]);
+    super::track_secondary_press(&mut app, &ctx);
+    assert!(
+        super::secondary_drag_exceeded(&app, a, a),
+        "an out-and-back gesture must count as a drag even with identical endpoints"
+    );
+    // A stationary click still qualifies.
+    let mut still = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    ctx.input_mut(|i| i.events = vec![btn(a, true)]);
+    super::track_secondary_press(&mut still, &ctx);
+    ctx.input_mut(|i| i.events = vec![btn(a, false)]);
+    super::track_secondary_press(&mut still, &ctx);
+    assert!(
+        !super::secondary_drag_exceeded(&still, a, a),
+        "a stationary click must stay eligible"
+    );
+}
+
+/// A release followed by a fresh press in the same batch must not let the new press overwrite the
+/// released gesture's drag distance: the fallbacks still judge the earlier release
+/// (#10132 re-review, release-then-press batch).
+#[test]
+fn a_new_press_after_release_keeps_the_released_gestures_drag() {
+    let ctx = egui::Context::default();
+    let a = egui::pos2(200.0, 200.0);
+    let far = egui::pos2(320.0, 200.0);
+    let b = egui::pos2(500.0, 500.0);
+    let btn = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+    };
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
+    // Frame 1: hold at A, drag far away and back to A.
+    ctx.input_mut(|i| i.events = vec![btn(a, true), egui::Event::PointerMoved(far), egui::Event::PointerMoved(a)]);
+    super::track_secondary_press(&mut app, &ctx);
+    // Frame 2: release at A (out-and-back drag), then a new press at B and movement from B. The
+    // new press must not erase the earlier gesture's locked maximum.
+    ctx.input_mut(|i| i.events = vec![btn(a, false), btn(b, true), egui::Event::PointerMoved(b + egui::vec2(120.0, 0.0))]);
+    super::track_secondary_press(&mut app, &ctx);
+    assert!(
+        super::secondary_drag_exceeded(&app, a, a),
+        "the released gesture's drag must survive a later press in the same batch"
+    );
+}
+
 /// A secondary release on a menu row is not a document click. The fallback that moves an already
 /// open canvas menu must exclude the row-menu overlay family, or right-clicking a row both moved
 /// A release pairs with the press BEFORE it in the same event batch, not a later press.
@@ -4612,7 +4723,7 @@ fn secondary_release_on_menu_row_does_not_move_the_canvas_menu() {
 /// (#10132 review finding 4907536640).
 #[test]
 fn read_mode_spelling_replacement_is_disabled() {
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
     a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 1));
@@ -4639,6 +4750,12 @@ fn read_mode_spelling_replacement_is_disabled() {
         .and_then(|v| v.as_str())
         .expect("spelling suggestion for 'teh'")
         .to_string();
+    // Assert the row is disabled before the click: text alone cannot distinguish a disabled row
+    // from an enabled row that closes the menu without editing (#10132 review markup.rs nitpick).
+    assert!(
+        h.get_by_label(&suggestion).accesskit_node().is_disabled(),
+        "the spelling row must be disabled in Read Mode"
+    );
     let row = h.get_by_label(&suggestion).rect().center();
     h.event(egui::Event::PointerMoved(row));
     steps(&mut h, 2);
@@ -4647,6 +4764,10 @@ fn read_mode_spelling_replacement_is_disabled() {
         h.app_frame();
     }
     steps(&mut h, 3);
+    assert!(
+        h.state().canvas.context_menu_open,
+        "a disabled row must leave the Read Mode menu open"
+    );
     assert_eq!(
         h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body),
         "teh",

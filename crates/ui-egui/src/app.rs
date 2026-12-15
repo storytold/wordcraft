@@ -564,9 +564,13 @@ impl WordApp {
     /// Switch Windows) ends this window's drawing for the frame: the rest would be the other
     /// window's.
     pub(crate) fn window_ui(&mut self, ui: &mut egui::Ui) {
-        // The menu's touch belongs to this frame's event batch; indices are only comparable
-        // within one frame, so drop the previous one (#10132 review).
+        // The menus' touches belong to this frame's event batch; indices are only comparable
+        // within one frame, so drop the previous ones. Both are cleared here at window scope,
+        // before panes are drawn, so a hidden Navigation pane cannot retain a stale opening touch
+        // (#10132 re-review).
         self.canvas.context_menu_touch = None;
+        let nav_menu = self.window_id("nav_row_menu");
+        crate::panes::clear_section_menu_touch(ui.ctx(), nav_menu);
         let window = self.windows.shown();
         let moved = |app: &WordApp| app.windows.shown() != window;
         let t0 = monotonic_ms();
@@ -666,5 +670,20 @@ mod tests {
         });
         app.dismiss_context_menus_after_primary_release(&ctx);
         assert!(!crate::panes::section_menu_open(&ctx, nav), "an outside left release closes the nav menu");
+    }
+
+    /// The window-scope reset drops the opening touch of a stale batch but leaves the menu itself
+    /// open, so a hidden Navigation pane cannot keep an old touch that skips dismissal
+    /// (#10132 re-review).
+    #[test]
+    fn clearing_the_nav_touch_at_window_scope_keeps_the_menu_open() {
+        let ctx = egui::Context::default();
+        let nav = egui::Id::new("nav_row_menu");
+        let state: crate::panes::SectionMenuState = (wordcraft_doc::Path::top(0), egui::pos2(40.0, 60.0), true, 0);
+        ctx.data_mut(|d| d.insert_temp(nav, state));
+        ctx.data_mut(|d| d.insert_temp(nav.with("opening_touch"), Some(5usize)));
+        crate::panes::clear_section_menu_touch(&ctx, nav);
+        assert!(crate::panes::section_menu_open(&ctx, nav), "the menu itself stays open");
+        assert!(crate::panes::section_menu_touch(&ctx, nav).is_none(), "the stale opening touch is dropped");
     }
 }

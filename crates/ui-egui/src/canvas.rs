@@ -322,6 +322,15 @@ pub struct CanvasState {
     /// long hold bypass the age check while a press that follows a release in the same batch does
     /// not inherit it (#10132 review 6322943177).
     pub(crate) secondary_press_release_pending: bool,
+    /// Largest distance from the secondary press origin seen while the button was held. Endpoint
+    /// distance alone misses an out-and-back drag (press A, move away, return to A, release):
+    /// both ends coincide but the gesture was a drag, so the menu must not retarget
+    /// (#10132 re-review).
+    pub(crate) secondary_press_max_drag: f32,
+    /// Maximum travel of the gesture whose release this frame's fallbacks will judge. Locked when
+    /// a secondary release is seen, so a new press later in the same batch cannot overwrite it
+    /// (#10132 re-review, release-then-press batch).
+    pub(crate) secondary_release_max_drag: f32,
 }
 
 type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
@@ -349,6 +358,8 @@ impl CanvasState {
         self.secondary_press_base_seq = None;
         self.secondary_press_pending = false;
         self.secondary_press_release_pending = false;
+        self.secondary_press_max_drag = 0.0;
+        self.secondary_release_max_drag = 0.0;
     }
 
     /// Another document is shown in the window: everything about the page that was shown (drags,
@@ -569,6 +580,8 @@ impl Default for CanvasState {
             secondary_press_seq: 0,
             secondary_press_pending: false,
             secondary_press_release_pending: false,
+            secondary_press_max_drag: 0.0,
+            secondary_release_max_drag: 0.0,
         }
     }
 }
@@ -850,31 +863,59 @@ fn paper_color(app: &WordApp) -> Color32 {
 /// (#10132 cross-frame finding 4897954041).
 pub(crate) fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
     let was_held = app.canvas.secondary_press_pending;
-    let (press, _release, _time, held, consumed) = ctx.input(|i| {
+    let origin_before = app.canvas.secondary_press_origin.map(|(p, _)| p);
+    let (press, release, _time, held, consumed, max_drag, release_drag) = ctx.input(|i| {
         let time = i.time;
         let mut press = None;
         let mut release = false;
         let mut held = was_held;
         let mut consumed = false;
+        // The origin for this frame's movement is a fresh press if there is one, else the press
+        // held from an earlier frame. Track the farthest the pointer got from it while held, so
+        // an out-and-back drag (ends where it began) is still a drag (#10132 re-review).
+        let mut origin = origin_before;
+        // Carry the running maximum across frames: a long hold can leave the origin and return
+        // over several frames, and resetting here would lose that travel. A fresh press resets it.
+        let mut max_drag = app.canvas.secondary_press_max_drag;
+        // The release's travel is locked when the release is seen; a new press later in the same
+        // batch resets only `max_drag`, never this value (#10132 re-review).
+        let mut release_drag = 0.0;
         for event in &i.events {
-            if let egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Secondary,
-                pressed,
-                ..
-            } = event
-            {
-                if *pressed {
-                    press = Some((*pos, time));
-                    held = true;
-                } else {
-                    release = true;
-                    if held { consumed = true; held = false; }
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    ..
+                } => {
+                    if *pressed {
+                        press = Some((*pos, time));
+                        origin = Some(*pos);
+                        held = true;
+                        max_drag = 0.0;
+                    } else {
+                        release = true;
+                        if held {
+                            release_drag = max_drag;
+                            consumed = true;
+                            held = false;
+                        }
+                    }
                 }
+                egui::Event::PointerMoved(pos) if held => {
+                    if let Some(o) = origin {
+                        max_drag = max_drag.max(o.distance(*pos));
+                    }
+                }
+                _ => {}
             }
         }
-        (press, release, time, held, consumed)
+        (press, release, time, held, consumed, max_drag, release_drag)
     });
+    app.canvas.secondary_press_max_drag = max_drag;
+    if release {
+        app.canvas.secondary_release_max_drag = release_drag;
+    }
     // Advance the frame sequence and capture the frame's starting origin once. A release in
     // this frame is paired against that value; a press found now becomes the origin for a
     // *later* release. Use a monotonic sequence instead of `time`: browsers can report the same
@@ -952,6 +993,17 @@ fn secondary_release_at(
     })
 }
 
+/// A secondary gesture that moved this far is a drag, not a click: it must not retarget the open
+/// menu or its selection. Both canvas fallbacks and the navigation fallback use this one check so
+/// an out-and-back drag cannot slip through on matching endpoints (#10132 re-review).
+const SECONDARY_CLICK_MAX_DRAG: f32 = 6.0;
+
+/// Whether a secondary gesture from `press` to `at` was a drag. Uses the largest movement while
+/// held, not just the endpoints, so a press–move-away–return–release is still rejected.
+pub(crate) fn secondary_drag_exceeded(app: &WordApp, at: Pos2, press: Pos2) -> bool {
+    app.canvas.secondary_release_max_drag > SECONDARY_CLICK_MAX_DRAG || at.distance(press) > SECONDARY_CLICK_MAX_DRAG
+}
+
 /// Read Mode: the reading columns, with the page-turn row under them.
 fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rect, metrics: &ReadingMetrics) {
     let zoom = app.session.view.read_zoom.clamp(0.75, 1.5);
@@ -1005,6 +1057,12 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
         // starts on the ribbon and ends over the reading columns must not move the open menu
         // (#10132 review 6322943177). A stationary document click keeps both points inside.
         if !out.response.rect.contains(press) || app.row_menu_body_contains(ui.ctx(), press) {
+            return None;
+        }
+        // A drag from one document position to another is not a click: it must not retarget the
+        // open menu. Stationary clicks and long stationary holds keep press == release (#10132
+        // re-review).
+        if crate::canvas::secondary_drag_exceeded(app, at, press) {
             return None;
         }
         Some(ContextAsk::AtPointer(at))
@@ -1337,6 +1395,11 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         // Both press and release must start on the document, not on the ribbon (#10132 review
         // 6322943177). A stationary click on the document keeps both inside the canvas.
         if !out.canvas.response.rect.contains(press) || app.row_menu_body_contains(ui.ctx(), press) {
+            return None;
+        }
+        // A secondary drag must not retarget the menu; only a stationary click qualifies
+        // (#10132 re-review). Long stationary holds keep press == release and stay eligible.
+        if crate::canvas::secondary_drag_exceeded(app, at, press) {
             return None;
         }
         // The tool path set the clicked text as the selection when the menu first opened. The

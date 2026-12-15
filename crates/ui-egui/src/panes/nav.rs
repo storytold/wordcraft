@@ -33,9 +33,8 @@ fn places(rows: &[Place]) -> impl ItemSource<usize> + '_ {
 /// Draws the Navigation pane: search box and tabs, page list, find results and heading outline.
 pub(super) fn nav(app: &mut WordApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
-    // Event indices are only comparable inside the batch they came from. The app reads this touch
-    // before drawing the pane, so it is safe to drop the pane's previous value here (#10132 review).
-    clear_section_menu_touch(&ctx, app.window_id("nav_row_menu"));
+    // The opening touch is cleared at window scope in `app.rs` (before panes are drawn), so it is
+    // dropped even when this pane is hidden (#10132 re-review).
     search(app, ui, &ctx);
     tabs(app, ui);
     match app.ui.nav_tab.as_str() {
@@ -175,9 +174,6 @@ fn held_secondary_press(app: &WordApp) -> Option<Pos2> {
         .flatten()
 }
 
-/// Maximum travel for a secondary press/release pair to count as a click on one heading row.
-const SECTION_SECONDARY_CLICK_MAX_DRAG: f32 = 6.0;
-
 /// A heading's context menu. The menu is opened by the list's context request and kept across
 /// passes in `id`'s temp slot, like the style pane's row menu. It hangs from a 1x1 point at the
 /// request instead of the whole list: otherwise the list itself is the menu's "outside" zone and
@@ -220,7 +216,11 @@ fn set_section_menu_touch(ctx: &egui::Context, id: egui::Id, touch: Option<usize
     });
 }
 
-fn clear_section_menu_touch(ctx: &egui::Context, id: egui::Id) {
+/// Drop the stored opening event at window scope, before panes are drawn. This must not live only
+/// in `nav()`: hiding the Navigation pane after a menu opens would retain a stale touch from an
+/// earlier batch, letting a later outside primary release satisfy `touch >= primary_idx` and skip
+/// dismissal (#10132 re-review).
+pub(crate) fn clear_section_menu_touch(ctx: &egui::Context, id: egui::Id) {
     ctx.data_mut(|d| d.remove::<Option<usize>>(id.with("opening_touch")));
 }
 
@@ -498,7 +498,7 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         && let Some((release_idx, at)) = secondary
         && !app.row_menu_body_contains(ui.ctx(), at)
         && let Some(press) = secondary_press_before(ctx, release_idx).map(|(_, p)| p).or_else(|| held_secondary_press(app))
-        && at.distance(press) <= SECTION_SECONDARY_CLICK_MAX_DRAG
+        && !crate::canvas::secondary_drag_exceeded(app, at, press)
         && !app.row_menu_body_contains(ui.ctx(), press)
         && let Some(shown) = out.shown.iter().find(|shown| shown.rect.contains(at) && shown.rect.contains(press))
         && let Some((path, ..)) = items.get(shown.key)
@@ -512,8 +512,13 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         let _ = app.run("nav.move", json!({"path": path.0, "before": before}));
         app.canvas.focus_page(ctx);
     }
+    // Bind the menu's validation key to the document as well as the outline. Two documents can
+    // share identical heading paths across a `sync_document` that leaves this menu stored; without
+    // the document id the old path passes validation and the action hits the new document
+    // (#10132 review finding, Section menu identity).
     let outline_key = {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        app.session.document_id().hash(&mut hasher);
         items.hash(&mut hasher);
         hasher.finish()
     };
@@ -966,6 +971,29 @@ mod tests {
         h.state_mut().session = wordcraft_engine::Session::new(shifted);
         h.run_steps(3);
         assert!(h.query_by_label("Select Section").is_none(), "an outline change dismisses the stale section menu");
+    }
+
+    /// Two documents with identical outlines must not share an open Section menu: the stored path
+    /// would pass the outline hash check after a `sync_document` and act on the new document
+    /// (#10132 review, Section menu identity).
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_document_switch_while_a_section_menu_is_open_dismisses_it() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
+        app.ui.nav_tab = "headings".into();
+        let mut h = nav_harness(app);
+        h.get_by_label("Leaf heading").click_secondary();
+        h.run_steps(3);
+        assert!(h.query_by_label("Select Section").is_some(), "right-clicking opens the menu");
+
+        let old_id = h.state().session.document_id();
+        // Same outline, new document id: only the document identity can tell them apart.
+        h.state_mut().session = wordcraft_engine::Session::new(outline_doc());
+        assert_ne!(h.state().session.document_id(), old_id, "a replacement gets a fresh document id");
+        h.run_steps(3);
+        assert!(h.query_by_label("Select Section").is_none(), "a document switch dismisses the stale section menu");
     }
 
     /// The app releases stale menus outside `nav`'s own frame; it must use the same typed key as

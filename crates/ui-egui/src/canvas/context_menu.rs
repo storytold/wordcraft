@@ -220,7 +220,7 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
             // Read Mode targets the clicked word for reading actions. A disabled row keeps the
             // proofing information visible without letting a click close the menu and do nothing
             // (#10132 review 6322943177).
-            let mut row = MenuItem::new(sgt.clone()).enabled(!reading);
+            let row = MenuItem::new(sgt.clone()).enabled(!reading);
             if row.show(ui).ran {
                 let _ = app.run("review.applySuggestion", json!({"text": sgt}));
                 refocus_canvas(app, ui);
@@ -259,7 +259,7 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
             for w in syn.iter().filter_map(|x| x.as_str()) {
                 // Build the row read-only in Read Mode; a click on an enabled row could otherwise
                 // dismiss the menu without replacing anything (#10132 review 6322943177).
-                let mut row = MenuItem::new(w.to_string()).enabled(!reading);
+                let row = MenuItem::new(w.to_string()).enabled(!reading);
                 if row.show(ui).ran {
                     // The word the synonyms were looked up for: quotes around it stay (#6517).
                     if let Some((a, b)) = wordcraft_engine::cmd::review::thesaurus_word(&app.session) {

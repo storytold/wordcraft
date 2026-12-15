@@ -1196,9 +1196,23 @@ fn read_mode_pointer_menu_is_read_only() {
     a.run("caret.set", json!({"pos": Pos::body(0, 10)})).unwrap();
     a.run("view.readMode", json!({})).unwrap();
     let mut h = window(a);
-    h.state_mut().canvas.context_request = Some(crate::canvas::context_menu::ContextAsk::AtCaret);
+    // Drive a real pointer ask at a known Read Mode text position, not AtCaret: a regression that
+    // restores edit rows only for pointer asks would pass a caret-driven test (#10132 re-review).
+    let zoom = h.state().session.view.read_zoom.clamp(0.75, 1.5);
+    let columns = h.state().canvas.shown.rect;
+    let layout = h.state_mut().session.layout();
+    let pages = super::super::reading::reading_pages(&layout, columns, zoom, 12.0, 0, false);
+    let at = pages
+        .first()
+        .map(|page| page.rect.left_top() + egui::vec2(60.0, 60.0))
+        .expect("a laid-out reading page");
+    h.state_mut().canvas.context_request = Some(crate::canvas::context_menu::ContextAsk::AtPointer(at));
     steps(&mut h, 3);
     assert!(h.state().canvas.context_menu_open, "the Read Mode menu opens");
+    assert!(
+        h.state().session.sel.focus.story == wordcraft_doc::StoryRef::Body,
+        "a pointer ask selects clicked body text for Copy"
+    );
     assert!(menu_has(&h, "Copy"), "Copy stays available for reading");
     for label in [
         "Cut",
