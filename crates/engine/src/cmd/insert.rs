@@ -146,7 +146,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let mut frag = s.doc.adopt(doc);
             super::paste::unlink_sections(&mut frag.blocks);
             let at = delete_selection(s)?;
-            let end = s.doc.insert_fragment(&at, &frag)?;
+            let end = s.doc.insert_fragment_shown(&at, &frag, s.view.marks || s.prefs.marks.hidden)?;
             s.sel = Selection::caret(end);
             sel_result(s)
         })
