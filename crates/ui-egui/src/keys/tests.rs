@@ -1106,6 +1106,24 @@ fn a_refused_second_delete_surrounding_rolls_the_request_back() {
     assert_eq!(h.state().session.goal_x, Some(123.0), "the Up/Down goal column is restored");
 }
 
+#[test]
+fn a_refused_second_delete_surrounding_restores_scoped_find_state() {
+    let mut h = alt_frame_app();
+    run(&mut h, "document.setText", json!({"text": "ab"}));
+    h.state_mut().session.sel = wordcraft_engine::Selection { anchor: wordcraft_doc::Pos::body(0, 1), focus: wordcraft_doc::Pos::body(0, 2) };
+    run(&mut h, "developer.richText", json!({"tag": "locked"}));
+    run(&mut h, "developer.properties", json!({"control": "locked", "lockEdit": true}));
+    run(&mut h, "select.range", json!({"anchor": wordcraft_doc::Pos::body(0, 0), "focus": wordcraft_doc::Pos::body(0, 1)}));
+    run(&mut h, "edit.advancedFind", json!({"text": "a", "in": "selection"}));
+    assert_eq!(h.state_mut().session.find_results().len(), 1);
+    caret(&mut h, 1);
+    alt_frame(&mut h, vec![surround(1, 1)]);
+    assert_eq!(body(h.state()), "ab");
+    assert_eq!(h.state().session.find.results_selection, Some((wordcraft_doc::Pos::body(0, 0), wordcraft_doc::Pos::body(0, 1))));
+    assert!(h.state().session.find.results_revision.is_some());
+    assert_eq!(h.state_mut().session.find_results().len(), 1);
+}
+
 /// A successful body `DeleteSurrounding` followed in the same raw batch by a commit refused
 /// by the locked content at the caret must leave no trace but the deletion: the replacement's
 /// pending formatting is rolled back, the composition is interrupted, no undo step or
