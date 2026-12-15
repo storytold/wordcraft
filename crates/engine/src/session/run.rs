@@ -32,6 +32,7 @@ struct ElsewhereContext {
     blocks_before: Option<std::collections::BTreeMap<String, Fragment>>,
     default_language_before: Option<String>,
     detect_language_before: bool,
+    default_no_proof_before: Option<bool>,
     pending_application_change_before: bool,
     /// The tracked move the command would have dropped, put back when it fails.
     move_before: Option<crate::cmd::moves::PendingMove>,
@@ -251,6 +252,7 @@ impl Session {
         // Undo stays document-only.
         let default_language_before = self.prefs.default_language.clone();
         let detect_language_before = self.prefs.detect_language;
+        let default_no_proof_before = self.prefs.default_no_proof;
         // Set As Default queues its template change; the outermost command writes the queue below,
         // only if it succeeds. A nested command that succeeds hands its queue up to the command
         // that ran it, so a macro failing after a Set As Default leaves the template alone.
@@ -306,6 +308,7 @@ impl Session {
                     blocks_before,
                     default_language_before,
                     detect_language_before,
+                    default_no_proof_before,
                     pending_application_change_before,
                     move_before,
                 },
@@ -347,6 +350,7 @@ impl Session {
                 self.autocap = None;
                 self.prefs.default_language = default_language_before;
                 self.prefs.detect_language = detect_language_before;
+                self.prefs.default_no_proof = default_no_proof_before;
                 if let Some(epoch) = ime_epoch_before {
                     self.ime_body_epoch = epoch;
                 }
@@ -665,6 +669,7 @@ impl Session {
             blocks_before,
             default_language_before,
             detect_language_before,
+            default_no_proof_before,
             pending_application_change_before,
             move_before,
         } = context;
@@ -685,6 +690,7 @@ impl Session {
                 self.autocap = None;
                 self.prefs.default_language = default_language_before;
                 self.prefs.detect_language = detect_language_before;
+                self.prefs.default_no_proof = default_no_proof_before;
                 if self.is_open(home) {
                     let _ = self.switch_to(home);
                     let opened: Vec<u64> = self.order.iter().copied().filter(|d| *d >= mark && *d != home).collect();
