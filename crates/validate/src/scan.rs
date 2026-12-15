@@ -1598,7 +1598,14 @@ fn exit_alt(state: &mut State, part: &str, out: &mut PartScan, acc: &mut Acc) {
     let Some(closed) = state.alt_stack.pop() else {
         return;
     };
-    hand_out_fld_begins(state, closed.fld_max_open.unwrap_or(closed.fld_in));
+    // A block with no `mc:Fallback` may render nothing (no `Choice` supported), so the count it started from is
+    // still possible and its branches' ends cannot lower it.
+    let open = match closed.fld_max_open {
+        Some(max) if closed.fallback_seen => max,
+        Some(max) => max.max(closed.fld_in),
+        None => closed.fld_in,
+    };
+    hand_out_fld_begins(state, open);
     if closed.pending_dml_findings.is_empty() {
         return;
     }
