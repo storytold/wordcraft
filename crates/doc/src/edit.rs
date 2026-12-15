@@ -535,6 +535,57 @@ struct Relink<'a> {
     default_style: Option<&'a str>,
 }
 
+fn shift_prop_change<T>(c: &mut Option<Box<crate::props::PropChange<T>>>, rev_id: &mut impl FnMut(u32) -> Option<u32>) {
+    match (c.as_ref().and_then(|c| rev_id(c.rev)), c.as_mut()) {
+        (Some(v), Some(x)) => x.rev = v,
+        _ => *c = None,
+    }
+}
+
+/// Earlier formatting can also carry a tracked cell merge from the source document.
+fn shift_cell_rev_changes(mut props: &mut CellProps, rev_id: &mut impl FnMut(u32) -> Option<u32>) {
+    loop {
+        props.merge_change = props.merge_change.and_then(|merge| rev_id(merge.rev).map(|rev| CellMergeChange { rev, ..merge }));
+        shift_prop_change(&mut props.fmt_change, rev_id);
+        let Some(change) = props.fmt_change.as_deref_mut() else { break };
+        props = &mut change.old;
+    }
+}
+
+fn remap_block_revisions(b: &mut Block, rev_id: &mut impl FnMut(u32) -> Option<u32>) {
+    let mut todo = vec![b];
+    while let Some(b) = todo.pop() {
+        match b {
+            Block::Para(p) => {
+                for c in p.runs.iter_mut().map(|r| &mut r.props).chain([&mut p.mark]) {
+                    c.ins = c.ins.and_then(&mut *rev_id);
+                    c.del = c.del.and_then(&mut *rev_id);
+                    shift_prop_change(&mut c.fmt_change, rev_id);
+                }
+                shift_prop_change(&mut p.props.fmt_change, rev_id);
+                if let Some(s) = p.section.as_deref_mut() {
+                    shift_prop_change(&mut s.fmt_change, rev_id);
+                }
+                match (p.props.num_change.as_ref().and_then(|c| rev_id(c.rev)), p.props.num_change.as_mut()) {
+                    (Some(v), Some(c)) => c.rev = v,
+                    _ => p.props.num_change = None,
+                }
+                p.touch();
+            }
+            Block::Table(t) => {
+                shift_prop_change(&mut t.props.fmt_change, rev_id);
+                for row in t.rows.iter_mut() {
+                    shift_prop_change(&mut row.props.fmt_change, rev_id);
+                    for cell in row.cells.iter_mut() {
+                        shift_cell_rev_changes(&mut cell.props, rev_id);
+                        todo.extend(cell.blocks.iter_mut().map(Arc::make_mut));
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Relink<'_> {
     fn block(&self, b: &mut Block) {
         // Its own stack, like `each_para_mut`: tables however deeply nested are relinked (#1339).
@@ -588,20 +639,12 @@ impl Relink<'_> {
     }
 
     fn shift_change<T>(&self, c: &mut Option<Box<crate::props::PropChange<T>>>) {
-        match (c.as_ref().and_then(|c| self.rev_id(c.rev)), c.as_mut()) {
-            (Some(v), Some(x)) => x.rev = v,
-            _ => *c = None,
-        }
+        shift_prop_change(c, &mut |r| self.rev_id(r));
     }
 
     /// Earlier formatting can also carry a tracked cell merge from the source document.
-    fn shift_cell_changes(&self, mut props: &mut CellProps) {
-        loop {
-            props.merge_change = props.merge_change.and_then(|merge| self.rev_id(merge.rev).map(|rev| CellMergeChange { rev, ..merge }));
-            self.shift_change(&mut props.fmt_change);
-            let Some(change) = props.fmt_change.as_deref_mut() else { break };
-            props = &mut change.old;
-        }
+    fn shift_cell_changes(&self, props: &mut CellProps) {
+        shift_cell_rev_changes(props, &mut |r| self.rev_id(r));
     }
 
     fn para(&self, p: &mut Paragraph) {
@@ -1980,6 +2023,31 @@ impl Document {
         }
         budget.alloc.warn();
         blocks
+    }
+
+    /// Remap revision indices inside `frag` (blocks and text box parts) from `src_revisions`
+    /// into `self.revisions`, appending only referenced source revisions and dropping any
+    /// out-of-range revision index.
+    pub fn remap_fragment_revisions(&mut self, frag: &mut Fragment, src_revisions: &[crate::Revision]) {
+        let mut map = BTreeMap::new();
+        let mut rev_id = |r: u32| -> Option<u32> {
+            if let Some(&mapped) = map.get(&r) {
+                return Some(mapped);
+            }
+            let src_rev = src_revisions.get(usize::try_from(r).ok()?)?;
+            let next = u32::try_from(self.revisions.len()).ok()?;
+            self.revisions.push(src_rev.clone());
+            map.insert(r, next);
+            Some(next)
+        };
+        for b in &mut frag.blocks {
+            remap_block_revisions(b, &mut rev_id);
+        }
+        for part in frag.parts.values_mut() {
+            for b in &mut part.blocks {
+                remap_block_revisions(Arc::make_mut(b), &mut rev_id);
+            }
+        }
     }
 
     /// Insert a fragment at `pos`; returns the position after the pasted content.

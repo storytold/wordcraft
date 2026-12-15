@@ -93,6 +93,8 @@ impl Session {
             dirty,
             clipboard: _,
             clipboard_styles: _,
+            clipboard_source: _,
+            clipboard_revisions: _,
             // Like the clipboard: what the next paste can make a move of.
             pending_move: _,
             clipboard_text: _,

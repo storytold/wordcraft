@@ -214,7 +214,7 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
     let text = f.clipboard_text();
     let r = copy_result(s, f, text)?;
     if let Some(f) = &s.clipboard {
-        s.clip_history.push(f, &s.clipboard_text);
+        s.clip_history.push_from(f, &s.clipboard_text, s.document_id(), &s.doc.revisions);
     }
     Ok(r)
 }
@@ -251,6 +251,8 @@ pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResu
     s.clipboard_text = text;
     s.clipboard = Some(f);
     s.clipboard_styles = Some(d.styles);
+    s.clipboard_source = Some(s.document_id());
+    s.clipboard_revisions = s.doc.revisions.clone();
     s.clipboard_html = html;
     s.clipboard_rtf = rtf;
     Ok(r)
@@ -367,6 +369,8 @@ pub struct ClipItem {
     pub text: String,
     /// Rough memory use.
     bytes: usize,
+    pub(crate) source: Option<u64>,
+    pub(crate) revisions: Vec<wordcraft_doc::Revision>,
 }
 
 impl ClipItem {
@@ -412,6 +416,14 @@ impl ClipHistory {
     }
 
     pub(crate) fn push(&mut self, f: &Fragment, text: &str) {
+        self.push_with(f, text, None, &[]);
+    }
+
+    pub(crate) fn push_from(&mut self, f: &Fragment, text: &str, source: u64, revisions: &[wordcraft_doc::Revision]) {
+        self.push_with(f, text, Some(source), revisions);
+    }
+
+    fn push_with(&mut self, f: &Fragment, text: &str, source: Option<u64>, revisions: &[wordcraft_doc::Revision]) {
         // Text plus per-paragraph overhead, plus the picture bytes the fragment keeps alive.
         let paras = text.matches('\n').count().saturating_add(f.blocks.len()).saturating_add(f.parts.len()).saturating_add(1);
         let media = f.media.values().map(|m| m.len()).fold(0, usize::saturating_add);
@@ -423,7 +435,7 @@ impl ClipHistory {
         if self.items.first().is_some_and(|i| i.text == text && i.fragment == *f) {
             return;
         }
-        self.items.insert(0, ClipItem { fragment: f.clone(), text: text.to_string(), bytes });
+        self.items.insert(0, ClipItem { fragment: f.clone(), text: text.to_string(), bytes, source, revisions: revisions.to_vec() });
         self.items.truncate(CLIP_MAX_ITEMS);
         while self.items.len() > 1 && self.items.iter().map(|i| i.bytes).sum::<usize>() > CLIP_TOTAL_BYTES {
             self.items.pop();
@@ -462,30 +474,37 @@ fn clip_index(s: &Session, v: &Value) -> Result<usize, CmdError> {
 }
 
 /// Paste a collected item through the normal paste path. The clipboard itself stays as it was.
-fn paste_clip(s: &mut Session, f: Fragment) -> CmdResult {
-    let saved = s.clipboard.replace(f);
+fn paste_clip(s: &mut Session, item: ClipItem) -> CmdResult {
+    let saved = s.clipboard.replace(item.fragment);
+    let saved_source = std::mem::replace(&mut s.clipboard_source, item.source);
+    let saved_revs = std::mem::replace(&mut s.clipboard_revisions, item.revisions);
     let r = paste(s, &json!({}));
     s.clipboard = saved;
+    s.clipboard_source = saved_source;
+    s.clipboard_revisions = saved_revs;
     r
 }
 
 fn paste_clip_item(s: &mut Session, v: &Value) -> CmdResult {
     let i = clip_index(s, v)?;
-    let f = s.clip_history.items.get(i).map(|x| x.fragment.clone()).ok_or_else(|| CmdError::Params("no such clipboard item".into()))?;
-    paste_clip(s, f)
+    let item = s.clip_history.items.get(i).cloned().ok_or_else(|| CmdError::Params("no such clipboard item".into()))?;
+    paste_clip(s, item)
 }
 
 /// Every collected item, in the order they were copied (one undo step).
 fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
-    let all: Vec<Fragment> = s.clip_history.items.iter().rev().map(|x| x.fragment.clone()).collect();
+    let all: Vec<ClipItem> = s.clip_history.items.iter().rev().cloned().collect();
     let multiple = all.len() > 1;
-    for f in all {
+    for mut item in all {
         if multiple {
             // Insert each item at the end of the last one. Cell paste can overwrite a
             // previous item or insert rows ahead of it.
-            super::paste::insert_as_is(s, f)?;
+            if item.source.is_some_and(|src| src != s.document_id()) {
+                s.doc.remap_fragment_revisions(&mut item.fragment, &item.revisions);
+            }
+            super::paste::insert_as_is(s, item.fragment)?;
         } else {
-            return paste_clip(s, f);
+            return paste_clip(s, item);
         }
     }
     sel_result(s)
