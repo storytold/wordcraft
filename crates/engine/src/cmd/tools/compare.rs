@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::{
     Arc, Block, CharProps, CmdError, CmdResult, Document, InlineObject, Paragraph, RevisionKind, Selection, Session, StoryRef, Value, json, p,
@@ -2398,20 +2398,27 @@ struct TableBlockKey {
 }
 
 enum BlockKey {
-    Para { text: String, objects: Vec<ObjKey>, fmt: Option<Box<ParaFmtKey>>, links: Vec<LinkSegment> },
+    Para { text: String, objects: Vec<ObjKey>, fmt: Option<Box<ParaFmtKey>>, links: Option<Box<ParaLinkKey>> },
     Table(Box<TableBlockKey>),
     RawTable(Box<wordcraft_doc::table::Table>),
 }
 
+#[derive(Default, PartialEq)]
+struct ParaLinkKey {
+    segments: Vec<LinkSegment>,
+    /// Targets appear in first-use order in the emitted segments, so indices compare across keys.
+    targets: Vec<String>,
+}
+
 #[derive(PartialEq)]
 enum LinkSegment {
-    Text(std::ops::Range<usize>, String),
-    Object(usize, String),
+    Text(std::ops::Range<usize>, usize),
+    Object(usize, usize),
     /// Mixed targets on collapsed whitespace, or trimmed whitespace with a distinct target.
     /// Only mixed runs retain their raw lengths, to distinguish where each target applies.
     Whitespace {
         offset: usize,
-        raw_runs: Vec<(usize, Option<String>)>,
+        raw_runs: Vec<(usize, Option<usize>)>,
     },
 }
 
@@ -2680,37 +2687,55 @@ fn para_fmt_key_from_norm(p: &Paragraph, np: &NormalizedPara) -> ParaFmtKey {
 }
 
 /// Projects hyperlink targets onto the same normalized spans as the textbox paragraph key.
-fn para_link_key_from_norm(p: &Paragraph, np: &NormalizedPara) -> Vec<LinkSegment> {
-    fn push_text(links: &mut Vec<LinkSegment>, range: std::ops::Range<usize>, target: Option<&str>) {
+fn para_link_key_from_norm<'a>(p: &'a Paragraph, np: &NormalizedPara) -> Option<Box<ParaLinkKey>> {
+    fn push_text(links: &mut Vec<LinkSegment>, range: std::ops::Range<usize>, target: Option<usize>) {
         if let Some(target) = target {
             if let Some(LinkSegment::Text(prev, prev_target)) = links.last_mut()
                 && prev.end == range.start
-                && prev_target == target
+                && *prev_target == target
             {
                 prev.end = range.end;
             } else {
-                links.push(LinkSegment::Text(range, target.to_owned()));
+                links.push(LinkSegment::Text(range, target));
             }
         }
     }
 
+    let mut key = ParaLinkKey::default();
+    let mut target_ids = HashMap::new();
+    let mut last_target = None;
+    let mut intern = |target: &'a str| {
+        // A single run may cover many normalized spans. Reuse its index without hashing again.
+        if let Some((prev, id)) = last_target
+            && std::ptr::eq(prev, target)
+        {
+            return id;
+        }
+        let id = *target_ids.entry(target).or_insert_with(|| {
+            let id = key.targets.len();
+            key.targets.push(str::to_owned(target));
+            id
+        });
+        last_target = Some((target, id));
+        id
+    };
+
     let mut side = SideProps::new(p);
-    let mut links = Vec::new();
     let mut whitespace_runs: Vec<(usize, Option<&str>)> = Vec::new();
     for (idx, span) in np.spans.iter().enumerate() {
         match &span.kind {
             NormSpanKind::Verbatim => {
                 side.for_each_slice(span.raw.clone(), |sub, props| {
                     let start = span.norm.start + (sub.start - span.raw.start);
-                    push_text(&mut links, start..start + sub.len(), props.link.as_deref());
+                    push_text(&mut key.segments, start..start + sub.len(), props.link.as_deref().map(&mut intern));
                 });
             }
             NormSpanKind::Scalar => {
-                push_text(&mut links, span.norm.clone(), side.run_props(span.raw.start).link.as_deref());
+                push_text(&mut key.segments, span.norm.clone(), side.run_props(span.raw.start).link.as_deref().map(&mut intern));
             }
             NormSpanKind::Object(_) => {
-                if let Some(target) = &side.run_props(span.raw.start).link {
-                    links.push(LinkSegment::Object(span.norm.start, target.clone()));
+                if let Some(target) = side.run_props(span.raw.start).link.as_deref() {
+                    key.segments.push(LinkSegment::Object(span.norm.start, intern(target)));
                 }
             }
             NormSpanKind::Whitespace => {
@@ -2727,7 +2752,7 @@ fn para_link_key_from_norm(p: &Paragraph, np: &NormalizedPara) -> Vec<LinkSegmen
                 });
                 if let [(_, target)] = whitespace_runs.as_slice() {
                     if !span.norm.is_empty() {
-                        push_text(&mut links, span.norm.clone(), *target);
+                        push_text(&mut key.segments, span.norm.clone(), target.map(&mut intern));
                         continue;
                     }
                     let adjacent = if idx == 0 {
@@ -2740,15 +2765,15 @@ fn para_link_key_from_norm(p: &Paragraph, np: &NormalizedPara) -> Vec<LinkSegmen
                     }
                     whitespace_runs[0].0 = 0;
                 }
-                links.push(LinkSegment::Whitespace {
+                key.segments.push(LinkSegment::Whitespace {
                     offset: span.norm.start,
-                    raw_runs: whitespace_runs.iter().map(|&(len, target)| (len, target.map(str::to_owned))).collect(),
+                    raw_runs: whitespace_runs.iter().map(|&(len, target)| (len, target.map(&mut intern))).collect(),
                 });
             }
             NormSpanKind::Expanded { .. } => {} // `ParaKey` normalization never expands objects.
         }
     }
-    links
+    (!key.segments.is_empty()).then(|| Box::new(key))
 }
 
 /// Mode controlling how [`NormalizedPara::build`] handles inline object (`OBJ`) markers.
@@ -3873,11 +3898,11 @@ impl KeyBuilder {
                 let has_links = p.runs.iter().any(|run| run.props.link.is_some());
                 if !self.track_fmt && !has_links && p.objects.is_empty() {
                     let text = normalize_str_spans::<false>(&p.text, self.case, self.white_space, &[]).0;
-                    return BlockKey::Para { text, objects, fmt: None, links: Vec::new() };
+                    return BlockKey::Para { text, objects, fmt: None, links: None };
                 }
                 let np = NormalizedPara::build(p, self.case, self.white_space, NormMode::ParaKey);
                 let fmt = self.track_fmt.then(|| Box::new(para_fmt_key_from_norm(p, &np)));
-                let links = if has_links { para_link_key_from_norm(p, &np) } else { Vec::new() };
+                let links = if has_links { para_link_key_from_norm(p, &np) } else { None };
                 BlockKey::Para { text: np.norm, objects, fmt, links }
             }
             Block::Table(t) if table_depth < wordcraft_doc::table::MAX_TABLE_DEPTH => BlockKey::Table(Box::new(TableBlockKey {
@@ -5608,6 +5633,34 @@ pub(super) fn assert_token_key_concat_invariant_for_test(
 #[cfg(test)]
 mod normalized_para_tests {
     use super::*;
+
+    #[test]
+    fn textbox_link_key_interns_one_long_anchor_across_field_boundaries() {
+        let pairs = 500;
+        let props = CharProps::default();
+        let page = InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
+        let mut p = Paragraph::default();
+        for _ in 0..pairs {
+            p.insert_object(p.text.len(), page.clone(), &props).unwrap();
+            p.insert_text(p.text.len(), "x", &props).unwrap();
+        }
+        assert_eq!(p.runs.len(), 1);
+        let target = format!("#{}", "a".repeat(32_767));
+        p.runs[0].props.link = Some(target.clone());
+        let block = Block::Para(p);
+
+        for track_fmt in [false, true] {
+            let mut builder = KeyBuilder::new(track_fmt, true, false);
+            let BlockKey::Para { links: Some(links), .. } = builder.block_key(&BTreeMap::new(), &block, 0, 0) else {
+                panic!("expected a linked paragraph key");
+            };
+            assert_eq!(links.targets.as_slice(), std::slice::from_ref(&target));
+            assert_eq!(links.segments.len(), 2 * pairs);
+            let (field_text_pairs, remainder) = links.segments.as_chunks::<2>();
+            assert!(remainder.is_empty());
+            assert!(field_text_pairs.iter().all(|pair| matches!(pair, [LinkSegment::Object(_, 0), LinkSegment::Text(_, 0)])));
+        }
+    }
 
     #[test]
     fn normalized_formatting_reuses_the_revision_at_the_same_utc_instant() {
