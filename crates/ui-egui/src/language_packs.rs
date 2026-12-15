@@ -615,10 +615,6 @@ fn status_text(row: &LanguageRow, running: Option<(u64, u64)>) -> String {
     .to_string()
 }
 
-/// Budget roughly three medium control widths for each of the table's six columns.
-/// Use the active density so larger buttons also get more room before the table takes over.
-const LANGUAGE_TABLE_CONTROLS: f32 = 18.0;
-
 /// File › Options › Language › Your languages: the languages in use and installed, each with
 /// where its proofing comes from and what can be done, and Add a language….
 pub(crate) fn your_languages(app: &mut WordApp, ui: &mut Ui) {
@@ -700,7 +696,39 @@ pub(crate) fn your_languages(app: &mut WordApp, ui: &mut Ui) {
         }
         (status_text(row, running), buttons)
     };
-    if ui.available_width() < LANGUAGE_TABLE_CONTROLS * env.tokens.size.control.md {
+    // The table has no horizontal scroll, so it only shows once every column fits at the width its
+    // widest cell and header take in this language and density.
+    let table_needs = {
+        let gap = env.tokens.space.gap.inline;
+        let width_of = |ui: &mut Ui, show: &mut dyn FnMut(&mut Ui)| craft::ui::layout::measure_slot(ui, f32::INFINITY, |ui| show(ui)).x + 2.0 * gap;
+        let text_width = |ui: &mut Ui, text: &str| width_of(ui, &mut |ui| _ = Text::new(text.to_string()).show(ui));
+        // language, names, status, install, default, remove
+        let mut widest = [
+            text_width(ui, tl!("Language")),
+            text_width(ui, tl!("Own name and code")),
+            text_width(ui, tl!("Status")),
+            text_width(ui, tl!("Actions")),
+            0.0,
+            0.0,
+        ];
+        for (at, (_, detail, _)) in view.iter().enumerate() {
+            widest[0] = widest[0].max(text_width(ui, &language_name(at)));
+            widest[1] = widest[1].max(text_width(ui, detail));
+            let (status, buttons) = controls(at);
+            widest[2] = widest[2].max(text_width(ui, &status));
+            for (column, button, _) in buttons {
+                let at = match column {
+                    "install" => 3,
+                    "default" => 4,
+                    _ => 5,
+                };
+                let mut button = Some(button);
+                widest[at] = widest[at].max(width_of(ui, &mut |ui| _ = button.take().map(|b| b.show(ui))));
+            }
+        }
+        widest.iter().sum::<f32>()
+    };
+    if ui.available_width() < table_needs {
         let _ = Stack::new().id_salt("your_languages").label(tl!("Your languages")).show(ui, |ui, _| {
             for (at, (_, detail, _)) in view.iter().enumerate() {
                 let line = language_name(at);
@@ -1779,18 +1807,40 @@ mod tests {
 
         let _g = BACKEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _reset = ResetBackend;
-        for (offset, role) in [(-1.0, Role::Group), (0.0, Role::Table)] {
-            let (app, _, _) = options_app("language", false);
-            let mut h = crate::test_harness::builder().with_size(egui::vec2(1200.0, 750.0)).build_ui_state(
+        let mut tables = 0;
+        let mut stacks = 0;
+        // What each button takes in a pane with room to spare; the widest pane comes first.
+        let mut whole = std::collections::HashMap::new();
+        for width in (300..=1700).rev().step_by(25) {
+            let (mut app, _, _backend) = options_app("language", true);
+            install_nl(&mut app);
+            let mut h = crate::test_harness::builder().with_size(egui::vec2(1800.0, 750.0)).build_ui_state(
                 move |ui, app: &mut WordApp| {
-                    ui.set_width(super::LANGUAGE_TABLE_CONTROLS * super::Env::of(ui).tokens.size.control.md + offset);
+                    ui.set_width(width as f32);
                     super::your_languages(app, ui);
                 },
                 app,
             );
             h.run_steps(4);
-            h.get_by_role_and_label(role, "Your languages");
+            if let Some(table) = h.query_by_role_and_label(Role::Table, "Your languages") {
+                tables += 1;
+                let pane = table.rect();
+                for name in ["Set as default", "Remove"] {
+                    let buttons: Vec<_> = h.query_all_by_role_and_label(Role::Button, name).collect();
+                    assert!(!buttons.is_empty(), "{name} is shown at {width} pt");
+                    for button in buttons {
+                        let button = button.rect();
+                        let natural = *whole.entry(name).or_insert(button.width());
+                        assert!(button.max.x <= pane.max.x + 0.5, "{name} lies inside the {width} pt pane: {button:?} in {pane:?}");
+                        assert!(button.width() >= natural - 0.5, "{name} is whole at {width} pt: {button:?} against {natural} wide");
+                    }
+                }
+            } else {
+                stacks += 1;
+                h.get_by_role_and_label(Role::Group, "Your languages");
+            }
         }
+        assert!(stacks > 0 && tables > 0, "both layouts occur across the widths: {stacks} stacked, {tables} tables");
     }
 
     /// Without the table's cells, the group must still identify which language the button affects.
