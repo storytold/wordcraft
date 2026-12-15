@@ -108,6 +108,8 @@ impl Session {
             dirty,
             clipboard: None,
             clipboard_styles: None,
+            clipboard_source: None,
+            clipboard_revisions: Vec::new(),
             pending_move,
             clipboard_text: String::new(),
             clipboard_html: String::new(),
