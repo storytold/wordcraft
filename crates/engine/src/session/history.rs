@@ -17,7 +17,11 @@ impl Session {
             sel: self.sel.clone(),
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
+            math_bold: self.math.as_ref().and_then(|m| Some((m.at.clone(), m.bold?))),
             column: self.column.clone(),
+            edit_before: Some(self.sel.clone()),
+            edit_after: None,
+            replaces_body: false,
         }));
         if self.history.len() > MAX_UNDO {
             self.history.remove(0);
@@ -29,6 +33,28 @@ impl Session {
         true
     }
 
+    /// Record the edit range and body-replacement status on the newest undo step so Undo/Redo
+    /// can map or clear scoped Find results without relying on the live caret position.
+    pub(super) fn record_edit_location(&mut self, pushed: bool, replaces_body: bool, before: &Selection, after: &Selection) {
+        let Some(last) = self.history.last_mut() else { return };
+        let u = Arc::make_mut(last);
+        if pushed {
+            u.edit_before = Some(before.clone());
+            u.edit_after = Some(after.clone());
+            u.replaces_body = replaces_body;
+        } else {
+            if u.edit_before.as_ref().is_some_and(|b| b.focus.story == before.focus.story && b.focus.path == before.focus.path) {
+                u.edit_after = Some(after.clone());
+            } else {
+                u.edit_before = None;
+                u.edit_after = None;
+            }
+            if replaces_body {
+                u.replaces_body = true;
+            }
+        }
+    }
+
     /// Take back the newest undo step: a command that joins an earlier step of its own.
     pub(crate) fn drop_last_undo_step(&mut self) {
         self.history.pop();
@@ -37,12 +63,22 @@ impl Session {
     /// Record `doc`/`sel` as their own undo step after the fact and close the typing group, so
     /// Undo right after an automatic change (AutoFormat, AutoCorrect) reverts only that change.
     pub fn push_undo(&mut self, label: &str, doc: Document, sel: Selection) {
+        if let Some(prev) = self.history.last_mut() {
+            let u = Arc::make_mut(prev);
+            if u.edit_before.is_some() {
+                u.edit_after = Some(sel.clone());
+            }
+        }
         self.history.push(Arc::new(Undo {
             label: label.to_string(),
             doc,
+            edit_before: Some(sel.clone()),
+            edit_after: Some(self.sel.clone()),
+            replaces_body: false,
             sel,
             pending: self.pending.clone(),
             pending_at: self.pending_at.clone(),
+            math_bold: self.math.as_ref().and_then(|m| Some((m.at.clone(), m.bold?))),
             column: None,
         }));
         if self.history.len() > MAX_UNDO {
@@ -239,14 +275,24 @@ impl Session {
             c.add_exceptions(&mut self.prefs.autocorrect);
         }
         let Some(u) = self.history.pop().map(Arc::unwrap_or_clone) else { return false };
+        let bounds = self.find.results_selection.clone();
         let cur = Undo {
             label: u.label.clone(),
             doc: std::mem::replace(&mut self.doc, u.doc),
             sel: std::mem::replace(&mut self.sel, u.sel),
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
+            math_bold: self.swap_math_bold(u.math_bold),
             column: std::mem::replace(&mut self.column, u.column),
+            edit_before: u.edit_after,
+            edit_after: u.edit_before,
+            replaces_body: u.replaces_body,
         };
+        if cur.replaces_body && self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
+            self.find.clear_results();
+        } else {
+            self.adjust_results_selection(&cur.doc, cur.edit_before.as_ref(), cur.edit_after.as_ref(), bounds);
+        }
         self.redo.push(Arc::new(cur));
         // Undo swaps the whole body back: a composition belongs to the text it showed.
         self.note_body_replaced();
@@ -266,19 +312,38 @@ impl Session {
     pub fn redo(&mut self) -> bool {
         self.typing_open = false;
         let Some(u) = self.redo.pop().map(Arc::unwrap_or_clone) else { return false };
+        let bounds = self.find.results_selection.clone();
         let cur = Undo {
             label: u.label.clone(),
             doc: std::mem::replace(&mut self.doc, u.doc),
             sel: std::mem::replace(&mut self.sel, u.sel),
             pending: std::mem::replace(&mut self.pending, u.pending),
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
+            math_bold: self.swap_math_bold(u.math_bold),
             column: std::mem::replace(&mut self.column, u.column),
+            edit_before: u.edit_after,
+            edit_after: u.edit_before,
+            replaces_body: u.replaces_body,
         };
+        if cur.replaces_body && self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
+            self.find.clear_results();
+        } else {
+            self.adjust_results_selection(&cur.doc, cur.edit_before.as_ref(), cur.edit_after.as_ref(), bounds);
+        }
         self.history.push(Arc::new(cur));
         self.note_body_replaced();
         self.refresh_math_session();
         self.touch();
         true
+    }
+
+    /// Put back the bold waiting at the math caret from an undo step, returning the one it
+    /// replaces. Outside an equation there is none, and bold waiting in another equation does
+    /// not carry over to the one being edited now.
+    fn swap_math_bold(&mut self, bold: Option<(Pos, bool)>) -> Option<(Pos, bool)> {
+        let m = self.math.as_mut()?;
+        let bold = bold.filter(|(at, _)| *at == m.at).map(|(_, b)| b);
+        Some((m.at.clone(), std::mem::replace(&mut m.bold, bold)?))
     }
 
     /// An equation's editing session cannot ride across Undo/Redo: the equation tree, or the

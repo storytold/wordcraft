@@ -50,6 +50,7 @@ wordcraft-validate = { path = "crates/validate" }
 craft-codepage = { git = "https://github.com/prasertsakd/craft-libs", rev = "fb196636ffe8ac2ef7db4a692f54d4cf9c11fd29", version = "=0.1.0" }
 craft = { git = "https://github.com/prasertsakd/craft-libs", rev = "fb196636ffe8ac2ef7db4a692f54d4cf9c11fd29", version = "=0.1.0", default-features = false }
 craft-ui-test-kit = { git = "https://github.com/prasertsakd/craft-libs", rev = "fb196636ffe8ac2ef7db4a692f54d4cf9c11fd29", version = "=0.1.0" }
+craft-testkit = { git = "https://github.com/prasertsakd/craft-libs", rev = "fb196636ffe8ac2ef7db4a692f54d4cf9c11fd29", version = "=0.1.0" }
 craft-keymap = { git = "https://github.com/prasertsakd/craft-libs", rev = "fb196636ffe8ac2ef7db4a692f54d4cf9c11fd29", version = "=0.1.0" }
 craft-metafile = { git = "https://github.com/prasertsakd/craft-libs", rev = "fb196636ffe8ac2ef7db4a692f54d4cf9c11fd29", version = "=0.1.0" }
 craft-nightly = { git = "https://github.com/prasertsakd/craft-libs", rev = "fb196636ffe8ac2ef7db4a692f54d4cf9c11fd29" }

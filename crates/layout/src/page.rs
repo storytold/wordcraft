@@ -5,6 +5,14 @@ use super::notes::{NOTE_SEP, NOTE_SEP_W, NoteBox, NoteSeps, v_span};
 use super::placed::Placed;
 use super::{Block, Border, FloatAlign, Page, ParaLayout, Rect, SectionProps, StoryRef};
 
+/// Where the body paragraph being placed goes across when its text frame keeps it in the flow:
+/// its left edge on an odd and on an even page, and its width (`None`: the column's).
+#[derive(Clone, Copy)]
+pub(crate) struct FrameColumn {
+    pub(crate) x: Option<[f32; 2]>,
+    pub(crate) w: Option<f32>,
+}
+
 #[derive(Clone)]
 pub(crate) struct PageBuilder<'a> {
     pub(crate) pages: Vec<Page>,
@@ -105,6 +113,8 @@ pub(crate) struct PageBuilder<'a> {
     /// The lines between the columns of the section on the current page, drawn once its text
     /// there is laid out ([`PageBuilder::close_column_lines`]).
     pub(crate) column_lines: Option<ColumnLines>,
+    /// Set while a framed paragraph is placed in the flow: it takes the column's place across.
+    pub(crate) frame_column: Option<FrameColumn>,
 }
 
 /// Where the lines between a section's columns go on a page: the page, the top of the section's
@@ -513,10 +523,26 @@ impl PageBuilder<'_> {
     pub(crate) fn text_bottom(&self) -> f32 {
         self.max_y.max(self.y)
     }
+    /// The left edge of the text being placed: the column's, or a flowing text frame's.
     pub(crate) fn col_x(&self) -> f32 {
+        match self.frame_column.and_then(|f| f.x) {
+            Some([odd, even]) => {
+                if self.number.is_multiple_of(2) {
+                    even
+                } else {
+                    odd
+                }
+            }
+            None => self.column_x(),
+        }
+    }
+    pub(crate) fn column_x(&self) -> f32 {
         self.sect.margin_left + self.sect.gutter + self.cols.get(self.col).map(|c| c.0).unwrap_or(0.0)
     }
     pub(crate) fn col_w(&self) -> f32 {
+        if let Some(w) = self.frame_column.and_then(|f| f.w) {
+            return w;
+        }
         self.cols.get(self.col).map(|c| c.1).unwrap_or_else(|| self.sect.text_width())
     }
     pub(crate) fn at_top(&self) -> bool {
