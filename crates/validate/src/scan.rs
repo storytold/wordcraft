@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::xml::{AttrValue, XmlReader};
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::name::{Namespace, NamespaceResolver, QName, ResolveResult};
+use quick_xml::name::{Namespace, NamespaceError, NamespaceResolver, QName, ResolveResult};
 
 use crate::observed::{CompleteSet, Completeness, Observed};
 use crate::{Acc, NS_DS, NS_M, NS_MC, NS_R, NS_W, NS_W14, NS_W15, NS_W16CID, NS_WP};
@@ -1145,6 +1145,13 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
         }
         events += 1;
         match reader.read_event_into(&mut buf) {
+            // The per-element declaration cap is our reader's limit, not a property of the document.
+            Err(quick_xml::Error::Namespace(NamespaceError::TooManyDeclarations(cap))) => {
+                acc.note(format!("{part} has an element with more than {cap} namespace declarations; the rest of the part was not checked"));
+                acc.set_incomplete();
+                budget_stopped = true;
+                break;
+            }
             Err(e) => {
                 out.malformed = Some(e.to_string());
                 break;
@@ -1166,11 +1173,17 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 }
                 let mut id = resolve_elem(reader.resolver(), e.name());
-                let Some(attrs) = open_attributes(&e, &mut out) else {
-                    push_unknown_prefix(&mut out, &state.declared, &own_declarations(&e), id.unknown.as_deref());
+                let scope = PrefixScope {
+                    declared: &state.declared,
+                    unknown: id.unknown.as_deref(),
+                    res: reader.resolver(),
+                    entities: complete_entities.as_ref().map(|_| &entity_decls),
+                };
+                let Some(attrs) = open_checked_attributes(&e, part, &scope, &mut entity_refs, &mut out, acc, |name, acc| {
+                    scan_general_ref(part, name, complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
+                }) else {
                     break;
                 };
-                scan_attr_refs(part, &attrs, acc);
                 let was_suppressed = state.alt_depth > 0;
                 let decls = declarations(&attrs);
                 state.declared.push(decls);
@@ -1218,11 +1231,17 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     root_count += 1;
                 }
                 let mut id = resolve_elem(reader.resolver(), e.name());
-                let Some(attrs) = open_attributes(&e, &mut out) else {
-                    push_unknown_prefix(&mut out, &state.declared, &own_declarations(&e), id.unknown.as_deref());
+                let scope = PrefixScope {
+                    declared: &state.declared,
+                    unknown: id.unknown.as_deref(),
+                    res: reader.resolver(),
+                    entities: complete_entities.as_ref().map(|_| &entity_decls),
+                };
+                let Some(attrs) = open_checked_attributes(&e, part, &scope, &mut entity_refs, &mut out, acc, |name, acc| {
+                    scan_general_ref(part, name, complete_entities.as_ref(), &entity_decls, &mut entity_status, &mut entity_work, acc)
+                }) else {
                     break;
                 };
-                scan_attr_refs(part, &attrs, acc);
                 let was_suppressed = state.alt_depth > 0;
                 let decls = declarations(&attrs);
                 note_unresolved_element(&mut state, &mut id, &decls);
@@ -1494,6 +1513,50 @@ fn own_declarations(e: &BytesStart<'_>) -> Vec<String> {
 
     let attrs: Vec<Attribute> = e.attributes().with_checks(false).flatten().collect();
     declarations(&attrs)
+}
+
+/// What is needed to record an opening tag's undeclared prefixes before its own declarations are pushed.
+struct PrefixScope<'a> {
+    declared: &'a [Vec<String>],
+    unknown: Option<&'a str>,
+    res: &'a NamespaceResolver,
+    entities: Option<&'a BTreeMap<String, String>>,
+}
+
+/// Collect an opening tag's attributes and check their values for illegal characters and malformed
+/// general references. `None` means the scan of the part stops here (`out.malformed` is set);
+/// `scope` is the element's declared scope and unknown prefix: when the attributes are malformed the element and
+/// attribute prefixes are still noted (with the tag's own declarations in scope) so the finding is not lost.
+fn open_checked_attributes<'a>(
+    e: &'a BytesStart<'_>,
+    part: &str,
+    scope: &PrefixScope<'_>,
+    entity_refs: &mut EntityRefNotes,
+    out: &mut PartScan,
+    acc: &mut Acc,
+    resolve: impl FnMut(&[u8], &mut Acc) -> GeneralRefOutcome,
+) -> Option<Vec<Attribute<'a>>> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.declared*3,field.entities*1,type.Vec*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let Some(attrs) = open_attributes(e, out) else {
+        push_unknown_prefix(out, scope.declared, &own_declarations(e), scope.unknown);
+        return None;
+    };
+    scan_attr_refs(part, &attrs, acc);
+    if check_attr_general_refs(part, &attrs, entity_refs, out, acc, resolve) {
+        let decls = declarations(&attrs);
+        push_unknown_prefix(out, scope.declared, &decls, scope.unknown);
+        check_prefixes(scope.declared, &attrs, scope.res, (&decls, scope.entities), out);
+        return None;
+    }
+    Some(attrs)
 }
 
 /// Collect an element's attributes, turning an iterator error (a duplicate or malformed attribute)
@@ -4936,9 +4999,98 @@ fn scan_general_ref(
         return GeneralRefOutcome::UnresolvedSubset;
     };
     if declared.missing(&name) {
-        return GeneralRefOutcome::Malformed(format!("undefined entity reference `&{name};`"));
+        return GeneralRefOutcome::Malformed(format!("undefined entity reference `&{};`", clip_echo(&name)));
     }
     GeneralRefOutcome::Ok
+}
+
+/// Well-formedness of the references inside attribute values (XML 1.0 §3.1, §4.1): a `&` must start
+/// `&name;`, `&#N;` or `&#xH;`. Named references go through [`scan_general_ref`], the check text content
+/// uses, so an undefined entity is malformed and an unverifiable DOCTYPE subset is noted, as in text.
+/// Numeric references are only checked for syntax here; `scan_attr_refs` reports illegal characters.
+/// Sets `out.malformed` and returns `true` for the first malformed reference.
+fn check_attr_general_refs(
+    part: &str,
+    attrs: &[Attribute],
+    entity_refs: &mut EntityRefNotes,
+    out: &mut PartScan,
+    acc: &mut Acc,
+    mut resolve: impl FnMut(&[u8], &mut Acc) -> GeneralRefOutcome,
+) -> bool {
+    for a in attrs {
+        let value = String::from_utf8_lossy(a.value.as_ref());
+        let mut rest: &str = &value;
+        while let Some(idx) = rest.find('&') {
+            let after = &rest[idx + 1..];
+            let Some(end) = after.find(';') else {
+                out.malformed = Some("a `&` in an attribute value that does not start a reference".to_string());
+                return true;
+            };
+            let body = &after[..end];
+            if !attr_ref_body_ok(body) {
+                out.malformed = Some(format!("a `&` in an attribute value that does not start a valid reference (`&{};`)", clip_echo(body)));
+                return true;
+            }
+            if !body.starts_with('#') {
+                match resolve(body.as_bytes(), acc) {
+                    GeneralRefOutcome::Malformed(msg) => {
+                        out.malformed = Some(msg);
+                        return true;
+                    }
+                    GeneralRefOutcome::UnresolvedSubset if !entity_refs.unresolved_subset => {
+                        acc.note(format!(
+                            "{part} uses a named entity reference with an unresolvable DOCTYPE subset; entity declarations could not be verified"
+                        ));
+                        acc.set_incomplete();
+                        entity_refs.unresolved_subset = true;
+                    }
+                    // As in text content: a relationships part with modelled content reads the
+                    // expansion itself, so only other parts record the unexamined replacement.
+                    GeneralRefOutcome::UncheckedReplacement if !entity_refs.rels_content_modelled && !entity_refs.unchecked_replacement => {
+                        acc.note(format!(
+                            "{part} uses a named entity reference whose replacement text contains markup or references and was not expanded"
+                        ));
+                        acc.set_incomplete();
+                        entity_refs.unchecked_replacement = true;
+                    }
+                    _ => {}
+                }
+            }
+            rest = &after[end + 1..];
+        }
+    }
+    false
+}
+
+/// At most 24 characters of `text`, with an ellipsis when cut, for echoing attribute text in a message.
+fn clip_echo(text: &str) -> String {
+    const MAX: usize = 24;
+    match text.char_indices().nth(MAX) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_string(),
+    }
+}
+
+/// Whether the text between `&` and `;` is a character reference (`#N`, `#xH`) or an XML name.
+fn attr_ref_body_ok(body: &str) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.bytes*2";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    if let Some(num) = body.strip_prefix('#') {
+        return match num.strip_prefix('x') {
+            Some(hex) => !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            None => !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()),
+        };
+    }
+    let mut chars = body.chars();
+    let start_ok = chars.next().is_some_and(|c| c == ':' || is_ncname_start_char(c));
+    start_ok && chars.all(|c| c == ':' || is_ncname_char(c))
 }
 
 /// `XML-INVALID-CHAR` for an illegal character reference inside any attribute value.
@@ -6343,9 +6495,9 @@ mod tests {
     #[test]
     fn fld_char_presence_fallback_requires_valid_ncname_prefix() {
         // Reviewer reproducer: permissively bound char-ref prefix `&#119;` + non-operative
-        // value `&amp` must NOT count as present and must keep FLD-UNBALANCED live (Verdict::Fail).
+        // value `&amp;` must NOT count as present and must keep FLD-UNBALANCED live (Verdict::Fail).
         let char_ref_doc = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{NS_W}" xmlns:&#119;="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/><w:fldChar &#119;:fldCharType="&amp"/></w:r></w:p></w:body></w:document>"#
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{NS_W}" xmlns:&#119;="{NS_W}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/><w:fldChar &#119;:fldCharType="&amp;"/></w:r></w:p></w:body></w:document>"#
         );
         let report = crate::validate_bytes(&make_fld_docx(&char_ref_doc));
         assert_eq!(report.verdict, crate::Verdict::Fail, "char-ref prefix reproducer must grade Fail: {report:?}");
@@ -6357,7 +6509,7 @@ mod tests {
         // Invalid NCName prefixes must not satisfy the presence fallback.
         for bad_prefix in ["&#119;", "", "1w", "-w", "w&a;"] {
             let (_, unclosed) =
-                scan_fld_with_prefix("", bad_prefix, &format!(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar {bad_prefix}:fldCharType="&amp"/>"#));
+                scan_fld_with_prefix("", bad_prefix, &format!(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar {bad_prefix}:fldCharType="&amp;"/>"#));
             assert_eq!(unclosed.verdict, crate::Verdict::Fail, "bad prefix {bad_prefix:?} must keep Fail: {unclosed:?}");
             assert!(
                 unclosed.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
@@ -6365,7 +6517,7 @@ mod tests {
             );
 
             let (_, extra_end) =
-                scan_fld_with_prefix("", bad_prefix, &format!(r#"<w:fldChar {bad_prefix}:fldCharType="&amp"/><w:fldChar w:fldCharType="end"/>"#));
+                scan_fld_with_prefix("", bad_prefix, &format!(r#"<w:fldChar {bad_prefix}:fldCharType="&amp;"/><w:fldChar w:fldCharType="end"/>"#));
             assert_eq!(extra_end.verdict, crate::Verdict::Fail, "bad prefix {bad_prefix:?} must keep Fail on extra end: {extra_end:?}");
             assert!(
                 extra_end.findings.iter().any(|f| f.rule == "FLD-UNBALANCED"),
@@ -6391,8 +6543,11 @@ mod tests {
                 "valid NCName alias {good_prefix:?} with entity-tainted value must still suppress FLD-UNBALANCED: {tainted:?}"
             );
 
-            let (rejected_scan, rejected) =
-                scan_fld_with_prefix("", good_prefix, &format!(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar {good_prefix}:fldCharType="&amp"/>"#));
+            let (rejected_scan, rejected) = scan_fld_with_prefix(
+                "",
+                good_prefix,
+                &format!(r#"<w:fldChar w:fldCharType="begin"/><w:fldChar {good_prefix}:fldCharType="&amp;"/>"#),
+            );
             assert!(
                 rejected_scan.syntax_complete,
                 "valid NCName alias {good_prefix:?} with rejected value must complete syntax: {:?}",
@@ -6439,7 +6594,7 @@ mod tests {
 
         // Malformed-prefix attribute preceding (or following) a genuine canonical w:fldCharType="end":
         // the genuine canonical attribute still governs regardless of attribute order.
-        for bad_val in ["other", "begin", "&amp"] {
+        for bad_val in ["other", "begin", "&amp;"] {
             let (bal_scan, bal_report) = scan_fld_with_prefix(
                 "",
                 "&#119;",

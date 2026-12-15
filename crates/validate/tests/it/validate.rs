@@ -1281,6 +1281,52 @@ fn percent_encoded_target_resolves() {
     assert!(!has(&report, "REL-DANGLING"), "{:?}", report.findings);
 }
 
+fn image_doc(entry: &str, target: &str) -> Doc {
+    let mut d = Doc::minimal();
+    d.set("[Content_Types].xml", content_types_xml(&[("png", "image/png")], &[]));
+    d.set(entry, b"\x89PNG\r\n\x1a\npng body".to_vec());
+    d.set_doc_rels(&format!(
+        r#"<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="{target}"/>"#
+    ));
+    d
+}
+
+#[test]
+fn percent_encoded_entry_name_matches_encoded_target() {
+    let encoded = validate(&image_doc("word/media/my%20image.png", "media/my%20image.png"));
+    assert!(!has(&encoded, "REL-DANGLING"), "{:?}", encoded.findings);
+}
+
+#[test]
+fn unescaped_target_does_not_match_encoded_entry() {
+    let report = validate(&image_doc("word/media/my%20image.png", "media/my image.png"));
+    assert_finding(&report, "REL-DANGLING", Some("word/_rels/document.xml.rels"));
+}
+
+#[test]
+fn percent_encoded_entry_name_is_not_an_orphan_or_untyped() {
+    let mut d = image_doc("word/media/my%20image.png", "media/my%20image.png");
+    d.set("[Content_Types].xml", content_types_xml(&[], &[("/word/media/my%20image.png", "image/png")]));
+    let report = validate(&d);
+    assert!(!has(&report, "REL-DANGLING"), "{:?}", report.findings);
+    assert!(!has(&report, "CT-UNDECLARED"), "{:?}", report.findings);
+    assert!(!report.findings.iter().any(|f| f.part.as_deref() == Some("word/media/my%20image.png")), "{:?}", report.findings);
+}
+
+#[test]
+fn missing_percent_encoded_target_still_dangles() {
+    let report = validate(&image_doc("word/media/other%20image.png", "media/my%20image.png"));
+    assert_finding(&report, "REL-DANGLING", Some("word/_rels/document.xml.rels"));
+}
+
+#[test]
+fn encoded_separator_in_entry_name_is_not_a_path_separator() {
+    for entry in ["word/media%2Fimage1.png", "word/media%2fimage1.png", "word/media%5Cimage1.png", "word/media%5cimage1.png"] {
+        let report = validate(&image_doc(entry, "media/image1.png"));
+        assert_finding(&report, "REL-DANGLING", Some("word/_rels/document.xml.rels"));
+    }
+}
+
 #[test]
 fn target_with_query_and_fragment_resolves() {
     let mut d = Doc::minimal();
@@ -4533,6 +4579,93 @@ fn reference_before_root_is_malformed() {
     let report = validate(&d);
     assert_eq!(report.verdict, Verdict::Fail);
     assert_finding(&report, "XML-MALFORMED", Some("word/document.xml"));
+}
+
+#[test]
+fn bare_ampersand_in_attribute_value_is_malformed() {
+    for value in ["R&D", "a & b", "R&D;x", "&#;", "&#xZ;", "&1a;"] {
+        let mut d = Doc::minimal();
+        d.set_document(&format!(r#"<w:p><w:pPr><w:pStyle w:val="{value}"/></w:pPr></w:p>"#));
+        let report = validate(&d);
+        assert_ne!(report.verdict, Verdict::Pass, "{value}: {:?}", report.findings);
+        assert_finding(&report, "XML-MALFORMED", Some("word/document.xml"));
+    }
+}
+
+#[test]
+fn bare_ampersand_attribute_still_reports_undeclared_prefixes() {
+    // Element prefix, and an attribute prefix; `q` is never declared.
+    for body in [r#"<q:x a="R&D"/>"#, r#"<w:p q:a="R&D"/>"#] {
+        let mut d = Doc::minimal();
+        d.set_document(body);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "{body}: {:?}", report.findings);
+        assert_finding(&report, "XML-MALFORMED", Some("word/document.xml"));
+        assert_finding(&report, "XML-UNDECLARED-PREFIX", Some("word/document.xml"));
+    }
+    // Unreferenced part: malformed alone is only a Warning, so the undeclared prefix must carry the Fail.
+    for body in [r#"<q:x a="R&D"/>"#, r#"<w:p q:a="R&D"/>"#] {
+        let mut d = Doc::minimal();
+        d.set("word/junk.xml", format!(r#"<j xmlns:w="{W_NS}">{body}</j>"#).into_bytes());
+        let report = validate(&d);
+        assert_finding(&report, "XML-UNDECLARED-PREFIX", Some("word/junk.xml"));
+        assert_ne!(report.verdict, Verdict::Pass, "{body}: {:?}", report.findings);
+    }
+}
+
+#[test]
+fn bad_reference_message_echoes_bounded_text() {
+    let long = "x".repeat(200);
+    let mut d = Doc::minimal();
+    d.set_document(&format!(r#"<w:p><w:pPr><w:pStyle w:val="&1{long};"/></w:pPr></w:p>"#));
+    let report = validate(&d);
+    let f = assert_finding(&report, "XML-MALFORMED", Some("word/document.xml"));
+    assert!(f.message.len() < 200, "{}", f.message);
+}
+
+#[test]
+fn undefined_entity_message_echoes_bounded_name() {
+    let long = "x".repeat(200);
+    let mut d = Doc::minimal();
+    d.set_document(&format!(r#"<w:p><w:pPr><w:pStyle w:val="&{long};"/></w:pPr></w:p>"#));
+    let report = validate(&d);
+    let f = assert_finding(&report, "XML-MALFORMED", Some("word/document.xml"));
+    assert!(f.message.contains("undefined entity reference"), "{}", f.message);
+    assert!(f.message.contains(&format!("&{}…;", "x".repeat(24))), "{}", f.message);
+    assert!(!f.message.contains(&"x".repeat(25)), "{}", f.message);
+}
+
+#[test]
+fn valid_references_in_attribute_values_are_not_malformed() {
+    let mut d = Doc::minimal();
+    d.set_document(r#"<w:p><w:pPr><w:pStyle w:val="R&amp;D &#38; &#x26; &lt;&gt;&quot;&apos;"/></w:pPr></w:p>"#);
+    let report = validate(&d);
+    assert!(!has(&report, "XML-MALFORMED"), "{:?}", report.findings);
+}
+
+#[test]
+fn xml_name_chars_in_attribute_reference_are_not_bare_ampersand() {
+    // U+203F is an XML NameChar but not Unicode-alphanumeric.
+    let mut d = Doc::minimal();
+    d.set_document("<w:p><w:pPr><w:pStyle w:val=\"&a\u{203F}b;\"/></w:pPr></w:p>");
+    let report = validate(&d);
+    assert!(!report.findings.iter().any(|f| f.message.contains("does not start a valid reference")), "{:?}", report.findings);
+}
+
+#[test]
+fn unexpanded_entity_in_attribute_value_leaves_coverage_note() {
+    let mut d = Doc::minimal();
+    for (entity, name, noted) in [(r#"<!ENTITY greet "hi"><!ENTITY alias "&greet;">"#, "alias", true), (r#"<!ENTITY greet "hi">"#, "greet", false)] {
+        d.set(
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE w:document [{entity}]><w:document xmlns:w="{W_NS}"><w:body><w:p><w:pPr><w:pStyle w:val="&{name};"/></w:pPr></w:p></w:body></w:document>"#
+            ),
+        );
+        let report = validate(&d);
+        assert!(!has(&report, "XML-MALFORMED"), "{entity}: {report:?}");
+        assert_eq!(report.coverage_notes.iter().any(|note| note.contains("was not expanded")), noted, "{entity}: {report:?}");
+    }
 }
 
 #[test]
