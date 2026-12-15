@@ -71,8 +71,12 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
         if app.windows.shown() != window {
             break;
         }
-        // The user's own Copy and Cut come first; the ones a synthetic step queued stay fenced (#10737).
-        let user_clip = matches!(e, EditorInput::Edit(EditCommand::Copy | EditCommand::Cut)) && app.canvas.user_clips > 0;
+        // The user's own Copy and Cut (Shift+Delete too) come first; the ones a synthetic step queued stay fenced (#10737).
+        let clip = matches!(
+            e,
+            EditorInput::Edit(EditCommand::Copy | EditCommand::Cut) | EditorInput::Delete { forward: true, by: Granularity::Unit, shift: true, .. }
+        );
+        let user_clip = clip && app.canvas.user_clips > 0;
         app.canvas.user_clips -= usize::from(user_clip);
         if stale_composition(app, e, &mut batch) {
             continue;
@@ -105,7 +109,7 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
             continue;
         }
         if user_clip {
-            app.with_synthetic_fence(ctx, false, |app| handle_input(app, ctx, pass, e, &mut batch));
+            app.with_pass_fence(ctx, |app| handle_input(app, ctx, pass, e, &mut batch));
         } else {
             handle_input(app, ctx, pass, e, &mut batch);
         }

@@ -287,6 +287,13 @@ impl WordApp {
         result
     }
 
+    /// Runs `f`, the clipboard sink of an action an event of this pass made (a key the page took, a click on a
+    /// dialog's button), fenced only by this pass's own synthetic input: the frame after a synthetic step stays
+    /// fenced for what that step queued, not for the user's own Copy and Cut (#10737).
+    pub(crate) fn with_pass_fence<R>(&mut self, ctx: &egui::Context, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.with_synthetic_fence(ctx, self.pass_synthetic, f)
+    }
+
     /// Before each frame's passes, from `embed::before_input`: runs the commands the runtime
     /// collected, binds the interface language, and returns the frame's input (root values,
     /// command states, host). It runs before `logic`, so what needs the frame's own flags
