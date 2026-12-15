@@ -1,5 +1,7 @@
 # MCP server
 
+> **Last updated:** 2026-12-15 · Windows smoke test for headless DOCX save, reopen and write confinement (#7717).
+
 > **Last updated:** 2026-12-09 · `insert_table` uses the normal table style when the imported document lacks GridTable1Light (#7669). Earlier: turning agents off in File › Options › Agents applies even while an agent sends input; with the flag, roots given to `mcp` are for headless work only and calls to the window work in its agent folders, as before. Earlier: `mcp` without the flag needs both roots also for the window, and goes to the window only when they are its agent folders (shared rule 18, RFC-0015 §6); two setups with the CLI alone: agents in the open window (File › Options › Agents › Let AI agents use this window, then `wordcraft-cli mcp`), or headless (`wordcraft-cli mcp --headless` with both roots). Earlier: command `format.set`/`para.set`/`styles.modify`/table-style `para` params refuse unknown field names, and a `null` keeps the current value (#8350). Earlier: agents in the open window (#8415); `--connect` is deprecated. Earlier: `wordcraft-cli mcp` starts only with both `--automation-read-root` and `--automation-write-root` (#7124, shared rule 18). Earlier: a `tools/call` with an extra top-level argument the tool's schema does not list still runs, while declared arguments are checked as before (#6972). Earlier: The protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
 
 WordCraft speaks the [Model Context Protocol](https://modelcontextprotocol.io) over stdio, so
@@ -110,6 +112,55 @@ changes by an agent](#tracked-changes-by-an-agent)).
 open window by itself. Until then it prints a note on standard error and is otherwise ignored.
 `wordcraft --control PORT` still starts a control channel for scripts and tests ([control
 protocol](control-protocol.md)); `mcp` doesn't use it, and it is not confined.
+
+### Windows smoke test
+
+Use a new empty folder for this test. The example reads from `C:\wc-smoke` and writes only
+to its `out` subfolder. Create both folders first. This lets the server read back its output
+while keeping a place to test a refused save. Substitute your own absolute paths throughout,
+including the path to the CLI built above.
+
+Choose **one** setup. For [Codex](https://developers.openai.com/codex/mcp/), add this to
+`config.toml`:
+
+```toml
+[mcp_servers.wordcraft_smoke]
+command = 'C:\wordcraft\target\release\wordcraft-cli.exe'
+args = ['mcp', '--headless', '--automation-read-root', 'C:\wc-smoke', '--automation-write-root', 'C:\wc-smoke\out']
+```
+
+For [Claude Code](https://code.claude.com/docs/en/mcp), use a test project's `.mcp.json`:
+
+```json
+{"mcpServers": {"wordcraft_smoke": {
+  "type": "stdio",
+  "command": "C:\\wordcraft\\target\\release\\wordcraft-cli.exe",
+  "args": ["mcp", "--headless", "--automation-read-root", "C:\\wc-smoke",
+           "--automation-write-root", "C:\\wc-smoke\\out"]
+}}}
+```
+
+In either client, or any stdio MCP client with the same arguments, start the server and
+check `tools/list` for the tools below. Call them in order using `tools/call` with the given
+`name` and `arguments`. Check the tool replies and the files on disk.
+
+| Name | Arguments | Expected result |
+|---|---|---|
+| `new_document` | `{"template":"blank"}` | A new document becomes active. |
+| `type_text` | `{"text":"Orchard sample 42"}` | The text is inserted. |
+| `inspect_document` | `{}` | `blocks[0].text` is `Orchard sample 42`. |
+| `save_document` | `{"path":"C:\\wc-smoke\\out\\sample.docx"}` | A nonempty DOCX appears in `out`. |
+| `save_document` | `{"path":"C:\\wc-smoke\\denied.docx"}` | `isError` is true, the message identifies the write root and no file appears. |
+
+**Restart the server process** with the same arguments. Opening a file that is still open
+can just reactivate its tab. A fresh process has to read the saved file.
+
+| Name | Arguments | Expected result |
+|---|---|---|
+| `open_document` | `{"path":"C:\\wc-smoke\\out\\sample.docx"}` | The saved document opens. |
+| `get_text` | `{}` | `text` contains `Orchard sample 42`. |
+
+Stop the test server, remove its configuration entry and delete the test folder when done.
 
 ## Delivery failures
 
