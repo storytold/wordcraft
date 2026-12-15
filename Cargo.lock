@@ -8689,6 +8689,7 @@ dependencies = [
 name = "wordcraft"
 version = "0.21.0"
 dependencies = [
+ "arboard",
  "craft",
  "craft-nightly",
  "craft-proof",
@@ -8716,6 +8717,7 @@ dependencies = [
 name = "wordcraft-cli"
 version = "0.21.0"
 dependencies = [
+ "craft-image-codecs",
  "craft-zip",
  "image",
  "serde_json",
@@ -8807,6 +8809,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "winapi-util",
  "wordcraft-doc",
  "wordcraft-docbin",
  "wordcraft-docx",

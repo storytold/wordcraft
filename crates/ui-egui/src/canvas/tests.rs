@@ -1476,9 +1476,9 @@ fn holding_command_over_a_link_shows_the_hand_cursor() {
 fn hiding_white_space_stacks_page_bands_and_keeps_hit_testing() {
     use egui::{Event, PointerButton};
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    // Page breaks inside one paragraph, as an opened file can have them; a typed one gets a paragraph of its own (#3403).
     for _ in 0..2 {
-        a.run("text.insert", json!({"text": "Page text"})).unwrap();
-        a.run("layout.break", json!({"kind": "page"})).unwrap();
+        a.run("text.insert", json!({"text": "Page text\u{000C}"})).unwrap();
     }
     a.run("text.insert", json!({"text": "Last page"})).unwrap();
     a.run("view.commentsPane", json!({"value": false})).unwrap();

@@ -10,9 +10,13 @@ Select Similar selects only the first matching run and returns every matching ra
 
 Recovery discovery no longer interrupts an explicitly created or opened document. Older copies remain in File › Recover, whose buttons use the interface palette. See [local recovery](recovery.md).
 
+> **Export folder update:** 2026-12-11 · Both File › Export choosers start PDF and other exports in the saved document’s folder (#7855).
+
 How WordCraft looks and feels next to Word: ribbon, dialogs, panes, keyboard, mouse and touch.
 Typing behaviour has its own checklist ([`typing-parity.md`](typing-parity.md)). All assets are our
 own (`AGENTS.md`: no Microsoft iconography, ever).
+
+> **Editing update:** 2026-12-11 · Picture Format distinguishes Corrections, Color and Transparency with dedicated icons (#9595). Table Layout › Cell Size applies wheel steps during the gesture and uses the field’s displayed precision to recognize an unchanged value (#9394, #9593). Accept follows the Reviewing Pane’s insertion label for doubly marked text, except at the source of a tracked move (#10076). Get the Missing Fonts tells readers to check their browser after Download (#10175).
 
 Document title opens Rename Document; the account badge opens Options › General for user name and initials. Saved documents retain their format and refuse conflicting names; desktop renaming requires a filesystem that supports hard links. Web renaming changes the next download name. An unsaved document's name is only the name Save suggests: its Title property is left alone.
 
@@ -85,9 +89,13 @@ Document title opens Rename Document; the account badge opens Options › Genera
 
 Save Changes exposes the document-specific question as an alert-dialog name and the loss warning plus any failed-save explanation as its description (#1015). Full-app AccessKit coverage checks the focused choice's dialog ancestry, all three choices and cancellation. This is accessibility-tree evidence; native Windows screen-reader and spoken VoiceOver verification remain pending. Visual layout, wording and save policy are unchanged.
 
+> **Browser export update:** 2026-12-11 · File › Export and File › Print send copies through the browser’s save service. The File page reports failed deliveries and warns if an export is already pending (#10291).
+
 The Language dialog reads effective character formatting, including document defaults, paragraph styles and character styles. Accepting it unchanged keeps inherited language and no-proof choices (#2717); explicit direct formatting still takes precedence. The "Apply to the whole document" check box sends `review.language` `scope: "document"`: every run and paragraph mark in the body, headers, footers, notes, comments, text boxes, table cells and glossary takes the language and/or no-proof, as one undo step with the selection unchanged (#3518). Only a clicked Do-not-check box is sent, so a language-only change leaves runs that differ elsewhere alone; while Track Changes and Track Formatting are on the glossary is skipped, as tracked formatting does not cover it. Other proofing and Windows-specific reports remain separate.
 
 The `table.sort` command requires an explicit `column` to be a non-negative JSON integer naming a column in the table, indexed from 0 (#5531). Omitting it still sorts by column 0. Invalid selectors return an error before changing rows or history; the Sort dialog and collation rules are unchanged.
+
+> **Table gridlines update:** 2026-12-11 · Table gridlines start hidden. Table Layout › View Gridlines shows the guides without printing them (#7990).
 
 ## Screen paper colors (#3398)
 
@@ -148,6 +156,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-03 | trivial | Navigation result refresh integrated with current engine tests and language packs (#4891); original search behavior retained |
 | 2026-10-29 | trivial | Navigation search results follow document edits without moving the caret or adding an undo step (#4891); readiness estimates unchanged |
 | 2026-11-15 | trivial | File › Options › Save: Default local file location supplies a fallback for Open and Save As (of a document that was never saved) in the system dialog and the built-in file browser. The chooser's remembered folder takes priority (#6721) |
+| 2026-12-11 | trivial | Both File › Export choosers start PDF and other exports in the saved document’s folder (#7855). |
 | 2026-12-04 | trivial | View › Window › Full Screen fills the screen and a maximized document window stays maximized on Windows again (#8838); v0.20.0 moved the window back to its normal place. |
 | 2026-11-27 | trivial | Tracked changes: resting the pointer on an insertion, deletion, move or formatting change shows a tip with its kind (Inserted, Deleted, Moved to, Moved from, Formatted), its author and, when it has one, its time (in local time for a change WordCraft made, which keeps its UTC time; for a file's own change that has only `w:date`, as written when that ends in `Z` or names no offset, and in local time when it names a `±HH:MM` offset); only for the changes Show Markup marks, and a link's tip comes first (#7887, `canvas::tests::markup::hovering_a_tracked_change_shows_its_author_and_time`) |
 | 2026-11-21 | minor | Page pictures are made exactly as many pixels each way as their place on screen once the view rests (the row "Page pictures at the screen's own scale" is now "…own size"): the first version, a pixel or two too large, was scaled by the shared painter and looked blurry. Also: stretched hinted text and synthetic bold are darkened correctly |
@@ -167,10 +176,12 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-10-28 | trivial | Screen readers: headings and list items are given AccessKit's zero-based level, so a Heading 1 reaches UI Automation as level 1 and a Heading 2 as level 2; they came one level too deep (#3173) |
 | 2026-11-16 | trivial | Insert › Shapes: the Arrow tile is drawn as the block arrow it inserts, from the outline the document draws it with, instead of a thin line with a head (#6768) |
 | 2026-11-15 | trivial | Get the Missing Fonts: a document opened from a file that is missing fonts their publisher gives away (Microsoft's Aptos family, Cascadia Code and Mono) brings up a box with a headline, a card to each download (its missing fonts, the fonts drawn instead, the publisher, a Download button that opens the publisher's page) and the two steps that add the download (Add Font… beside its step; the system's own way below); once per document, never for a new document or one a script opened. Don't show this again turns it off (File › Options › General turns it back on); the status bar's missing-fonts menu opens it by hand (`ui.dialog {"name":"fontDownload"}`). `font.missing` reports the same page as `download` |
+| 2026-12-11 | trivial | Updated Picture Format, Cell Size, revision acceptance and font download feedback. Accept removes tracked move sources (#10076). |
 | 2026-11-03 | trivial | Insert › Pictures and Paste: a picture fits where it goes, as in Word: the table cell's text area (a nested cell's too) when the caret is in a table, else its column of its own section, keeping its proportions; it used to take the first section's whole text width and run out of a cell (#5428) |
 | 2026-11-15 | trivial | Header/footer pictures: while editing the header or footer, a click on its Behind Text picture selects it wherever no header or footer text covers it: drawn down over the body (anchored in the header, positioned outside the band) or in a clear area inside the band. What counts as header or footer text is each line's own band (the width available to it, so a centred or right-aligned line covers the empty space beside its ink, while an indent or a float beside the line narrows it) plus a 40pt margin either side; a drag there moves it, and a right-click selects it so Reset Picture and Wrap Text act on it. Over header or footer text the click still goes to the text, and from the body a click there is still body text (`canvas::tests::header_picture_clear_of_header_text_is_selected_while_editing_the_header`, `canvas::tests::footer_picture_clear_of_footer_text_is_selected_while_editing_the_footer`, `canvas::tests::right_clicking_a_repeated_header_picture_selects_it_on_its_own_page`, `tests::header_text_covers_the_whole_band_of_centred_and_right_lines`) |
 | 2026-11-15 | trivial | File › Print opened again no longer shows how the last job went ("Print job submitted…", a failure): that was said once in the status bar. A failure that comes in while the page is open stays, and printer status (finding printers, none found) shows each time. Decided per window: a result a window never said (it arrived under File's other pages, or in another window) still shows there, and the shared message that `ui.printSettings` reports is never cleared |
 | 2026-11-14 | trivial | Save As and Export (also the formats on the Print page) offer Browse in WordCraft… on Linux/BSD, as Open does; exporting there lists Export's formats as the types, whose extension replaces a known document extension on the name; an export refusal or failure shows on the Export page, as Save As's does (#3535) |
+| 2026-12-11 | trivial | The browser reports pending and failed exports on the File page (#10291). |
 | 2026-11-16 | trivial | Language dialog whole-document OK: Do not check sent only when clicked; `review.language` document scope returns the caret result with `scope`; glossary skipped while tracking formatting (result says `glossarySkipped`) (#3518) |
 | 2026-11-14 | trivial | Language dialog: Apply to the whole document sets the proofing language or Do not check for every story (body, headers, footers, notes, comments, text boxes, tables, glossary) in one undo step; `review.language` takes `scope: "document"` (#3518) |
 | 2026-11-10 | trivial | Home Styles gallery previews invalidate cached raster textures when the font database changes (#5957) |
@@ -255,6 +266,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-10-21 | trivial | File › Recover uses the same fills and text colours as the other Backstage pages; it no longer draws black with forced white text in the light theme (#3243, part of #2348) |
 | 2026-10-21 | trivial | The ribbon's font name and size boxes, and the dropdown arrows beside them, say what they are to a screen reader (#3172) |
 | 2026-10-20 | trivial | Tables on the page: the move and resize handles show while the caret is in the table, not only under the pointer (#2428) |
+| 2026-12-11 | trivial | Table gridlines start hidden. Table Layout › View Gridlines shows the guides without printing them (#7990). |
 | 2026-10-20 | trivial | Closing the header or footer (Esc, Close Header and Footer) puts the caret back where it was in the body, not on page 1 (#3331) |
 | 2026-10-22 | trivial | File › Options disables the User name field while Restrict Editing is active (#3279 follow-up). |
 | 2026-10-20 | trivial | Read only and comments-only protection without an exception the author may edit grey out every edit, their tooltips saying why, and tracked-changes protection greys out Accept, Reject and Track Changes; what decides it is cached per document revision, so the ribbon doesn't walk the document on every frame |
