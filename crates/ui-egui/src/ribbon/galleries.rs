@@ -105,6 +105,8 @@ pub(crate) fn style_tile_image(doc: &Document, id: &str, ppp: f32, dark_page: bo
     let mut p = Paragraph::with_text(letters, sample);
     p.props.align = Some(wordcraft_doc::Align::Center);
     p.props.space_before = Some(0.0);
+    // Exact and at-least spacing put the extra room above the text, which would push the small sample off the tile.
+    p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Multiple(1.0));
     // Leave paper around the line so the crop can centre on the ink in either direction.
     let Some(img) = style_snippet(&Document::new(), p, 220.0, 40.0, ppp, 12.0, dark_page) else { return blank_image() };
     let mut img = fit_style_sample(img, ppp);
@@ -460,6 +462,26 @@ mod tests {
                 let bottom = rows.rev().position(|row| row.iter().any(|&px| px != paper)).expect("sample");
                 assert!(top.abs_diff(bottom) <= 1, "{id} has {top}px above and {bottom}px below at {ppp}x");
                 assert!((img.height() - top - bottom) as f32 >= 13.0 * ppp, "{id} letters are too small at {ppp}x");
+            }
+        }
+    }
+
+    #[test]
+    fn large_exact_line_spacing_still_shows_the_letters() {
+        let mut doc = Document::new();
+        let style = Arc::make_mut(&mut doc.styles).get_mut("Title").expect("built-in style");
+        style.chr.size = Some(40.0);
+        style.para.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(44.0));
+        let mut at_least = doc.clone();
+        let style = Arc::make_mut(&mut at_least.styles).get_mut("Title").expect("built-in style");
+        style.chr.size = Some(36.0);
+        style.para.line_spacing = Some(wordcraft_doc::props::LineSpacing::AtLeast(44.0));
+        for ppp in [1.0, 1.5] {
+            for doc in [&doc, &at_least] {
+                let img = style_tile_image(doc, "Title", ppp, false, false);
+                let paper = paper_color(&img);
+                let ink_rows = img.pixels.chunks_exact(img.width()).filter(|row| row.iter().any(|&px| px != paper)).count();
+                assert!(ink_rows as f32 >= 10.0 * ppp, "only {ink_rows} rows of ink at {ppp}x");
             }
         }
     }
