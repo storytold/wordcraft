@@ -5,7 +5,7 @@ use wordcraft_doc::math_edit::MathPos;
 use wordcraft_doc::para::{NBSP, OBJ};
 use wordcraft_doc::props::TextDirection;
 use wordcraft_doc::{InlineObject, Paragraph, Path, Pos, StoryRef};
-use wordcraft_layout::ViewMode;
+use wordcraft_layout::{Placed, ViewMode};
 
 use super::{parse_pos, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
@@ -111,8 +111,8 @@ fn rtl_para(s: &Session) -> bool {
 
 /// Is the caret's paragraph bidirectional (right to left, or with right-to-left text)? Arrow keys
 /// move visually there.
-fn bidi_para(s: &Session) -> bool {
-    s.doc.para_at(&s.sel.focus).is_some_and(|p| wordcraft_doc::bidi::has_rtl(&p.text) || s.doc.styles.resolve_para(&p.props).bidi)
+fn bidi_para(s: &Session, pos: &Pos) -> bool {
+    s.doc.para_at(pos).is_some_and(|p| wordcraft_doc::bidi::has_rtl(&p.text) || s.doc.styles.resolve_para(&p.props).bidi)
 }
 
 /// Left/Right: with a selection and no Shift, collapse to its edge.
@@ -167,7 +167,7 @@ fn lr_along(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
         s.goal_x = None;
         return sel_result(s);
     }
-    if bidi_para(s) {
+    if bidi_para(s, &s.sel.focus) {
         return visual_lr(s, v, is_left);
     }
     let from = s.sel.focus.clone();
@@ -181,7 +181,7 @@ fn lr_along(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
         return r;
     }
     s.goal_x = None;
-    let to = step_from_edge(s, &from, edge, is_left);
+    let to = step_from_edge(s, &from, edge, is_left, is_left);
     apply(s, to, ext);
     sel_result(s)
 }
@@ -215,15 +215,15 @@ fn visual_lr(s: &mut Session, v: &Value, is_left: bool) -> CmdResult {
         Some(wordcraft_layout::VisualStep::Edge { start, stop, last_line, rtl }) => {
             let at = |off| Pos { off, ..from.clone() };
             if is_left != rtl {
-                logical_step(s, &at(start), true)
+                logical_step(s, &at(start), true, is_left)
             } else if !last_line {
                 at(stop)
             } else {
                 let len = s.doc.para_at(&from).map_or(stop, |p| p.len());
-                logical_step(s, &at(len), false)
+                logical_step(s, &at(len), false, is_left)
             }
         }
-        None => logical_step(s, &from, is_left),
+        None => logical_step(s, &from, is_left, is_left),
     };
     apply(s, to, ext);
     sel_result(s)
@@ -272,12 +272,15 @@ fn logical_edge(s: &Session, from: &Pos, is_left: bool, hidden: wordcraft_layout
     from.off
 }
 
-fn logical_step(s: &Session, from: &Pos, is_left: bool) -> Pos {
+fn logical_step(s: &mut Session, from: &Pos, is_left: bool, visual_left: bool) -> Pos {
     let edge = logical_edge(s, from, is_left, s.layout_hides_deleted(from.story));
-    step_from_edge(s, from, edge, is_left)
+    step_from_edge(s, from, edge, is_left, visual_left)
 }
 
-fn step_from_edge(s: &Session, from: &Pos, edge: usize, is_left: bool) -> Pos {
+/// Step from `edge` one caret stop back or forward. `is_left` is the logical direction; when
+/// the step would leave a table cell, `visual_left` picks the cell on that visual side of the
+/// row instead of document paragraph order.
+fn step_from_edge(s: &mut Session, from: &Pos, edge: usize, is_left: bool, visual_left: bool) -> Pos {
     if let Some(para) = s.doc.para_at(from) {
         if is_left && edge > 0 {
             return Pos { off: para.prev_boundary(edge), ..from.clone() };
@@ -286,7 +289,50 @@ fn step_from_edge(s: &Session, from: &Pos, edge: usize, is_left: bool) -> Pos {
             return Pos { off: para.next_boundary(edge), ..from.clone() };
         }
     }
-    step_to_neighbor(s, from, is_left, !s.view.show_markup)
+    let logical = step_to_neighbor(s, from, is_left, !s.view.show_markup);
+    let Some((table, row, cell)) = from.path.cell() else { return logical };
+    // A real step to another paragraph of this cell stays in the cell. At the start or
+    // end of the story, though, step_to_neighbor returns the original position.
+    if logical.path != from.path && logical.path.cell().is_some_and(|(t, r, c)| t == table && r == row && c == cell) {
+        return logical;
+    }
+    // In ordinary text the logical step enters the first/last paragraph of the next
+    // cell. A hit at the old caret's height could skip several of those paragraphs.
+    if is_left == visual_left && !s.doc.table(from.story, &table).is_some_and(|t| t.props.bidi_visual) && !bidi_para(s, &logical) {
+        return logical;
+    }
+    visual_cell_neighbor(s, from, visual_left, &logical).unwrap_or(logical)
+}
+
+/// Enter the facing edge of the next cell on this visual side. Only compare cells
+/// belonging to the same story, table and row (paths can repeat across stories).
+fn visual_cell_neighbor(s: &mut Session, from: &Pos, left: bool, logical: &Pos) -> Option<Pos> {
+    let (table, row, cell) = from.path.cell()?;
+    let l = s.layout();
+    let caret = l.caret_on(from, s.page_hint)?;
+    let page = l.pages.get(caret.page)?;
+    let cells = || {
+        page.items.iter().chain(&page.header).chain(&page.footer).filter_map(|it| match it {
+            Placed::Cell { story, table: t, row: r, cell: c, rect, covered: false, .. } if *story == from.story && *t == table && *r == row => {
+                Some((*c, *rect, rect.x + rect.w / 2.0))
+            }
+            _ => None,
+        })
+    };
+    let (_, _, here) = cells().find(|(c, _, _)| *c == cell)?;
+    let target = cells()
+        .filter(|(c, _, mid)| *c != cell && if left { *mid < here } else { *mid > here })
+        .min_by(|a, b| (a.2 - here).abs().total_cmp(&(b.2 - here).abs()));
+    let Some((col, rect, _)) = target else {
+        // Don't bounce to the wrong side of the same row. A normal step across a row
+        // or out of the table still follows document order.
+        return logical.path.cell().is_some_and(|(t, r, _)| t == table && r == row).then(|| from.clone());
+    };
+    let inset = (rect.w / 2.0).min(1.0);
+    let x = if left { rect.right() - inset } else { rect.x + inset };
+    let y = (caret.top + caret.height / 2.0).max(rect.y).min(rect.bottom());
+    // A page hit can return a nearby line outside the target when the cell has no text on this page.
+    l.hit(caret.page, x, y, from.story).filter(|p| p.path.cell().is_some_and(|(t, r, c)| t == table && r == row && c == col))
 }
 
 fn step_to_neighbor(s: &Session, from: &Pos, is_left: bool, skip_deleted: bool) -> Pos {
