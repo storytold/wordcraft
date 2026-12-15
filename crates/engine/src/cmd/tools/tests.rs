@@ -358,6 +358,42 @@ fn compare_formatting_off_drops_an_inserted_paragraphs_section_break() {
     }
 }
 
+/// With `formatting: false`, a paragraph added at the end of a section arrives carrying the
+/// section's break (the revised file moved it there). Dropping that break must not remove the
+/// section: the original's break stays on the matched paragraph before it.
+#[test]
+fn compare_formatting_off_keeps_the_original_break_when_a_paragraph_is_added_at_section_end() {
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+
+    let header = |doc: &mut Document, text: &str| {
+        doc.add_part(wordcraft_doc::PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text(text, CharProps::default())))])
+    };
+    let with_break = |doc: &mut Document, idx: usize, h: u32| {
+        doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(idx)).unwrap().section =
+            Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h), ..Default::default() }, ..Default::default() }));
+    };
+    let mut orig = Document::from_text("A\nB");
+    let h1 = header(&mut orig, "H1");
+    with_break(&mut orig, 0, h1);
+    let mut rev = Document::from_text("A\nNEW\nB");
+    let h1_rev = header(&mut rev, "H1");
+    with_break(&mut rev, 1, h1_rev);
+
+    let tmp = TempTestDir::new("wc-compare-sect-fmt-off-end");
+    let rev_path = tmp.path("rev.docx");
+    crate::io::save_path(&rev_path, &rev).unwrap();
+
+    for cmd in ["review.acceptAll", "review.rejectAll"] {
+        let mut s = Session::new(orig.clone());
+        s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "formatting": false})).unwrap();
+        assert_eq!(s.doc.sections().len(), 2, "{cmd}: the original's section survives the compare");
+        s.run(cmd, &json!({})).unwrap();
+        let sections = s.doc.sections();
+        assert_eq!(sections.len(), 2, "{cmd}: section count after resolving");
+        assert!(sections[0].1.headers.default.is_some(), "{cmd}: the first section keeps its header");
+    }
+}
+
 #[test]
 fn compare_keeps_terminal_paragraph_when_insertion_accepted_or_deletion_rejected() {
     // Inserted last paragraph: accepting keeps it whole.
