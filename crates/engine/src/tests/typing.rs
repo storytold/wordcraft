@@ -4176,6 +4176,40 @@ fn a_break_on_a_selected_picture_goes_in_front_of_it() {
 }
 
 #[test]
+fn insert_page_break_commands_keep_selected_pictures_and_shapes() {
+    use wordcraft_doc::para::{OBJ, PAGE_BREAK};
+
+    for (command, breaks) in [("insert.pageBreak", 1), ("insert.blankPage", 2)] {
+        for kind in ["picture", "shape"] {
+            let mut s = Session::new(wordcraft_doc::Document::from_text("One\nTwo"));
+            s.sel = crate::Selection::caret(Pos::body(1, 0));
+            if kind == "picture" {
+                run(&mut s, "insert.picture", json!({"data": crate::cmd::insert::base64_encode(&crate::tests::tiny_png()), "width": 50}));
+            } else {
+                run(&mut s, "insert.shape", json!({"kind": "rectangle"}));
+            }
+            let before_doc = s.doc.clone();
+            let before_sel = s.sel.clone();
+            let object = crate::cmd::objects::object_selection(&s).map(|(_, o)| o.clone()).expect("the inserted object is selected");
+            let undo_depth = s.undo_depth();
+
+            run(&mut s, command, json!({}));
+
+            let expected = vec!["One".to_string()]
+                .into_iter()
+                .chain(std::iter::repeat_n(PAGE_BREAK.to_string(), breaks))
+                .chain([format!("{OBJ}Two")])
+                .collect::<Vec<_>>();
+            assert_eq!(paras(&s).into_iter().map(|p| p.0).collect::<Vec<_>>(), expected, "{command}, {kind}");
+            assert_eq!(crate::cmd::objects::object_selection(&s).map(|(_, o)| o), Some(&object), "{command} keeps the same {kind} selected");
+            assert_eq!(s.undo_depth(), undo_depth + 1, "{command} is one undo step");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!((&s.doc, &s.sel), (&before_doc, &before_sel), "Undo restores the {kind} and neighboring text");
+        }
+    }
+}
+
+#[test]
 fn a_break_on_a_picture_in_a_picture_control_keeps_the_picture_selected() {
     // The break goes in front of the control, and the picture (not the control's start) stays
     // selected (#4126).
