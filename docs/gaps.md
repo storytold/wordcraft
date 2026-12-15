@@ -18,6 +18,7 @@
 
 > **Page Setup update:** 2026-11-07 · Page Setup number boxes keep long input inside the field, including accepted margin values after focus leaves (#5650); accepted ranges and readiness estimates are unchanged.
 
+> **ODT table spacing:** 2026-12-11 · Keep with next counts the space above an in-flow table (#8395).
 > **Floating anchor row segments:** 2026-11-07 · A floating anchor after a manual page/column break counts visible content on the far side of the same wrapped row. Marker-only cover anchors retain their previous-page rule. Synthetic picture spacing, placement and history controls; no new native Word measurement. Readiness estimates unchanged.
 
 > **Browser export update:** 2026-12-11 · File › Export and File › Print send copies through the browser’s save service. The File page reports failed deliveries and warns if an export is already pending (#10291). Save As and saving a range of pages as PDF are separate actions.
@@ -260,6 +261,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | Date | Change | Summary |
 |---|---|---|
 | 2026-11-27 | trivial | #4 narrowed: contextual spacing reaches across a continuous section break mid-page, both sides of the gap; balanced columns after it start and end with the moved top (#5455) |
+| 2026-12-11 | trivial | Gap 19 narrowed. A kept caption moves with its ODT table when the top margin would push the first row onto the next page (#8395). |
 | 2026-11-08 | trivial | #4 narrowed: a cell's empty end mark pushed below the floating table it anchors adds no line unless it shows a number or bullet, shading or a border, or its float was raised above text before it in the cell (#5458); readiness estimates unchanged |
 | 2026-10-28 | trivial | headless MCP region initialization matches the CLI, #4728; readiness estimates unchanged |
 | 2026-11-03 | trivial | Single replacement preserves selection-limited and cleared Navigation results (#4891); replacement movement and whole-story counts unchanged |
