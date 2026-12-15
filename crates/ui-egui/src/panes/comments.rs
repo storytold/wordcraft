@@ -1,18 +1,17 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use craft::behavior::{EditEvent, IconId, Selection};
 use craft::review::ThreadId;
 use craft::review::ui::CommentsPanelState;
 use craft::theme::variant::Variant;
 use craft::ui::buttons::{Button, IconButton};
-use craft::ui::contract::{Bind, Props, Show, ShowContainer, Sizing, Trigger};
+use craft::ui::contract::{Bind, Gap, Pad, Props, Show, ShowContainer, Sizing, Trigger};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::focus::{self, FocusTarget};
-use craft::ui::sections::GroupBox;
-use craft::ui::style::TypeRole;
+use craft::ui::style::{SurfaceKind, TypeRole};
 use craft::ui::text::TextField;
 use egui::Ui;
 use serde_json::{Value, json};
@@ -32,24 +31,60 @@ enum CommentFilterMode {
 }
 
 /// Draws the Comments pane (#10944): header bar with New Comment, thread count and Active/Resolved
-/// filter menu, followed by grouped thread cards with collapsible multi-reply chains.
+/// filter menu, followed by grouped thread cards with active/inactive emphasis and collapsible replies.
 pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
     let list = app.session.run("review.comments", &json!({})).unwrap_or_default();
     // Comment ids are the document's own; another window's document has the same ones.
     let document = app.session.document_id();
     let filter_key = egui::Id::unique(("comments_pane_filter", document));
     let mut filter = ui.data(|d| d.get_temp::<CommentFilterMode>(filter_key)).unwrap_or_default();
+    let active_key = egui::Id::unique(("comments_pane_active", document));
+    let mut active_id = ui.data(|d| d.get_temp::<Option<u32>>(active_key)).flatten();
+
+    // If a new unresolved comment is waiting for focus while ResolvedOnly hides it, reveal it first.
+    if filter == CommentFilterMode::ResolvedOnly
+        && let Some((doc, cid)) = app.canvas.pending_comment_focus
+        && doc == document
+        && app.session.doc.comments.get(&cid).is_some_and(|c| !c.resolved)
+    {
+        filter = CommentFilterMode::All;
+    }
 
     let entries: Vec<Value> = list.as_array().cloned().unwrap_or_default();
     let mut by_id: HashMap<u32, Value> = HashMap::with_capacity(entries.len());
+    let mut order: Vec<u32> = Vec::with_capacity(entries.len());
     let mut roots: Vec<u32> = Vec::new();
     for entry in entries {
-        let id = entry.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+        let Some(id) = entry.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) else {
+            continue;
+        };
         let is_reply = app.session.doc.comments.get(&id).and_then(|c| c.parent).is_some_and(|p| app.session.doc.comments.contains_key(&p));
         if !is_reply {
             roots.push(id);
         }
+        order.push(id);
         by_id.insert(id, entry);
+    }
+    let mut covered: HashSet<u32> = HashSet::with_capacity(order.len());
+    let mut thread_map: HashMap<u32, Vec<u32>> = HashMap::with_capacity(roots.len());
+    for &root_id in &roots {
+        covered.insert(root_id);
+        let desc = replies(&app.session.doc, root_id);
+        for &rid in &desc {
+            covered.insert(rid);
+        }
+        thread_map.insert(root_id, desc);
+    }
+    // Promote any remaining entry (e.g. a parent cycle without an external root) so nothing is dropped.
+    for id in order {
+        if covered.insert(id) {
+            let desc = replies(&app.session.doc, id);
+            for &rid in &desc {
+                covered.insert(rid);
+            }
+            thread_map.insert(id, desc);
+            roots.push(id);
+        }
     }
 
     let visible: Vec<u32> = roots
@@ -65,12 +100,32 @@ pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
         })
         .collect();
 
+    if let Some((doc, cid)) = app.canvas.pending_comment_focus
+        && doc == document
+    {
+        let focus_root = thread_root(&app.session.doc, cid);
+        if visible.contains(&focus_root) {
+            active_id = Some(focus_root);
+        }
+    }
+    if active_id.is_none_or(|id| !visible.contains(&id)) {
+        active_id = visible.first().copied();
+    }
+
     let count_label =
         if visible.len() == 1 { tl!("1 item").to_owned() } else { crate::i18n::fmt(tl!("{n} items"), &[("n", &visible.len().to_string())]) };
 
     Row::new().wrap(true).show(ui, |ui, _| {
-        if Button::new(tl!("New Comment").to_owned()).icon(IconSpec::svg(IconId::new("newComment"))).show(ui).clicked() {
-            let _ = app.run("review.newComment", json!({"text": ""}));
+        if Button::new(tl!("New Comment").to_owned()).icon(IconSpec::svg(IconId::new("newComment"))).show(ui).clicked()
+            && let Ok(created) = app.run("review.newComment", json!({"text": ""}))
+        {
+            if filter == CommentFilterMode::ResolvedOnly {
+                filter = CommentFilterMode::All;
+            }
+            if let Some(new_id) = created.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) {
+                active_id = Some(new_id);
+            }
+            ui.ctx().request_repaint();
         }
         Text::new(count_label.clone()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
         let filter_btn = IconButton::new(IconSpec::svg(IconId::new("funnel")))
@@ -93,6 +148,7 @@ pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
     ui.data_mut(|d| d.insert_temp(filter_key, filter));
 
     if visible.is_empty() {
+        ui.data_mut(|d| d.insert_temp(active_key, active_id));
         let empty = if roots.is_empty() { tl!("No comments yet.") } else { tl!("No comments match this filter.") };
         Text::new(empty.to_owned()).shade(Shade::Muted).show(ui);
         return;
@@ -103,22 +159,62 @@ pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
         for &root_id in &visible {
             let Some(c) = by_id.get(&root_id) else { continue };
             let author = c.get("author").and_then(Value::as_str).unwrap_or("").to_owned();
+            let card_label = if author.is_empty() { tl!("Author").to_owned() } else { author };
             let resolved = c.get("resolved").and_then(Value::as_bool).unwrap_or(false);
-            let thread_replies = replies(&app.session.doc, root_id);
-            GroupBox::new(author, None).show(ui, |ui, _| {
-                card(app, ui, root_id, resolved, &thread_replies, kept_draft);
-            });
+            let thread_replies = thread_map.get(&root_id).map(Vec::as_slice).unwrap_or(&[]);
+            let is_active = active_id == Some(root_id);
+            let surface = if is_active { SurfaceKind::Raised } else { SurfaceKind::Sunken };
+            let pad = if is_active { Pad::Regular } else { Pad::Control };
+            let thread = ThreadCard { id: root_id, author: &card_label, resolved, replies: thread_replies, kept_draft, active: is_active };
+            let mut activated = false;
+            Stack::new()
+                .id_salt(("comment_card", document, root_id))
+                .label(card_label.clone())
+                .surface(surface)
+                .pad(pad)
+                .gap(Gap::Tight)
+                .fill_width()
+                .senses_surface()
+                .show(ui, |ui, cx| {
+                    if cx.surface_clicked() {
+                        activated = true;
+                    }
+                    if card(app, ui, &thread) {
+                        activated = true;
+                    }
+                });
+            if activated {
+                active_id = Some(root_id);
+            }
         }
     });
+    ui.data_mut(|d| d.insert_temp(active_key, active_id));
+}
+
+/// Inputs for rendering one thread card in the Comments pane.
+struct ThreadCard<'a> {
+    id: u32,
+    author: &'a str,
+    resolved: bool,
+    replies: &'a [u32],
+    kept_draft: Option<u32>,
+    active: bool,
 }
 
 /// One thread's card: the root comment, collapsible replies (showing root + expander + latest when
-/// 2+ replies exist), and its actions (keeping Resolve / Reopen as a first-class workflow).
-fn card(app: &mut WordApp, ui: &mut Ui, id: u32, resolved: bool, thread_replies: &[u32], kept_draft: Option<u32>) {
+/// 2+ replies exist), and its actions (keeping Resolve / Reopen reachable on every card while
+/// showing the inline Reply box and Delete actions on the active card). Returns whether the card
+/// was interacted with to become active.
+fn card(app: &mut WordApp, ui: &mut Ui, thread: &ThreadCard<'_>) -> bool {
+    let ThreadCard { id, author, resolved, replies: thread_replies, kept_draft, active: is_active } = *thread;
     let document = app.session.document_id();
     let when = app.session.doc.comments.get(&id).map(crate::local_time::comment_time).unwrap_or_default();
+    let mut activated = false;
     Row::new().wrap(true).show(ui, |ui, _| {
-        Text::new(when.clone()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+        Text::new(author.to_owned()).role(TypeRole::BodyStrong).show(ui);
+        if !when.is_empty() {
+            Text::new(when.clone()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+        }
         if resolved {
             Text::new(tl!("Resolved").to_owned()).role(TypeRole::Caption).show(ui);
         }
@@ -126,14 +222,17 @@ fn card(app: &mut WordApp, ui: &mut Ui, id: u32, resolved: bool, thread_replies:
     if kept_draft == Some(id) {
         Text::new(tl!("Reopen this comment to recover its draft.").to_owned()).show(ui);
     }
-    comment_field(app, ui, document, id, resolved, kept_draft.is_some());
+    if comment_field(app, ui, document, id, resolved, kept_draft.is_some()) {
+        activated = true;
+    }
 
     if !thread_replies.is_empty() {
         let expand_key = egui::Id::unique(("comment_thread_expanded", document, id));
         let mut expanded = ui.data(|d| d.get_temp::<bool>(expand_key)).unwrap_or(false);
         // Never hide an intermediate reply that currently holds an edit draft.
         let hidden_range = if thread_replies.len() >= 2 { &thread_replies[..thread_replies.len() - 1] } else { &[] };
-        if hidden_range.iter().any(|rid| app.canvas.comment_draft_id == Some(*rid) || kept_draft == Some(*rid)) {
+        let draft_requires_expand = hidden_range.iter().any(|rid| app.canvas.comment_draft_id == Some(*rid) || kept_draft == Some(*rid));
+        if draft_requires_expand {
             expanded = true;
         }
         if thread_replies.len() >= 2 && !expanded {
@@ -143,56 +242,67 @@ fn card(app: &mut WordApp, ui: &mut Ui, id: u32, resolved: bool, thread_replies:
             Divider::horizontal().show(ui);
             if Button::new(more_label).variant(Variant::GHOST).show(ui).clicked() {
                 expanded = true;
+                activated = true;
             }
-            if let Some(&last_reply) = thread_replies.last() {
-                reply_row(app, ui, document, last_reply, resolved, kept_draft);
+            if let Some(&last_reply) = thread_replies.last()
+                && reply_row(app, ui, document, last_reply, resolved, kept_draft, is_active)
+            {
+                activated = true;
             }
         } else {
             if thread_replies.len() >= 2 {
                 Divider::horizontal().show(ui);
-                if Button::new(tl!("Hide replies").to_owned()).variant(Variant::GHOST).show(ui).clicked() {
+                if Button::new(tl!("Hide replies").to_owned()).variant(Variant::GHOST).enabled(!draft_requires_expand).show(ui).clicked()
+                    && !draft_requires_expand
+                {
                     expanded = false;
+                    activated = true;
                 }
             }
             for &rid in thread_replies {
                 Divider::horizontal().show(ui);
-                reply_row(app, ui, document, rid, resolved, kept_draft);
+                if reply_row(app, ui, document, rid, resolved, kept_draft, is_active) {
+                    activated = true;
+                }
             }
         }
         ui.data_mut(|d| d.insert_temp(expand_key, expanded));
     }
 
-    let open_key = egui::Id::unique(("comment_reply_open", document, id));
-    let mut replying = ui.data(|d| d.get_temp::<bool>(open_key)).unwrap_or(false);
+    let action_variant = if is_active { Variant::SECONDARY } else { Variant::GHOST };
     Row::new().wrap(true).show(ui, |ui, _| {
-        if Button::new(tl!("Go to").to_owned()).show(ui).clicked() {
+        if Button::new(tl!("Go to").to_owned()).variant(action_variant).show(ui).clicked() {
             // A reply without its own markers goes to the text of the comment it answers.
             if let Some(pos) = crate::canvas::go_to_anchor(&app.session, id) {
                 let _ = app.run("caret.set", json!({"pos": wordcraft_engine::cmd::pos_json(&pos)}));
             }
             crate::canvas::select_pane_comment(app, id, true);
+            activated = true;
         }
-        if Button::new(tl!("Reply").to_owned()).show(ui).clicked() {
-            replying = true;
-            ui.data_mut(|d| d.insert_temp(open_key, true));
-            // The field is shown later in this pass, where the focus service applies the request.
-            focus::request(ui.ctx(), FocusTarget::Id(reply_id(document, id)));
-        }
-        if Button::new(if resolved { tl!("Reopen") } else { tl!("Resolve") }.to_owned()).show(ui).clicked() {
+        if Button::new(if resolved { tl!("Reopen") } else { tl!("Resolve") }.to_owned()).variant(action_variant).show(ui).clicked() {
             let _ = app.run("review.resolveComment", json!({"id": id}));
+            activated = true;
         }
-        if Button::new(tl!("Delete").to_owned()).show(ui).clicked() {
-            let _ = app.run("review.deleteComment", json!({"id": id}));
+        if is_active {
+            if Button::new(tl!("Reply").to_owned()).show(ui).clicked() {
+                // The inline reply field below receives the focus request in this pass.
+                focus::request(ui.ctx(), FocusTarget::Id(reply_id(document, id)));
+            }
+            if Button::new(tl!("Delete").to_owned()).show(ui).clicked() {
+                let _ = app.run("review.deleteComment", json!({"id": id}));
+            }
         }
     });
-    if replying && reply_field(app, ui, document, id) {
-        ui.data_mut(|d| d.remove::<bool>(open_key));
+    if is_active {
+        let _ = reply_field(app, ui, document, id);
     }
+    activated
 }
 
-/// One reply inside a thread's card: author, local time, editable field and Delete action.
-fn reply_row(app: &mut WordApp, ui: &mut Ui, document: u64, rid: u32, resolved: bool, kept_draft: Option<u32>) {
-    let Some(comment) = app.session.doc.comments.get(&rid) else { return };
+/// One reply inside a thread's card: author, local time, editable field and applicable actions.
+fn reply_row(app: &mut WordApp, ui: &mut Ui, document: u64, rid: u32, root_resolved: bool, kept_draft: Option<u32>, is_active: bool) -> bool {
+    let Some(comment) = app.session.doc.comments.get(&rid) else { return false };
+    let reply_resolved = comment.resolved;
     let author = if comment.author.is_empty() { tl!("Author").to_owned() } else { comment.author.clone() };
     let when = crate::local_time::comment_time(comment);
     Row::new().wrap(true).show(ui, |ui, _| {
@@ -200,14 +310,26 @@ fn reply_row(app: &mut WordApp, ui: &mut Ui, document: u64, rid: u32, resolved: 
         if !when.is_empty() {
             Text::new(when.clone()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
         }
+        if reply_resolved && !root_resolved {
+            Text::new(tl!("Resolved").to_owned()).role(TypeRole::Caption).show(ui);
+        }
     });
     if kept_draft == Some(rid) {
         Text::new(tl!("Reopen this comment to recover its draft.").to_owned()).show(ui);
     }
-    comment_field(app, ui, document, rid, resolved, kept_draft.is_some());
-    if Button::new(tl!("Delete").to_owned()).variant(Variant::GHOST).show(ui).clicked() {
-        let _ = app.run("review.deleteComment", json!({"id": rid}));
+    let mut activated = comment_field(app, ui, document, rid, reply_resolved, kept_draft.is_some());
+    if is_active || (reply_resolved && !root_resolved) {
+        Row::new().wrap(true).show(ui, |ui, _| {
+            if reply_resolved && !root_resolved && Button::new(tl!("Reopen").to_owned()).variant(Variant::GHOST).show(ui).clicked() {
+                let _ = app.run("review.resolveComment", json!({"id": rid}));
+                activated = true;
+            }
+            if is_active && Button::new(tl!("Delete").to_owned()).variant(Variant::GHOST).show(ui).clicked() {
+                let _ = app.run("review.deleteComment", json!({"id": rid}));
+            }
+        });
     }
+    activated
 }
 
 /// What has been typed in the pane's comment and reply fields but not yet written to the document (#1348).
@@ -238,11 +360,21 @@ fn message_id(doc: &Document, root: u32, index: usize) -> Option<u32> {
     }
 }
 
-/// The ids of the replies to `root`, in id order.
+/// All descendant reply ids of `root`, in id order, with cycle protection.
 fn replies(doc: &Document, root: u32) -> Vec<u32> {
-    let mut replies: Vec<u32> = doc.comments.iter().filter(|(_, c)| c.parent == Some(root)).map(|(id, _)| *id).collect();
-    replies.sort_unstable();
-    replies
+    let mut seen = BTreeSet::from([root]);
+    let mut queue = VecDeque::from([root]);
+    let mut out = Vec::new();
+    while let Some(parent) = queue.pop_front() {
+        for (&id, c) in &doc.comments {
+            if c.parent == Some(parent) && seen.insert(id) {
+                out.push(id);
+                queue.push_back(id);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
 }
 
 /// The pending draft of comment `id`'s text in the open document, if any.
@@ -338,8 +470,8 @@ const FIELD_LINES: usize = 2;
 /// An open comment's text is editable in place. Typing stays in a draft until the field's value lands (focus leaves it);
 /// then [`commit_comment`] writes it back with one `review.editComment`, so each editing session is one undo step.
 /// Escape gives back the text from before, so the draft goes.
-fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolved: bool, draft_blocked: bool) {
-    let Some(part) = app.session.doc.comments.get(&id).map(|c| c.part) else { return };
+fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolved: bool, draft_blocked: bool) -> bool {
+    let Some(part) = app.session.doc.comments.get(&id).map(|c| c.part) else { return false };
     let draft = if resolved { None } else { draft_of(app, id) };
     let shown = draft.unwrap_or_else(|| app.session.doc.plain_text(StoryRef::Part(part)));
     // Resolved text stays visible, but the card cannot start or commit an edit until reopened.
@@ -359,9 +491,10 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolve
         .enabled(editable)
         .show(ui);
     // A click or Tab into the card's text picks its comment, so its range is outlined on the page (#10108).
-    pick_while_focused(app, ui, field, id);
+    let arrived = pick_while_focused(app, ui, field, id);
+    let clicked_readonly = !editable && ui.input(|i| i.pointer.primary_clicked()) && ui.rect_contains_pointer(out.response.rect);
     if resolved || draft_blocked {
-        return;
+        return arrived || clicked_readonly;
     }
     for event in out.events.iter() {
         match event {
@@ -377,13 +510,15 @@ fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolve
             _ => {}
         }
     }
+    arrived
 }
 
 /// Picks comment `id` while its card's `field` has the focus. Each arrival of the focus announces it again, though the
 /// comment is already picked, so a return to the card is heard as the first visit was; the frames it stays are silent.
-fn pick_while_focused(app: &mut WordApp, ui: &Ui, field: egui::Id, id: u32) {
+/// Returns whether focus arrived at `field` in this pass.
+fn pick_while_focused(app: &mut WordApp, ui: &Ui, field: egui::Id, id: u32) -> bool {
     if !focus::has(ui.ctx(), field) {
-        return;
+        return false;
     }
     let pass = ui.ctx().cumulative_pass_nr();
     let key = field.with("focused_pass");
@@ -395,6 +530,7 @@ fn pick_while_focused(app: &mut WordApp, ui: &Ui, field: egui::Id, id: u32) {
     // Focused in this pass or the one before: the focus stayed.
     let arrived = !before.is_some_and(|before| before.saturating_add(1) >= pass);
     crate::canvas::select_pane_comment(app, id, arrived);
+    arrived
 }
 
 /// Write a comment's draft text back, when it has one that differs from the comment. The draft
@@ -433,12 +569,9 @@ fn edit_params(doc: &Document, id: u32, text: &str) -> Result<Option<Value>, Str
     Ok(Some(json!({"id": id, "text": text})))
 }
 
-/// The comment a reply to `id` answers: replies to a reply join its thread.
+/// The root comment of `id`'s discussion: replies to a reply walk up to the thread root with cycle protection.
 fn thread_root(doc: &Document, id: u32) -> u32 {
-    match doc.comments.get(&id).and_then(|c| c.parent) {
-        Some(p) if doc.comments.contains_key(&p) => p,
-        _ => id,
-    }
+    discussion_root(doc, id)
 }
 
 /// The id of comment `id`'s reply field, so the Reply button can ask for its focus.
