@@ -306,18 +306,8 @@ fn text_only_edit_in_vml_shape_keeps_vml_without_spurious_fill() {
     ));
     let mut d = read_body(&body);
     let story_id = objects(&d)[0].text_box().expect("vml textbox story");
-    d.revisions.push(wordcraft_doc::Revision {
-        kind: wordcraft_doc::RevisionKind::Delete,
-        author: "Reviewer".into(),
-        date: "2026-11-29T00:00:00Z".into(),
-        move_name: None,
-    });
-    d.revisions.push(wordcraft_doc::Revision {
-        kind: wordcraft_doc::RevisionKind::Insert,
-        author: "Reviewer".into(),
-        date: "2026-11-29T00:00:00Z".into(),
-        move_name: None,
-    });
+    d.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "Reviewer", "2026-11-29T00:00:00Z"));
+    d.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Insert, "Reviewer", "2026-11-29T00:00:00Z"));
     let mut p = Paragraph::new();
     let _ = p.insert_text(0, "Status ", &wordcraft_doc::CharProps::default());
     let at = p.len();
@@ -445,18 +435,8 @@ fn duplicate_vml_shape_ids_are_uniquified_on_save() {
         r#"</v:rect>"#,
     ));
     let mut d = read_body(&body);
-    d.revisions.push(wordcraft_doc::Revision {
-        kind: wordcraft_doc::RevisionKind::Delete,
-        author: "Reviewer".into(),
-        date: "2026-11-29T00:00:00Z".into(),
-        move_name: None,
-    });
-    d.revisions.push(wordcraft_doc::Revision {
-        kind: wordcraft_doc::RevisionKind::Insert,
-        author: "Reviewer".into(),
-        date: "2026-11-29T00:00:00Z".into(),
-        move_name: None,
-    });
+    d.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "Reviewer", "2026-11-29T00:00:00Z"));
+    d.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Insert, "Reviewer", "2026-11-29T00:00:00Z"));
     // Duplicate the shape with one copy deleted and one copy inserted, sharing the same VML id/spid.
     let orig = objects(&d)[0].clone();
     let mut copy = orig.clone();
