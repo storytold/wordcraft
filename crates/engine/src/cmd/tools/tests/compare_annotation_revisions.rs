@@ -274,6 +274,46 @@ fn save_temp_json(tag: &str, doc: &Document) -> std::path::PathBuf {
 }
 
 #[test]
+fn compare_equal_text_bounds_format_revision_lookup_work() {
+    use super::super::compare::FMT_REVISION_VISITS;
+
+    const PARAGRAPHS: u32 = 256;
+    let mut revised = Document::from_text(&vec!["a"; PARAGRAPHS as usize].join("\n"));
+    let mut original = revised.clone();
+    for (rev, block) in (0..PARAGRAPHS).zip(&mut original.body) {
+        original.revisions.push(Revision::new(RevisionKind::Insert, "SourceAuthor", "2026-01-01T00:00:00Z"));
+        let Block::Para(para) = Arc::make_mut(block) else { panic!("expected paragraph") };
+        para.runs[0].props.ins = Some(rev);
+    }
+
+    for (tag, edit) in [("fmt-lookup-unchanged", false), ("fmt-lookup-edit", true)] {
+        if edit {
+            let Block::Para(para) = Arc::make_mut(revised.body.last_mut().unwrap()) else { panic!("expected paragraph") };
+            para.runs[0].props.bold = Some(true);
+        }
+        let path = save_temp_json(tag, &revised);
+        let mut session = Session::new(original.clone());
+        FMT_REVISION_VISITS.set(0);
+        let result = session.run("review.compare", &json!({"path": path, "formatting": true, "author": "CompareAuthor"}));
+        let _ = std::fs::remove_file(path);
+        assert_eq!(result.unwrap()["changes"], usize::from(edit), "{tag}");
+        // At most one pass over the source history plus Compare's Insert and Delete entries.
+        let visits = FMT_REVISION_VISITS.get();
+        assert!(visits <= original.revisions.len() + 2, "{tag}: visited {visits} revision entries");
+        assert_eq!(session.doc.revisions.iter().filter(|r| r.kind == RevisionKind::Format).count(), usize::from(edit), "{tag}");
+        if edit {
+            let props = &session.doc.body.last().unwrap().as_para().unwrap().runs[0].props;
+            assert_eq!(props.bold, Some(true));
+            let change = props.fmt_change.as_ref().unwrap();
+            assert_eq!(change.old.bold, None);
+            let revision = &session.doc.revisions[change.rev as usize];
+            assert_eq!(revision.kind, RevisionKind::Format);
+            assert_eq!(revision.author, "CompareAuthor");
+        }
+    }
+}
+
+#[test]
 fn revision_index_walker_catches_dangling_annotation_indices() {
     let mut doc = Document::from_text("Base");
     doc.revisions = source_revisions(2); // valid indices: 0, 1

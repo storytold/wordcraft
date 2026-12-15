@@ -87,11 +87,11 @@ struct DiffCtx<'a> {
     table_fallbacks: &'a mut usize,
     changes: usize,
     plain_revised: bool,
-    /// The document's formatting-revision index for this compare's author/date, resolved once:
-    /// revision entries are only ever appended during a compare, so the index stays valid, and
-    /// re-scanning the table for every formatting change is quadratic when a matching entry
-    /// sits far from the end (e.g. a pre-existing entry followed by many inserted revisions).
+    /// The document's formatting-revision index for this compare's author/date, once materialized.
     fmt_rev: Option<u32>,
+    /// The result of the one-time lookup for the compare's formatting revision. `Some(None)` is
+    /// a cached miss; its prospective index is the current revision-table length.
+    fmt_candidate: Option<Option<u32>>,
 }
 
 impl DiffCtx<'_> {
@@ -215,6 +215,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
             changes: 0,
             plain_revised,
             fmt_rev: None,
+            fmt_candidate: None,
         };
         let out = diff_blocks(&mut s.doc, &old, &new, &mut ctx, 0)?;
         if compare_notes {
@@ -722,15 +723,7 @@ fn push_planned_piece<'a>(
 ///
 /// Returns `(result_paragraph, recorded_change)`.
 fn compare_equal_text_formatting(doc: &mut Document, pa: &Paragraph, pb: &Paragraph, ctx: &mut DiffCtx<'_>) -> Result<(Paragraph, bool), CmdError> {
-    let candidate_fmt_rev: u32 = ctx
-        .fmt_rev
-        .or_else(|| {
-            doc.revisions
-                .iter()
-                .rposition(|r| r.kind == RevisionKind::Format && r.author == ctx.author && r.instant() == ctx.date)
-                .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
-        })
-        .unwrap_or_else(|| u32::try_from(doc.revisions.len()).unwrap_or(u32::MAX));
+    let candidate_fmt_rev = candidate_fmt_revision(doc, ctx);
 
     let mut pieces: Vec<PlannedRunPiece<'_>> = Vec::with_capacity(pb.runs.len());
     let mut runs_changed = false;
@@ -1900,21 +1893,43 @@ fn diff_table(
     Ok(t)
 }
 
-/// Find or create the formatting revision entry for the compare's author and date, caching
-/// the resolved index on `ctx` (see `DiffCtx::fmt_rev`).
+#[cfg(test)]
+thread_local! {
+    pub(super) static FMT_REVISION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Searches for a matching revision at most once per compare, including on a miss.
+fn existing_fmt_revision(doc: &Document, ctx: &mut DiffCtx<'_>) -> Option<u32> {
+    let DiffCtx { author, date, fmt_candidate, .. } = ctx;
+    *fmt_candidate.get_or_insert_with(|| {
+        doc.revisions
+            .iter()
+            .rposition(|r| {
+                #[cfg(test)]
+                FMT_REVISION_VISITS.set(FMT_REVISION_VISITS.get() + 1);
+                r.kind == RevisionKind::Format && r.author == *author && r.instant() == *date
+            })
+            .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
+    })
+}
+
+/// Gets the revision index that planning would use, without appending a revision on a miss.
+fn candidate_fmt_revision(doc: &Document, ctx: &mut DiffCtx<'_>) -> u32 {
+    ctx.fmt_rev.or_else(|| existing_fmt_revision(doc, ctx)).unwrap_or_else(|| u32::try_from(doc.revisions.len()).unwrap_or(u32::MAX))
+}
+
+/// Finds or appends the formatting revision when a new change is materialized.
 fn format_revision(doc: &mut Document, ctx: &mut DiffCtx<'_>) -> u32 {
     if let Some(i) = ctx.fmt_rev {
         return i;
     }
-    let i = if let Some(i) = doc.revisions.iter().rposition(|r| r.kind == RevisionKind::Format && r.author == ctx.author && r.instant() == ctx.date) {
-        i
-    } else {
+    let i = existing_fmt_revision(doc, ctx).unwrap_or_else(|| {
+        let i = u32::try_from(doc.revisions.len()).unwrap_or(u32::MAX);
         doc.revisions.push(crate::cmd::made_revision(RevisionKind::Format, ctx.author.to_string(), ctx.date.to_string()));
-        doc.revisions.len().saturating_sub(1)
-    };
-    let v = u32::try_from(i).unwrap_or(u32::MAX);
-    ctx.fmt_rev = Some(v);
-    v
+        i
+    });
+    ctx.fmt_rev = Some(i);
+    i
 }
 
 /// Adopt `old_key` from `raw_media` into `doc` on first use, reusing the existing buffer without
