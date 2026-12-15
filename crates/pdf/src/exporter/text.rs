@@ -229,24 +229,19 @@ impl Exporter<'_> {
     }
 
     pub(super) fn link_rect(&mut self, face: &FaceRef, size: f32, glyphs: &[(u32, f32, f32)], link: &str, turn: Option<TextFrame<'_>>, scale: f32) {
-        let (Some(first), Some(last)) = (glyphs.first(), glyphs.last()) else { return };
+        let Some(first) = glyphs.first() else { return };
         let metrics = face.unscaled_metrics();
         let advance = |gid| metrics.advance(gid) as f32 * size / face.upem.max(1.0) as f32;
-        let (x0, x1) = if turn.is_some() {
-            let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
-            // Positions already include character scaling. A visual edge can be anywhere in the run.
-            for &(gid, x, _) in glyphs {
-                let edge = x + advance(gid) * scale;
-                if !ok(x) || !ok(edge) {
-                    return;
-                }
-                left = left.min(x);
-                right = right.max(edge);
+        let (mut x0, mut x1) = (f32::INFINITY, f32::NEG_INFINITY);
+        // Positions already include character scaling. A visual edge can be anywhere in the run.
+        for &(gid, x, _) in glyphs {
+            let edge = x + advance(gid) * scale;
+            if !ok(x) || !ok(edge) {
+                return;
             }
-            (left, right)
-        } else {
-            (first.1.min(last.1), first.1.max(last.1) + advance(last.0))
-        };
+            x0 = x0.min(x);
+            x1 = x1.max(edge);
+        }
         let (y0, y1) = (first.2 - size * 0.85, first.2 + size * 0.25);
         if ![x0, x1, y0, y1].iter().all(|v| ok(*v)) || x0 >= x1 || y0 >= y1 {
             return;
