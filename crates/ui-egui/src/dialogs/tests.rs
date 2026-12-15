@@ -575,6 +575,49 @@ fn merge_records_dialog_checks_the_range_before_merging() {
     assert!(body_of(h.state()).contains("unsaved"), "the unsaved document is still open");
 }
 
+/// #10942: typing fractional record numbers into From or To in the Merge Records / Merge to
+/// Printer dialogs is refused instead of truncated to whole records.
+#[test]
+fn merge_records_dialog_refuses_fractional_record_numbers() {
+    use egui::accesskit::Role;
+    let decimal = crate::i18n::catalogs().format().separators().0;
+    let type_box = |h: &mut egui_kittest::Harness<'_, WordApp>, label: &str, text: &str| {
+        h.get_by_role_and_label(Role::SpinButton, label).click();
+        crate::test_harness::frames(h, 2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        crate::test_harness::frames(h, 1);
+        h.get_by_role_and_label(Role::SpinButton, label).type_text(text);
+        crate::test_harness::frames(h, 2);
+    };
+    for (dialog, button) in [("mergeRecords", "OK"), ("printRecords", "Print")] {
+        let mut app = app_with("Dear ");
+        let _ = app.run("mailings.recipients", json!({"csv": "Name\nAda\nAlan\nGrace"}));
+        let source = app.session.document_id();
+        let mut h = app_harness(app);
+        crate::test_harness::frames(&mut h, 3);
+        let id = open_named(&mut h, dialog, json!({}));
+        crate::test_harness::frames(&mut h, 2);
+        type_box(&mut h, "From:", &format!("1{decimal}9"));
+        type_box(&mut h, "To:", &format!("2{decimal}5"));
+        press(&mut h, button);
+        assert!(is_open(h.state(), dialog), "{dialog}: stays open on fractional bounds");
+        assert!(matches!(h.state().dialog_host.held_state(id), Some(HeldOk::Refused(_))), "{dialog}: refuses fractional from/to");
+        assert_eq!(h.state().session.document_id(), source, "{dialog}: does not merge on fractional bounds");
+        assert!(!h.state().ui.backstage && h.state().session.ui_requests.is_empty(), "{dialog}: does not print on fractional bounds");
+
+        type_box(&mut h, "From:", "1");
+        press(&mut h, button);
+        assert!(is_open(h.state(), dialog), "{dialog}: stays open when only To is fractional");
+        assert!(matches!(h.state().dialog_host.held_state(id), Some(HeldOk::Refused(_))), "{dialog}: refuses fractional to");
+        assert_eq!(h.state().session.document_id(), source, "{dialog}: does not merge when To is fractional");
+
+        type_box(&mut h, "To:", "2");
+        press(&mut h, button);
+        assert!(!is_open(h.state(), dialog), "{dialog}: closes once both bounds are whole numbers");
+        assert_ne!(h.state().session.document_id(), source, "{dialog}: merges once both bounds are whole numbers");
+    }
+}
+
 #[test]
 fn paragraph_dialog_sets_only_the_options_that_changed() {
     // #512: mirror indents, suppress line numbers, don't hyphenate.
