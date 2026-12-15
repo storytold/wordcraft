@@ -1,5 +1,7 @@
 # Where WordCraft falls short of Word
 
+> **Selection toolbar update** · 2026-12-12 · A hover that would add or remove a page waits for a click before reflowing the document (#10591).
+
 > **View windows update** · 2026-12-11 · Gap 27 now distinguishes monitor-edge wrapping from fitting above the taskbar (#8943).
 
 > **Equation preservation update:** 2026-10-28 · The equation editor refuses newly excessive nesting before save (#3618), including typed build-up and build-up on caret movement. Empty and hidden arguments count toward a reader-safe budget, with room for native matrix/list containers and enclosing table cells. Existing deeper trees can be reduced. This does not change table/content-control import limits or readiness estimates.
@@ -240,6 +242,8 @@ Table rows and cells inside `mc:AlternateContent` use the same selected-branch p
 Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
 
 ## Revision history
+
+> 2026-12-12 · The floating formatting toolbar stays within reach when a size change would open a new sheet beside the selection (#10591).
 
 > 2026-12-12 · Font rescans invalidate fallback searches that started against an older catalog (#8934).
 > 2026-12-11 · Gap 4 narrowed. Chart and SmartArt labels now share the body text fallback for missing check boxes (#8506).
