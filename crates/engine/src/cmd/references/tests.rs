@@ -162,7 +162,7 @@ fn inline_picture_caption_in_a_table_cell_keeps_existing_cell_placement() {
 #[test]
 fn inline_picture_caption_below_keeps_picture_and_caption_together_near_page_bottom() {
     let filler = 22;
-    let room = 44.0;
+    let room = 38.0;
     let mut doc = caption_pagination_filler_leaving(room);
     let mut following = wordcraft_doc::Paragraph::with_text("Text after the picture.", Default::default());
     following.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(14.0));
@@ -207,11 +207,10 @@ fn inline_picture_caption_below_keeps_picture_and_caption_together_near_page_bot
     let (_, _, picture) = body_para_layout(&control_layout, &picture_path).unwrap();
     let (_, _, caption) = body_para_layout(&control_layout, &caption_path).unwrap();
     assert!(picture.height >= 29.9, "the 30pt inline image contributes its natural line height: {}pt", picture.height);
-    let picture_cost = picture.rp.space_before + picture.height + picture.rp.space_after;
-    let caption_cost = caption.rp.space_before + caption.height + caption.rp.space_after;
-    // Paragraph spacing collapses to the larger adjacent gap, as it does in the document layout.
-    let kept_pair_cost =
-        picture.rp.space_before + picture.height + picture.rp.space_after.max(caption.rp.space_before) + caption.height + caption.rp.space_after;
+    // Whether a paragraph fits is judged by its lines; the space after it is not part of that.
+    let picture_cost = picture.rp.space_before + picture.height;
+    let caption_cost = caption.rp.space_before + caption.height;
+    let kept_pair_cost = picture_cost + caption.height;
     assert!((available - room).abs() < 0.02, "measured {available}pt of room, expected {room}pt");
     assert!(picture_cost + 4.0 <= available, "picture alone fits with margin: {picture_cost}pt in {available}pt");
     assert!(caption_cost + 4.0 <= available, "caption alone fits with margin: {caption_cost}pt in {available}pt");
