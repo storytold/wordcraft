@@ -1,0 +1,115 @@
+# Span companion manifest (#10829, critic option (b)).
+#
+# fn_spans admits a snapshot companion only by exact match against this
+# file: the edge that reaches it must be listed for one tree below, and every
+# file in that tree's closure from the request's edges must be present with
+# the listed sha256 (of the UTF-8 snapshot text). A request directed at a
+# file other than src/lib.rs must itself be a listed file. Anything else is
+# incomplete, and R18 refuses. Companions are not parsed or interpreted.
+#
+# The lists were measured, not written by hand: the db0902529 recognizer's
+# own companion traversal, instrumented to print each edge it followed, run
+# over src/lib.rs at this tree and over #8015's src/lib.rs at 565511a2b
+# (log/manifest/enumerate.py). Editing a listed file needs a reviewed bump
+# here (shasum -a 256 <file>); a new or moved edge needs a new edge line.
+#
+# Format: "tree <name>", then "file <sha256> <path>" and
+# "edge <parent> <mod|include> <child>" lines for that tree.
+
+tree current
+file 8091f5582976cfae4942434e149cfa7aa554459ff231c14740968039e2bcda2f src/contract_tests.rs
+file 1f2661c0065052d64931c1525744f2b5c67cd2641d1a79229c683e0168501c71 src/contracts_generated.rs
+file fcf358db72fba58fef6d4414b97b4e649b8ea08c96e705013c82a646ffb58713 src/evidence_audit_tests.rs
+file 583c10d3e0291afa9c0a4d1e39547b08149b4d2a66b4547c554718c1bc340cbb src/glossary_descendant_tests.rs
+file aafbde9016187dc90868b6160fa753618fd092a09810146dc84b6418024b1fd4 src/glossary_tests.rs
+file 128a706110236991352ca49154989c20a2d9f69092f423b0e2c50d0bd496d494 src/grades.rs
+file 0b8a7308ab45d208bf760ac232caa2e925aec99952fb64b9e0bd5b8e43e28885 src/media_boundary.rs
+file ffca03c4bdd6bde9e6671188dc889ee5ad17ee91d0e024c97e9ac4ce9a76fa2d src/media_workspace.rs
+file 2b9afc35bb5d65fa829e17c1a80a661df326f06f00e9b7ccce0723c3ae513d0b src/model.rs
+file 380bce17d383862dae38c8093e5502fd646696f652d3cf7a548ad0865599b08a src/model_tests.rs
+file 899c8f2ea9a0ac30e2eb05f99a1039a44339aa74205d5563d4eafdbdeae3552a src/observed.rs
+file 53c837b6f4f08abe73fd3ce243eccbdfe4d82ae0ebff293804b3d7f55bb2f070 src/ownership.rs
+file fa567d2c35a26cf50bab546ac90333faa4ab8f664d7c7358241429a35906c75d src/package.rs
+file 57500106812e96948dbbcfe6da59c02aaa29182fe5876dc3d7d645e3d7f65a0f src/reserved.rs
+file 5c810cb2b82a19a0b5f0640ca540c2e06434069d757d2e2f56971465e84be7c6 src/resolution.rs
+file 1ca286c44e50cde9bb4bfaf635624e3250fcc1a6dfe7c4975a43fe98b6c30068 src/resolution_tests.rs
+file 128304a1876c701154b4c8e1ef9ef8592b794980f3a2f2473be6b2c58957d723 src/scan.rs
+file bae51ea8b7c1d84353122cf7ae86bb9f406d4c66ba683b0866f6573250e4394e src/tiff_admission.rs
+file 83ed1841d8b6cdf2f1493ad6313e51545c208d413a86bdefa8fc3c338f8e172a src/xml.rs
+file 2dc793fe42a74b7c5f6ab83a3739ee0f0b90e1c94c482d349df48ced48d99b72 src/zip_name_tests.rs
+file 8cd25b80fb1545f17e40f20500c5d91d74025fb926eb8a8db189a27829f65512 tests/common/mod.rs
+file 65ddde3b7e08cfcab098a48da253e2e010431ff6f9dec9037bcfd8eea535f569 tests/common/raw_zip.rs
+edge src/glossary_descendant_tests.rs mod tests/common/mod.rs
+edge src/glossary_tests.rs mod tests/common/mod.rs
+edge src/lib.rs mod src/contract_tests.rs
+edge src/lib.rs mod src/contracts_generated.rs
+edge src/lib.rs mod src/evidence_audit_tests.rs
+edge src/lib.rs mod src/glossary_descendant_tests.rs
+edge src/lib.rs mod src/glossary_tests.rs
+edge src/lib.rs mod src/grades.rs
+edge src/lib.rs mod src/media_boundary.rs
+edge src/lib.rs mod src/media_workspace.rs
+edge src/lib.rs mod src/model.rs
+edge src/lib.rs mod src/model_tests.rs
+edge src/lib.rs mod src/observed.rs
+edge src/lib.rs mod src/ownership.rs
+edge src/lib.rs mod src/package.rs
+edge src/lib.rs mod src/reserved.rs
+edge src/lib.rs mod src/resolution.rs
+edge src/lib.rs mod src/resolution_tests.rs
+edge src/lib.rs mod src/scan.rs
+edge src/lib.rs mod src/tiff_admission.rs
+edge src/lib.rs mod src/xml.rs
+edge src/package.rs include src/zip_name_tests.rs
+edge src/resolution_tests.rs mod tests/common/mod.rs
+edge src/zip_name_tests.rs mod tests/common/raw_zip.rs
+
+tree pr8015-565511a2b
+file 8091f5582976cfae4942434e149cfa7aa554459ff231c14740968039e2bcda2f src/contract_tests.rs
+file 1f2661c0065052d64931c1525744f2b5c67cd2641d1a79229c683e0168501c71 src/contracts_generated.rs
+file 1186013f5c254ed18f7aebff28d43cf10414a73c4f06fa07ad398e827191c75a src/evidence_audit_tests.rs
+file 583c10d3e0291afa9c0a4d1e39547b08149b4d2a66b4547c554718c1bc340cbb src/glossary_descendant_tests.rs
+file aafbde9016187dc90868b6160fa753618fd092a09810146dc84b6418024b1fd4 src/glossary_tests.rs
+file 3d5edf6b379a25c92b5260439ff790ea970522a1db73285db199ceb527c892cc src/grades.rs
+file 0f7ac11f2c13b2f627dc043a597b00eeddbf61adc588be443c59289a7a458f09 src/grammar.rs
+file 0b8a7308ab45d208bf760ac232caa2e925aec99952fb64b9e0bd5b8e43e28885 src/media_boundary.rs
+file ffca03c4bdd6bde9e6671188dc889ee5ad17ee91d0e024c97e9ac4ce9a76fa2d src/media_workspace.rs
+file a26133744203d6268deb9e5d3a8c7355fe742db43fdc3839d95d68d59f9f5794 src/model.rs
+file 4b76363c10258a0bc2dfad340f9fb92608ca56abdc97879ced9aeecd968f135f src/model_tests.rs
+file 899c8f2ea9a0ac30e2eb05f99a1039a44339aa74205d5563d4eafdbdeae3552a src/observed.rs
+file 53c837b6f4f08abe73fd3ce243eccbdfe4d82ae0ebff293804b3d7f55bb2f070 src/ownership.rs
+file b1af3dc005018c7ac86499a2b4f4a1e89896d096d0d6c102fe914e889e4270ea src/package.rs
+file 57500106812e96948dbbcfe6da59c02aaa29182fe5876dc3d7d645e3d7f65a0f src/reserved.rs
+file 5c810cb2b82a19a0b5f0640ca540c2e06434069d757d2e2f56971465e84be7c6 src/resolution.rs
+file 1ca286c44e50cde9bb4bfaf635624e3250fcc1a6dfe7c4975a43fe98b6c30068 src/resolution_tests.rs
+file a701d88e7e69ed1e5bf94f85fabbd3646b29e65197d21e7915404c10e80d8114 src/scan.rs
+file bae51ea8b7c1d84353122cf7ae86bb9f406d4c66ba683b0866f6573250e4394e src/tiff_admission.rs
+file 83ed1841d8b6cdf2f1493ad6313e51545c208d413a86bdefa8fc3c338f8e172a src/xml.rs
+file 2dc793fe42a74b7c5f6ab83a3739ee0f0b90e1c94c482d349df48ced48d99b72 src/zip_name_tests.rs
+file 3b221549b75bc1561b76643be1ea78a596a93460e315dc2bfda4cfb3ae52684b tests/common/mod.rs
+file 65ddde3b7e08cfcab098a48da253e2e010431ff6f9dec9037bcfd8eea535f569 tests/common/raw_zip.rs
+edge src/glossary_descendant_tests.rs mod tests/common/mod.rs
+edge src/glossary_tests.rs mod tests/common/mod.rs
+edge src/lib.rs mod src/contract_tests.rs
+edge src/lib.rs mod src/contracts_generated.rs
+edge src/lib.rs mod src/evidence_audit_tests.rs
+edge src/lib.rs mod src/glossary_descendant_tests.rs
+edge src/lib.rs mod src/glossary_tests.rs
+edge src/lib.rs mod src/grades.rs
+edge src/lib.rs mod src/grammar.rs
+edge src/lib.rs mod src/media_boundary.rs
+edge src/lib.rs mod src/media_workspace.rs
+edge src/lib.rs mod src/model.rs
+edge src/lib.rs mod src/model_tests.rs
+edge src/lib.rs mod src/observed.rs
+edge src/lib.rs mod src/ownership.rs
+edge src/lib.rs mod src/package.rs
+edge src/lib.rs mod src/reserved.rs
+edge src/lib.rs mod src/resolution.rs
+edge src/lib.rs mod src/resolution_tests.rs
+edge src/lib.rs mod src/scan.rs
+edge src/lib.rs mod src/tiff_admission.rs
+edge src/lib.rs mod src/xml.rs
+edge src/package.rs include src/zip_name_tests.rs
+edge src/resolution_tests.rs mod tests/common/mod.rs
+edge src/zip_name_tests.rs mod tests/common/raw_zip.rs
