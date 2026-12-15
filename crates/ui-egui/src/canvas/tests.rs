@@ -858,6 +858,148 @@ fn double_clicking_a_word_with_the_format_painter_paints_it() {
     assert!(s.painter.is_none(), "the painter is used up");
 }
 
+/// #1455: a multi-click with no matching unit drag (Shift+double-click, Shift+triple-click: the
+/// press with Shift starts none) completes in `handle_completed_click`'s `select.word` /
+/// `select.paragraph` fallbacks, which paint with the armed Format Painter and use it up too.
+#[test]
+fn shift_multi_click_with_the_format_painter_paints_the_word_or_paragraph() {
+    use egui::{Event, Modifiers, PointerButton};
+    for (clicks, whole_paragraph) in [(2, false), (3, true)] {
+        let text = "Bold source then target words";
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("text.insert", json!({"text": text})).unwrap();
+        a.run("view.commentsPane", json!({"value": false})).unwrap();
+        a.run("select.text", json!({"text": "Bold"})).unwrap();
+        a.run("format.bold", json!({})).unwrap();
+        a.run("edit.formatPainter", json!({})).unwrap();
+        let brush = a.session.painter.clone();
+        // The caret is where the Shift clicks land, so they extend nothing.
+        a.session.set_selection(wordcraft_engine::Selection::caret(Pos::body(0, "Bold source then ".len() + 2)));
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        for _ in 0..6 {
+            h.app_frame();
+        }
+        let word_off = "Bold source then ".len() + 2;
+        let c = h.state_mut().session.layout().caret(&Pos::body(0, word_off)).expect("caret");
+        let at = page_to_screen(h.state_mut(), c.page, c.x, c.top + c.height / 2.0).expect("on screen");
+        let shift = Modifiers::SHIFT;
+        h.event(Event::PointerMoved(at));
+        h.event(Event::ModifiersChanged(shift));
+        h.app_frame();
+        for click in 1..=clicks {
+            if click == clicks {
+                // The earlier clicks paint (and spend) the one-use brush; arm it again so only the
+                // click that completes the multi-click is under test.
+                h.state_mut().session.painter = brush.clone();
+                assert!(h.state().session.painter.is_some());
+            }
+            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: shift });
+            h.app_frame();
+            assert!(h.state().canvas.unit_drag.is_none(), "Shift starts no unit drag, click {click}");
+            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: shift });
+            h.app_frame();
+        }
+        h.event(Event::ModifiersChanged(Modifiers::NONE));
+        for _ in 0..3 {
+            h.app_frame();
+        }
+        let s = &h.state().session;
+        let para = s.doc.para_at(&Pos::body(0, 0)).expect("paragraph");
+        let bold = |off: usize| para.props_of_char(off).bold == Some(true);
+        assert!(bold("Bold source then t".len()), "{clicks} clicks: the clicked word is painted");
+        assert_eq!(bold("Bold source ".len()), whole_paragraph, "{clicks} clicks: other words are painted only with the paragraph");
+        assert!(s.painter.is_none(), "{clicks} clicks: the painter is used up");
+    }
+}
+
+/// #6290: in a footnote or an endnote, a double-click selects the word and a triple-click the
+/// paragraph, as in the body, whether the caret was in the note or in the body; it stays in the
+/// note instead of going back to the body.
+#[test]
+fn double_and_triple_click_select_in_a_note() {
+    use egui::{Event, PointerButton};
+    for command in ["references.footnote", "references.endnote"] {
+        for from_body in [false, true] {
+            let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+            a.run("text.insert", json!({"text": "Body text"})).unwrap();
+            a.run("view.commentsPane", json!({"value": false})).unwrap();
+            a.run(command, json!({"text": "Alpha bravo charlie"})).unwrap();
+            let note = a.session.sel.focus.story;
+            assert!(matches!(part_kind(&a, note), Some(PartKind::Footnote | PartKind::Endnote)), "{command}");
+            // A second paragraph in the note: the triple-click selects the first one only.
+            a.run("text.newParagraph", json!({})).unwrap();
+            a.run("text.insert", json!({"text": "Delta echo"})).unwrap();
+            if from_body {
+                a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 2));
+            }
+            let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 2200.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+                |ui, app: &mut WordApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                a,
+            );
+            for _ in 0..6 {
+                h.app_frame();
+            }
+            let clicks = |h: &mut egui_kittest::Harness<'_, WordApp>, at: Pos2, n: usize| {
+                h.event(Event::PointerMoved(at));
+                for _ in 0..n {
+                    h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+                    h.app_frame();
+                    h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+                    h.app_frame();
+                }
+                // Let the click time pass before the next clicks.
+                for _ in 0..40 {
+                    h.app_frame();
+                }
+            };
+            let start = Pos::new(note, wordcraft_doc::Path::top(0), 0);
+            let bravo = h.state().session.doc.para_at(&start).and_then(|p| p.text.find("bravo")).expect("the note's word") + 2;
+            let c = h.state_mut().session.layout().caret(&Pos { off: bravo, ..start.clone() }).expect("caret in the note");
+            let at = page_to_screen(h.state_mut(), c.page, c.x, c.top + c.height / 2.0).expect("note on screen");
+            let case = format!("{command}, from the body: {from_body}");
+            clicks(&mut h, at, 2);
+            assert_eq!(h.state().session.sel.focus.story, note, "{case}: the double-click stays in the note");
+            assert_eq!(h.state().session.selected_text().trim_end(), "bravo", "{case}: the word is selected");
+            // The double-click left the caret in the note: the triple-click starts from the body
+            // again when the case says so.
+            if from_body {
+                h.state_mut().session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 2));
+            }
+            clicks(&mut h, at, 3);
+            assert_eq!(h.state().session.sel.focus.story, note, "{case}: the triple-click stays in the note");
+            let paragraph = h.state().session.selected_text();
+            assert!(
+                paragraph.contains("Alpha bravo charlie") && !paragraph.contains("Delta"),
+                "{case}: the first paragraph is selected: {paragraph:?}"
+            );
+            // With the caret in a footnote, a double-click on the page's blank space between the
+            // body text and the footnote (on no story's text) is the body's: the caret leaves
+            // the note, as it did before the note kept its double-clicks.
+            if command == "references.footnote" {
+                let end = h.state_mut().session.layout().caret(&Pos::body(0, "Body text".len())).expect("caret in the body");
+                let top = h.state_mut().session.layout().caret(&start).expect("caret in the note").top;
+                let y = (end.top + end.height + top) / 2.0;
+                assert!(top - (end.top + end.height) > 100.0, "the footnote stands well below the body text");
+                assert_eq!(h.state_mut().session.layout().story_at(end.page, end.x, y), None, "{case}: on no story's text");
+                let blank = page_to_screen(h.state_mut(), end.page, end.x, y).expect("blank space on screen");
+                clicks(&mut h, blank, 2);
+                assert_eq!(h.state().session.sel.focus.story, StoryRef::Body, "{case}: the double-click on blank body space leaves the note");
+            }
+        }
+    }
+}
+
 /// #9876: Tab in the page types a tab and leaves the keyboard on the page.
 #[test]
 fn tab_in_the_page_types_a_tab_and_keeps_the_focus() {
@@ -1334,9 +1476,9 @@ fn holding_command_over_a_link_shows_the_hand_cursor() {
 fn hiding_white_space_stacks_page_bands_and_keeps_hit_testing() {
     use egui::{Event, PointerButton};
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    // Page breaks inside one paragraph, as an opened file can have them; a typed one gets a paragraph of its own (#3403).
     for _ in 0..2 {
-        a.run("text.insert", json!({"text": "Page text"})).unwrap();
-        a.run("layout.break", json!({"kind": "page"})).unwrap();
+        a.run("text.insert", json!({"text": "Page text\u{000C}"})).unwrap();
     }
     a.run("text.insert", json!({"text": "Last page"})).unwrap();
     a.run("view.commentsPane", json!({"value": false})).unwrap();
@@ -4027,4 +4169,59 @@ fn text_cursor_by_shell_uses_painted_ibeam_only_on_native_windows() {
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Native)), Cursor::Painted(PaintedCursor::IBeam));
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Linux).runtime(Runtime::Native)), Cursor::System(BehaviorCursorIcon::Text));
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Web)), Cursor::System(BehaviorCursorIcon::Text));
+}
+
+/// #1455 (web): a browser can deliver a quick click, or a short drag, in one frame after a slow
+/// frame. With the Format Painter armed, the press and the release arriving together still paint
+/// the target and use the painter up. (Press and release in separate frames are covered by
+/// `format_painter_single_click_formats_the_target_word_and_finishes` and
+/// `format_painter_double_click_drag_and_copy_paste_preserve_target_scope`.)
+#[test]
+fn format_painter_click_or_drag_delivered_in_one_frame_paints_the_target() {
+    use egui::{Event, PointerButton};
+    for drag in [false, true] {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("text.insert", json!({"text": "ORIGEM formatada e DESTINO comum"})).unwrap();
+        a.run("view.commentsPane", json!({"value": false})).unwrap();
+        a.run("select.text", json!({"text": "ORIGEM"})).unwrap();
+        a.run("format.bold", json!({})).unwrap();
+        a.run("edit.formatPainter", json!({})).unwrap();
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        for _ in 0..6 {
+            h.app_frame();
+        }
+        let start = "ORIGEM formatada e ".len();
+        let c0 = h.state_mut().session.layout().caret(&Pos::body(0, start + 1)).expect("caret");
+        let at = page_to_screen(h.state_mut(), c0.page, c0.x, c0.top + c0.height / 2.0).expect("on screen");
+        let c1 = h.state_mut().session.layout().caret(&Pos::body(0, start + 6)).expect("caret");
+        let end = page_to_screen(h.state_mut(), c1.page, c1.x, c1.top + c1.height / 2.0).expect("on screen");
+        let (from, to) =
+            if drag { (page_to_screen(h.state_mut(), c0.page, c0.x - 8.0, c0.top + c0.height / 2.0).expect("on screen"), end) } else { (at, at) };
+        h.event(Event::PointerMoved(from));
+        h.app_frame();
+        // Press, (move,) release: all delivered in a single raw-input frame.
+        {
+            let events = &mut h.input_mut().events;
+            events.push(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+            if drag {
+                events.push(Event::PointerMoved(to));
+            }
+            events.push(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+        }
+        for _ in 0..4 {
+            h.app_frame();
+        }
+        let s = &h.state().session;
+        let para = s.doc.para_at(&Pos::body(0, 0)).expect("paragraph");
+        assert_eq!(para.props_of_char(start + 2).bold, Some(true), "drag={drag}: the target is painted");
+        assert_ne!(para.props_of_char(start - 2).bold, Some(true), "drag={drag}: text before the target is not painted");
+        assert!(s.painter.is_none(), "drag={drag}: the painter is used up");
+    }
 }

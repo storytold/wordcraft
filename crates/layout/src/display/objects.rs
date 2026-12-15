@@ -199,7 +199,7 @@ pub(super) fn shape_draws(rect: Rect, look: &ShapeLook, opts: &DisplayOptions, o
             stroke_width,
             effects,
             corner: extra.corner,
-            dash: extra.dash.pattern(stroke_width),
+            dash: extra.dash.pattern_with_cap(stroke_width, extra.cap),
             cap: extra.cap,
         });
         return;
@@ -238,7 +238,7 @@ pub(super) fn shape_draws(rect: Rect, look: &ShapeLook, opts: &DisplayOptions, o
             fill: if closed { fill.clone() } else { None },
             stroke,
             stroke_width: width,
-            dash: extra.dash.pattern(width),
+            dash: extra.dash.pattern_with_cap(width, extra.cap),
             cap: extra.cap,
         });
         if !closed
@@ -314,7 +314,14 @@ fn line_draws(
                 .collect();
             shorten_ends(&mut segs, ends);
             let width = path_stroke_width(stroke_width);
-            out.push(Draw::Path { segs, fill: None, stroke, stroke_width: width, dash: extra.dash.pattern(width), cap: extra.cap });
+            out.push(Draw::Path {
+                segs,
+                fill: None,
+                stroke,
+                stroke_width: width,
+                dash: extra.dash.pattern_with_cap(width, extra.cap),
+                cap: extra.cap,
+            });
         }
         None => {
             // A line's frame is its diagonal, top left to bottom right: shortened, it stays one.
@@ -332,7 +339,7 @@ fn line_draws(
                 stroke_width,
                 effects,
                 corner: None,
-                dash: extra.dash.pattern(stroke_width),
+                dash: extra.dash.pattern_with_cap(stroke_width, extra.cap),
                 cap: extra.cap,
             });
         }

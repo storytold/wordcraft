@@ -1,6 +1,7 @@
 //! Shared rule 18 (#7124): `wordcraft-cli mcp` refuses to start without both
-//! `--automation-read-root` and `--automation-write-root` unless the ArtCraft Launcher's switch
-//! lets agents into WordCraft's window (which confines them to its agent folder), takes the
+//! `--automation-read-root` and `--automation-write-root` unless the person lets agents into
+//! WordCraft's window (File › Options › Agents, or with the suite's AI-MCP flag the ArtCraft
+//! Launcher's switch), which confines them to its agent folder, takes the
 //! deprecated `--connect` with a note, and with both roots refuses files outside them, through the
 //! real binary. Each run gets its own suite flags, launcher folder and settings folder, so this
 //! machine's own never count.
@@ -50,9 +51,12 @@ fn s(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// Run `wordcraft-cli mcp <args>` without the suite's AI-MCP flag, send `lines` on stdin, then hang up.
+/// Run `wordcraft-cli mcp <args>` without the suite's AI-MCP flag and with a settings folder that
+/// doesn't exist (nothing saved, so agents aren't let into the window), send `lines` on stdin, then
+/// hang up.
 fn mcp(args: &[String], lines: &[Value]) -> Output {
-    mcp_with(args, lines, &[("CRAFT_FLAGS", "-AI-MCP".into())])
+    let no_profile = std::env::temp_dir().join(format!("wc-cli-mcp-roots-no-profile-{}", std::process::id()));
+    mcp_with(args, lines, &[("CRAFT_FLAGS", "-AI-MCP".into()), ("WORDCRAFT_PROFILE_DIR", no_profile.into_os_string())])
 }
 
 /// [`mcp`] with these environment variables.
@@ -161,6 +165,62 @@ fn with_the_flag_the_launcher_switch_lets_plain_mcp_start() {
     let call = replies.iter().find(|r| r["id"] == 2).expect("the tool call is answered");
     assert_eq!(call["result"]["isError"], true, "{call}");
     assert!(call.to_string().contains("isn't running"), "the closed-app choice answers: {call}");
+}
+
+/// Without the suite's AI-MCP flag, plain `mcp` needs both roots also while File › Options › Agents
+/// › Let AI agents use this window (`connectAgents`) is on (shared rule 18), and goes to the window
+/// only when the roots are its agent folders (RFC-0015 §6; here the app is closed, so the closed-app
+/// choice answers); other roots keep their headless session.
+#[test]
+fn without_the_flag_plain_mcp_reaches_the_window_only_with_its_agent_folders_as_roots() {
+    let folders = Folders::new("consent");
+    let settings = folders.0.join("settings");
+    let agent = folders.0.join("agent");
+    let elsewhere = folders.0.join("elsewhere");
+    for dir in [&settings, &agent, &elsewhere] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let env = [("CRAFT_FLAGS", std::ffi::OsString::from("-AI-MCP")), ("WORDCRAFT_PROFILE_DIR", settings.clone().into_os_string())];
+    let ping: Value = serde_json::from_str(PING).unwrap();
+    let saved = |connect: bool| {
+        let config = format!(
+            "schema_version = 1
+[integrations]
+connectAgents = {connect}
+whenAppClosed = \"error\"
+readRoot = '{0}'
+writeRoot = '{0}'
+",
+            agent.display()
+        );
+        std::fs::write(settings.join("config.toml"), config).unwrap();
+    };
+    let roots = |dir: &std::path::Path| ["--automation-read-root".to_string(), s(dir), "--automation-write-root".to_string(), s(dir)];
+    let replies = |out: &std::process::Output| -> Vec<Value> {
+        String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect()
+    };
+    for connect in [false, true] {
+        saved(connect);
+        let rootless = mcp_with(&[], std::slice::from_ref(&ping), &env);
+        let stderr = String::from_utf8_lossy(&rootless.stderr);
+        assert!(!rootless.status.success() && rootless.stdout.is_empty(), "started without roots (consent {connect}): {stderr}");
+        assert!(stderr.contains("File › Options › Agents") && stderr.contains("--automation-read-root"), "{stderr}");
+    }
+
+    let window = mcp_with(&roots(&agent), &[ping.clone(), tool(2, "list_documents", json!({}))], &env);
+    let stderr = String::from_utf8_lossy(&window.stderr);
+    assert!(window.status.success(), "stderr: {stderr}");
+    let answers = replies(&window);
+    assert!(answers.iter().any(|r| r["id"] == 1 && r.get("error").is_none()), "{answers:?}");
+    let call = answers.iter().find(|r| r["id"] == 2).expect("the tool call is answered");
+    assert!(call.to_string().contains("isn't running"), "its agent folders: the closed-app choice answers: {call}");
+
+    let other = mcp_with(&roots(&elsewhere), &[ping, tool(2, "list_documents", json!({}))], &env);
+    let stderr = String::from_utf8_lossy(&other.stderr);
+    assert!(other.status.success(), "stderr: {stderr}");
+    assert!(stderr.contains("aren't WordCraft's agent folders"), "{stderr}");
+    let call = replies(&other).into_iter().find(|r| r["id"] == 2).expect("the tool call is answered");
+    assert!(!call.to_string().contains("isn't running"), "other roots: headless, not the app: {call}");
 }
 
 /// `tools/call` request `id` for `name` with `arguments`.
