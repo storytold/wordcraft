@@ -418,3 +418,26 @@ fn clicking_the_font_arrow_toggles_dropdown_and_field_click_keeps_it_open() {
     h.run_steps(2);
     assert!(h.query_by_label("All Fonts").is_none(), "dropdown closes on arrow click toggle");
 }
+
+/// #8340: a style row under an expanded family (Avenir › Light) sets that face, named as Word
+/// names it, not the family's regular face.
+#[test]
+fn a_style_row_sets_the_picked_face_not_the_family() {
+    let catalog = fixed_catalog();
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), Services::default());
+    app.ui.language = "en".into();
+    app.font_catalog = Some(Arc::clone(&catalog));
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app);
+    h.run_steps(4);
+
+    open_ribbon_font_box(&mut h);
+    h.get_by_label("Expand Inter").click();
+    h.run_steps(3);
+    h.get(By::new().role(Role::TreeItem).label("Medium")).click();
+    h.run_steps(4);
+
+    let font = current_font(&mut h).expect("the selection has one font");
+    assert_ne!(font, "Inter", "the pick names the face, not the family");
+    let (face, _) = catalog.resolve(&font, "").expect("the name resolves to a face");
+    assert_eq!((face.family.as_str(), face.style.as_str()), ("Inter", "Medium"), "{font} names the picked face");
+}

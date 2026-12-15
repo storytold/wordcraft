@@ -23,6 +23,8 @@ macro_rules! observation_contract {
 #[cfg(test)]
 mod contract_tests;
 mod contracts_generated;
+#[cfg(test)]
+mod evidence_audit_tests;
 
 // Step 0 of the grammar work: the tables land before any check reads them. This allow is
 // removed when the first grammar rule uses the module.
@@ -179,674 +181,20 @@ pub struct Finding {
     pub message: String,
 }
 
-/// The result of validating one document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Report {
-    pub verdict: Verdict,
-    /// Deterministic order: by part, then rule id, then message.
-    pub findings: Vec<Finding>,
-    /// Informational notes about skipped checks and observations from completed checks,
-    /// such as unattached custom XML schemas.
-    pub coverage_notes: Vec<String>,
-    /// Every rule id that executed, in the documented order.
-    pub checks_run: Vec<&'static str>,
-}
-
-/// A rule's default severity and evidence. [`Acc::add`] looks the grade up here, next to its
-/// provenance. Rules whose grade depends on the observation can use [`Acc::add_graded`].
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct RuleSpec {
-    pub id: &'static str,
-    pub severity: Severity,
-    pub evidence: Evidence,
-}
-
-/// `PKG-NOT-ZIP`: the input is not a readable zip archive.
-pub(crate) const PKG_NOT_ZIP: RuleSpec = RuleSpec { id: "PKG-NOT-ZIP", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
-/// `PKG-DUP-ENTRY`: the same entry name appears twice. Observed: Word web shows the view-only
-/// corruption banner.
-pub(crate) const PKG_DUP_ENTRY: RuleSpec = RuleSpec { id: "PKG-DUP-ENTRY", severity: Severity::Error, evidence: Evidence::Observed };
-/// `PKG-CASE-COLLISION`: two part names differ only by ASCII case. Observed: view-only banner.
-pub(crate) const PKG_CASE_COLLISION: RuleSpec = RuleSpec { id: "PKG-CASE-COLLISION", severity: Severity::Error, evidence: Evidence::Observed };
-/// `PKG-NO-CONTENT-TYPES`: `[Content_Types].xml` is missing.
-pub(crate) const PKG_NO_CONTENT_TYPES: RuleSpec =
-    RuleSpec { id: "PKG-NO-CONTENT-TYPES", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
-/// `PKG-NO-MAIN`: no `officeDocument` relationship, or its target is absent. Observed: Word web
-/// refuses.
-pub(crate) const PKG_NO_MAIN: RuleSpec = RuleSpec { id: "PKG-NO-MAIN", severity: Severity::Error, evidence: Evidence::Observed };
-/// `CT-UNDECLARED`: a part has no effective content type. Observed: view-only corruption banner.
-pub(crate) const CT_UNDECLARED: RuleSpec = RuleSpec { id: "CT-UNDECLARED", severity: Severity::Error, evidence: Evidence::Observed };
-/// `CT-MAIN-TYPE`: the main part's effective content type is not one of the WordprocessingML main
-/// types (document, template, or a macro-enabled variant).
-/// Observed: Word web refuses.
-pub(crate) const CT_MAIN_TYPE: RuleSpec = RuleSpec { id: "CT-MAIN-TYPE", severity: Severity::Error, evidence: Evidence::Observed };
-/// `CT-DUP-DEFAULT`: two Default entries for one extension (case-insensitive), OPC §7.2.3.2.1.
-pub(crate) const CT_DUP_DEFAULT: RuleSpec = RuleSpec { id: "CT-DUP-DEFAULT", severity: Severity::Error, evidence: Evidence::ByConstruction };
-/// `CT-DUP-OVERRIDE`: two Override entries for one part name (case-insensitive), OPC §7.2.3.2.1.
-pub(crate) const CT_DUP_OVERRIDE: RuleSpec = RuleSpec { id: "CT-DUP-OVERRIDE", severity: Severity::Error, evidence: Evidence::ByConstruction };
-/// `XML-DOCTYPE`: a declaration in an XML part's original prolog. Consumer outcomes are
-/// recorded in corpus/EVIDENCE.md. See the observation contract for grading.
-pub(crate) const XML_DOCTYPE: RuleSpec = RuleSpec { id: "XML-DOCTYPE", severity: Severity::Error, evidence: Evidence::Observed };
-/// `XML-MALFORMED`: an XML part does not parse. Severity is graded per part at the finding site
-/// (main part Corrupt, reachable Error, unreferenced Warning); the evidence for the unused
-/// Warning case is Observed, the referenced case is Inferred, the main part ByConstruction.
-pub(crate) const XML_MALFORMED: RuleSpec = RuleSpec { id: "XML-MALFORMED", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
-/// `XML-UNDECLARED-PREFIX`: an element or attribute uses a prefix not in scope.
-pub(crate) const XML_UNDECLARED_PREFIX: RuleSpec =
-    RuleSpec { id: "XML-UNDECLARED-PREFIX", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
-/// `XML-INVALID-CHAR`: a part contains a character illegal in XML 1.0, or a reference to one.
-pub(crate) const XML_INVALID_CHAR: RuleSpec = RuleSpec { id: "XML-INVALID-CHAR", severity: Severity::Corrupt, evidence: Evidence::ByConstruction };
-/// `REL-DUP-ID`: the same `Id` twice within one `.rels` part. Observed: view-only banner.
-pub(crate) const REL_DUP_ID: RuleSpec = RuleSpec { id: "REL-DUP-ID", severity: Severity::Error, evidence: Evidence::Observed };
-/// `REL-DANGLING`: an internal relationship target is not in the package. Observed: Word web opens
-/// in editing mode with the referenced content lost.
-pub(crate) const REL_DANGLING: RuleSpec = RuleSpec { id: "REL-DANGLING", severity: Severity::Error, evidence: Evidence::Observed };
-/// `REL-TYPED`: a header/footer/image relationship targets the wrong content type. Observed.
-pub(crate) const REL_TYPED: RuleSpec = RuleSpec { id: "REL-TYPED", severity: Severity::Error, evidence: Evidence::Observed };
-/// `REL-REF-MISSING`: an `r:id`/`r:embed`/`r:link` value has no relationship in the part's own
-/// `.rels` (the element-side counterpart of `REL-DANGLING`).
-pub(crate) const REL_REF_MISSING: RuleSpec = RuleSpec { id: "REL-REF-MISSING", severity: Severity::Error, evidence: Evidence::Inferred };
-/// `CT-MISMATCH`: a part reached through a fixed-type relationship has the wrong content type.
-/// Error. The pairing table is the ECMA-376 Part 1 part catalogue (see [`FIXED_REL_CONTENT_TYPES`]);
-/// findings are graded at the site. `glossaryDocument` is `Observed` (Word for the web, 2026-11-06).
-/// The three extension rows (`commentsExtended`, `commentsIds`, `people`) are also `Observed`, but
-/// on **one combined A/B observation, not three independent refusal experiments**: two byte-identical
-/// files differing only in those three content-type strings together, the `application/vnd.ms-word.*`
-/// spellings against the prescribed `…wordprocessingml.*` spellings; the ms-word set was edit-refused
-/// as corrupt, so the refusal is observed for the set, not isolated per part. `commentsExtended`
-/// additionally has a positive observation: its resolved state was honoured under the accepted
-/// spelling. The rest of the Part 1 catalogue is `MsDocumented`.
-pub(crate) const CT_MISMATCH: RuleSpec = RuleSpec { id: "CT-MISMATCH", severity: Severity::Error, evidence: Evidence::MsDocumented };
-/// `CT-DUP-MAIN`: more than one part carries the package's main-document content type. Observed:
-/// the same 2026-11-06 corpus defect (a main-typed glossary part beside the real main part), which
-/// Word for the web refused as corrupt.
-pub(crate) const CT_DUP_MAIN: RuleSpec = RuleSpec { id: "CT-DUP-MAIN", severity: Severity::Error, evidence: Evidence::Observed };
-/// `ID-COMMENT-DUP`: duplicate `w:comment` ids. Observed: Word web opens in Reading View and
-/// refuses editing. ECMA-376 §17.13.4.2 defines collapse semantics the web consumer does not
-/// follow.
-pub(crate) const ID_COMMENT_DUP: RuleSpec = RuleSpec { id: "ID-COMMENT-DUP", severity: Severity::Error, evidence: Evidence::Observed };
-/// `ID-COMMENT-REF`: a `w:commentReference` with no matching `w:comment`. Observed: web shows the
-/// "Document corrupted" view-only banner.
-pub(crate) const ID_COMMENT_REF: RuleSpec = RuleSpec { id: "ID-COMMENT-REF", severity: Severity::Error, evidence: Evidence::Observed };
-/// `ID-DOCPR-DUP`: duplicate `wp:docPr` ids. Conflicting observations: Word web tolerates the
-/// shape (both pictures render), while desktop field reports of refusal exist (shape-dependent),
-/// so it is a Warning.
-pub(crate) const ID_DOCPR_DUP: RuleSpec = RuleSpec { id: "ID-DOCPR-DUP", severity: Severity::Warning, evidence: Evidence::Observed };
-/// `ID-BOOKMARK-DUP`: duplicate `w:bookmarkStart` ids. Observed (web): tolerated, Warning.
-pub(crate) const ID_BOOKMARK_DUP: RuleSpec = RuleSpec { id: "ID-BOOKMARK-DUP", severity: Severity::Warning, evidence: Evidence::Observed };
-/// `BOOKMARK-UNPAIRED`: a `w:bookmarkStart` with no matching `w:bookmarkEnd` (same id, same part)
-/// or vice versa, in any story part including comments. Observed: field reports of bookmark markup
-/// inside comments.xml silently emptying/hiding the comments.
-pub(crate) const BOOKMARK_UNPAIRED: RuleSpec = RuleSpec { id: "BOOKMARK-UNPAIRED", severity: Severity::Warning, evidence: Evidence::Observed };
-/// `COMMENT-RANGE-UNPAIRED`: a `w:commentRangeStart` with no matching
-/// `w:commentRangeEnd` (same id, same part) or vice versa, in the parts
-/// where Word honours ranges — the main and glossary stories, outside
-/// text boxes. MS-OI29500 Part 1 §17.13.4.4 notes (b)–(c) and §17.13.4.3
-/// notes (a)–(b): a lone start or end is re-anchored at the
-/// commentReference, so the comment survives but its highlighted range
-/// collapses to a point; and Word ignores both elements under a header,
-/// footer, text box, footnote, or endnote.
-pub(crate) const COMMENT_RANGE_UNPAIRED: RuleSpec =
-    RuleSpec { id: "COMMENT-RANGE-UNPAIRED", severity: Severity::Warning, evidence: Evidence::MsDocumented };
-/// `PARAID-DUP`: the same `w14:paraId` value on two elements in one
-/// document part. MS-DOCX §2.6.2.3: a paraId "is unique within the
-/// document part … with the exception that it need not be unique
-/// across the choices or fallback of an Alternate Content block".
-/// The collection is branch-aware: a repeat is excused exactly when
-/// the two occurrences sit in different branch instances of some
-/// block enclosing both (two Choices of one block, a Choice and the
-/// Fallback, or different branches of an outer block around nested
-/// content) — only one branch of a block is ever selected, so such
-/// occurrences cannot coexist. Every other repeat is a duplicate.
-/// Values are compared as numbers (leading zeros and case are not
-/// distinct identities). MS-DOCX states no open-time consequence;
-/// the stake is paragraph identity for anything keyed by paraId.
-/// Capped collection goes INCOMPLETE rather than silently passing,
-/// including when one value has more mutually excused occurrences
-/// than the bounded collection retains.
-pub(crate) const PARAID_DUP: RuleSpec = RuleSpec { id: "PARAID-DUP", severity: Severity::Warning, evidence: Evidence::MsDocumented };
-/// `PARAID-VALUE`: a `w14:paraId` or `w14:textId` value outside the
-/// range MS-DOCX requires (greater than 0 and less than 0x80000000,
-/// §2.6.2.3 and §2.6.2.4), a value that is not a hex number at all, or
-/// a `w14:textId` on an element with no `w14:paraId` (§2.6.2.4: "Any
-/// element having this attribute MUST also have the paraId
-/// attribute"). MS-DOCX states no reciprocal requirement, so a
-/// paraId without a textId is deliberately NOT flagged.
-pub(crate) const PARAID_VALUE: RuleSpec = RuleSpec { id: "PARAID-VALUE", severity: Severity::Warning, evidence: Evidence::MsDocumented };
-/// `ID-REVISION-DUP`: duplicate revision ids. Observed (web): tolerated, Warning.
-pub(crate) const ID_REVISION_DUP: RuleSpec = RuleSpec { id: "ID-REVISION-DUP", severity: Severity::Warning, evidence: Evidence::Observed };
-/// `NOTE-DUP`: duplicate footnote or endnote ids within one note part. ECMA-376 §17.11.10.
-pub(crate) const NOTE_DUP: RuleSpec = RuleSpec { id: "NOTE-DUP", severity: Severity::Error, evidence: Evidence::MsDocumented };
-/// `REF-NOTE`: a note reference with no note definition. Observed: Word web opens and the footnote
-/// renders as a phantom — mark present, pane entry present, body empty.
-pub(crate) const REF_NOTE: RuleSpec = RuleSpec { id: "REF-NOTE", severity: Severity::Error, evidence: Evidence::Observed };
-/// `REF-HEADER`: a header/footer reference with no matching relationship. Observed: editing refused.
-pub(crate) const REF_HEADER: RuleSpec = RuleSpec { id: "REF-HEADER", severity: Severity::Error, evidence: Evidence::Observed };
-/// `REF-STYLE`: a style reference with no matching style. Observed (web): tolerated, Warning.
-pub(crate) const REF_STYLE: RuleSpec = RuleSpec { id: "REF-STYLE", severity: Severity::Warning, evidence: Evidence::Observed };
-/// `STYLE-DUP-ID`: the same styleId on two `w:style` definitions in
-/// one styles part. ECMA-376 §17.7.4.17 requires the identifier to be
-/// unique and spells out the harm (later definitions are reassigned;
-/// references are not repaired). Batch 5 (Word for the web): the
-/// second definition silently wins, and ids differing only by case
-/// are treated as one — comparison folds case.
-pub(crate) const STYLE_DUP_ID: RuleSpec = RuleSpec { id: "STYLE-DUP-ID", severity: Severity::Warning, evidence: Evidence::Observed };
-/// `STYLE-DUP-NAME`: two styles in one part whose primary names
-/// collide after Word's documented trim (§17.7.4.9(c)), compared
-/// case-insensitively. No uniqueness statement exists for names;
-/// batch 5 observed the collision in Word for the web at the
-/// formatting-loss tier. Which definition name-keyed machinery binds
-/// is undocumented, and the message does not claim a direction.
-pub(crate) const STYLE_DUP_NAME: RuleSpec = RuleSpec { id: "STYLE-DUP-NAME", severity: Severity::Warning, evidence: Evidence::Observed };
-/// `STYLE-RESERVED-NAME`: a style whose primary name is one of the
-/// 267 reserved built-in names (MS-OI29500 §17.7.4.9(d) table) while
-/// its type differs from the reserved type, or its type is omitted —
-/// Word renames the style or changes its type on load. A reserved
-/// name WITH its reserved type is the normal form and never fires.
-/// The table is the en-US table; built-in names are localised, so
-/// wrong-type styles named in other languages are missed by design.
-pub(crate) const STYLE_RESERVED_NAME: RuleSpec =
-    RuleSpec { id: "STYLE-RESERVED-NAME", severity: Severity::Warning, evidence: Evidence::MsDocumented };
-/// `STYLE-RESERVED-ID`: one of the three styleIds MS-OI29500
-/// §17.7.4.17(a) documents as special — `NoList`,
-/// `DefaultParagraphFont`, `TableNormal`, whose child elements Word
-/// ignores — declared with a type different from its reserved type.
-/// Payload under a correctly typed reserved id is the normal form
-/// (Word's own files carry it) and never fires; an omitted type is
-/// not flagged either (the narrowed, documented trigger only).
-pub(crate) const STYLE_RESERVED_ID: RuleSpec = RuleSpec { id: "STYLE-RESERVED-ID", severity: Severity::Warning, evidence: Evidence::MsDocumented };
-/// `STYLE-COUNT`: more than 4,079 styles in one styles part.
-/// MS-OI29500 §17.7.4.17(c): "Word does not open a document
-/// containing more than 4,079 styles." Batch 5 found Word for the
-/// web opening 4,080 styles cleanly, so the rule is a Warning with
-/// that caveat, mirroring the compat-count family.
-pub(crate) const STYLE_COUNT: RuleSpec = RuleSpec { id: "STYLE-COUNT", severity: Severity::Warning, evidence: Evidence::MsDocumented };
-/// `STYLE-ID-LENGTH`: a styleId over 253 characters. MS-OI29500
-/// §17.7.4.17(b) says Word ignores such a value, leaving the style
-/// unreferenceable; batch 5 found Word for the web applying a
-/// 254-character id, so the grade stays Inferred.
-pub(crate) const STYLE_ID_LENGTH: RuleSpec = RuleSpec { id: "STYLE-ID-LENGTH", severity: Severity::Warning, evidence: Evidence::Inferred };
-/// `FONT-DUP-NAME`: the same font name twice in one fontTable part,
-/// compared case-insensitively (ECMA-376 §17.8.3.10 makes the name
-/// the join key for the font record; MS-OI29500 §17.8.3.10(b)
-/// documents case-insensitivity). Desktop and web Word accepted the measured duplicate
-/// groups, including case variants. Word for the web also saved an edit to the case-variant probe.
-pub(crate) const FONT_DUP_NAME: RuleSpec = RuleSpec { id: "FONT-DUP-NAME", severity: Severity::Warning, evidence: Evidence::Observed };
-/// `PROP-DUP-NAME`: the same custom-property name twice in
-/// docProps/custom.xml, compared case-insensitively (ECMA-376 §22.3
-/// identifies properties by name; MS-OI29500 §22.3.2.2(g) requires a
-/// "case-insensitive unique name"). Batch 5: Word for the web showed
-/// the corruption banner — Error grade.
-pub(crate) const PROP_DUP_NAME: RuleSpec = RuleSpec { id: "PROP-DUP-NAME", severity: Severity::Error, evidence: Evidence::Observed };
-/// `NUM-DANGLING`: a list-numbering reference or abstract-number reference with no definition, or a
-/// duplicate definition. Inferred (the compare/merge residue class).
-pub(crate) const NUM_DANGLING: RuleSpec = RuleSpec { id: "NUM-DANGLING", severity: Severity::Warning, evidence: Evidence::Inferred };
-/// `COMMENTEX-LINK`: a comment-threading link with no counterpart — a commentEx `paraId` with no
-/// comments paragraph, a `paraIdParent` with no commentEx `paraId`, a commentsIds `paraId` with
-/// no commentEx `paraId`, or a commentEx `paraId` with no commentsIds `paraId`. Inferred (resolved
-/// state / reply threading silently drop).
-pub(crate) const COMMENTEX_LINK: RuleSpec = RuleSpec { id: "COMMENTEX-LINK", severity: Severity::Warning, evidence: Evidence::Inferred };
-/// `FLD-UNBALANCED`: unbalanced field characters within one story part. Observed: Word web refuses
-/// editing. §17.16.18's graceful-degradation text is not what the web consumer does.
-pub(crate) const FLD_UNBALANCED: RuleSpec = RuleSpec { id: "FLD-UNBALANCED", severity: Severity::Error, evidence: Evidence::Observed };
-/// `STRUCT-TC-NO-P`: a table cell with no block-level content. ECMA-376 Part 1 §17.4.65 calls a
-/// cell with no block content corrupt. Evidence stays Inferred: Word web tolerated the no-content
-/// fixture, desktop behaviour is unknown, and neighbouring field reports repair prompts in this
-/// family.
-pub(crate) const STRUCT_TC_NO_P: RuleSpec = RuleSpec { id: "STRUCT-TC-NO-P", severity: Severity::Error, evidence: Evidence::Inferred };
-/// `STRUCT-END-P`: a nonempty main-part cell whose last block is a nested table rather
-/// than a paragraph (ECMA-376 Part 1 §17.4.65). Calibration fixture 32 produced a
-/// corruption banner and view-only Word-web document; paragraph-ending control 33
-/// opened clean. Wrapper endings (sdt, customXml, altChunk) are not flagged: they can
-/// hold a terminal paragraph, so their ending is treated as unknown. Desktop behaviour
-/// unrecorded.
-pub(crate) const STRUCT_END_P: RuleSpec = RuleSpec { id: "STRUCT-END-P", severity: Severity::Error, evidence: Evidence::Observed };
-/// `MATH-PLACEMENT`: math elements where Word refuses them — an `m:oMath` nested in
-/// another `m:oMath`, math content outside any `m:oMath`, an `m:oMath` or `m:oMathPara`
-/// outside any `w:p`, or an `m:oMathPara` descended from a math element. MS-OI29500
-/// Part 1 §22.1.2.77 notes (b), (d), (e), (f) and §22.1.2.78 notes (b), (c), (d) each
-/// state Word fails to open the file; the base standard allows every one of these
-/// constructs, so this is a documented-divergence rule. Batch b6 (Word for the web,
-/// 2026-11-07): the nested-oMath, outside-any-p and oMathPara-in-math cases all drew
-/// the corruption banner (Error confirmed), but a lone stray math element outside any
-/// oMath opened clean and rendered as plain text — that one case is reported at
-/// Warning instead (see scan.rs).
-pub(crate) const MATH_PLACEMENT: RuleSpec = RuleSpec { id: "MATH-PLACEMENT", severity: Severity::Error, evidence: Evidence::MsDocumented };
-/// `COMMENT-RANGE-COUNT`: more than 32,767 comment ranges in the document.
-/// MS-OI29500 Part 1 §17.13.4.4 note (a): the standard allows an unbounded
-/// number of comment ranges, but "Word will not open a file with more than
-/// 32767 comment ranges". Ranges are counted across every story part.
-pub(crate) const COMMENT_RANGE_COUNT: RuleSpec = RuleSpec { id: "COMMENT-RANGE-COUNT", severity: Severity::Error, evidence: Evidence::MsDocumented };
-/// `PROTECTION-PASSWORD`: a `w:documentProtection` or `w:writeProtection`
-/// element in settings carrying any AG_Password attribute (algorithmName,
-/// hashValue, saltValue, spinCount) while missing at least one of
-/// algorithmName, hashValue, spinCount. MS-OI29500 Part 1 §17.15.1.93
-/// note (c): if any AG_Password attribute is present, Word requires those
-/// three, and otherwise will not open the file. Batch b6 (Word for the
-/// web, 2026-11-07): a partial set opened clean and stayed editable, so
-/// the documented claim is not enforced there and the rule reports at
-/// Warning. Desktop behaviour unrecorded.
-pub(crate) const PROTECTION_PASSWORD: RuleSpec =
-    RuleSpec { id: "PROTECTION-PASSWORD", severity: Severity::Warning, evidence: Evidence::MsDocumented };
-/// `HEADERSOURCE-PRESENT`: a `w:headerSource` element under `w:mailMerge`
-/// in a settings part. MS-OI29500 Part 1 §17.14.16 note (a): "Word fails
-/// to open WordprocessingML documents in which this element is present."
-/// Batch b6 (Word for the web, 2026-11-07): corruption banner, view-only
-/// — observed.
-pub(crate) const HEADERSOURCE_PRESENT: RuleSpec = RuleSpec { id: "HEADERSOURCE-PRESENT", severity: Severity::Error, evidence: Evidence::Observed };
-/// `DML-COORDINATE`: an invalid numeric literal in an integer-typed DrawingML
-/// custom geometry coordinate or angle attribute (`ST_PositiveCoordinate`,
-/// `ST_AdjCoordinate`, `ST_AdjAngle`).
-/// Observed (#8231): Word for Windows (census) and Word for Mac 16.114.4
-/// (2026-12-02, fresh instances) on probes derived from `d60c276dc845`
-/// refused decimal-fraction `wR`/`hR` values on `a:arcTo` across all five
-/// refusal forms — plain (`407.666666666667`), minus-sign-prefixed
-/// (`-407.666666666667`), ASCII-space-padded (`" 407.666666666667 "`),
-/// zero-fraction (`407.0`), and Strict-namespace `arcTo`
-/// (`http://purl.oclc.org/ooxml/drawingml/main`) in a Transitional package —
-/// while opening the integer twin (`407`) cleanly.
-/// Follow-up context probes (Word for Mac 16.114.4) narrowed refusal further:
-/// Word refuses fractional radii in the selected `mc:Choice` (first Supported
-/// Choice, including a Choice with no `Requires` attribute — probe `r1`) or
-/// outside any `mc:AlternateContent` (bare `w:drawing` — probe `r2`), while
-/// opening fractional radii in an unselected second `mc:Choice`, in
-/// `mc:Fallback` when a Supported Choice precedes it, or in a Strict part
-/// (`http://purl.oclc.org/ooxml/...` root namespace). The foreign-namespace
-/// `mc:Fallback` probe is confounded (Word refuses that file for its MCE
-/// construction rather than measurably for the geometry), so `mc:Fallback` is
-/// treated as selected only when `mc:AlternateContent` contains no `Choice` at
-/// all.
-/// Error requires ALL of: Transitional part profile (root namespace resolved to
-/// a non-Strict URI) + Supported-selected branch at every enclosing level (bare
-/// drawing, Supported `mc:Choice`, or choice-less `mc:Fallback`, with `Requires`
-/// evaluated against a closed exact-URI allowlist of Word MCE capabilities
-/// including `w` and `wps`) + measured fractional geometry (raw XML attribute
-/// values matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable whole
-/// part in `a:arcTo` `wR`/`hR` in Transitional or Strict DrawingML namespace).
-/// Every other invalid geometry finding is graded Warning via
-/// [`Acc::add_graded`]. Warning grade precedence for measured fractional radii:
-/// Strict parts and definitively unselected enclosing `mc:AlternateContent`
-/// branches report `Warning` / `Observed`; unresolved part profiles and
-/// unresolved `AlternateContent` selections (including any `Choice` with an
-/// unlisted, undeclared, empty, or entity-obscured `Requires`, or a `Fallback`
-/// behind any `Choice`) report `Warning` / `MsDocumented` only in a non-Strict
-/// part with no definitively unselected enclosing branch. Unmeasured sibling
-/// attributes and unmeasured invalid lexical classes (`+`-prefixed fractions,
-/// non-space padding, entity/character-reference encodings, exponent forms,
-/// leading/trailing dots, empty/whitespace-only, out-of-schema-range integers,
-/// or out-of-`i64`-range whole parts) emit `Warning` / `MsDocumented`.
-pub(crate) const DML_COORDINATE: RuleSpec = RuleSpec { id: "DML-COORDINATE", severity: Severity::Error, evidence: Evidence::Observed };
-/// `CONTENTPART-TYPE`: a `w:contentPart` element whose relationship target's
-/// effective content type is not `text/xml`. MS-OI29500 Part 1 §17.3.3.2
-/// note (a): "Word will fail to load the document if the content part's
-/// content type is not text/xml." Batch b6 (Word for the web, 2026-11-07):
-/// an image/png target drew the corruption banner while the text/xml twin
-/// opened clean — observed.
-pub(crate) const CONTENTPART_TYPE: RuleSpec = RuleSpec { id: "CONTENTPART-TYPE", severity: Severity::Error, evidence: Evidence::Observed };
-/// `BOOKMARK-COUNT`: more than 16,380 bookmarks while settings carries
-/// `w:uiCompat97to2003`. MS-OI29500 Part 1 §17.13.6 note (b): Word fails to
-/// open such a file (the limit without the flag is 2,147,483,647). Batch
-/// b6 (Word for the web, 2026-11-07): 16,381 bookmarks with the flag
-/// opened clean, so the documented claim is not enforced there and the
-/// rule reports at Warning. Desktop behaviour unrecorded.
-pub(crate) const BOOKMARK_COUNT: RuleSpec = RuleSpec { id: "BOOKMARK-COUNT", severity: Severity::Warning, evidence: Evidence::MsDocumented };
-/// `PERM-COUNT`: more than 32,752 range permissions while settings carries
-/// `w:uiCompat97to2003`. MS-OI29500 Part 1 §17.13.7.1 note (b) and
-/// §17.13.7.2 note (d). Batch b6 (Word for the web, 2026-11-07): 32,753
-/// range permissions with the flag opened clean — Warning, as for
-/// BOOKMARK-COUNT.
-pub(crate) const PERM_COUNT: RuleSpec = RuleSpec { id: "PERM-COUNT", severity: Severity::Warning, evidence: Evidence::MsDocumented };
-/// `MOVE-RANGE-COUNT`: more than 32,751 moveFrom/moveTo ranges while
-/// settings carries `w:uiCompat97to2003`. MS-OI29500 Part 1 §17.13.5.24
-/// note (a). Batch b6 (Word for the web, 2026-11-07): 32,752 move ranges
-/// (65,504 start markers) with the flag opened clean, so neither counting
-/// unit is enforced there. Batch Mac-2 (Word for Mac, 2026-11-08): the
-/// same fixture wedged Word — no window, sustained full CPU, killed at
-/// the 3-minute observation limit. Verdicts combine by union across
-/// consumers, so the rule reports at Error.
-pub(crate) const MOVE_RANGE_COUNT: RuleSpec = RuleSpec { id: "MOVE-RANGE-COUNT", severity: Severity::Error, evidence: Evidence::Observed };
-/// `NOTE-PR-LISTING`: a special footnote/endnote (separator,
-/// continuationSeparator, continuationNotice) whose id no `footnotePr` /
-/// `endnotePr` lists. ECMA-376 Part 1 §17.11.9: it "shall not be loaded",
-/// and the document is non-conformant when the note "is required by the
-/// document content" — a conformance claim, graded ByConstruction.
-/// Batch b6 (Word for the web, 2026-11-07): an unlisted separator set
-/// opened clean and the footnote rendered with its separator, so the
-/// load failure the standard describes is not observed there and every
-/// case reports at Warning there. Batch Mac-2 (Word for Mac,
-/// 2026-11-08): the same fixture rendered its first screenful and then
-/// left Word unresponsive — killed at the 3-minute observation limit,
-/// the footnote check uncompletable. Verdicts combine by union across
-/// consumers, so the rule reports at Error.
-pub(crate) const NOTE_PR_LISTING: RuleSpec = RuleSpec { id: "NOTE-PR-LISTING", severity: Severity::Error, evidence: Evidence::Observed };
-/// `NOTE-PR-DANGLING`: a `footnotePr` / `endnotePr` listing names a note
-/// id that no footnote/endnote defines. Nothing documents Word loading or
-/// rejecting such a listing; it is dead configuration, reported at the
-/// lowest grade.
-pub(crate) const NOTE_PR_DANGLING: RuleSpec = RuleSpec { id: "NOTE-PR-DANGLING", severity: Severity::Warning, evidence: Evidence::Inferred };
-/// `STRUCT-DELTEXT`: a `w:t` inside `w:del`, or a `w:delText` outside one. Observed (web): lenient
-/// recovery, the text renders as a tracked deletion anyway, so Warning.
-pub(crate) const STRUCT_DELTEXT: RuleSpec = RuleSpec { id: "STRUCT-DELTEXT", severity: Severity::Warning, evidence: Evidence::Observed };
-/// `STRUCT-MOVE-UNPAIRED`: unpaired move range starts/ends, mismatched move names, or duplicate
-/// move range-start ids. Observed (web): move semantics silently dropped, so Warning.
-pub(crate) const STRUCT_MOVE_UNPAIRED: RuleSpec = RuleSpec { id: "STRUCT-MOVE-UNPAIRED", severity: Severity::Warning, evidence: Evidence::Observed };
-/// `CUSTOMXML-SCHEMA`: inline `w:customXml` inside a revision or move wrapper. MS-OI29500
-/// documents that Word will not open it. Desktop Word opens files with unattached custom XML
-/// schema references cleanly, so those references are reported as informational coverage.
-pub(crate) const CUSTOMXML_SCHEMA: RuleSpec = RuleSpec { id: "CUSTOMXML-SCHEMA", severity: Severity::Error, evidence: Evidence::MsDocumented };
-/// `MEDIA-MAGIC`: an image whose bytes do not match its extension/type. Word for the web loses
-/// a drawn picture with unusable bytes. Unused images and usable alternate encodings warn.
-pub(crate) const MEDIA_MAGIC: RuleSpec = RuleSpec { id: "MEDIA-MAGIC", severity: Severity::Error, evidence: Evidence::Observed };
-
-/// Every rule, in the documented order; [`Acc::add`] grades findings from this table.
-pub(crate) const RULES: &[RuleSpec] = &[
-    PKG_NOT_ZIP,
-    PKG_DUP_ENTRY,
-    PKG_CASE_COLLISION,
-    PKG_NO_CONTENT_TYPES,
-    PKG_NO_MAIN,
-    CT_UNDECLARED,
-    CT_MAIN_TYPE,
-    CT_DUP_MAIN,
-    CT_DUP_DEFAULT,
-    CT_DUP_OVERRIDE,
-    XML_DOCTYPE,
-    XML_MALFORMED,
-    XML_UNDECLARED_PREFIX,
-    XML_INVALID_CHAR,
-    STRUCT_END_P,
-    MATH_PLACEMENT,
-    COMMENT_RANGE_COUNT,
-    BOOKMARK_COUNT,
-    PERM_COUNT,
-    MOVE_RANGE_COUNT,
-    NOTE_PR_LISTING,
-    NOTE_PR_DANGLING,
-    PROTECTION_PASSWORD,
-    HEADERSOURCE_PRESENT,
-    DML_COORDINATE,
-    CONTENTPART_TYPE,
-    REL_DUP_ID,
-    REL_DANGLING,
-    REL_TYPED,
-    REL_REF_MISSING,
-    CT_MISMATCH,
-    ID_COMMENT_DUP,
-    ID_COMMENT_REF,
-    ID_DOCPR_DUP,
-    ID_BOOKMARK_DUP,
-    BOOKMARK_UNPAIRED,
-    COMMENT_RANGE_UNPAIRED,
-    PARAID_DUP,
-    PARAID_VALUE,
-    ID_REVISION_DUP,
-    NOTE_DUP,
-    REF_NOTE,
-    REF_HEADER,
-    REF_STYLE,
-    STYLE_DUP_ID,
-    STYLE_DUP_NAME,
-    STYLE_RESERVED_NAME,
-    STYLE_RESERVED_ID,
-    STYLE_COUNT,
-    STYLE_ID_LENGTH,
-    FONT_DUP_NAME,
-    PROP_DUP_NAME,
-    NUM_DANGLING,
-    COMMENTEX_LINK,
-    FLD_UNBALANCED,
-    STRUCT_TC_NO_P,
-    STRUCT_DELTEXT,
-    STRUCT_MOVE_UNPAIRED,
-    CUSTOMXML_SCHEMA,
-    MEDIA_MAGIC,
-];
-
-/// Look up a rule definition by its stable string identifier.
-fn rule_spec(id: &str) -> Option<&'static RuleSpec> {
-    RULES.iter().find(|r| r.id == id)
-}
-
-#[derive(Default)]
-pub(crate) struct Acc {
-    findings: Vec<Finding>,
-    coverage: Vec<String>,
-    checks: Vec<&'static str>,
-    dml_coordinate_checked: bool,
-    /// Document-wide count of measured `DML-COORDINATE` Error findings seen across all XML parts.
-    dml_coordinate_errors: usize,
-    incomplete: bool,
-    limits: Limits,
-    rule_counts: HashMap<&'static str, usize>,
-    /// An entry was found whose identity could not be recovered. It could be any part, so no
-    /// absence conclusion is established while this is set (see [`contracts_generated::PACKAGE_ABSENCE_RULES`]).
-    unknown_unreadable: bool,
-}
-
-impl Acc {
-    /// Create a new accumulator initialized with the specified resource limits.
-    pub(crate) fn with_limits(limits: Limits) -> Acc {
-        Acc { limits, ..Acc::default() }
-    }
-
-    /// Record that a validation rule was executed.
-    pub(crate) fn ran(&mut self, rule: &'static str) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.checks*1";
-            scope: "report accumulator and emission budgets; no input definition collection";
-            loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
-            package_loss: "independent";
-        }
-
-        self.checks.push(rule);
-    }
-
-    /// Record that a custom geometry scope was reached, once per package.
-    fn ran_dml_coordinate(&mut self) {
-        observation_contract! {
-            rules: "DML-COORDINATE";
-            collections: "-";
-            scope: "report applicability for custom geometry";
-            loss: "custom geometry may be absent from the scanned XML prefix";
-            fallback: "record the rule once when the scanner reaches custom geometry";
-            package_loss: "independent";
-        }
-        if !self.dml_coordinate_checked {
-            self.ran(DML_COORDINATE.id);
-            self.dml_coordinate_checked = true;
-        }
-    }
-
-    /// Count a measured `DML-COORDINATE` Error across the whole document and emit it via
-    /// [`Acc::add`] at most `findings_per_rule + 1` times so repeated overflow Errors cannot
-    /// append duplicate truncation coverage notes.
-    pub(crate) fn add_dml_coordinate_error(&mut self, part: String, message: String) {
-        observation_contract! {
-            rules: "DML-COORDINATE";
-            collections: "-";
-            scope: "document-wide measured DML-COORDINATE error count and capped emission";
-            loss: "per-rule finding cap";
-            fallback: "count every measured error across all XML parts and emit at most cap + 1 times so truncation is noted once";
-            package_loss: "independent";
-        }
-        self.dml_coordinate_errors = self.dml_coordinate_errors.saturating_add(1);
-        if self.dml_coordinate_errors <= self.limits.findings_per_rule.saturating_add(1) {
-            self.add(DML_COORDINATE.id, Some(part), message);
-        }
-    }
-
-    /// Record that the archive holds an entry whose identity could not be recovered. Absence
-    /// conclusions are suppressed from here on (see [`contracts_generated::PACKAGE_ABSENCE_RULES`]).
-    pub(crate) fn set_unknown_unreadable(&mut self) {
-        self.unknown_unreadable = true;
-    }
-
-    /// Whether an absence-class finding must be suppressed because an entry of unknown identity
-    /// exists: absence is not established. Suppression happens at emission, so no count is spent and
-    /// no per-rule budget is touched.
-    fn absence_suppressed(&self, rule: &str, severity: Severity) -> bool {
-        self.unknown_unreadable
-            && matches!(severity, Severity::Corrupt | Severity::Error)
-            && contracts_generated::PACKAGE_ABSENCE_RULES.contains(&rule)
-    }
-
-    /// Whether another finding for `rule` may be recorded; once the per-rule budget is spent the
-    /// run is marked incomplete and further findings of that rule are dropped.
-    fn allow(&mut self, rule: &'static str) -> bool {
-        observation_contract! {
-            rules: "-";
-            collections: "field.coverage*2,field.incomplete*1,field.rule_counts*1";
-            scope: "report accumulator and emission budgets; no input definition collection";
-            loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
-            package_loss: "independent";
-        }
-
-        let cap = self.limits.findings_per_rule;
-        let count = self.rule_counts.entry(rule).or_insert(0);
-        if *count >= cap {
-            if *count == cap {
-                self.incomplete = true;
-                if self.coverage.len() < self.limits.notes {
-                    self.coverage.push(format!("more than {cap} {rule} findings were found; further ones were not recorded"));
-                }
-            }
-            return false;
-        }
-        *count += 1;
-        true
-    }
-
-    /// Record a finding, grading it from [`RULES`].
-    pub(crate) fn add(&mut self, rule: &'static str, part: Option<String>, message: String) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.findings*1";
-            scope: "report accumulator and emission budgets; no input definition collection";
-            loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
-            package_loss: "independent";
-        }
-
-        let (severity, evidence) = rule_spec(rule).map_or((Severity::Error, Evidence::Inferred), |r| (r.severity, r.evidence));
-        if self.absence_suppressed(rule, severity) {
-            return;
-        }
-        if !self.allow(rule) {
-            return;
-        }
-        self.findings.push(Finding { rule, severity, evidence, part, message });
-    }
-
-    /// Record a finding with an explicit grade, for the few rules whose grade depends on where the
-    /// finding is (`XML-MALFORMED`).
-    pub(crate) fn add_graded(&mut self, rule: &'static str, severity: Severity, evidence: Evidence, part: Option<String>, message: String) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.findings*1";
-            scope: "report accumulator and emission budgets; no input definition collection";
-            loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
-            package_loss: "independent";
-        }
-
-        if self.absence_suppressed(rule, severity) {
-            return;
-        }
-        if !self.allow(rule) {
-            return;
-        }
-        self.findings.push(Finding { rule, severity, evidence, part, message });
-    }
-
-    /// Record a proven finding, bypassing package-identity absence suppression.
-    pub(crate) fn add_proven(&mut self, rule: &'static str, part: Option<String>, message: String) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.findings*1";
-            scope: "report accumulator and emission budgets; no input definition collection";
-            loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
-            package_loss: "independent";
-        }
-
-        let (severity, evidence) = rule_spec(rule).map_or((Severity::Error, Evidence::Inferred), |r| (r.severity, r.evidence));
-        if !self.allow(rule) {
-            return;
-        }
-        self.findings.push(Finding { rule, severity, evidence, part, message });
-    }
-
-    /// Record a coverage note. Exhausting the note budget is itself a budget exhaustion: the run is
-    /// marked incomplete so it cannot pass silently, and the last slot is replaced with a
-    /// deterministic truncation marker so the INCOMPLETE is always explained (H7).
-    pub(crate) fn note(&mut self, message: String) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.coverage*5,field.incomplete*1";
-            scope: "report accumulator and emission budgets; no input definition collection";
-            loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
-            package_loss: "independent";
-        }
-
-        const MARKER: &str = "coverage-note budget exhausted; additional explanations omitted";
-        if self.coverage.len() >= self.limits.notes {
-            self.incomplete = true;
-            if self.limits.notes > 0 {
-                let last = self.coverage.len() - 1;
-                if self.coverage[last] != MARKER {
-                    self.coverage[last] = MARKER.to_string();
-                }
-            }
-            return;
-        }
-        self.coverage.push(message);
-    }
-
-    /// Mark the validation outcome as incomplete due to an unreadable part or resource exhaustion.
-    pub(crate) fn set_incomplete(&mut self) {
-        observation_contract! {
-            rules: "-";
-            collections: "field.incomplete*1";
-            scope: "report accumulator and emission budgets; no input definition collection";
-            loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
-            package_loss: "independent";
-        }
-
-        self.incomplete = true;
-    }
-
-    /// Sort findings deterministically and produce the final validation [`Report`].
-    fn finish(mut self) -> Report {
-        observation_contract! {
-            rules: "-";
-            collections: "field.checks*1,field.coverage*1,field.findings*3,field.incomplete*1";
-            scope: "report accumulator and emission budgets; no input definition collection";
-            loss: "per-rule findings, total findings, or coverage-note budget";
-            fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
-            package_loss: "independent";
-        }
-
-        self.findings.sort_by(|a, b| {
-            let ka = (a.part.as_deref().unwrap_or(""), a.rule, a.message.as_str());
-            let kb = (b.part.as_deref().unwrap_or(""), b.rule, b.message.as_str());
-            ka.cmp(&kb)
-        });
-        let failed = self.findings.iter().any(|f| matches!(f.severity, Severity::Corrupt | Severity::Error));
-        let verdict = if failed {
-            Verdict::Fail
-        } else if self.incomplete {
-            Verdict::Incomplete
-        } else {
-            Verdict::Pass
-        };
-        Report { verdict, findings: self.findings, coverage_notes: self.coverage, checks_run: self.checks }
-    }
-}
+mod grades;
+pub(crate) use grades::{
+    Acc, BOOKMARK_COUNT, BOOKMARK_UNPAIRED, COMMENT_RANGE_COUNT, COMMENT_RANGE_UNPAIRED, COMMENTEX_LINK, CONTENTPART_TYPE, CT_DUP_DEFAULT,
+    CT_DUP_MAIN, CT_DUP_OVERRIDE, CT_MAIN_TYPE, CT_MISMATCH, CT_MISMATCH_EXTENSION, CT_MISMATCH_GLOSSARY, CT_UNDECLARED, CUSTOMXML_SCHEMA,
+    DML_COORDINATE_OBSERVED_CONTEXT, DML_COORDINATE_UNMEASURED, DOCTYPE_CELLS, DoctypeCell, DoctypeDisposition, DoctypeFormKey, DoctypeRole,
+    FLD_UNBALANCED, FONT_DUP_NAME, HEADERSOURCE_PRESENT, ID_BOOKMARK_DUP, ID_COMMENT_DUP, ID_COMMENT_REF, ID_DOCPR_DUP, ID_REVISION_DUP,
+    MATH_PLACEMENT, MATH_PLACEMENT_PROHIBITED_PARENT, MATH_PLACEMENT_STRAY_WARN, MEDIA_MAGIC, MEDIA_MAGIC_WARN, MOVE_RANGE_COUNT, NOTE_DUP,
+    NOTE_PR_DANGLING, NOTE_PR_LISTING, NUM_DANGLING, PARAID_DUP, PARAID_VALUE, PERM_COUNT, PKG_CASE_COLLISION, PKG_DUP_ENTRY, PKG_NO_CONTENT_TYPES,
+    PKG_NO_MAIN, PKG_NOT_ZIP, PROP_DUP_NAME, PROTECTION_PASSWORD, REF_HEADER, REF_NOTE, REF_STYLE, REL_DANGLING, REL_DUP_ID, REL_REF_MISSING,
+    REL_TYPED, RuleSpec, STRUCT_DELTEXT, STRUCT_END_P, STRUCT_MOVE_UNPAIRED, STRUCT_TC_NO_P, STYLE_COUNT, STYLE_DUP_ID, STYLE_DUP_NAME,
+    STYLE_ID_LENGTH, STYLE_RESERVED_ID, STYLE_RESERVED_NAME, XML_DOCTYPE_UNMEASURED, XML_INVALID_CHAR, XML_MALFORMED, XML_MALFORMED_REACHABLE,
+    XML_MALFORMED_UNUSED, XML_UNDECLARED_PREFIX,
+};
+pub use grades::{Findings, Report};
 
 /// Validate a document held in memory. Never fails: every problem becomes a finding.
 pub fn validate_bytes(bytes: &[u8]) -> Report {
@@ -872,7 +220,7 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
 /// Apply document checks after the package-wide prolog scan.
 fn check_document(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
-        rules: "-";
+        rules: "BOOKMARK-UNPAIRED,COMMENT-RANGE-UNPAIRED,FLD-UNBALANCED,PARAID-DUP,PARAID-VALUE,STRUCT-DELTEXT,STRUCT-MOVE-UNPAIRED,STRUCT-TC-NO-P";
         collections: "field.content_parts*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
@@ -880,6 +228,7 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
         package_loss: "independent";
     }
 
+    let mut profile_uncertain = false;
     if !pkg.roots_ambiguous {
         match package::entry_point_profile(pkg) {
             Resolution::Ambiguous(_) => {
@@ -897,7 +246,14 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
                 acc.set_incomplete();
                 return;
             }
-            Resolution::One(package::EntryPointProfile::Transitional) | Resolution::Absent | Resolution::Unknown(_) => {}
+            Resolution::Unknown(reason) => {
+                if reason == package::ENTRY_POINT_PROFILE_UNCERTAIN {
+                    acc.note(format!("{reason}; package profile could not be confirmed as Transitional; story checks were skipped"));
+                    acc.set_incomplete();
+                    profile_uncertain = true;
+                }
+            }
+            Resolution::One(package::EntryPointProfile::Transitional) | Resolution::Absent => {}
         }
         if !owner_roots_supported(pkg, acc) {
             return;
@@ -907,9 +263,24 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
     let xml = check_xml(pkg, acc);
     check_rels(pkg, &xml, acc);
     check_content_part_types(pkg, &xml.content_parts(), acc);
-    if !pkg.roots_ambiguous {
+    if !pkg.roots_ambiguous && !profile_uncertain {
         check_story(pkg, &xml, acc);
         check_note_pr(pkg, &xml, acc);
+    } else if profile_uncertain {
+        // The streaming scan in `check_xml` still ran and can report these rules, so they are
+        // registered even though `check_story` was skipped.
+        for rule in [
+            "BOOKMARK-UNPAIRED",
+            "COMMENT-RANGE-UNPAIRED",
+            "PARAID-DUP",
+            "PARAID-VALUE",
+            "FLD-UNBALANCED",
+            "STRUCT-TC-NO-P",
+            "STRUCT-DELTEXT",
+            "STRUCT-MOVE-UNPAIRED",
+        ] {
+            acc.ran(rule);
+        }
     }
     check_media(pkg, &xml, acc);
 }
@@ -918,10 +289,10 @@ fn check_document(pkg: &Package, acc: &mut Acc) {
 fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
-        collections: "field.bytes*1,field.content_types*3,field.entries*1";
-        scope: "original prolog of every XML and relationships part, independent of ownership and profile; canonical footnotes relationships paths use existing story classification, diagram layout/colors/quickStyle paths use part identity, XHTML altChunk uses relationship and content-type evidence, custom XML uses relationship targets, the main document uses the resolved package owner and ordinary document content type, and other probed roles use part content types or a uniquely resolved relationships owner's content type or customXml target membership";
+        collections: "field.bytes*1,field.entries*1";
+        scope: "original prolog of every XML and relationships part, independent of ownership and profile; grading resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
         loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
-        fallback: "The probed matrix contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md). The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured and remain Warning with ByConstruction evidence under the general unmeasured rule), XHTML altChunk in external identifier form without an internal subset, and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations receive an Error with Observed evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
+        fallback: "The probed matrix in DOCTYPE_CELLS contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md), plus 7 unmeasured matrix cells. The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured), XHTML altChunk in external PUBLIC identifier form without an internal subset (external SYSTEM is unmeasured), and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations retain Error severity with ByConstruction evidence pending complete attestations. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
         package_loss: "independent";
     }
 
@@ -938,66 +309,164 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             None => None,
         };
         if let Some(form) = declared {
-            use scan::DoctypeForm::{ExternalOnly, InternalAttlist, InternalEntity, Other};
-
-            let rels_owner = rels_owner_name(&entry.name).filter(|owner| entry.name.eq_ignore_ascii_case(&rels_part_name(owner)));
-            let internal_form = matches!(form, InternalEntity | InternalAttlist);
-            let is_tolerated = (internal_form
-                && (is_diagram_definition_path(&entry.name)
-                    || rels_owner
-                        .as_ref()
-                        .is_some_and(|owner| roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes))))
-                || (matches!(form, ExternalOnly(_))
-                    && pkg.content_types.of(&entry.name) == Some("application/xhtml+xml")
-                    && alt_chunk_targets
-                        .get_or_insert_with(|| relationship_targets(pkg, "aFChunk"))
-                        .contains(entry.name.to_ascii_lowercase().as_str()));
+            let role = classify_doctype_entry(pkg, &entry.name, form, &mut roles, &mut alt_chunk_targets, &mut custom_xml_targets);
             let message = format!("{} contains a DOCTYPE declaration", entry.name);
-            if is_tolerated {
-                acc.add_graded("XML-DOCTYPE", Severity::Warning, Evidence::ByConstruction, Some(entry.name.clone()), message);
-                continue;
-            }
-
-            let is_main_document = |name: &str, content_type| {
-                content_type == Some(package::MAIN_CONTENT_TYPE) && matches!(&pkg.main, Resolution::One(main) if main.eq_ignore_ascii_case(name))
-            };
-            let is_measured_adverse = match (form, rels_owner.as_deref()) {
-                (Other, _) => false,
-                (_, _) if entry.name.eq_ignore_ascii_case("_rels/.rels") => true,
-                (_, Some(owner)) if has_unique_rels_owner(pkg, owner) => {
-                    let content_type = pkg.content_types.of(owner);
-                    (form != InternalAttlist && is_main_document(owner, content_type))
-                        || content_type == Some(package::CHART_CONTENT_TYPE)
-                        || custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(owner)
-                        || matches!(
-                            content_type,
-                            Some(
-                                package::HEADER_CONTENT_TYPE
-                                    | package::FOOTER_CONTENT_TYPE
-                                    | package::ENDNOTES_CONTENT_TYPE
-                                    | package::COMMENTS_CONTENT_TYPE
-                            )
-                        )
-                        || (matches!(form, ExternalOnly(_))
-                            && roles.get_or_insert_with(|| story_roles(pkg)).get(owner) == Some(&scan::PartRole::Footnotes))
+            match resolve_doctype_cell(DOCTYPE_CELLS, role, form) {
+                Some(cell) if cell.disposition() == DoctypeDisposition::MeasuredAdverse => {
+                    acc.add_doctype_cell(cell, Some(entry.name.clone()), format!("{message}; see corpus/EVIDENCE.md for measured outcomes"));
                 }
-                (_, Some(_)) => false,
-                (_, None) => {
-                    let content_type = pkg.content_types.of(&entry.name);
-                    is_main_document(&entry.name, content_type)
-                        || is_measured_adverse_doctype(form, content_type)
-                        || custom_xml_targets
-                            .get_or_insert_with(|| relationship_targets(pkg, "customXml"))
-                            .contains(entry.name.to_ascii_lowercase().as_str())
+                Some(cell) => {
+                    acc.add_doctype_cell(cell, Some(entry.name.clone()), message);
                 }
-            };
-            if is_measured_adverse {
-                acc.add("XML-DOCTYPE", Some(entry.name.clone()), format!("{message}; see corpus/EVIDENCE.md for measured outcomes"));
-            } else {
-                acc.add_graded("XML-DOCTYPE", Severity::Warning, Evidence::ByConstruction, Some(entry.name.clone()), message);
+                None => {
+                    acc.add_graded(&XML_DOCTYPE_UNMEASURED, Some(entry.name.clone()), message);
+                }
             }
         }
     }
+}
+
+/// Map a scanned [`scan::DoctypeForm`] to its key in [`DOCTYPE_CELLS`], returning `None` for
+/// unmeasured `Other` declarations.
+fn doctype_form_key(form: scan::DoctypeForm) -> Option<DoctypeFormKey> {
+    use scan::{DoctypeForm, ExternalIdSyntax};
+    match form {
+        DoctypeForm::InternalEntity => Some(DoctypeFormKey::InternalEntity),
+        DoctypeForm::InternalAttlist => Some(DoctypeFormKey::InternalAttlist),
+        DoctypeForm::ExternalOnly(ExternalIdSyntax::System) => Some(DoctypeFormKey::ExternalSystem),
+        DoctypeForm::ExternalOnly(ExternalIdSyntax::Public) => Some(DoctypeFormKey::ExternalPublic),
+        DoctypeForm::Other => None,
+    }
+}
+
+/// Look up the `(role, form)` cell in `table`. Takes `table` as a parameter so transplant tests
+/// can prove runtime grading reads directly from [`DOCTYPE_CELLS`].
+fn resolve_doctype_cell(table: &[DoctypeCell], role: Option<DoctypeRole>, form: scan::DoctypeForm) -> Option<&DoctypeCell> {
+    let role = role?;
+    let form_key = doctype_form_key(form)?;
+    table.iter().find(|cell| cell.role() == role && cell.form() == form_key)
+}
+
+/// Classify a package entry into one of the 35 named roles in [`DOCTYPE_CELLS`], preserving the
+/// form-dependent precedence for parts that match more than one role (e.g. a header stored at
+/// `word/diagrams/layout1.xml`, an XHTML altChunk also targeted as `customXml`, or a `LabelInfo`
+/// part also targeted as `customXml`).
+fn classify_doctype_entry(
+    pkg: &Package,
+    entry_name: &str,
+    form: scan::DoctypeForm,
+    roles: &mut Option<HashMap<String, scan::PartRole>>,
+    alt_chunk_targets: &mut Option<HashSet<String>>,
+    custom_xml_targets: &mut Option<HashSet<String>>,
+) -> Option<DoctypeRole> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.content_types*2,type.HashMap*1,type.HashSet*2";
+        scope: "form-dependent part-role classification for XML-DOCTYPE matrix lookup; preserves base precedence when an entry matches multiple roles: internal forms check diagram definition paths and canonical footnotes relationships first, external forms check XHTML altChunk relationship and content-type evidence first, and otherwise adverse roles take precedence over non-adverse roles for that form using resolved main-document ownership, part content types, customXml targets, or uniquely resolved relationships owners";
+        loss: "incomplete archive discovery or non-unique relationships owner withholds observed owner roles";
+        fallback: "unclassified parts, Other declaration forms, and non-unique relationships owners return None and route through XML_DOCTYPE_UNMEASURED";
+        package_loss: "independent";
+    }
+
+    use scan::{DoctypeForm, ExternalIdSyntax};
+
+    if form == DoctypeForm::Other {
+        return None;
+    }
+
+    let rels_owner = rels_owner_name(entry_name).filter(|owner| entry_name.eq_ignore_ascii_case(&rels_part_name(owner)));
+    let lower = entry_name.to_ascii_lowercase();
+    let entry_content_type = pkg.content_types.of(entry_name);
+
+    // Base `is_tolerated` precedence: internal forms on diagram definitions or footnotes rels,
+    // and external forms on XHTML altChunk targets, resolve to their tolerated/altChunk role
+    // before adverse role checks.
+    if matches!(form, DoctypeForm::InternalEntity | DoctypeForm::InternalAttlist) {
+        if let Some(diagram_role) = diagram_definition_role(entry_name) {
+            return Some(diagram_role);
+        }
+        if let Some(owner) = rels_owner.as_deref()
+            && matches!(roles.get_or_insert_with(|| story_roles(pkg)).get(owner), Some(scan::PartRole::Footnotes))
+        {
+            return if has_unique_rels_owner(pkg, owner) { Some(DoctypeRole::FootnotesRels) } else { None };
+        }
+    }
+    if matches!(form, DoctypeForm::ExternalOnly(_))
+        && entry_content_type == Some("application/xhtml+xml")
+        && alt_chunk_targets.get_or_insert_with(|| relationship_targets(pkg, "aFChunk")).contains(lower.as_str())
+    {
+        return Some(DoctypeRole::XhtmlAltChunk);
+    }
+
+    if entry_name.eq_ignore_ascii_case("_rels/.rels") {
+        return Some(DoctypeRole::PackageRels);
+    }
+    let is_main_document = |name: &str, content_type| {
+        content_type == Some(package::MAIN_CONTENT_TYPE) && matches!(&pkg.main, Resolution::One(main) if main.eq_ignore_ascii_case(name))
+    };
+
+    if let Some(owner) = rels_owner.as_deref() {
+        if !has_unique_rels_owner(pkg, owner) {
+            return None;
+        }
+        let content_type = pkg.content_types.of(owner);
+        if form != DoctypeForm::InternalAttlist && is_main_document(owner, content_type) {
+            return Some(DoctypeRole::MainDocumentRels);
+        }
+        if content_type == Some(package::CHART_CONTENT_TYPE) {
+            return Some(DoctypeRole::ChartRels);
+        }
+        if custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(owner) {
+            return Some(DoctypeRole::CustomXmlItemRels);
+        }
+        match content_type {
+            Some(package::HEADER_CONTENT_TYPE) => return Some(DoctypeRole::HeaderRels),
+            Some(package::FOOTER_CONTENT_TYPE) => return Some(DoctypeRole::FooterRels),
+            Some(package::ENDNOTES_CONTENT_TYPE) => return Some(DoctypeRole::EndnotesRels),
+            Some(package::COMMENTS_CONTENT_TYPE) => return Some(DoctypeRole::CommentsRels),
+            _ => {}
+        }
+        if matches!(form, DoctypeForm::ExternalOnly(_))
+            && matches!(roles.get_or_insert_with(|| story_roles(pkg)).get(owner), Some(scan::PartRole::Footnotes))
+        {
+            return Some(DoctypeRole::FootnotesRels);
+        }
+        if is_main_document(owner, content_type) {
+            return Some(DoctypeRole::MainDocumentRels);
+        }
+        return None;
+    }
+
+    if is_main_document(entry_name, entry_content_type) {
+        return Some(DoctypeRole::MainDocument);
+    }
+    // Windows Word refuses a settings part with a DOCTYPE however its content type is cased (#7736 K3/K4).
+    if entry_content_type.is_some_and(|ct| ct.eq_ignore_ascii_case(package::SETTINGS_CONTENT_TYPE)) {
+        return Some(DoctypeRole::Settings);
+    }
+    let ct_role = content_type_doctype_role(entry_content_type);
+    if let Some(role) = ct_role {
+        let public_tolerated =
+            matches!(role, DoctypeRole::LabelInfo | DoctypeRole::WebExtension) && form == DoctypeForm::ExternalOnly(ExternalIdSyntax::Public);
+        if !public_tolerated {
+            return Some(role);
+        }
+    }
+    if custom_xml_targets.get_or_insert_with(|| relationship_targets(pkg, "customXml")).contains(lower.as_str()) {
+        return Some(DoctypeRole::CustomXmlItem);
+    }
+    if let Some(role) = ct_role {
+        return Some(role);
+    }
+    if let Some(diagram_role) = diagram_definition_role(entry_name) {
+        return Some(diagram_role);
+    }
+    if entry_content_type == Some("application/xhtml+xml")
+        && alt_chunk_targets.get_or_insert_with(|| relationship_targets(pkg, "aFChunk")).contains(lower.as_str())
+    {
+        return Some(DoctypeRole::XhtmlAltChunk);
+    }
+    None
 }
 
 /// Whether `owner` resolves uniquely to an existing non-directory package entry under complete
@@ -1034,50 +503,47 @@ fn has_unique_rels_owner(pkg: &Package, owner: &str) -> bool {
     matched == 1
 }
 
-/// The adverse non-relationships roles in the isolated, closure, forms, and #7735 probe series.
-fn is_measured_adverse_doctype(form: scan::DoctypeForm, content_type: Option<&str>) -> bool {
-    use scan::{DoctypeForm, ExternalIdSyntax};
-
-    if form == DoctypeForm::Other {
-        return false;
-    }
-    // Windows Word refuses a settings part with a DOCTYPE however its content type is cased (#7736 K3/K4).
-    if content_type.is_some_and(|ct| ct.eq_ignore_ascii_case(package::SETTINGS_CONTENT_TYPE)) {
-        return true;
-    }
+/// Map a non-relationships part's exact content type to its [`DoctypeRole`].
+fn content_type_doctype_role(content_type: Option<&str>) -> Option<DoctypeRole> {
     match content_type {
-        Some(
-            package::STYLES_CONTENT_TYPE
-            | package::FONT_TABLE_CONTENT_TYPE
-            | package::THEME_CONTENT_TYPE
-            | package::NUMBERING_CONTENT_TYPE
-            | "application/vnd.ms-word.stylesWithEffects+xml"
-            | package::HEADER_CONTENT_TYPE
-            | package::FOOTER_CONTENT_TYPE
-            | package::FOOTNOTES_CONTENT_TYPE
-            | package::ENDNOTES_CONTENT_TYPE
-            | package::COMMENTS_CONTENT_TYPE
-            | package::GLOSSARY_CONTENT_TYPE
-            | package::CHART_CONTENT_TYPE
-            | package::COMMENTS_EXTENDED_CONTENT_TYPE
-            | package::COMMENTS_IDS_CONTENT_TYPE
-            | package::PEOPLE_CONTENT_TYPE
-            | "application/vnd.openxmlformats-package.core-properties+xml"
-            | "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml",
-        ) => true,
-        // Batch 3 (#7735, 2026-11-28): external PUBLIC is tolerated on both Windows and web for
-        // classification labels and web extensions, while external SYSTEM is refused on web.
-        Some("application/vnd.ms-office.classificationlabels+xml" | "application/vnd.ms-office.webextension+xml") => {
-            matches!(form, DoctypeForm::InternalEntity | DoctypeForm::InternalAttlist | DoctypeForm::ExternalOnly(ExternalIdSyntax::System))
-        }
-        _ => false,
+        Some(package::STYLES_CONTENT_TYPE) => Some(DoctypeRole::Styles),
+        Some(package::FONT_TABLE_CONTENT_TYPE) => Some(DoctypeRole::FontTable),
+        Some(package::THEME_CONTENT_TYPE) => Some(DoctypeRole::Theme),
+        Some(package::NUMBERING_CONTENT_TYPE) => Some(DoctypeRole::Numbering),
+        Some("application/vnd.ms-word.stylesWithEffects+xml") => Some(DoctypeRole::StylesWithEffects),
+        Some(package::HEADER_CONTENT_TYPE) => Some(DoctypeRole::Header),
+        Some(package::FOOTER_CONTENT_TYPE) => Some(DoctypeRole::Footer),
+        Some(package::FOOTNOTES_CONTENT_TYPE) => Some(DoctypeRole::Footnotes),
+        Some(package::ENDNOTES_CONTENT_TYPE) => Some(DoctypeRole::Endnotes),
+        Some(package::COMMENTS_CONTENT_TYPE) => Some(DoctypeRole::Comments),
+        Some(package::GLOSSARY_CONTENT_TYPE) => Some(DoctypeRole::Glossary),
+        Some(package::CHART_CONTENT_TYPE) => Some(DoctypeRole::Chart),
+        Some(package::COMMENTS_EXTENDED_CONTENT_TYPE) => Some(DoctypeRole::CommentsExtended),
+        Some(package::COMMENTS_IDS_CONTENT_TYPE) => Some(DoctypeRole::CommentsIds),
+        Some(package::PEOPLE_CONTENT_TYPE) => Some(DoctypeRole::People),
+        Some("application/vnd.openxmlformats-package.core-properties+xml") => Some(DoctypeRole::CoreProperties),
+        Some("application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml") => Some(DoctypeRole::DiagramData),
+        Some("application/vnd.ms-office.classificationlabels+xml") => Some(DoctypeRole::LabelInfo),
+        Some("application/vnd.ms-office.webextension+xml") => Some(DoctypeRole::WebExtension),
+        _ => None,
     }
 }
 
-fn is_diagram_definition_path(path: &str) -> bool {
+fn diagram_definition_role(path: &str) -> Option<DoctypeRole> {
     let path = path.to_ascii_lowercase();
-    let Some(("word/diagrams", name)) = path.rsplit_once('/') else { return false };
-    name.ends_with(".xml") && (name.starts_with("layout") || name.starts_with("colors") || name.starts_with("quickstyle"))
+    let ("word/diagrams", name) = path.rsplit_once('/')? else { return None };
+    if !name.ends_with(".xml") {
+        return None;
+    }
+    if name.starts_with("layout") {
+        Some(DoctypeRole::DiagramLayout)
+    } else if name.starts_with("colors") {
+        Some(DoctypeRole::DiagramColors)
+    } else if name.starts_with("quickstyle") {
+        Some(DoctypeRole::DiagramQuickStyle)
+    } else {
+        None
+    }
 }
 
 /// Reject owner roots the Transitional scanner cannot interpret. Malformed or unavailable XML
@@ -1216,7 +682,7 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
                     acc.note(format!("CT-UNDECLARED: {message}"));
                 }
             } else {
-                acc.add("CT-UNDECLARED", Some(e.name.clone()), message);
+                acc.add(&CT_UNDECLARED, Some(e.name.clone()), message);
             }
         }
     }
@@ -1226,14 +692,14 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
         && !is_main_typed(pkg, main)
     {
         let got = pkg.content_types.of(main).unwrap_or("(none)");
-        acc.add("CT-MAIN-TYPE", Some(main.clone()), format!("main part {main} has content type {got}, not a main-document content type"));
+        acc.add(&CT_MAIN_TYPE, Some(main.clone()), format!("main part {main} has content type {got}, not a main-document content type"));
     }
     acc.ran("CT-DUP-MAIN");
     check_dup_main(pkg, acc);
     acc.ran("CT-DUP-DEFAULT");
     for ext in &pkg.content_types.dup_defaults {
         acc.add(
-            "CT-DUP-DEFAULT",
+            &CT_DUP_DEFAULT,
             Some("[Content_Types].xml".to_string()),
             format!("[Content_Types].xml declares two Default entries for extension {ext}"),
         );
@@ -1241,7 +707,7 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
     acc.ran("CT-DUP-OVERRIDE");
     for part in &pkg.content_types.dup_overrides {
         acc.add(
-            "CT-DUP-OVERRIDE",
+            &CT_DUP_OVERRIDE,
             Some("[Content_Types].xml".to_string()),
             format!("[Content_Types].xml declares two Override entries for part {part}"),
         );
@@ -1296,20 +762,46 @@ fn is_main_typed(pkg: &Package, name: &str) -> bool {
 fn check_dup_main(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-DUP-MAIN";
-        collections: "access.missing*1,field.content_types*2,field.entries*1,type.Vec*1";
+        collections: "access.missing*1,field.bytes*2,field.content_types*3,field.entries*1,type.Vec*2";
         scope: "main-typed OPC parts; inert classification requires a selected ordinary main and complete internal target discovery";
         loss: "selection unavailable or ambiguous; incomplete content-type or relationship discovery";
         fallback: "retain proven cardinality findings when inertness cannot be established";
         package_loss: "independent";
     }
 
-    // The manifest supplies types to parts but is itself package metadata.
-    let main_typed: Vec<&str> = pkg
-        .entries
-        .iter()
-        .filter(|e| !e.is_dir && !e.name.eq_ignore_ascii_case("[Content_Types].xml") && is_main_typed(pkg, &e.name))
-        .map(|e| e.name.as_str())
-        .collect();
+    // The manifest supplies types to parts but is itself package metadata. A whole package embedded
+    // through an altChunk is content, not a second main document or an XML part: the XML classifier
+    // excludes it (never the part an officeDocument relationship selects), and its contents are not
+    // examined. Every such excluded part with an XML content type is noted, main-typed or not.
+    let alt_chunks = relationship_targets(pkg, "aFChunk");
+    let mut main_typed: Vec<&str> = Vec::new();
+    for e in pkg.entries.iter().filter(|e| !e.is_dir && !e.name.eq_ignore_ascii_case("[Content_Types].xml")) {
+        let name = e.name.as_str();
+        let main = is_main_typed(pkg, name);
+        let targeted = alt_chunks.contains(&name.to_ascii_lowercase());
+        let embedded = targeted && e.bytes.as_deref().is_some_and(package::is_zip_package) && !package::is_xml_part(pkg, name);
+        // A targeted part whose bytes were skipped (a size limit, a failed read) cannot be shown to be
+        // a second main document: whether it is an embedded package is unknown, so it is not reported
+        // and the skip already makes the run incomplete. The selected main is never exempted this way.
+        let unloaded = main
+            && targeted
+            && e.bytes.is_none()
+            && e.content_unavailable
+            && !matches!(&pkg.main, Resolution::One(m) if m.eq_ignore_ascii_case(name));
+        if unloaded {
+            acc.note(format!(
+                "CT-DUP-MAIN: {name} is targeted by an altChunk relationship but its content was not loaded, so it cannot be shown to be a second main document"
+            ));
+        } else if embedded {
+            if main {
+                acc.note(format!("CT-DUP-MAIN: {name} is a package embedded through an altChunk relationship; its contents were not examined"));
+            } else if pkg.content_types.of(name).is_some_and(package::is_xml_content_type) || name.to_ascii_lowercase().ends_with(".rels") {
+                acc.note(format!("{name} is a package embedded through an altChunk relationship; its contents were not examined"));
+            }
+        } else if main {
+            main_typed.push(name);
+        }
+    }
     if main_typed.len() <= 1 {
         return;
     }
@@ -1342,7 +834,7 @@ fn check_dup_main(pkg: &Package, acc: &mut Acc) {
         } else {
             format!("{name} carries a main document content type alongside another part; a package may have only one main document")
         };
-        acc.add("CT-DUP-MAIN", Some(name.to_string()), message);
+        acc.add(&CT_DUP_MAIN, Some(name.to_string()), message);
     }
 }
 
@@ -1548,7 +1040,7 @@ fn xml_source_complete(xml: &XmlScan, entry: &package::Entry) -> bool {
 fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     observation_contract! {
         rules: "DML-COORDINATE,HEADERSOURCE-PRESENT,MATH-PLACEMENT,PROTECTION-PASSWORD,STRUCT-END-P,XML-INVALID-CHAR,XML-MALFORMED,XML-UNDECLARED-PREFIX";
-        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*15";
+        collections: "access.prefix*1,access.retain_budget*1,field.comment_para_ids*1,field.content_part_exemptions*2,field.content_parts*2,field.dml_coordinate_warnings*1,field.entries*1,field.ink_content_parts*2,field.note_listings*1,field.refs*5,field.special_notes*1,field.unknown_prefixes*1,type.BTreeMap*1,type.HashMap*2,type.HashSet*2,type.Vec*17";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1592,6 +1084,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
     let mut refs_pooled_capped = false;
     let mut refs_pooled_part: Option<String> = None;
     let mut dml_coordinate_warnings: Vec<DeferredDmlWarning> = Vec::new();
+    let mut malformed: Vec<PendingMalformed> = Vec::new();
     for e in pkg.entries.iter().filter(|e| !e.is_dir) {
         if !package::is_xml_part(pkg, &e.name) {
             continue;
@@ -1608,7 +1101,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         if let Some(err) = &e.decode_error {
             match err {
                 DecodeError::Malformed(msg) => {
-                    report_malformed(pkg, &e.name, msg, acc);
+                    report_malformed(pkg, &e.name, msg, &mut malformed, acc.limits.findings_per_rule);
                 }
                 DecodeError::Unsupported(enc) => {
                     acc.note(format!("{} declares the unsupported encoding {enc}; its checks were skipped", e.name));
@@ -1632,20 +1125,21 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
         if role.is_settings() {
             if scanned.malformed.is_some() {
-                compat_unknown = true;
                 *note_incomplete_parts.entry(l.clone()).or_default() |= scan::NOTE_ALL;
             }
-            // Only a settings part that scanned clean establishes On: a flag
-            // seen before a malformation proves nothing about the document.
-            if scanned.compat_97_2003 && scanned.malformed.is_none() {
-                compat_on = true;
-            }
+            // A scan stopped early (malformation or reader limit) cannot prove
+            // `w:uiCompat97to2003` is absent, so the mode is unknown. A flag
+            // already seen before a reader-limit stop still decides On, since
+            // later content cannot clear it; On wins over unknown. A malformed
+            // part never decides the mode.
+            compat_unknown |= !scanned.syntax_complete;
+            compat_on |= scanned.malformed.is_none() && scanned.compat_97_2003;
         }
         if let Some(err) = &scanned.malformed {
-            report_malformed(pkg, &e.name, err, acc);
+            report_malformed(pkg, &e.name, err, &mut malformed, acc.limits.findings_per_rule);
         }
         for prefix in &scanned.unknown_prefixes {
-            acc.add("XML-UNDECLARED-PREFIX", Some(e.name.clone()), format!("the namespace prefix `{prefix}` used in {} is not declared", e.name));
+            acc.add(&XML_UNDECLARED_PREFIX, Some(e.name.clone()), format!("the namespace prefix `{prefix}` used in {} is not declared", e.name));
         }
         if role.is_story() && fact_budget[2].saturating_add(scanned.facts.comment_para_ids.prefix().len()) > acc.limits.facts {
             acc.note(format!("{} lost pooled comment paragraph IDs at the {}-entry fact budget; comment-threading paragraph absence was not checked for its owners", e.name, acc.limits.facts));
@@ -1715,10 +1209,11 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
             }
         }
         if let Some(desc) = scan::invalid_literal_char(text) {
-            acc.add("XML-INVALID-CHAR", Some(e.name.clone()), format!("{} contains {desc}, which is illegal in XML 1.0", e.name));
+            acc.add(&XML_INVALID_CHAR, Some(e.name.clone()), format!("{} contains {desc}, which is illegal in XML 1.0", e.name));
         }
     }
     flush_dml_coordinate_warnings(dml_coordinate_warnings, acc);
+    flush_malformed(malformed, acc);
     if pooled_capped {
         let part = facts_pooled_part.as_deref().unwrap_or("an unknown part");
         acc.note(format!("the pooled story facts exceeded {} entries at {part}; later facts were not recorded", acc.limits.facts));
@@ -1774,21 +1269,21 @@ fn append_dml_coordinate_warnings(out: &mut Vec<DeferredDmlWarning>, part: &str,
 fn flush_dml_coordinate_warnings(deferred: Vec<DeferredDmlWarning>, acc: &mut Acc) {
     observation_contract! {
         rules: "DML-COORDINATE";
-        collections: "type.Observed*1,type.Vec*1";
+        collections: "type.Vec*1";
         scope: "deferred DML-COORDINATE warnings emitted after all XML parts";
         loss: "per-rule finding cap";
         fallback: "emit measured errors ahead of warnings and trigger truncation at most once";
         package_loss: "independent";
     }
 
-    let errors_seen = acc.dml_coordinate_errors;
+    let errors_seen = acc.dml_coordinate_errors();
     let remaining = if errors_seen > acc.limits.findings_per_rule { 0 } else { (acc.limits.findings_per_rule - errors_seen).saturating_add(1) };
     for (part, evidence, message) in deferred.into_iter().take(remaining) {
-        let evidence = match evidence {
-            scan::DmlWarnEvidence::ObservedContext => Evidence::Observed,
-            scan::DmlWarnEvidence::Unmeasured => Evidence::MsDocumented,
+        let grade = match evidence {
+            scan::DmlWarnEvidence::ObservedContext => &DML_COORDINATE_OBSERVED_CONTEXT,
+            scan::DmlWarnEvidence::Unmeasured => &DML_COORDINATE_UNMEASURED,
         };
-        acc.add_graded(DML_COORDINATE.id, Severity::Warning, evidence, Some(part), message);
+        acc.add_graded(grade, Some(part), message);
     }
 }
 
@@ -2156,7 +1651,7 @@ fn check_owner_note_pr(
 ) {
     observation_contract! {
         rules: "NOTE-PR-DANGLING,NOTE-PR-LISTING";
-        collections: "access.into_complete_set*2,access.missing*2,access.prefix*2,field.endnote_defs*1,field.footnote_defs*1,field.note_listings*1,field.special_notes*1,type.HashSet*3,type.Observed*3";
+        collections: "access.into_complete_set*2,access.missing*2,access.prefix*2,field.endnote_defs*1,field.footnote_defs*1,field.note_listings*1,field.special_notes*1,type.HashSet*3,type.Observed*2";
         scope: "each established owner and its selected supporting sources; shared parts in every owner; unowned references excluded; explicit no-root fallback only";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap; unknown or ambiguous source discovery; source-local pooled-budget loss";
         fallback: "suppress only dependent absence directions and report Incomplete; independent owner and prefix findings survive";
@@ -2185,8 +1680,9 @@ fn check_owner_note_pr(
         let listed = if *is_end { &listed_e } else { &listed_f };
         if listed.as_ref().is_some_and(|set| set.missing(id)) {
             let (note, pr) = if *is_end { ("endnote", "endnotePr") } else { ("footnote", "footnotePr") };
-            acc.add_graded(
-                "NOTE-PR-LISTING", Severity::Error, Evidence::Observed, Some(part.clone()),
+            acc.add(
+                &NOTE_PR_LISTING,
+                Some(part.clone()),
                 format!("the {note} with id {id} in {part} has type {t} but is not listed in its owner's {pr}; ECMA-376 says such a note shall not be loaded"),
             );
         }
@@ -2201,11 +1697,7 @@ fn check_owner_note_pr(
                 .into_complete_set();
             for (id, _) in listings.iter().filter(|(_, part)| owned(part, 0)) {
                 if defined.as_ref().is_some_and(|set| set.missing(id)) {
-                    acc.add(
-                        "NOTE-PR-DANGLING",
-                        None,
-                        format!("a {note}Pr lists {note} id {id}, but no {note} with that id is defined for its owner"),
-                    );
+                    acc.add(&NOTE_PR_DANGLING, None, format!("a {note}Pr lists {note} id {id}, but no {note} with that id is defined for its owner"));
                 }
             }
         }
@@ -2244,7 +1736,7 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
             let Some(ct) = pkg.content_types.of(target) else { continue };
             if !ct.eq_ignore_ascii_case("text/xml") {
                 acc.add(
-                    "CONTENTPART-TYPE",
+                    &CONTENTPART_TYPE,
                     Some(owner.clone()),
                     format!("w:contentPart in {owner} references {target} (relationship {id}), whose content type is {ct}, not text/xml"),
                 );
@@ -2253,11 +1745,19 @@ fn check_content_part_types(pkg: &Package, content_parts: &[(String, Vec<RelId>)
     }
 }
 
-/// Report an `XML-MALFORMED` finding with severity graded by whether the malformed part is main, reachable, or unused.
-fn report_malformed(pkg: &Package, name: &str, err: &str, acc: &mut Acc) {
+/// Hold an `XML-MALFORMED` finding, graded by whether the malformed part is main, reachable, or
+/// unused, for the severity-ordered flush at the end of the XML pass: the three grades share one
+/// rule id and therefore one per-rule budget, so direct emission in entry order would let an
+/// unused part's Warning spend the budget ahead of the main part's Corrupt. Retention per
+/// grade is bounded at `cap + 1` held findings, where `cap` is the per-rule budget: the flush
+/// spends the shared budget in severity order, so of one grade only the first `cap` findings
+/// in scan order can ever be recorded and one more proves the budget overflowed. Holding the
+/// rest until the flush would only cost memory, and pruning them here cannot change what the
+/// flush records or whether it reports the overflow.
+fn report_malformed(pkg: &Package, name: &str, err: &str, pending: &mut Vec<PendingMalformed>, cap: usize) {
     observation_contract! {
         rules: "XML-MALFORMED";
-        collections: "field.reachable*1,type.Observed*1";
+        collections: "field.reachable*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2270,14 +1770,72 @@ fn report_malformed(pkg: &Package, name: &str, err: &str, acc: &mut Acc) {
         Resolution::Absent | Resolution::Ambiguous(_) | Resolution::Unknown(_) => None,
     })
     .is_some_and(|m| m.eq_ignore_ascii_case(name));
-    let (severity, evidence) = if is_main {
-        (Severity::Corrupt, Evidence::ByConstruction)
+    let grade = if is_main {
+        MalformedGrade::Main
     } else if pkg.reachable.contains(&lower) {
-        (Severity::Error, Evidence::Inferred)
+        MalformedGrade::Reachable
     } else {
-        (Severity::Warning, Evidence::Observed)
+        MalformedGrade::Unused
     };
-    acc.add_graded("XML-MALFORMED", severity, evidence, Some(name.to_string()), format!("{name} is not well-formed XML: {err}"));
+    if pending.iter().filter(|held| held.grade.severity() == grade.severity()).count() > cap {
+        return;
+    }
+    pending.push(PendingMalformed { grade, name: name.to_string(), message: format!("{name} is not well-formed XML: {err}") });
+}
+
+/// An `XML-MALFORMED` finding held back so the per-rule budget can be spent in severity order.
+struct PendingMalformed {
+    grade: MalformedGrade,
+    name: String,
+    message: String,
+}
+
+/// The sealed grade a held `XML-MALFORMED` finding carries: the main part's `XML_MALFORMED`
+/// spec, or the reachable / unused site grades, all under the one rule id.
+#[derive(Clone, Copy)]
+enum MalformedGrade {
+    Main,
+    Reachable,
+    Unused,
+}
+
+impl MalformedGrade {
+    /// The severity this grade records, taken from the sealed spec / site grade itself.
+    fn severity(self) -> Severity {
+        match self {
+            MalformedGrade::Main => XML_MALFORMED.severity(),
+            MalformedGrade::Reachable => XML_MALFORMED_REACHABLE.severity(),
+            MalformedGrade::Unused => XML_MALFORMED_UNUSED.severity(),
+        }
+    }
+}
+
+/// Record the held `XML-MALFORMED` findings, Corrupt first, then Error, then Warning, so a main
+/// or reachable part's finding is never displaced by a Warning from an unused part, whatever the
+/// part order or the budget.
+fn flush_malformed(mut pending: Vec<PendingMalformed>, acc: &mut Acc) {
+    observation_contract! {
+        rules: "XML-MALFORMED";
+        collections: "type.Vec*1";
+        scope: "Held XML parse defects from every part, graded main, reachable or unused";
+        loss: "Per-rule finding budget";
+        fallback: "Record Corrupt and Error findings before Warnings so the budget never displaces them";
+        package_loss: "independent";
+    }
+
+    let rank = |s: Severity| match s {
+        Severity::Corrupt => 0,
+        Severity::Error => 1,
+        Severity::Warning => 2,
+    };
+    pending.sort_by_key(|p| rank(p.grade.severity()));
+    for p in pending {
+        match p.grade {
+            MalformedGrade::Main => acc.add(&XML_MALFORMED, Some(p.name), p.message),
+            MalformedGrade::Reachable => acc.add_graded(&XML_MALFORMED_REACHABLE, Some(p.name), p.message),
+            MalformedGrade::Unused => acc.add_graded(&XML_MALFORMED_UNUSED, Some(p.name), p.message),
+        }
+    }
 }
 
 /// Classify the story parts from their effective content type and the relationships that reach
@@ -2399,7 +1957,7 @@ fn check_rels(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 Resolution::Ambiguous(_) => false,
             } {
                 acc.add(
-                    "REL-DANGLING",
+                    &REL_DANGLING,
                     Some(rp.name.clone()),
                     format!(
                         "relationship {} in {} targets {target}, which is missing from the package; the referenced content is lost",
@@ -2436,7 +1994,7 @@ fn report_duplicate_rel_ids(rp: &RelsPart, acc: &mut Acc) {
     let mut dupes: Vec<&str> = counts.into_iter().filter(|(_, c)| *c > 1).map(|(id, _)| id).collect();
     dupes.sort_unstable();
     for id in dupes {
-        acc.add("REL-DUP-ID", Some(rp.name.clone()), format!("relationship id {id} appears more than once in {}", rp.name));
+        acc.add(&REL_DUP_ID, Some(rp.name.clone()), format!("relationship id {id} appears more than once in {}", rp.name));
     }
 }
 
@@ -2478,7 +2036,7 @@ fn check_part_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) -> JoinCompletio
         for r in values {
             if ids.missing(&r.value) && reported.insert(r.value.as_str()) {
                 acc.add(
-                    "REL-REF-MISSING",
+                    &REL_REF_MISSING,
                     Some(part.clone()),
                     format!("the r:{} value {} in {part} does not resolve to a relationship in that part's .rels", r.attr, r.value),
                 );
@@ -2505,15 +2063,17 @@ fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &
     for (part, values) in refs {
         let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&rels_part_name(part))) else { continue };
         let by_id = package::relationship_bindings(rp);
-        let mut reported: HashSet<(&str, &str)> = HashSet::new();
+        // `vml` is part of the key: a VML `r:id` is exempt from the external-target finding, so it
+        // must not suppress a non-VML reference to the same relationship ID.
+        let mut reported: HashSet<(&str, &str, bool)> = HashSet::new();
         for r in values.iter().filter(|r| r.image) {
-            if !reported.insert((r.attr.as_str(), r.value.as_str())) {
+            if !reported.insert((r.attr.as_str(), r.value.as_str(), r.vml)) {
                 continue;
             }
             let Resolution::One(rel) = by_id.resolve(r.value.as_str()) else { continue };
             if rel.role.kind() != Some("image") {
                 acc.add_proven(
-                    "REL-TYPED",
+                    &REL_TYPED,
                     Some(part.clone()),
                     format!(
                         "an image element in {part} references relationship {}, which is a {} relationship, not an image relationship",
@@ -2539,18 +2099,19 @@ fn check_typed_image_refs(pkg: &Package, refs: &[(String, Vec<RefFact>)], acc: &
                             ct.unwrap_or("(none)")
                         );
                         if ct.is_some() {
-                            acc.add_proven("REL-TYPED", Some(part.clone()), msg);
+                            acc.add_proven(&REL_TYPED, Some(part.clone()), msg);
                         } else {
-                            acc.add("REL-TYPED", Some(part.clone()), msg);
+                            acc.add(&REL_TYPED, Some(part.clone()), msg);
                         }
                     }
                 }
-            } else if r.attr != "link" {
-                // `r:embed` (and `v:imagedata`'s `r:id`) name an embedded image and must resolve to
-                // a part inside the package; only `r:link` may legitimately point at an external
-                // resource (H4).
+            } else if r.attr != "link" && !(r.vml && r.attr == "id") {
+                // `a:blip`'s `r:embed` names an embedded image and must resolve to a part inside
+                // the package; only `r:link` may legitimately point at an external resource (H4).
+                // A VML `v:imagedata` carries its image in `r:id`, which is how a linked picture
+                // names its external image relationship, so it may be external too (#10686).
                 acc.add_proven(
-                    "REL-TYPED",
+                    &REL_TYPED,
                     Some(part.clone()),
                     format!(
                         "an image element in {part} references relationship {} with r:{}, which is an external relationship with no internal image target",
@@ -2624,9 +2185,9 @@ fn check_typed_targets(pkg: &Package, acc: &mut Acc) {
         };
         if matched {
             if ct.is_some() {
-                acc.add_proven("REL-TYPED", Some(rp.name.clone()), message);
+                acc.add_proven(&REL_TYPED, Some(rp.name.clone()), message);
             } else {
-                acc.add("REL-TYPED", Some(rp.name.clone()), message);
+                acc.add(&REL_TYPED, Some(rp.name.clone()), message);
             }
         }
     }
@@ -2747,7 +2308,7 @@ fn content_consumption(pkg: &Package, xml: &XmlScan, rp: &RelsPart) -> Observed<
 fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-MISMATCH";
-        collections: "access.into_complete_set*1,access.missing*1,field.content_types*1,field.rels*2,lookup.canonical_entry*1,type.HashSet*2,type.Observed*1";
+        collections: "access.into_complete_set*1,access.missing*1,field.content_types*1,field.rels*2,lookup.canonical_entry*1,type.HashSet*2";
         scope: "per owning XML part consumption; first-bound contentPart relationship only; skipped text/xml and native InkML exemptions separate";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "suppress customXml pairing when consumption unavailable; keep other relationships and independent contentPart presence/type findings";
@@ -2803,24 +2364,18 @@ fn check_typed_content(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             // commentsExtended, commentsIds and people pairings carry the 2026-11-06 observations
             // (the three extension rows on one combined A/B observation: see the rule's doc
             // comment); every other row rests on the Part 1 catalogue.
-            let evidence = if matches!(kind, "glossaryDocument" | "commentsExtended" | "commentsIds" | "people") {
-                Evidence::Observed
-            } else {
-                Evidence::MsDocumented
-            };
             let part = match canonical_entry(pkg, target) {
                 Resolution::One(name) => name,
                 Resolution::Absent => target.clone(),
                 Resolution::Unknown(_) => target.clone(),
                 Resolution::Ambiguous(_) => target.clone(),
             };
-            acc.add_graded(
-                "CT-MISMATCH",
-                Severity::Error,
-                evidence,
-                Some(part.clone()),
-                format!("relationship {} ({kind}) in {} targets {part}, whose content type {ct} is not the required {want}", r.id, rp.name),
-            );
+            let message = format!("relationship {} ({kind}) in {} targets {part}, whose content type {ct} is not the required {want}", r.id, rp.name);
+            match kind {
+                "glossaryDocument" => acc.add_graded(&CT_MISMATCH_GLOSSARY, Some(part), message),
+                "commentsExtended" | "commentsIds" | "people" => acc.add_graded(&CT_MISMATCH_EXTENSION, Some(part), message),
+                _ => acc.add(&CT_MISMATCH, Some(part), message),
+            }
         }
     }
 }
@@ -2841,7 +2396,7 @@ fn check_story(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     acc.ran("COMMENT-RANGE-COUNT");
     if facts.comment_range_starts > 32_767 {
         acc.add(
-            "COMMENT-RANGE-COUNT",
+            &COMMENT_RANGE_COUNT,
             None,
             format!("the document contains {} comment ranges (w:commentRangeStart), more than the 32767 Word will open", facts.comment_range_starts),
         );
@@ -2857,7 +2412,7 @@ fn check_story(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         Compat::On => {
             if facts.bookmark_starts > 16_380 {
                 acc.add(
-                    "BOOKMARK-COUNT",
+                    &BOOKMARK_COUNT,
                     None,
                     format!(
                         "the document contains {} bookmarks, more than the 16380 documented for Word when uiCompat97to2003 is set",
@@ -2867,7 +2422,7 @@ fn check_story(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             }
             if facts.perm_starts > 32_752 {
                 acc.add(
-                    "PERM-COUNT",
+                    &PERM_COUNT,
                     None,
                     format!(
                         "the document contains {} range permissions, more than the 32752 documented for Word when uiCompat97to2003 is set",
@@ -2877,7 +2432,7 @@ fn check_story(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             }
             if facts.move_range_starts > 32_751 {
                 acc.add(
-                    "MOVE-RANGE-COUNT",
+                    &MOVE_RANGE_COUNT,
                     None,
                     format!(
                         "the document contains {} move ranges, more than the 32751 documented for Word when uiCompat97to2003 is set",
@@ -2889,15 +2444,15 @@ fn check_story(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         Compat::Off => {}
     }
     acc.ran("ID-COMMENT-DUP");
-    report_definition_dups(acc, "ID-COMMENT-DUP", facts.comment_defs.prefix(), "w:comment id");
+    report_definition_dups(acc, &ID_COMMENT_DUP, facts.comment_defs.prefix(), "w:comment id");
     if check_owned_ids(pkg, xml, "comments", package::COMMENTS_CONTENT_TYPE, |f| &f.comment_defs, |f| &f.comment_refs, acc).ran() {
         acc.ran("ID-COMMENT-REF");
     }
     report_unreferenced_comments(pkg, xml, acc);
     acc.ran("ID-DOCPR-DUP");
-    report_dups(acc, "ID-DOCPR-DUP", facts.docpr.prefix(), "wp:docPr id");
+    report_dups(acc, &ID_DOCPR_DUP, facts.docpr.prefix(), "wp:docPr id");
     acc.ran("ID-BOOKMARK-DUP");
-    report_dups(acc, "ID-BOOKMARK-DUP", facts.bookmarks.prefix(), "w:bookmarkStart id");
+    report_dups(acc, &ID_BOOKMARK_DUP, facts.bookmarks.prefix(), "w:bookmarkStart id");
     // BOOKMARK-UNPAIRED findings are produced by the streaming scan; the rule is registered here.
     acc.ran("BOOKMARK-UNPAIRED");
     // COMMENT-RANGE-UNPAIRED likewise.
@@ -2906,10 +2461,10 @@ fn check_story(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
     acc.ran("PARAID-DUP");
     acc.ran("PARAID-VALUE");
     acc.ran("ID-REVISION-DUP");
-    report_dups(acc, "ID-REVISION-DUP", facts.revisions.prefix(), "revision id");
+    report_dups(acc, &ID_REVISION_DUP, facts.revisions.prefix(), "revision id");
     acc.ran("NOTE-DUP");
-    report_definition_dups(acc, "NOTE-DUP", facts.footnote_defs.prefix(), "w:footnote id");
-    report_definition_dups(acc, "NOTE-DUP", facts.endnote_defs.prefix(), "w:endnote id");
+    report_definition_dups(acc, &NOTE_DUP, facts.footnote_defs.prefix(), "w:footnote id");
+    report_definition_dups(acc, &NOTE_DUP, facts.endnote_defs.prefix(), "w:endnote id");
     let footnotes = check_owned_ids(pkg, xml, "footnotes", package::FOOTNOTES_CONTENT_TYPE, |f| &f.footnote_defs, |f| &f.footnote_refs, acc);
     let endnotes = check_owned_ids(pkg, xml, "endnotes", package::ENDNOTES_CONTENT_TYPE, |f| &f.endnote_defs, |f| &f.endnote_refs, acc);
     if footnotes.merge(endnotes).ran() {
@@ -2962,7 +2517,7 @@ fn report_unowned_reference_scope(xml: &XmlScan, acc: &mut Acc) {
 }
 
 /// Duplicate decimal IDs are forbidden within a definition part, not between independent owners.
-fn report_definition_dups(acc: &mut Acc, rule: &'static str, items: &[(DecimalId, String)], what: &str) {
+fn report_definition_dups(acc: &mut Acc, rule: &'static RuleSpec, items: &[(DecimalId, String)], what: &str) {
     observation_contract! {
         rules: "ID-COMMENT-DUP,NOTE-DUP";
         collections: "type.HashSet*2";
@@ -3103,7 +2658,7 @@ fn check_owned_ids(
         let refs = refs.prefix();
         completion.active |= matches!(source, Resolution::One(_)) || !refs.is_empty();
         match kind {
-            "comments" => report_missing(acc, "ID-COMMENT-REF", refs, &defs, "w:commentReference id"),
+            "comments" => report_missing(acc, &ID_COMMENT_REF, refs, &defs, "w:commentReference id"),
             "footnotes" => report_missing_note(acc, refs, &defs, "footnote"),
             "endnotes" => report_missing_note(acc, refs, &defs, "endnote"),
             _ => {}
@@ -3206,7 +2761,7 @@ fn check_header_footer_refs(pkg: &Package, facts: &scan::StoryFacts, acc: &mut A
     }
     let Some(rp) = pkg.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&want)) else {
         for (id, part) in facts.header_refs.prefix().iter().chain(facts.footer_refs.prefix().iter()) {
-            acc.add("REF-HEADER", Some(part.clone()), format!("the main part {main} has a header/footer reference {id} but no relationships part"));
+            acc.add(&REF_HEADER, Some(part.clone()), format!("the main part {main} has a header/footer reference {id} but no relationships part"));
         }
         return;
     };
@@ -3224,10 +2779,10 @@ fn check_header_footer_refs(pkg: &Package, facts: &scan::StoryFacts, acc: &mut A
             match by_id.resolve(id.as_str()) {
                 Resolution::Unknown(_) | Resolution::Ambiguous(_) => {}
                 Resolution::Absent => {
-                    acc.add("REF-HEADER", Some(part.clone()), format!("w:{element} r:id {id} in {part} has no matching relationship"))
+                    acc.add(&REF_HEADER, Some(part.clone()), format!("w:{element} r:id {id} in {part} has no matching relationship"))
                 }
                 Resolution::One(rel) if rel.role.kind() != Some(kind) => acc.add(
-                    "REF-HEADER",
+                    &REF_HEADER,
                     Some(part.clone()),
                     format!(
                         "w:{element} r:id {id} in {part} resolves to a {} relationship, not a {kind} relationship",
@@ -3235,7 +2790,7 @@ fn check_header_footer_refs(pkg: &Package, facts: &scan::StoryFacts, acc: &mut A
                     ),
                 ),
                 Resolution::One(rel) if rel.external || rel.target_abs.is_none() => acc.add(
-                    "REF-HEADER",
+                    &REF_HEADER,
                     Some(part.clone()),
                     format!("w:{element} r:id {id} in {part} resolves to an external relationship with no internal target"),
                 ),
@@ -3244,7 +2799,7 @@ fn check_header_footer_refs(pkg: &Package, facts: &scan::StoryFacts, acc: &mut A
                         let ct = pkg.content_types.of(target);
                         if (!pkg.content_types.incomplete || ct.is_some()) && ct != Some(want_ct) {
                             acc.add(
-                                "REF-HEADER",
+                                &REF_HEADER,
                                 Some(part.clone()),
                                 format!("w:{element} r:id {id} in {part} targets {target}, whose content type is {}", ct.unwrap_or("(none)")),
                             );
@@ -3307,15 +2862,6 @@ fn owner_rel_selection<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct
 /// official targets compete. The no-owner unique-content-type fallback remains separate: it
 /// serves lone-supporting-part fixtures and does not assert an owner relationship selection.
 fn supporting_part<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct: &str, acc: &mut Acc) -> Resolution<&'a package::Entry> {
-    observation_contract! {
-        rules: "-";
-        collections: "field.coverage*1";
-        scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
-        package_loss: "independent";
-    }
-
     let selection = owner_rel_selection(pkg, owner, kind, ct);
     let note = match selection {
         Resolution::One(_) | Resolution::Absent => None,
@@ -3327,9 +2873,7 @@ fn supporting_part<'a>(pkg: &'a Package, owner: Option<&str>, kind: &str, ct: &s
         }
     };
     if let Some(note) = note {
-        if !acc.coverage.contains(&note) {
-            acc.note(note);
-        }
+        acc.note_once(note);
         acc.set_incomplete();
     }
     selection
@@ -3350,7 +2894,7 @@ fn discovery_unavailable(pkg: &Package, owner: Option<&str>) -> bool {
     }
 
     // An unexamined archive suffix may hold the target or its discovery declarations.
-    if pkg.entries_truncated || pkg.identity_incomplete {
+    if pkg.entries_truncated || pkg.identity_incomplete || pkg.directory_truncated {
         return true;
     }
     match owner {
@@ -3385,6 +2929,7 @@ fn ownership_discovery_complete(pkg: &Package) -> bool {
 
     !pkg.entries_truncated
         && !pkg.identity_incomplete
+        && !pkg.directory_truncated
         && !pkg.content_types.incomplete
         && !(match package::content_unavailable(pkg, "[Content_Types].xml") {
             Resolution::One(unavailable) => unavailable,
@@ -3518,7 +3063,7 @@ fn check_style_refs(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         for &owner in part_owners(owner_map, part) {
             let Some(Some(defs)) = per_owner.get(owner.0) else { continue };
             if defs.missing(id) && reported.insert((id.as_str(), part.as_str())) {
-                acc.add("REF-STYLE", Some(part.clone()), format!("style id {id} in {part} has no definition in the package"));
+                acc.add(&REF_STYLE, Some(part.clone()), format!("style id {id} in {part} has no definition in the package"));
             }
         }
     }
@@ -3608,7 +3153,7 @@ fn check_styles_vocabulary(entry: &package::Entry, cap: usize, acc: &mut Acc) {
     }
     if total > 4079 {
         acc.add(
-            "STYLE-COUNT",
+            &STYLE_COUNT,
             Some(part.clone()),
             format!("{part} defines {total} styles; MS-OI29500 states Word does not open a document containing more than 4,079 styles (Word for the web was observed opening 4,080 cleanly)"),
         );
@@ -3620,7 +3165,7 @@ fn check_styles_vocabulary(entry: &package::Entry, cap: usize, acc: &mut Acc) {
         if let Some(id) = &def.id {
             if id.chars().count() > 253 {
                 acc.add(
-                    "STYLE-ID-LENGTH",
+                    &STYLE_ID_LENGTH,
                     Some(part.clone()),
                     format!("styleId {id} in {part} is longer than 253 characters; MS-OI29500 states Word ignores such a value, leaving the style unreferenceable"),
                 );
@@ -3629,7 +3174,7 @@ fn check_styles_vocabulary(entry: &package::Entry, cap: usize, acc: &mut Acc) {
             if let Some(first) = ids.get(&folded) {
                 if reported_keys.insert(("STYLE-DUP-ID", folded.clone())) {
                     acc.add(
-                        "STYLE-DUP-ID",
+                        &STYLE_DUP_ID,
                         Some(part.clone()),
                         format!("styleId {first} is defined more than once in {part} (again as {id}); duplicate definitions are reassigned arbitrarily and their references are not repaired"),
                     );
@@ -3649,7 +3194,7 @@ fn check_styles_vocabulary(entry: &package::Entry, cap: usize, acc: &mut Acc) {
                 && reported_keys.insert(("STYLE-RESERVED-ID", folded.clone()))
             {
                 acc.add(
-                    "STYLE-RESERVED-ID",
+                    &STYLE_RESERVED_ID,
                     Some(part.clone()),
                     format!("style {id} in {part} has type {declared}; MS-OI29500 documents this id as a {required} style whose child elements Word ignores"),
                 );
@@ -3660,7 +3205,7 @@ fn check_styles_vocabulary(entry: &package::Entry, cap: usize, acc: &mut Acc) {
             if let Some(first) = names.get(&folded) {
                 if reported_keys.insert(("STYLE-DUP-NAME", folded.clone())) {
                     acc.add(
-                        "STYLE-DUP-NAME",
+                        &STYLE_DUP_NAME,
                         Some(part.clone()),
                         format!("primary style name {first} is used by more than one style in {part} (again as {})", name.trim()),
                     );
@@ -3674,7 +3219,7 @@ fn check_styles_vocabulary(entry: &package::Entry, cap: usize, acc: &mut Acc) {
             {
                 let declared = def.style_type.as_deref().unwrap_or("(omitted)");
                 acc.add(
-                    "STYLE-RESERVED-NAME",
+                    &STYLE_RESERVED_NAME,
                     Some(part.clone()),
                     format!("style name {} in {part} is a reserved built-in name requiring type {required}, but the style has type {declared}; Word renames the style or changes its type on load", name.trim()),
                 );
@@ -3696,19 +3241,19 @@ fn check_name_dups(entry: &package::Entry, cap: usize, acc: &mut Acc, fonts: boo
     }
 
     let part = entry.name.clone();
-    let rule = if fonts { "FONT-DUP-NAME" } else { "PROP-DUP-NAME" };
+    let rule = if fonts { &FONT_DUP_NAME } else { &PROP_DUP_NAME };
     let mut guard = scan::ParseGuard::new(acc.limits.events, acc.limits.depth);
     let parsed = entry
         .decoded
         .as_deref()
         .map(|text| if fonts { scan::parse_font_names(text, cap, &mut guard) } else { scan::parse_custom_prop_names(text, cap, &mut guard) });
     if guard.exhausted() {
-        acc.note(format!("{part} exceeded the XML {} budget; {rule} was not checked", guard.budget()));
+        acc.note(format!("{part} exceeded the XML {} budget; {} was not checked", guard.budget(), rule.id()));
         acc.set_incomplete();
         return;
     }
     let Some(Some((names, capped))) = parsed else {
-        acc.note(format!("{part} is present but does not parse; {rule} was not checked"));
+        acc.note(format!("{part} is present but does not parse; {} was not checked", rule.id()));
         acc.set_incomplete();
         return;
     };
@@ -3884,11 +3429,11 @@ fn process_numbering_part(pkg: &Package, xml: &XmlScan, name: &str, cap: usize, 
     for (num, abs) in &defs.num_to_abstract {
         match abs {
             Some(a) if abstract_set.as_ref().is_some_and(|set| set.missing(a)) => acc.add(
-                "NUM-DANGLING",
+                &NUM_DANGLING,
                 Some(entry.name.clone()),
                 format!("w:num numId {num} references w:abstractNumId {a}, which has no w:abstractNum"),
             ),
-            None => acc.add("NUM-DANGLING", Some(entry.name.clone()), format!("w:num numId {num} has no w:abstractNumId")),
+            None => acc.add(&NUM_DANGLING, Some(entry.name.clone()), format!("w:num numId {num} has no w:abstractNumId")),
             _ => {}
         }
     }
@@ -3945,7 +3490,7 @@ fn report_style_num_refs(
         }
         if num_set.missing(val) && reported.insert((entry.name.to_ascii_lowercase(), val.clone())) {
             acc.add(
-                "NUM-DANGLING",
+                &NUM_DANGLING,
                 Some(entry.name.clone()),
                 format!("a w:numPr in {} references numId {val}, which has no w:num definition", entry.name),
             );
@@ -3974,7 +3519,7 @@ fn report_num_refs(acc: &mut Acc, facts: &scan::StoryFacts, num_sets: &[Option<C
         for &owner in part_owners(owner_map, part) {
             let Some(Some(set)) = num_sets.get(owner.0) else { continue };
             if set.missing(val) && reported.insert((val, part.as_str())) {
-                acc.add("NUM-DANGLING", Some(part.clone()), format!("w:numPr references numId {val}, which has no w:num definition"));
+                acc.add(&NUM_DANGLING, Some(part.clone()), format!("w:numPr references numId {val}, which has no w:num definition"));
             }
         }
     }
@@ -3998,7 +3543,7 @@ fn report_dups_values(acc: &mut Acc, values: &[DecimalId], part: &str, what: &st
     let mut dups: Vec<&DecimalId> = counts.into_iter().filter(|(_, c)| *c > 1).map(|(v, _)| v).collect();
     dups.sort_unstable();
     for v in dups {
-        acc.add("NUM-DANGLING", Some(part.to_string()), format!("duplicate {what} {v} in {part}"));
+        acc.add(&NUM_DANGLING, Some(part.to_string()), format!("duplicate {what} {v} in {part}"));
     }
 }
 
@@ -4101,7 +3646,7 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             for (para, parent) in &e.entries {
                 if comment_para.as_ref().is_some_and(|set| set.missing(para)) {
                     acc.add(
-                        "COMMENTEX-LINK",
+                        &COMMENTEX_LINK,
                         Some(name.clone()),
                         format!("w15:commentEx paraId {para} has no paragraph with that w14:paraId in comments.xml"),
                     );
@@ -4110,7 +3655,7 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                     && ex_para.as_ref().is_some_and(|set| set.missing(p))
                 {
                     acc.add(
-                        "COMMENTEX-LINK",
+                        &COMMENTEX_LINK,
                         Some(name.clone()),
                         format!("w15:commentEx paraId {para} has paraIdParent {p}, which matches no commentEx paraId"),
                     );
@@ -4136,13 +3681,13 @@ fn check_commentex(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         let counterpart_ext = if discovery_unavailable(pkg, owner.root()) { None } else { ex_para.as_ref() };
         for id in cid_ids {
             if counterpart_ext.as_ref().is_some_and(|set| set.missing(id)) {
-                acc.add("COMMENTEX-LINK", Some(cid_name.clone()), format!("commentsIds paraId {id} has no commentEx counterpart"));
+                acc.add(&COMMENTEX_LINK, Some(cid_name.clone()), format!("commentsIds paraId {id} has no commentEx counterpart"));
             }
         }
         if let Some((name, e)) = &ext {
             for (para, _) in &e.entries {
                 if cid_set.as_ref().is_some_and(|set| set.missing(para)) {
-                    acc.add("COMMENTEX-LINK", Some(name.clone()), format!("commentEx paraId {para} has no commentsIds paraId counterpart"));
+                    acc.add(&COMMENTEX_LINK, Some(name.clone()), format!("commentEx paraId {para} has no commentsIds paraId counterpart"));
                 }
             }
         }
@@ -4289,7 +3834,14 @@ fn check_custom_xml(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                     Some(o) => rels_part_name(o),
                     None => "[Content_Types].xml".to_string(),
                 };
-                acc.note(format!("{source} could not be read; custom XML schema references were not checked"));
+                if pkg.directory_truncated {
+                    // The raw directory was truncated; the source itself may be fully readable.
+                    acc.note(format!(
+                        "{source} could not be confirmed complete because the archive directory was truncated; custom XML schema references were not checked"
+                    ));
+                } else {
+                    acc.note(format!("{source} could not be read; custom XML schema references were not checked"));
+                }
             }
             acc.set_incomplete();
             per_owner.push(None);
@@ -4385,7 +3937,7 @@ fn check_custom_xml(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         }
         for uri in uris {
             // Unknown package identity still prevents proving that a schema is unattached.
-            if schemas.iter().any(|set| set.missing(&uri)) && !acc.absence_suppressed(CUSTOMXML_SCHEMA.id, CUSTOMXML_SCHEMA.severity) {
+            if schemas.iter().any(|set| set.missing(&uri)) && !acc.absence_suppressed(CUSTOMXML_SCHEMA.id(), CUSTOMXML_SCHEMA.severity()) {
                 acc.note(format!("custom XML part {} declares schema {uri}, which is not attached in settings.xml", e.name));
             }
         }
@@ -4393,7 +3945,7 @@ fn check_custom_xml(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
 }
 
 /// Report duplicate identifier findings for a given rule across items.
-fn report_dups<K: Eq + std::hash::Hash + std::fmt::Display>(acc: &mut Acc, rule: &'static str, items: &[(K, String)], what: &str) {
+fn report_dups<K: Eq + std::hash::Hash + std::fmt::Display>(acc: &mut Acc, rule: &'static RuleSpec, items: &[(K, String)], what: &str) {
     observation_contract! {
         rules: "ID-BOOKMARK-DUP,ID-DOCPR-DUP,ID-REVISION-DUP";
         collections: "type.HashMap*2,type.HashSet*2";
@@ -4420,7 +3972,7 @@ fn report_dups<K: Eq + std::hash::Hash + std::fmt::Display>(acc: &mut Acc, rule:
 }
 
 /// Report missing definitions for references collected from story elements.
-fn report_missing(acc: &mut Acc, rule: &'static str, refs: &[(DecimalId, String)], defs: &CompleteSet<DecimalId>, what: &str) {
+fn report_missing(acc: &mut Acc, rule: &'static RuleSpec, refs: &[(DecimalId, String)], defs: &CompleteSet<DecimalId>, what: &str) {
     observation_contract! {
         rules: "ID-COMMENT-REF";
         collections: "access.missing*1,type.CompleteSet*1,type.HashSet*2";
@@ -4453,12 +4005,230 @@ fn report_missing_note(acc: &mut Acc, refs: &[(DecimalId, String)], defs: &Compl
     for (id, part) in refs {
         if defs.missing(id) && reported.insert(id) {
             acc.add(
-                "REF-NOTE",
+                &REF_NOTE,
                 Some(part.clone()),
                 format!("w:{kind}Reference id {id} in {part} has no w:{kind} definition; the note body is absent"),
             );
         }
     }
+}
+
+/// Whether `data` carry a plausible header for a format the validator cannot assess. A magic number
+/// alone is not enough: the structure after it must parse, so text that merely starts like a header
+/// keeps the signature Error. Formats without a check here are never plausible.
+fn plausible_unassessed_header(format: Format, data: &[u8]) -> bool {
+    match format {
+        Format::Pnm => plausible_pnm_header(data),
+        Format::Qoi => plausible_qoi_header(data),
+        Format::Jxl => plausible_jxl_header(data),
+        Format::Ico => plausible_ico_header(data),
+        Format::Tga => plausible_tga_header(data),
+        Format::Jp2 => plausible_jp2_header(data),
+        _ => false,
+    }
+}
+
+/// How far into a Netpbm file the header scan reads.
+const PNM_SCAN_LIMIT: usize = 4096;
+
+/// The next Netpbm header token: whitespace and `#` comments skipped, then a run of non-whitespace
+/// data that must end at a whitespace byte. Only the first [`PNM_SCAN_LIMIT`] bytes are read.
+fn pnm_token<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let data = &data[..data.len().min(PNM_SCAN_LIMIT)];
+    loop {
+        match data.get(*pos)? {
+            b'#' => {
+                while *data.get(*pos)? != b'\n' {
+                    *pos += 1;
+                }
+            }
+            b if b.is_ascii_whitespace() => *pos += 1,
+            _ => break,
+        }
+    }
+    let start = *pos;
+    while !data.get(*pos)?.is_ascii_whitespace() {
+        *pos += 1;
+    }
+    Some(&data[start..*pos])
+}
+
+/// An ASCII decimal of at most 10 digits with no sign.
+fn ascii_decimal(token: &[u8]) -> Option<u32> {
+    if token.is_empty() || token.len() > 10 || !token.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    token.iter().try_fold(0u64, |n, d| Some(n * 10 + u64::from(d - b'0'))).and_then(|n| u32::try_from(n).ok())
+}
+
+/// A Netpbm header: P1-P6 with positive dimensions (and a maxval for P2, P3, P5 and P6), PF/Pf with
+/// dimensions and a nonzero scale, or a P7 header with every required field up to ENDHDR. A header
+/// the scan limit cuts off before it could be judged is unassessed, so it counts as plausible.
+fn plausible_pnm_header(data: &[u8]) -> bool {
+    let mut pos = 2;
+    pnm_header_parses(data, &mut pos) || (pos >= PNM_SCAN_LIMIT && data.len() > PNM_SCAN_LIMIT)
+}
+
+/// Whether the Netpbm header parses within the scan limit; `pos` ends where parsing stopped.
+fn pnm_header_parses(data: &[u8], pos: &mut usize) -> bool {
+    let positive = |token: Option<&[u8]>| token.and_then(ascii_decimal).is_some_and(|n| n > 0);
+    match data.get(1) {
+        Some(b'1' | b'4') => positive(pnm_token(data, pos)) && positive(pnm_token(data, pos)),
+        Some(b'2' | b'3' | b'5' | b'6') => {
+            positive(pnm_token(data, pos))
+                && positive(pnm_token(data, pos))
+                && pnm_token(data, pos).and_then(ascii_decimal).is_some_and(|max| (1..=65535).contains(&max))
+        }
+        Some(b'F' | b'f') => {
+            positive(pnm_token(data, pos))
+                && positive(pnm_token(data, pos))
+                && pnm_token(data, pos)
+                    .and_then(|t| std::str::from_utf8(t).ok())
+                    .and_then(|t| t.parse::<f32>().ok())
+                    .is_some_and(|scale| scale.is_finite() && scale != 0.0)
+        }
+        Some(b'7') => {
+            let mut seen = [false; 4];
+            // The header is a short list of keyword lines, so a bounded token count is ample.
+            for _ in 0..64 {
+                let Some(keyword) = pnm_token(data, pos) else { return false };
+                let slot = match keyword {
+                    b"ENDHDR" => return seen == [true; 4],
+                    b"WIDTH" => 0,
+                    b"HEIGHT" => 1,
+                    b"DEPTH" => 2,
+                    b"MAXVAL" => 3,
+                    b"TUPLTYPE" => {
+                        while data.get(*pos).is_some_and(|&b| b != b'\n') {
+                            *pos += 1;
+                        }
+                        continue;
+                    }
+                    _ => return false,
+                };
+                let Some(value) = pnm_token(data, pos).and_then(ascii_decimal) else { return false };
+                if value == 0 || (slot == 3 && value > 65535) {
+                    return false;
+                }
+                seen[slot] = true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// The 14-byte QOI header: nonzero dimensions, 3 or 4 channels and a known colorspace.
+fn plausible_qoi_header(data: &[u8]) -> bool {
+    let Some(header) = data.first_chunk::<14>() else { return false };
+    let width = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    let height = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    // The format reference caps an image at 400 million pixels.
+    header.starts_with(b"qoif")
+        && width > 0
+        && height > 0
+        && u64::from(width) * u64::from(height) <= 400_000_000
+        && matches!(header[12], 3 | 4)
+        && matches!(header[13], 0 | 1)
+}
+
+/// A JPEG XL ISO BMFF container (signature box then an `ftyp` box with the `jxl ` brand), or a bare
+/// codestream whose SizeHeader (read least significant bit first) parses inside the data given.
+fn plausible_jxl_header(data: &[u8]) -> bool {
+    if data.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n") {
+        // The whole `ftyp` box (major brand and minor version at least) must be present.
+        return data.get(12..24).is_some_and(|b| {
+            let length = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
+            length >= 16 && length <= data.len() - 12 && &b[4..8] == b"ftyp" && &b[8..] == b"jxl "
+        });
+    }
+    let Some(body) = data.strip_prefix(&[0xFF, 0x0A]) else { return false };
+    let read = |bit: &mut usize, count: usize| -> Option<u32> {
+        let mut value = 0u32;
+        for i in 0..count {
+            let byte = *body.get(*bit / 8)?;
+            value |= u32::from((byte >> (*bit % 8)) & 1) << i;
+            *bit += 1;
+        }
+        Some(value)
+    };
+    // Each dimension is a div8 field in the small form, else a 2-bit selector over four widths.
+    let dimension = |bit: &mut usize, small: bool| -> Option<()> {
+        if small {
+            read(bit, 5).map(drop)
+        } else {
+            let width = [9, 13, 18, 30][read(bit, 2)? as usize];
+            read(bit, width).map(drop)
+        }
+    };
+    let mut bit = 0usize;
+    let Some(small) = read(&mut bit, 1).map(|b| b == 1) else { return false };
+    if dimension(&mut bit, small).is_none() {
+        return false;
+    }
+    // A zero ratio means the width is coded explicitly.
+    match read(&mut bit, 3) {
+        Some(0) => dimension(&mut bit, small).is_some(),
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// An ICO or CUR directory: reserved zero, type 1 or 2, at least one entry, the whole directory
+/// present, and each entry's image inside the data and after the directory.
+fn plausible_ico_header(data: &[u8]) -> bool {
+    let Some(header) = data.first_chunk::<6>() else { return false };
+    let count = usize::from(u16::from_le_bytes([header[4], header[5]]));
+    let directory_end = 6 + 16 * count;
+    if header[..2] != [0, 0] || !matches!(header[2..4], [1 | 2, 0]) || count == 0 || data.len() < directory_end {
+        return false;
+    }
+    data[6..directory_end].as_chunks::<16>().0.iter().all(|entry| {
+        let size = u64::from(u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]));
+        let offset = u64::from(u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]));
+        entry[3] == 0 && size > 0 && offset >= directory_end as u64 && offset + size <= data.len() as u64
+    })
+}
+
+/// A TGA header: a color map type of 0 or 1, a known image type, nonzero dimensions and a pixel depth
+/// the image type allows. TGA has no magic number, so this is the whole identification.
+fn plausible_tga_header(data: &[u8]) -> bool {
+    let Some(header) = data.first_chunk::<18>() else { return false };
+    let (cmap_type, image_type, depth) = (header[1], header[2], header[16]);
+    let width = u16::from_le_bytes([header[12], header[13]]);
+    let height = u16::from_le_bytes([header[14], header[15]]);
+    let depth_ok = match image_type {
+        1 | 9 => depth == 8,
+        3 | 11 => matches!(depth, 8 | 16),
+        2 | 10 => matches!(depth, 15 | 16 | 24 | 32),
+        _ => false,
+    };
+    matches!(cmap_type, 0 | 1) && depth_ok && width > 0 && height > 0
+}
+
+/// A JPEG 2000 file: the 12-byte signature box followed by an `ftyp` box, or a raw codestream whose
+/// SIZ marker segment is consistent.
+fn plausible_jp2_header(data: &[u8]) -> bool {
+    if data.starts_with(b"\0\0\0\x0cjP  \r\n\x87\n") {
+        // The `ftyp` box must fit inside the data it declares.
+        return data.get(12..24).is_some_and(|b| {
+            let length = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
+            length >= 16 && length <= data.len() - 12 && &b[4..8] == b"ftyp"
+        });
+    }
+    let Some(siz) = data.first_chunk::<42>() else { return false };
+    let be32 = |at: usize| u32::from_be_bytes([siz[at], siz[at + 1], siz[at + 2], siz[at + 3]]);
+    let length = usize::from(u16::from_be_bytes([siz[4], siz[5]]));
+    let components = usize::from(u16::from_be_bytes([siz[40], siz[41]]));
+    siz.starts_with(&[0xFF, 0x4F, 0xFF, 0x51])
+        && (1..=16384).contains(&components)
+        && length == 38 + 3 * components
+        // SOC and the SIZ marker precede the segment `length` counts, which must be wholly present.
+        && 4 + length <= data.len()
+        && be32(8) > be32(16)
+        && be32(12) > be32(20)
+        && be32(24) > 0
+        && be32(28) > 0
 }
 
 /// Compare the expected media signature and grade mismatches by observed use or decodability.
@@ -4468,7 +4238,7 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         collections: "access.missing*1,field.bytes*1,field.content_types*1,field.entries*1,type.Vec*6";
         scope: "existing media candidates and signatures; prove non-consumption from drawing-reference coverage or verify alternate raster bytes with the shared bounded decoder";
         loss: "incomplete relationship or reference discovery, unsupported alternate encoding, or decode budget";
-        fallback: "retain the signature Error when neither basis for a Warning is established and explain decoder budget loss, incomplete TIFF directories, or skipped assessment of a recognized encoding";
+        fallback: "retain the signature Error when neither basis for a Warning is established; a decode budget stop, or a recognized encoding with a plausible header that the validator cannot decode, is a lost assessment that grades nothing, explains the loss and marks the run incomplete; an implausible header keeps the Error; explain incomplete TIFF directories";
         package_loss: "independent";
     }
 
@@ -4488,14 +4258,29 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
             continue;
         }
         let Some(bytes) = &e.bytes else { continue };
-        let Some(kind) = media_kind(&e.name, pkg.content_types.of(&e.name)) else { continue };
+        let ct = pkg.content_types.of(&e.name);
+        let Some(kind) = media_kind(&e.name, ct) else { continue };
         if magic_matches(kind, bytes) {
             continue;
         }
         let unused = drawing_targets.get_or_insert_with(|| possible_drawing_targets(pkg, xml)).as_ref().is_some_and(|targets| targets.missing(&l));
-        let warn = unused
-            || match codecs::detect(bytes) {
+        let detected = if unused { None } else { codecs::detect(bytes) };
+        let usable_alternate = if unused {
+            false
+        } else {
+            match detected {
+                // A missing decoder is a lost assessment, like a budget stop, but only for a plausible header.
+                // Anything else keeps the signature Error.
                 Some(format) if !format.caps().read => {
+                    if plausible_unassessed_header(format, bytes) {
+                        acc.note(format!(
+                            "MEDIA-MAGIC: {} encoding in {} was not assessed because its decoder is unavailable, so the signature mismatch was not graded",
+                            format.name(),
+                            e.name
+                        ));
+                        acc.set_incomplete();
+                        continue;
+                    }
                     acc.note(format!("MEDIA-MAGIC: {} encoding in {} was not assessed because its decoder is unavailable", format.name(), e.name));
                     false
                 }
@@ -4503,6 +4288,15 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                     Ok(AlternateStep::Done(AlternateAssessment::Usable)) => true,
                     Ok(AlternateStep::Done(AlternateAssessment::Unusable)) => false,
                     Ok(AlternateStep::Done(AlternateAssessment::Unassessed)) => {
+                        if plausible_unassessed_header(format, bytes) {
+                            acc.note(format!(
+                                "MEDIA-MAGIC: {} encoding in {} was not assessed by the validator, so the signature mismatch was not graded",
+                                format.name(),
+                                e.name
+                            ));
+                            acc.set_incomplete();
+                            continue;
+                        }
                         acc.note(format!("MEDIA-MAGIC: {} encoding in {} was not assessed by the validator", format.name(), e.name));
                         false
                     }
@@ -4545,15 +4339,16 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                     }
                 },
                 None => false,
-            };
-        if warn {
+            }
+        };
+        if unused || usable_alternate {
             // Save one extra Warning to exercise the existing overflow path. Emit Errors first
             // so a mismatch that loses a picture cannot be hidden by earlier Warnings.
             if warnings.len() <= acc.limits.findings_per_rule {
                 warnings.push((e, kind));
             }
         } else {
-            acc.add("MEDIA-MAGIC", Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
+            acc.add(&MEDIA_MAGIC, Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
         }
     }
     // Pass 2: resume TIFF walks that paused at a continuation point after all neighbouring parts
@@ -4579,13 +4374,13 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
                 if let Some(reason) = bound {
                     tiff_directory_bound.push((part, reason));
                 }
-                acc.add("MEDIA-MAGIC", Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
+                acc.add(&MEDIA_MAGIC, Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
             }
             Ok(tiff_admission::Admission::Limited(reason)) | Err(CodecError::LimitExceeded(reason)) => {
                 tiff_decode_limited.push((part, reason));
             }
             Err(_) => {
-                acc.add("MEDIA-MAGIC", Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
+                acc.add(&MEDIA_MAGIC, Some(part.to_string()), format!("{part} does not have the magic bytes of a {kind} file"));
             }
         }
     }
@@ -4624,13 +4419,7 @@ fn check_media(pkg: &Package, xml: &XmlScan, acc: &mut Acc) {
         acc.set_incomplete();
     }
     for (e, kind) in warnings {
-        acc.add_graded(
-            MEDIA_MAGIC.id,
-            Severity::Warning,
-            MEDIA_MAGIC.evidence,
-            Some(e.name.clone()),
-            format!("{} does not have the magic bytes of a {kind} file", e.name),
-        );
+        acc.add_graded(&MEDIA_MAGIC_WARN, Some(e.name.clone()), format!("{} does not have the magic bytes of a {kind} file", e.name));
     }
 }
 
@@ -5690,7 +5479,7 @@ mod budget_tests {
             assert_eq!(report.findings.len(), 1, "acyclic depth {depth}: {report:?}");
             assert_eq!(
                 (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
-                ("MEDIA-MAGIC", Severity::Warning, Evidence::Observed)
+                ("MEDIA-MAGIC", Severity::Warning, Evidence::Inferred)
             );
             assert!(report.coverage_notes.is_empty(), "acyclic depth {depth}: {report:?}");
         }
@@ -5706,7 +5495,7 @@ mod budget_tests {
             assert_eq!(report.findings.len(), 1, "cyclic depth {depth}: {report:?}");
             assert_eq!(
                 (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
-                ("MEDIA-MAGIC", Severity::Error, Evidence::Observed)
+                ("MEDIA-MAGIC", Severity::Error, Evidence::Inferred)
             );
             assert!(report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "cyclic depth {depth}: {report:?}");
             assert!(!report.coverage_notes.iter().any(|n| n.contains("TIFF directory depth bound")), "cyclic depth {depth}: {report:?}");
@@ -5720,7 +5509,7 @@ mod budget_tests {
             "cycle visible at depth 1 must not be discarded by depth-11 branch: {cyclic_11:?}"
         );
         assert_eq!(cyclic_11.findings.len(), 1, "{cyclic_11:?}");
-        assert_eq!(cyclic_11.findings[0].evidence, Evidence::Observed, "{cyclic_11:?}");
+        assert_eq!(cyclic_11.findings[0].evidence, Evidence::Inferred, "{cyclic_11:?}");
         assert!(cyclic_11.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{cyclic_11:?}");
         assert!(cyclic_11.coverage_notes.iter().any(|n| n.contains("TIFF directory depth bound")), "{cyclic_11:?}");
         assert!(
@@ -5812,7 +5601,7 @@ mod budget_tests {
             assert_eq!(report.findings.len(), 1, "{label}: {report:?}");
             assert_eq!(
                 (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
-                ("MEDIA-MAGIC", Severity::Error, Evidence::Observed),
+                ("MEDIA-MAGIC", Severity::Error, Evidence::Inferred),
                 "{label}: {report:?}"
             );
             assert!(report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {report:?}");
@@ -5950,7 +5739,7 @@ mod budget_tests {
                 assert_eq!(report.findings.len(), 1, "{label}: {report:?}");
                 assert_eq!(
                     (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
-                    ("MEDIA-MAGIC", Severity::Error, Evidence::Observed),
+                    ("MEDIA-MAGIC", Severity::Error, Evidence::Inferred),
                     "{label}: {report:?}"
                 );
                 assert!(report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {report:?}");
@@ -6162,7 +5951,7 @@ mod budget_tests {
             assert_eq!(cyclic_report.findings.len(), 1, "{label}: {cyclic_report:?}");
             assert_eq!(
                 (cyclic_report.findings[0].rule, cyclic_report.findings[0].severity, cyclic_report.findings[0].evidence),
-                ("MEDIA-MAGIC", Severity::Error, Evidence::Observed),
+                ("MEDIA-MAGIC", Severity::Error, Evidence::Inferred),
                 "{label}: {cyclic_report:?}"
             );
             assert!(cyclic_report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {cyclic_report:?}");
@@ -6312,8 +6101,8 @@ mod budget_tests {
             report.findings.iter().map(|f| (f.part.as_deref(), f.rule, f.severity, f.evidence)).collect()
         }
         let expected_findings = vec![
-            (Some("word/media/jpeg.png"), "MEDIA-MAGIC", Severity::Warning, Evidence::Observed),
-            (Some("word/media/tiff.png"), "MEDIA-MAGIC", Severity::Error, Evidence::Observed),
+            (Some("word/media/jpeg.png"), "MEDIA-MAGIC", Severity::Warning, Evidence::Inferred),
+            (Some("word/media/tiff.png"), "MEDIA-MAGIC", Severity::Error, Evidence::Inferred),
         ];
 
         // Under the exact base package allowance, both ZIP orders must emit TIFF Error + JPEG Warning
@@ -6433,7 +6222,7 @@ mod budget_tests {
             assert_eq!(report.findings.len(), 1, "{label}: {report:?}");
             assert_eq!(
                 (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
-                ("MEDIA-MAGIC", Severity::Error, Evidence::Observed),
+                ("MEDIA-MAGIC", Severity::Error, Evidence::Inferred),
                 "{label}: {report:?}"
             );
             assert!(report.coverage_notes.iter().any(|n| n.contains("malformed or cyclic")), "{label}: {report:?}");
@@ -7079,34 +6868,167 @@ mod budget_tests {
     fn media_magic_distinguishes_decoded_failed_and_unassessed_encodings() {
         let image = codecs::Image::from_u8(10, 10, codecs::ChannelLayout::Rgb, vec![80; 300]).unwrap();
         let tiff = codecs::encode(&image, Format::Tiff, &codecs::EncodeOptions::default()).unwrap();
-        for (bytes, verdict, severity, unassessed) in [
-            (tiff.as_slice(), Verdict::Pass, Severity::Warning, false),
-            (&tiff[..tiff.len() / 2], Verdict::Fail, Severity::Error, false),
-            (b"\xff\x0a".as_slice(), Verdict::Fail, Severity::Error, true),
+        // A decoded or provably failed encoding is graded; an encoding with no decoder is a lost assessment.
+        for (bytes, verdict, severity) in [
+            (tiff.as_slice(), Verdict::Pass, Some(Severity::Warning)),
+            (&tiff[..tiff.len() / 2], Verdict::Fail, Some(Severity::Error)),
+            (b"\xff\x0a\x41\x00".as_slice(), Verdict::Incomplete, None),
+            (b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".as_slice(), Verdict::Incomplete, None),
         ] {
             let report = validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
             assert_eq!(report.verdict, verdict, "{report:?}");
-            assert_eq!(report.findings.len(), 1, "{report:?}");
-            assert_eq!((report.findings[0].rule, report.findings[0].severity), ("MEDIA-MAGIC", severity));
-            assert_eq!(report.coverage_notes.len(), usize::from(unassessed), "{report:?}");
-            if unassessed {
-                assert!(report.coverage_notes[0].contains("JPEG XL") && report.coverage_notes[0].contains("was not assessed"));
+            match severity {
+                Some(severity) => {
+                    assert_eq!(report.findings.len(), 1, "{report:?}");
+                    assert_eq!((report.findings[0].rule, report.findings[0].severity), ("MEDIA-MAGIC", severity));
+                    assert!(report.coverage_notes.is_empty(), "{report:?}");
+                }
+                None => {
+                    assert!(report.findings.iter().all(|f| f.rule != "MEDIA-MAGIC"), "{report:?}");
+                    assert_eq!(report.coverage_notes.len(), 1, "{report:?}");
+                    let note = &report.coverage_notes[0];
+                    assert!(note.contains("JPEG XL") && note.contains("not assessed") && note.contains("not graded"), "{report:?}");
+                }
             }
         }
     }
 
     #[test]
     fn media_magic_explains_formats_skipped_by_the_validator() {
-        for (bytes, format) in [(b"P6\n1 1\n255\n\xc8((".as_slice(), Format::Pnm), (b"qoif".as_slice(), Format::Qoi)] {
+        let qoi = b"qoif\0\0\0\x01\0\0\0\x01\x04\0\xff".as_slice();
+        let ico = b"\0\0\x01\0\x01\0\x01\x01\0\0\x01\0\x20\0\x04\0\0\0\x16\0\0\0abcd".as_slice();
+        let tga = b"\0\0\x02\0\0\0\0\0\0\0\0\0\x01\0\x01\0\x18\0abc".as_slice();
+        let jp2 = b"\0\0\0\x0cjP  \r\n\x87\n\0\0\0\x14ftypjp2 \0\0\0\0jp2 ".as_slice();
+        let j2k = test_j2k_codestream();
+        // Whitespace pushes the header past the scan limit, so it can't be judged either way.
+        let mut pnm_long = b"P6".to_vec();
+        pnm_long.resize(PNM_SCAN_LIMIT + 16, b' ');
+        pnm_long.extend_from_slice(b"1 1\n255\n\xc8((");
+        for (bytes, format) in [
+            (pnm_long.as_slice(), Format::Pnm),
+            (j2k.as_slice(), Format::Jp2),
+            (b"P6\n1 1\n255\n\xc8((".as_slice(), Format::Pnm),
+            (b"P1 # comment\n2 2\n0110".as_slice(), Format::Pnm),
+            (b"P7\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nTUPLTYPE GRAYSCALE\nENDHDR\n\x80".as_slice(), Format::Pnm),
+            (qoi, Format::Qoi),
+            (ico, Format::Ico),
+            (tga, Format::Tga),
+            (jp2, Format::Jp2),
+        ] {
             assert_eq!(codecs::detect(bytes), Some(format));
             assert!(format.caps().read);
             let report = validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
-            assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
-            assert_eq!(report.findings.len(), 1);
-            assert_eq!((report.findings[0].rule, report.findings[0].severity), ("MEDIA-MAGIC", Severity::Error));
+            assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+            assert!(report.findings.iter().all(|f| f.rule != "MEDIA-MAGIC"), "{report:?}");
             assert_eq!(report.coverage_notes.len(), 1, "{report:?}");
-            assert!(report.coverage_notes[0].contains(format.name()) && report.coverage_notes[0].contains("was not assessed"));
+            let note = &report.coverage_notes[0];
+            assert!(note.contains(format.name()) && note.contains("not assessed") && note.contains("not graded"), "{report:?}");
         }
+    }
+
+    /// A raw JPEG 2000 codestream: SOC, then a one-component 1x1 SIZ segment.
+    fn test_j2k_codestream() -> Vec<u8> {
+        let mut j2k = vec![0xFF, 0x4F, 0xFF, 0x51, 0, 41, 0, 0];
+        for value in [1u32, 1, 0, 0, 1, 1, 0, 0] {
+            j2k.extend_from_slice(&value.to_be_bytes());
+        }
+        j2k.extend_from_slice(&[0, 1, 7, 1, 1]);
+        j2k
+    }
+
+    #[test]
+    fn media_magic_keeps_the_error_for_implausible_headers_of_skipped_formats() {
+        let j2k = test_j2k_codestream();
+        let mut tga_by_footer = vec![0xAA; 8];
+        tga_by_footer.extend_from_slice(b"TRUEVISION-XFILE.\0");
+        // More than 256 directory entries, all valid but the last.
+        let mut ico_bad_tail = vec![0, 0, 1, 0, 0x01, 0x01];
+        let directory_end = 6 + 16 * 257u32;
+        for i in 0..257 {
+            ico_bad_tail.extend_from_slice(&[1, 1, 0, u8::from(i == 256), 1, 0, 32, 0]);
+            ico_bad_tail.extend_from_slice(&1u32.to_le_bytes());
+            ico_bad_tail.extend_from_slice(&directory_end.to_le_bytes());
+        }
+        ico_bad_tail.push(0);
+        for (bytes, format) in [
+            (b"P1 this is just text".as_slice(), Format::Pnm),
+            (b"P6\n0 1\n255\n".as_slice(), Format::Pnm),
+            (b"P7\nWIDTH 1\nENDHDR\n".as_slice(), Format::Pnm),
+            (b"qoif".as_slice(), Format::Qoi),
+            (b"qoif\0\0\0\x01\0\0\0\x01\x05\0".as_slice(), Format::Qoi),
+            (b"\xff\x0a".as_slice(), Format::Jxl),
+            (b"\0\0\0\x0cJXL \r\n\x87\n".as_slice(), Format::Jxl),
+            (b"\0\0\x01\0\x01\0".as_slice(), Format::Ico),
+            (b"\0\0\x01\0\x01\0\x01\x01\0\0\x01\0\x20\0\x04\0\0\0\x16\0\0\0".as_slice(), Format::Ico),
+            (ico_bad_tail.as_slice(), Format::Ico),
+            (tga_by_footer.as_slice(), Format::Tga),
+            (b"\0\0\0\x0cjP  \r\n\x87\n".as_slice(), Format::Jp2),
+            (b"\0\0\0\x0cjP  \r\n\x87\n\0\0\0\x14ftypjp2 ".as_slice(), Format::Jp2),
+            (b"\xff\x4f\xff\x51".as_slice(), Format::Jp2),
+            (b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl ".as_slice(), Format::Jxl),
+            (&j2k[..j2k.len() - 1], Format::Jp2),
+        ] {
+            assert_eq!(codecs::detect(bytes), Some(format));
+            let report = validate_bytes(&media_zip(&[("word/media/drawn.png", bytes)], DRAWN, "png"));
+            assert_eq!(report.verdict, Verdict::Fail, "{format:?}: {report:?}");
+            assert_eq!(report.findings.len(), 1, "{format:?}: {report:?}");
+            assert_eq!((report.findings[0].rule, report.findings[0].severity), ("MEDIA-MAGIC", Severity::Error));
+        }
+    }
+
+    #[test]
+    fn malformed_budget_keeps_main_part_corrupt_ahead_of_unused_warnings_in_both_orders() {
+        // XML-MALFORMED findings are held and flushed Corrupt first, then Error, then Warning,
+        // so under a caller-lowered per-rule budget an unused part's Warning cannot displace
+        // the main part's Corrupt, whatever the entry order.
+        let unused1 = ("word/unused1.xml", b"<root><oops></root>".to_vec());
+        let unused2 = ("word/unused2.xml", b"<root><oops></root>".to_vec());
+        let main = ("word/document.xml", format!(r#"<w:document xmlns:w="{NS_W}"><w:body><w:p></w:body></w:document>"#).into_bytes());
+        let limits = Limits { findings_per_rule: 1, ..Limits::default() };
+        for middle in [[unused1.clone(), unused2.clone(), main.clone()], [main.clone(), unused1.clone(), unused2.clone()]] {
+            let mut entries = vec![("[Content_Types].xml", content_types()), ("_rels/.rels", package_rels())];
+            entries.extend(middle);
+            entries.push(("word/_rels/document.xml.rels", doc_rels()));
+            let report = validate_bytes_limited(&tiny_zip(&entries), limits);
+            let malformed: Vec<_> = report.findings.iter().filter(|f| f.rule == "XML-MALFORMED").collect();
+            assert_eq!(malformed.len(), 1, "{report:?}");
+            assert_eq!(malformed[0].severity, Severity::Corrupt, "{report:?}");
+            assert_eq!(malformed[0].part.as_deref(), Some("word/document.xml"), "{report:?}");
+            assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+            assert!(report.coverage_notes.iter().any(|n| n.starts_with("more than 1 XML-MALFORMED")), "{report:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_budget_keeps_first_reachable_error_ahead_of_unused_warning_and_second_error() {
+        // Cap-one with three grades in play: an unused part's Warning is seen first, then two
+        // reachable parts' Errors, one from the decode path (invalid UTF-8) and one from the
+        // scan path (decodable but not well-formed). The first reachable Error must win the
+        // single slot: this catches reversed Error/Warning priority and loss of the first tie
+        // within the Error grade, neither of which the Main/Unused orders above can see.
+        let unused = ("word/unused1.xml", b"<root><oops></root>".to_vec());
+        let decode_error = ("word/header1.xml", b"<root>\xff</root>".to_vec());
+        let scan_error = ("word/header2.xml", b"<root><oops></root>".to_vec());
+        let header_rels = rels(
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/>"#,
+        );
+        let entries = [
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            unused,
+            decode_error,
+            scan_error,
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", header_rels),
+        ];
+        let limits = Limits { findings_per_rule: 1, ..Limits::default() };
+        let report = validate_bytes_limited(&tiny_zip(&entries), limits);
+        let malformed: Vec<_> = report.findings.iter().filter(|f| f.rule == "XML-MALFORMED").collect();
+        assert_eq!(malformed.len(), 1, "{report:?}");
+        assert_eq!(malformed[0].severity, Severity::Error, "{report:?}");
+        assert_eq!(malformed[0].part.as_deref(), Some("word/header1.xml"), "{report:?}");
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        assert!(report.coverage_notes.iter().any(|n| n.starts_with("more than 1 XML-MALFORMED")), "{report:?}");
     }
 
     #[test]
@@ -7485,13 +7407,15 @@ mod budget_tests {
         let pkg = package::load(&zip, &mut Acc::default()).unwrap();
         let mut control = Acc::default();
         check_content_types(&pkg, &mut control);
-        assert_eq!(control.coverage, ["CT-UNDECLARED: part [trash]/beef.dat has no effective content type"]);
+        let control = control.finish();
+        assert_eq!(control.coverage_notes, ["CT-UNDECLARED: part [trash]/beef.dat has no effective content type"]);
 
         let mut unknown = Acc::default();
         unknown.set_unknown_unreadable();
         check_content_types(&pkg, &mut unknown);
-        assert!(unknown.coverage.is_empty() && unknown.findings.is_empty());
-        assert_eq!(unknown.checks, control.checks);
+        let unknown = unknown.finish();
+        assert!(unknown.coverage_notes.is_empty() && unknown.findings.is_empty());
+        assert_eq!(unknown.checks_run, control.checks_run);
 
         let limits = Limits { notes: 1, ..Limits::default() };
         let report = validate_bytes_limited(&zip, limits);
@@ -7501,7 +7425,7 @@ mod budget_tests {
         mixed.push(("undeclared.bin", vec![0]));
         let zip = tiny_zip(&mixed);
         let report = validate_bytes(&zip);
-        assert_eq!(report.coverage_notes[0], control.coverage[0]);
+        assert_eq!(report.coverage_notes[0], control.coverage_notes[0]);
         assert!(report.coverage_notes[1].contains("has no relationships part"));
         let capped = validate_bytes_limited(&zip, limits);
         assert_eq!(capped.verdict, Verdict::Fail);
@@ -7849,7 +7773,7 @@ mod budget_tests {
                     declarations.push_str(&format!(r#"<Relationship Id="{id}" Type="{NS_R}/{kind}" Target="{target}"/>"#));
                     entries.push((*part, fill(template).into_bytes()));
                 }
-                let document = format!(r#"<w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body>{}</w:body></w:document>"#, fill(body));
+                let document = fill(&format!(r#"@DTD@<w:document xmlns:w="{NS_W}" xmlns:r="{NS_R}"><w:body>{body}</w:body></w:document>"#));
                 let types = format!(
                     r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/>{types}</Types>"#,
                     package::MAIN_CONTENT_TYPE
@@ -8254,7 +8178,7 @@ mod budget_tests {
                 (rels(r#"<vendor xmlns:a="urn:test" xmlns:b="urn:tes&#116;" a:y="1" b:y="2"/>"#), false),
                 (format!(r#"<Relationships xmlns="{rel_ns}" xmlns:a="urn:x" xmlns:b="urn:x" a:y="1" b:y="2"/>"#).into_bytes(), false),
                 (rels(&format!(r#"<vendor><Relationship Id="nested" Type="urn:test" Target="{target}"/></vendor>"#)), false),
-                (rels(r#"<vendor xmlns:a="urn:x"><other a:y="&undefined;"/></vendor>"#), false),
+                (rels(r#"<vendor xmlns:a="urn:x"><other a:y="&undefined;"/></vendor>"#), true),
                 (rels(r#"<vendor xmlns:a="urn:x"><other b:y="1"/></vendor>"#), false),
                 (rels("<vendor><!-- bad--comment --></vendor>"), false),
                 (rels(r#"<vendor xmlns="http://www.w3.org/XML/1998/namespace"/>"#), false),
@@ -8341,13 +8265,15 @@ mod budget_tests {
         let mut pkg = package::load(&zip, &mut Acc::default()).unwrap();
         let mut control = Acc::default();
         check_dup_main(&pkg, &mut control);
-        assert_eq!(control.coverage.len(), 1);
+        let control = control.finish();
+        assert_eq!(control.coverage_notes.len(), 1);
         assert!(control.findings.is_empty());
 
         pkg.rels.iter_mut().find(|r| r.name == "word/_rels/document.xml.rels").unwrap().incomplete = true;
         let mut partial = Acc::default();
         check_dup_main(&pkg, &mut partial);
-        assert!(partial.coverage.is_empty());
+        let partial = partial.finish();
+        assert!(partial.coverage_notes.is_empty());
         assert_eq!(partial.findings.len(), 1);
         assert_eq!(partial.findings[0].severity, Severity::Error);
 
@@ -8356,7 +8282,8 @@ mod budget_tests {
         let mut unknown = Acc::default();
         unknown.set_unknown_unreadable();
         check_dup_main(&pkg, &mut unknown);
-        assert!(unknown.coverage.is_empty());
+        let unknown = unknown.finish();
+        assert!(unknown.coverage_notes.is_empty());
         assert_eq!(unknown.findings.len(), 2);
         assert!(unknown.findings.iter().all(|f| f.severity == Severity::Error && !f.message.contains("relationship reaches")));
     }
@@ -8880,6 +8807,67 @@ mod budget_tests {
             stopped.findings
         );
         assert_eq!(stopped.verdict, Verdict::Fail, "an established Error outranks the stop's INCOMPLETE: {:?}", stopped.findings);
+    }
+
+    /// An element with more declarations than the reader's per-element cap is well-formed XML: the
+    /// reader's limit must end the scan as INCOMPLETE, not as `XML-MALFORMED` (#10683).
+    #[test]
+    fn too_many_namespace_declarations_is_incomplete_not_malformed() {
+        let decls: String = (0..300).map(|i| format!(r#" xmlns:p{i}="urn:x:{i}""#)).collect();
+        let doc = format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"{decls}><w:body><w:p/></w:body></w:document>"#).into_bytes();
+        let zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", doc),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ]);
+        let report = validate_bytes(&zip);
+        assert!(!report.findings.iter().any(|f| f.rule == "XML-MALFORMED"), "findings: {:?}", report.findings);
+        assert_ne!(report.verdict, Verdict::Fail, "findings: {:?}", report.findings);
+        assert_eq!(report.verdict, Verdict::Incomplete, "notes: {:?}", report.coverage_notes);
+        assert!(
+            report.coverage_notes.iter().any(|n| n.contains("word/document.xml") && n.contains("namespace declarations")),
+            "the INCOMPLETE must be explained by the declaration limit in the affected part: {:?}",
+            report.coverage_notes
+        );
+    }
+
+    /// A settings part whose scan the declaration limit stopped before `w:uiCompat97to2003` leaves
+    /// the compatibility mode undecided: the 97-2003 count limits are reported as skipped, not as
+    /// checked against the default mode. A fully scanned settings part decides it, and so does a
+    /// flag read before the stop (later content cannot clear it): the mode is On, the skipped note
+    /// is absent, and the 97-2003 move-range limit is enforced.
+    #[test]
+    fn settings_stopped_by_namespace_declaration_limit_compat_mode() {
+        let compat_note = |report: &Report| report.coverage_notes.iter().any(|n| n.contains("Word 97-2003 compatibility limits"));
+        let run = |settings: String, body: String| {
+            validate_bytes(&tiny_zip(&[
+                (
+                    "[Content_Types].xml",
+                    content_types_with_override("word/settings.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"),
+                ),
+                ("_rels/.rels", package_rels()),
+                (
+                    "word/document.xml",
+                    format!(r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p>{body}</w:p></w:body></w:document>"#).into_bytes(),
+                ),
+                ("word/_rels/document.xml.rels", rels(&format!(r#"<Relationship Id="rS" Type="{NS_R}/settings" Target="settings.xml"/>"#))),
+                ("word/settings.xml", settings.into_bytes()),
+            ]))
+        };
+        let decls: String = (0..300).map(|i| format!(r#" xmlns:p{i}="urn:x:{i}""#)).collect();
+        let stopped =
+            run(format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"><w:x{decls}/><w:uiCompat97to2003/></w:settings>"#), String::new());
+        assert!(compat_note(&stopped), "a stopped settings scan must not decide the compatibility mode: {:?}", stopped.coverage_notes);
+        let complete = run(format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"><w:x/><w:uiCompat97to2003/></w:settings>"#), String::new());
+        assert!(!compat_note(&complete), "a fully scanned settings part decides the mode: {:?}", complete.coverage_notes);
+        // The flag precedes the stop: the mode is On, and a document over the 97-2003 move-range
+        // limit (32,751) is reported.
+        let moves: String =
+            (0..32_752).map(|i| format!(r#"<w:moveFromRangeStart w:id="{i}" w:name="f{i}"/><w:moveFromRangeEnd w:id="{i}"/>"#)).collect();
+        let flagged = run(format!(r#"<?xml version="1.0"?><w:settings xmlns:w="{NS_W}"><w:uiCompat97to2003/><w:x{decls}/></w:settings>"#), moves);
+        assert!(!compat_note(&flagged), "a flag read before the stop decides the mode: {:?}", flagged.coverage_notes);
+        assert!(flagged.findings.iter().any(|f| f.rule == "MOVE-RANGE-COUNT"), "findings: {:?}", flagged.findings);
     }
 
     /// §3 canary (b): a malformed part whose scanned prefix leaves a `fldChar begin` unclosed marks
@@ -9407,7 +9395,7 @@ mod budget_tests {
     }
 
     /// Incomplete archive entry or central-directory duplicate discovery must not supply unique-owner
-    /// Error/Observed evidence for relationships-part XML-DOCTYPE findings, even when one header
+    /// Error/ByConstruction evidence for relationships-part XML-DOCTYPE findings, even when one header
     /// entry is visible in the examined prefix.
     #[test]
     fn xml_doctype_incomplete_discovery_rels_owner_grades_warning_by_construction() {
@@ -9447,11 +9435,11 @@ mod budget_tests {
         let finding = doctype_finding(&capped);
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
 
-        // Control: the same package under complete discovery grades Error/Observed.
+        // Control: the same package under complete discovery grades Error/ByConstruction.
         let full = validate_bytes_limited(&truncated_entries_zip, Limits::default());
         assert_eq!(full.verdict, Verdict::Fail, "complete discovery control should Fail: {full:?}");
         let finding = doctype_finding(&full);
-        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction));
 
         // Case 2: raw central-directory record cap (`directory_truncated = true`) while `zip.len()`
         // stays within the entry budget (`entries_truncated = false`). An unrelated duplicate
@@ -9479,11 +9467,11 @@ mod budget_tests {
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
 
         // Control: with complete central-directory discovery, the duplicate is unrelated (`word/pad.xml`),
-        // so `word/header1.xml` is uniquely resolved and grades Error/Observed.
+        // so `word/header1.xml` is uniquely resolved and grades Error/ByConstruction.
         let full_dir = validate_bytes_limited(&truncated_dir_zip, Limits::default());
         assert_eq!(full_dir.verdict, Verdict::Fail, "complete directory control should Fail: {full_dir:?}");
         let finding = doctype_finding(&full_dir);
-        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::Observed));
+        assert_eq!((finding.severity, finding.evidence), (Severity::Error, Evidence::ByConstruction));
 
         // Case 3: a duplicate of `word/header1.xml` itself hidden past the raw directory cap
         // (`zip.len() == 5 == limits.entries`, `dir.total == 6`).
@@ -9507,6 +9495,488 @@ mod budget_tests {
         );
         let finding = doctype_finding(&capped_hidden);
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
+    }
+
+    /// Issue #10756 (site 1): raw central-directory truncation must gate `package::load`'s
+    /// `discovery_complete` so a hidden duplicate `_rels/.rels` cannot invent `PKG-NO-MAIN`
+    /// or certify a retained `officeDocument` target as `Resolution::One`.
+    #[test]
+    fn issue_10756_site1_main_selection_directory_truncated() {
+        let valid_rels = package_rels();
+        let empty_rels = rels("");
+        for swap in [false, true] {
+            let (first, second) = if swap { (&empty_rels, &valid_rels) } else { (&valid_rels, &empty_rels) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", content_types()),
+                    ("_rels/.rels", first.clone()),
+                    ("word/document.xml", document()),
+                    ("word/_rels/document.xml.rels", doc_rels()),
+                    ("_rels/.xels", second.clone()),
+                ]),
+                b"_rels/.xels",
+                b"_rels/.rels",
+            );
+            let limits = Limits { entries: 4, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
+            assert!(matches!(pkg.main, Resolution::Unknown(_)), "swap={swap}: main={:?}", pkg.main);
+
+            let report = validate_bytes_limited(&zip, limits);
+            assert_eq!(report.verdict, Verdict::Incomplete, "swap={swap}: {report:?}");
+            assert!(!report.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "swap={swap}: {report:?}");
+            assert!(
+                report.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+                "swap={swap}: {:?}",
+                report.coverage_notes
+            );
+        }
+
+        // Complete-discovery controls: unrelated duplicate under default limits keeps original One / PKG-NO-MAIN.
+        for (root_rels, expect_main) in [(valid_rels, true), (empty_rels, false)] {
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", content_types()),
+                    ("_rels/.rels", root_rels),
+                    ("word/document.xml", document()),
+                    ("word/_rels/document.xml.rels", doc_rels()),
+                    ("word/pad.xml", b"<pad/>".to_vec()),
+                    ("word/xad.xml", b"<pad/>".to_vec()),
+                ]),
+                b"word/xad.xml",
+                b"word/pad.xml",
+            );
+            let mut acc = Acc::with_limits(Limits::default());
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(!pkg.directory_truncated);
+            let report = validate_bytes_limited(&zip, Limits::default());
+            if expect_main {
+                assert_eq!(pkg.main, Resolution::One("word/document.xml".to_string()));
+                assert!(!report.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "{report:?}");
+            } else {
+                assert_eq!(pkg.main, Resolution::Absent);
+                assert!(report.findings.iter().any(|f| f.rule == "PKG-NO-MAIN"), "{report:?}");
+            }
+        }
+    }
+
+    /// Issue #10756 (site 2): raw central-directory truncation must mark supporting-part discovery
+    /// unavailable so a hidden duplicate `.rels` cannot invent a dangling `REF-NOTE` error.
+    #[test]
+    fn issue_10756_site2_supporting_part_discovery_directory_truncated() {
+        let ct_main = content_types_with_override("word/footnotes.xml", package::FOOTNOTES_CONTENT_TYPE);
+        let doc_ref = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{NS_W}"><w:body><w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:body></w:document>"#
+        )
+        .into_bytes();
+        let footnotes =
+            format!(r#"<?xml version="1.0"?><w:footnotes xmlns:w="{NS_W}"><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#).into_bytes();
+        let linked_rels = rels(&format!(r#"<Relationship Id="rFn" Type="{NS_R}/footnotes" Target="footnotes.xml"/>"#));
+        let empty_rels = doc_rels();
+
+        // Main-owner conflicting `.rels` twins past the raw directory cap, in both orders.
+        for swap in [false, true] {
+            let (first, second) = if swap { (&empty_rels, &linked_rels) } else { (&linked_rels, &empty_rels) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", ct_main.clone()),
+                    ("_rels/.rels", package_rels()),
+                    ("word/document.xml", doc_ref.clone()),
+                    ("word/footnotes.xml", footnotes.clone()),
+                    ("word/_rels/document.xml.rels", first.clone()),
+                    ("word/_rels/xocument.xml.rels", second.clone()),
+                ]),
+                b"word/_rels/xocument.xml.rels",
+                b"word/_rels/document.xml.rels",
+            );
+            let limits = Limits { entries: 5, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
+            assert!(discovery_unavailable(&pkg, Some("word/document.xml")), "swap={swap}");
+            assert!(discovery_unavailable(&pkg, None), "swap={swap}");
+            assert!(!matches!(owner_rel_part(&pkg, "word/document.xml", "footnotes"), Resolution::Absent), "swap={swap}");
+
+            let report = validate_bytes_limited(&zip, limits);
+            assert_eq!(report.verdict, Verdict::Incomplete, "swap={swap}: {report:?}");
+            assert!(!report.findings.iter().any(|f| f.rule == "REF-NOTE"), "swap={swap}: {report:?}");
+        }
+
+        // Glossary-owner conflicting `.rels` twins (no `_rels/.rels`, so story checks remain active even
+        // when main/profile are unknown) must also withhold `REF-NOTE` in both orders.
+        let ct_gloss = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/glossary/document.xml" ContentType="{}"/><Override PartName="/word/glossary/footnotes.xml" ContentType="{}"/></Types>"#,
+            package::GLOSSARY_CONTENT_TYPE,
+            package::FOOTNOTES_CONTENT_TYPE
+        )
+        .into_bytes();
+        let gloss_doc = format!(
+            r#"<?xml version="1.0"?><w:glossaryDocument xmlns:w="{NS_W}"><w:docParts><w:docPart><w:docPartBody><w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:docPartBody></w:docPart></w:docParts></w:glossaryDocument>"#
+        )
+        .into_bytes();
+        for swap in [false, true] {
+            let (first, second) = if swap { (&empty_rels, &linked_rels) } else { (&linked_rels, &empty_rels) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", ct_gloss.clone()),
+                    ("word/glossary/document.xml", gloss_doc.clone()),
+                    ("word/glossary/footnotes.xml", footnotes.clone()),
+                    ("word/glossary/_rels/document.xml.rels", first.clone()),
+                    ("word/glossary/_rels/xocument.xml.rels", second.clone()),
+                ]),
+                b"word/glossary/_rels/xocument.xml.rels",
+                b"word/glossary/_rels/document.xml.rels",
+            );
+            let limits = Limits { entries: 4, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "gloss swap={swap}");
+            assert!(discovery_unavailable(&pkg, Some("word/glossary/document.xml")), "gloss swap={swap}");
+            assert!(discovery_unavailable(&pkg, None), "gloss swap={swap}");
+
+            let report = validate_bytes_limited(&zip, limits);
+            assert!(!report.findings.iter().any(|f| f.rule == "REF-NOTE"), "gloss swap={swap}: {report:?}");
+        }
+
+        // Complete-discovery control: with default limits and empty `.rels`, dangling `REF-NOTE` still fires.
+        let control = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", ct_main),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", doc_ref),
+                ("word/footnotes.xml", footnotes),
+                ("word/_rels/document.xml.rels", empty_rels),
+                ("word/pad.xml", b"<pad/>".to_vec()),
+                ("word/xad.xml", b"<pad/>".to_vec()),
+            ]),
+            b"word/xad.xml",
+            b"word/pad.xml",
+        );
+        let mut acc = Acc::with_limits(Limits::default());
+        let pkg = package::load(&control, &mut acc).unwrap();
+        assert!(!pkg.directory_truncated);
+        assert!(!discovery_unavailable(&pkg, Some("word/document.xml")));
+        assert!(!discovery_unavailable(&pkg, None));
+        let report = validate_bytes_limited(&control, Limits::default());
+        assert!(report.findings.iter().any(|f| f.rule == "REF-NOTE"), "{report:?}");
+    }
+
+    /// Issue #10756 (site 3): raw central-directory truncation must fail `ownership_discovery_complete`
+    /// so an unexamined `.rels` twin targeting a second main-typed part cannot hide `CT-DUP-MAIN` behind
+    /// an inert coverage note.
+    #[test]
+    fn issue_10756_site3_ownership_discovery_directory_truncated() {
+        let ct = content_types_with_override("word/extra.xml", package::MAIN_CONTENT_TYPE);
+        let targeting_rels = rels(r#"<Relationship Id="rExtra" Type="urn:custom/link" Target="extra.xml"/>"#);
+        let empty_rels = doc_rels();
+
+        for swap in [false, true] {
+            let (first, second) = if swap { (&empty_rels, &targeting_rels) } else { (&targeting_rels, &empty_rels) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", ct.clone()),
+                    ("_rels/.rels", package_rels()),
+                    ("word/document.xml", document()),
+                    ("word/extra.xml", document()),
+                    ("word/_rels/document.xml.rels", first.clone()),
+                    ("word/_rels/xocument.xml.rels", second.clone()),
+                ]),
+                b"word/_rels/xocument.xml.rels",
+                b"word/_rels/document.xml.rels",
+            );
+            let limits = Limits { entries: 5, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
+            assert!(!ownership_discovery_complete(&pkg), "swap={swap}");
+            assert!(complete_internal_targets(&pkg).is_none(), "swap={swap}");
+
+            let report = validate_bytes_limited(&zip, limits);
+            assert_eq!(report.verdict, Verdict::Fail, "swap={swap}: {report:?}");
+            assert!(
+                report.findings.iter().any(|f| f.rule == "CT-DUP-MAIN" && f.part.as_deref() == Some("word/extra.xml")),
+                "swap={swap}: {report:?}"
+            );
+            assert!(!report.coverage_notes.iter().any(|n| n.contains("CT-DUP-MAIN: word/extra.xml")), "swap={swap}: {:?}", report.coverage_notes);
+        }
+
+        // Complete-discovery controls: clean untargeted extra main remains inert; targeted extra main fails CT-DUP-MAIN.
+        for (doc_rel, expect_error) in [(empty_rels, false), (targeting_rels, true)] {
+            let control = tiny_zip(&[
+                ("[Content_Types].xml", ct.clone()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/extra.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rel),
+            ]);
+            let mut acc = Acc::with_limits(Limits::default());
+            let pkg = package::load(&control, &mut acc).unwrap();
+            assert!(!pkg.directory_truncated);
+            assert!(ownership_discovery_complete(&pkg));
+            assert!(complete_internal_targets(&pkg).is_some());
+            let report = validate_bytes_limited(&control, Limits::default());
+            assert_eq!(
+                report.findings.iter().any(|f| f.rule == "CT-DUP-MAIN" && f.part.as_deref() == Some("word/extra.xml")),
+                expect_error,
+                "expect_error={expect_error}: {report:?}"
+            );
+            assert_eq!(
+                report.coverage_notes.iter().any(|n| n.contains("CT-DUP-MAIN: word/extra.xml")),
+                !expect_error,
+                "expect_error={expect_error}: {:?}",
+                report.coverage_notes
+            );
+        }
+    }
+
+    /// Issue #10756 (site 4): raw central-directory truncation must prevent `entry_point_profile` from
+    /// certifying `One(Transitional)` or `One(Strict)` when an unexamined `_rels/.rels` twin could
+    /// declare the opposing profile, and `check_document` must note the uncertain agreement.
+    #[test]
+    fn issue_10756_site4_entry_point_profile_directory_truncated() {
+        let transitional_rels = package_rels();
+        let strict_rels = rels(
+            r#"<Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/>"#,
+        );
+        for swap in [false, true] {
+            let (first, second) = if swap { (&strict_rels, &transitional_rels) } else { (&transitional_rels, &strict_rels) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", content_types()),
+                    ("_rels/.rels", first.clone()),
+                    ("word/document.xml", document()),
+                    ("word/_rels/document.xml.rels", doc_rels()),
+                    ("_rels/.xels", second.clone()),
+                ]),
+                b"_rels/.xels",
+                b"_rels/.rels",
+            );
+            let limits = Limits { entries: 4, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
+            let report = validate_bytes_limited(&zip, limits);
+            assert_eq!(report.verdict, Verdict::Incomplete, "swap={swap}: {report:?}");
+            if !swap {
+                // A lone visible Strict entry point stops document checks whichever way the unseen
+                // records complete (all Strict, or mixed), so the Strict stop is kept.
+                assert!(matches!(package::entry_point_profile(&pkg), Resolution::One(package::EntryPointProfile::Strict)), "swap={swap}");
+                assert!(
+                    report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")),
+                    "swap={swap}: {:?}",
+                    report.coverage_notes
+                );
+                assert!(
+                    !report.coverage_notes.iter().any(|n| n.contains(package::ENTRY_POINT_PROFILE_UNCERTAIN)),
+                    "swap={swap}: {:?}",
+                    report.coverage_notes
+                );
+                assert!(!report.checks_run.contains(&"REF-STYLE"), "swap={swap}: {:?}", report.checks_run);
+            } else {
+                assert!(
+                    matches!(package::entry_point_profile(&pkg), Resolution::Unknown(reason) if reason == package::ENTRY_POINT_PROFILE_UNCERTAIN),
+                    "swap={swap}: expected the uncertain-profile reason"
+                );
+                assert!(
+                    report.coverage_notes.iter().any(|n| n.contains(package::ENTRY_POINT_PROFILE_UNCERTAIN)),
+                    "swap={swap}: {:?}",
+                    report.coverage_notes
+                );
+                assert!(
+                    !report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")),
+                    "swap={swap}: {:?}",
+                    report.coverage_notes
+                );
+                // Story checks are skipped, yet the scan-emitted rules stay registered.
+                assert!(!report.checks_run.contains(&"BOOKMARK-COUNT"), "swap={swap}: {:?}", report.checks_run);
+                assert!(report.checks_run.contains(&"BOOKMARK-UNPAIRED"), "swap={swap}: {:?}", report.checks_run);
+            }
+        }
+
+        // Complete-discovery controls: single Transitional and single Strict profiles behave unchanged.
+        let trans_zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", transitional_rels),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ]);
+        let mut acc = Acc::with_limits(Limits::default());
+        let trans_pkg = package::load(&trans_zip, &mut acc).unwrap();
+        assert!(matches!(package::entry_point_profile(&trans_pkg), Resolution::One(package::EntryPointProfile::Transitional)));
+        let trans_report = validate_bytes_limited(&trans_zip, Limits::default());
+        assert_eq!(trans_report.verdict, Verdict::Pass, "{trans_report:?}");
+        assert!(trans_report.coverage_notes.is_empty(), "{trans_report:?}");
+
+        let strict_zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", strict_rels),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ]);
+        let mut acc = Acc::with_limits(Limits::default());
+        let strict_pkg = package::load(&strict_zip, &mut acc).unwrap();
+        assert!(matches!(package::entry_point_profile(&strict_pkg), Resolution::One(package::EntryPointProfile::Strict)));
+        let strict_report = validate_bytes_limited(&strict_zip, Limits::default());
+        assert_eq!(strict_report.verdict, Verdict::Incomplete, "{strict_report:?}");
+        assert!(strict_report.coverage_notes.iter().any(|n| n.contains("the Strict OOXML profile is unsupported")), "{strict_report:?}");
+    }
+
+    /// Issue #10756 (site 4): withholding is a raw-directory gate; an entry-count cap alone keeps the
+    /// Transitional profile, so a duplicate note id proven from retained parts is still reported.
+    #[test]
+    fn issue_10756_site4_entry_cap_keeps_proven_story_findings() {
+        let footnotes = format!(
+            r#"<?xml version="1.0"?><w:footnotes xmlns:w="{NS_W}"><w:footnote w:id="1"><w:p/></w:footnote><w:footnote w:id="1"><w:p/></w:footnote></w:footnotes>"#
+        )
+        .into_bytes();
+        let zip = tiny_zip(&[
+            ("[Content_Types].xml", content_types_with_override("word/footnotes.xml", package::FOOTNOTES_CONTENT_TYPE)),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/footnotes.xml", footnotes),
+            ("word/_rels/document.xml.rels", rels(&format!(r#"<Relationship Id="rFn" Type="{NS_R}/footnotes" Target="footnotes.xml"/>"#))),
+            ("word/extra.xml", b"<extra/>".to_vec()),
+        ]);
+        let limits = Limits { entries: 5, ..Limits::default() };
+        let mut acc = Acc::with_limits(limits);
+        let pkg = package::load(&zip, &mut acc).unwrap();
+        assert!(pkg.entries_truncated);
+        assert!(matches!(package::entry_point_profile(&pkg), Resolution::One(package::EntryPointProfile::Transitional)));
+        let report = validate_bytes_limited(&zip, limits);
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == "NOTE-DUP"), "{report:?}");
+    }
+
+    /// Issue #10756 (site 5): raw central-directory truncation and duplicated owner `.rels` parts must
+    /// prevent `glossary_part` from certifying `Resolution::One` or `Resolution::Absent`.
+    #[test]
+    fn issue_10756_site5_glossary_selection_directory_truncated() {
+        let gloss_xml = format!(r#"<?xml version="1.0"?><w:glossaryDocument xmlns:w="{NS_W}"><w:docParts/></w:glossaryDocument>"#).into_bytes();
+        let rel_g1 = rels(&format!(r#"<Relationship Id="rG" Type="{NS_R}/glossaryDocument" Target="g1.xml"/>"#));
+        let rel_g2 = rels(&format!(r#"<Relationship Id="rG" Type="{NS_R}/glossaryDocument" Target="g2.xml"/>"#));
+
+        // 5a: Relationships-based selection with `directory_truncated = true` (conflicting owner `.rels`
+        // twins targeting `g1.xml` vs `g2.xml` past the raw directory cap), in both orders.
+        let ct_g1_g2 = format!(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/word/g1.xml" ContentType="{}"/><Override PartName="/word/g2.xml" ContentType="{}"/></Types>"#,
+            package::MAIN_CONTENT_TYPE,
+            package::GLOSSARY_CONTENT_TYPE,
+            package::GLOSSARY_CONTENT_TYPE
+        )
+        .into_bytes();
+        for swap in [false, true] {
+            let (first, second) = if swap { (&rel_g2, &rel_g1) } else { (&rel_g1, &rel_g2) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", ct_g1_g2.clone()),
+                    ("_rels/.rels", package_rels()),
+                    ("word/document.xml", document()),
+                    ("word/g1.xml", gloss_xml.clone()),
+                    ("word/g2.xml", gloss_xml.clone()),
+                    ("word/_rels/document.xml.rels", first.clone()),
+                    ("word/_rels/xocument.xml.rels", second.clone()),
+                ]),
+                b"word/_rels/xocument.xml.rels",
+                b"word/_rels/document.xml.rels",
+            );
+            let limits = Limits { entries: 6, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "5a swap={swap}");
+            assert!(!matches!(pkg.glossary, Resolution::One(_)), "5a swap={swap}: glossary={:?}", pkg.glossary);
+            let direct = package::glossary_part(&pkg.entries, &pkg.content_types, &pkg.rels, Some("word/document.xml"), false);
+            assert!(matches!(direct, Resolution::Unknown(_)), "5a direct swap={swap}: glossary={direct:?}");
+            let report = validate_bytes_limited(&zip, limits);
+            assert_eq!(report.verdict, Verdict::Incomplete, "5a swap={swap}: {report:?}");
+        }
+
+        // 5b: Content-type fallback selection with `directory_truncated = true`, in both orders.
+        let ct_gloss = content_types_with_override("word/glossary.xml", package::GLOSSARY_CONTENT_TYPE);
+        let gloss_alt =
+            format!(r#"<?xml version="1.0"?><w:glossaryDocument xmlns:w="{NS_W}"><w:docParts><w:docPart/></w:docParts></w:glossaryDocument>"#)
+                .into_bytes();
+        for swap in [false, true] {
+            let (first, second) = if swap { (&gloss_alt, &gloss_xml) } else { (&gloss_xml, &gloss_alt) };
+            let zip = replace_same_len(
+                &tiny_zip(&[
+                    ("[Content_Types].xml", ct_gloss.clone()),
+                    ("_rels/.rels", package_rels()),
+                    ("word/document.xml", document()),
+                    ("word/glossary.xml", first.clone()),
+                    ("word/xlossary.xml", second.clone()),
+                ]),
+                b"word/xlossary.xml",
+                b"word/glossary.xml",
+            );
+            let limits = Limits { entries: 4, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "5b swap={swap}");
+            assert!(matches!(pkg.glossary, Resolution::Unknown(_)), "5b swap={swap}: glossary={:?}", pkg.glossary);
+            let report = validate_bytes_limited(&zip, limits);
+            assert!(report.coverage_notes.iter().any(|n| n.contains("unknown glossaryDocument selection")), "5b swap={swap}: {report:?}");
+            assert_eq!(report.verdict, Verdict::Incomplete, "5b swap={swap}: {report:?}");
+        }
+
+        // 5c: Duplicate `RelsPart` among `rels` (case-colliding `word/_rels/document.xml.rels` and
+        // `WORD/_RELS/document.xml.rels`) under complete directory discovery, in both orders.
+        for swap in [false, true] {
+            let (first, second) = if swap { (&rel_g2, &rel_g1) } else { (&rel_g1, &rel_g2) };
+            let zip = tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/g1.xml", gloss_xml.clone()),
+                ("word/g2.xml", gloss_xml.clone()),
+                ("word/_rels/document.xml.rels", first.clone()),
+                ("WORD/_RELS/document.xml.rels", second.clone()),
+            ]);
+            let mut acc = Acc::with_limits(Limits::default());
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(!pkg.directory_truncated && !pkg.entries_truncated, "5c swap={swap}");
+            assert!(matches!(pkg.glossary, Resolution::Unknown(_)), "5c swap={swap}: glossary={:?}", pkg.glossary);
+        }
+
+        // 5d: Absent path under `directory_truncated = true` yields Unknown rather than Absent.
+        let absent_trunc = replace_same_len(
+            &tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/pad.xml", b"<pad/>".to_vec()),
+                ("word/xad.xml", b"<pad/>".to_vec()),
+            ]),
+            b"word/xad.xml",
+            b"word/pad.xml",
+        );
+        let mut acc = Acc::with_limits(Limits { entries: 4, ..Limits::default() });
+        let pkg = package::load(&absent_trunc, &mut acc).unwrap();
+        assert!(pkg.directory_truncated && !pkg.entries_truncated);
+        assert!(matches!(pkg.glossary, Resolution::Unknown(_)), "5d: glossary={:?}", pkg.glossary);
+
+        // Complete-discovery controls: relationship One, fallback One, and Absent remain unchanged.
+        let rel_control = tiny_zip(&[
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/g1.xml", gloss_xml.clone()),
+            ("word/_rels/document.xml.rels", rel_g1),
+        ]);
+        let pkg = package::load(&rel_control, &mut Acc::with_limits(Limits::default())).unwrap();
+        assert_eq!(pkg.glossary, Resolution::One("word/g1.xml".to_string()));
+
+        let fallback_control = tiny_zip(&[
+            ("[Content_Types].xml", ct_gloss),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/glossary.xml", gloss_xml),
+        ]);
+        let pkg = package::load(&fallback_control, &mut Acc::with_limits(Limits::default())).unwrap();
+        assert_eq!(pkg.glossary, Resolution::One("word/glossary.xml".to_string()));
+
+        let pkg = package::load(&absent_trunc, &mut Acc::with_limits(Limits::default())).unwrap();
+        assert_eq!(pkg.glossary, Resolution::Absent);
     }
     /// Finding 1: event and depth limits leave declaration lookups unknown, just like entry caps.
     #[test]
@@ -10016,12 +10486,14 @@ mod round5_completeness_tests {
 
         let mut control = Acc::default();
         check_custom_xml(&pkg, &xml, &mut control);
-        assert_eq!(control.coverage, ["custom XML part word/props.xml declares schema urn:B, which is not attached in settings.xml"]);
+        let control = control.finish();
+        assert_eq!(control.coverage_notes, ["custom XML part word/props.xml declares schema urn:B, which is not attached in settings.xml"]);
 
         let mut suppressed = Acc::default();
         suppressed.set_unknown_unreadable();
         check_custom_xml(&pkg, &xml, &mut suppressed);
-        assert!(suppressed.coverage.is_empty(), "{:?}", suppressed.coverage);
+        let suppressed = suppressed.finish();
+        assert!(suppressed.coverage_notes.is_empty(), "{:?}", suppressed.coverage_notes);
     }
 
     /// Threading joins use each direction's definition completeness, including missing parse results.
@@ -10452,11 +10924,12 @@ mod round6_tests {
     fn round6_absence_table_matches_its_contract() {
         let mut acc = Acc::default();
         acc.set_unknown_unreadable();
-        acc.add("STYLE-COUNT", None, "observed 4079 styles".into());
-        acc.add("NOTE-PR-LISTING", None, "unknown settings could supply the listing".into());
-        eprintln!("unknown identity accumulator: {:?}", acc.findings);
-        assert_eq!(acc.findings.len(), 1);
-        assert_eq!(acc.findings[0].rule, "STYLE-COUNT");
+        acc.add(&STYLE_COUNT, None, "observed 4079 styles".into());
+        acc.add(&NOTE_PR_LISTING, None, "unknown settings could supply the listing".into());
+        let report = acc.finish();
+        eprintln!("unknown identity accumulator: {:?}", report.findings);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].rule, "STYLE-COUNT");
     }
 
     /// Element-side image and header references require the real relationship type, not a suffix.
@@ -10470,7 +10943,7 @@ mod round6_tests {
                 if kind == "image" {
                     check_typed_image_refs(
                         &pkg,
-                        &[("word/document.xml".into(), vec![RefFact { attr: "embed".into(), value: "vendor".into(), image: true }])],
+                        &[("word/document.xml".into(), vec![RefFact { attr: "embed".into(), value: "vendor".into(), image: true, vml: false }])],
                         &mut acc,
                     );
                 } else {
@@ -10480,7 +10953,8 @@ mod round6_tests {
                     };
                     check_header_footer_refs(&pkg, &facts, &mut acc);
                 }
-                assert_eq!(acc.findings.len(), expected, "{namespace}/{kind}: {:?}", acc.findings);
+                let report = acc.finish();
+                assert_eq!(report.findings.len(), expected, "{namespace}/{kind}: {:?}", report.findings);
             }
         }
     }
@@ -11250,6 +11724,60 @@ mod round8_fallback_contributor_tests {
             for rule in ["NOTE-PR-LISTING", "NOTE-PR-DANGLING", "COMMENTEX-LINK"] {
                 assert!(report.findings.iter().any(|f| f.rule == rule), "{report:?}");
             }
+        }
+    }
+
+    #[test]
+    fn sealed_rules_and_site_grades_are_unique_and_well_formed() {
+        let mut rule_ids = HashSet::new();
+        for spec in grades::RULES {
+            assert_ne!(spec.id(), grades::XML_DOCTYPE_ID, "XML-DOCTYPE must not have a RuleSpec in RULES");
+            assert!(rule_ids.insert(spec.id()), "duplicate rule id in RULES: {}", spec.id());
+        }
+        assert_eq!(rule_ids.len(), 59);
+        assert!(rule_ids.insert(grades::XML_DOCTYPE_ID));
+        let mut site_keys = HashSet::new();
+        for &(variant, grade) in grades::SITE_GRADES {
+            assert!(rule_ids.contains(grade.rule()), "SITE_GRADES references unknown rule {}", grade.rule());
+            assert!(site_keys.insert((grade.rule(), variant)), "duplicate site grade ({}, {variant})", grade.rule());
+        }
+        let mut acc = Acc::default();
+        acc.add(&PKG_NOT_ZIP, None, "test".into());
+        acc.add_graded(&XML_MALFORMED_UNUSED, None, "test".into());
+        let report = acc.finish();
+        assert_eq!(report.findings.len(), 2);
+        assert_eq!(
+            (report.findings[0].rule, report.findings[0].severity, report.findings[0].evidence),
+            (PKG_NOT_ZIP.id(), PKG_NOT_ZIP.severity(), PKG_NOT_ZIP.evidence())
+        );
+        assert_eq!(
+            (report.findings[1].rule, report.findings[1].severity, report.findings[1].evidence),
+            (XML_MALFORMED_UNUSED.rule(), XML_MALFORMED_UNUSED.severity(), XML_MALFORMED_UNUSED.evidence())
+        );
+    }
+
+    #[test]
+    fn doctype_cells_preserve_altchunk_and_measured_tolerance_scope() {
+        // XHTML altChunk: External PUBLIC is measured tolerated; External SYSTEM is unmeasured interim.
+        let alt_pub =
+            resolve_doctype_cell(DOCTYPE_CELLS, Some(DoctypeRole::XhtmlAltChunk), scan::DoctypeForm::ExternalOnly(scan::ExternalIdSyntax::Public))
+                .unwrap();
+        let alt_sys =
+            resolve_doctype_cell(DOCTYPE_CELLS, Some(DoctypeRole::XhtmlAltChunk), scan::DoctypeForm::ExternalOnly(scan::ExternalIdSyntax::System))
+                .unwrap();
+        assert!(alt_pub.disposition() == DoctypeDisposition::MeasuredTolerated);
+        assert!(alt_sys.disposition() == DoctypeDisposition::UnmeasuredInterim);
+
+        // The 5 batch-2b/batch-3 tolerated cells are explicitly MeasuredTolerated in the shared table.
+        for (role, form) in [
+            (DoctypeRole::DiagramLayout, scan::DoctypeForm::ExternalOnly(scan::ExternalIdSyntax::System)),
+            (DoctypeRole::DiagramColors, scan::DoctypeForm::ExternalOnly(scan::ExternalIdSyntax::System)),
+            (DoctypeRole::DiagramQuickStyle, scan::DoctypeForm::ExternalOnly(scan::ExternalIdSyntax::System)),
+            (DoctypeRole::LabelInfo, scan::DoctypeForm::ExternalOnly(scan::ExternalIdSyntax::Public)),
+            (DoctypeRole::WebExtension, scan::DoctypeForm::ExternalOnly(scan::ExternalIdSyntax::Public)),
+        ] {
+            let cell = resolve_doctype_cell(DOCTYPE_CELLS, Some(role), form).unwrap();
+            assert!(cell.disposition() == DoctypeDisposition::MeasuredTolerated);
         }
     }
 }
