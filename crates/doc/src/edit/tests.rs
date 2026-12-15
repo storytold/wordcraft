@@ -1993,3 +1993,35 @@ fn pasted_floats_follow_resolved_anchor_visibility_across_merge_paths() {
     assert!(lz[0] == 500 && lz[1] == 3 && lz[2] > 3 && lz[2] < 500, "{lz:?}");
     assert!(rz[0] == 7 && rz[2] == 600 && rz[1] > rz[3] && rz[1] < 600, "{rz:?}");
 }
+
+#[test]
+fn pasted_floats_story_scan_skips_hidden_keeps_mixed_order_and_bounds_max() {
+    let (hid, def) = (CharProps { hidden: Some(true), ..Default::default() }, CharProps::default());
+    let mut src = Document::new();
+    put_objects(&mut src, &Path::top(0), &[(floating(0, false), &def)]);
+
+    // Hidden drawings and hidden-anchored floats (when not shown) neither count nor change in the story scan.
+    let mut d = Document::new();
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Para(Paragraph::new())).unwrap();
+    put_objects(&mut d, &Path::top(0), &[(floating(500, true), &def), (floating(0, false), &hid)]);
+    put_objects(&mut d, &Path::top(1), &[(floating(0, true), &def), (floating(0, false), &hid), (floating(0, false), &def)]);
+    d.insert_fragment(&Pos::body(1, 0), &src.body_fragment()).unwrap();
+    assert_eq!(zs(&d, &Path::top(0)), vec![500, 0]);
+    assert_eq!(zs(&d, &Path::top(1)), vec![2, 0, 0, 1]);
+
+    // Mixed-order paragraph in the story: unordered B in Q is numbered below E in R and pasted P.
+    let mut d = Document::new();
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Para(Paragraph::new())).unwrap();
+    put_objects(&mut d, &Path::top(0), &[(floating(5, false), &def), (floating(0, false), &def)]);
+    put_objects(&mut d, &Path::top(1), &[(floating(0, false), &def)]);
+    d.insert_fragment(&Pos::body(1, 0), &src.body_fragment()).unwrap();
+    assert_eq!((zs(&d, &Path::top(0)), zs(&d, &Path::top(1))), (vec![5, 6], vec![8, 7]));
+
+    // Story scan reaching u32::MAX for the pasted float does not overflow.
+    let mut d = Document::new();
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Para(Paragraph::new())).unwrap();
+    put_objects(&mut d, &Path::top(0), &[(floating(u32::MAX - 2, false), &def)]);
+    put_objects(&mut d, &Path::top(1), &[(floating(0, false), &def)]);
+    d.insert_fragment(&Pos::body(1, 0), &src.body_fragment()).unwrap();
+    assert_eq!((zs(&d, &Path::top(0)), zs(&d, &Path::top(1))), (vec![u32::MAX - 2], vec![u32::MAX, u32::MAX - 1]));
+}

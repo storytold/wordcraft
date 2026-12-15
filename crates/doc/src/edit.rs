@@ -2146,9 +2146,9 @@ impl Document {
     }
 }
 
-/// The stacking order of a floating (not inline) object; `None` for any other.
+/// The stacking order of a visible floating (not inline, not hidden) object; `None` for any other.
 fn float_z(o: &InlineObject) -> Option<u32> {
-    o.frame().filter(|(_, _, f)| f.wrap != crate::para::Wrap::Inline).map(|(_, _, f)| f.z)
+    o.frame().filter(|(_, _, f)| f.wrap != crate::para::Wrap::Inline && !f.hidden).map(|(_, _, f)| f.z)
 }
 
 /// What stacking the floating objects just pasted into a paragraph above its others takes.
@@ -2183,12 +2183,11 @@ fn plan_pasted_floats(
     to: usize,
 ) -> Option<FloatPlan> {
     let end = to.min(p.objects.len());
-    let floating = |o: &InlineObject| o.frame().is_some_and(|(_, _, f)| f.wrap != crate::para::Wrap::Inline && !f.hidden);
-    if !(from..end).any(|i| p.objects.get(i).is_some_and(floating)) {
+    if !(from..end).any(|i| p.objects.get(i).and_then(float_z).is_some()) {
         return None;
     }
     let anchor_hidden = hidden_anchors(p, styles, table_chr, show_hidden);
-    let visible = |i: usize| !anchor_hidden.get(i).copied().unwrap_or(false) && p.objects.get(i).is_some_and(floating);
+    let visible = |i: usize| !anchor_hidden.get(i).copied().unwrap_or(false) && p.objects.get(i).and_then(float_z).is_some();
     let (pasted, existing): (Vec<usize>, Vec<usize>) = (0..p.objects.len()).filter(|&i| visible(i)).partition(|i| (from..end).contains(i));
     // Nothing to stack them above: they keep the order they have.
     if pasted.is_empty() || existing.is_empty() {
@@ -2216,7 +2215,7 @@ fn plan_pasted_floats(
     }
     let mut stacked = order(&pasted);
     stacked.sort();
-    let stored = p.objects.iter().enumerate().any(|(i, o)| !(from..end).contains(&i) && float_z(o).is_some_and(|z| z > 0));
+    let stored = existing.iter().any(|&i| own(i) > 0);
     Some(FloatPlan { pasted: stacked.into_iter().map(|(_, i)| i).collect(), seen: order(&existing), range: from..end, stored })
 }
 
@@ -2226,31 +2225,46 @@ impl Document {
     /// object on top (see [`plan_pasted_floats`]).
     ///
     /// A saved file stacks across the whole page, with the objects that have no order above every
-    /// stored one, in document order. So a paragraph whose objects have none gets the others of
-    /// the story that have none numbered above the stored orders, in document order, with the
-    /// pasted ones above them all: nothing is saved above or below what it was, and no object
-    /// keeps no order beside one that has. A paragraph with stored orders gives each of its
-    /// objects without one the order layout already gives it (never 0) instead.
+    /// stored one, in document order. So a paragraph whose laid-out objects have none gets the
+    /// other laid-out objects of the story that have none numbered above the stored laid-out
+    /// orders, in document order, with the pasted ones above them all: nothing is saved above or
+    /// below what it was, and no laid-out object keeps no order beside one that has. Hidden
+    /// drawings and, unless hidden text is shown, floats anchored in hidden text neither count nor
+    /// change. A paragraph with stored orders gives each of its laid-out objects without one the
+    /// order layout already gives it (never 0) instead.
     fn raise_pasted_floats(&mut self, story: crate::StoryRef, path: &Path, table_chr: Option<&CharProps>, show_hidden: bool, from: usize, to: usize) {
         let styles = Arc::clone(&self.styles);
         let Some(plan) = self.para(story, path).and_then(|p| plan_pasted_floats(p, &styles, table_chr, show_hidden, from, to)) else { return };
         let room = |top: u32| u64::from(top) + plan.pasted.len() as u64 <= u64::from(u32::MAX);
-        // The story's objects without an order, as the file numbers them, and the top order.
+        // The story's laid-out objects without an order, as the file numbers them, and the top order.
         let (mut base, mut count, mut todo) = (0u32, 0usize, Vec::new());
         if !plan.stored {
             for q in self.para_paths(story) {
                 let Some(para) = self.para(story, &q) else { continue };
+                if !para.objects.iter().any(|o| float_z(o).is_some()) {
+                    continue;
+                }
+                let owned_tc;
+                let tc = if &q == path {
+                    table_chr
+                } else {
+                    owned_tc = table_style_chr(self, &Pos { story, path: q.clone(), off: 0 });
+                    owned_tc.as_ref()
+                };
+                let anchor_hidden = hidden_anchors(para, &styles, tc, show_hidden);
                 let skip = if &q == path { plan.range.clone() } else { 0..0 };
-                let (mut unset, mut stored) = (Vec::new(), false);
-                for (i, z) in para.objects.iter().enumerate().filter_map(|(i, o)| float_z(o).map(|z| (i, z))) {
+                let mut unset = Vec::new();
+                for (i, o) in para.objects.iter().enumerate() {
+                    if anchor_hidden.get(i).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let Some(z) = float_z(o) else { continue };
                     base = base.max(z);
-                    match z {
-                        _ if skip.contains(&i) => {}
-                        0 => unset.push(i),
-                        _ => stored = true,
+                    if z == 0 && !skip.contains(&i) {
+                        unset.push(i);
                     }
                 }
-                if !stored && !unset.is_empty() {
+                if !unset.is_empty() {
                     count += unset.len();
                     todo.push((q, unset));
                 }
@@ -2268,11 +2282,11 @@ impl Document {
             let mut next = base;
             for (q, idx) in todo {
                 let Ok(para) = self.para_mut(story, &q) else { continue };
-                let new: Vec<(u32, usize)> = idx.into_iter().zip(next + 1..).map(|(i, z)| (z, i)).collect();
+                let new: Vec<(u32, usize)> = idx.into_iter().zip(next.saturating_add(1)..=u32::MAX).map(|(i, z)| (z, i)).collect();
                 next += new.len() as u32;
                 set(para, &new);
             }
-            let new: Vec<(u32, usize)> = plan.pasted.iter().zip(next + 1..).map(|(&i, z)| (z, i)).collect();
+            let new: Vec<(u32, usize)> = plan.pasted.iter().zip(next.saturating_add(1)..=u32::MAX).map(|(&i, z)| (z, i)).collect();
             if let Ok(para) = self.para_mut(story, path) {
                 set(para, &new);
             }
