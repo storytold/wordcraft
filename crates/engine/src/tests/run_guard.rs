@@ -346,3 +346,50 @@ fn a_refused_set_as_default_leaves_nothing_queued() {
     run(&mut s, "text.insert", json!({"text": "there"}));
     assert!(store.get().is_none());
 }
+
+/// An Undo that stays applied although a hook after it panicked leaves the formatting it put back
+/// at the caret, not the Bold it took away.
+#[test]
+fn panic_after_undo_leaves_the_formatting_it_restored() {
+    let mut s = Session::new(Document::new());
+    run(&mut s, "format.bold", json!({}));
+    assert_eq!(s.typing_props().bold, Some(true));
+    PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    assert!(s.run("edit.undo", &json!({})).is_err());
+    assert!(s.can_redo(), "the Undo stays");
+    assert_ne!(s.typing_props().bold, Some(true));
+    run(&mut s, "text.insert", json!({"text": "x"}));
+    assert_ne!(s.doc.para_at(&Pos::body(0, 0)).unwrap().props_of_char(0).bold, Some(true));
+}
+
+/// The input method is told of an edit that stays although the command failed, here or back from
+/// another document, and not of one that was rolled back.
+#[test]
+fn a_kept_edit_still_signals_the_input_method() {
+    fn insert(s: &mut Session, v: &Value) -> CmdResult {
+        s.run("text.insert", &json!({"text": "x"}))?;
+        // Set here, so the insert above doesn't take it.
+        if v["elsewhere"] == json!(true) {
+            s.add_document(Document::from_text("Other"));
+            PANIC_SETTLING_ELSEWHERE.with(|f| f.set(true));
+        } else {
+            PANIC_AFTER_COMMAND.with(|f| f.set(true));
+        }
+        Ok(json!({}))
+    }
+    for elsewhere in [false, true] {
+        for kept in [true, false] {
+            let mut s = Session::new(Document::new());
+            let spec = CommandSpec::new("test.insert", "Insert", "Test", insert);
+            let mut specs = s.registry.all().to_vec();
+            specs.push(if kept { spec.pure() } else { spec });
+            s.registry = Arc::new(Registry::new(specs));
+            let home = s.document_id();
+            s.take_pending_ime_application_change();
+            assert!(s.run("test.insert", &json!({"elsewhere": elsewhere})).is_err());
+            assert_eq!(s.document_id(), home);
+            assert_eq!(super::text(&s), if kept { "x" } else { "" }, "elsewhere: {elsewhere}");
+            assert_eq!(s.take_pending_ime_application_change(), kept, "elsewhere: {elsewhere}");
+        }
+    }
+}
