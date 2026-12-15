@@ -690,15 +690,26 @@ impl Paragraph {
     pub fn sentence_at(&self, off: usize) -> (usize, usize) {
         let off = self.clamp(off);
         let mut start = 0;
+        let mut in_double_quotes = false;
         let mut chars = self.text.char_indices().peekable();
         while let Some((_, c)) = chars.next() {
             match c {
-                '.' | '!' | '?' => {}
-                '。' | '｡' | '！' | '？' => {
-                    // Keep a pair like ？！ and a closing quote with the text they end.
-                    while chars.next_if(|(_, c)| matches!(c, '！' | '？' | '」' | '』' | '｣' | '”' | '’' | '）' | '】')).is_some() {}
+                '"' => {
+                    in_double_quotes = !in_double_quotes;
+                    continue;
                 }
+                '.' | '!' | '?' | '。' | '｡' | '！' | '？' => {}
                 _ => continue,
+            }
+            // A straight quote after a terminator closes an open pair. Otherwise
+            // it starts the next sentence. A pair can span several sentences.
+            while let Some(&(_, next)) = chars.peek() {
+                match next {
+                    '"' if in_double_quotes => in_double_quotes = false,
+                    '！' | '？' | '」' | '』' | '｣' | '”' | '’' | '）' | '】' if !c.is_ascii() => {}
+                    _ => break,
+                }
+                chars.next();
             }
             while chars.next_if(|(_, c)| matches!(c, ' ' | '　')).is_some() {}
             // Sentences need no intervening space. At the next character the caret
@@ -747,11 +758,30 @@ mod tests {
     }
 
     #[test]
+    fn sentence_at_keeps_straight_quotes_with_the_text_they_enclose() {
+        for (first, last) in [
+            ("保留。", "\"这句要删。\""),
+            ("保留。", "\"这句要删。"),
+            ("\"第一句。\"", "\"第二句？！\""),
+            ("\"第一句。", "Second!\"　"),
+            ("Keep. ", "\"第二句。\""),
+            ("「\"真的？！\"」　", "Next."),
+        ] {
+            let p = Paragraph::with_text(&format!("{first}{last}"), CharProps::default());
+            assert_eq!(p.sentence_at(0), (0, first.len()), "{first}");
+            assert_eq!(p.sentence_at(first.len()), (first.len(), p.len()), "{last}");
+            assert_eq!(p.sentence_at(p.len()), (first.len(), p.len()), "{last}");
+        }
+    }
+
+    #[test]
     fn deleting_back_to_the_start_of_a_sentence_keeps_the_preceding_sentence() {
-        let mut p = Paragraph::with_text("保留。这句要删。", CharProps::default());
-        let start = p.sentence_at(p.prev_boundary(p.len())).0;
-        p.delete(start, p.len()).unwrap();
-        assert_eq!(p.text, "保留。");
+        for text in ["保留。这句要删。", "保留。\"这句要删。", "保留。\"这句要删。\""] {
+            let mut p = Paragraph::with_text(text, CharProps::default());
+            let start = p.sentence_at(p.prev_boundary(p.len())).0;
+            p.delete(start, p.len()).unwrap();
+            assert_eq!(p.text, "保留。", "{text}");
+        }
     }
 
     fn bold() -> CharProps {
