@@ -121,19 +121,55 @@ pub(crate) fn shared_section(page: &wordcraft_doc::SectionProps) -> Result<craft
 pub const EXTENSIONS: &[&str] =
     &["txt", "text", "md", "markdown", "html", "htm", "xhtml", "mht", "mhtml", "rtf", "odt", "ott", "fodt", "tex", "latex", "ltx"];
 
+/// Importers dispatched by extension in this crate.
+enum ImportFormat {
+    Txt,
+    Markdown,
+    Html,
+    Mht,
+    Rtf,
+    Odt,
+    Fodt,
+    Latex,
+}
+
+impl ImportFormat {
+    fn from_ext(ext: &str) -> Option<Self> {
+        let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+        match ext.as_str() {
+            "txt" | "text" => Some(Self::Txt),
+            "md" | "markdown" => Some(Self::Markdown),
+            "html" | "htm" | "xhtml" => Some(Self::Html),
+            "mht" | "mhtml" => Some(Self::Mht),
+            "rtf" => Some(Self::Rtf),
+            "odt" | "ott" => Some(Self::Odt),
+            "fodt" => Some(Self::Fodt),
+            "tex" | "latex" | "ltx" => Some(Self::Latex),
+            _ => None,
+        }
+    }
+
+    /// Whether the importer can read page layout from a file. Other importers always use a
+    /// default or caller-supplied section.
+    fn supports_page_layout(&self) -> bool {
+        match self {
+            Self::Rtf | Self::Odt | Self::Fodt => true,
+            Self::Txt | Self::Markdown | Self::Html | Self::Mht | Self::Latex => false,
+        }
+    }
+}
+
 /// Import `bytes` in the format named by `ext` (no dot, any case). `None` = not our format.
 pub fn import(ext: &str, bytes: &[u8]) -> Option<Result<Document, String>> {
-    let ext = ext.trim_start_matches('.').to_ascii_lowercase();
-    let r: Result<Document, String> = match ext.as_str() {
-        "txt" | "text" => Ok(txt::import(bytes)),
-        "md" | "markdown" => markdown::import(&txt::decode(bytes)),
-        "html" | "htm" | "xhtml" => html::import_page(&html::decode(bytes), &|_| None),
-        "mht" | "mhtml" => mht::import(bytes),
-        "rtf" => rtf::import(bytes),
-        "odt" | "ott" => odt::import(bytes),
-        "fodt" => odt::import_flat(bytes),
-        "tex" | "latex" | "ltx" => latex::import(bytes),
-        _ => return None,
+    let r: Result<Document, String> = match ImportFormat::from_ext(ext)? {
+        ImportFormat::Txt => Ok(txt::import(bytes)),
+        ImportFormat::Markdown => markdown::import(&txt::decode(bytes)),
+        ImportFormat::Html => html::import_page(&html::decode(bytes), &|_| None),
+        ImportFormat::Mht => mht::import(bytes),
+        ImportFormat::Rtf => rtf::import(bytes),
+        ImportFormat::Odt => odt::import(bytes),
+        ImportFormat::Fodt => odt::import_flat(bytes),
+        ImportFormat::Latex => latex::import(bytes),
     };
     Some(r.map(|mut d| {
         d.ensure_nonempty();
@@ -141,24 +177,30 @@ pub fn import(ext: &str, bytes: &[u8]) -> Option<Result<Document, String>> {
     }))
 }
 
-/// [`import`] onto `page` (its size and margins) for the formats whose files give no page size:
-/// plain text, Markdown, HTML and MHT start on it, and their tables size to it (#1381). The other
-/// formats keep the page their file gives.
+/// [`import`] with `page` as the starting layout for plain text, Markdown, HTML and MHT (#1381),
+/// or as a fallback for OpenDocument files without a page layout.
 pub fn import_on(ext: &str, bytes: &[u8], page: &wordcraft_doc::SectionProps) -> Option<Result<Document, String>> {
-    let ext = ext.trim_start_matches('.').to_ascii_lowercase();
-    let mut doc: Result<Document, String> = match ext.as_str() {
-        "odt" | "ott" => return Some(odt::import_on(bytes, page)),
-        "fodt" => return Some(odt::import_flat_on(bytes, page)),
-        "txt" | "text" => Ok(txt::import_on(bytes, page)),
-        "md" | "markdown" => markdown::import_on(&txt::decode(bytes), page),
-        "html" | "htm" | "xhtml" => html::import_on(&html::decode(bytes), &|_| None, page),
-        "mht" | "mhtml" => mht::import_on(bytes, page),
-        _ => return import(&ext, bytes),
+    import_on_with_layout(ext, bytes, page).map(|r| r.map(|(doc, _)| doc))
+}
+
+/// [`import_on`] paired with whether the selected importer supports reading page layout.
+pub fn import_on_with_layout(ext: &str, bytes: &[u8], page: &wordcraft_doc::SectionProps) -> Option<Result<(Document, bool), String>> {
+    let format = ImportFormat::from_ext(ext)?;
+    let has_page_layout = format.supports_page_layout();
+    let doc: Result<Document, String> = match format {
+        ImportFormat::Odt => return Some(odt::import_on(bytes, page).map(|d| (d, has_page_layout))),
+        ImportFormat::Fodt => return Some(odt::import_flat_on(bytes, page).map(|d| (d, has_page_layout))),
+        ImportFormat::Txt => Ok(txt::import_on(bytes, page)),
+        ImportFormat::Markdown => markdown::import_on(&txt::decode(bytes), page),
+        ImportFormat::Html => html::import_on(&html::decode(bytes), &|_| None, page),
+        ImportFormat::Mht => mht::import_on(bytes, page),
+        ImportFormat::Rtf => rtf::import(bytes),
+        ImportFormat::Latex => latex::import(bytes),
     };
-    if let Ok(d) = doc.as_mut() {
-        d.ensure_nonempty();
-    }
-    Some(doc)
+    Some(doc.map(|mut doc| {
+        doc.ensure_nonempty();
+        (doc, has_page_layout)
+    }))
 }
 
 /// Export `doc` in the format named by `ext`. `None` = not our format.

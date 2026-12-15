@@ -148,7 +148,7 @@ pub fn can_encrypt(name: &str) -> bool {
 /// Open a password-protected ODT package (ODF 1.3 Part 2 §3.4). The errors for a missing or
 /// wrong password are the `.docx` reader's texts, so [`needs_password`] and [`wrong_password`]
 /// recognise them.
-fn open_encrypted_odt(bytes: &[u8], password: Option<&str>, page: &wordcraft_doc::SectionProps) -> Result<Document, String> {
+fn open_encrypted_odt(bytes: &[u8], password: Option<&str>, page: &wordcraft_doc::SectionProps) -> Result<(Document, bool), String> {
     let pw = password.ok_or_else(|| format!("ODT: {}", wordcraft_docx::PASSWORD_REQUIRED))?;
     let plain = wordcraft_formats::odt::decrypt(bytes, pw).map_err(|e| match e {
         wordcraft_formats::odt::CryptError::WrongPassword => format!("ODT: {}", wordcraft_docx::WRONG_PASSWORD),
@@ -245,25 +245,25 @@ fn read_bytes(name: &str, bytes: &[u8], password: Option<&str>, page: &wordcraft
         return Ok((doc, true, true));
     }
     if (ext == "odt" || ext == "ott") && wordcraft_formats::odt::is_encrypted(bytes) {
-        let mut doc = open_encrypted_odt(bytes, password, page)?;
+        let (mut doc, has_page_layout) = open_encrypted_odt(bytes, password, page)?;
         opened(&mut doc);
-        return Ok((doc, true, true));
+        return Ok((doc, true, has_page_layout));
     }
     if ext.is_empty() || signature_contradicts(&ext, bytes) {
         return open_by_content(name, &ext, bytes, password, page);
     }
-    let mut doc = match ext.as_str() {
+    let (mut doc, has_page_layout) = match ext.as_str() {
         "doc" | "dot" => {
             let (mut doc, encrypted) = open_binary_doc(bytes, password)?;
             opened(&mut doc);
             return Ok((doc, encrypted, true));
         }
         // Plain text goes through the formats importer: BOMs, unmarked UTF-16, Windows-1252.
-        "txt" | "text" => wordcraft_formats::txt::import_on(bytes, page),
+        "txt" | "text" => (wordcraft_formats::txt::import_on(bytes, page), false),
         "json" => {
             let mut d = read_native(bytes).map_err(|e| format!("{name}: {e}"))?;
             d.normalize_runs();
-            d
+            (d, true)
         }
         other => match crate::io_ext::open(other, bytes, page) {
             Some(r) => r?,
@@ -271,8 +271,6 @@ fn read_bytes(name: &str, bytes: &[u8], password: Option<&str>, page: &wordcraft
         },
     };
     opened(&mut doc);
-    // This branch opened by extension. Content-based imports report their own layout support.
-    let has_page_layout = !matches!(ext.as_str(), "txt" | "text" | "md" | "markdown" | "html" | "htm" | "xhtml" | "mht" | "mhtml");
     Ok((doc, false, has_page_layout))
 }
 
@@ -544,11 +542,11 @@ fn open_by_content(
     } else if is_word_xml(bytes) {
         (wordcraft_docx::read_xml(bytes).map_err(|e| format!("{name}: {e}"))?, false, true)
     } else if matches!(ext, "doc" | "dot" | "docx" | "docm" | "dotx" | "dotm" | "rtf") && looks_like_web_page(bytes) {
-        let opened = crate::io_ext::open("html", bytes, page).unwrap_or_else(|| Err(format!("{name}: can't open web pages")));
-        (opened?, false, false)
+        let (doc, has_page_layout) = crate::io_ext::open("html", bytes, page).unwrap_or_else(|| Err(format!("{name}: can't open web pages")))?;
+        (doc, false, has_page_layout)
     } else if matches!(ext, "doc" | "dot" | "docx" | "docm" | "dotx" | "dotm" | "rtf") && wordcraft_formats::mht::is_mht(bytes) {
-        let opened = crate::io_ext::open("mht", bytes, page).unwrap_or_else(|| Err(format!("{name}: can't open web archives")));
-        (opened?, false, false)
+        let (doc, has_page_layout) = crate::io_ext::open("mht", bytes, page).unwrap_or_else(|| Err(format!("{name}: can't open web archives")))?;
+        (doc, false, has_page_layout)
     } else if wordcraft_formats::txt::is_text(bytes) {
         (wordcraft_formats::txt::import_on(bytes, page), false, false)
     } else if ext.is_empty() {

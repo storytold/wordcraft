@@ -3964,6 +3964,28 @@ fn compare_uses_the_imported_files_page_layout_only_when_the_format_provides_it(
     }
 }
 
+#[test]
+fn compare_latex_imports_keep_the_original_final_section() {
+    let latex = br"\documentclass{article}\begin{document}Same text.\end{document}";
+    for ext in ["tex", "latex", "ltx"] {
+        let path = std::env::temp_dir().join(format!("wc-compare-page-layout-{}-same.{ext}", std::process::id()));
+        std::fs::write(&path, latex).unwrap();
+        let mut original = crate::io::open_path(&path).unwrap();
+        original.last_section.margin_left = 144.0;
+        let section = original.last_section.clone();
+        let mut s = Session::new(original);
+        let result = s.run("review.compare", &json!({"path": path.to_string_lossy()}));
+        std::fs::remove_file(path).unwrap();
+        let r = result.unwrap();
+
+        assert_eq!(r["changes"], 0, "same.{ext}: {r}");
+        assert!(s.doc.last_section.fmt_change.is_none(), "same.{ext}");
+        assert_eq!(s.doc.last_section, section, "same.{ext}");
+        s.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(s.doc.last_section, section, "same.{ext}");
+    }
+}
+
 /// A paragraph-embedded section change (`w:sectPr` in `w:pPr`) is tracked as `w:sectPrChange`.
 #[test]
 fn compare_records_a_paragraph_sections_properties() {
