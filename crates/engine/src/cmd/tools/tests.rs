@@ -304,6 +304,60 @@ fn compare_pins_accepting_a_deleted_section_keeps_the_next_paragraphs_style() {
     assert_eq!(body.props.style.as_deref(), Some("Heading1"), "the following paragraph keeps its own properties (fixed on main by #5734)");
 }
 
+/// #10972: with `formatting: false`, an inserted paragraph's section break is formatting and must
+/// not survive compare. Before the fix it did: Accept All kept the break (adding a section), and
+/// Reject All removed the paragraph but absorbed its explicit header into the following section,
+/// which had inherited a different one. Both resolutions, in memory and after a DOCX round trip,
+/// must leave the original's two sections and its header inheritance.
+#[test]
+fn compare_formatting_off_drops_an_inserted_paragraphs_section_break() {
+    use wordcraft_doc::section::{HeaderSet, SectionProps};
+
+    let header = |doc: &mut Document, text: &str| {
+        doc.add_part(wordcraft_doc::PartKind::Header, vec![Arc::new(Block::Para(Paragraph::with_text(text, CharProps::default())))])
+    };
+    // Original: "A" ends section 1 (header H1); "B" is in the last section, linked to it.
+    let mut orig = Document::from_text("A\nB");
+    let h1 = header(&mut orig, "H1");
+    orig.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section =
+        Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h1), ..Default::default() }, ..Default::default() }));
+    // Revised: "A" ends section 1 (header H1); the inserted "NEW" carries a break with H2, and the
+    // last section is linked to it, so "B" shows H2 in the revised document.
+    let mut rev = Document::from_text("A\nNEW\nB");
+    let h1_rev = header(&mut rev, "H1");
+    rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section =
+        Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h1_rev), ..Default::default() }, ..Default::default() }));
+    let h2 = header(&mut rev, "H2");
+    rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().section =
+        Some(Box::new(SectionProps { headers: HeaderSet { default: Some(h2), ..Default::default() }, ..Default::default() }));
+
+    let tmp = TempTestDir::new("wc-compare-sect-fmt-off");
+    let rev_path = tmp.path("rev.docx");
+    crate::io::save_path(&rev_path, &rev).unwrap();
+
+    for round_trip in [false, true] {
+        for cmd in ["review.acceptAll", "review.rejectAll"] {
+            let mut s = Session::new(orig.clone());
+            s.run("review.compare", &json!({"path": rev_path.to_string_lossy(), "formatting": false})).unwrap();
+            if round_trip {
+                let compared = tmp.path("compared.docx");
+                crate::io::save_path(&compared, &s.doc).unwrap();
+                s = Session::new(crate::io::open_path(&compared).unwrap());
+            }
+            let sections = s.doc.sections();
+            assert_eq!(sections.len(), 2, "{cmd} (round trip: {round_trip}): the inserted break must not add a section");
+            assert_eq!(sections[1].1.headers.default, None, "{cmd} (round trip: {round_trip}): section 2 stays linked to section 1");
+            s.run(cmd, &json!({})).unwrap();
+            let sections = s.doc.sections();
+            assert_eq!(sections.len(), 2, "{cmd} (round trip: {round_trip}): section count after resolving");
+            assert_eq!(
+                sections[1].1.headers.default, None,
+                "{cmd} (round trip: {round_trip}): the following section inherits H1, not the dropped break's H2"
+            );
+        }
+    }
+}
+
 #[test]
 fn compare_keeps_terminal_paragraph_when_insertion_accepted_or_deletion_rejected() {
     // Inserted last paragraph: accepting keeps it whole.

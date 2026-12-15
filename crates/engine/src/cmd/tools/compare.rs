@@ -473,7 +473,19 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                                 )));
                             }
                             if let Some(x) = b {
-                                out.push(Arc::new(mark_block(x, &|c| c.ins = Some(ctx.ins), &|c| c.del = None)));
+                                let mut marked = mark_block(x, &|c| c.ins = Some(ctx.ins), &|c| c.del = None);
+                                // A section break is formatting: with formatting comparison off the
+                                // inserted paragraph stays in the original's section instead of
+                                // importing the revised document's. Accept All would otherwise keep
+                                // the break (adding a section) and Reject All would absorb its
+                                // explicit header into the following section.
+                                if !ctx.opts.formatting
+                                    && let Block::Para(p) = &mut marked
+                                    && p.section.take().is_some()
+                                {
+                                    p.touch();
+                                }
+                                out.push(Arc::new(marked));
                             }
                         }
                     }
