@@ -2451,8 +2451,6 @@ struct FloatPlan {
     seen: Vec<(u32, usize)>,
     /// The objects pasted (`from..to`).
     range: std::ops::Range<usize>,
-    /// Some other floating object of the paragraph, laid out or not, has a stored order.
-    stored: bool,
 }
 
 /// How to stack the floating objects `from..to` of `p`, just pasted into it, above its others, or
@@ -2507,8 +2505,7 @@ fn plan_pasted_floats(
     }
     let mut stacked = order(&pasted);
     stacked.sort();
-    let stored = existing.iter().any(|&i| own(i) > 0);
-    Some(FloatPlan { pasted: stacked.into_iter().map(|(_, i)| i).collect(), seen: order(&existing), range: from..end, stored })
+    Some(FloatPlan { pasted: stacked.into_iter().map(|(_, i)| i).collect(), seen: order(&existing), range: from..end })
 }
 
 impl Document {
@@ -2517,56 +2514,60 @@ impl Document {
     /// object on top (see [`plan_pasted_floats`]).
     ///
     /// A saved file stacks across the whole page, with the objects that have no order above every
-    /// stored one, in document order. So an unordered target paragraph numbers the story's laid-out
-    /// objects that have no order above the stored ones, then the pasted ones above them all—except
-    /// in other paragraphs, an unordered object followed by a stored one at or above its layout
-    /// order stays unordered so its stacking in that paragraph does not flip. Hidden drawings and,
-    /// unless hidden text is shown, floats anchored in hidden text neither count nor change. A
-    /// target paragraph with stored orders gives each of its laid-out objects without one the order
-    /// layout already gives it (never 0) instead.
+    /// stored one, in document order. So the story's laid-out objects that have no order are
+    /// numbered above the stored ones in document order, then the pasted ones above them all—except
+    /// an unordered object followed in its paragraph by a stored order at or above its layout
+    /// order: numbering it above them all would flip its stacking there, so it gets the order
+    /// layout already gives it (never 0). Hidden drawings and, unless hidden text is shown, floats
+    /// anchored in hidden text neither count nor change.
     fn raise_pasted_floats(&mut self, story: crate::StoryRef, path: &Path, table_chr: Option<&CharProps>, show_hidden: bool, from: usize, to: usize) {
         let styles = Arc::clone(&self.styles);
         let Some(plan) = self.para(story, path).and_then(|p| plan_pasted_floats(p, &styles, table_chr, show_hidden, from, to)) else { return };
         let room = |top: u32| u64::from(top) + plan.pasted.len() as u64 <= u64::from(u32::MAX);
         // The story's laid-out objects without an order, as the file numbers them, and the top order.
-        let (mut base, mut count, mut todo) = (0u32, 0usize, Vec::new());
-        if !plan.stored {
-            for q in self.para_paths(story) {
-                let Some(para) = self.para(story, &q) else { continue };
-                if !para.objects.iter().any(|o| float_z(o).is_some()) {
+        let (mut base, mut count, mut todo, mut pins) = (0u32, 0usize, Vec::new(), Vec::new());
+        for q in self.para_paths(story) {
+            let Some(para) = self.para(story, &q) else { continue };
+            if !para.objects.iter().any(|o| float_z(o).is_some()) {
+                continue;
+            }
+            let owned_tc;
+            let tc = if &q == path {
+                table_chr
+            } else {
+                owned_tc = table_style_chr(self, &Pos { story, path: q.clone(), off: 0 });
+                owned_tc.as_ref()
+            };
+            let anchor_hidden = hidden_anchors(para, &styles, tc, show_hidden);
+            let skip = if &q == path { plan.range.clone() } else { 0..0 };
+            let (mut para_top, mut unset, mut pinned) = (0u32, Vec::new(), Vec::new());
+            for (i, o) in para.objects.iter().enumerate() {
+                if anchor_hidden.get(i).copied().unwrap_or(false) {
                     continue;
                 }
-                let owned_tc;
-                let tc = if &q == path {
-                    table_chr
+                let Some(z) = float_z(o) else { continue };
+                base = base.max(z);
+                if skip.contains(&i) {
+                    continue;
+                }
+                if z == 0 {
+                    unset.push((i, para_top));
                 } else {
-                    owned_tc = table_style_chr(self, &Pos { story, path: q.clone(), off: 0 });
-                    owned_tc.as_ref()
-                };
-                let anchor_hidden = hidden_anchors(para, &styles, tc, show_hidden);
-                let skip = if &q == path { plan.range.clone() } else { 0..0 };
-                let (mut para_top, mut unset) = (0u32, Vec::new());
-                for (i, o) in para.objects.iter().enumerate() {
-                    if anchor_hidden.get(i).copied().unwrap_or(false) {
-                        continue;
-                    }
-                    let Some(z) = float_z(o) else { continue };
-                    base = base.max(z);
-                    if z == 0 {
-                        if !skip.contains(&i) {
-                            unset.push((i, para_top));
-                        }
-                    } else if &q != path || !skip.contains(&i) {
-                        para_top = para_top.max(z);
-                        if &q != path {
-                            unset.retain(|&(_, lz)| lz > z);
-                        }
-                    }
+                    para_top = para_top.max(z);
+                    // One a stored order at or above its layout order follows would be drawn above
+                    // it if numbered above them all: it keeps the order layout gives it (never 0,
+                    // which a saved file puts above every stored order), so it stays below.
+                    let (keep, pin): (Vec<_>, Vec<_>) = unset.into_iter().partition(|&(_, lz)| lz > z);
+                    unset = keep;
+                    pinned.extend(pin.into_iter().map(|(i, lz)| (lz.max(1), i)));
                 }
-                if !unset.is_empty() {
-                    count += unset.len();
-                    todo.push((q, unset.into_iter().map(|(i, _)| i).collect::<Vec<_>>()));
-                }
+            }
+            if !pinned.is_empty() {
+                pins.push((q.clone(), pinned));
+            }
+            if !unset.is_empty() {
+                count += unset.len();
+                todo.push((q, unset.into_iter().map(|(i, _)| i).collect::<Vec<_>>()));
             }
         }
         let set = |p: &mut Paragraph, new: &[(u32, usize)]| {
@@ -2577,7 +2578,12 @@ impl Document {
             }
             p.touch();
         };
-        if !plan.stored && u32::try_from(count).is_ok_and(|n| base.checked_add(n).is_some_and(room)) {
+        if u32::try_from(count).is_ok_and(|n| base.checked_add(n).is_some_and(room)) {
+            for (q, new) in pins {
+                if let Ok(para) = self.para_mut(story, &q) {
+                    set(para, &new);
+                }
+            }
             let mut next = base;
             for (q, idx) in todo {
                 let Ok(para) = self.para_mut(story, &q) else { continue };
