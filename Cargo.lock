@@ -8781,6 +8781,7 @@ dependencies = [
  "serde_json",
  "wordcraft-doc",
  "wordcraft-geom",
+ "zeroize",
 ]
 
 [[package]]
