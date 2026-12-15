@@ -396,6 +396,7 @@ fn split_at(a: &mut Arg, off: usize) -> usize {
             let tail = r.text.split_off(b);
             let mut right = r.clone();
             right.text = tail;
+            right.brk = None;
             a.insert(i + 1, MNode::Run(right));
             i + 1
         }
@@ -557,6 +558,7 @@ fn merge_shallow(a: Arg) -> Arg {
             && prev.size == r.size
             && prev.color == r.color
             && prev.font == r.font
+            && r.brk.is_none()
         {
             prev.text.push_str(&r.text);
             continue;
@@ -1601,6 +1603,29 @@ mod tests {
         assert_eq!(p, MathPos::new(vec![(2, 0)], 1));
         // Hostile span never panics.
         let _ = delete_span(&mut eq, &MathSpan { path: vec![(99, 99)], start: 2, end: 99 });
+    }
+
+    #[test]
+    fn deleting_a_selection_preserves_manual_breaks() {
+        // Removing a structure between matching runs keeps the second run's manual break.
+        let mut eq = vec![
+            MNode::Run(MRun::new("a")),
+            MNode::Frac { num: vec![MNode::Run(MRun::new("x"))], den: vec![MNode::Run(MRun::new("y"))], kind: crate::math::FracKind::Bar },
+            MNode::Run(MRun { brk: Some(0), ..MRun::new("b") }),
+        ];
+        let p = delete_span(&mut eq, &MathSpan { path: vec![], start: 1, end: 2 });
+        assert_eq!(p, MathPos::new(vec![], 1));
+        assert_eq!(eq, vec![MNode::Run(MRun::new("a")), MNode::Run(MRun { brk: Some(0), ..MRun::new("b") })]);
+
+        // Deleting inside a break-bearing run must not duplicate its break onto the tail.
+        let mut eq = vec![MNode::Run(MRun { brk: Some(0), ..MRun::new("abc") })];
+        let p = delete_span(&mut eq, &MathSpan { path: vec![], start: 1, end: 2 });
+        assert_eq!(p, MathPos::new(vec![], 1));
+        assert_eq!(eq, vec![MNode::Run(MRun { brk: Some(0), ..MRun::new("ac") })]);
+
+        // Copying a slice from the middle of a break-bearing run drops the leading break.
+        let eq = vec![MNode::Run(MRun { brk: Some(0), ..MRun::new("abc") })];
+        assert_eq!(span_nodes(&eq, &MathSpan { path: vec![], start: 1, end: 3 }), vec![MNode::Run(MRun::new("bc"))]);
     }
 
     #[test]
