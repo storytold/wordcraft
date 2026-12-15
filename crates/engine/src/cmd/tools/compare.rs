@@ -507,6 +507,11 @@ struct BlockDiffView<'a> {
     ops: &'a [Op],
 }
 
+/// Whether the immediate original follower is a paragraph whose mark survives Reject All.
+fn follower_survives_reject(block: Option<&Arc<Block>>) -> bool {
+    block.and_then(|b| b.as_para()).is_some_and(|p| p.mark.ins.is_none())
+}
+
 /// Whether emitting a deleted original paragraph followed by an inserted revised paragraph at a
 /// matched body position will resolve cleanly on both Accept All and Reject All.
 ///
@@ -525,7 +530,7 @@ fn can_split_section_break(
     if !ctx.in_body || ctx.textbox_depth > 0 || depth > 0 {
         return false;
     }
-    if !matches!(view.old.get(next_old).map(|b| &**b), Some(Block::Para(_))) {
+    if !follower_survives_reject(view.old.get(next_old)) {
         return false;
     }
     // Check any pure-insertion blocks remaining in the current edit run before `ops[next_k..]`.
@@ -561,6 +566,32 @@ fn can_split_section_break(
         }
     }
     false
+}
+
+/// Transfer original run metadata that formatting revisions cannot represent. The text is
+/// byte-identical, but the two paragraphs can split it into different runs.
+fn keep_matched_textbox_runs(old: &Paragraph, new: &mut Paragraph) {
+    let mut runs = Vec::new();
+    let mut old_runs = old.run_ranges().peekable();
+    for (new_range, new_props) in new.run_ranges() {
+        while let Some((old_range, old_props)) = old_runs.peek() {
+            let from = old_range.start.max(new_range.start);
+            let to = old_range.end.min(new_range.end);
+            if from < to {
+                let mut props = new_props.clone();
+                props.ins = old_props.ins;
+                props.link.clone_from(&old_props.link);
+                runs.push(wordcraft_doc::Run { len: to - from, props });
+            }
+            if old_range.end > new_range.end {
+                break;
+            }
+            old_runs.next();
+        }
+    }
+    new.runs = runs;
+    new.normalize();
+    new.touch();
 }
 
 /// Builds one side (`del` original or `ins` revised) of a reversibly split one-sided section-break
@@ -675,6 +706,11 @@ fn diff_matched_para(doc: &mut Document, pa: &Paragraph, pb: &Paragraph, ctx: &m
         ctx.changes = ctx.changes.saturating_add(1);
         return word_diff(doc, pa, pb, ctx);
     }
+    let keep_textbox_runs = ctx.textbox_depth > 0
+        && (pa.runs.iter().any(|r| r.props.ins.is_some() || r.props.link.is_some()) || pb.runs.iter().any(|r| r.props.link.is_some()));
+    if keep_textbox_runs && pa.text != pb.text {
+        return word_diff(doc, pa, pb, ctx);
+    }
     let mut p = pb.clone();
     if !ctx.plain_revised {
         strip_para_revisions(&mut p);
@@ -695,6 +731,9 @@ fn diff_matched_para(doc: &mut Document, pa: &Paragraph, pb: &Paragraph, ctx: &m
     }
     let (section, sec_changed) = merge_matched_section(doc, pa, pb, ctx);
     p.section = section;
+    if keep_textbox_runs {
+        keep_matched_textbox_runs(pa, &mut p);
+    }
     if fmt_changed || sec_changed {
         ctx.changes = ctx.changes.saturating_add(1);
     }
@@ -762,10 +801,7 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                             let can_split = !ctx.plain_revised && pa.section.is_some() != pb.section.is_some() && {
                                 let next_old = i + x + 1;
                                 if x + 1 < dels {
-                                    ctx.in_body
-                                        && ctx.textbox_depth == 0
-                                        && depth == 0
-                                        && matches!(old.get(next_old).map(|b| &**b), Some(Block::Para(_)))
+                                    ctx.in_body && ctx.textbox_depth == 0 && depth == 0 && follower_survives_reject(old.get(next_old))
                                 } else {
                                     let tail = (j + x + 1).min(j + inss)..(j + inss);
                                     can_split_section_break(ctx, depth, BlockDiffView { old, new, ops: &ops }, next_old, tail, (j + inss, k + run))
@@ -4672,6 +4708,9 @@ impl<'a, 'c> RunAppendCache<'a, 'c> {
             #[cfg(test)]
             bump_char_props_materialized(1);
             let mut p_b = strip_char_revisions(new_p);
+            if ctx.textbox_depth > 0 {
+                p_b.link.clone_from(&old_p.link);
+            }
             if ctx.opts.formatting && !char_props_formatting_eq(old_p, new_p) {
                 #[cfg(test)]
                 bump_char_props_materialized(1);
@@ -4781,7 +4820,7 @@ fn emit_same_tok<'a, 'b, 'c, 'd>(
             append_obj(dst, (*ob).clone(), &props);
         }
         (Tok::Text { pieces: pa_pieces, norm: norm_a }, Tok::Text { pieces: pb_pieces, norm: norm_b }) => {
-            if !plain_revised && !ctx.opts.formatting {
+            if !plain_revised && !ctx.opts.formatting && ctx.textbox_depth == 0 {
                 for (slice, props) in collect_piece_slices(new.para, new.props, pb_pieces) {
                     cache.append_marked_new(dst, slice, props, None, None);
                 }
@@ -5130,6 +5169,11 @@ fn para_mostly_cjk(p: &Paragraph) -> bool {
 /// so callers can discover the fallback. Paired paragraphs that are both mostly CJK also use
 /// character-level diffing when within [`MAX_CHAR_DIFF`], unless word level was asked for.
 fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>) -> Paragraph {
+    // Rebuilt tokens can split, join or expand a pending insertion. Keep its original story
+    // intact through the atomic shape fallback when there is no exact paragraph match.
+    if ctx.textbox_depth > 0 && a.runs.iter().any(|r| r.props.ins.is_some()) {
+        ctx.tx_aborted = true;
+    }
     if ctx.tx_aborted {
         return Paragraph::new();
     }

@@ -24,6 +24,80 @@ fn vml_textbox_rect(id: &str, spid: &str, style: &str, text: &str) -> String {
     )
 }
 
+fn vml_textbox_content(content: &str) -> Vec<u8> {
+    build_vml_docx(&format!(
+        r#"<w:p><w:r><w:pict><v:rect id="Rect1" style="width:200pt;height:40pt" filled="f" stroked="t"><v:textbox><w:txbxContent>{content}</w:txbxContent></v:textbox></v:rect></w:pict></w:r></w:p>"#
+    ))
+}
+
+#[test]
+fn vml_textbox_compare_keeps_a_pending_run_insertion_rejectable() {
+    let base = vml_textbox_content(
+        r#"<w:p><w:ins w:id="17" w:author="Fixture"><w:r><w:t>X</w:t></w:r></w:ins><w:r><w:t xml:space="preserve"> stays</w:t></w:r></w:p><w:p><w:r><w:t>old</w:t></w:r></w:p>"#,
+    );
+    let revised = vml_textbox_content(r#"<w:p><w:r><w:t>X stays</w:t></w:r></w:p><w:p><w:r><w:t>new</w:t></w:r></w:p>"#);
+    let (mut s, _, _) = compare_baseline(&base, &revised, "textbox-pending-run");
+    let shapes = body_shapes(&s.doc);
+    assert_eq!(shapes.len(), 1, "the textbox should be merged in place");
+    let story = shapes[0].2.unwrap();
+    assert_eq!(shape_story_runs(&s.doc, story), [("X".into(), true, false), (" stays".into(), false, false)]);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Part(story)), " stays\nold");
+
+    let revised = vml_textbox_content(r#"<w:p><w:r><w:t>X changes</w:t></w:r></w:p><w:p><w:r><w:t>old</w:t></w:r></w:p>"#);
+    let (mut s, _, _) = compare_baseline(&base, &revised, "textbox-edited-pending-run");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let shapes = body_shapes(&s.doc);
+    assert_eq!(shapes.len(), 1);
+    assert_eq!(s.doc.plain_text(StoryRef::Part(shapes[0].2.unwrap())), " stays\nold");
+}
+
+#[test]
+fn vml_textbox_compare_keeps_original_links_on_matched_text() {
+    let linked = |target, suffix| {
+        vml_textbox_content(&format!(
+            r#"<w:p><w:hyperlink w:anchor="{target}"><w:r><w:t xml:space="preserve">Status </w:t></w:r></w:hyperlink><w:hyperlink w:anchor="{target}"><w:r><w:t>{suffix}</w:t></w:r></w:hyperlink></w:p>"#
+        ))
+    };
+    let (s, _, _) = compare_baseline(&linked("old", "pending"), &linked("new", "approved"), "textbox-matched-link");
+    for (cmd, suffix, updated_link) in [("review.rejectAll", "pending", "#old"), ("review.acceptAll", "approved", "#new")] {
+        let mut resolved = Session::new(s.doc.clone());
+        resolved.run(cmd, &json!({})).unwrap();
+        let shapes = body_shapes(&resolved.doc);
+        assert_eq!(shapes.len(), 1);
+        let p = resolved.doc.parts[&shapes[0].2.unwrap()].blocks[0].as_para().unwrap();
+        assert_eq!(p.text, format!("Status {suffix}"));
+        assert_eq!(p.props_of_char(0).link.as_deref(), Some("#old"));
+        assert_eq!(p.props_of_char("Status ".len()).link.as_deref(), Some(updated_link));
+    }
+}
+
+#[test]
+fn compare_section_split_requires_a_follower_that_survives_rejection() {
+    let dir = TempTestDir::new("compare-section-pending-follower");
+    let revised_path = dir.path("revised.docx");
+    let pending = r#"<w:p><w:pPr><w:rPr><w:ins w:id="17" w:author="Fixture"/></w:rPr></w:pPr><w:ins w:id="17" w:author="Fixture"><w:r><w:t>B</w:t></w:r></w:ins></w:p>"#;
+    let clean = r#"<w:p><w:r><w:t>B</w:t></w:r></w:p>"#;
+    for revised_text in ["A", "Edited"] {
+        std::fs::write(
+            &revised_path,
+            build_vml_docx(&format!(
+                r#"<w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/></w:sectPr></w:pPr><w:r><w:t>{revised_text}</w:t></w:r></w:p>"#
+            )),
+        )
+        .unwrap();
+        for (follower, is_pending) in [(pending, true), (clean, false)] {
+            let base = build_vml_docx(&format!(r#"<w:p><w:r><w:t>A</w:t></w:r></w:p>{follower}"#));
+            let mut s = Session::new(wordcraft_docx::read(&base).unwrap());
+            let result = s.run("review.compare", &json!({"path": revised_path, "level": "word"})).unwrap();
+            assert_eq!(result["notHonoured"].as_array().unwrap().iter().any(|v| v == "sections"), is_pending);
+            s.run("review.rejectAll", &json!({})).unwrap();
+            assert_eq!(s.doc.plain_text(StoryRef::Body), if is_pending { "A" } else { "A\nB" });
+            assert!(s.doc.body.iter().all(|b| b.as_para().unwrap().section.is_none()));
+        }
+    }
+}
+
 fn shape_story_runs(doc: &Document, story_id: u32) -> Vec<(String, bool, bool)> {
     let p = doc.parts.get(&story_id).expect("textbox part").blocks[0].as_para().expect("textbox para");
     p.run_ranges().map(|(r, c)| (p.text[r].to_string(), c.ins.is_some(), c.del.is_some())).collect()
