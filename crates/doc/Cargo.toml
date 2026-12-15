@@ -9,6 +9,8 @@ description = "WordCraft document model: stories, paragraphs, runs, tables, sect
 workspace = true
 
 [features]
+default = []
+wingman = []
 # Test inputs other crates' tests share (`cfb_guard::repeating_difat_sample`,
 # `zip_guard::zip64_entry_count_sample`) and the step count of
 # `work::count`; turned on only as a dev-dependency, so never built into
@@ -16,6 +18,7 @@ workspace = true
 test-support = ["craft-zip/test-support"]
 
 [dependencies]
+craft-ai-agents.workspace = true
 craft-codepage = { workspace = true }
 wordcraft-geom = { workspace = true }
 craft-zip = { workspace = true }

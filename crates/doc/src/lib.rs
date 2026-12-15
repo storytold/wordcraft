@@ -10,6 +10,7 @@
 //! compare in document order.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+::core::cfg_select! { craft_wingman => { ::craft_ai_agents::wingman::host!(); } _ => {
 pub mod bidi;
 mod byte_store;
 pub mod cfb_guard;
@@ -155,3 +156,4 @@ pub struct Document {
 mod test_log;
 #[cfg(test)]
 mod tests;
+}} // wingman:host

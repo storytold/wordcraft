@@ -9,6 +9,7 @@ description = "WordCraft DOCX (OOXML WordprocessingML) reader and writer"
 workspace = true
 
 [dependencies]
+craft-ai-agents.workspace = true
 craft-docx = { workspace = true }
 craft-wordmodel = { workspace = true }
 wordcraft-doc = { workspace = true }
@@ -25,3 +26,7 @@ cfb = { workspace = true }
 proptest = { workspace = true }
 image = { workspace = true }
 craft-zip = { workspace = true }
+
+[features]
+default = []
+wingman = ["wordcraft-doc/wingman"]

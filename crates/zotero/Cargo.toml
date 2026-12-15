@@ -19,3 +19,6 @@ log = { workspace = true }
 [dev-dependencies]
 wordcraft-docx = { workspace = true }
 proptest = { workspace = true }
+
+[features]
+wingman = ["wordcraft-doc/wingman", "wordcraft-engine/wingman", "wordcraft-formats/wingman"]
