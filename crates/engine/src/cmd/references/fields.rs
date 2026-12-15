@@ -137,14 +137,25 @@ fn insert_caption(doc: &mut wordcraft_doc::Document, placement: &CaptionPlacemen
             // Resolve first to cover a break inherited from the paragraph's style too.
             let tail_needs_page_break_override =
                 has_tail && doc.para(*story, paragraph).is_some_and(|p| doc.styles.resolve_para(&p.props).page_break_before);
+            // Likewise the tail is not a new list item: the split copies the numbering, which
+            // would renumber every later item of the list.
+            let tail_needs_numbering_override = has_tail
+                && doc
+                    .para(*story, paragraph)
+                    .is_some_and(|p| p.props.numbering.or_else(|| doc.styles.resolve_para(&p.props).numbering).is_some_and(|n| n.num != 0));
             let at = if has_tail {
                 doc.split_paragraph(&Pos { story: *story, path: paragraph.clone(), off: *split_after })?.path
             } else {
                 paragraph.with_last(paragraph.last().saturating_add(1))
             };
-            if tail_needs_page_break_override {
+            if tail_needs_page_break_override || tail_needs_numbering_override {
                 let tail = doc.para_mut(*story, &at)?;
-                tail.props.page_break_before = Some(false);
+                if tail_needs_page_break_override {
+                    tail.props.page_break_before = Some(false);
+                }
+                if tail_needs_numbering_override {
+                    tail.props.numbering = Some(wordcraft_doc::props::NumRef { num: 0, level: 0 });
+                }
                 tail.touch();
             }
             let picture = doc.para_mut(*story, paragraph)?;

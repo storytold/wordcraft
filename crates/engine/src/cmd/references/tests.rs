@@ -264,6 +264,35 @@ fn below_caption_split_keeps_page_break_before_only_on_the_picture() {
     }
 }
 
+#[test]
+fn below_caption_split_does_not_renumber_a_numbered_picture_paragraph() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::NumRef;
+
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Item one text\nItem two"));
+    let num = Arc::make_mut(&mut s.doc.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    for i in 0..2 {
+        let p = s.doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+        p.props.numbering = Some(NumRef { num, level: 0 });
+        p.touch();
+    }
+    s.sel = Selection::caret(Pos::body(0, 0));
+    s.run("insert.picture", &json!({"data": caption_test_picture(), "width": 30.0})).unwrap();
+    let start = Pos::body(0, 0);
+    let end = Pos { off: wordcraft_doc::para::OBJ.len_utf8(), ..start.clone() };
+    s.sel = Selection { anchor: start, focus: end };
+    assert!(crate::cmd::objects::object_selection(&s).is_some());
+    s.run("references.caption", &json!({"label": "Figure", "text": "Below", "position": "below"})).unwrap();
+
+    let numbers = super::numbers::para_numbers(&s.doc);
+    let mut numbered: Vec<_> = numbers.keys().cloned().collect();
+    numbered.sort_by_key(|p| p.last());
+    // The picture paragraph and the item after it are the only list items; the caption and the
+    // continuation text are not, so the second item stays number 2.
+    assert_eq!(numbered, [Path::top(0), Path::top(3)]);
+    assert!(format!("{:?}", numbers[&Path::top(3)]).contains("values: [2]"), "{:?}", numbers[&Path::top(3)]);
+}
+
 /// #775: body STYLEREF fields show the nearest paragraph of the style before them.
 #[test]
 fn body_styleref_finds_the_heading_before_it() {
