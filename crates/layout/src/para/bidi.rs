@@ -112,9 +112,11 @@ fn keep_latin_text_together(text: &str, base: u8, levels: &mut [u8]) {
             continue;
         }
         // A combining mark at the edge belongs to the right-to-left letter before it (rule W1):
-        // it keeps that letter's level, so the word is shaped as one run.
+        // it keeps that letter's level, so the word is shaped as one run. Any skipped separators
+        // and combining marks after them reset to the paragraph's level together.
         let neutral = |ch: &&(usize, char, unicode_bidi::BidiClass)| matches!(ch.2, WS | ON | CS | ES | ET | BN);
-        let before = seg.get(..start).unwrap_or_default().iter().rev().take_while(neutral);
+        let leading_marks = if after_rtl { seg.get(..start).unwrap_or_default().iter().take_while(|ch| ch.2 == NSM).count() } else { 0 };
+        let before = seg.get(leading_marks..start).unwrap_or_default().iter().rev().take_while(|ch| neutral(ch) || (word_start == 0 && ch.2 == NSM));
         let after = seg.get(end..).unwrap_or_default().iter().take_while(neutral);
         before.chain(after).for_each(|ch| set(ch, base));
     }

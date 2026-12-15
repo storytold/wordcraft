@@ -238,6 +238,32 @@ fn rtl_prefix_hyphen_stays_at_boundary_before_latin_with_digits() {
     let elv = bidi_levels(embedded, false);
     assert_eq!(elv[edash], 1, "{elv:?}");
     assert!(elv[edash + 1..edash + 1 + "2-naphthol".len()].iter().all(|&l| l == 2), "{elv:?}");
+
+    // Both combining-mark orders around the prefix hyphen in an LTR paragraph keep the hyphen
+    // between Hebrew and the Latin+digit compound, while an initial mark stays with Hebrew.
+    let after_sep = "שה-\u{05BC}2-naphthol לא";
+    let dash_a = after_sep.find('-').unwrap();
+    let mark_a = after_sep.find('\u{05BC}').unwrap();
+    let compound_a = after_sep.find('2').unwrap();
+    let lv_a = bidi_levels(after_sep, false);
+    assert_eq!(lv_a[dash_a], 0, "{lv_a:?}");
+    assert_eq!(lv_a[mark_a], 0, "{lv_a:?}");
+    assert!(lv_a[compound_a..compound_a + "2-naphthol".len()].iter().all(|&l| l == 0), "{lv_a:?}");
+    let laid_a = lay(&doc_of(&[(after_sep, false)]));
+    let heb_a = after_sep[..dash_a].char_indices().next_back().unwrap().0;
+    assert!(cluster_x(&laid_a, 0, heb_a) < cluster_x(&laid_a, 0, dash_a) && cluster_x(&laid_a, 0, dash_a) < cluster_x(&laid_a, 0, compound_a));
+
+    let before_sep = "שה\u{05BC}-2-naphthol לא";
+    let mark_b = before_sep.find('\u{05BC}').unwrap();
+    let dash_b = before_sep.find('-').unwrap();
+    let compound_b = before_sep.find('2').unwrap();
+    let lv_b = bidi_levels(before_sep, false);
+    assert_eq!(lv_b[mark_b], 1, "{lv_b:?}");
+    assert_eq!(lv_b[dash_b], 0, "{lv_b:?}");
+    assert!(lv_b[compound_b..compound_b + "2-naphthol".len()].iter().all(|&l| l == 0), "{lv_b:?}");
+    let laid_b = lay(&doc_of(&[(before_sep, false)]));
+    let heb_b = before_sep[..mark_b].char_indices().next_back().unwrap().0;
+    assert!(cluster_x(&laid_b, 0, heb_b) < cluster_x(&laid_b, 0, dash_b) && cluster_x(&laid_b, 0, dash_b) < cluster_x(&laid_b, 0, compound_b));
 }
 
 /// UAX #9 levels with no adjustment.
