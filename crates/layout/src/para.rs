@@ -28,7 +28,9 @@ mod proof;
 mod tabs;
 
 pub use bidi::{bidi_levels, visual_order};
-pub(crate) use builder::left_out;
+#[cfg(test)]
+pub(crate) use builder::is_times_twin;
+pub(crate) use builder::{cluster_face, draws_all, left_out};
 #[cfg(test)]
 use chars::{MISSING_ROMAN_FONT, lookup_family};
 #[cfg(test)]
@@ -43,6 +45,8 @@ use lines::break_lines;
 pub(crate) use lines::takes_room;
 pub use model::{CellText, ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, Line, LineEnd, PARA_MARK_WIDTH, ParaEnv, RubyLayout, StyleRun, VisCl};
 pub(crate) use paragraph::effective_para;
+#[cfg(test)]
+pub(crate) use paragraph::glue_objects;
 pub use paragraph::layout_para;
 #[cfg(test)]
 pub(crate) use paragraph::word_widths;
@@ -61,7 +65,7 @@ pub struct ParaLayout {
     /// Fonts the shown text (and list label) asks for that aren't installed, each with a face
     /// it was drawn in instead: a substitute or a fallback face covering its characters.
     pub substituted: Vec<(String, FaceRef)>,
-    pub(crate) metric_notices: Vec<crate::substituted::MetricNotices>,
+    pub(crate) font_notices: Vec<crate::substituted::FontNotices>,
     pub styles: Vec<StyleRun>,
     pub glyphs: Vec<Glyph>,
     pub clusters: Vec<Cluster>,
@@ -93,6 +97,9 @@ pub struct ParaLayout {
     pub maths: Vec<(usize, Arc<crate::math::MathLayout>)>,
     /// The legacy check boxes among its objects (inline objects' indexes).
     pub check_boxes: Vec<usize>,
+    /// Inline objects that hold text (text boxes and shapes with a story): a line of them is not
+    /// a line of only pictures, and keeps its font's descent (#2454).
+    pub text_objects: Vec<usize>,
     /// Ruby (Phonetic Guide) text over base-text clusters, in cluster order.
     pub rubies: Vec<RubyLayout>,
     /// Display equations (on lines of their own): cluster index and justification.
@@ -168,12 +175,12 @@ impl ParaLayout {
     /// The line the list label is drawn on: the first, unless the paragraph opens with a page
     /// break, when Word draws it with the text on the next page.
     pub fn label_line(&self) -> usize {
-        usize::from(self.lines.len() > 1 && self.lines.first().is_some_and(|l| self.only_page_break(l)))
-    }
-    /// Whether line `l` holds nothing but a page break (and markers).
-    pub(crate) fn only_page_break(&self, l: &Line) -> bool {
-        l.end == LineEnd::PageBreak
-            && self.clusters.get(l.c0..l.c1).is_some_and(|cs| cs.iter().all(|c| matches!(c.kind, ClKind::PageBreak | ClKind::Marker)))
+        let opens_with_break = self.lines.len() > 1
+            && self.lines.first().is_some_and(|l| {
+                l.end == LineEnd::PageBreak
+                    && self.clusters.get(l.c0..l.c1).is_some_and(|cs| cs.iter().all(|c| matches!(c.kind, ClKind::PageBreak | ClKind::Marker)))
+            });
+        usize::from(opens_with_break)
     }
     /// x of byte offset `off` within line `li` (clamped to the line).
     pub fn x_of(&self, li: usize, off: usize) -> Option<f32> {
@@ -580,7 +587,7 @@ mod tests {
         crate::test_fonts();
         let chr = CharProps { font: Some("Source Sans 3".into()), size: Some(12.0), ..Default::default() };
         let mut d = Document::new();
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let fields = FieldCtx::default();
         let env = ParaEnv {
             doc: &d,

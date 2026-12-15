@@ -8,8 +8,8 @@ use super::page::{PageFrame, margin_y};
 use super::placed::Placed;
 use super::table_flow::below;
 use super::{
-    Anchor, Arc, Block, Blocks, Border, Borders, Document, Float, FloatAlign, HashMap, ParaLayout, Paragraph, Path, Rect, StoryRef, TableFloat,
-    TextDirection, Wrap, WrapText, display, para, table,
+    Anchor, Arc, Block, Blocks, Border, Borders, Float, FloatAlign, HashMap, ParaLayout, Paragraph, Path, Rect, StoryRef, TableFloat, TextDirection,
+    Wrap, WrapText, display, para, table,
 };
 
 /// Cell identity is independent of optional table-style formatting.
@@ -158,10 +158,10 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
     {
         return false;
     }
-    let layout = table::layout_table(ctx, story, t, path, width, depth + 1);
+    let layout = table::layout_table(ctx, story, t, path, width, depth + 1, in_cell);
     let (tx, ty) = match t.props.float {
         Some(float) => {
-            let place = FloatPlace { shift: table::float_offset_shift(ctx, t), modern: ctx.doc.settings.compat_mode >= 15 };
+            let place = FloatPlace { shift: table::float_offset_shift(ctx, t), modern: ctx.doc.settings.effective_compat_mode() >= 15 };
             let (rect, area) = box_float_table_rect(frame, width, *y, &layout, &float, place, float_tables);
             exclusions.push((area, false, None, WrapText::BothSides, AreaKind::Table));
             float_tables.push(area);
@@ -193,7 +193,7 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
 /// Whether `story` is a header in a document of Word 2010's layout or older (compatibility mode
 /// below 15), whose text keeps its place beside the header's own floating objects (#6805).
 fn is_legacy_header(ctx: &Ctx, story: StoryRef) -> bool {
-    ctx.doc.settings.compat_mode < wordcraft_doc::COMPAT_MODE_CURRENT
+    ctx.doc.settings.effective_compat_mode() < wordcraft_doc::COMPAT_MODE_CURRENT
         && matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Header))
 }
 
@@ -230,7 +230,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     };
     // Word 16.113.3: the override applies in modes 11/12/14, but not mode 15.
     let allow_same_style_space =
-        in_cell && ctx.doc.settings.allow_space_of_same_style_in_table && matches!(ctx.doc.settings.compat_mode, 11 | 12 | 14);
+        in_cell && ctx.doc.settings.allow_space_of_same_style_in_table && matches!(ctx.doc.settings.effective_compat_mode(), 11 | 12 | 14);
     let mut items = Vec::new();
     // Pictures behind the text go first; `behind` counts them.
     let mut behind = 0;
@@ -248,7 +248,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     // object reaching down from the text makes the header taller (#6805). Not in a table cell.
     let legacy_header = !in_cell && is_legacy_header(ctx, story);
     // Contour wraps were measured in mode 14; earlier modes keep using their existing rule.
-    let legacy_header_contours = legacy_header && ctx.doc.settings.compat_mode == 14;
+    let legacy_header_contours = legacy_header && ctx.doc.settings.effective_compat_mode() == 14;
     // Top and bottom objects of such a header: where each starts and ends.
     let mut legacy_reach: Vec<(f32, f32)> = Vec::new();
     let mut table_areas = Vec::new();
@@ -375,13 +375,15 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 }
                 TakenUp::clear(taken.as_ref(), &mut excl);
                 // Bordered paragraphs: room for their borders, those of a group joined in one box.
-                let (above, below) = (joined(ctx.doc, blocks, i, i.checked_sub(1), table), joined(ctx.doc, blocks, i, Some(i + 1), table));
+                let (above, below) = (joined(ctx, blocks, i, i.checked_sub(1), table), joined(ctx, blocks, i, Some(i + 1), table));
                 let mut edges = Edges::grouped(&pl, above, below).sharing(&pl);
                 let lead = pl.lines.first().map_or(0.0, |l| l.top.max(0.0)) + edges.top;
                 if above {
                     edges.up = (y + lead - edges.top - prev_end).max(0.0);
                 }
+                let pushed = items.len();
                 prev_end = push_para(&mut items, (story, &path), &pl, (0, pl.lines.len()), (0.0, y + lead), width, edges);
+                shade_to_cell_edges(items.get_mut(pushed..).unwrap_or_default(), &pl, width, cell_edges);
                 joint = Joint::after(&pl, (0, pl.lines.len()), i, (0.0, y + lead), edges.bottom).filter(|_| mark_hidden && !shows_nothing).or(joint);
                 // Pictures, shapes and text boxes: drawn, their areas and text boxes' text.
                 if !p.objects.is_empty() {
@@ -675,27 +677,27 @@ pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
 /// border goes above the first of them only, the bottom one below the last, and the shading and
 /// side borders run on through the space between them (`table`: the cell's text properties).
 /// Indents are compared as laid out, list indents included; framed paragraphs stand apart.
-fn border_group(doc: &Document, a: &Paragraph, b: &Paragraph, table: Option<&para::CellText>) -> bool {
+fn border_group(ctx: &Ctx, a: &Paragraph, b: &Paragraph, table: Option<&para::CellText>) -> bool {
     // An empty paragraph that ends a section has no borders (see `paragraph_props`), so it is no part of a group.
     if [a, b].iter().any(|p| p.section.is_some() && p.text.is_empty()) {
         return false;
     }
-    let a = para::effective_para(doc, a, table);
+    let a = para::effective_para(ctx.doc, ctx.grid.line, a, table);
     if a.borders.is_none() || a.frame.is_some() {
         return false;
     }
-    let b = para::effective_para(doc, b, table);
+    let b = para::effective_para(ctx.doc, ctx.grid.line, b, table);
     b.frame.is_none() && a.borders == b.borders && a.indent_left == b.indent_left && a.indent_right == b.indent_right
 }
 
 /// Whether paragraph `i` of `blocks` and the one at `j` are of one border group. A section
 /// break ends a group, and so does a paragraph mark tracked as deleted on either side (a
 /// paragraph deleted whole may be left out, drawing no borders).
-pub(crate) fn joined(doc: &Document, blocks: &Blocks, i: usize, j: Option<usize>, table: Option<&para::CellText>) -> bool {
+pub(crate) fn joined(ctx: &Ctx, blocks: &Blocks, i: usize, j: Option<usize>, table: Option<&para::CellText>) -> bool {
     let Some(j) = j else { return false };
     match (blocks.get(i.min(j)).map(|b| &**b), blocks.get(i.max(j)).map(|b| &**b)) {
         (Some(Block::Para(a)), Some(Block::Para(b))) if i != j => {
-            a.section.is_none() && a.mark.del.is_none() && b.mark.del.is_none() && border_group(doc, a, b, table)
+            a.section.is_none() && a.mark.del.is_none() && b.mark.del.is_none() && border_group(ctx, a, b, table)
         }
         _ => false,
     }
@@ -932,6 +934,7 @@ impl Joint {
         }
         let mut para = p.clone();
         para.props.space_before = Some(0.0);
+        para.props.space_before_lines = Some(0.0);
         para.props.space_before_auto = Some(false);
         ctx.joined = Some(Joining::new(para.rev, 0.0));
         let (gap, areas) = self.fit(ctx, &para, width, table);
@@ -970,6 +973,32 @@ impl TakenUp {
         let Some(t) = taken else { return y + after };
         ctx.joined = outer;
         y.max(t.joint.bottom()) + after
+    }
+}
+
+/// In a cell (`cell_edges`), shading that reaches the text column's edge runs on over the cell
+/// margin to the cell's edge, so the cell's own fill doesn't show beside it (Word). A side with a
+/// border keeps its shading inside the border (Word). Other fills are left alone.
+fn shade_to_cell_edges(items: &mut [Placed], pl: &ParaLayout, width: f32, cell_edges: Option<(f32, f32)>) {
+    let (Some((left, right)), Some(shade)) = (cell_edges, pl.rp.shading) else { return };
+    let b = pl.rp.borders.unwrap_or_default();
+    let left = b.left.is_none_or(|l| !l.is_visible()).then_some(left);
+    let right = b.right.is_none_or(|r| !r.is_visible()).then_some(right);
+    for it in items {
+        let Placed::Fill { rect, color } = it else { continue };
+        if *color != shade {
+            continue;
+        }
+        let l = match left {
+            Some(left) if rect.x <= 0.01 => rect.x.min(left),
+            _ => rect.x,
+        };
+        let r = rect.right();
+        let r = match right {
+            Some(right) if r >= width - 0.01 => r.max(right),
+            _ => r,
+        };
+        *rect = Rect::new(l, rect.y, r - l, rect.h);
     }
 }
 
@@ -1027,6 +1056,67 @@ pub(crate) fn push_para(
         }
     }
     y + h
+}
+
+/// Neighbouring paragraphs with the same shading are one band, as Word draws them (#10496): a
+/// paragraph's shading ([`push_para`]: a fill just before its lines, in their shading colour)
+/// that starts where the one above it ends, with the same colour and sides, is joined to that one,
+/// which reaches down over it. Drawn as two, their anti-aliased edges would meet part way across a
+/// pixel row and leave a faint line. Only lines and border rules may come between the two; the
+/// items of a clip are joined among themselves. The band closing a border group ([`group_end`]: a
+/// fill with no lines of its own) joins the shading it goes on from. `reading` ([`crate::Page::reading`]) loses the
+/// entries of the fills taken out, keeping the order of the rest. The joined fills are marked
+/// and taken out together, so a long run of shaded paragraphs (Web view's one page) costs one pass.
+pub(crate) fn join_shading(items: &mut Vec<Placed>, reading: &mut Vec<usize>) {
+    let shading = |items: &[Placed], k: usize| match (items.get(k), items.get(k + 1)) {
+        (Some(Placed::Fill { color, .. }), Some(Placed::Lines { para, .. })) => para.rp.shading == Some(*color),
+        _ => false,
+    };
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    // The paragraph shading that the next one may join.
+    let mut open: Option<usize> = None;
+    let mut gone = vec![false; items.len()];
+    let mut k = 0;
+    while k < items.len() {
+        if let Some(&Placed::Fill { rect, color }) = items.get(k) {
+            if let Some(o) = open
+                && let Some(Placed::Fill { rect: above, color: c }) = items.get_mut(o)
+                && *c == color
+                && near(above.x, rect.x)
+                && near(above.w, rect.w)
+                && near(above.bottom(), rect.y)
+            {
+                *above = Rect::new(above.x, above.y, above.w, rect.bottom() - above.y);
+                if let Some(g) = gone.get_mut(k) {
+                    *g = true;
+                }
+                k += 1;
+                continue;
+            }
+            open = shading(items, k).then_some(k);
+        } else {
+            match items.get_mut(k) {
+                Some(Placed::Lines { .. } | Placed::Rule { .. }) => {}
+                Some(Placed::Clip { items: inner, .. }) => {
+                    join_shading(inner, &mut Vec::new());
+                    open = None;
+                }
+                _ => open = None,
+            }
+        }
+        k += 1;
+    }
+    if !gone.contains(&true) {
+        return;
+    }
+    // The reading places of the fills taken out, in order: each one left moves up past those below it.
+    let mut out: Vec<usize> = reading.iter().zip(&gone).filter(|(_, g)| **g).map(|(r, _)| *r).collect();
+    out.sort_unstable();
+    let mut keep = gone.iter().map(|g| !g);
+    reading.retain(|_| keep.next().unwrap_or(true));
+    reading.iter_mut().for_each(|r| *r = r.saturating_sub(out.partition_point(|o| o < r)));
+    let mut keep = gone.iter().map(|g| !g);
+    items.retain(|_| keep.next().unwrap_or(true));
 }
 
 /// The visible lines of a border box with corners `(x0, y0)` and `(x1, y1)` (`[top, bottom, left,

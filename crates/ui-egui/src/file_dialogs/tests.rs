@@ -78,6 +78,69 @@ fn status_text(a: &WordApp) -> String {
     a.status.as_ref().map(|s| s.text.clone()).unwrap_or_default()
 }
 
+#[test]
+fn insert_object_picks_a_file_and_inserts_its_contents() {
+    let dir = scratch("insert-object");
+    let path = dir.join("quote.txt");
+    std::fs::write(&path, "Imported quotation").unwrap();
+    let (mut a, files) = async_app();
+
+    a.run("insert.object", json!({})).unwrap();
+    assert_eq!(request(&files, 0).purpose, "object");
+    answer(&files, None);
+    a.poll_file_dialog().unwrap().unwrap();
+    assert!(!a.session.dirty);
+
+    a.run("insert.object", json!({})).unwrap();
+    answer(&files, Some(&path.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Imported quotation"));
+    assert!(a.session.dirty);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn object_picker_result_does_not_insert_into_a_replacement_document() {
+    let dir = scratch("object-replaced-document");
+    let path = dir.join("object.txt");
+    std::fs::write(&path, "Text from the picked file").unwrap();
+    let (mut a, files) = async_app();
+    let original = a.session.document_id();
+    a.run("insert.object", json!({})).unwrap();
+    a.execute("file.closeDocument", json!({"force": true})).unwrap();
+    assert_ne!(a.session.document_id(), original);
+
+    answer(&files, Some(&path.to_string_lossy()));
+    let error = a.poll_file_dialog().unwrap().unwrap_err();
+    assert_eq!(status_text(&a), error);
+    assert!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).is_empty());
+    assert!(!a.session.dirty);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn browse_in_wordcraft_keeps_the_pending_object_insertion() {
+    let dir = scratch("object-fallback");
+    let path = dir.join("object.txt");
+    std::fs::write(&path, "Text from the picked file").unwrap();
+    let (mut a, files) = async_app();
+    let original = a.session.document_id();
+    a.run("insert.object", json!({})).unwrap();
+    a.run("ui.backstage", json!({"value": true, "page": "open"})).unwrap();
+    assert!(a.ui.backstage);
+    a.run("ui.fileBrowser", json!({"folder": dir})).unwrap();
+    assert!(!a.ui.backstage);
+    let fallback = request(&files, 1);
+    assert!(fallback.fallback);
+    assert_eq!(fallback.purpose, "object");
+
+    answer(&files, Some(&path.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(a.session.document_id(), original);
+    assert!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Text from the picked file"));
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// #2445: Save on an imported binary Word file asks for DOCX, preserving the import on Cancel.
 #[test]
 fn imported_word_save_asks_for_docx_and_preserves_the_original() {
@@ -436,7 +499,7 @@ fn a_second_dialog_while_one_is_open_is_ignored() {
 #[test]
 fn failed_web_saves_restore_the_save_stamps() {
     for id in ["file.save", "file.saveAs"] {
-        for (name, dirty) in [("draft.unsupported", true), ("draft.docx", true), ("draft.docx", false)] {
+        for (name, dirty) in [("draft.unsupported", true), ("draft.docx", true), ("draft.docx", false), ("draft.pdf", true)] {
             // PLAN(shell-w6): the web save is a `Files::save` ticket answered `Picked::Failed`.
             let files = Arc::new(ScriptedFiles::answering([Picked::Failed("host refused".into())]).in_browser());
             let mut a = app_over(&files, wordcraft_doc::Document::from_text(UNSAVED));
@@ -461,6 +524,7 @@ fn failed_web_saves_restore_the_save_stamps() {
                 a.settle_saves();
                 assert!(status_text(&a).contains("host refused"), "{id}: {name}: {}", status_text(&a));
             }
+            assert!(a.export_error.is_empty(), "{id}: {name} is a save, even when the format leaves the document dirty");
             assert_eq!(a.session.doc.core, core_before, "{id}: {name}");
             assert_eq!(a.session.doc.settings.zoom, zoom_before, "{id}: {name}");
             assert_eq!(a.session.undo_depth(), undo_before, "{id}: {name}");
@@ -479,6 +543,24 @@ fn failed_web_saves_restore_the_save_stamps() {
         assert!(!a.session.doc.core.created.is_empty() && !a.session.doc.core.modified.is_empty());
         assert!(!a.session.dirty);
     }
+}
+
+/// #7593: a web save to a format that can't be encrypted is refused while Encrypt with Password
+/// is set, so no download hands the browser the document in the clear.
+#[test]
+fn a_web_save_that_cannot_keep_the_password_downloads_nothing() {
+    let files = Arc::new(ScriptedFiles::new().in_browser());
+    let mut a = app_over(&files, wordcraft_doc::Document::from_text(UNSAVED));
+    a.session.run("file.encrypt", &json!({"password": "fixture-memo"})).unwrap();
+    for id in ["file.save", "file.saveAs"] {
+        for name in ["memo.rtf", "memo.txt"] {
+            let result = a.run(id, json!({"path": name}));
+            assert!(result.as_ref().is_err_and(|e| e.contains("password")), "{id}: {name}: {result:?}");
+            assert!(status_text(&a).contains("password"), "{id}: {name}: the refusal is shown: {}", status_text(&a));
+        }
+    }
+    assert!(files.requests().is_empty(), "nothing was handed to the browser");
+    assert!(a.session.dirty && a.session.password.is_some());
 }
 
 /// An explicit web PDF export keeps an existing PDF suffix regardless of ASCII case.
@@ -793,6 +875,8 @@ fn an_imported_sources_file_adds_its_sources() {
 /// A workbook with several sheets (#334) shows Select Table; its answer loads that sheet.
 #[test]
 fn a_workbook_with_several_sheets_asks_which_one() {
+    use egui_kittest::kittest::Queryable;
+
     let dir = scratch("workbook");
     let book = dir.join("people.ods");
     let table = |name: &str, cells: &[&str]| {
@@ -823,7 +907,14 @@ fn a_workbook_with_several_sheets_asks_which_one() {
     assert_eq!(fields["sheets"], json!(["Notes", "Guests"]));
     assert_eq!(fields["headers"], json!(true));
     assert!(a.session.merge.headers.is_empty(), "nothing loads before a sheet is chosen");
-    a.load_recipients(json!({"path": book.to_string_lossy(), "headers": true, "sheet": 2})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1000.0, 750.0)).build_eframe(|_| a);
+    h.run_steps(4);
+    h.get_by_label("Guests").click();
+    h.run_steps(4);
+    h.get_by_label("OK").click();
+    h.run_steps(4);
+    let a = h.state();
+    assert!(a.dialog_host.open_dialogs().is_empty(), "choosing a worksheet closes Select Table");
     assert_eq!(a.session.merge.headers, vec!["Name"]);
     assert_eq!(a.session.merge.rows.len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
@@ -935,6 +1026,143 @@ fn many_failed_fonts_end_with_a_count() {
     let fonts: Vec<(String, Value)> = (0..5).map(|i| format!("/nonexistent/f{i}.ttf")).map(|p| (p.clone(), json!({"path": p}))).collect();
     a.add_fonts(fonts).unwrap();
     assert_eq!(status_text(&a), "Added 0 fonts; 5 couldn't be read: f0.ttf, f1.ttf, f2.ttf and 2 more");
+}
+
+/// #6721: the default local file location is the fallback for document Open and for saving or
+/// exporting an unsaved document. A remembered folder can take priority. Pictures, saved
+/// documents' Save As requests, and unusable default locations keep their existing behavior.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn open_and_save_as_start_in_the_default_local_file_location() {
+    let dir = scratch("default-location");
+    let own = dir.join("Letters");
+    std::fs::create_dir_all(&own).unwrap();
+    let want = Some(own.as_path());
+    let (mut a, files) = async_app();
+    let asked = || files.requests().last().cloned().unwrap();
+    let finish = |a: &mut WordApp| {
+        answer(&files, None);
+        a.poll_file_dialog();
+    };
+
+    a.open_dialog();
+    assert_eq!(asked().default_directory, None, "no folder set: the system's choice");
+    finish(&mut a);
+
+    a.run("file.options", json!({"defaultFileLocation": own.to_string_lossy()})).unwrap();
+    a.open_dialog();
+    assert_eq!(asked().directory, None, "a remembered folder can still take priority");
+    assert_eq!(asked().default_directory.as_deref(), want);
+    finish(&mut a);
+
+    typed(&mut a);
+    a.save_as_dialog();
+    assert_eq!(asked().default_directory.as_deref(), want, "a new document saves there");
+    finish(&mut a);
+    a.export_dialog("pdf");
+    assert_eq!(asked().default_directory.as_deref(), want, "so does Export");
+    finish(&mut a);
+
+    a.print_pdf_dialog();
+    assert_eq!(asked().default_directory.as_deref(), want, "so does Save these pages as PDF");
+    finish(&mut a);
+
+    a.fallback_chooser = true;
+    a.open_dialog();
+    assert!(asked().fallback);
+    assert_eq!(asked().default_directory.as_deref(), want, "the fallback chooser starts there too");
+    finish(&mut a);
+
+    a.pick_picture();
+    assert_eq!(asked().default_directory, None, "pictures are not documents");
+    finish(&mut a);
+
+    a.session.path = Some(dir.join("saved.docx"));
+    a.save_as_dialog();
+    assert_eq!(asked().directory.as_deref(), Some(dir.as_path()), "a saved document starts in its own folder");
+    assert_eq!(asked().default_directory, None);
+    finish(&mut a);
+    a.session.path = None;
+
+    a.session.prefs.default_file_location = Some(r"\\host\share\docs".into());
+    a.open_dialog();
+    assert_eq!(asked().default_directory, None, "a network folder is never offered");
+    finish(&mut a);
+
+    a.session.prefs.default_file_location = Some(own.to_string_lossy().into_owned());
+    std::fs::remove_dir_all(&own).unwrap();
+    a.open_dialog();
+    assert_eq!(asked().default_directory, None, "a folder that is gone is skipped");
+    finish(&mut a);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pdf_export_choosers_start_beside_the_open_document() {
+    let dir = scratch("pdf-export-location");
+    let project = dir.join("Project");
+    std::fs::create_dir_all(&project).unwrap();
+    let (mut app, files) = async_app();
+    app.session.path = Some(project.join("Report.docx"));
+
+    app.export_dialog("pdf");
+    let native = request(&files, 0);
+    assert_eq!(native.directory.as_deref(), Some(project.as_path()));
+    assert_eq!(native.file_name.as_deref(), Some("Report.pdf"));
+
+    app.run("ui.fileBrowser", json!({"purpose": "export"})).unwrap();
+    let built_in = request(&files, 1);
+    assert!(built_in.fallback);
+    assert_eq!(built_in.directory, native.directory);
+    assert_eq!(built_in.file_name, native.file_name);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The choice of the starting folder, on its own: what a request becomes with a default folder.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_default_folder_fills_only_what_names_no_folder() {
+    let dir = scratch("default-request");
+    let f = dir.to_str();
+    let open = PickRequest::open("document");
+    assert_eq!(with_default_folder(open.clone(), f, true), open.clone().default_directory(&dir), "Open ignores the open file");
+    let preset = open.clone().default_directory("starter");
+    assert_eq!(with_default_folder(preset.clone(), f, false), preset);
+    let explicit = open.directory("elsewhere");
+    assert_eq!(with_default_folder(explicit.clone(), f, false), explicit);
+    for unrelated in [PickRequest::open("recipients"), PickRequest::open_many("font"), PickRequest::save("template")] {
+        assert_eq!(with_default_folder(unrelated.clone(), f, false), unrelated);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The saved folder is checked again at use: only a full local path to a folder that exists.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_saved_default_folder_is_used_only_while_it_is_usable() {
+    let dir = scratch("usable-default");
+    let own = dir.to_string_lossy().into_owned();
+    assert_eq!(usable_default_location(Some(&own)), Some(dir.clone()));
+    assert_eq!(usable_default_location(Some(&format!("  {own}  "))), Some(dir.clone()), "trimmed");
+    let junk = [
+        None,
+        Some(""),
+        Some("   "),
+        Some("relative/folder"),
+        Some(r"\\host\share"),
+        Some("//host/share"),
+        Some("/no/such/folder/6721"),
+        Some("bad\u{0}path"),
+    ];
+    for saved in junk {
+        assert_eq!(usable_default_location(saved), None, "{saved:?}");
+    }
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "x").unwrap();
+    assert_eq!(usable_default_location(Some(&file.to_string_lossy())), None, "a file is not a folder");
+    assert_eq!(usable_default_location(Some(&"x".repeat(10_000))), None);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Drawn entries have names and selection state, and choosing one still picks its path (#576, #6790).
@@ -1057,27 +1285,35 @@ fn export_writes_a_copy_and_keeps_the_documents_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #6131, browser: exporting a DOCX, ODT or RTF copy downloads it and leaves the document's
-/// unsaved changes and save stamps alone.
+/// #10291: the format buttons deliver copies through the browser's save service, even when
+/// the export has the same format as the open document.
 #[test]
-fn web_export_downloads_a_copy_and_keeps_unsaved_changes() {
-    let files = Arc::new(ScriptedFiles::new().in_browser().saving_suggested());
+fn web_export_buttons_save_copies_and_keep_unsaved_changes() {
+    let files = Arc::new(ScriptedFiles::new().in_browser().hosted().saving_suggested().with_file("draft.docx", b"original".to_vec()));
     let mut a = app_over(&files, wordcraft_doc::Document::new());
     typed(&mut a);
-    for ext in ["docx", "odt", "rtf"] {
-        let revision = a.session.doc.core.revision;
-        let name = format!("copy.{ext}");
-        let result = a.finish_pick(AfterPick::Export { ext: ext.into() }, Some(name.clone())).unwrap();
-        assert_eq!(result["downloaded"], name, "{ext}");
-        let request = files.requests().pop().unwrap();
-        assert_eq!(request.file_name.as_deref(), Some(name.as_str()), "{ext}");
+    a.session.path = Some("draft.docx".into());
+    let core = a.session.doc.core.clone();
+    for ext in ["docx", "odt", "rtf", "xml", crate::print_page::EXPORT_WORD_2003, "pdf", "png"] {
+        a.export_dialog(ext);
+        let request = files.requests().pop().expect("the browser received an export");
+        let name = request.file_name.as_deref().unwrap();
+        assert!(name.ends_with(&format!(".{}", crate::print_page::export_file_ext(ext))), "{name}");
+        assert_ne!(name, "draft.docx");
         assert!(!request.save_as, "{ext}: a copy is never Save As");
-        let bytes = files.file(std::path::Path::new(&name)).unwrap();
-        let back = wordcraft_engine::io::open_bytes(&name, &bytes).unwrap();
-        assert_eq!(back.plain_text(wordcraft_doc::StoryRef::Body), UNSAVED, "{ext}: the copy has the text");
+        let bytes = files.file(std::path::Path::new(name)).expect("the save service received the bytes");
+        match ext {
+            "pdf" => assert!(bytes.starts_with(b"%PDF-")),
+            "png" => assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n")),
+            _ => {
+                let back = wordcraft_engine::io::open_bytes(name, &bytes).unwrap();
+                assert_eq!(back.plain_text(wordcraft_doc::StoryRef::Body), UNSAVED, "{ext}: the copy has the text");
+            }
+        }
         a.settle_saves();
         assert!(a.session.dirty, "{ext}: the document keeps its unsaved changes");
-        assert!(a.session.path.is_none(), "{ext}: the document keeps no file of its own");
-        assert_eq!(a.session.doc.core.revision, revision, "{ext}: the document's save stamps are untouched");
+        assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new("draft.docx")), "{ext}: the original path is kept");
+        assert_eq!(a.session.doc.core, core, "{ext}: the document's save stamps are untouched");
     }
+    assert_eq!(files.file(std::path::Path::new("draft.docx")).as_deref(), Some(b"original".as_slice()));
 }

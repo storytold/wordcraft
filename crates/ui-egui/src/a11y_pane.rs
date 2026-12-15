@@ -199,6 +199,33 @@ mod tests {
     }
 
     #[test]
+    fn checker_action_selects_and_marks_a_header_object() {
+        use wordcraft_doc::{Document, PartKind, StoryRef};
+
+        let mut doc = Document::from_text("Body");
+        doc.core.title = "T".into();
+        let header = doc.add_part(PartKind::Header, vec![]);
+        doc.last_section.headers.default = Some(header);
+        let mut app = WordApp::new(wordcraft_engine::Session::new(doc), crate::Services::default());
+        app.run("insert.shape", json!({"kind": "ellipse"})).unwrap();
+        app.run("object.altText", json!({"text": "Described body shape"})).unwrap();
+        app.run("caret.set", json!({"pos": app.session.doc.start_of(StoryRef::Part(header))})).unwrap();
+        app.run("insert.shape", json!({"kind": "ellipse"})).unwrap();
+        app.run("caret.set", json!({"pos": Pos::body(0, 0)})).unwrap();
+        app.run("file.accessibility", json!({})).unwrap();
+
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(frame, app);
+        h.run_steps(6);
+        h.get_by_role_and_label(Role::Button, "Mark as decorative").click();
+        h.run_steps(2);
+        let session = &h.state().session;
+        let (pos, object) = wordcraft_engine::cmd::objects::selected(session).unwrap();
+        assert_eq!(pos.story, StoryRef::Part(header));
+        assert!(object.is_decorative());
+        assert!(!session.doc.body[0].as_para().unwrap().objects[0].is_decorative());
+    }
+
+    #[test]
     fn object_description_commits_only_while_the_object_is_selected() {
         let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
         app.run("insert.shape", json!({"kind": "ellipse"})).unwrap();
