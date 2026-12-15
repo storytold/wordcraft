@@ -31,6 +31,7 @@ struct ElsewhereContext {
     before_doc: Option<RunSnapshot>,
     blocks_before: Option<std::collections::BTreeMap<String, Fragment>>,
     default_language_before: Option<String>,
+    default_no_proof_before: Option<bool>,
     pending_application_change_before: bool,
     /// The tracked move the command would have dropped, put back when it fails.
     move_before: Option<crate::cmd::moves::PendingMove>,
@@ -240,6 +241,7 @@ impl Session {
         // A rejected command must not persist a new proofing default, including a rejection
         // by the protected-region check after its handler has succeeded. Undo stays document-only.
         let default_language_before = self.prefs.default_language.clone();
+        let default_no_proof_before = self.prefs.default_no_proof;
         // Set As Default queues its template change; the outermost command writes the queue below,
         // only if it succeeds. A nested command that succeeds hands its queue up to the command
         // that ran it, so a macro failing after a Set As Default leaves the template alone.
@@ -284,7 +286,7 @@ impl Session {
             self.edit_after = edit_after_before;
             self.pending_template = template_before;
             return self.finish_elsewhere(
-                ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before, move_before },
+                ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, default_no_proof_before, pending_application_change_before, move_before },
                 result,
             );
         }
@@ -321,6 +323,7 @@ impl Session {
                 self.pending_ime_application_change = pending_application_change_before;
                 self.autocap = None;
                 self.prefs.default_language = default_language_before;
+                self.prefs.default_no_proof = default_no_proof_before;
                 if let Some(epoch) = ime_epoch_before {
                     self.ime_body_epoch = epoch;
                 }
@@ -616,7 +619,16 @@ impl Session {
     /// as it was (opening a document is no edit to undo there). Failed: the documents the command opened close again and the first document is
     /// active and as it was.
     fn finish_elsewhere(&mut self, context: ElsewhereContext, result: Result<Value, CmdError>) -> Result<Value, CmdError> {
-        let ElsewhereContext { home, mark, before_doc, blocks_before, default_language_before, pending_application_change_before, move_before } =
+        let ElsewhereContext {
+            home,
+            mark,
+            before_doc,
+            blocks_before,
+            default_language_before,
+            default_no_proof_before,
+            pending_application_change_before,
+            move_before,
+        } =
             context;
         // Another document is a state change the input method has to see, never an IME edit.
         self.ime_edit_outcome = ImeEditOutcome::default();
@@ -634,6 +646,7 @@ impl Session {
                 self.pending_ime_application_change = pending_application_change_before;
                 self.autocap = None;
                 self.prefs.default_language = default_language_before;
+                self.prefs.default_no_proof = default_no_proof_before;
                 if self.is_open(home) {
                     let _ = self.switch_to(home);
                     let opened: Vec<u64> = self.order.iter().copied().filter(|d| *d >= mark && *d != home).collect();
