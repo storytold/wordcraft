@@ -15,7 +15,7 @@ use serde_json::json;
 use wordcraft_doc::{Pos, StoryRef};
 use wordcraft_engine::CommentViewMode;
 
-use super::{DocLayout, WordApp, comment_mark};
+use super::{CommentDisplay, DocLayout, WordApp, comment_mark};
 
 /// Part key family for each collapsed margin comment indicator (indexed by comment id).
 const INDICATOR: PartKey = PartKey::new("comment-indicator");
@@ -123,10 +123,8 @@ impl Component for CommentIndicators {
             if hovered {
                 draw.fill(&PaintShape::Rect(item.rect, corner), style.hover);
             }
-            if item.active {
-                draw.stroke(&PaintShape::Rect(item.rect, corner), StrokeWidth::Medium, style.accent);
-            }
-            let color = if item.active { style.accent } else { style.muted };
+            let (color, stroke_width) = if item.active { (style.accent, StrokeWidth::Medium) } else { (style.muted, StrokeWidth::Thin) };
+            draw.stroke(&PaintShape::Rect(item.rect, corner), stroke_width, color);
             let icon_rect = Rect::from_center_size(item.rect.center(), Vec2::splat(style.icon_side));
             draw.icon(icon_rect, &IconSpec::svg(IconId::new("comment")).color(color));
         }
@@ -145,18 +143,21 @@ impl Component for CommentIndicators {
     }
 }
 
-/// Shows compact speech-bubble indicators in the trailing margin of each page whenever comments are
-/// present and markup/comments are enabled, while margin balloons are hidden (either Show Comments
-/// is toggled off or comments are shown in List mode).
+/// Shows compact speech-bubble indicators in the trailing margin of each page for comments whose
+/// margin balloon is not currently displayed (Show Comments toggled off, List mode, or excluded by
+/// `CommentDisplay::Selected`).
 pub(super) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &PageBody<'_>) {
     let s = &app.session;
     if !s.view.show_markup || !s.prefs.markup.comments || s.doc.comments.is_empty() {
         return;
     }
-    // When margin balloons are already visible beside the page, indicators are redundant.
-    if s.balloons_shown() && s.view.show_comments {
+    let balloons_active = s.balloons_shown() && s.view.show_comments;
+    let only_selected_balloon = s.prefs.markup.comment_display == CommentDisplay::Selected;
+    // When every comment already has a margin balloon beside the page, indicators are redundant.
+    if balloons_active && !only_selected_balloon {
         return;
     }
+    let visible_balloon_id = if balloons_active { super::geometry::shown_comment(app) } else { None };
     let env = craft::ui::runtime::env::Env::of(ui);
     let rtl = env.direction.is_rtl();
     let side = env.tokens.size.control.sm;
@@ -175,7 +176,7 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
     for (id, pos) in wordcraft_engine::cmd::review::comment_list(s) {
         let Some(pos) = pos else { continue };
         let Some(c) = comments_by_id.get(&id) else { continue };
-        if is_reply(c) {
+        if is_reply(c) || visible_balloon_id == Some(id) {
             continue;
         }
         let Some(caret) = layout.caret_on(&pos, s.page_hint) else { continue };

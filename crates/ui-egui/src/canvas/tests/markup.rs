@@ -1779,3 +1779,101 @@ fn hiding_comments_shows_clickable_margin_indicator_that_reopens_and_selects_bal
     let goto = h.get_by_role_and_label(Role::Button, "Go to");
     assert!(goto.is_focused(), "clicking a List-mode indicator focuses the read-only card's Go to button");
 }
+
+/// #10943: inactive margin indicators paint a subtle neutral outline in addition to their muted icon,
+/// while the active indicator uses the accent stroke.
+#[test]
+fn inactive_margin_indicator_paints_subtle_outline_and_active_uses_accent_stroke() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT;
+
+    fn collect_strokes(shape: &egui::Shape, target: Rect, out: &mut Vec<egui::Stroke>) {
+        match shape {
+            egui::Shape::Vec(children) => children.iter().for_each(|s| collect_strokes(s, target, out)),
+            egui::Shape::PaintChunk(chunk) => chunk.iter().for_each(|c| collect_strokes(&c.shape, target, out)),
+            egui::Shape::Rect(rect)
+                if rect.stroke.width > 0.0
+                    && rect.fill == Color32::TRANSPARENT
+                    && (rect.rect.min - target.min).length() < 1.0
+                    && (rect.rect.max - target.max).length() < 1.0 =>
+            {
+                out.push(rect.stroke);
+            }
+            _ => {}
+        }
+    }
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Alpha and Beta")), Default::default());
+    a.run("select.text", json!({"text": "Alpha"})).unwrap();
+    a.run("review.newComment", json!({"text": "First"})).unwrap();
+    a.run("select.text", json!({"text": "Beta"})).unwrap();
+    a.run("review.newComment", json!({"text": "Second"})).unwrap();
+    a.run("caret.set", json!({"pos": {"block": 0, "off": 2}})).unwrap();
+    a.run("review.showComments", json!({"value": false})).unwrap();
+
+    let h = window(a);
+    let indicator_node = |label: &str| {
+        h.query_all_by_role(Role::Button)
+            .find(|n| n.accesskit_node().label().is_some_and(|l| l.contains(label)))
+            .unwrap_or_else(|| panic!("indicator for {label}"))
+    };
+    let active = indicator_node("First");
+    let inactive = indicator_node("Second");
+    assert_eq!(active.accesskit_node().is_selected(), Some(true));
+    assert_ne!(inactive.accesskit_node().is_selected(), Some(true));
+
+    let strokes_for = |target: Rect| {
+        let mut strokes = Vec::new();
+        for clipped in &h.output().shapes {
+            collect_strokes(&clipped.shape, target, &mut strokes);
+        }
+        strokes
+    };
+    let active_strokes = strokes_for(active.rect());
+    let inactive_strokes = strokes_for(inactive.rect());
+    assert_eq!(active_strokes.len(), 1, "active indicator has one outline stroke: {active_strokes:?}");
+    assert_eq!(inactive_strokes.len(), 1, "inactive indicator has one outline stroke: {inactive_strokes:?}");
+    assert!(
+        inactive_strokes[0].width > 0.0 && inactive_strokes[0].width < active_strokes[0].width,
+        "inactive outline ({:?}) is thinner than active accent outline ({:?})",
+        inactive_strokes[0],
+        active_strokes[0]
+    );
+    assert_ne!(inactive_strokes[0].color, active_strokes[0].color, "inactive outline uses neutral color rather than accent");
+}
+
+/// #10943: with `commentDisplay: "selected"`, comments excluded from balloon collection still show
+/// margin indicators, without duplicating the comment whose balloon is visible.
+#[test]
+fn selected_only_display_shows_indicators_for_other_comments_without_duplicating_visible_balloon() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT;
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Alpha and Beta")), Default::default());
+    a.run("select.text", json!({"text": "Alpha"})).unwrap();
+    let alpha = a.run("review.newComment", json!({"text": "First"})).unwrap()["id"].as_u64().unwrap() as u32;
+    a.run("select.text", json!({"text": "Beta"})).unwrap();
+    let beta = a.run("review.newComment", json!({"text": "Second"})).unwrap()["id"].as_u64().unwrap() as u32;
+    a.run("review.trackingOptions", json!({"commentDisplay": "selected"})).unwrap();
+    a.run("caret.set", json!({"pos": {"block": 0, "off": 2}})).unwrap();
+
+    let mut h = window(a);
+    select_balloon_card(&mut h, alpha);
+    steps(&mut h, 2);
+
+    let indicator_rect = |h: &H, label: &str| {
+        h.query_all_by_role(Role::Button).find(|n| n.accesskit_node().label().is_some_and(|l| l.contains(label))).map(|n| n.rect())
+    };
+
+    assert_eq!(h.state().canvas.balloon_rects.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![alpha]);
+    assert!(indicator_rect(&h, "First").is_none(), "visible balloon Alpha must not also show an indicator");
+    let beta_rect = indicator_rect(&h, "Second").expect("excluded comment Beta keeps a margin indicator");
+
+    click_at(&mut h, beta_rect.center());
+    steps(&mut h, 3);
+
+    assert_eq!(h.state().canvas.selected_balloon(), Some(beta));
+    assert_eq!(h.state().canvas.balloon_rects.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![beta]);
+    assert!(indicator_rect(&h, "Second").is_none(), "newly visible balloon Beta hides its indicator");
+    assert!(indicator_rect(&h, "First").is_some(), "hidden comment Alpha now shows a margin indicator");
+}

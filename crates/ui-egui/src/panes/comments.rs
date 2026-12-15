@@ -36,7 +36,7 @@ pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
             let mut card_focus = None;
             let box_out = GroupBox::new(author, None)
                 .id_salt(("comment_card", document, id))
-                .show(ui, |ui, _| card_focus = Some(card(app, ui, &ctx, document, id, &c, kept_draft)));
+                .show(ui, |ui, _| card_focus = card(app, ui, &ctx, document, id, &c, kept_draft));
             if reveal {
                 box_out.response.scroll_to_me(Some(egui::Align::Center));
                 if let Some(target) = card_focus
@@ -51,7 +51,7 @@ pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
 
 /// One comment's card: its time and state, its text, and its actions. Returns a focusable control id
 /// for the card so callers can focus read-only cards without requiring edit mode.
-fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: u32, c: &Value, kept_draft: Option<u32>) -> egui::Id {
+fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: u32, c: &Value, kept_draft: Option<u32>) -> Option<egui::Id> {
     let when = app.session.doc.comments.get(&id).map(crate::local_time::comment_time).unwrap_or_default();
     let resolved = c.get("resolved").and_then(Value::as_bool).unwrap_or(false);
     Row::new().wrap(true).show(ui, |ui, _| {
@@ -93,7 +93,7 @@ fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: 
     if replying && reply_field(app, ui, document, id) {
         ui.data_mut(|d| d.remove::<bool>(open_key));
     }
-    goto_id.expect("Go to button is always shown")
+    goto_id
 }
 
 /// What has been typed in the pane's comment and reply fields but not yet written to the document (#1348).

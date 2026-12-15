@@ -87,9 +87,9 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         });
         let mode = app.session.view.comments_mode;
         let pane = app.session.view.comments_pane;
-        let contextual_active = app.session.view.show_comments && app.session.view.show_markup && mode == CommentViewMode::Contextual && !pane;
-        let list_active = pane || (app.session.view.show_comments && mode == CommentViewMode::List);
-        let shown = contextual_active || list_active;
+        let contextual_active = mode == CommentViewMode::Contextual;
+        let list_active = mode == CommentViewMode::List;
+        let shown = pane || (app.session.view.show_comments && (app.session.view.show_markup || list_active));
         let mut show_comments = SplitButton::<u8>::command(
             CommandRef::new("review.showComments"),
             SplitMenu::Body(Box::new(move |ui, _| {

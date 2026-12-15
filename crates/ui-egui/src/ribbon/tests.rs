@@ -2472,3 +2472,33 @@ fn the_shapes_menu_inserts_every_shape_kind() {
         assert_shape_click_and_undo(&mut h, at, label, kind);
     }
 }
+
+/// #10943: the Review › Show Comments dropdown marks the preferred `comments_mode` even when
+/// `review.showComments` opens the fallback Comments pane (e.g. with Inline balloons).
+#[test]
+fn show_comments_dropdown_marks_preferred_mode_when_fallback_pane_opens() {
+    use egui::accesskit::Toggled;
+    use wordcraft_engine::CommentViewMode;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Review me")), crate::Services::default());
+    app.run("review.trackingOptions", json!({"balloons": "inline"})).unwrap();
+    let mut h = tab_harness(app, "Review");
+
+    click_button(&mut h, "Show Comments options");
+    click_row(&mut h, "Contextual");
+    assert_eq!(h.state().session.view.comments_mode, CommentViewMode::Contextual);
+    assert!(h.state().session.view.comments_pane, "inline balloons open the fallback Comments pane");
+
+    click_button(&mut h, "Show Comments options");
+    assert_eq!(h.get(menu_row("Contextual")).accesskit_node().toggled(), Some(Toggled::True));
+    assert_eq!(h.get(menu_row("List")).accesskit_node().toggled(), Some(Toggled::False));
+
+    // Hiding comments keeps the preferred mode marked in the dropdown.
+    click_row(&mut h, "List");
+    assert_eq!(h.state().session.view.comments_mode, CommentViewMode::List);
+    h.state_mut().run("review.showComments", json!({"value": false})).unwrap();
+    crate::test_harness::frames(&mut h, 3);
+    click_button(&mut h, "Show Comments options");
+    assert_eq!(h.get(menu_row("Contextual")).accesskit_node().toggled(), Some(Toggled::False));
+    assert_eq!(h.get(menu_row("List")).accesskit_node().toggled(), Some(Toggled::True));
+}
