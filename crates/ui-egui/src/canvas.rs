@@ -908,15 +908,18 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
     }
 }
 
-/// How many Copy and Cut routed to the page `page` this pass came with an event of the pass. Read before the page
-/// view takes them; an edit a menu or ribbon pick queued for this pass (`keys::queue_edit`) has no place (#10737).
+/// How many Copy and Cut (Shift+Delete cuts too) routed to the page `page` this pass came with an event of the pass.
+/// Read before the page view takes them; an edit a menu or ribbon pick queued for this pass (`keys::queue_edit`) has
+/// no place (#10737).
 fn user_clips(ctx: &egui::Context, page: Option<egui::Id>) -> usize {
+    use craft::behavior::intent::Granularity;
     use craft::ui::runtime::keys::{Intent, intents_of};
     let Some(page) = page else { return 0 };
     let mut intents = intents_of(ctx, Some(page), false);
-    std::iter::from_fn(|| intents.take_where_placed(|i| matches!(i, Intent::Edit(EditCommand::Copy | EditCommand::Cut))))
-        .filter(|(_, place)| place.is_some())
-        .count()
+    let clip = |i: &Intent| {
+        matches!(i, Intent::Edit(EditCommand::Copy | EditCommand::Cut) | Intent::Delete { forward: true, by: Granularity::Unit, shift: true, .. })
+    };
+    std::iter::from_fn(|| intents.take_where_placed(clip)).filter(|(_, place)| place.is_some()).count()
 }
 
 /// The page view and everything shown over it.
