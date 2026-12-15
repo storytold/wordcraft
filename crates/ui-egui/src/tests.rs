@@ -4487,6 +4487,79 @@ fn pasted_picture_inserts_only_when_the_page_is_the_edit_target() {
     assert_eq!(object_count(h.state_mut()), 2);
 }
 
+/// #7738: pictures from a file drop and clipboard paste start inline and can be
+/// dragged to other text without changing their wrapping.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dropped_and_pasted_cell_pictures_drag_to_text_and_reopen_inline() {
+    use wordcraft_doc::para::{InlineObject, Wrap};
+    use wordcraft_doc::{Block, Document, Path, Pos, StoryRef, Table};
+    use wordcraft_engine::io;
+
+    for file_drop in [true, false] {
+        let mut doc = Document::from_text("Body destination");
+        doc.body.push(Arc::new(Block::Table(Table::new(1, 2, 300.0))));
+        let source = Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 0 };
+        let other_cell = Pos { story: StoryRef::Body, path: Path(vec![1, 0, 1, 0]), off: 0 };
+        let mut app = WordApp::new(Session::new(doc), Default::default());
+        app.run("caret.set", json!({"pos": other_cell})).unwrap();
+        app.run("text.insert", json!({"text": "Cell destination"})).unwrap();
+        app.run("caret.set", json!({"pos": source})).unwrap();
+        let mut h = paste_harness(app);
+
+        let image = image::RgbaImage::from_pixel(80, 56, image::Rgba([200, 30, 30, 255]));
+        let png = wordcraft_geom::picture::encode_png(&image::DynamicImage::ImageRgba8(image)).unwrap();
+        if file_drop {
+            let path = std::env::temp_dir().join(format!("wordcraft-7738-drop-{}.png", std::process::id()));
+            std::fs::write(&path, png).unwrap();
+            drop_files(h.state_mut(), vec![DroppedFile { path: Some(path.clone()), name: "picture.png".into(), bytes: None, handle: None }]);
+            h.run_steps(3);
+            std::fs::remove_file(path).unwrap();
+        } else {
+            offer_paste(&h.ctx, png);
+            h.run_steps(3);
+        }
+        let app = h.state_mut();
+        let Some(InlineObject::Image { float, .. }) = app.session.doc.para_at(&source).and_then(|p| p.object_at(source.off)) else {
+            panic!("the drop or paste must insert a picture in the source cell");
+        };
+        assert_eq!(float.wrap, Wrap::Inline);
+        let undo_depth = app.session.undo_depth();
+        let target = Pos { off: 5, ..if file_drop { other_cell } else { Pos::body(0, 0) } };
+        let hit = app.session.layout().object(&source, 0).unwrap();
+        let from = canvas::page_to_screen(app, hit.page, hit.rect.x + hit.rect.w / 2.0, hit.rect.y + hit.rect.h / 2.0).unwrap();
+        let caret = app.session.layout().caret_on(&target, 0).unwrap();
+        let to = canvas::page_to_screen(app, caret.page, caret.x, caret.top + caret.height / 2.0).unwrap();
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.event(egui::Event::PointerMoved(from));
+        h.run_steps(1);
+        h.event(button(from, true));
+        h.run_steps(1);
+        h.event(egui::Event::PointerMoved(to));
+        h.run_steps(2);
+        h.event(button(to, false));
+        h.run_steps(3);
+
+        let app = h.state_mut();
+        let (moved, _) = wordcraft_engine::cmd::objects::selected(&app.session).unwrap();
+        assert_eq!(moved.path, target.path);
+        assert!(app.session.doc.para_at(&source).unwrap().objects.is_empty());
+        assert_eq!(app.session.undo_depth(), undo_depth + 1);
+        let saved = io::save_bytes("cell-picture.docx", &app.session.doc).unwrap();
+        let reopened = io::open_bytes("cell-picture.docx", &saved).unwrap();
+        let Some(InlineObject::Image { float, .. }) = reopened.para_at(&moved).and_then(|p| p.object_at(moved.off)) else {
+            panic!("the picture must reopen at its new text position");
+        };
+        assert_eq!(float.wrap, Wrap::Inline);
+        assert!(reopened.para_at(&source).unwrap().objects.is_empty());
+
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(matches!(app.session.doc.para_at(&source).and_then(|p| p.object_at(source.off)), Some(InlineObject::Image { .. })));
+        assert!(app.session.doc.para_at(&target).unwrap().objects.is_empty());
+    }
+}
+
 fn paste_harness(a: WordApp) -> egui_kittest::Harness<'static, WordApp> {
     use craft::platform::clipboard::Clipboard;
     let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(LatePaste::default()));

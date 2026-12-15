@@ -179,6 +179,76 @@ fn drag_floating_picture(wrap: &str, header: bool, preselect: bool) {
     assert!(moved.is_some_and(|after| (after.x - before.x).abs() > 1.0 || (after.y - before.y).abs() > 1.0), "{wrap}: {before:?} -> {moved:?}");
 }
 
+/// #7738: the picture can move by dragging while its saved anchor remains in the same cell.
+#[test]
+fn dragging_a_floating_picture_keeps_its_body_cell_anchor_on_save() {
+    use egui::{Event, PointerButton};
+    use wordcraft_doc::para::{Anchor, Float, InlineObject, Wrap};
+    use wordcraft_doc::{Block, Document, Path, Table};
+    use wordcraft_engine::{Session, io};
+
+    let mut doc = Document::from_text("Body text");
+    doc.body.push(std::sync::Arc::new(Block::Table(Table::new(1, 1, 300.0))));
+    let pos = Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 0 };
+    let image = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(image), image::ImageFormat::Png).unwrap();
+    let media = doc.add_media(png, "png");
+    let picture = InlineObject::Image {
+        media,
+        w: 80.0,
+        h: 40.0,
+        alt: "Cell picture".into(),
+        float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 60.0, y: 12.0, ..Default::default() },
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    doc.insert_object(&pos, picture, &Default::default()).unwrap();
+
+    let mut app = WordApp::new(Session::new(doc), Default::default());
+    let before = app.session.layout().object(&pos, 0).unwrap().rect;
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    steps(&mut h, 6);
+    let (x, y) = (before.x + before.w / 2.0, before.y + before.h / 2.0);
+    let from = page_to_screen(h.state_mut(), 0, x, y).expect("the cell picture is on screen");
+    let to = page_to_screen(h.state_mut(), 0, x + 55.0, y + 18.0).expect("the drop is on screen");
+    let button = |at, pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.event(Event::PointerMoved(from));
+    h.event(button(from, true));
+    h.app_frame();
+    for k in 1..=4 {
+        h.event(Event::PointerMoved(from + (to - from) * (k as f32 / 4.0)));
+        h.app_frame();
+    }
+    h.event(button(to, false));
+    steps(&mut h, 3);
+
+    let app = h.state_mut();
+    let moved = app.session.layout().object(&pos, 0).expect("picture remains at its table-cell anchor").rect;
+    assert!(moved.x > before.x + 25.0 && moved.y > before.y + 8.0, "{before:?} -> {moved:?}");
+    let saved = io::save_bytes("cell-picture.docx", &app.session.doc).unwrap();
+    let reopened = io::open_bytes("cell-picture.docx", &saved).unwrap();
+    let Some(InlineObject::Image { alt, float, .. }) = reopened.para_at(&pos).and_then(|p| p.object_at(pos.off)) else {
+        panic!("the picture must reopen in the same cell");
+    };
+    assert_eq!(alt, "Cell picture");
+    assert!(!float.outside_cell);
+    assert_eq!(float.wrap, Wrap::InFrontOfText);
+    let saved_rect = Session::new(reopened).layout().object(&pos, 0).unwrap().rect;
+    assert!((saved_rect.x - moved.x).abs() < 0.5 && (saved_rect.y - moved.y).abs() < 0.5);
+
+    app.run("edit.undo", json!({})).unwrap();
+    let undone = app.session.layout().object(&pos, 0).unwrap().rect;
+    assert_eq!(undone, before);
+}
+
 /// 0.5 cm in points.
 const HALF_CM: f32 = 72.0 * 0.5 / 2.54;
 
