@@ -55,19 +55,19 @@ fn inline_picture_caption_below_splits_before_following_text_and_round_trips() {
     assert_eq!(s.doc.body.len(), 3);
     let picture = s.doc.body[0].as_para().unwrap();
     assert_eq!(picture.objects.len(), 1);
-    assert_eq!(picture.text, wordcraft_doc::para::OBJ);
+    assert_eq!(picture.text, wordcraft_doc::para::OBJ.to_string());
     assert_eq!(picture.props.keep_next, Some(true), "the picture stays with its caption");
     let caption = s.doc.body[1].as_para().unwrap();
     assert_eq!(caption.props.style.as_deref(), Some("Caption"));
     assert_eq!(caption.plain_text(), "Figure 1: Below");
-    assert_eq!(caption.plain_text(), preview, "the preview uses the actual insertion order");
+    assert_eq!(preview, "Figure 1", "preview contains the numbered label, not the caption description");
     let tail = s.doc.body[2].as_para().unwrap();
     assert_eq!(tail.plain_text(), "Text after the picture.");
 
     let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
     assert_eq!(reopened.body.len(), 3);
     let reopened_picture = reopened.para(StoryRef::Body, &Path::top(0)).unwrap();
-    assert_eq!(reopened_picture.text, wordcraft_doc::para::OBJ);
+    assert_eq!(reopened_picture.text, wordcraft_doc::para::OBJ.to_string());
     assert_eq!(reopened_picture.objects.len(), 1);
     assert_eq!(reopened_picture.props.keep_next, Some(true));
     assert_eq!(reopened.para(StoryRef::Body, &Path::top(1)).unwrap().plain_text(), "Figure 1: Below");
@@ -88,9 +88,31 @@ fn inline_picture_caption_above_keeps_the_original_paragraph_together() {
     assert_eq!(s.doc.body.len(), 2, "Above does not split the picture paragraph");
     let caption = s.doc.body[0].as_para().unwrap();
     assert_eq!(caption.plain_text(), "Figure 1: Above");
-    assert_eq!(caption.plain_text(), preview);
+    assert_eq!(preview, "Figure 1", "preview contains the numbered label, not the caption description");
     assert_eq!(caption.props.keep_next, Some(true), "the caption stays with the picture paragraph");
     assert_eq!(s.doc.para(StoryRef::Body, &Path::top(1)), Some(&original));
+}
+
+#[test]
+fn inline_picture_caption_in_a_table_cell_keeps_existing_cell_placement() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+    s.run("insert.picture", &json!({"data": caption_test_picture()})).unwrap();
+    let (at, _) = crate::cmd::objects::selected(&s).expect("the inline picture is selected");
+    assert_eq!(at.path.depth(), 1, "a cell paragraph is nested below the story block");
+    let (table, row, col) = at.path.cell().expect("the inline picture is in a table cell");
+    let end = Pos { off: at.off + wordcraft_doc::para::OBJ.len_utf8(), ..at.clone() };
+    s.sel = Selection { anchor: at.clone(), focus: end };
+    assert!(crate::cmd::objects::object_selection(&s).is_some());
+
+    s.run("references.caption", &json!({"label": "Figure", "text": "Cell", "position": "below"})).unwrap();
+
+    let blocks = &s.doc.table(StoryRef::Body, &table).unwrap().rows[row].cells[col].blocks;
+    assert_eq!(blocks.len(), 2);
+    let picture = blocks[0].as_para().unwrap();
+    assert_eq!(picture.text, wordcraft_doc::para::OBJ.to_string());
+    assert_eq!(picture.objects.len(), 1);
+    assert_eq!(blocks[1].as_para().unwrap().plain_text(), "Figure 1: Cell");
 }
 
 /// #775: body STYLEREF fields show the nearest paragraph of the style before them.

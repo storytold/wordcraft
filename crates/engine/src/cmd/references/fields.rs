@@ -105,7 +105,7 @@ fn caption_placement(s: &Session, v: &Value) -> CaptionPlacement {
     // existing placement for other objects and leave mid-paragraph semantics to a separate check.
     if let Some((pos, InlineObject::Image { float, .. })) = crate::cmd::objects::object_selection(s)
         && pos.story == StoryRef::Body
-        && pos.path.depth() == 1
+        && pos.path.depth() == 0
         && pos.off == 0
         && float.wrap == wordcraft_doc::para::Wrap::Inline
     {
