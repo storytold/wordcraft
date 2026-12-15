@@ -3,9 +3,6 @@ use super::{
     now_iso, p, para_block, pos_json, sel_result,
 };
 
-/// The most lines (paragraphs) a comment can hold.
-const MAX_COMMENT_LINES: usize = 10_000;
-
 pub(super) fn new_comment(s: &mut Session, v: &Value) -> CmdResult {
     let text = p::line_feeds(p::str(v, "text").unwrap_or(""));
     let (a, b) = s.sel.ordered();
@@ -105,8 +102,9 @@ pub(super) fn edit_comment(s: &mut Session, v: &Value) -> CmdResult {
     let id = p::u64(v, "id").and_then(|x| u32::try_from(x).ok()).ok_or_else(|| CmdError::Params("`id` required".into()))?;
     let text = p::line_feeds(p::req_str(v, "text")?);
     let part = s.doc.comments.get(&id).map(|c| c.part).ok_or_else(|| CmdError::Params("no such comment".into()))?;
-    if text.split('\n').count() > MAX_COMMENT_LINES {
-        return Err(CmdError::Params(format!("a comment holds at most {MAX_COMMENT_LINES} lines")));
+    const MAX_PARAGRAPHS: usize = 10_000;
+    if text.matches('\n').nth(MAX_PARAGRAPHS - 1).is_some() {
+        return Err(CmdError::Params(format!("a comment can have at most {MAX_PARAGRAPHS} paragraphs")));
     }
     let blocks = text.split('\n').map(|l| para_block(Paragraph::with_text(l.trim_end_matches('\r'), Default::default()))).collect();
     s.doc.set_story(StoryRef::Part(part), blocks)?;

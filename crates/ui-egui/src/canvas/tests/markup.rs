@@ -237,6 +237,63 @@ fn the_rulers_span_the_caret_page_in_multiple_pages() {
     assert!(!within_y(&h, rects[0]), "page 1 is in the row above");
 }
 
+/// #10908: scrolling the caret's page out of view keeps the rulers shown over the visible page
+/// instead of leaving the ruler strips blank.
+#[test]
+fn rulers_stay_shown_when_caret_page_is_scrolled_out_of_view() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "One"})).unwrap();
+    for text in ["Two", "Three"] {
+        a.run("insert.pageBreak", json!({})).unwrap();
+        a.run("text.insert", json!({"text": text})).unwrap();
+    }
+    a.run("view.ruler", json!({"value": true})).unwrap();
+    a.run("edit.goto", json!({"page": 1})).unwrap();
+    let mut h = window(a);
+    h.run_steps(4);
+    assert_eq!(h.state().session.page_hint, 0);
+    assert!(h.query_by_label("Left Margin").is_some(), "rulers show initially on page 1");
+
+    // Scroll down until page 1 is no longer in `shown.pages`, leaving the caret on page 1.
+    let page_h = h.state().canvas.shown.pages[0].rect.height();
+    h.state_mut().canvas.view.offset.1 += f64::from(page_h) * 1.5;
+    h.run_steps(4);
+    assert_eq!(h.state().session.page_hint, 0, "caret remains on page 1");
+    assert!(h.state().canvas.shown.pages.iter().all(|p| p.page != 0), "page 1 is scrolled out of view");
+
+    let visible = h.state().canvas.shown.pages[0].rect;
+    let left = h.query_by_label("Left Margin").expect("left margin handle stays shown").rect().center().x;
+    let right = h.query_by_label("Right Margin").expect("right margin handle stays shown").rect().center().x;
+    assert!(visible.min.x <= left && left < right && right <= visible.max.x, "rulers align with the visible page");
+}
+
+/// The margin handles over a page of another section than the caret's are disabled, as `layout.margins` edits the
+/// caret's section: a drag there would follow the pointer and change nothing.
+#[test]
+fn margin_handles_of_another_sections_page_are_disabled() {
+    use egui_kittest::kittest::NodeT;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "One"})).unwrap();
+    a.run("layout.break", json!({"kind": "nextPage"})).unwrap();
+    a.run("text.insert", json!({"text": "Two"})).unwrap();
+    a.run("view.ruler", json!({"value": true})).unwrap();
+    a.run("edit.goto", json!({"page": 1})).unwrap();
+    let mut h = window(a);
+    h.run_steps(4);
+    assert_eq!(h.state().session.page_hint, 0);
+    assert!(!h.get_by_label("Left Margin").accesskit_node().is_disabled(), "the caret's own page edits its margins");
+
+    // Scroll to the second page, which is the next section, leaving the caret in the first.
+    let page_h = h.state().canvas.shown.pages[0].rect.height();
+    h.state_mut().canvas.view.offset.1 += f64::from(page_h) * 1.5;
+    h.run_steps(4);
+    assert_eq!(h.state().session.page_hint, 0, "caret remains on page 1");
+    assert!(h.state().canvas.shown.pages.iter().all(|p| p.page != 0), "page 1 is scrolled out of view");
+    let layout_sections: Vec<usize> = h.state_mut().session.layout().pages.iter().map(|p| p.section).collect();
+    assert_ne!(layout_sections[0], layout_sections[1], "the pages are in different sections");
+    assert!(h.get_by_label("Left Margin").accesskit_node().is_disabled(), "another section's margins are not editable");
+}
+
 /// Tab stops on the ruler: the corner selector picks the kind, a click sets a stop, dragging
 /// moves it, dragging it off clears it, and each gesture is one undo step.
 #[test]
@@ -433,6 +490,118 @@ fn selecting_a_balloon_emphasizes_its_own_commented_range() {
     assert!(comment_mark::ranges(h.state(), &layout).is_empty());
     assert!(backgrounds(h.state(), &layout).is_empty());
     assert!(ordinary.iter().all(|(rect, _)| !has_outline(&h, (0, *rect))));
+}
+
+/// #10108: with the Comments pane open, clicking into a card's text or its Go to picks that comment, so its range,
+/// and not its neighbour's on the same line, is outlined, and a live region says which text it is on. Clicking into a
+/// card leaves the caret alone; a click on the page drops the outline.
+#[test]
+fn picking_a_comment_in_the_pane_emphasizes_its_own_commented_range() {
+    use egui::accesskit::{Live, Role};
+    use egui_kittest::kittest::NodeT;
+
+    let words = ["Amber", "Violet"];
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Amber and Violet")), Default::default());
+    for word in words {
+        app.run("select.text", json!({"text": word})).unwrap();
+        app.run("review.newComment", json!({"text": format!("Note {word}")})).unwrap();
+    }
+    app.run("view.commentsPane", json!({"value": true})).unwrap();
+    app.session.set_selection(wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 0)));
+    let mut h = window(app);
+    let marks = |h: &mut H| {
+        let layout = h.state_mut().session.layout();
+        comment_mark::ranges(h.state(), &layout)
+    };
+    let heard = |h: &H| h.query_by(|n| n.role() == Role::Label && n.data().live() == Some(Live::Polite)).and_then(|n| n.accesskit_node().value());
+    assert!(marks(&mut h).is_empty(), "no comment is picked yet");
+    let caret = h.state().session.sel.clone();
+
+    let mut picked = Vec::new();
+    for word in words {
+        let field = h
+            .query_all_by_role_and_label(Role::MultilineTextInput, "Comment")
+            .chain(h.query_all_by_role_and_label(Role::TextInput, "Comment"))
+            .find(|n| n.value().is_some_and(|v| v.ends_with(word)))
+            .map(|n| n.rect().center())
+            .expect("the comment's card has its text field");
+        click_at(&mut h, field);
+        h.app_frame();
+        assert_eq!(h.state().session.sel, caret, "clicking into a card leaves the caret where it was");
+        let mark = marks(&mut h);
+        assert_eq!(mark.len(), 1, "the picked comment's range is outlined: {word}");
+        assert!(heard(&h).is_some_and(|said| said.contains(word)), "the live region names {word}: {:?}", heard(&h));
+        picked.push(mark[0]);
+    }
+    let (amber, violet) = (picked[0].1, picked[1].1);
+    assert!(amber.x + amber.w <= violet.x, "each pick outlines only its own word: {amber:?} then {violet:?}");
+
+    let page = h.state().canvas.page_rects().next().map(|(_, r)| r.center()).expect("a page is shown");
+    click_at(&mut h, page);
+    h.app_frame();
+    assert!(marks(&mut h).is_empty(), "a click on the page drops the outline");
+
+    h.get_all_by_label("Go to").min_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y)).expect("the first card's Go to").click();
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(marks(&mut h), vec![picked[0]], "Go to picks the first comment again");
+}
+
+/// #10108: each arrival of the focus at a picked comment's card, and each Go to, says again which text it is on, though
+/// the comment was already picked; the frames the focus stays in the card say nothing more.
+#[test]
+fn returning_to_a_picked_comment_announces_it_again() {
+    use egui::accesskit::{Live, Role};
+    use egui_kittest::kittest::NodeT;
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Amber and Violet")), Default::default());
+    app.run("select.text", json!({"text": "Amber"})).unwrap();
+    app.run("review.newComment", json!({"text": "Note Amber"})).unwrap();
+    app.run("view.commentsPane", json!({"value": true})).unwrap();
+    let mut h = window(app);
+    let heard = |h: &H| h.query_by(|n| n.role() == Role::Label && n.data().live() == Some(Live::Polite)).and_then(|n| n.accesskit_node().value());
+    let field = |h: &H| {
+        h.query_all_by_role_and_label(Role::MultilineTextInput, "Comment")
+            .chain(h.query_all_by_role_and_label(Role::TextInput, "Comment"))
+            .find(|n| n.value().is_some_and(|v| v.ends_with("Amber")))
+            .map(|n| n.rect().center())
+            .expect("the comment's card has its text field")
+    };
+    let at = field(&h);
+    click_at(&mut h, at);
+    h.app_frame();
+    assert!(heard(&h).is_some_and(|said| said.contains("Amber")), "the first visit is announced: {:?}", heard(&h));
+    h.state_mut().announcement = None;
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.state().announcement.is_none(), "the focus staying in the card says nothing more");
+
+    h.get_by_label("Go to").click();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(heard(&h).is_some_and(|said| said.contains("Amber")), "Go to on the picked comment says it again: {:?}", heard(&h));
+    h.state_mut().announcement = None;
+
+    let at = field(&h);
+    click_at(&mut h, at);
+    h.app_frame();
+    assert!(heard(&h).is_some_and(|said| said.contains("Amber")), "a return to the card says it again: {:?}", heard(&h));
+}
+
+/// #10108: Go to on a reply, which has no markers of its own, goes to the text of the comment it answers and outlines it.
+#[test]
+fn go_to_on_a_reply_goes_to_the_text_it_answers() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Amber and Violet")), Default::default());
+    app.run("select.text", json!({"text": "Violet"})).unwrap();
+    let root = app.run("review.newComment", json!({"text": "Note Violet"})).unwrap()["id"].clone();
+    app.run("review.reply", json!({"id": root, "text": "A reply"})).unwrap();
+    app.run("view.commentsPane", json!({"value": true})).unwrap();
+    app.session.set_selection(wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 0)));
+    let caret = app.session.sel.clone();
+    let mut h = window(app);
+    let reply = h.get_all_by_label("Go to").max_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y)).expect("the reply's Go to");
+    reply.click();
+    crate::test_harness::frames(&mut h, 3);
+    assert_ne!(h.state().session.sel, caret, "Go to moved the caret");
+    let layout = h.state_mut().session.layout();
+    assert_eq!(comment_mark::ranges(h.state(), &layout).len(), 1, "the text the reply answers is outlined");
 }
 
 /// Types `text` into the field that has the keyboard.
