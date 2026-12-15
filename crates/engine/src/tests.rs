@@ -2530,6 +2530,86 @@ fn paste_merge_uses_the_copied_documents_paragraph_style() {
 }
 
 #[test]
+fn paste_from_session_clipboard_across_documents_remaps_tracked_cell_merge_revisions() {
+    use wordcraft_doc::props::{CellMergeChange, CellProps, MergeMark, PropChange};
+    use wordcraft_doc::{Block, Document, Revision, RevisionKind, Table};
+
+    let revision = |author| Revision::new(RevisionKind::Format, author, "");
+    let mut source = Document::new();
+    source.revisions = vec![revision("Merge editor"), revision("First formatter"), revision("Last formatter")];
+    let merge = CellMergeChange { rev: 0, v_merge: Some(MergeMark::Restart), v_merge_orig: None };
+    let earliest = CellProps { merge_change: Some(merge), ..Default::default() };
+    let previous = CellProps {
+        fmt_change: PropChange::boxed(1, earliest),
+        merge_change: Some(CellMergeChange { rev: 99, ..merge }), // Out of range in source.
+        ..Default::default()
+    };
+    let mut table = Table::new(1, 2, 100.0);
+    table.rows[0].cells[0].blocks = vec![Arc::new(Block::Para(wordcraft_doc::Paragraph::with_text("a", Default::default())))];
+    table.rows[0].cells[1].blocks = vec![Arc::new(Block::Para(wordcraft_doc::Paragraph::with_text("b", Default::default())))];
+    table.rows[0].cells[0].props.fmt_change = PropChange::boxed(2, previous);
+    source.body = vec![Arc::new(Block::Table(table))];
+
+    let mut target = Document::from_text("Target");
+    target.revisions.push(revision("Destination editor"));
+
+    let mut s = Session::new(source);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    s.add_document(target);
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+
+    let pasted_table = s
+        .doc
+        .body
+        .iter()
+        .find_map(|b| match &**b {
+            Block::Table(t) => Some(t),
+            _ => None,
+        })
+        .expect("expected pasted table");
+    let current = pasted_table.rows[0].cells[0].props.fmt_change.as_ref().unwrap();
+    let previous = current.old.fmt_change.as_ref().unwrap();
+    let pasted_merge = previous.old.merge_change.unwrap();
+    assert_eq!(s.doc.revisions[0].author, "Destination editor");
+    assert_eq!(s.doc.revisions[pasted_merge.rev as usize].author, "Merge editor");
+    assert_eq!(pasted_merge.v_merge, merge.v_merge);
+    assert_eq!(s.doc.revisions[previous.rev as usize].author, "First formatter");
+    assert_eq!(s.doc.revisions[current.rev as usize].author, "Last formatter");
+    assert!(current.old.merge_change.is_none(), "out-of-range source revision must be dropped");
+
+    // Also verify pasteSpecial("formatted") and clipboard history item paste across documents.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.pasteSpecial", json!({"as": "formatted"}));
+    let pasted_table = s
+        .doc
+        .body
+        .iter()
+        .find_map(|b| match &**b {
+            Block::Table(t) => Some(t),
+            _ => None,
+        })
+        .expect("expected pasted table from pasteSpecial");
+    let pasted_merge = pasted_table.rows[0].cells[0].props.fmt_change.as_ref().unwrap().old.fmt_change.as_ref().unwrap().old.merge_change.unwrap();
+    assert_eq!(s.doc.revisions[pasted_merge.rev as usize].author, "Merge editor");
+
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.pasteClipboardItem", json!({"index": 0}));
+    let pasted_table = s
+        .doc
+        .body
+        .iter()
+        .find_map(|b| match &**b {
+            Block::Table(t) => Some(t),
+            _ => None,
+        })
+        .expect("expected pasted table from clip history");
+    let pasted_merge = pasted_table.rows[0].cells[0].props.fmt_change.as_ref().unwrap().old.fmt_change.as_ref().unwrap().old.merge_change.unwrap();
+    assert_eq!(s.doc.revisions[pasted_merge.rev as usize].author, "Merge editor");
+}
+
+#[test]
 fn pasted_rtf_sections_link_their_headers_to_the_previous() {
     // #1378: the RTF's own header part ids mean nothing in this document; a pasted section
     // break keeps its page but links its headers and footers to the previous section.
