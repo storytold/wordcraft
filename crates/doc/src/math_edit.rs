@@ -1109,6 +1109,10 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
         tidy(root);
         return None;
     }
+    if region.iter().any(|n| matches!(n, MNode::Run(r) if r.brk.is_some())) {
+        tidy(root);
+        return None;
+    }
     let text = to_linear(&region);
     if !latex && !builds(&text) {
         tidy(root);
@@ -1491,11 +1495,23 @@ pub fn delete_span(root: &mut Arg, span: &MathSpan) -> MathPos {
         let total = units(a);
         let (start, end) = (span.start.min(total), span.end.min(total));
         if start < end {
+            let prefix_break = match locate(a, start) {
+                Loc::Before(i) if node_start(a, i) == start && end < start + node_units(&a[i]) => match &a[i] {
+                    MNode::Run(r) => r.brk,
+                    _ => None,
+                },
+                _ => None,
+            };
             // Splitting at the start first leaves the end's unit offset where it was.
             let i = split_at(a, start);
             let j = split_at(a, end).min(a.len());
             if i < j {
                 a.drain(i..j);
+                if let Some(brk) = prefix_break
+                    && let Some(MNode::Run(r)) = a.get_mut(i)
+                {
+                    r.brk = Some(brk);
+                }
             }
         }
         // Tidy only the addressed argument so compatible adjacent runs earlier in an ancestor
@@ -1623,6 +1639,16 @@ mod tests {
         assert_eq!(p, MathPos::new(vec![], 1));
         assert_eq!(eq, vec![MNode::Run(MRun { brk: Some(0), ..MRun::new("ac") })]);
 
+        // Deleting a prefix keeps the break on the remaining part of that run.
+        let mut eq = vec![MNode::Run(MRun { brk: Some(2), ..MRun::new("abc") })];
+        delete_span(&mut eq, &MathSpan { path: vec![], start: 0, end: 1 });
+        assert_eq!(eq, vec![MNode::Run(MRun { brk: Some(2), ..MRun::new("bc") })]);
+
+        // Deleting the whole run removes its break without changing the next run's break.
+        let mut eq = vec![MNode::Run(MRun { brk: Some(2), ..MRun::new("abc") }), MNode::Run(MRun { brk: Some(4), ..MRun::new("de") })];
+        delete_span(&mut eq, &MathSpan { path: vec![], start: 0, end: 3 });
+        assert_eq!(eq, vec![MNode::Run(MRun { brk: Some(4), ..MRun::new("de") })]);
+
         // Copying a slice from the middle of a break-bearing run drops the leading break.
         let eq = vec![MNode::Run(MRun { brk: Some(0), ..MRun::new("abc") })];
         assert_eq!(span_nodes(&eq, &MathSpan { path: vec![], start: 1, end: 3 }), vec![MNode::Run(MRun::new("bc"))]);
@@ -1646,6 +1672,14 @@ mod tests {
         let p = insert_text(&mut eq, &MathPos::default(), "\\frac{a}{b}", TypeStyle::default());
         assert!(build_up(&mut eq, &p, true).is_some());
         assert!(matches!(eq[0], MNode::Frac { .. }));
+    }
+
+    #[test]
+    fn build_up_leaves_a_break_bearing_region_unchanged() {
+        let mut eq = vec![MNode::Run(MRun { brk: Some(2), ..MRun::new("a/b+c") })];
+        let original = eq.clone();
+        assert_eq!(build_up(&mut eq, &MathPos::new(vec![], 3), false), None);
+        assert_eq!(eq, original);
     }
 
     #[test]
