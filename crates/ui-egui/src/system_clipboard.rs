@@ -394,7 +394,10 @@ fn share_selection_at(app: &mut WordApp, ctx: &egui::Context, now: f64) {
             && match &l.text {
                 RecordedText::None => false,
                 RecordedText::Fresh(prev) => (&l.range, &l.column, prev) == (&current.range, &current.column, &text),
-                RecordedText::Stale { text: prev, range, column } => (range, column, prev) == (&current.range, &current.column, &text),
+                RecordedText::Stale { text: prev, range, column } => {
+                    prev == &text
+                        && ((range, column) == (&current.range, &current.column) || (&l.range, &l.column) == (&current.range, &current.column))
+                }
             }
     }) {
         current.published = last.published;
@@ -992,6 +995,42 @@ mod tests {
         share_selection(&mut a, &ctx);
         assert_eq!(primary.borrow().as_slice(), ["happy"]);
         assert_eq!(a.shared_selection.as_ref().map(|s| &s.text), Some(&RecordedText::Fresh("happy".into())));
+    }
+
+    /// #10998: if an unfocused edit shifts the selection's range while keeping its text, regaining
+    /// focus and formatting without changing the text still suppresses republishing.
+    #[test]
+    fn stale_window_suppresses_publish_after_shifted_geometry_and_same_text_format() {
+        let (mut a, primary, _) = app_with_primary();
+        let ctx = a.ctx.clone().unwrap();
+        a.run("document.setText", json!({"text": "happy world"})).unwrap();
+        let first = a.windows.shown();
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 6}, "focus": {"block": 0, "off": 11}})).unwrap();
+        a.new_window();
+        let second = a.windows.shown();
+
+        assert!(a.enter_window(first));
+        a.focus_window(first);
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["world"]);
+
+        // Second window inserts before the first window's selection, shifting its live geometry.
+        assert!(a.enter_window(second));
+        a.focus_window(second);
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 0}})).unwrap();
+        a.run("text.insert", json!({"text": "!"})).unwrap();
+
+        assert!(a.enter_window(first));
+        a.run("select.range", json!({"anchor": {"block": 0, "off": 7}, "focus": {"block": 0, "off": 12}})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert!(matches!(a.shared_selection.as_ref().map(|s| &s.text), Some(RecordedText::Stale { text, .. }) if text == "world"));
+
+        // Regaining focus and formatting bold before the first focused share pass does not republish.
+        a.focus_window(first);
+        a.run("format.bold", json!({})).unwrap();
+        share_selection(&mut a, &ctx);
+        assert_eq!(primary.borrow().as_slice(), ["world"]);
+        assert_eq!(a.shared_selection.as_ref().map(|s| &s.text), Some(&RecordedText::Fresh("world".into())));
     }
 
     /// #6473: the primary selection gets the text a copy would give, so symbol-font characters
