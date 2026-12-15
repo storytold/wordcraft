@@ -1343,6 +1343,27 @@ def span_manifest_self_test(lib, span_sources):
         assert read_fn_spans(['fn_spans', source, 'check_rels', 'src/lib.rs', snapshot])[2] is True, f'G1 {shadow}'
         refuses(f'G1 root {shadow} shadow minting through {module}', snapshot, source)
 
+    # G2: only the canonical spelling of a listed path is admitted. rustc
+    # resolves `x/../package.rs` through the filesystem, where a symlinked x
+    # reaches an unpinned file, so non-canonical spellings refuse. `..` is
+    # admitted only as a leading run: the real test companions reach
+    # tests/common/ as `../tests/common/...`, and stay admitted.
+    proof = '#[cfg(test)] fn proof() -> danger!{} {7}\n'
+    canonical = '#[path="package.rs"] mod package;\n' + SPAN_TARGET
+    assert r18(span_sources, canonical) == canonical.replace(SPAN_NEEDLE, '', 1), 'canonical #[path]'
+    for spelling in ('x/../package.rs', './package.rs', './/package.rs', 'x\\\\..\\\\package.rs'):
+        source = f'#[path="{spelling}"] mod package;\n' + proof + SPAN_TARGET
+        refuses(f'G2 #[path={spelling!r}]', span_sources, source)
+    for path in ('./src/lib.rs', 'src/x/../lib.rs', 'src//lib.rs'):
+        assert read_fn_spans(['fn_spans', lib, 'check_rels', path, span_sources])[2] is True, f'G2 request path {path}'
+    for path, target in (('src/glossary_descendant_tests.rs', '../tests/common/mod.rs'),
+                         ('src/glossary_tests.rs', '../tests/common/mod.rs'),
+                         ('src/resolution_tests.rs', '../tests/common/mod.rs'),
+                         ('src/zip_name_tests.rs', '../tests/common/raw_zip.rs')):
+        source = span_sources[path]
+        assert f'#[path = "{target}"]' in source, f'G2 leading-.. control moved: {path}'
+        assert read_fn_spans(['fn_spans', source, None, path, span_sources])[2] is False, f'G2 leading .. in {path}'
+
     for label, path, source, snapshot in span_manifest_cases():
         assert read_fn_spans(['fn_spans', source, 'check_rels', path, snapshot])[2] is True, label
         try:

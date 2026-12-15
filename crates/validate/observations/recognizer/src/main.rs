@@ -1119,9 +1119,22 @@ fn bare_cfg(attr: &Attribute, condition: &str) -> bool {
 // are relative to the snapshot root, and ambiguous or missing edges refuse.
 struct SpanSource<'a> {
     path: PathBuf,
+    // False when the request path was not already in canonical form.
+    canonical: bool,
     module_dir: PathBuf,
     sources: &'a serde_json::Map<String, Value>,
     observation_contract: Option<&'a Template>,
+}
+
+// A path spelled in canonical form: relative, '/'-separated, no backslash and
+// no empty or `.` segment, with `..` only as a leading run. rustc resolves a
+// spelling through the filesystem (`x/..` follows a symlinked `x`), so any
+// `..` after a named segment is refused instead of being collapsed lexically
+// onto a listed path (#10829 G2). A leading run climbs from the parent file's
+// own directory, and the snapshot key it reaches is itself hash-pinned; the
+// real corpus reaches tests/common/ that way (`../tests/common/mod.rs`).
+fn canonical_spelling(path: &str) -> bool {
+    !path.contains('\\') && path.split('/').skip_while(|part| *part == "..").all(|part| !matches!(part, "" | "." | ".."))
 }
 
 fn source_path(path: &FsPath) -> Option<PathBuf> {
@@ -1411,6 +1424,7 @@ impl SpanSurface<'_, '_> {
             && (!self.imports.glob || self.test_module && !self.imports.other_glob)
         {
             if let Ok(path) = syn::parse2::<LitStr>(mac.tokens.clone())
+                && canonical_spelling(&path.value())
                 && let Some(source) = self.source
                 && let Some(path) = include_path(&source.path, &path)
             {
@@ -1590,6 +1604,7 @@ impl SpanSurface<'_, '_> {
             [attr] => {
                 if let Meta::NameValue(meta) = &attr.meta
                     && let Expr::Lit(ExprLit { lit: Lit::Str(path), .. }) = &meta.value
+                    && canonical_spelling(&path.value())
                     && let Some(base) = if self.inline_modules.is_empty() { source.path.parent() } else { Some(dir.as_path()) }
                     && let Some(path) = source_path(&base.join(path.value()))
                 {
@@ -1911,6 +1926,7 @@ fn fn_spans_for(source: &str, target: Option<&str>, snapshot: Option<SpanSource<
     }
     scan_span_file(&mut state, &file, snapshot.as_ref())?;
     if let Some(snapshot) = &snapshot {
+        state.incomplete |= !snapshot.canonical;
         // A request directed at any file but the library root targets a
         // companion, so that file must be pinned as well.
         let child = snapshot.path != FsPath::new("src/lib.rs");
@@ -1961,6 +1977,7 @@ fn dispatch(cache: &mut Cache, value: Value) -> Check<Value> {
                     Value::String(target) => Some(target.as_str()),
                     _ => return Err("expected fn_spans target name".into()),
                 };
+                let canonical = canonical_spelling(path);
                 let path = source_path(FsPath::new(path)).ok_or("invalid span source path")?;
                 let module_dir = if path.file_name().is_some_and(|name| matches!(name.to_str(), Some("lib.rs" | "mod.rs" | "main.rs"))) {
                     path.parent().unwrap_or(FsPath::new("")).to_path_buf()
@@ -1968,7 +1985,7 @@ fn dispatch(cache: &mut Cache, value: Value) -> Check<Value> {
                     path.with_extension("")
                 };
                 let contract = if path == FsPath::new("src/lib.rs") { None } else { snapshot_contract(sources)? };
-                let snapshot = SpanSource { path, module_dir, sources, observation_contract: contract.as_ref() };
+                let snapshot = SpanSource { path, canonical, module_dir, sources, observation_contract: contract.as_ref() };
                 fn_spans_for(source, target, Some(snapshot))
             }
             _ => Err("expected fn_spans request".into()),
@@ -2122,6 +2139,41 @@ mod cache_tests {
 #[cfg(test)]
 mod fn_spans_tests {
     use super::*;
+
+    // #10829 G2: a path spelling that is not already canonical refuses
+    // instead of collapsing onto a listed file, since rustc follows it on disk.
+    // Only a leading `..` run is admitted.
+    #[test]
+    fn non_canonical_path_spellings_are_incomplete() {
+        for path in ["package.rs", "src/package.rs", "tests/common/mod.rs", "../tests/common/mod.rs", "../../x.rs"] {
+            assert!(canonical_spelling(path), "{path}");
+        }
+        for path in [
+            "x/../package.rs",
+            "./package.rs",
+            ".//package.rs",
+            "src//package.rs",
+            "src/.",
+            "/src/lib.rs",
+            "src\\package.rs",
+            "",
+            "src/",
+            "../x/../package.rs",
+            "../.",
+            "..//x.rs",
+        ] {
+            assert!(!canonical_spelling(path), "{path}");
+        }
+        let incomplete = |path: &str| {
+            let source = "fn check_rels() {}\n";
+            let request = json!(["fn_spans", source, "check_rels", path, {"src/lib.rs": source}]);
+            dispatch(&mut Cache::default(), request).unwrap()["incomplete"].as_bool().unwrap()
+        };
+        assert!(!incomplete("src/lib.rs"));
+        for path in ["./src/lib.rs", "src/./lib.rs", "src//lib.rs", "src/x/../lib.rs", "x/../src/lib.rs"] {
+            assert!(incomplete(path), "{path}");
+        }
+    }
 
     // #10829 G1: a definition whose body forwards `macro_export` or
     // `macro_rules` as plain tokens can mint a macro at a call site the
