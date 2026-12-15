@@ -237,6 +237,23 @@ impl FontDb {
         })
     }
 
+    /// Initialize a test process as [`FontDb::init_test_fonts`] does, with the build's craft-fonts
+    /// faces for `scripts` (`"Jpan"`) after the pinned fonts: a test of a script the pinned set
+    /// doesn't cover runs where the build has craft-fonts (CI does) and finds no such faces
+    /// elsewhere. Returns false if a global database was already initialized; never replaces it.
+    #[cfg(feature = "test-support")]
+    pub fn init_test_fonts_with_scripts(scripts: &[&str]) -> bool {
+        let mut installed = false;
+        GLOBAL.get_or_init(|| {
+            installed = true;
+            let craft = crate::CRAFT_FONTS.iter().filter(|f| f.scripts.iter().any(|s| scripts.contains(s))).map(|f| f.bytes);
+            let db = Self::with_static_fonts(Vec::new(), BUNDLED.iter().copied().chain(craft));
+            db.set_system_fallback(false);
+            db
+        });
+        installed
+    }
+
     fn read_faces(&self) -> std::sync::RwLockReadGuard<'_, Vec<Arc<FontFace>>> {
         self.faces.read().unwrap_or_else(std::sync::PoisonError::into_inner)
     }

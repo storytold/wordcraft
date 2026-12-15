@@ -15692,50 +15692,6 @@ fn a_missing_east_asian_font_is_drawn_in_its_font_table_alternate() {
     assert!(faces(false).0.iter().all(|f| *f != asian_face), "without the alternate, fallback picks another font");
 }
 
-#[test]
-fn a_missing_east_asian_font_is_drawn_in_a_face_of_its_kind() {
-    crate::test_fonts();
-    // Japanese text in a missing Mincho font and in a missing Gothic one: each in an installed face
-    // of its kind, not both in the one face fallback finds first.
-    let (serif, sans) = ("ＭＳ 明朝", "ＭＳ ゴシック");
-    let stand_in = |f: &str| wordcraft_fonts::word::east_asian_stand_in(f, false, false).map(|r| r.face.id());
-    let missing = |f: &str| wordcraft_fonts::word::resolve(f, false, false).substituted;
-    let (Some(serif_face), Some(sans_face)) = (stand_in(serif), stand_in(sans)) else {
-        eprintln!("skipped: no Japanese face with serifs and one without installed");
-        return;
-    };
-    if !missing(serif) || !missing(sans) || serif_face == sans_face {
-        eprintln!("skipped: the fonts themselves are installed");
-        return;
-    }
-    let text = "今期の売上";
-    // As the run's East Asian font, and as its only font, as Japanese documents often set it.
-    let body = wordcraft_doc::styles::BODY_FONT;
-    let cases = [(body, serif, serif_face), (body, sans, sans_face), (serif, serif, serif_face), (sans, sans, sans_face)];
-    // Each also with the fonts in the font table, as Word writes them.
-    for (latin, font, want, table) in cases.into_iter().flat_map(|(l, f, w)| [(l, f, w, false), (l, f, w, true)]) {
-        let mut d = Document::from_text(text);
-        if table {
-            // As Word's font table classes them: a Mincho roman, a Gothic modern.
-            d.settings.roman_fonts = vec![serif.into()];
-            d.settings.modern_fonts = vec![sans.into()];
-        }
-        d.format_range(&Pos::body(0, 0), &Pos::body(0, text.len()), &|c| {
-            c.font = Some(latin.into());
-            c.font_ea = Some(font.into());
-        })
-        .unwrap();
-        let l = lay(&d);
-        let para =
-            l.pages.iter().flat_map(|p| p.items.iter()).find_map(|it| if let Placed::Lines { para, .. } = it { Some(para) } else { None }).unwrap();
-        for c in &para.clusters {
-            assert_eq!(para.styles[c.style as usize].face.id(), want, "{font}: {:?}", text.get(c.start..c.end));
-        }
-        // Drawn in a face standing in for it, the font asked for is still missing.
-        assert!(l.substituted_fonts().iter().any(|(f, _)| f == font), "{font}");
-    }
-}
-
 /// A page total in the footer ("Page X of Y") is filled in after pagination, so it doesn't make
 /// the body lay out a second time; one in the body still does.
 #[test]
