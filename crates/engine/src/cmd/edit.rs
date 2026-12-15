@@ -265,7 +265,7 @@ fn with_source_spacing(f: &Fragment, styles: &wordcraft_doc::StyleSheet, bare: &
             if r.indent_chars.iter().any(|c| *c != 0.0) {
                 r.set_char_unit(styles.resolve_char(p.props.style.as_deref(), &p.mark).size);
             }
-            // A list item's indents come from its list, which the copy doesn't hold, and its
+            // A list item's indents come from its list, which the HTML writes as a list, and its
             // style's spacing is contextual: it gets none, as before. A numbered heading goes out
             // as a heading, so it keeps its spacing, but not those indents.
             let list = r.numbering.is_some();
@@ -293,6 +293,11 @@ fn with_source_spacing(f: &Fragment, styles: &wordcraft_doc::StyleSheet, bare: &
             pp.indent_left = ind(left);
             pp.indent_right = ind(r.indent_right.max(0.0));
             pp.indent_first = ind(first);
+            // The HTML writer puts a numbered paragraph in a list item, where a heading would lose
+            // its level and its spacing, so a numbered heading leaves its list in the copy.
+            if list && heading {
+                pp.numbering = Some(wordcraft_doc::props::NumRef { num: 0, level: 0 });
+            }
         }
     }
     d
