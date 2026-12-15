@@ -8965,6 +8965,8 @@ fn picture_auto_spacing_leading() {
         let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
         p.props.line_spacing = Some(LineSpacing::Multiple(multiple));
         let chr = wordcraft_doc::CharProps { font: Some("Arial".into()), size: Some(10.0), ..Default::default() };
+        // As in Word's files, the paragraph mark has the picture's font (#11015).
+        p.mark = chr.clone();
         p.insert_object(0, picture(144.0, 144.0, Default::default()), &chr).unwrap();
         if manual_break {
             p.insert_text(p.len(), &wordcraft_doc::para::LINE_BREAK.to_string(), &chr).unwrap();
@@ -8979,6 +8981,35 @@ fn picture_auto_spacing_leading() {
         assert!((line.height - expected).abs() < 0.01, "{multiple}: {} vs {expected}", line.height);
         assert!((line.baseline - line.top - 144.0).abs() < 0.01, "the picture stands on the baseline");
     }
+}
+
+/// A line of only a picture goes by the paragraph mark's font, not the picture run's (#11015): a
+/// 1.5 pt rule whose run is 11 pt, in a paragraph whose mark is 0.5 pt, stands at the line's top
+/// (Word's PDF of a report drawn with such rules in exact-height frames). Beside text, the text's
+/// font still counts.
+#[test]
+fn a_line_of_only_a_picture_goes_by_the_paragraph_marks_font() {
+    let run = wordcraft_doc::CharProps { font: Some("Arial".into()), size: Some(11.0), ..Default::default() };
+    let tiny = wordcraft_doc::CharProps { size: Some(0.5), ..run.clone() };
+    let first_line = |text: Option<&str>| {
+        let mut d = Document::from_text("");
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Multiple(1.0));
+        p.mark = tiny.clone();
+        p.insert_object(0, picture(400.0, 1.5, Default::default()), &run).unwrap();
+        if let Some(t) = text {
+            p.insert_text(p.len(), t, &run).unwrap();
+        }
+        let l = lay(&d);
+        let Some(Placed::Lines { para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })) else { panic!() };
+        let line = &para.lines[0];
+        (line.top, line.baseline, line.height)
+    };
+    let (top, baseline, height) = first_line(None);
+    assert!((baseline - top - 1.5).abs() < 0.01, "the rule stands at the line's top: baseline {} below it", baseline - top);
+    assert!(height < 2.0, "the line is as tall as the rule and the 0.5 pt mark: {height}");
+    let (top, baseline, height) = first_line(Some(" text"));
+    assert!(baseline - top > 8.0 && height > 11.0, "beside text the 11 pt font counts: baseline {}, height {height}", baseline - top);
 }
 
 /// A text box is no picture: a line of one, alone or beside a picture, keeps the font's descent
