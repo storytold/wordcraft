@@ -1,5 +1,7 @@
 # Where WordCraft falls short of Word
 
+> **View windows update** · 2026-12-11 · Gap 27 now distinguishes monitor-edge wrapping from fitting above the taskbar (#8943).
+
 > **Equation preservation update:** 2026-10-28 · The equation editor refuses newly excessive nesting before save (#3618), including typed build-up and build-up on caret movement. Empty and hidden arguments count toward a reader-safe budget, with room for native matrix/list containers and enclosing table cells. Existing deeper trees can be reduced. This does not change table/content-control import limits or readiness estimates.
 
 > **CLI path update:** 2026-11-04 · Options before a non-Unicode input filename no longer make the CLI reject that filename; text option values still require Unicode; `run --file` and `run --script` retain native paths. No ranked gap or readiness estimate changes.
@@ -164,7 +166,7 @@ Headless MCP uses the system region for its initial blank page, later New comman
 | 23 | **PDF Reflow** (open a PDF as an editable document, Word for Windows) | | | Users who edit PDFs they receive | 30–50 | [file-format-parity.md](file-format-parity.md) |
 | 24 | **Default shortcuts**: 140 (macOS) / 158 (Linux/Windows) of Word's ~250 (#330, #339, #343; Customize Keyboard #368, Customize Ribbon and Quick Access Toolbar #379; inspector, macros, strikethrough, file/edit keys, the Spike) | | [ui-parity.md](ui-parity.md) | Power users | 1–3 | [ui-parity.md](ui-parity.md) |
 | 25 | **In-app AI assistant** (Copilot-style draft, rewrite, summarize) | | Chat PR #178 and AI assistant PR #815 open | Users expecting Copilot | 15–30 + owner (provider) | [target-app-parity.md](target-app-parity.md) |
-| 27 | **View windows**: Switch Windows, Arrange All, View Side by Side and Synchronous Scrolling work across the native windows, one per open document or New Window (#322). Left: Split is a placeholder; Wayland doesn't let apps place windows | | [parity-checklist.md](parity-checklist.md) (View 29/29 ids) | Comparing documents | 2–4 | [ui-parity.md](ui-parity.md) |
+| 27 | **View windows**: Switch Windows, Arrange All, View Side by Side and Synchronous Scrolling work across the native windows, one per open document or New Window (#322). The cascade accounts for the native frame (#8943). Split, taskbar clearance and Wayland placement remain open. | | [parity-checklist.md](parity-checklist.md) (View 29/29 ids) | Comparing documents | 2–4 | [ui-parity.md](ui-parity.md) |
 | 26 | **Minor formats**: saving MHT, Works/WordPerfect | | Word XML Document (Flat OPC) opens and saves, Word 2003 XML opens (#548) and saves (#1081, not yet checked in Word); MHT opens and documents' `w:altChunk` content is brought in | Rare | 12–23 | [file-format-parity.md](file-format-parity.md) |
 | 28 | **Dictate** | | `tools.dictate` missing | Dictation users | 8–15 + owner (speech model) | [hardware-parity.md](hardware-parity.md) |
 | 29 | **Equations**: ink equations; a copied equation pasting into Word as an editable equation, still to be confirmed (#816, #1297) | | #191 notes; long display equations wrap at operators (#326); typed `\int`, `\sum`… + Space wait for their limits, and `\int_0^1` corrects on `_`, as observed in Word for Windows on #4938 (#4917); a copy holding an equation puts MathML in HTML on the clipboard (#816), and a copy of one equation alone also its MathML in the "MathML" clipboard formats Word reads first (Windows, macOS; #1297; Word/LibreOffice paste not yet verified) | Maths-heavy documents | 2–3 | [layout-parity.md](layout-parity.md) |
@@ -260,6 +262,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-11 | trivial | Window placement checks the full frame at the right and bottom monitor edges (#8943). |
 | 2026-12-11 | trivial | Gap 19 narrowed. A kept caption moves with its ODT table when the top margin would push the first row onto the next page (#8395). |
 | 2026-11-08 | trivial | #4 narrowed: a cell's empty end mark pushed below the floating table it anchors adds no line unless it shows a number or bullet, shading or a border, or its float was raised above text before it in the cell (#5458); readiness estimates unchanged |
 | 2026-10-28 | trivial | headless MCP region initialization matches the CLI, #4728; readiness estimates unchanged |
