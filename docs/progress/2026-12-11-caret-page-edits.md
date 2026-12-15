@@ -1,0 +1,1 @@
+- 2026-12-11 · Scrolling, zooming and resizing leave the caret page to a worker. Typing still draws the edited page in the key's frame within the existing pixel budget (#9864).

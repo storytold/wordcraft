@@ -41,9 +41,8 @@ pub(super) struct WordPages {
     /// File › Options › General › Screen text smoothing, and what the system says of the screen's text.
     smoothing: wordcraft_engine::cmd::view::TextSmoothing,
     screen_text: crate::screen_text::ScreenText,
-    /// The page that holds the caret. Its pictures (the whole page and the part in view) are rendered in the pass that
-    /// asks for them, so a typed letter shows in the frame of its key, up to `SYNC_PIXELS`; every other page renders on a worker.
-    caret_page: Option<usize>,
+    /// The caret page on the first drawing pass after an edit. Other requests go to a worker.
+    sync_page: Option<usize>,
 }
 
 /// The page view asks for pictures whose longest side is a multiple of this many pixels
@@ -59,7 +58,7 @@ const SYNC_PIXELS: f32 = 4.0e6;
 
 impl WordPages {
     /// The source of `layout` for this pass. The page fingerprints move out of the app for the pass; give them back
-    /// with [`WordPages::into_keys`]. `caret_page` (the caret's page in `layout`) is rendered in the pass when its
+    /// with [`WordPages::into_keys`]. `sync_page` is rendered in the pass when its
     /// picture has at most `SYNC_PIXELS` pixels, and on a worker otherwise.
     /// `view_scale` is the view's screen points per document point where its pages are drawn at exactly that scale,
     /// so that their pictures can be rasterised one pixel per device pixel.
@@ -69,7 +68,7 @@ impl WordPages {
         dim_body: bool,
         hidden: Option<(usize, Pos)>,
         view_scale: Option<f32>,
-        caret_page: Option<usize>,
+        sync_page: Option<usize>,
     ) -> Self {
         let view_scale = view_scale.filter(|scale| scale.is_finite() && *scale > 0.0);
         let placed = if view_scale.is_some() { app.canvas.settled_pages.clone() } else { Vec::new() };
@@ -95,7 +94,7 @@ impl WordPages {
             }
         };
         let keys = RefCell::new(std::mem::take(&mut app.canvas.page_keys));
-        WordPages { doc, layout: layout.clone(), keys, view, options, hidden, view_scale, placed, smoothing, screen_text, caret_page }
+        WordPages { doc, layout: layout.clone(), keys, view, options, hidden, view_scale, placed, smoothing, screen_text, sync_page }
     }
 
     /// The pass's document snapshot, shared with the accessibility describer so the pass holds one copy.
@@ -178,7 +177,7 @@ impl ThumbSource<usize> for WordPages {
         let index = *page;
         let Some(RasterPlan { whole, area, scale, pixels, options }) = self.plan(index, request) else { return ThumbRender::Blank };
         let (doc, layout) = (Arc::clone(&self.doc), Arc::clone(&self.layout));
-        // The caret's page renders in the pass that asks for it, so a typed letter shows in the frame of its key,
+        // The edited caret page renders in the pass that asks for it, so a typed letter shows in the frame of its key,
         // when it is small enough (`SYNC_PIXELS`); everything else renders on a worker.
         let draw = move || -> Option<egui::ColorImage> {
             let page = layout.pages.get(index)?;
@@ -193,7 +192,7 @@ impl ThumbSource<usize> for WordPages {
             Some(egui::ColorImage::from_rgba_premultiplied([img.width as usize, img.height as usize], &img.pixels))
         };
         let (w, h) = pixels.map_or((area.w * scale, area.h * scale), |(w, h)| (w as f32, h as f32));
-        if self.caret_page == Some(index) && w * h <= SYNC_PIXELS {
+        if self.sync_page == Some(index) && w * h <= SYNC_PIXELS {
             return draw().map_or(ThumbRender::Blank, ThumbRender::Ready);
         }
         ThumbRender::Later(Box::new(move |_cancel| Ok(draw().map_or(LoadedPicture::Blank, LoadedPicture::Image))))
