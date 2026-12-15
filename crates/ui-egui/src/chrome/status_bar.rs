@@ -5,11 +5,13 @@ use std::cell::RefCell;
 
 use craft::behavior::IconId;
 use craft::keymap::CommandRef;
+use craft::theme::ControlSize;
 use craft::theme::variant::Variant;
-use craft::ui::bars::{Bar, BarKind};
+use craft::ui::bars::{Bar, BarKind, StatusMessage};
 use craft::ui::buttons::{Button, ButtonOutput, IconButton, ToggleButton};
-use craft::ui::contract::{Bind, BodyCx, Props as _, Show as _, ShowContainer as _, TooltipSpec, Trigger};
+use craft::ui::contract::{Bind, BodyCx, Gap, Props as _, Show as _, ShowContainer as _, TooltipSpec, Trigger};
 use craft::ui::display::{Divider, Text};
+use craft::ui::layout_components::Row;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::value_drag::{Slider, SliderScale};
 use egui::Ui;
@@ -46,11 +48,14 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
                 page.set(Some(readouts(&mut a, ui)));
             }
         });
-    if let (Some(page), Some(group), Ok(mut a)) = (page.get(), group.get(), app.try_borrow_mut()) {
+    if let (Some((page, whole)), Some(group), Ok(mut a)) = (page.get(), group.get(), app.try_borrow_mut()) {
         // The texts scroll under the controls, and one shown only in part isn't drawn; the page is always shown, so
-        // the controls have the bar less the page and the bar's pads and gaps.
-        let room = bar.output.response.rect.width() - page.width() - STATUS_FIT_GAP;
-        if a.chrome.status_fit.note(step, group.width(), room) {
+        // the controls have the bar less the whole page and the bar's pads and gaps.
+        let room = bar.output.response.rect.width() - whole - STATUS_FIT_GAP;
+        // When the readouts after the page fit at their least, the bar narrows them instead of scrolling them, the
+        // page last: a page it cut means this step leaves the readouts too little room, whatever the room says.
+        let width = if page.width() + 0.5 < whole { group.width().max(room + 1.0) } else { group.width() };
+        if a.chrome.status_fit.note(step, width, room) {
             ui.ctx().request_repaint();
         }
     }
@@ -83,13 +88,21 @@ fn page_in_view(app: &mut WordApp) -> (usize, usize) {
     (page, l.pages.len())
 }
 
-/// The members before the controls: what the document is and where the caret is. Returns the page item's rect.
-fn readouts(app: &mut WordApp, ui: &mut Ui) -> egui::Rect {
+/// The members before the controls: what the document is and where the caret is. Returns the page item's rect and
+/// the width it takes whole.
+fn readouts(app: &mut WordApp, ui: &mut Ui) -> (egui::Rect, f32) {
     let (page, pages) = page_in_view(app);
     let text = crate::i18n::fmt(tl!("Page {page} of {pages}"), &[("page", &page.to_string()), ("pages", &pages.to_string())]);
     // Bound to Go To, which opens its tab: the tooltip ends with Go To's key as this platform writes it
     // ("Go To (Ctrl+Alt+G)", "Go To (⌘⌥G)" on macOS, #3172).
-    let page = Button::command(CommandRef::new("edit.goto")).label(text).variant(Variant::GHOST).tooltip(tl!("Go To").to_string()).show(ui);
+    let page = |ui: &mut Ui| {
+        Button::command(CommandRef::new("edit.goto")).label(text.clone()).variant(Variant::GHOST).tooltip(tl!("Go To").to_string()).show(ui)
+    };
+    let whole = craft::ui::layout::measure_slot(ui, f32::INFINITY, |ui| {
+        page(ui);
+    })
+    .x;
+    let page = page(ui);
     count(app, ui);
     if app.session.sel.focus.story != StoryRef::Body && !crate::canvas::in_text_box(app) {
         let label = match crate::canvas::part_kind(app, app.session.sel.focus.story) {
@@ -107,25 +120,33 @@ fn readouts(app: &mut WordApp, ui: &mut Ui) -> egui::Rect {
     if app.session.prefs.overtype && item(ui, tl!("Overtype").to_string(), Some(tl!("Click to switch back to inserting").to_string())).clicked() {
         let _ = app.run("text.overtype", json!({"value": false}));
     }
-    if let Some(message) = app.status_message() {
+    if let Some(message) = status_bar_message(app) {
         // The whole message is in the tooltip; the bar has room for the beginning of it (#2402).
         let text = message.text.clone();
         message.tooltip(text).show(ui);
     }
-    page.response.rect
+    (page.response.rect, whole)
+}
+
+/// The transient status message, or the kept comment-draft notice shown in its place.
+pub(crate) fn status_bar_message(app: &WordApp) -> Option<StatusMessage> {
+    app.status_message().or_else(|| {
+        crate::panes::resolved_comment_draft(app)
+            .map(|_| StatusMessage::new(tl!("Comment edits paused. Reopen the comment with the draft.").to_owned()))
+    })
 }
 
 /// The live count: words (the default, as Word's status bar counts), characters with spaces, or characters
 /// without spaces, whichever was chosen (#2797). A click opens Word Count; a right click the choice.
 fn count(app: &mut WordApp, ui: &mut Ui) {
     let unit = app.ui.status_count;
-    let counts = app.cached_status_counts();
+    let total = app.cached_status_count(unit);
     // A selected picture/shape/text box isn't a text selection: show the total.
     let text = if app.session.sel.is_collapsed() || crate::objects::selected(app).is_some() {
-        status_count_text(unit, counts.in_unit(unit), None)
+        status_count_text(unit, total, None)
     } else {
         let selected = crate::count_in_unit(&app.session.selected_text(), unit);
-        status_count_text(unit, counts.in_unit(unit), Some(selected))
+        status_count_text(unit, total, Some(selected))
     };
     let out = item(ui, text, None);
     if out.clicked() {
@@ -209,85 +230,92 @@ fn missing_fonts(app: &mut WordApp, ui: &mut Ui) {
 fn controls(app: &mut WordApp, ui: &mut Ui, fit: usize) -> Option<egui::Rect> {
     use craft::ui::contract::Outcome as _;
     let mut rects = Vec::new();
-    let focus = if fit >= 2 {
-        IconButton::command(IconId::new("focus"), CommandRef::new("view.focus")).label(tl!("Focus").to_string()).show(ui).response
-    } else {
-        Button::command(CommandRef::new("view.focus"))
-            .label(tl!("Focus").to_string())
-            .icon(IconId::new("focus"))
-            .variant(Variant::GHOST)
-            .show(ui)
-            .response
-    };
-    rects.push(focus.rect);
-    // Icons only, Read Mode first and Web Layout last, each named in its tooltip, the current view on (prod
-    // `chrome.rs:925-943`).
-    let (mode, read) = (app.session.view.mode, app.session.view.read_mode);
-    for (id, icon, name, on) in [
-        ("view.readMode", "readMode", tl!("Read Mode"), read),
-        ("view.printLayout", "printLayout", tl!("Print Layout"), mode == wordcraft_layout::ViewMode::Print && !read),
-        ("view.webLayout", "webLayout", tl!("Web Layout"), mode == wordcraft_layout::ViewMode::Web),
-    ] {
-        // No command carries a checked state, so the view is given at the button (S-L415).
-        let out = ToggleButton::new(name.to_string(), Bind::given(on))
-            .command(CommandRef::new(id))
-            .icon(crate::icons::id(icon))
-            .icon_only()
-            .tooltip(TooltipSpec::new(name.to_string()))
-            .show(ui);
-        rects.push(out.response().rect);
-    }
-    let reading = app.session.view.read_mode;
-    // Reading zoom changes only reading presentation, never the normal view zoom.
-    let current = if reading { f64::from(app.session.view.read_zoom) } else { app.canvas.zoom() };
-    let percent = (current * 100.0).round();
-    let step = |app: &mut WordApp, plus: bool| {
-        if reading {
-            let value = if plus { (percent + 10.0).min(150.0) } else { (percent - 10.0).max(75.0) };
-            let _ = app.run("view.readTextSize", json!({"value": value}));
+    let _ = Row::new().gap(Gap::Section).show(ui, |ui, _| {
+        let focus = if fit >= 2 {
+            IconButton::command(IconId::new("focus"), CommandRef::new("view.focus")).label(tl!("Focus").to_string()).show(ui).response
         } else {
-            let _ = app.run(if plus { "view.zoomIn" } else { "view.zoomOut" }, json!({}));
-        }
-    };
-    let out = IconButton::new(IconId::new("wordcraft.minus"))
-        .label(tl!("Zoom Out").to_string())
-        .tooltip(TooltipSpec::new(tl!("Zoom Out").to_string()))
-        .show(ui);
-    rects.push(out.response.rect);
-    if out.response.clicked() {
-        step(app, false);
-    }
-    if fit < 1 {
-        let mut value = current;
-        let range = if reading { 0.75..=1.5 } else { 0.1..=5.0 };
-        let name = if reading { tl!("Text Size") } else { tl!("Zoom") };
-        let slider = Slider::new(Bind::bound(&mut value), range)
-            .scale(if reading { SliderScale::Linear } else { SliderScale::Log })
-            // A plain rail, as the old zoom slider's (prod `chrome.rs:911`): no fill up to the thumb.
-            .fill(false)
-            .label(name.to_string())
-            .show(ui);
-        rects.push(slider.response().rect);
-        if let Some(v) = slider.value() {
-            let command = if reading { "view.readTextSize" } else { "view.zoom" };
-            let _ = app.run(command, json!({"value": (*v * 100.0).round()}));
-        }
-    }
-    let out = IconButton::new(IconId::new("wordcraft.plus"))
-        .label(tl!("Zoom In").to_string())
-        .tooltip(TooltipSpec::new(tl!("Zoom In").to_string()))
-        .show(ui);
-    rects.push(out.response.rect);
-    if out.response.clicked() {
-        step(app, true);
-    }
-    if !reading {
-        // PLAN: assumed Button::room_for (ribbon-w2, S-L418)
-        let out = Button::new(format!("{percent}%")).variant(Variant::GHOST).room_for(format!("{MOST_ZOOM_PERCENT}%")).show(ui);
-        rects.push(out.response.rect);
-        if out.clicked() {
-            let _ = app.run("ui.dialog", json!({"name": "zoom"}));
-        }
-    }
+            Button::command(CommandRef::new("view.focus"))
+                .label(tl!("Focus").to_string())
+                .icon(IconId::new("focus"))
+                .variant(Variant::GHOST)
+                .show(ui)
+                .response
+        };
+        rects.push(focus.rect);
+        // Icons only, Read Mode first and Web Layout last, each named in its tooltip, the current view on (prod
+        // `chrome.rs:925-943`).
+        let _ = Row::new().gap(Gap::Item).show(ui, |ui, _| {
+            let (mode, read) = (app.session.view.mode, app.session.view.read_mode);
+            for (id, icon, name, on) in [
+                ("view.readMode", "readMode", tl!("Read Mode"), read),
+                ("view.printLayout", "printLayout", tl!("Print Layout"), mode == wordcraft_layout::ViewMode::Print && !read),
+                ("view.webLayout", "webLayout", tl!("Web Layout"), mode == wordcraft_layout::ViewMode::Web),
+            ] {
+                // No command carries a checked state, so the view is given at the button (S-L415).
+                let out = ToggleButton::new(name.to_string(), Bind::given(on))
+                    .command(CommandRef::new(id))
+                    .icon(crate::icons::spec(icon))
+                    .icon_only()
+                    .tooltip(TooltipSpec::new(name.to_string()))
+                    .show(ui);
+                rects.push(out.response().rect);
+            }
+        });
+        let reading = app.session.view.read_mode;
+        // Reading zoom changes only reading presentation, never the normal view zoom.
+        let current = if reading { f64::from(app.session.view.read_zoom) } else { app.canvas.zoom() };
+        let percent = (current * 100.0).round();
+        let step = |app: &mut WordApp, plus: bool| {
+            if reading {
+                let value = if plus { (percent + 10.0).min(150.0) } else { (percent - 10.0).max(75.0) };
+                let _ = app.run("view.readTextSize", json!({"value": value}));
+            } else {
+                let _ = app.run(if plus { "view.zoomIn" } else { "view.zoomOut" }, json!({}));
+            }
+        };
+        let _ = Row::new().show(ui, |ui, _| {
+            let out = IconButton::new(IconId::new("wordcraft.minus"))
+                .label(tl!("Zoom Out").to_string())
+                .tooltip(TooltipSpec::new(tl!("Zoom Out").to_string()))
+                .show(ui);
+            rects.push(out.response.rect);
+            if out.response.clicked() {
+                step(app, false);
+            }
+            if fit < 1 {
+                let mut value = current;
+                let range = if reading { 0.75..=1.5 } else { 0.1..=5.0 };
+                let name = if reading { tl!("Text Size") } else { tl!("Zoom") };
+                let slider = Slider::new(Bind::bound(&mut value), range)
+                    .size(ControlSize::Md)
+                    .scale(if reading { SliderScale::Linear } else { SliderScale::Log })
+                    // A plain rail, as the old zoom slider's (prod `chrome.rs:911`): no fill up to the thumb.
+                    .fill(false)
+                    .label(name.to_string())
+                    .show(ui);
+                rects.push(slider.response().rect);
+                if let Some(v) = slider.value() {
+                    let command = if reading { "view.readTextSize" } else { "view.zoom" };
+                    let _ = app.run(command, json!({"value": (*v * 100.0).round()}));
+                }
+            }
+            let out = IconButton::new(IconId::new("wordcraft.plus"))
+                .label(tl!("Zoom In").to_string())
+                .tooltip(TooltipSpec::new(tl!("Zoom In").to_string()))
+                .show(ui);
+            rects.push(out.response.rect);
+            if out.response.clicked() {
+                step(app, true);
+            }
+            if !reading {
+                // PLAN: assumed Button::room_for (ribbon-w2, S-L418)
+                let out = Button::new(format!("{percent}%")).variant(Variant::GHOST).room_for(format!("{MOST_ZOOM_PERCENT}%")).show(ui);
+                rects.push(out.response.rect);
+                if out.clicked() {
+                    let _ = app.run("ui.dialog", json!({"name": "zoom"}));
+                }
+            }
+        });
+    });
     super::union(rects)
 }
