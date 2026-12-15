@@ -53,22 +53,44 @@ fn vml_textbox_compare_keeps_a_pending_run_insertion_rejectable() {
 }
 
 #[test]
-fn vml_textbox_compare_keeps_original_links_on_matched_text() {
+fn vml_textbox_compare_tracks_links_on_matched_text_with_suffix_edits() {
     let linked = |target, suffix| {
         vml_textbox_content(&format!(
             r#"<w:p><w:hyperlink w:anchor="{target}"><w:r><w:t xml:space="preserve">Status </w:t></w:r></w:hyperlink><w:hyperlink w:anchor="{target}"><w:r><w:t>{suffix}</w:t></w:r></w:hyperlink></w:p>"#
         ))
     };
-    let (s, _, _) = compare_baseline(&linked("old", "pending"), &linked("new", "approved"), "textbox-matched-link");
-    for (cmd, suffix, updated_link) in [("review.rejectAll", "pending", "#old"), ("review.acceptAll", "approved", "#new")] {
-        let mut resolved = Session::new(s.doc.clone());
-        resolved.run(cmd, &json!({})).unwrap();
-        let shapes = body_shapes(&resolved.doc);
-        assert_eq!(shapes.len(), 1);
-        let p = resolved.doc.parts[&shapes[0].2.unwrap()].blocks[0].as_para().unwrap();
-        assert_eq!(p.text, format!("Status {suffix}"));
-        assert_eq!(p.props_of_char(0).link.as_deref(), Some("#old"));
-        assert_eq!(p.props_of_char("Status ".len()).link.as_deref(), Some(updated_link));
+    let (s, bytes, _) = compare_baseline(&linked("old", "pending"), &linked("new", "approved"), "textbox-matched-link");
+    assert_textbox_link_endpoints(&s.doc, &bytes, "pending", "approved");
+}
+
+#[test]
+fn vml_textbox_compare_tracks_link_only_changes() {
+    let linked = |target| {
+        vml_textbox_content(&format!(
+            r#"<w:p><w:hyperlink w:anchor="{target}"><w:r><w:t xml:space="preserve">Status </w:t></w:r></w:hyperlink></w:p>"#
+        ))
+    };
+    let (s, bytes, _) = compare_baseline(&linked("old"), &linked("new"), "textbox-link-only");
+    assert_textbox_link_endpoints(&s.doc, &bytes, "", "");
+}
+
+fn assert_textbox_link_endpoints(doc: &Document, bytes: &[u8], old_suffix: &str, new_suffix: &str) {
+    let shapes = body_shapes(doc);
+    assert_eq!(shapes.len(), 1);
+    assert!(!shapes[0].0 && !shapes[0].1, "textbox must be merged in place");
+    let p = doc.parts[&shapes[0].2.unwrap()].blocks[0].as_para().unwrap();
+    assert!(p.props_of_char(0).fmt_change.is_some(), "matched text must carry a property revision");
+
+    for doc in [doc.clone(), wordcraft_docx::read(bytes).unwrap()] {
+        for (cmd, suffix, target) in [("review.rejectAll", old_suffix, "#old"), ("review.acceptAll", new_suffix, "#new")] {
+            let mut resolved = Session::new(doc.clone());
+            resolved.run(cmd, &json!({})).unwrap();
+            let shapes = body_shapes(&resolved.doc);
+            assert_eq!(shapes.len(), 1);
+            let p = resolved.doc.parts[&shapes[0].2.unwrap()].blocks[0].as_para().unwrap();
+            assert_eq!(p.text, format!("Status {suffix}"), "{cmd}");
+            assert!(p.run_ranges().all(|(_, props)| props.link.as_deref() == Some(target)), "{cmd}: {p:?}");
+        }
     }
 }
 

@@ -520,11 +520,20 @@ pub struct PropChange<T> {
     pub rev: u32,
     /// The properties before the change (formatting only: no revision or link marks).
     pub old: T,
+    /// Previous hyperlink target for a run property change, when the target itself changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_link: Option<PreviousLink>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PreviousLink {
+    /// `None` means the run previously had no hyperlink.
+    pub target: Option<String>,
 }
 
 impl<T> PropChange<T> {
     pub fn boxed(rev: u32, old: T) -> Option<Box<PropChange<T>>> {
-        Some(Box::new(PropChange { rev, old }))
+        Some(Box::new(PropChange { rev, old, old_link: None }))
     }
 }
 

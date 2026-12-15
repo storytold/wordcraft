@@ -568,10 +568,11 @@ fn can_split_section_break(
     false
 }
 
-/// Transfer original run metadata that formatting revisions cannot represent. The text is
-/// byte-identical, but the two paragraphs can split it into different runs.
-fn keep_matched_textbox_runs(old: &Paragraph, new: &mut Paragraph) {
+/// Keep pending original insertions and track hyperlink changes on byte-identical text, which
+/// the two paragraphs can split into different runs.
+fn merge_matched_textbox_runs(doc: &mut Document, ctx: &DiffCtx<'_>, old: &Paragraph, new: &mut Paragraph) -> bool {
     let mut runs = Vec::new();
+    let mut link_changed = false;
     let mut old_runs = old.run_ranges().peekable();
     for (new_range, new_props) in new.run_ranges() {
         while let Some((old_range, old_props)) = old_runs.peek() {
@@ -580,8 +581,23 @@ fn keep_matched_textbox_runs(old: &Paragraph, new: &mut Paragraph) {
             if from < to {
                 let mut props = new_props.clone();
                 props.ins = old_props.ins;
-                props.link.clone_from(&old_props.link);
-                runs.push(wordcraft_doc::Run { len: to - from, props });
+                if old_props.link == props.link {
+                    runs.push(wordcraft_doc::Run { len: to - from, props });
+                } else {
+                    for piece in new.text[from..to].split_inclusive(OBJ) {
+                        let text = piece.strip_suffix(OBJ).unwrap_or(piece);
+                        if !text.is_empty() {
+                            let mut text_props = props.clone();
+                            link_changed |= track_textbox_link(doc, ctx, old_props, &mut text_props);
+                            runs.push(wordcraft_doc::Run { len: text.len(), props: text_props });
+                        }
+                        if text.len() != piece.len() {
+                            let mut object_props = props.clone();
+                            object_props.link.clone_from(&old_props.link);
+                            runs.push(wordcraft_doc::Run { len: OBJ.len_utf8(), props: object_props });
+                        }
+                    }
+                }
             }
             if old_range.end > new_range.end {
                 break;
@@ -592,6 +608,7 @@ fn keep_matched_textbox_runs(old: &Paragraph, new: &mut Paragraph) {
     new.runs = runs;
     new.normalize();
     new.touch();
+    link_changed
 }
 
 /// Builds one side (`del` original or `ins` revised) of a reversibly split one-sided section-break
@@ -731,10 +748,8 @@ fn diff_matched_para(doc: &mut Document, pa: &Paragraph, pb: &Paragraph, ctx: &m
     }
     let (section, sec_changed) = merge_matched_section(doc, pa, pb, ctx);
     p.section = section;
-    if keep_textbox_runs {
-        keep_matched_textbox_runs(pa, &mut p);
-    }
-    if fmt_changed || sec_changed {
+    let link_changed = keep_textbox_runs && merge_matched_textbox_runs(doc, ctx, pa, &mut p);
+    if fmt_changed || sec_changed || link_changed {
         ctx.changes = ctx.changes.saturating_add(1);
     }
     p
@@ -2383,7 +2398,7 @@ struct TableBlockKey {
 }
 
 enum BlockKey {
-    Para { text: String, objects: Vec<ObjKey>, fmt: Option<Box<ParaFmtKey>> },
+    Para { text: String, objects: Vec<ObjKey>, fmt: Option<Box<ParaFmtKey>>, links: Vec<(std::ops::Range<usize>, String)> },
     Table(Box<TableBlockKey>),
     RawTable(Box<wordcraft_doc::table::Table>),
 }
@@ -2420,8 +2435,8 @@ fn part_key_eq(a: &Arc<PartKey>, b: &Arc<PartKey>, seen: &mut std::collections::
 
 fn block_key_eq(a: &BlockKey, b: &BlockKey, seen: &mut std::collections::HashMap<(usize, usize), bool>) -> bool {
     match (a, b) {
-        (BlockKey::Para { text: ta, objects: oa, fmt: fa }, BlockKey::Para { text: tb, objects: ob, fmt: fb }) => {
-            ta == tb && fa == fb && oa.len() == ob.len() && oa.iter().zip(ob).all(|(x, y)| obj_key_eq(x, y, seen))
+        (BlockKey::Para { text: ta, objects: oa, fmt: fa, links: la }, BlockKey::Para { text: tb, objects: ob, fmt: fb, links: lb }) => {
+            ta == tb && fa == fb && la == lb && oa.len() == ob.len() && oa.iter().zip(ob).all(|(x, y)| obj_key_eq(x, y, seen))
         }
         (BlockKey::Table(ta), BlockKey::Table(tb)) => {
             ta.controls == tb.controls
@@ -3239,7 +3254,7 @@ fn align_whitespace_atoms<'a, 'b, 'c>(
     sa: &AlignAtom<'_>,
     new_runs: &mut SideProps<'b>,
     sb: &AlignAtom<'c>,
-    allow_conflict: bool,
+    conflict: &impl Fn(&CharProps, &CharProps) -> bool,
     emit: &mut impl FnMut(Option<std::ops::Range<usize>>, &'c str, &'a CharProps, &'b CharProps),
 ) -> Result<(), FormatConflict> {
     let old_slices = collect_atom_slices(old_runs, sa, 0..sa.text.len());
@@ -3249,12 +3264,8 @@ fn align_whitespace_atoms<'a, 'b, 'c>(
         return Ok(());
     }
     let first_props = old_slices.first().map(|s| s.2).unwrap_or(old_mark);
-    if allow_conflict && old_slices.len() > 1 {
-        for (_, _, props) in old_slices.iter().skip(1) {
-            if !char_props_formatting_eq(first_props, props) {
-                return Err(FormatConflict);
-            }
-        }
+    if old_slices.iter().skip(1).any(|(_, _, props)| conflict(first_props, props)) {
+        return Err(FormatConflict);
     }
     for_each_atom_slice(new_runs, sb, 0..sb.text.len(), |new_raw, new_text, new_props| {
         emit(new_raw, new_text, first_props, new_props);
@@ -3277,8 +3288,10 @@ fn align_atoms<'a, 'b, 'c>(
     old: &mut AlignSide<'a, '_, '_>,
     new: &mut AlignSide<'b, '_, 'c>,
     allow_conflict: bool,
+    track_links: bool,
     mut emit: impl FnMut(Option<std::ops::Range<usize>>, &'c str, &'a CharProps, &'b CharProps),
 ) -> Result<(), FormatConflict> {
+    let conflict = |a: &CharProps, b: &CharProps| (allow_conflict && !char_props_formatting_eq(a, b)) || (track_links && a.link != b.link);
     fn adj_props<'s>(runs: &SideProps<'s>, atoms: &[AlignAtom<'_>], idx: usize, mark: &'s CharProps) -> &'s CharProps {
         if idx == 0 {
             atoms.get(1).map(|next| atom_first_props(runs, next)).unwrap_or(mark)
@@ -3293,21 +3306,19 @@ fn align_atoms<'a, 'b, 'c>(
         let b_empty = new.atoms.get(ib).is_some_and(|s| s.rel_norm.is_empty() && s.rel_norm.start == norm_pos);
         match (a_empty, b_empty) {
             (true, true) => {
-                align_whitespace_atoms(old.runs, old.mark, &old.atoms[ia], new.runs, &new.atoms[ib], allow_conflict, &mut emit)?;
+                align_whitespace_atoms(old.runs, old.mark, &old.atoms[ia], new.runs, &new.atoms[ib], &conflict, &mut emit)?;
                 ia += 1;
                 ib += 1;
                 continue;
             }
             (true, false) => {
-                if allow_conflict {
+                if allow_conflict || track_links {
                     let adj_a = adj_props(old.runs, old.atoms, ia, old.mark);
-                    let mut conflict = false;
+                    let mut lost_props = false;
                     for_each_atom_slice(old.runs, &old.atoms[ia], 0..old.atoms[ia].text.len(), |_, _, props| {
-                        if !char_props_formatting_eq(props, adj_a) {
-                            conflict = true;
-                        }
+                        lost_props |= conflict(props, adj_a);
                     });
-                    if conflict {
+                    if lost_props {
                         return Err(FormatConflict);
                     }
                 }
@@ -3317,7 +3328,7 @@ fn align_atoms<'a, 'b, 'c>(
             (false, true) => {
                 let adj_b = adj_props(new.runs, new.atoms, ib, new.mark);
                 let new_slices = collect_atom_slices(new.runs, &new.atoms[ib], 0..new.atoms[ib].text.len());
-                if allow_conflict && new_slices.iter().any(|s| !char_props_formatting_eq(s.2, adj_b)) {
+                if new_slices.iter().any(|s| conflict(s.2, adj_b)) {
                     return Err(FormatConflict);
                 }
                 let old_adj = if ia == 0 {
@@ -3356,13 +3367,13 @@ fn align_atoms<'a, 'b, 'c>(
                 norm_pos += step;
             }
             (AlignAtomKind::Whitespace, AlignAtomKind::Whitespace) => {
-                align_whitespace_atoms(old.runs, old.mark, sa, new.runs, sb, allow_conflict, &mut emit)?;
+                align_whitespace_atoms(old.runs, old.mark, sa, new.runs, sb, &conflict, &mut emit)?;
                 norm_pos = sa.rel_norm.end;
             }
             (_, AlignAtomKind::Scalar) => {
                 let target_end = sb.rel_norm.end;
                 let mut first_props: Option<&'a CharProps> = None;
-                let mut conflict = false;
+                let mut lost_props = false;
                 let mut k = ia;
                 while k < old.atoms.len() && old.atoms[k].rel_norm.start < target_end {
                     let ak = &old.atoms[k];
@@ -3377,12 +3388,12 @@ fn align_atoms<'a, 'b, 'c>(
                         };
                         for_each_atom_slice(old.runs, ak, sub, |_, _, props| match first_props {
                             None => first_props = Some(props),
-                            Some(fp) if allow_conflict && !char_props_formatting_eq(fp, props) => {
-                                conflict = true;
+                            Some(fp) if conflict(fp, props) => {
+                                lost_props = true;
                             }
                             Some(_) => {}
                         });
-                        if conflict {
+                        if lost_props {
                             return Err(FormatConflict);
                         }
                     }
@@ -3523,7 +3534,7 @@ fn compare_normalized_formatting(
         let mut last_same: Option<(&CharProps, &CharProps)> = None;
         let mut last_diff: Option<(&CharProps, &CharProps)> = None;
 
-        align_atoms(&mut old_side, &mut new_side, true, |new_raw, _slice, old_props, new_props| {
+        align_atoms(&mut old_side, &mut new_side, true, false, |new_raw, _slice, old_props, new_props| {
             let Some(range) = new_raw else {
                 return;
             };
@@ -3782,7 +3793,20 @@ impl KeyBuilder {
                     let fmt = Some(Box::new(para_fmt_key_from_norm(p, &np)));
                     (np.norm, fmt)
                 };
-                BlockKey::Para { text, objects, fmt }
+                let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+                for (range, props) in p.run_ranges() {
+                    if let Some(target) = &props.link {
+                        if let Some((prev, prev_target)) = links.last_mut()
+                            && prev.end == range.start
+                            && prev_target == target
+                        {
+                            prev.end = range.end;
+                        } else {
+                            links.push((range, target.clone()));
+                        }
+                    }
+                }
+                BlockKey::Para { text, objects, fmt, links }
             }
             Block::Table(t) if table_depth < wordcraft_doc::table::MAX_TABLE_DEPTH => BlockKey::Table(Box::new(TableBlockKey {
                 controls: t.controls.clone(),
@@ -4708,14 +4732,14 @@ impl<'a, 'c> RunAppendCache<'a, 'c> {
             #[cfg(test)]
             bump_char_props_materialized(1);
             let mut p_b = strip_char_revisions(new_p);
-            if ctx.textbox_depth > 0 {
-                p_b.link.clone_from(&old_p.link);
-            }
             if ctx.opts.formatting && !char_props_formatting_eq(old_p, new_p) {
                 #[cfg(test)]
                 bump_char_props_materialized(1);
                 let fmt_rev = format_revision(&mut doc.revisions, ctx.author, ctx.date);
                 p_b.fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_rev, old_p.formatting());
+            }
+            if ctx.textbox_depth > 0 {
+                track_textbox_link(doc, ctx, old_p, &mut p_b);
             }
             p_b
         };
@@ -4770,6 +4794,21 @@ impl<'a, 'c> RunAppendCache<'a, 'c> {
         self.runs_len = dst.runs.len();
         self.text_len = dst.text.len();
     }
+}
+
+/// Combine a changed hyperlink with any formatting revision already on the matched run.
+fn track_textbox_link(doc: &mut Document, ctx: &DiffCtx<'_>, old: &CharProps, new: &mut CharProps) -> bool {
+    if old.link == new.link {
+        return false;
+    }
+    if new.fmt_change.is_none() {
+        let rev = format_revision(&mut doc.revisions, ctx.author, ctx.date);
+        new.fmt_change = wordcraft_doc::props::PropChange::boxed(rev, new.formatting());
+    }
+    if let Some(change) = &mut new.fmt_change {
+        change.old_link = Some(wordcraft_doc::props::PreviousLink { target: old.link.clone() });
+    }
+    true
 }
 
 enum BufferedText<'e> {
@@ -4872,7 +4911,7 @@ fn emit_same_tok<'a, 'b, 'c, 'd>(
             let align_res = {
                 let mut old_side = AlignSide { runs: old.props, mark: &old.para.mark, atoms: &atoms_a };
                 let mut new_side = AlignSide { runs: new.props, mark: &new.para.mark, atoms: &atoms_b };
-                align_atoms(&mut old_side, &mut new_side, allow_conflict, |new_raw, slice, old_p, new_p| {
+                align_atoms(&mut old_side, &mut new_side, allow_conflict, ctx.textbox_depth > 0 && !plain_revised, |new_raw, slice, old_p, new_p| {
                     if slice.is_empty() {
                         return;
                     }

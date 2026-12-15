@@ -90,11 +90,12 @@ impl Recorder<'_> {
             // is superseded by this one.
             let own = had.as_ref().filter(|c| self.own(c.rev));
             let old = own.map(|c| c.old.clone()).unwrap_or(fb);
-            if old == fa {
+            let old_link = had.as_ref().and_then(|c| c.old_link.clone());
+            if old == fa && old_link.is_none() {
                 None
             } else {
                 let rev = own.map(|c| c.rev).unwrap_or_else(|| self.rid());
-                PropChange::boxed(rev, old)
+                Some(Box::new(PropChange { rev, old, old_link }))
             }
         };
         (want != *has).then_some(Replacement(want))
@@ -321,7 +322,12 @@ pub fn diff<T: Serialize>(old: &T, new: &T) -> Vec<Value> {
 
 /// The properties a run's (or paragraph mark's) change set.
 pub fn char_diff(c: &CharProps) -> Vec<Value> {
-    c.fmt_change.as_ref().map(|ch| diff(&ch.old.formatting(), &c.formatting())).unwrap_or_default()
+    let Some(ch) = &c.fmt_change else { return Vec::new() };
+    let mut changes = diff(&ch.old.formatting(), &c.formatting());
+    if ch.old_link.as_ref().is_some_and(|old| old.target != c.link) {
+        changes.push(json!({"prop": "link", "value": c.link}));
+    }
+    changes
 }
 
 /// The properties a paragraph's change set.
@@ -399,7 +405,8 @@ fn words(s: &str) -> String {
 pub fn resolve_char(c: &mut CharProps, accept: bool) {
     let Some(ch) = c.fmt_change.take() else { return };
     if !accept {
-        *c = CharProps { link: c.link.take(), ins: c.ins, del: c.del, ..ch.old.formatting() };
+        let link = ch.old_link.map_or_else(|| c.link.take(), |old| old.target);
+        *c = CharProps { link, ins: c.ins, del: c.del, ..ch.old.formatting() };
     }
 }
 
