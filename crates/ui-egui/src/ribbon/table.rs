@@ -164,8 +164,23 @@ fn cell_size_boxes(ui: &mut Ui, app: &mut WordApp) {
             .commit_typed(true)
             .size(ControlSize::Md)
             .show(ui);
-        // Re-entering the shown value must preserve the underlying measurement and an Auto row's rule. Only typed
-        // commits (Enter or leaving the field) re-enter it: an arrow or wheel step onto that value is a real change.
+        // Re-entering the shown value must preserve the underlying measurement and an Auto row's rule. A typed draft
+        // commits in whatever pass something ends the edit (Enter, Tab, a click or a shortcut elsewhere), so the pass
+        // does not tell. A one-step value is a typed draft unless a step caused it: an arrow or page key, an assistive
+        // technology step or a press on the field's chevrons. A wheel or scrub step arrives as a gesture's commit,
+        // which only the Enter or focus-loss pass can turn back.
+        let field = out.edit.response.rect;
+        let stepped = ui.ctx().input(|i| {
+            i.events.iter().any(|event| match event {
+                egui::Event::Key { key, pressed: true, .. } => {
+                    matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::PageUp | egui::Key::PageDown)
+                }
+                egui::Event::AccessKitActionRequest(request) => {
+                    matches!(request.action, egui::accesskit::Action::Increment | egui::accesskit::Action::Decrement)
+                }
+                _ => false,
+            }) || (i.pointer.primary_down() && i.pointer.interact_pos().is_some_and(|at| field.contains(at)))
+        });
         let typed = out.edit.submitted || out.edit.text_lost_focus;
         let unchanged = |before: Option<f64>, after: Option<f64>| {
             let stored = |v: Option<f64>| v.map(|v| v as f32);
@@ -176,7 +191,7 @@ fn cell_size_boxes(ui: &mut Ui, app: &mut WordApp) {
             .events
             .into_iter()
             .filter_map(|event| match event {
-                EditEvent::Set { before: Mixed::Same(before), after, .. } if typed && unchanged(before, after) => None,
+                EditEvent::Set { before: Mixed::Same(before), after, .. } if !stepped && unchanged(before, after) => None,
                 EditEvent::Commit { id, before: Mixed::Same(before), after, .. } if typed && unchanged(before, after) => {
                     Some(EditEvent::commit(id, Mixed::Same(before), before))
                 }

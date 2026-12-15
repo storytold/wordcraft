@@ -1425,6 +1425,39 @@ fn the_width_box_distinguishes_its_displayed_value_from_a_finer_edit() {
     assert_eq!((width(&h), h.state().session.undo_depth()), (finer, undo), "leaving with the displayed value is a no-op");
 }
 
+/// Typing the shown value and leaving the field by a click or a shortcut is as much a no-op as Enter or Tab.
+#[test]
+fn the_width_box_ignores_the_shown_value_when_left_by_a_click_or_shortcut() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("file.options", json!({"units": "inches"})).unwrap();
+    app.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
+    app.run("table.columnWidth", json!({"width": 143.8})).unwrap();
+    let (path, _, _) = app.session.sel.focus.path.cell().unwrap();
+    let width = |h: &Harness| h.state().session.doc.table(wordcraft_doc::StoryRef::Body, &path).unwrap().grid[0];
+    let mut h = tab_harness(app, "Table Layout");
+    let (stored, undo) = (width(&h), h.state().session.undo_depth());
+
+    for leave in ["click", "shortcut"] {
+        h.get_by_role_and_label(Role::SpinButton, "Width:").click();
+        crate::test_harness::frames(&mut h, 2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        crate::test_harness::frames(&mut h, 2);
+        h.event(egui::Event::Text("2.00".into()));
+        crate::test_harness::frames(&mut h, 2);
+        if leave == "click" {
+            h.get_by_role_and_label(Role::SpinButton, "Height:").click();
+        } else {
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
+        }
+        crate::test_harness::frames(&mut h, 3);
+        // The shortcut's own command, Bold, is an undo step of its own.
+        let steps = usize::from(leave == "shortcut");
+        assert_eq!((width(&h), h.state().session.undo_depth()), (stored, undo + steps), "leaving by a {leave} with the shown value is a no-op");
+    }
+}
+
 /// An arrow or wheel step that lands on the shown value still replaces the finer stored measurement.
 #[test]
 fn the_width_box_steps_through_a_stored_width_that_displays_rounded() {
