@@ -100,7 +100,11 @@ impl ContextPasteState {
         let snapshot = crate::system_clipboard::snapshot_for_menu(app);
         let picture_b64 = snapshot.picture_png.as_ref().map(|png| Some(wordcraft_engine::cmd::insert::base64_encode(png)));
         let mut state = Self { snapshot, has_table: false, picture_b64, preview: PreviewTracker::default() };
-        state.has_table = wordcraft_engine::cmd::paste::clipboard_has_table(&app.session, &state.paste_preview_params("edit.pasteNestedTable"));
+        // Table detection parses the rich payload, so run it only when the menu can offer Paste as Nested Table.
+        let in_table_cell = app.session.sel.focus.path.cell().is_some() && app.session.math.is_none();
+        if in_table_cell && state.has_rich() {
+            state.has_table = wordcraft_engine::cmd::paste::clipboard_has_table(&app.session, &state.paste_preview_params("edit.pasteNestedTable"));
+        }
         state
     }
 
@@ -158,8 +162,36 @@ impl ContextPasteState {
         let mut val = self.paste_preview_params(id);
         if let Some(obj) = val.as_object_mut() {
             obj.insert(crate::system_clipboard::CAPTURED_CLIPBOARD.into(), Value::Bool(true));
+            if id == "edit.paste" {
+                self.insert_captured_pictures(obj);
+            }
         }
         val
+    }
+
+    /// Adds the picture data captured on open, so Paste never rereads the live clipboard for it.
+    fn insert_captured_pictures(&self, obj: &mut serde_json::Map<String, Value>) {
+        if !self.snapshot.picture_files.is_empty() {
+            let files = self.snapshot.picture_files.iter().map(|p| Value::String(p.to_string_lossy().into_owned()));
+            obj.insert(crate::system_clipboard::CAPTURED_FILES.into(), Value::Array(files.collect()));
+        }
+        if let Some(png) = &self.snapshot.picture_png {
+            obj.insert(crate::system_clipboard::CAPTURED_BITMAP.into(), Value::String(wordcraft_engine::cmd::insert::base64_encode(png)));
+        }
+    }
+
+    /// Params for the ordinary Paste choice `Picture`: the whole captured file list goes through the
+    /// multi-file paste. `None` when the clipboard held no picture files.
+    fn picture_files_commit_params(&self) -> Option<Value> {
+        if self.snapshot.picture_files.is_empty() {
+            return None;
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert("privateClipboard".into(), Value::Bool(false));
+        obj.insert(crate::system_clipboard::CAPTURED_CLIPBOARD.into(), Value::Bool(true));
+        let files = self.snapshot.picture_files.iter().map(|p| Value::String(p.to_string_lossy().into_owned()));
+        obj.insert(crate::system_clipboard::CAPTURED_FILES.into(), Value::Array(files.collect()));
+        Some(Value::Object(obj))
     }
 
     /// Params for opening Paste Special from the captured clipboard payload, including a captured picture.
@@ -816,7 +848,9 @@ fn paste_options_section(app: &mut WordApp, ui: &mut Ui, exiting: bool) -> bool 
                 }
             }
             PasteChoice::Picture => {
-                if let Some(data) = app.canvas.context_paste.as_mut().and_then(|st| st.ensure_picture_b64(&app.session)) {
+                if let Some(params) = app.canvas.context_paste.as_ref().and_then(ContextPasteState::picture_files_commit_params) {
+                    let _ = app.run("edit.paste", params);
+                } else if let Some(data) = app.canvas.context_paste.as_mut().and_then(|st| st.ensure_picture_b64(&app.session)) {
                     let r = app.execute("insert.picture", json!({"data": data}));
                     app.select_inserted_picture(&r);
                 }

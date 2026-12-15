@@ -43,6 +43,8 @@ pub(crate) struct ClipboardMenuSnapshot {
     pub(crate) html: Option<String>,
     pub(crate) rtf: Option<String>,
     pub(crate) picture_png: Option<Vec<u8>>,
+    /// The copied picture files, captured on open so Paste inserts these and not a later clipboard.
+    pub(crate) picture_files: Vec<std::path::PathBuf>,
 }
 
 /// Captures the current clipboard state for the context menu's dynamic Paste Options and previews.
@@ -50,17 +52,18 @@ pub(crate) fn snapshot_for_menu(app: &WordApp) -> ClipboardMenuSnapshot {
     let Some(clip) = handle(app) else {
         let owned = app.session.clipboard.is_some();
         let text = owned.then(|| app.session.clipboard_text.clone()).filter(|t| !t.is_empty());
-        return ClipboardMenuSnapshot { owned, text, html: None, rtf: None, picture_png: None };
+        return ClipboardMenuSnapshot { owned, text, html: None, rtf: None, picture_png: None, picture_files: Vec::new() };
     };
     let holds_ours = app.clipboard_published && clip.holds_ours();
     let sys_text = if holds_ours { None } else { clip.read_text().ok().flatten().filter(|t| !t.is_empty()) };
     let sys_html = if holds_ours { None } else { read_markup(&clip, HTML) };
     let sys_rtf = if holds_ours { None } else { read_markup(&clip, RTF) };
     let picture_png = paste_picture::clipboard_png(app);
+    let picture_files = if holds_ours { Vec::new() } else { paste_picture::clipboard_picture_files(app) };
     let owned = app.session.clipboard.is_some() && holds_ours;
     let text = if owned { (!app.session.clipboard_text.is_empty()).then(|| app.session.clipboard_text.clone()) } else { sys_text };
     let (html, rtf) = if owned { (None, None) } else { (sys_html, sys_rtf) };
-    ClipboardMenuSnapshot { owned, text, html, rtf, picture_png }
+    ClipboardMenuSnapshot { owned, text, html, rtf, picture_png, picture_files }
 }
 
 /// The clipboard of the app's window; `None` before the app has a context.
@@ -138,6 +141,10 @@ pub(crate) const PASTE_EVENT_TEXT: &str = "pasteEventText";
 /// snapshot on open: `fill` removes it and leaves `params` untouched so a later clipboard value
 /// cannot alter or supplement the captured payload.
 pub(crate) const CAPTURED_CLIPBOARD: &str = "capturedClipboard";
+/// Internal param next to [`CAPTURED_CLIPBOARD`]: the picture file paths captured when the menu opened.
+pub(crate) const CAPTURED_FILES: &str = "capturedFiles";
+/// Internal param next to [`CAPTURED_CLIPBOARD`]: the base64 PNG of the bitmap captured when the menu opened.
+pub(crate) const CAPTURED_BITMAP: &str = "capturedBitmap";
 
 /// Add what the system clipboard holds to a paste command's params: its text (the ribbon and
 /// context-menu Paste send none), its HTML and RTF, and for Paste Special its picture. Params a
@@ -153,14 +160,27 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     if o.remove(CAPTURED_CLIPBOARD).and_then(|v| v.as_bool()) == Some(true) {
         let owned = app.session.clipboard.is_some() && o.get("privateClipboard").and_then(Value::as_bool) == Some(true);
         let has_rich_or_pic = ["html", "rtf", "picture"].iter().any(|k| o.contains_key(*k));
-        if id == "edit.paste"
+        let files: Vec<std::path::PathBuf> = match o.remove(CAPTURED_FILES) {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(std::path::PathBuf::from).collect(),
+            _ => Vec::new(),
+        };
+        let bitmap = o.remove(CAPTURED_BITMAP).and_then(|v| v.as_str().map(str::to_string));
+        if id == "edit.paste" && !owned && !has_rich_or_pic && app.session.math.is_none() && !files.is_empty() {
+            let text = o.get("text").and_then(Value::as_str);
+            if text.is_none_or(paste_picture::names_picture_files)
+                && let Some(r) = paste_picture::paste_captured_files(app, files)
+            {
+                return PasteFill::Handled(r);
+            }
+        } else if id == "edit.paste"
             && !owned
-            && !has_rich_or_pic
             && app.session.math.is_none()
-            && let Some(text) = o.get("text").and_then(Value::as_str)
-            && paste_picture::names_picture_files(text)
-            && let Some(r) = paste_picture::paste(app, true)
+            && !cfg!(target_arch = "wasm32")
+            && let Some(data) = bitmap
+            && o.get("html").and_then(Value::as_str).is_some_and(|html| single_image_offer(html, o.get("text").and_then(Value::as_str)))
         {
+            let r = app.execute("insert.picture", serde_json::json!({"data": data}));
+            app.select_inserted_picture(&r);
             return PasteFill::Handled(r);
         }
         return PasteFill::Continue;
@@ -1424,6 +1444,52 @@ mod tests {
     }
 
     #[test]
+    fn captured_clipboard_bitmap_and_files_follow_ordinary_paste() {
+        // Single-image HTML offer with a captured bitmap pastes the bitmap, not the text.
+        let png = paste_picture::png_from_rgba(4, 4, vec![200; 64]).unwrap();
+        let mut a = app_holding(&[]);
+        let mut params = json!({
+            "privateClipboard": false,
+            "text": "https://example.test/p.png",
+            "html": r#"<img src="https://example.test/p.png">"#,
+            CAPTURED_CLIPBOARD: true,
+            CAPTURED_BITMAP: wordcraft_engine::cmd::insert::base64_encode(&png),
+        });
+        assert!(matches!(fill(&mut a, "edit.paste", &mut params), PasteFill::Handled(Ok(_))));
+        assert_eq!(a.session.doc.media.len(), 1);
+        // Other offers keep the captured text and HTML.
+        let mut b = app_holding(&[]);
+        let mut params = json!({
+            "privateClipboard": false,
+            "text": "words",
+            "html": "<p>words <b>here</b></p>",
+            CAPTURED_CLIPBOARD: true,
+            CAPTURED_BITMAP: wordcraft_engine::cmd::insert::base64_encode(&png),
+        });
+        assert!(matches!(fill(&mut b, "edit.paste", &mut params), PasteFill::Continue));
+        assert!(params.get("html").is_some() && params.get(CAPTURED_BITMAP).is_none());
+        assert!(b.session.doc.media.is_empty());
+
+        // Every captured picture file is inserted, with no text beside them.
+        let dir = std::env::temp_dir().join(format!("wc-captured-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths: Vec<_> = ["a.png", "b.png"].iter().map(|n| dir.join(n)).collect();
+        for p in &paths {
+            std::fs::write(p, &png).unwrap();
+        }
+        let mut c = app_holding(&[]);
+        let mut params = json!({
+            "privateClipboard": false,
+            CAPTURED_CLIPBOARD: true,
+            CAPTURED_FILES: paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+        });
+        let filled = fill(&mut c, "edit.paste", &mut params);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(filled, PasteFill::Handled(Ok(_))));
+        assert_eq!(c.session.run("arrange.selectionPane", &json!({})).unwrap().as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
     fn captured_clipboard_routes_picture_file_paths_and_skips_other_rereads() {
         let dir = std::env::temp_dir().join(format!("wc-captured-pic-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1431,18 +1497,26 @@ mod tests {
         let png_bytes = paste_picture::png_from_rgba(4, 4, vec![200; 64]).unwrap();
         std::fs::write(&png_path, &png_bytes).unwrap();
 
+        // The live clipboard names a different (6 x 6) picture than the one captured (4 x 4).
+        let live_path = dir.join("live.png");
+        std::fs::write(&live_path, paste_picture::png_from_rgba(6, 6, vec![100; 144]).unwrap()).unwrap();
+        let live_uri = format!("file://{}", live_path.display());
+        let live = format!("{live_uri}\r\n");
         let file_uri = format!("file://{}", png_path.display());
-        let uri = format!("{file_uri}\r\n");
-        let mut a = app_holding(&[Flavor::new(craft::platform::clipboard::URI_LIST, uri.as_bytes().to_vec()), Flavor::text(&file_uri)]);
+        let mut a = app_holding(&[Flavor::new(craft::platform::clipboard::URI_LIST, live.as_bytes().to_vec()), Flavor::text(&live_uri)]);
         let mut params = json!({
             "privateClipboard": false,
             "text": file_uri,
             CAPTURED_CLIPBOARD: true,
+            CAPTURED_FILES: [png_path.to_string_lossy()],
         });
         let filled = fill(&mut a, "edit.paste", &mut params);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(filled, PasteFill::Handled(Ok(_))), "captured text naming picture files must paste the picture file");
         assert_eq!(a.session.doc.media.len(), 1);
+        let media = a.session.doc.media.values().next().unwrap();
+        assert_eq!(wordcraft_render::image_size(media), Some((4, 4)), "the captured picture, not the live one");
+        assert!(params.get(CAPTURED_FILES).is_none());
 
         // Other captured content must not re-read live clipboard formats.
         let mut b = app_holding(&[Flavor::text("LATER"), Flavor::new(HTML, b"<p><b>LATER_HTML</b></p>".to_vec())]);

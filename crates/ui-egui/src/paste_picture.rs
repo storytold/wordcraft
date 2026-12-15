@@ -78,6 +78,21 @@ fn paste_files(app: &mut WordApp, files: Vec<PathBuf>) -> Option<Result<Value, S
     Some(r)
 }
 
+/// Insert the picture files captured when a menu opened, without rereading the clipboard.
+pub(crate) fn paste_captured_files(app: &mut WordApp, files: Vec<PathBuf>) -> Option<Result<Value, String>> {
+    let r = paste_files(app, files)?;
+    // Selected once, after the last picture: a selected picture is replaced by the next insert.
+    app.select_inserted_picture(&r);
+    Some(r)
+}
+
+/// The picture files on the clipboard, for a menu to capture when it opens.
+pub(crate) fn clipboard_picture_files(app: &WordApp) -> Vec<PathBuf> {
+    let Some(clip) = system_clipboard::handle(app) else { return Vec::new() };
+    let files = clip.read_files().ok().flatten().unwrap_or_default();
+    files.into_iter().filter(|p| is_picture_file(p)).take(MAX_FILES).collect()
+}
+
 /// Paste copied picture files, or the bitmap if allowed and there are no copied files.
 pub(crate) fn paste(app: &mut WordApp, allow_bitmap: bool) -> Option<Result<Value, String>> {
     let clip = system_clipboard::handle(app)?;
