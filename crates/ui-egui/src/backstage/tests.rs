@@ -19,14 +19,7 @@ fn app_with_files(files: &Arc<ScriptedFiles>) -> WordApp {
 
 /// The app in a window of `size`, run until it settles.
 fn harness(a: WordApp, size: egui::Vec2) -> egui_kittest::Harness<'static, WordApp> {
-    let mut h = crate::test_harness::builder().with_size(size).build_ui_state(
-        |ui, app: &mut WordApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        a,
-    );
+    let mut h = crate::test_harness::builder().with_size(size).build_eframe(move |_| a);
     h.run_steps(4);
     h
 }
@@ -54,6 +47,24 @@ fn every_side_menu_item_has_a_drawn_icon() {
         let catalogue_has = craft::ui::primitives::icon_names().contains(&icon);
         assert!(app_has || catalogue_has, "{id}: {icon} is in neither the app's icon set nor the catalogue");
     }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn clicking_a_recent_row_opens_its_document_from_home_and_open() {
+    let dir = personal_dir("recent-click");
+    let path = dir.join("Meeting notes.txt");
+    std::fs::write(&path, "Next meeting on Friday").unwrap();
+    for page in ["home", "open"] {
+        let mut app = new_app();
+        app.ui.recent = vec![path.to_string_lossy().into_owned()];
+        let mut h = file_page(app, page);
+        recent_row(&h, "Meeting notes.txt").expect("recent row").click();
+        h.run_steps(4);
+        assert!(!h.state().ui.backstage, "{page}: clicking a recent row closes File");
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Next meeting on Friday");
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// #2938: opening a deleted file from Recent keeps File open and the page shows the error instead
@@ -107,21 +118,59 @@ fn recovery_app() -> (WordApp, std::path::PathBuf) {
     (app, root)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct GateApp {
+    app: WordApp,
+    poll: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::borrow::Borrow<WordApp> for GateApp {
+    fn borrow(&self) -> &WordApp {
+        &self.app
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::ops::Deref for GateApp {
+    type Target = WordApp;
+
+    fn deref(&self) -> &Self::Target {
+        &self.app
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::ops::DerefMut for GateApp {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.app
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl eframe::App for GateApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, _raw: &mut egui::RawInput) {
+        craft::ui::shell::embed::before_input(ctx, |out| self.app.frame_input(out));
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.poll.get() {
+            crate::test_harness::logic(ctx, &mut self.app);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.app.ui(ui);
+    }
+}
+
 /// Hold discovery polling until the accessible control has dispatched its command.
 /// Warming up first keeps font installation independent of worker timing.
 #[cfg(not(target_arch = "wasm32"))]
-fn pending_recovery_harness(app: WordApp, root: &std::path::Path) -> (egui_kittest::Harness<'static, WordApp>, std::rc::Rc<std::cell::Cell<bool>>) {
+fn pending_recovery_harness(app: WordApp, root: &std::path::Path) -> (egui_kittest::Harness<'static, GateApp>, std::rc::Rc<std::cell::Cell<bool>>) {
     let poll = std::rc::Rc::new(std::cell::Cell::new(true));
     let gate = poll.clone();
-    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
-        move |ui, app: &mut WordApp| {
-            if gate.get() {
-                app.logic(&ui.ctx().clone());
-            }
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(move |_| GateApp { app, poll: gate });
     h.run_steps(4);
     poll.set(false);
     h.state_mut().session.enable_recovery(root.to_path_buf(), std::sync::Arc::new(|| {})).unwrap();
@@ -131,22 +180,16 @@ fn pending_recovery_harness(app: WordApp, root: &std::path::Path) -> (egui_kitte
 
 #[cfg(not(target_arch = "wasm32"))]
 fn recovery_harness(app: WordApp) -> egui_kittest::Harness<'static, WordApp> {
-    crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
-        |ui, app: &mut WordApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    )
+    crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(move |_| app)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn settle_recovery(h: &mut egui_kittest::Harness<'_, WordApp>) {
+fn settle_recovery<S: std::borrow::Borrow<WordApp>>(h: &mut egui_kittest::Harness<'_, S>) {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         h.run_steps(2);
-        if h.state().session.recovery_ready() && !h.state().session.recovery_busy() {
+        let session = &h.state().borrow().session;
+        if session.recovery_ready() && !session.recovery_busy() {
             break;
         }
         assert!(std::time::Instant::now() < end);
@@ -700,7 +743,7 @@ fn backstage_save_navigates_to_save_as_when_unnamed() {
     // Close, clean.
     let mut h = file_page(new_app(), "home");
     h.get_by_label("Close").click();
-    h.run_steps(1);
+    h.run_steps(2);
     assert!(h.state().closing.is_none(), "no prompt");
     assert!(!h.state().has_document() && !h.state().quit_requested);
 
@@ -752,6 +795,55 @@ fn backstage_save_browse_native_dialog_lands_on_the_document() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!h.state().ui.backstage, "backstage closes once saved");
     assert!(h.state().has_document(), "the document stays open after Save");
+}
+
+/// The Web Browse button hands off one Save As with the document bytes. A cancelled
+/// browser request leaves the original document and its unsaved changes intact.
+#[test]
+fn backstage_web_save_as_browse_uses_the_browser_save_ticket() {
+    use craft::host::{PickId, PickKind};
+
+    let name = "Browser note.docx";
+    for cancelled in [false, true] {
+        let files = Arc::new(if cancelled { ScriptedFiles::held().in_browser() } else { ScriptedFiles::new().in_browser().saving_suggested() });
+        let mut a = app_with_files(&files);
+        a.session.doc.core.title = "Browser note".into();
+        let text = "Text saved through Browse";
+        a.run("text.insert", json!({"text": text})).unwrap();
+        let document = a.session.document_id();
+        let core_before = a.session.doc.core.clone();
+        let mut h = file_page(a, "home");
+        h.get_by_label("Save As").click();
+        h.run_steps(4);
+        h.get_by_label("Browse…").click();
+        h.run_steps(6);
+
+        let requests = files.requests();
+        assert_eq!(requests.len(), 1, "Browse starts one file request");
+        assert_eq!(requests[0].kind, PickKind::Save);
+        assert_eq!(requests[0].file_name.as_deref(), Some(name));
+        assert!(requests[0].save_as, "the host receives Save As");
+        let path = std::path::Path::new(name);
+        if cancelled {
+            assert_eq!(files.open(), 1, "the host has the outstanding save ticket");
+            assert!(files.answer_to(PickId(1), Picked::Cancelled));
+            h.run_steps(6);
+            assert!(h.state().session.dirty);
+            assert!(h.state().session.path.is_none());
+            assert_eq!(h.state().session.doc.core, core_before);
+            assert!(files.file(path).is_none());
+        } else {
+            let bytes = files.file(path).expect("Browse passes DOCX bytes to the host");
+            let saved = wordcraft_engine::io::open_bytes(name, &bytes).unwrap();
+            assert_eq!(saved.plain_text(wordcraft_doc::StoryRef::Body), text);
+            assert!(!h.state().session.dirty);
+            assert!(!h.state().ui.backstage);
+        }
+        assert_eq!(files.open(), 0);
+        assert_eq!(files.requests().len(), 1);
+        assert_eq!(h.state().session.document_id(), document);
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), text);
+    }
 }
 
 /// The Save As page's own render loop skips the status bar while Backstage is open, so a
@@ -817,20 +909,49 @@ fn print_preview_fills_the_page_beside_the_settings() {
     assert!((370.0..=420.0).contains(&column.width()), "the settings column is production's 380 pt: {column:?}");
 }
 
-/// #6639: when the whole side menu fits, About sits in its footer, below the last page row.
+/// #6639: when the whole side menu fits, footer actions sit below the last page row.
 #[test]
-fn about_stays_at_the_bottom_of_a_side_menu_that_fits() {
+fn footer_actions_stay_at_the_bottom_of_a_side_menu_that_fits() {
     let h = file_page(new_app(), "home");
     let about = h.get_by_label("About").rect();
     let options = h.get_by_label("Options").rect();
     assert!(about.min.y >= options.max.y, "About is below Options: {about:?} {options:?}");
     assert!(about.max.y <= 900.0, "About is inside the window: {about:?}");
-    // The menu is as tall as the window, so its footer is at the window's foot, not under Options.
-    assert!(about.max.y > 820.0, "About is at the foot of the window: {about:?}");
     let discord = h.get_by_label("Discord community").rect();
     assert!(discord.max.y <= about.min.y + 1.0, "the community link is above About: {discord:?} {about:?}");
     assert!((about.min.x - options.min.x).abs() < 1.0 && about.width() > 80.0, "About spans the menu: {about:?}");
     assert!((about.min.x - options.min.x).abs() < 1.0, "in the same column: {about:?} {options:?}");
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        let exit = h.get_by_label("Exit").rect();
+        assert!(exit.min.y >= about.max.y, "Exit follows About: {about:?} {exit:?}");
+        assert!(exit.max.y <= 900.0 && exit.max.y > 820.0, "Exit is at the foot of the window: {exit:?}");
+        assert!((exit.min.x - about.min.x).abs() < 1.0, "Exit spans the menu: {about:?} {exit:?}");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    assert!(about.max.y > 820.0, "About remains at the foot of the window: {about:?}");
+}
+
+/// The Windows/Linux File Exit row is a direct app quit on both the empty Start screen and a
+/// populated File page. It is an action, not another Backstage destination.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn exit_quits_from_the_empty_start_screen_and_populated_file_page() {
+    assert!(super::PAGES.iter().all(|(id, _, _)| *id != "exit"), "Exit is not a navigable page");
+
+    let mut empty = new_app();
+    empty.start_screen();
+    let mut cases = vec![(harness(empty, egui::vec2(1440.0, 900.0)), false)];
+    cases.push((file_page(new_app(), "home"), true));
+
+    for (mut h, has_document) in cases {
+        assert_eq!(h.state().has_document(), has_document);
+        assert!(h.state().ui.backstage && h.state().ui.backstage_page == "home");
+        h.get_by_label("Exit").click();
+        h.run_steps(4);
+        assert!(h.state().quit_requested, "Exit dispatches ui.quit with has_document={has_document}");
+        assert_eq!(h.state().ui.backstage_page, "home", "Exit did not navigate to a fake page");
+    }
 }
 
 /// The side menu is production's rail: 200 pt wide (five rail columns, `LeastWidth::SideMenu`), its page rows about
@@ -965,6 +1086,69 @@ fn backstage_template_cards_aspect_and_zoom() {
     assert!(card.width() < 300.0, "card zoom keeps cards narrow instead of filling row: {card:?}");
 }
 
+#[test]
+fn home_sections_align_with_the_first_template_even_when_cards_wrap() {
+    use egui::accesskit::Role;
+
+    for width in [680.0, 1440.0] {
+        let mut app = new_app();
+        app.run("ui.backstage", json!({"value": true, "page": "home"})).unwrap();
+        let h = harness(app, egui::vec2(width, 960.0));
+        let card = h.get_by_label("Blank document").rect().min.x;
+        let greeting = h.query_all_by_label_contains("Good ").next().expect("time-of-day greeting").rect().min.x;
+        let recent = h.get_by_role_and_label(Role::Label, "Recent").rect().min.x;
+        // The link's accessible bounds start inside its panel's control padding.
+        let inset = craft::ui::runtime::env::Env::of_root(&h.ctx).tokens.space.pad.control;
+        let panel = h.get_by_label("More templates →").rect().min.x - inset;
+        for (part, x) in [("greeting", greeting), ("templates link panel", panel), ("Recent", recent)] {
+            assert!((x - card).abs() <= h.ctx.pixels_per_point().recip(), "{width}: {part} at {x}, first template at {card}");
+        }
+    }
+}
+
+#[test]
+fn recent_columns_stay_above_long_file_names_in_both_file_pages() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT as _;
+
+    let name = format!("{}notes.docx", "Quarterly planning ".repeat(12));
+    for (page, width) in [("home", 1440.0), ("open", 600.0)] {
+        let mut app = new_app();
+        app.ui.recent = vec![format!("reports/{name}")];
+        app.run("ui.backstage", json!({"value": true, "page": page})).unwrap();
+        let mut h = harness(app, egui::vec2(width, 960.0));
+        let first = h.get_by_role_and_label(Role::ColumnHeader, "Name").rect();
+        let last = h.get_by_role_and_label(Role::ColumnHeader, "Last Modified").rect();
+        let row = recent_row(&h, &name).expect("the full name stays accessible when clipped").rect();
+        assert!(h.query_by_label("DOCX").is_none(), "{page}: the file icon must not repeat the extension to screen readers");
+        assert!(first.width() > 0.0 && last.width() > 0.0 && first.max.x <= last.min.x, "{page}: {first:?}, {last:?}");
+        assert!(last.max.x <= width && last.max.y <= row.min.y, "{page}: {last:?}, {row:?}");
+        for title in ["Name", "Last Modified"] {
+            let header = h.get_by_role_and_label(Role::ColumnHeader, title);
+            assert!(!header.accesskit_node().data().supports_action(egui::accesskit::Action::Click));
+            assert!(!header.accesskit_node().data().supports_action(egui::accesskit::Action::Focus));
+            h.event(egui::Event::PointerMoved(header.rect().center()));
+            h.run_steps(2);
+            assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default, "{page}: {title}");
+        }
+    }
+}
+
+#[test]
+fn deleting_from_recent_after_moving_down_removes_the_focused_row() {
+    let mut app = new_app();
+    app.ui.recent = vec!["reports/first.docx".into(), "reports/second.docx".into()];
+    let mut h = file_page(app, "open");
+    recent_row(&h, "first.docx").unwrap().focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(2);
+    h.key_press(egui::Key::Delete);
+    h.run_steps(4);
+    assert_eq!(h.state().ui.recent, ["reports/first.docx"]);
+    assert!(h.state().ui.backstage, "moving the lead must not open a file");
+}
+
 /// File › Open presents the recent list without thumbnail letterboxing (#7372).
 #[test]
 fn file_open_recent_list_has_no_thumbnail_letterboxing() {
@@ -1004,9 +1188,57 @@ fn blank_document_from_the_file_page_with_accessibility_on() {
     h.state_mut().run("ui.backstage", json!({"value": true})).unwrap();
     h.run_steps(4);
     h.get_by_label("Back").click();
-    h.run_steps(4);
+    crate::test_harness::frames(&mut h, 4);
     assert!(!h.state().ui.backstage, "the Back button closes the File page");
+    assert!(h.state().canvas.focused(&h.ctx), "Back returns the keyboard to the document");
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Work", "Back keeps the document");
+}
+
+/// #10816: Back is a larger target than a toolbar button, centred over the leading icon
+/// of the first File row. The rest of the header is not part of the button.
+#[test]
+fn back_sits_above_the_home_icon_at_both_densities() {
+    use craft::theme::{Contrast, Mode, Size};
+    use egui::accesskit::Role;
+
+    for density in [Size::Compact, Size::Comfortable] {
+        for mode in [Mode::Light, Mode::Dark] {
+            for contrast in [Contrast::Standard, Contrast::High] {
+                let mut h = file_page(new_app(), "home");
+                let ctx = h.ctx.clone();
+                for _ in 0..4 {
+                    craft::ui::shell::embed::before_input(&ctx, |out| {
+                        let mut input = h.state_mut().frame_input(out);
+                        input.root = input.root.mode(mode).contrast(contrast).density(density);
+                        input
+                    });
+                    h.step();
+                }
+                let env = craft::ui::runtime::env::Env::of_root(&ctx);
+                let back = h.get_by_role_and_label(Role::Button, "Back").rect();
+                let home = h.get_by_role_and_label(Role::Button, "Home").rect();
+                let icon_start = home.min.x + env.tokens.space.pad.roomy;
+                let icon_center = icon_start + env.tokens.size.icon.lg * 0.5;
+                assert!(back.width().min(back.height()) > env.tokens.size.control.md, "{density:?} {mode:?} {contrast:?}: {back:?}");
+                assert!(back.max.y <= home.min.y && back.width() < home.width(), "{density:?} {mode:?} {contrast:?}: {back:?} above {home:?}");
+                assert!((back.center().x - icon_center).abs() <= 1.0, "{density:?} {mode:?} {contrast:?}: {back:?} above the icon at {icon_center}");
+            }
+        }
+    }
+}
+
+#[test]
+fn back_accepts_keyboard_focus_and_escape_restores_the_document() {
+    use egui::accesskit::Role;
+
+    let mut h = file_page(new_app(), "home");
+    h.get_by_role_and_label(Role::Button, "Back").focus();
+    crate::test_harness::frames(&mut h, 2);
+    assert!(h.get_by_role_and_label(Role::Button, "Back").is_focused());
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut h, 4);
+    assert!(!h.state().ui.backstage, "Escape leaves File");
+    assert!(h.state().canvas.focused(&h.ctx), "Escape returns the keyboard to the document");
 }
 
 /// #3041: clicking the plain sidebar background next to the back arrow must not also close

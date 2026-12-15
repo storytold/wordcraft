@@ -198,17 +198,23 @@ fn nested_equation_boundary_conversion_and_failed_new_insert_are_atomic() {
     assert!(s.math.is_none());
 }
 
-#[test]
-fn nested_equation_lazy_materialization_checks_the_stored_tree() {
+fn lazy_nested_equation() -> (Session, Pos, Arg) {
     let mut s = session();
     s.run("insert.equation", &json!({"linear": "x"})).unwrap();
     let at = s.math.as_ref().unwrap().at.clone();
     let cached = format!("{}x{}", "■(".repeat(20), ")".repeat(20));
-    assert!(nesting_cost(&parse_linear(&cached)) > 32);
+    let materialized = parse_linear(&cached);
+    assert!(check_nesting(&[], &materialized, &at).is_err());
     let Some(InlineObject::Equation { math, linear, .. }) = s.doc.para_mut(at.story, &at.path).unwrap().object_at_mut(at.off) else { panic!() };
     // Older/imported equations can keep only their linear source until their first edit.
     math.nodes.clear();
-    *linear = cached.clone();
+    *linear = cached;
+    (s, at, materialized)
+}
+
+#[test]
+fn nested_equation_lazy_materialization_allows_display_changes_and_navigation() {
+    let (mut s, at, materialized) = lazy_nested_equation();
     let before = s.doc.clone();
     let caret = s.math.clone();
     let history = s.undo_labels();
@@ -218,9 +224,66 @@ fn nested_equation_lazy_materialization_checks_the_stored_tree() {
     assert_eq!(s.undo_labels(), history);
     // Materializing the cached text deepens nothing: property changes keep the same tree.
     s.run("equation.display", &json!({"value": false})).unwrap();
-    assert_eq!(nodes_of(&s, &at).unwrap(), parse_linear(&cached));
-    let Some(InlineObject::Equation { display, .. }) = s.doc.para_at(&at).unwrap().object_at(at.off) else { panic!() };
+    let Some(InlineObject::Equation { display, math, .. }) = s.doc.para_at(&at).unwrap().object_at(at.off) else { panic!() };
     assert!(!display);
+    assert_eq!(math.nodes, materialized);
+
+    let start = MathPos::default();
+    let end = MathPos::new(Vec::new(), me::units(&materialized));
+    assert_ne!(start, end);
+    s.run("equation.edit", &json!({"pos": start})).unwrap();
+    assert_eq!(s.math.as_ref().unwrap().pos, start);
+    let doc = s.doc.clone();
+    let rev = s.rev();
+    let history = s.undo_labels();
+    s.run("equation.move", &json!({"dir": "end"})).unwrap();
+    assert_eq!(s.math.as_ref().unwrap().pos, end);
+    s.run("equation.move", &json!({"dir": "home"})).unwrap();
+    assert_eq!(s.math.as_ref().unwrap().pos, start);
+    assert_eq!(s.doc, doc);
+    assert_eq!(s.rev(), rev);
+    assert_eq!(s.undo_labels(), history);
+}
+
+#[test]
+fn nested_equation_lazy_edits_allow_strictly_reducing_depth() {
+    let (mut s, at, materialized) = lazy_nested_equation();
+    let mut path = Vec::new();
+    let mut arg = &materialized;
+    while let Some(child) = arg.first().and_then(|node| me::child(node, 0)) {
+        path.push((0, 0));
+        arg = child;
+    }
+
+    let original = s.doc.clone();
+    let rev = s.rev();
+    let history = s.undo_labels();
+
+    let deep_caret = MathPos::new(path, 0);
+    let structure = json!({"id": "frac.stacked"});
+    let mut grown = materialized.clone();
+    me::insert_nodes(&mut grown, &deep_caret, nodes_from(&structure).unwrap());
+    assert!(nesting_cost(&grown) > nesting_cost(&materialized));
+    s.math.as_mut().unwrap().pos = deep_caret;
+    let caret = s.math.clone();
+    let selection = s.sel.clone();
+    let redo = s.can_redo();
+    assert!(s.run("equation.insertStructure", &structure).is_err());
+    assert_eq!(s.doc, original);
+    assert_eq!(s.math, caret);
+    assert_eq!(s.sel, selection);
+    assert_eq!(s.rev(), rev);
+    assert_eq!(s.undo_labels(), history);
+    assert_eq!(s.can_redo(), redo);
+
+    s.math.as_mut().unwrap().pos = MathPos::new(vec![(0, 0)], 0);
+    s.run("equation.structure", &json!({"action": "remove", "level": 0})).unwrap();
+    let reduced = nodes_of(&s, &at).unwrap();
+    assert!(nesting_cost(&reduced) < nesting_cost(&materialized));
+    assert!(check_nesting(&[], &reduced, &at).is_err(), "reduction must still leave the tree over budget");
+    assert!(to_linear(&reduced).contains('x'));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc, original);
 }
 
 #[test]
@@ -956,4 +1019,193 @@ fn paste_formatting_keeps_an_open_equation_open() {
 
     s.run("edit.pasteText", &json!({"text": "y"})).unwrap();
     assert!(s.math.is_none(), "edit.pasteText closes the open equation");
+}
+
+/// Each run of the equation at `at` with whether it is bold.
+fn runs_bold(doc: &Document, at: &Pos) -> Vec<(String, bool)> {
+    let Some(InlineObject::Equation { math, .. }) = doc.para_at(at).and_then(|p| p.object_at(at.off)) else { return Vec::new() };
+    let mut nodes = math.nodes.clone();
+    let mut out = Vec::new();
+    me::each_run_mut(&mut nodes, &mut |r| out.push((r.text.clone(), me::is_bold(r))));
+    out
+}
+
+/// #10462: Bold in an equation being edited sets what is typed next at the math caret, as in
+/// Word, and leaves what is already there as it was.
+#[test]
+fn bold_in_an_equation_sets_the_math_typed_next() {
+    let mut s = session();
+    s.run("insert.equation", &json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "a"})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    assert!(s.math.is_some(), "Bold keeps the equation open");
+    s.run("equation.type", &json!({"text": "bc"})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "d"})).unwrap();
+    let at = s.math.clone().unwrap().at;
+    let runs = runs_bold(&s.doc, &at);
+    let bold: String = runs.iter().filter(|r| r.1).map(|r| r.0.as_str()).collect();
+    let plain: String = runs.iter().filter(|r| !r.1).map(|r| r.0.as_str()).collect();
+    assert_eq!((bold.as_str(), plain.as_str()), ("bc", "ad"), "{runs:?}");
+    // The bold math text is saved as such.
+    let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    assert_eq!(runs_bold(&back, &at), runs);
+}
+
+/// #10462: Bold on a selection holding an equation makes all of its math bold, and again
+/// takes it off; one undo step each.
+#[test]
+fn bold_on_a_selection_makes_its_equations_bold() {
+    let mut s = session();
+    s.run("text.insert", &json!({"text": "so "})).unwrap();
+    s.run("insert.equation", &json!({"linear": "(a+b)/c=x^2"})).unwrap();
+    let at = s.math.clone().unwrap().at;
+    s.run("equation.exit", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " here"})).unwrap();
+    let runs = runs_bold(&s.doc, &at);
+    assert!(runs.len() > 1 && runs.iter().all(|r| !r.1), "{runs:?}");
+    s.run("select.all", &json!({})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    let bold = runs_bold(&s.doc, &at);
+    assert!(bold.len() >= runs.len() && bold.iter().all(|r| r.1), "{bold:?}");
+    let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    assert!(runs_bold(&back, &at).iter().all(|r| r.1), "bold math survives .docx");
+    s.run("format.bold", &json!({})).unwrap();
+    assert!(runs_bold(&s.doc, &at).iter().all(|r| !r.1));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(runs_bold(&s.doc, &at).iter().all(|r| r.1));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(runs_bold(&s.doc, &at).iter().all(|r| !r.1));
+}
+
+/// #10462: Bold waiting at the caret holds for typing in linear form too.
+#[test]
+fn bold_at_the_math_caret_holds_in_linear_form() {
+    let mut s = session();
+    s.run("insert.equation", &json!({})).unwrap();
+    s.run("equation.convert", &json!({"to": "linear"})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "x"})).unwrap();
+    let runs = runs_bold(&s.doc, &s.math.clone().unwrap().at);
+    assert!(runs.iter().any(|r| r.0 == "x") && runs.iter().all(|r| r.1 || r.0.is_empty()), "{runs:?}");
+}
+
+/// #10462: Bold waiting at the caret lasts until the caret moves: a move with nowhere to go
+/// keeps it, one that moves drops it.
+#[test]
+fn bold_at_the_math_caret_lasts_until_the_caret_moves() {
+    let mut s = session();
+    s.run("insert.equation", &json!({})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("equation.move", &json!({"dir": "up"})).unwrap();
+    s.run("equation.type", &json!({"text": "x"})).unwrap();
+    let at = s.math.clone().unwrap().at;
+    assert!(runs_bold(&s.doc, &at).iter().all(|r| r.1), "{:?}", runs_bold(&s.doc, &at));
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("equation.move", &json!({"dir": "left"})).unwrap();
+    s.run("equation.type", &json!({"text": "y"})).unwrap();
+    let runs = runs_bold(&s.doc, &at);
+    assert!(runs.iter().any(|r| r.0.contains('y') && r.1), "moving drops the waiting bold: {runs:?}");
+}
+
+/// #10462: Bold's button shows the bold of the math typed next.
+#[test]
+fn bold_state_follows_the_math_caret() {
+    let mut s = session();
+    s.run("insert.equation", &json!({})).unwrap();
+    let bold = |s: &mut Session| s.run("format.state", &json!({})).unwrap()["bold"] == true;
+    assert!(!bold(&mut s));
+    s.run("format.bold", &json!({})).unwrap();
+    assert!(bold(&mut s), "Bold waiting at the caret shows");
+    s.run("equation.type", &json!({"text": "x"})).unwrap();
+    s.run("equation.move", &json!({"dir": "left"})).unwrap();
+    s.run("equation.move", &json!({"dir": "right"})).unwrap();
+    assert!(bold(&mut s), "after bold math");
+    s.run("format.bold", &json!({})).unwrap();
+    assert!(!bold(&mut s));
+}
+
+/// #10462: Bold at the math caret is an undo step of its own, as in body text.
+#[test]
+fn bold_at_the_math_caret_is_undone() {
+    let mut s = session();
+    s.run("insert.equation", &json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "a"})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    let at = s.math.clone().unwrap().at;
+    assert_eq!(runs_bold(&s.doc, &at), vec![("a".to_string(), false)], "Undo takes back only the bold");
+    s.run("equation.type", &json!({"text": "b"})).unwrap();
+    assert!(runs_bold(&s.doc, &at).iter().all(|r| !r.1), "{:?}", runs_bold(&s.doc, &at));
+}
+
+/// #10462: Bold math stays bold when typing builds it up.
+#[test]
+fn bold_math_stays_bold_through_build_up() {
+    let mut s = session();
+    s.run("insert.equation", &json!({})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "a/b "})).unwrap();
+    let at = s.math.clone().unwrap().at;
+    let Some(InlineObject::Equation { math, .. }) = s.doc.para_at(&at).and_then(|p| p.object_at(at.off)) else { panic!("no equation") };
+    assert!(math.nodes.iter().any(|n| matches!(n, MNode::Frac { .. })), "{:?}", math.nodes);
+    let runs = runs_bold(&s.doc, &at);
+    assert!(runs.len() >= 2 && runs.iter().all(|r| r.1), "{runs:?}");
+}
+
+/// #10462: Bold's button shows the bold the next character takes, also where typing joins the
+/// bold run after the caret.
+#[test]
+fn bold_state_shows_the_run_typing_joins() {
+    let mut s = session();
+    s.run("insert.equation", &json!({})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "x"})).unwrap();
+    s.run("equation.move", &json!({"dir": "left"})).unwrap();
+    assert_eq!(s.run("format.state", &json!({})).unwrap()["bold"], true, "typing here joins the bold x");
+}
+
+/// #10462: Bold on a selection takes in an equation already nested deeper than editing allows:
+/// it changes no structure.
+#[test]
+fn bold_on_a_selection_takes_in_a_deep_equation() {
+    let mut s = session();
+    for _ in 0..31 {
+        s.run("equation.insertStructure", &json!({"id": "frac.stacked"})).unwrap();
+    }
+    s.run("equation.type", &json!({"text": "x"})).unwrap();
+    let m = s.math.clone().unwrap();
+    let Some(InlineObject::Equation { math, .. }) = s.doc.para_mut(m.at.story, &m.at.path).unwrap().object_at_mut(m.at.off) else { panic!() };
+    me::insert_nodes(&mut math.nodes, &m.pos, parse_linear("⬚/⬚"));
+    assert!(check_nesting(&[], &math.nodes, &m.at).is_err());
+    s.run("equation.exit", &json!({})).unwrap();
+    s.run("select.all", &json!({})).unwrap();
+    s.run("format.bold", &json!({"value": true})).unwrap();
+    let runs = runs_bold(&s.doc, &m.at);
+    assert!(runs.iter().any(|r| r.0 == "x") && runs.iter().all(|r| r.1), "{runs:?}");
+}
+
+/// #10462: Undo puts bold waiting at the math caret back only in the equation it was set in.
+#[test]
+fn undo_keeps_waiting_bold_in_its_own_equation() {
+    let mut s = session();
+    s.run("insert.equation", &json!({"linear": "a"})).unwrap();
+    let a = s.math.clone().unwrap().at;
+    s.run("equation.exit", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " and "})).unwrap();
+    s.run("insert.equation", &json!({"linear": "b"})).unwrap();
+    let b = s.math.clone().unwrap().at;
+    s.run("equation.exit", &json!({})).unwrap();
+    s.sel = Selection::caret(a);
+    s.run("equation.edit", &json!({})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "x"})).unwrap();
+    s.run("equation.exit", &json!({})).unwrap();
+    s.sel = Selection::caret(b.clone());
+    s.run("equation.edit", &json!({})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.math.as_ref().map(|m| &m.at), Some(&b), "still editing the second equation");
+    s.run("equation.type", &json!({"text": "y"})).unwrap();
+    let runs = runs_bold(&s.doc, &b);
+    assert!(runs.iter().any(|r| r.0.contains('y')) && runs.iter().all(|r| !r.1), "{runs:?}");
 }

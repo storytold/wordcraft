@@ -111,6 +111,12 @@ pub struct FindState {
     /// Matches from the last search: (start, end).
     #[serde(skip)]
     pub results: Vec<(Pos, Pos)>,
+    /// Revision and story of `results`; absent when Navigation has cleared its results.
+    #[serde(skip)]
+    pub results_revision: Option<(u64, StoryRef)>,
+    /// Bounds of a selection-limited Advanced Find, adjusted as edits move or clear it.
+    #[serde(skip)]
+    pub results_selection: Option<(Pos, Pos)>,
     /// Generation counter bumped every time `results` come from a different search: another
     /// query, option, story or scope. The same search run again keeps it, whatever it finds.
     #[serde(skip)]
@@ -167,11 +173,48 @@ impl FindState {
     }
 
     pub fn clear_results(&mut self) {
+        self.results_revision = None;
+        self.results_selection = None;
         if self.results_from.take().is_some() || !self.results.is_empty() {
             self.results.clear();
             self.results_gen = self.results_gen.wrapping_add(1);
         }
     }
+
+    /// Takes the results (with the state that refreshes them) out, leaving none, so a search of
+    /// another scope can run without changing what Navigation shows; [`Self::restore_results`]
+    /// puts them back.
+    pub fn stash_results(&mut self) -> StashedResults {
+        StashedResults {
+            results: std::mem::take(&mut self.results),
+            revision: self.results_revision.take(),
+            selection: self.results_selection.take(),
+            current: self.current,
+            results_gen: self.results_gen,
+            from: self.results_from.take(),
+        }
+    }
+
+    /// Puts back what [`Self::stash_results`] took out.
+    pub fn restore_results(&mut self, stashed: StashedResults) {
+        self.results = stashed.results;
+        self.results_revision = stashed.revision;
+        self.results_selection = stashed.selection;
+        self.current = stashed.current;
+        self.results_gen = stashed.results_gen;
+        self.results_from = stashed.from;
+    }
+}
+
+/// Find results set aside by [`FindState::stash_results`].
+#[derive(Debug)]
+pub struct StashedResults {
+    results: Vec<(Pos, Pos)>,
+    revision: Option<(u64, StoryRef)>,
+    selection: Option<(Pos, Pos)>,
+    current: usize,
+    results_gen: u64,
+    from: Option<SearchKey>,
 }
 
 #[derive(Clone)]
@@ -183,9 +226,18 @@ pub(super) struct Undo {
     pub(super) pending: Option<CharProps>,
     /// Where that formatting applies, if Backspace carried it over (`Session::pending_at`).
     pub(super) pending_at: Option<Pos>,
+    /// Bold waiting at the math caret (`MathEdit::bold`), which Undo takes back the same way,
+    /// with the equation it waits in.
+    pub(super) math_bold: Option<(Pos, bool)>,
     /// The column block or whole cells the selection was (undoing brings the selection back as
     /// it was).
     pub(super) column: Option<ColumnBlock>,
+    /// Where the edit started in the pre-step document, for mapping scoped Find results on Undo/Redo.
+    pub(super) edit_before: Option<Selection>,
+    /// Where the edit ended in the post-step document, for mapping scoped Find results on Undo/Redo.
+    pub(super) edit_after: Option<Selection>,
+    /// Whether this step replaced the whole body (`document.setText`).
+    pub(super) replaces_body: bool,
 }
 
 /// The number of edit locations Go Back cycles through (Word: four).
@@ -201,6 +253,9 @@ pub struct MathEdit {
     pub pos: wordcraft_doc::math_edit::MathPos,
     /// A stable token for this editing session, unique across documents and re-entry.
     pub session: u64,
+    /// Bold turned on or off at the caret for what is typed next (Bold with nothing selected),
+    /// until the caret moves.
+    pub bold: Option<bool>,
 }
 
 /// Next stable token for an equation editing session, or `None` when the counter is exhausted.
