@@ -45,6 +45,89 @@ pub struct MergeEdges {
     /// `(x, w)` of each vertical merge that ends in this row: it too continues past the first part
     /// of the row when the row is split.
     pub ends: Vec<(f32, f32)>,
+    /// The cells' edges where the row starts or ends a page.
+    pub(crate) page: Vec<PageEdge>,
+}
+
+/// A cell's top and bottom edges where a page ends between rows. Word closes the table there with its own bottom
+/// border and opens it on the next page with its top one, not with the border between rows, unless the cell (or its
+/// table style's part) has a border of its own on that side.
+#[derive(Clone, Copy)]
+pub(crate) struct PageEdge {
+    pub(crate) x0: f32,
+    pub(crate) x1: f32,
+    /// What replaces the edge at the top of a page; `None` keeps the row's own.
+    pub(crate) top: Option<Option<Border>>,
+    /// What replaces it at the bottom of one.
+    pub(crate) bottom: Option<Option<Border>>,
+    /// The room the row already keeps for its top border.
+    band: f32,
+}
+
+impl PageEdge {
+    /// The edges of a cell spanning `x0..x1`; `None` when Word draws the row's own borders there on both sides.
+    fn of_cell((x0, x1): (f32, f32), top: Option<Option<Border>>, bottom: Option<Option<Border>>, band: f32) -> Option<Self> {
+        (top.is_some() || bottom.is_some()).then_some(Self { x0, x1, top, bottom, band })
+    }
+
+    /// Whether `it` is this cell's horizontal border at `y`, the items moved right by `x`.
+    pub(crate) fn draws(&self, it: &Placed, x: f32, y: f32) -> bool {
+        matches!(it, Placed::Rule { x0, y0, x1, y1, .. }
+            if (y0 - y).abs() < 0.01 && (y1 - y).abs() < 0.01 && (x0 - x - self.x0).abs() < 0.01 && (x1 - x - self.x1).abs() < 0.01)
+    }
+
+    /// `border` drawn as this cell's edge at `y`.
+    pub(crate) fn rule(&self, border: Option<Border>, x: f32, y: f32) -> Option<Placed> {
+        border.filter(Border::is_visible).map(|border| Placed::Rule { x0: x + self.x0, y0: y, x1: x + self.x1, y1: y, border })
+    }
+}
+
+/// `row` as the first of a page, its cells opened with the table's top border ([`PageEdge`]); `None` when it draws
+/// the same there. The border takes its room above the text, as at the top of the table.
+pub(crate) fn at_page_top(row: &RowLayout) -> Option<RowLayout> {
+    let edges: Vec<(PageEdge, Option<Border>)> = row.merge.page.iter().filter_map(|e| e.top.map(|top| (*e, top))).collect();
+    if edges.is_empty() {
+        return None;
+    }
+    let band = |b: &Option<Border>| b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
+    let down = edges.iter().map(|(e, top)| band(top) - e.band).fold(0.0, f32::max);
+    let mut items: Vec<Placed> = Vec::with_capacity(row.items.len());
+    for it in row.items.iter().filter(|it| !edges.iter().any(|(e, _)| e.draws(it, 0.0, 0.0))) {
+        let mut it = it.clone();
+        it.translate(0.0, down);
+        // What starts at the row's top still does.
+        match &mut it {
+            Placed::Rule { y0, y1, .. } if (*y0 - *y1).abs() > 0.01 => {
+                let start = if *y0 < *y1 { y0 } else { y1 };
+                if *start <= down + 0.01 {
+                    *start = 0.0;
+                }
+            }
+            Placed::Fill { rect, .. } | Placed::Cell { rect, .. } if rect.y <= down + 0.01 => {
+                rect.h += rect.y;
+                rect.y = 0.0;
+            }
+            _ => {}
+        }
+        items.push(it);
+    }
+    items.extend(edges.iter().filter_map(|(e, top)| e.rule(*top, 0.0, 0.0)));
+    let height = row.height + down;
+    Some(RowLayout {
+        height,
+        items,
+        bottom: row.bottom,
+        edge: row.edge,
+        // Placed as it is and never split again.
+        cells: Vec::new(),
+        merge: MergeEdges {
+            top: row.merge.top.clone(),
+            end: at_y(&row.merge.end, height),
+            spans: row.merge.spans.clone(),
+            ends: row.merge.ends.clone(),
+            page: row.merge.page.clone(),
+        },
+    })
 }
 
 /// A cell of a [`RowLayout`].
@@ -548,6 +631,28 @@ impl<'a> CellBorders<'a> {
     }
 }
 
+/// What replaces the top and bottom borders of cell `ci` of row `ri` where a page ends above and below it: the table's
+/// outer ones, unless the cell or its style part `parts` has its own (even none). Measured in Word for Windows.
+fn page_break_borders(
+    t: &Table,
+    ri: usize,
+    ci: usize,
+    (g, span, ncols): (usize, usize, usize),
+    parts: Option<&[(TablePart, Borders)]>,
+    tb: Borders,
+) -> (Option<Option<Border>>, Option<Option<Border>>) {
+    let Some(row) = t.rows.get(ri) else { return (None, None) };
+    let nrows = t.rows.len();
+    let cb = row.cells.get(ci).and_then(|c| c.props.borders).unwrap_or_default();
+    let row_borders = row.props.exceptions.as_ref().and_then(|e| e.borders).unwrap_or_default();
+    let edges = (g == row.first_grid(), g + span >= ncols.saturating_sub(row.grid_after()));
+    let rb = parts.map(|p| region_borders(p, (ri, nrows), edges)).unwrap_or_default();
+    (
+        (ri > 0 && cb.top.is_none() && rb.top.is_none()).then(|| row_borders.top.or(tb.top)),
+        (ri + 1 < nrows && cb.bottom.is_none() && rb.bottom.is_none()).then(|| row_borders.bottom.or(tb.bottom)),
+    )
+}
+
 /// [`cell_borders`] for cell `ci` of row `ri`, which starts at grid column `g` and is `span`
 /// columns wide in a table of `ncols`, given its style `parts` and the table borders `tb`.
 fn resolved_cell_borders(
@@ -602,6 +707,8 @@ struct CellBox {
     valign: VAlign,
     fill: Option<Rgb>,
     borders: Borders,
+    /// The borders that replace its top and bottom ones where a page ends ([`PageEdge`]), and the room kept for the top.
+    page: (Option<Option<Border>>, Option<Option<Border>>, f32),
     vmerge: VMerge,
     margins: [f32; 4],
     g: usize,
@@ -1013,6 +1120,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
             cpath.push(ci as u32);
             let parts = look.map(|l| l.borders.as_slice());
             let mut borders = resolved_cell_borders(t, ri, ci, (g, span, ncols), parts, tborders);
+            let at_page = page_break_borders(t, ri, ci, (g, span, ncols), parts, tborders);
             // The logical start (left) and end (right) borders, drawn mirrored in an RTL table.
             if rtl {
                 std::mem::swap(&mut borders.left, &mut borders.right);
@@ -1127,6 +1235,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 valign: cell.props.valign.or_else(|| look.and_then(|l| l.v_align)).unwrap_or_default(),
                 fill,
                 borders,
+                page: (at_page.0, at_page.1, band_t),
                 vmerge: cell.props.vmerge,
                 margins,
                 g,
@@ -1355,6 +1464,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             let half = |o: Option<Border>| o.filter(Border::is_visible).map_or(0.0, |e| crate::display::rule_width(&e) / 2.0);
             let (hx0, hx1) = (x0 - half(b.left), x1 + half(b.right));
             let top_vis = c.vmerge != VMerge::Continue;
+            let (page_top, page_bottom, band) = c.page;
             if top_vis && let Some(e) = b.top.filter(Border::is_visible) {
                 items.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
             }
@@ -1371,7 +1481,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             }
             if !last_of_merge {
                 merge.spans.push((c.x, c.w));
-                if let Some(e) = b.bottom.filter(Border::is_visible) {
+                if let Some(e) = page_bottom.unwrap_or(b.bottom).filter(Border::is_visible) {
                     merge.end.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
                 }
             } else {
@@ -1389,10 +1499,11 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     merge.top.push(Placed::Fill { rect: cont_rect, color: *color });
                 }
                 push_cell_picture(&mut merge.top, merge_picture.get(&c.g).copied(), cont_rect, story, path);
-                if let Some(e) = b.top.filter(Border::is_visible) {
+                if let Some(e) = page_top.unwrap_or(b.top).filter(Border::is_visible) {
                     merge.top.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
                 }
             }
+            merge.page.extend(PageEdge::of_cell((hx0, hx1), page_top.filter(|_| top_vis), page_bottom.filter(|_| last_of_merge), band));
             if let Some(e) = b.left.filter(Border::is_visible) {
                 items.push(Placed::Rule { x0, y0, x1: x0, y1, border: e });
             }
@@ -1736,6 +1847,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 end: at_y(&row.merge.end, cut),
                 spans: [row.merge.spans.as_slice(), &row.merge.ends].concat(),
                 ends: Vec::new(),
+                page: row.merge.page.clone(),
             },
         },
         RowLayout {
@@ -1749,6 +1861,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 end: at_y(&row.merge.end, height),
                 spans: row.merge.spans.clone(),
                 ends: row.merge.ends.clone(),
+                page: row.merge.page.clone(),
             },
         },
     ))

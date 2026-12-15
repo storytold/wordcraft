@@ -129,3 +129,49 @@ fn cell_float_outer_edges_include_asymmetric_and_mirrored_margins() {
         }
     }
 }
+
+/// Measured in Word for Windows: where a page ends between two rows, the table closes with its own bottom border and
+/// opens on the next page with its top one, whatever runs between its rows; a cell's own border, even none, stays.
+#[test]
+fn a_table_broken_by_a_page_closes_and_opens_with_its_own_borders() {
+    use wordcraft_doc::props::{Border, BorderStyle, Borders};
+    let line = |r, g, b| Border { color: Some(wordcraft_doc::Rgb(r, g, b)), width: 1.5, style: BorderStyle::Single, ..Default::default() };
+    let (top, bottom, between, own) = (line(255, 0, 0), line(0, 0, 255), line(0, 192, 0), line(255, 144, 0));
+    let none = Border { style: BorderStyle::None, ..Default::default() };
+    // The own bottom border of the last row on page 1, then the colours Word closes page 1 and opens page 2 with.
+    for (inside, cell, closes, opens) in [
+        (None, None, Some(bottom), Some(top)),
+        (Some(between), None, Some(bottom), Some(top)),
+        (None, Some(own), Some(own), Some(top)),
+        (None, Some(none), None, Some(top)),
+    ] {
+        let mut d = Document::from_text("");
+        let mut t = Table::new(3, 1, 200.0);
+        t.props.borders = Some(Borders { top: Some(top), bottom: Some(bottom), between: inside, ..Default::default() });
+        for row in &mut t.rows {
+            row.props.height = Some(300.0);
+            row.props.cant_split = true;
+        }
+        t.rows[1].cells[0].props.borders = cell.map(|b| Borders { bottom: Some(b), ..Default::default() });
+        d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+        let layout = lay(&d);
+        let edges = |page: usize| {
+            let mut rules: Vec<(f32, Border)> = layout.pages[page]
+                .items
+                .iter()
+                .filter_map(|p| if let Placed::Rule { y0, y1, border, .. } = p { ((y0 - y1).abs() < 0.01).then_some((*y0, *border)) } else { None })
+                .collect();
+            rules.sort_by(|a, b| a.0.total_cmp(&b.0));
+            rules
+        };
+        let (first, second) = (edges(0), edges(1));
+        let page_end = first.first().unwrap().0 + 590.0;
+        assert_eq!(
+            first.iter().rev().find(|r| r.0 > page_end).map(|r| r.1.color),
+            closes.map(|b| b.color),
+            "page 1 ends, inside {inside:?}, own {cell:?}"
+        );
+        assert_eq!(second.first().map(|r| r.1.color), opens.map(|b| b.color), "page 2 starts, inside {inside:?}, own {cell:?}");
+        assert_eq!(second.last().map(|r| r.1.color), Some(bottom.color), "the table ends with its bottom border");
+    }
+}

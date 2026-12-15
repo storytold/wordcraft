@@ -274,12 +274,19 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let page_from = std::cell::Cell::new(None::<usize>);
     let pending_end: std::cell::RefCell<Vec<Placed>> = std::cell::RefCell::new(Vec::new());
     let pending_spans: std::cell::RefCell<Vec<(f32, f32)>> = std::cell::RefCell::new(Vec::new());
+    // The edges of the last row placed and the table's left edge there, for the border that closes the page.
+    let pending_edges: std::cell::RefCell<(f32, Vec<table::PageEdge>)> = std::cell::RefCell::new((0.0, Vec::new()));
+    // The row above on this page is a repeated header row.
+    let under_header = std::cell::Cell::new(false);
     let in_spans = |spans: &[(f32, f32)], rect: &Rect| spans.iter().any(|&(sx, sw)| (rect.x - sx).abs() < 0.01 && (rect.w - sw).abs() < 0.01);
     let place = |pb: &mut PageBuilder, row: &table::RowLayout, body: bool| {
         let (x, y) = (pb.col_x() + tl.x, pb.y);
-        let limit = pb.bottom.max(y + row.height);
         // A merged cell runs over the pages of its rows: on each its area is the rows there.
         let starts_page = body && last_page.get() != (pb.number, pb.col);
+        let opened = (starts_page && !under_header.get()).then(|| table::at_page_top(row)).flatten();
+        let row = opened.as_ref().unwrap_or(row);
+        under_header.set(!body);
+        let limit = pb.bottom.max(y + row.height);
         if body {
             last_page.set((pb.number, pb.col));
             *pending_end.borrow_mut() = row
@@ -293,6 +300,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 })
                 .collect();
             *pending_spans.borrow_mut() = row.merge.spans.iter().map(|&(mx, mw)| (x + mx, mw)).collect();
+            *pending_edges.borrow_mut() = (x, row.merge.page.clone());
         }
         if let Some(pg) = pb.page() {
             if starts_page {
@@ -324,10 +332,11 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         pb.y += row.height;
         pb.content_bottom = pb.content_bottom.max(pb.y);
     };
-    // The page ends here: close the merges running on to the next one.
+    // The page ends here: close the table and the merges running on to the next one.
     let close_merges = |pb: &mut PageBuilder| {
         let end = std::mem::take(&mut *pending_end.borrow_mut());
         let spans = std::mem::take(&mut *pending_spans.borrow_mut());
+        let (left, edges) = std::mem::take(&mut *pending_edges.borrow_mut());
         let bottom = pb.y;
         if let Some(pg) = pb.page() {
             // Only the merged cells' areas end with the last row on the page (#9191).
@@ -338,6 +347,17 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                     && rect.bottom() > bottom
                 {
                     rect.h = bottom - rect.y;
+                }
+            }
+            // The table closes with its bottom border, in place of the one between rows.
+            if let Some(from) = page_from.get().filter(|from| *from <= pg.items.len()) {
+                for (edge, border) in edges.iter().filter_map(|e| e.bottom.map(|b| (e, b))) {
+                    let mut k = 0;
+                    pg.items.retain(|it| {
+                        k += 1;
+                        k <= from || !edge.draws(it, left, bottom)
+                    });
+                    pg.items.extend(edge.rule(border, left, bottom));
                 }
             }
             pg.items.extend(end);
