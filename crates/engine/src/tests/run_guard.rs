@@ -60,21 +60,32 @@ fn panic_after_set_as_default_never_writes_the_template() {
     assert_eq!(saved(&store).0.as_deref(), Some("Georgia"));
 }
 
+/// A template that can't be written.
+struct ReadOnly;
+
+impl NormalStore for ReadOnly {
+    fn load(&self) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+    fn save(&self, _: &[u8]) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    fn reset(&self) -> Result<(), String> {
+        Err("read-only".into())
+    }
+}
+
+/// Runs a macro of `steps` whose Normal template can't be written: an error.
+fn run_macro_without_a_template(s: &mut Session, steps: Value) {
+    s.normal_store = Some(Arc::new(ReadOnly));
+    run(s, "tools.macros", json!({"define": {"name": "m", "steps": steps}}));
+    let e = s.run("tools.macros", &json!({"run": "m"})).unwrap_err().to_string();
+    assert!(e.contains("read-only"), "{e}");
+}
+
 /// The template is written after the hooks, so a failed write also takes back what they changed.
 #[test]
 fn a_failed_template_write_takes_back_the_hooks_changes() {
-    struct ReadOnly;
-    impl NormalStore for ReadOnly {
-        fn load(&self) -> Result<Option<Vec<u8>>, String> {
-            Ok(None)
-        }
-        fn save(&self, _: &[u8]) -> Result<(), String> {
-            Err("read-only".into())
-        }
-        fn reset(&self) -> Result<(), String> {
-            Err("read-only".into())
-        }
-    }
     let mut s = Session::new(Document::from_text("One\nTwo"));
     s.normal_store = Some(Arc::new(ReadOnly));
     run(&mut s, "text.insert", json!({"text": "x"}));
@@ -216,4 +227,122 @@ fn panic_after_bold_in_an_equation_leaves_no_bold_waiting() {
     assert_eq!(s.math, before);
     run(&mut s, "format.bold", json!({}));
     assert_ne!(s.math, before, "without the panic Bold waits");
+}
+
+/// A macro has no snapshot, so its edits stay when the template can't be written at its end. The
+/// caret and the equation being edited stay where its steps left them, not at places that are gone.
+#[test]
+fn a_macro_whose_template_write_fails_leaves_a_valid_caret() {
+    let steps = json!([
+        {"command": "document.setText", "params": {"text": "ab"}},
+        {"command": "caret.docEnd", "params": {}},
+        {"command": "format.setDefault", "params": {"props": {"font": "Georgia"}}},
+    ]);
+    let mut s = Session::new(Document::from_text("One\nTwo\nThree"));
+    run(&mut s, "caret.docEnd", json!({}));
+    run_macro_without_a_template(&mut s, steps.clone());
+    assert_eq!(s.sel, Selection::caret(Pos::body(0, 2)));
+    run(&mut s, "text.insert", json!({"text": "c"}));
+    assert_eq!(super::text(&s), "abc");
+
+    let mut s = Session::new(Document::from_text("One\nTwo\n"));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.equation", json!({"linear": "x+y"}));
+    assert!(s.math.is_some());
+    run_macro_without_a_template(&mut s, steps);
+    assert!(s.math.is_none(), "the equation is gone, and its editing session with it");
+    run(&mut s, "text.insert", json!({"text": "c"}));
+    assert_eq!(super::text(&s), "abc");
+}
+
+/// The text of the one document open beside `home`.
+fn other_text(s: &mut Session, home: u64) -> String {
+    let others: Vec<u64> = s.documents().iter().map(|d| d.id).filter(|id| *id != home).collect();
+    assert_eq!(others.len(), 1, "the document the macro opened is still open");
+    s.activate(others[0]).unwrap();
+    super::text(s)
+}
+
+/// A macro opens a document, types in it and goes back; its last step's template can't be
+/// written. The text typed in the new document is nowhere else, so the document stays open,
+/// whether the macro changed the first document too, or not, or ended in the new one.
+#[test]
+fn a_failure_after_a_macro_keeps_the_text_typed_in_a_document_it_opened() {
+    let macro_steps = |home: u64, typed: bool, last: &str| {
+        let mut steps = vec![json!({"command": "file.new", "params": {}})];
+        if typed {
+            steps.push(json!({"command": "text.insert", "params": {"text": "Typed"}}));
+        }
+        steps.push(json!({"command": "view.switchWindows", "params": {"id": home}}));
+        steps.push(json!({"command": last, "params": {"props": {"font": "Georgia"}}}));
+        Value::Array(steps)
+    };
+    for (typed, last) in [(true, "format.setDefault"), (true, "layout.setDefault"), (false, "format.setDefault")] {
+        let mut s = Session::new(Document::from_text("First"));
+        let home = s.document_id();
+        run_macro_without_a_template(&mut s, macro_steps(home, typed, last));
+        assert_eq!(s.document_id(), home);
+        assert_eq!(other_text(&mut s, home), if typed { "Typed" } else { "" }, "{last}");
+    }
+
+    let mut s = Session::new(Document::from_text("First"));
+    let home = s.document_id();
+    add_command(&mut s, "test.newAndType", |s, _| {
+        s.run("file.new", &json!({}))?;
+        s.run("text.insert", &json!({"text": "Typed"}))?;
+        // Not for the steps above, which settle on their own.
+        PANIC_SETTLING_ELSEWHERE.with(|f| f.set(true));
+        Ok(json!({}))
+    });
+    assert!(s.run("test.newAndType", &json!({})).is_err());
+    assert_eq!(s.document_id(), home);
+    assert_eq!(other_text(&mut s, home), "Typed");
+}
+
+/// Undo, Redo and restoring a version change the document without a snapshot of it: when a hook
+/// after one panics, the change stays and the caret is in the document it left.
+#[test]
+fn panic_after_undo_redo_or_a_restored_version_leaves_a_valid_caret() {
+    let (short, long) = (json!({"text": "ab"}), json!({"text": "One\nTwo\nThree"}));
+    for (id, params) in
+        [("edit.undo", json!({})), ("edit.undoTo", json!({"count": 1})), ("edit.redo", json!({})), ("file.versions", json!({"restore": 0}))]
+    {
+        let mut s = Session::new(Document::new());
+        if id == "edit.redo" {
+            run(&mut s, "document.setText", long.clone());
+            run(&mut s, "document.setText", short.clone());
+            run(&mut s, "edit.undo", json!({}));
+        } else {
+            run(&mut s, "document.setText", short.clone());
+            run(&mut s, "file.versions", json!({"save": "short"}));
+            run(&mut s, "document.setText", long.clone());
+        }
+        run(&mut s, "caret.docEnd", json!({}));
+        assert_eq!(s.sel, Selection::caret(Pos::body(2, 5)), "{id}");
+        PANIC_AFTER_COMMAND.with(|f| f.set(true));
+        assert!(s.run(id, &params).is_err(), "{id}");
+        assert_eq!(super::text(&s), "ab", "{id}");
+        assert!(s.doc.para_at(&s.sel.focus).is_some() && s.doc.para_at(&s.sel.anchor).is_some(), "{id}: {:?}", s.sel);
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "text.insert", json!({"text": "c"}));
+        assert_eq!(super::text(&s), "abc", "{id}");
+    }
+}
+
+/// A Set As Default that Restrict Editing refuses after it ran writes nothing, and leaves nothing
+/// queued for the next command that is allowed.
+#[test]
+fn a_refused_set_as_default_leaves_nothing_queued() {
+    let store = MemoryStore::new();
+    let mut s = Session::new(Document::from_text("Locked intro.\nFill in here.\n"));
+    s.normal_store = Some(store.clone());
+    run(&mut s, "select.text", json!({"text": "Fill in here."}));
+    run(&mut s, "review.restrict", json!({"exception": "add"}));
+    run(&mut s, "review.restrict", json!({"mode": "readOnly"}));
+    run(&mut s, "select.text", json!({"text": "here"}));
+    let e = s.run("format.setDefault", &json!({"props": {"font": "Georgia"}})).unwrap_err().to_string();
+    assert!(e.contains("only the editable regions"), "{e}");
+    assert!(s.pending_template.is_empty());
+    run(&mut s, "text.insert", json!({"text": "there"}));
+    assert!(store.get().is_none());
 }

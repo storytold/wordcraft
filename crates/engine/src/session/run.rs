@@ -232,8 +232,8 @@ impl Session {
             )
         });
         // What the hooks after a command may change, taken before the tweaks below (a caret move
-        // closes the typing group) and the dispatch (`select.member` picks a member): a failed
-        // command puts back what it started with.
+        // closes the typing group) and the dispatch (`select.member` picks a member). Put back only
+        // when the work after the command fails, not when its handler does.
         let hooks_before = HookState::of(self);
         let typing = spec.id == "text.insert" || spec.id == "equation.type";
         if spec.mutates && !typing {
@@ -321,8 +321,6 @@ impl Session {
         if result.is_ok()
             && let Err(e) = self.finish_success_guarded(
                 guard,
-                hooks_before,
-                nav_before,
                 template,
                 SuccessContext {
                     id,
@@ -345,11 +343,25 @@ impl Session {
                 },
             )
         {
+            // Every edit moves the revision on, so an unmoved one means the document is as it was.
+            if mutates || self.rev == rev_before {
+                // A document the command opened behind this one closes again.
+                self.close_opened(home, mark, true);
+                hooks_before.restore(self);
+                if let Some((column, math)) = nav_before {
+                    self.sel = sel_before;
+                    self.column = column;
+                    self.math = math;
+                }
+            } else {
+                // Undo, Redo, Repeat, a macro or a restored version changed the document without a
+                // snapshot to roll it back to: the positions from before may be gone from it, so
+                // what the command did stays whole, the documents it opened included.
+                self.clamp_selection();
+            }
             result = Err(e);
         }
         if let Err(e) = &result {
-            // A document the command opened behind this one closes again.
-            self.close_opened(home, mark);
             self.ime_edit_outcome = ImeEditOutcome::default();
             self.pending_ime_application_change = pending_application_change_before;
             self.autocap = None;
@@ -411,21 +423,11 @@ impl Session {
 
     /// The protected-region check, [`Self::finish_success`] and the Normal template's write, under
     /// their own panic guard (#3721). The template is written last: no rollback takes a written
-    /// file back, so everything that can still fail the command comes before it. On a refusal, a
-    /// failed write or a panic, what the hooks changed outside the document snapshot is put back,
-    /// and a command that doesn't mutate (so has no snapshot) gets its selection back; the
-    /// caller's failure path restores the rest.
-    fn finish_success_guarded(
-        &mut self,
-        guard: bool,
-        hooks_before: HookState,
-        nav_before: Option<(Option<ColumnBlock>, Option<MathEdit>)>,
-        template: Vec<TemplateEdit>,
-        context: SuccessContext<'_>,
-    ) -> Result<(), CmdError> {
+    /// file back, so everything that can still fail the command comes before it. The caller puts
+    /// back what a refusal, a failed write or a panic leaves behind.
+    fn finish_success_guarded(&mut self, guard: bool, template: Vec<TemplateEdit>, context: SuccessContext<'_>) -> Result<(), CmdError> {
         let id = context.id;
-        let nav_before = nav_before.map(|(column, math)| (context.sel_before.clone(), column, math));
-        let post = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // Restrict Editing: outside the exceptions nothing may change.
             if guard
                 && let Some((before, ..)) = context.before_doc
@@ -437,17 +439,8 @@ impl Session {
             #[cfg(test)]
             injected_panic(&PANIC_AFTER_COMMAND, "after-command");
             self.settle_template(id, template)
-        }));
-        let post = post.unwrap_or_else(|p| Err(panicked(id, &*p)));
-        if post.is_err() {
-            hooks_before.restore(self);
-            if let Some((sel, column, math)) = nav_before {
-                self.sel = sel;
-                self.column = column;
-                self.math = math;
-            }
-        }
-        post
+        }))
+        .unwrap_or_else(|p| Err(panicked(id, &*p)))
     }
 
     /// Macro recording and Repeat: notes the command for both, with no password.
@@ -707,9 +700,10 @@ impl Session {
         // Another document is a state change the input method has to see, never an IME edit.
         self.ime_edit_outcome = ImeEditOutcome::default();
         let mut result = result;
-        if result.is_ok() {
+        let succeeded = result.is_ok();
+        if succeeded {
             // Guarded like the work after a command in `run` (#3721): a panic here closes what the
-            // command opened and puts the first document back, as a failed command does. The
+            // command opened (unless it has unsaved changes) and puts the first document back, as a failed command does. The
             // snapshot is cloned (its blocks are shared) so the failure path still has it.
             let snapshot = before_doc.clone();
             if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.settle_elsewhere(home, snapshot))) {
@@ -722,7 +716,7 @@ impl Session {
             self.prefs.default_language = default_language_before;
             if self.is_open(home) {
                 let _ = self.switch_to(home);
-                self.close_opened(home, mark);
+                self.close_opened(home, mark, succeeded);
                 if let Some((d, s, h, r, t, ev, c)) = before_doc {
                     self.doc = d;
                     self.doc.settings.track_changes &= !forced_tracking;
@@ -781,9 +775,12 @@ impl Session {
         }
     }
 
-    /// Closes the documents a command opened (ids from `mark` on) other than `home`.
-    fn close_opened(&mut self, home: u64, mark: u64) {
-        let opened: Vec<u64> = self.order.iter().copied().filter(|d| *d >= mark && *d != home).collect();
+    /// Closes the documents a command opened (ids from `mark` on) other than `home`. After a
+    /// command that did its work and failed later, `keep_unsaved` leaves those with unsaved
+    /// changes open: closing one would lose text.
+    fn close_opened(&mut self, home: u64, mark: u64, keep_unsaved: bool) {
+        let opened: Vec<u64> =
+            self.order.iter().copied().filter(|d| *d >= mark && *d != home && !(keep_unsaved && self.document_dirty(*d))).collect();
         for d in opened {
             let _ = self.close_document(d);
         }
