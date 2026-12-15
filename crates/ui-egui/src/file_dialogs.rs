@@ -135,7 +135,17 @@ pub(crate) enum AfterPick {
     /// `column_mode` is captured with it: switching the mode on while the picker
     /// waits must not make the restored stream selection extend on the next caret
     /// move, and switching it off must not lose a mode the pick opened with.
-    TextFromFile { document: u64, sel: wordcraft_engine::Selection, column: Option<Box<wordcraft_engine::ColumnBlock>>, column_mode: bool },
+    /// `member` is the Drawing Canvas member picked on its own when the picker
+    /// opened, if there was one: picking a member does not move `sel`, so
+    /// without capturing it an interim pick would survive the restore and the
+    /// insert would fail on a member the user never had selected (#8843 review).
+    TextFromFile {
+        document: u64,
+        sel: wordcraft_engine::Selection,
+        column: Option<Box<wordcraft_engine::ColumnBlock>>,
+        column_mode: bool,
+        member: Option<Box<wordcraft_engine::cmd::canvas::CanvasMember>>,
+    },
     /// Save the document there, then carry on.
     SaveAs { after: AfterSave, document: u64 },
     /// Save a copy there in this format (`pdf`, `docx`, `png`…).
@@ -483,7 +493,7 @@ impl WordApp {
                 }
                 self.run("insert.object", json!({"path": path}))
             }
-            AfterPick::TextFromFile { document, sel, column, column_mode } => {
+            AfterPick::TextFromFile { document, sel, column, column_mode, member } => {
                 // The picker was asynchronous: only insert if the document that asked
                 // for it is still the one open (#4769), and put the caret back where it
                 // was when the user asked for a file, clamped to the document as it is
@@ -495,7 +505,7 @@ impl WordApp {
                 if !self.has_document() || self.session.document_id() != document {
                     return Ok(json!({"cancelled": true}));
                 }
-                self.restore_captured_selection(&sel, &column, column_mode);
+                self.restore_captured_selection(&sel, &column, column_mode, &member);
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 self.run("insert.textFromFile", json!({"path": path}))
             }
@@ -921,12 +931,19 @@ impl WordApp {
     /// mode whose block no longer matches the clamped selection is dropped with
     /// the block. An equation editing session is kept only when it belongs to
     /// the restored caret: one started while the picker was open would otherwise
-    /// take the next typed character instead of the restored body caret.
+    /// take the next typed character instead of the restored body caret. The
+    /// Drawing Canvas member target is restored outright, like the column
+    /// block: picking a member does not move the selection, so an interim pick
+    /// would otherwise survive and aim Delete (or block the insert) at one
+    /// member of a canvas captured whole. A captured member is kept only while
+    /// it still names a pickable member of the restored selection, so a canvas
+    /// that changed under the picker does not resurrect a stale target.
     pub(crate) fn restore_captured_selection(
         &mut self,
         sel: &wordcraft_engine::Selection,
         column: &Option<Box<wordcraft_engine::ColumnBlock>>,
         column_mode: bool,
+        member: &Option<Box<wordcraft_engine::cmd::canvas::CanvasMember>>,
     ) {
         self.session.sel = wordcraft_engine::Selection { anchor: self.session.doc.clamp(&sel.anchor), focus: self.session.doc.clamp(&sel.focus) };
         self.session.column = column.as_deref().filter(|c| c.sel == self.session.sel).cloned();
@@ -940,6 +957,10 @@ impl WordApp {
         if self.session.math.as_ref().is_some_and(|m| !self.session.sel.is_collapsed() || m.at != self.session.sel.focus) {
             self.session.math = None;
         }
+        self.session.member = member.as_deref().cloned();
+        if self.session.member.is_some() && wordcraft_engine::cmd::canvas::selected_member(&self.session).is_none() {
+            self.session.member = None;
+        }
     }
 
     /// Insert › Text › Object › Text from File: ask for a document and insert it at
@@ -951,8 +972,9 @@ impl WordApp {
         let sel = self.session.sel.clone();
         let column = self.session.column.clone().map(Box::new);
         let column_mode = self.session.column_mode;
+        let member = self.session.member.clone().map(Box::new);
         let req = with_open_filters(PickRequest::open("textFromFile"), "textFromFile");
-        self.ask_file(req, AfterPick::TextFromFile { document, sel, column, column_mode })
+        self.ask_file(req, AfterPick::TextFromFile { document, sel, column, column_mode, member })
     }
 
     /// Pick one or more font files to add (Add Font…; web: it arrives through the inbox).

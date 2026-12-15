@@ -1756,12 +1756,12 @@ fn text_from_file_finish_pick_restores_the_captured_selection() {
     let document = a.session.document_id();
     let captured = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 5));
     a.session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 11));
-    let r = a.finish_pick(AfterPick::TextFromFile { document, sel: captured.clone(), column: None, column_mode: false }, None).unwrap();
+    let r = a.finish_pick(AfterPick::TextFromFile { document, sel: captured.clone(), column: None, column_mode: false, member: None }, None).unwrap();
     assert_eq!(r, json!({"cancelled": true}));
     assert_eq!(a.session.sel, captured, "cancel restores the selection");
     a.session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 11));
     a.finish_pick(
-        AfterPick::TextFromFile { document, sel: captured.clone(), column: None, column_mode: false },
+        AfterPick::TextFromFile { document, sel: captured.clone(), column: None, column_mode: false, member: None },
         Some(src.to_string_lossy().into_owned()),
     )
     .unwrap();
@@ -1769,7 +1769,10 @@ fn text_from_file_finish_pick_restores_the_captured_selection() {
     // A pick for a document that has since been replaced inserts nothing.
     a.run("file.new", json!({})).unwrap();
     let r = a
-        .finish_pick(AfterPick::TextFromFile { document, sel: captured, column: None, column_mode: false }, Some(src.to_string_lossy().into_owned()))
+        .finish_pick(
+            AfterPick::TextFromFile { document, sel: captured, column: None, column_mode: false, member: None },
+            Some(src.to_string_lossy().into_owned()),
+        )
         .unwrap();
     assert_eq!(r, json!({"cancelled": true}));
     assert_eq!(body_text(&a), "", "a stale pick inserts nothing into the new document");
@@ -1803,7 +1806,7 @@ fn text_from_file_pick_returns_focus_to_the_page() {
     let document = a.session.document_id();
     let captured = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 5));
     a.finish_pick(
-        AfterPick::TextFromFile { document, sel: captured.clone(), column: None, column_mode: false },
+        AfterPick::TextFromFile { document, sel: captured.clone(), column: None, column_mode: false, member: None },
         Some(src.to_string_lossy().into_owned()),
     )
     .unwrap();
@@ -1813,7 +1816,7 @@ fn text_from_file_pick_returns_focus_to_the_page() {
     assert!(a.canvas.focus_pending, "the pick asks for the page's focus");
     // Cancelling asks for it too, as the Object pick does.
     a.canvas.focus_pending = false;
-    a.finish_pick(AfterPick::TextFromFile { document, sel: captured, column: None, column_mode: false }, None).unwrap();
+    a.finish_pick(AfterPick::TextFromFile { document, sel: captured, column: None, column_mode: false, member: None }, None).unwrap();
     a.canvas.take_focus_after_pass(&egui::Context::default());
     assert!(a.canvas.focus_pending, "a cancelled pick asks for the page's focus too");
     let _ = std::fs::remove_dir_all(&dir);
@@ -2015,6 +2018,60 @@ fn text_from_file_clamped_column_selection_does_not_delete_outside_the_block() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A canvas member picked while the picker was open does not survive it: the
+/// pick captured the whole Drawing Canvas, so inserting replaces the canvas
+/// instead of failing on the interim member, and cancelling leaves Delete
+/// aimed at the canvas, not at one member (#8843 review).
+#[test]
+fn text_from_file_drops_a_canvas_member_picked_while_it_was_open() {
+    let dir = scratch("text-from-file-member-stale");
+    let src = dir.join("inserted.docx");
+    std::fs::write(&src, wordcraft_engine::io::save_bytes("inserted.docx", &wordcraft_doc::Document::from_text("INSERTED")).unwrap()).unwrap();
+    for pick in [false, true] {
+        let (mut a, shown) = async_app();
+        a.run("insert.canvas", json!({"width": 400, "height": 300})).unwrap();
+        a.run("insert.shape", json!({"kind": "rectangle", "width": 100, "height": 40})).unwrap();
+        a.run("insert.shape", json!({"kind": "ellipse", "width": 50, "height": 50})).unwrap();
+        let captured = a.session.sel.clone();
+        assert!(a.session.member.is_none(), "the pick captures the whole canvas, no member");
+        a.pick_text_from_file();
+        // A member is picked on its own while the picker waits; sel does not move.
+        a.run("select.member", json!({"index": 1})).unwrap();
+        assert!(a.session.member.is_some(), "the member is picked while the picker waits");
+        assert_eq!(a.session.sel, captured, "picking a member leaves the canvas the selection");
+        answer(&shown, pick.then_some(src.to_string_lossy()).as_deref());
+        a.poll_file_dialog().unwrap().unwrap();
+        assert!(a.session.member.is_none(), "the interim member does not survive the restore (pick: {pick})");
+        if pick {
+            assert_eq!(body_text(&a), "INSERTED", "the insert replaces the captured canvas");
+        } else {
+            assert_eq!(a.session.sel, captured, "cancel restores the canvas selection");
+            a.run("text.delete", json!({})).unwrap();
+            assert!(a.run("canvas.member", json!({})).is_err(), "Delete took the whole canvas, not one member");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A picker opened with a canvas member picked keeps that member when
+/// cancelled, even if another member is picked while it waits (#8843 review).
+#[test]
+fn text_from_file_keeps_the_canvas_member_it_opened_with() {
+    let (mut a, shown) = async_app();
+    a.run("insert.canvas", json!({"width": 400, "height": 300})).unwrap();
+    a.run("insert.shape", json!({"kind": "rectangle", "width": 100, "height": 40})).unwrap();
+    a.run("insert.shape", json!({"kind": "ellipse", "width": 50, "height": 50})).unwrap();
+    a.run("select.member", json!({"index": 1})).unwrap();
+    let captured = a.session.sel.clone();
+    a.pick_text_from_file();
+    a.run("select.member", json!({"index": 0})).unwrap();
+    assert_eq!(a.session.member.as_ref().map(|m| m.index), Some(0), "another member is picked while the picker waits");
+    answer(&shown, None);
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap(), json!({"cancelled": true}));
+    assert_eq!(a.session.sel, captured, "cancel restores the canvas selection");
+    assert_eq!(a.session.member.as_ref().map(|m| m.index), Some(1), "cancel restores the member it opened with");
 }
 
 /// Browse in WordCraft… continues a pending Text from File insertion in the
