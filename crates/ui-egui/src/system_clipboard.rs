@@ -57,8 +57,7 @@ pub(crate) fn snapshot_for_menu(app: &WordApp) -> ClipboardMenuSnapshot {
     let sys_html = if holds_ours { None } else { read_markup(&clip, HTML) };
     let sys_rtf = if holds_ours { None } else { read_markup(&clip, RTF) };
     let picture_png = paste_picture::clipboard_png(app);
-    let owned =
-        app.session.clipboard.is_some() && (holds_ours || (sys_text.is_none() && sys_html.is_none() && sys_rtf.is_none() && picture_png.is_none()));
+    let owned = app.session.clipboard.is_some() && holds_ours;
     let text = if owned { (!app.session.clipboard_text.is_empty()).then(|| app.session.clipboard_text.clone()) } else { sys_text };
     let (html, rtf) = if owned { (None, None) } else { (sys_html, sys_rtf) };
     ClipboardMenuSnapshot { owned, text, html, rtf, picture_png }
@@ -135,6 +134,10 @@ pub(crate) enum PasteFill {
 /// Internal `edit.paste` param: the text of the platform's paste event, used by [`fill`] only to detect
 /// a clipboard that changed since the event. `fill` removes it; it is never explicit paste content.
 pub(crate) const PASTE_EVENT_TEXT: &str = "pasteEventText";
+/// Internal paste param set by context-menu paste actions that already captured a full clipboard
+/// snapshot on open: `fill` removes it and leaves `params` untouched so a later clipboard value
+/// cannot alter or supplement the captured payload.
+pub(crate) const CAPTURED_CLIPBOARD: &str = "capturedClipboard";
 
 /// Add what the system clipboard holds to a paste command's params: its text (the ribbon and
 /// context-menu Paste send none), its HTML and RTF, and for Paste Special its picture. Params a
@@ -145,8 +148,11 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
         return PasteFill::Continue;
     }
     let Some(o) = params.as_object_mut() else { return PasteFill::Continue };
-    // Taken out first so the internal key never reaches the engine, whatever happens below.
+    // Taken out first so the internal keys never reach the engine, whatever happens below.
     let event_text = o.remove(PASTE_EVENT_TEXT).and_then(|v| v.as_str().map(|t| t.replace("\r\n", "\n")));
+    if o.remove(CAPTURED_CLIPBOARD).and_then(|v| v.as_bool()) == Some(true) {
+        return PasteFill::Continue;
+    }
     let Some(clip) = handle(app) else {
         // No clipboard to read: the event's text is all there is to paste.
         if let Some(t) = event_text
@@ -1348,5 +1354,60 @@ mod tests {
         a2.run("caret.docEnd", json!({})).unwrap();
         a2.run("edit.paste", json!({"pasteEventText": "dictated text"})).unwrap();
         assert_eq!(first_para(&a2), "own copydictated text");
+    }
+
+    #[test]
+    fn snapshot_for_menu_requires_positive_ownership_when_clipboard_handle_exists() {
+        use craft::platform::clipboard::{Clipboard, ClipboardBackend, ClipboardImage, MemoryClipboard};
+        use std::path::PathBuf;
+        use std::sync::Mutex;
+
+        struct SharedClipboard(Arc<Mutex<MemoryClipboard>>);
+        impl ClipboardBackend for SharedClipboard {
+            fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+                self.0.lock().unwrap().write(flavors)
+            }
+            fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
+                self.0.lock().unwrap().read(mimes, limit)
+            }
+            fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+                self.0.lock().unwrap().read_image(limit)
+            }
+            fn read_files(&mut self, limit: usize) -> Result<Option<Vec<PathBuf>>, ClipboardError> {
+                self.0.lock().unwrap().read_files(limit)
+            }
+            fn has(&mut self, mimes: &[&str]) -> bool {
+                self.0.lock().unwrap().has(mimes)
+            }
+            fn formats(&mut self) -> Vec<String> {
+                self.0.lock().unwrap().formats()
+            }
+        }
+
+        let backing = Arc::new(Mutex::new(MemoryClipboard::default()));
+        let clipboard = Clipboard::new(SharedClipboard(Arc::clone(&backing)));
+        let ctx = egui::Context::default();
+        craft::ui::install(&ctx, crate::test_harness::install_spec().clipboard(clipboard)).unwrap();
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+        a.ctx = Some(ctx);
+
+        a.run("document.setText", json!({"text": "own copy"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        a.run("edit.copy", json!({})).unwrap();
+        assert!(a.clipboard_published);
+        let owned_snap = snapshot_for_menu(&a);
+        assert!(owned_snap.owned);
+        assert_eq!(owned_snap.text.as_deref(), Some("own copy"));
+
+        // External app overwrites the underlying clipboard with an unsupported format (no
+        // text/HTML/RTF/picture), so `holds_ours()` becomes false: missing supported formats must
+        // not be treated as proof of WordCraft ownership.
+        backing.lock().unwrap().write(&[Flavor::new("application/x-custom", b"ext".to_vec())]).unwrap();
+        let ext_snap = snapshot_for_menu(&a);
+        assert!(!ext_snap.owned, "unsupported external clipboard must not classify as owned");
+        assert_eq!(ext_snap.text, None);
+        assert_eq!(ext_snap.html, None);
+        assert_eq!(ext_snap.rtf, None);
+        assert_eq!(ext_snap.picture_png, None);
     }
 }

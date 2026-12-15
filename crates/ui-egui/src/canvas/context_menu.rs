@@ -4,7 +4,6 @@ use craft::behavior::overlay::{Align, Side};
 use craft::behavior::{Metrics, Sense};
 use craft::keymap::CommandRef;
 use craft::theme::TypeRole;
-use craft::ui::buttons::IconButton;
 use craft::ui::contract::overlay::{Anchor, Dismiss, Outside, Place};
 use craft::ui::contract::{
     Bind, BindMut, BodyCx, Common, Component, Container, ContainerProps, Cx, Gap, InBar, Mount, NoValue, Outcome, Overlay, Pad, Props as _, Role,
@@ -13,7 +12,7 @@ use craft::ui::contract::{
 use craft::ui::display::{Divider, Icon, Text};
 use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::Row;
-use craft::ui::menu::{Menu, MenuItem, MenuItemOutput};
+use craft::ui::menu::{Menu, MenuIcon, MenuIconRow, MenuItem, MenuItemOutput};
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::focus::FocusPolicy;
 use craft::ui::style::{ComponentStyle, StyleCx, SurfaceKind};
@@ -50,6 +49,8 @@ pub(crate) enum ContextAsk {
 #[derive(Clone, Debug)]
 pub(crate) struct ContextPasteState {
     pub(crate) snapshot: crate::system_clipboard::ClipboardMenuSnapshot,
+    /// Whether the captured clipboard payload contains a table (for table-specific Paste Options).
+    pub(crate) has_table: bool,
     /// Cached base64 PNG for the "Picture" paste option (either from clipboard bitmap or lazily
     /// rasterized from the copied rich fragment on first hover/click).
     pub(crate) picture_b64: Option<Option<String>>,
@@ -58,8 +59,14 @@ pub(crate) struct ContextPasteState {
 impl ContextPasteState {
     fn capture(app: &WordApp) -> Self {
         let snapshot = crate::system_clipboard::snapshot_for_menu(app);
+        let has_table = if snapshot.owned {
+            app.session.clipboard.as_ref().is_some_and(|f| f.blocks.iter().any(|b| b.as_table().is_some()))
+        } else {
+            snapshot.html.as_deref().is_some_and(|h| h.to_ascii_lowercase().contains("<table"))
+                || snapshot.rtf.as_deref().is_some_and(|r| r.contains("\\trowd"))
+        };
         let picture_b64 = snapshot.picture_png.as_ref().map(|png| Some(wordcraft_engine::cmd::insert::base64_encode(png)));
-        Self { snapshot, picture_b64 }
+        Self { snapshot, has_table, picture_b64 }
     }
 
     /// Whether the clipboard carries rich formatted content (WordCraft's own fragment, HTML or RTF).
@@ -82,8 +89,8 @@ impl ContextPasteState {
         self.has_rich() || self.has_text() || self.has_picture()
     }
 
-    /// Pre-filled params for live-previewing `edit.paste`, `edit.pasteMerge`, or `edit.pasteText`
-    /// inside `Session::preview_layout` without touching the system clipboard.
+    /// Pre-filled params for live-previewing paste commands inside `Session::preview_layout`
+    /// without touching the system clipboard.
     fn paste_preview_params(&self, id: &str) -> Value {
         let mut obj = serde_json::Map::new();
         obj.insert("privateClipboard".into(), Value::Bool(self.snapshot.owned));
@@ -99,6 +106,15 @@ impl ContextPasteState {
             }
         }
         Value::Object(obj)
+    }
+
+    /// Params for committing a paste command using strictly the captured clipboard payload.
+    fn paste_commit_params(&self, id: &str) -> Value {
+        let mut val = self.paste_preview_params(id);
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(crate::system_clipboard::CAPTURED_CLIPBOARD.into(), Value::Bool(true));
+        }
+        val
     }
 
     /// Lazily resolves a base64 PNG for the "Picture" paste option: uses the native clipboard image
@@ -134,31 +150,71 @@ fn rasterize_clipboard_as_png(session: &wordcraft_engine::Session, paste_params:
         return None;
     }
     let layout = temp.layout();
-    let page = layout.pages.first()?;
-    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::INFINITY, f32::INFINITY, 0.0f32, 0.0f32);
-    for item in &page.items {
-        if let Some(r) = placed_bounds(item)
-            && (r.w > 0.0 || r.h > 0.0)
-        {
-            min_x = min_x.min(r.x);
-            min_y = min_y.min(r.y);
-            max_x = max_x.max(r.x + r.w);
-            max_y = max_y.max(r.y + r.h);
+    let pad = 4.0;
+    let mut page_areas: Vec<(&wordcraft_layout::Page, wordcraft_geom::Rect)> = Vec::new();
+    for page in &layout.pages {
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::INFINITY, f32::INFINITY, 0.0f32, 0.0f32);
+        for item in &page.items {
+            if let Some(r) = placed_bounds(item)
+                && (r.w > 0.0 || r.h > 0.0)
+            {
+                min_x = min_x.min(r.x);
+                min_y = min_y.min(r.y);
+                max_x = max_x.max(r.x + r.w);
+                max_y = max_y.max(r.y + r.h);
+            }
+        }
+        if min_x.is_finite() && min_y.is_finite() && max_x > min_x && max_y > min_y {
+            let x = (min_x - pad).max(0.0);
+            let y = (min_y - pad).max(0.0);
+            let w = (max_x + pad - x).max(16.0);
+            let h = (max_y + pad - y).max(16.0);
+            page_areas.push((page, wordcraft_geom::Rect::new(x, y, w, h)));
         }
     }
-    if !min_x.is_finite() || !min_y.is_finite() || max_x <= min_x || max_y <= min_y {
+    if page_areas.is_empty() {
         return None;
     }
-    let pad = 4.0;
-    let area = wordcraft_geom::Rect::new(
-        (min_x - pad).max(0.0),
-        (min_y - pad).max(0.0),
-        (max_x - min_x + 2.0 * pad).clamp(16.0, 480.0),
-        (max_y - min_y + 2.0 * pad).clamp(16.0, 480.0),
-    );
+    let total_w = page_areas.iter().map(|(_, a)| a.w).fold(0.0f32, f32::max).max(1.0);
+    let total_h = page_areas.iter().map(|(_, a)| a.h).sum::<f32>().max(1.0);
+    let max_side = wordcraft_render::MAX_SIDE.saturating_sub(page_areas.len() as u32).max(1) as f32;
+    let max_pixels = wordcraft_geom::MAX_RASTER_PIXELS.min(50_000_000) as f32;
+    let max_scale_w = max_side / total_w;
+    let max_scale_h = max_side / total_h;
+    let max_scale_area = (max_pixels / (total_w * (total_h + page_areas.len() as f32))).sqrt();
+    let scale = 2.0f32.min(max_scale_w).min(max_scale_h).min(max_scale_area);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
     let opts = super::screen_render_options();
-    let img = wordcraft_render::render_area(&temp.doc, page, area, 2.0, &opts);
-    crate::paste_picture::png_from_rgba(img.width as usize, img.height as usize, img.to_straight()).ok()
+    let mut rendered: Vec<wordcraft_render::Rendered> = Vec::with_capacity(page_areas.len());
+    for (page, area) in page_areas {
+        rendered.push(wordcraft_render::render_area(&temp.doc, page, area, scale, &opts));
+    }
+    if rendered.len() == 1 {
+        let img = &rendered[0];
+        return crate::paste_picture::png_from_rgba(img.width as usize, img.height as usize, img.to_straight()).ok();
+    }
+    let total_w_px = rendered.iter().map(|r| r.width).max().unwrap_or(0);
+    let total_h_px = rendered.iter().map(|r| r.height).sum::<u32>();
+    if total_w_px == 0 || total_h_px == 0 {
+        return None;
+    }
+    let bg = [opts.paper.0, opts.paper.1, opts.paper.2, 255];
+    let stride = total_w_px as usize * 4;
+    let mut rgba = bg.repeat(total_w_px as usize * total_h_px as usize);
+    let mut y_off = 0usize;
+    for img in rendered {
+        let straight = img.to_straight();
+        let row_bytes = img.width as usize * 4;
+        for row in 0..img.height as usize {
+            let src = &straight[row * row_bytes..(row + 1) * row_bytes];
+            let dst = &mut rgba[(y_off + row) * stride..(y_off + row) * stride + row_bytes];
+            dst.copy_from_slice(src);
+        }
+        y_off += img.height as usize;
+    }
+    crate::paste_picture::png_from_rgba(total_w_px as usize, total_h_px as usize, rgba).ok()
 }
 
 fn placed_bounds(it: &wordcraft_layout::Placed) -> Option<wordcraft_geom::Rect> {
@@ -187,9 +243,12 @@ fn placed_bounds(it: &wordcraft_layout::Placed) -> Option<wordcraft_geom::Rect> 
 ///   **above** the menu (right next to the pointer).
 /// - When the context menu flips **above** the pointer (`Side::Above`, e.g. near the bottom of the
 ///   viewport), the mini toolbar opens **below** the menu so it stays closest to the pointer.
-/// - If the preferred side has insufficient room inside `viewport` and the opposite side has more,
-///   it falls back cleanly to the opposite side.
-pub(crate) fn companion_side(menu_side: Option<Side>, menu_rect: Option<Rect>, at: Pos2, viewport: Rect, toolbar_h: f32) -> Side {
+/// - If the preferred side has insufficient room inside `viewport` and the opposite vertical side has
+///   more, it flips to the opposite vertical side.
+/// - If neither above nor below has room for `toolbar_h`, it falls back to `Side::Start` / `Side::End`
+///   beside the menu (picking the horizontal side with more room) so both cards remain
+///   non-overlapping and inside `viewport` without depending on vertical stacking.
+pub(crate) fn companion_side(menu_side: Option<Side>, menu_rect: Option<Rect>, at: Pos2, viewport: Rect, toolbar_h: f32, rtl: bool) -> Side {
     let preferred = match menu_side {
         Some(Side::Above) => Side::Below,
         Some(Side::Below) => Side::Above,
@@ -204,10 +263,22 @@ pub(crate) fn companion_side(menu_side: Option<Side>, menu_rect: Option<Rect>, a
     let anchor = menu_rect.unwrap_or_else(|| Rect::from_center_size(at, egui::Vec2::ZERO));
     let room_above = anchor.top() - viewport.top() - COMPANION_GAP;
     let room_below = viewport.bottom() - anchor.bottom() - COMPANION_GAP;
-    match preferred {
-        Side::Above if room_above < toolbar_h && room_below > room_above => Side::Below,
-        Side::Below if room_below < toolbar_h && room_above > room_below => Side::Above,
-        other => other,
+    if room_above >= toolbar_h || room_below >= toolbar_h {
+        return match preferred {
+            Side::Above if room_above < toolbar_h && room_below > room_above => Side::Below,
+            Side::Below if room_below < toolbar_h && room_above > room_below => Side::Above,
+            other => other,
+        };
+    }
+    let room_left = anchor.left() - viewport.left() - COMPANION_GAP;
+    let room_right = viewport.right() - anchor.right() - COMPANION_GAP;
+    if room_left.max(room_right) >= room_above.max(room_below) {
+        let prefer_right = room_right >= room_left;
+        if prefer_right != rtl { Side::End } else { Side::Start }
+    } else if room_above >= room_below {
+        Side::Above
+    } else {
+        Side::Below
     }
 }
 
@@ -268,6 +339,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         None => {}
     }
     if !open || app.modal_open() {
+        app.canvas.command_preview = None;
         if app.canvas.command_previewed.is_some() {
             ui.ctx().request_repaint();
         }
@@ -295,7 +367,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         let mut close_menu = false;
         let _ = menu.show(ui, |ui, cx| {
             if let Ok(mut app) = cell.try_borrow_mut() {
-                if rows(&mut app, ui) {
+                if rows(&mut app, ui, cx.is_exiting()) {
                     close_menu = true;
                 }
                 if bar_visible && !cx.is_exiting() {
@@ -311,6 +383,9 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         if close_menu {
             open = false;
         }
+        if !open {
+            app.canvas.command_preview = None;
+        }
         if app.canvas.command_preview != app.canvas.command_previewed {
             ui.ctx().request_repaint();
         }
@@ -319,6 +394,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
     if !open {
         app.canvas.context_menu_at = None;
         app.canvas.context_paste = None;
+        app.canvas.command_preview = None;
         if app.canvas.command_previewed.is_some() {
             ui.ctx().request_repaint();
         }
@@ -326,23 +402,34 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
 }
 
 /// Computes the anchored placement for `ContextMiniToolbar` relative to its parent context menu:
-/// expands the menu's rect vertically by `COMPANION_GAP` so whichever side it lands on (`Side::Above`
-/// or `Side::Below`, even after viewport auto-flip) preserves exact comfort spacing and never
-/// overlaps the menu.
+/// expands the menu's rect along the placement axis by `COMPANION_GAP` so whichever side it lands
+/// on (`Side::Above`, `Side::Below`, `Side::Start`, or `Side::End`) preserves exact comfort spacing
+/// and never overlaps the menu.
 fn companion_placement(ui: &Ui, at: Pos2) -> Place {
     let ctx = ui.ctx();
     let viewport = ctx.content_rect();
+    let rtl = craft::ui::runtime::env::Env::of(ui).layer_direction().is_rtl();
     let menu_entry = craft::ui::runtime::overlay::drawing_parent(ctx).and_then(|id| craft::ui::runtime::overlay::entry(ctx, id));
     let menu_side = menu_entry.as_ref().and_then(|e| e.side);
     let menu_rect = menu_entry.as_ref().map(|e| e.rect).filter(|r| r.is_positive());
-    let side = companion_side(menu_side, menu_rect, at, viewport, ESTIMATED_TOOLBAR_H);
+    let side = companion_side(menu_side, menu_rect, at, viewport, ESTIMATED_TOOLBAR_H, rtl);
     if let Some(screen_rect) = menu_rect {
         let local = ctx.layer_transform_from_global(ui.layer_id()).map_or(screen_rect, |t| t * screen_rect);
-        let expanded = Rect::from_min_max(pos2(local.min.x, local.min.y - COMPANION_GAP), pos2(local.max.x, local.max.y + COMPANION_GAP));
+        let expanded = match side {
+            Side::Start | Side::End => {
+                Rect::from_min_max(pos2(local.min.x - COMPANION_GAP, local.min.y), pos2(local.max.x + COMPANION_GAP, local.max.y))
+            }
+            _ => Rect::from_min_max(pos2(local.min.x, local.min.y - COMPANION_GAP), pos2(local.max.x, local.max.y + COMPANION_GAP)),
+        };
         Place::anchored(Anchor::Rect(expanded), side, Align::Start)
     } else {
-        let dy = if side == Side::Above { -COMPANION_GAP } else { COMPANION_GAP };
-        Place::anchored(Anchor::Parent, side, Align::Start).offset(vec2(0.0, dy))
+        let offset = match side {
+            Side::Above => vec2(0.0, -COMPANION_GAP),
+            Side::Start => vec2(if rtl { COMPANION_GAP } else { -COMPANION_GAP }, 0.0),
+            Side::End => vec2(if rtl { -COMPANION_GAP } else { COMPANION_GAP }, 0.0),
+            _ => vec2(0.0, COMPANION_GAP),
+        };
+        Place::anchored(Anchor::Parent, side, Align::Start).offset(offset)
     }
 }
 
@@ -473,15 +560,17 @@ fn rule(ui: &mut Ui) {
 enum PasteChoice {
     KeepSource,
     MergeFormatting,
+    NestedTable,
     Picture,
     KeepTextOnly,
     PlainPaste,
 }
 
 /// Word 365 "Paste Options:" section with clipboard header icon, dynamic clipboard-aware icon strip
-/// (1 icon for plain/image-only paste, 4 icons including Picture for rich formatted content), and
-/// live hover preview on the document page. Returns `true` when a paste icon was clicked.
-fn paste_options_section(app: &mut WordApp, ui: &mut Ui) -> bool {
+/// (1 icon for plain/image-only paste, 4 icons including Picture for rich formatted content, plus
+/// Paste as Nested Table when pasting a table into a cell), and live hover/focus preview on the
+/// document page. Returns `true` when a paste icon was clicked.
+fn paste_options_section(app: &mut WordApp, ui: &mut Ui, exiting: bool) -> bool {
     let resolved = craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.paste"));
     let Some(paste_state) = app.canvas.context_paste.clone() else {
         paste_menu_item(app, ui);
@@ -490,22 +579,21 @@ fn paste_options_section(app: &mut WordApp, ui: &mut Ui) -> bool {
     let can_paste = resolved.enabled && paste_state.has_content();
     let has_rich = paste_state.has_rich();
     let has_picture_only = paste_state.has_picture() && !has_rich && !paste_state.has_text();
+    let in_table_cell = app.session.sel.focus.path.cell().is_some() && app.session.math.is_none();
 
-    // Header: clipboard icon + bold "Paste Options:" label (matching Word 365).
-    ui.horizontal(|ui| {
-        ui.add_space(6.0);
-        let _ = Row::new().gap(Gap::Item).align(RowAlign::Center).show(ui, |ui, _| {
-            let _ = Icon::new(crate::icons::spec("paste")).show(ui);
-            let _ = Text::new(tl!("Paste Options:").to_string()).role(TypeRole::BodyStrong).show(ui);
-        });
+    // Header: clipboard icon + bold "Paste Options:" label (matching Word 365), start-indented for LTR/RTL.
+    let _ = Row::new().fill_width().indent(1).gap(Gap::Item).align(RowAlign::Center).show(ui, |ui, _| {
+        let _ = Icon::new(crate::icons::spec("paste")).show(ui);
+        let _ = Text::new(tl!("Paste Options:").to_string()).role(TypeRole::BodyStrong).show(ui);
     });
 
-    // Dynamic options strip based on clipboard contents:
-    // - Rich formatted content -> 4 icons: Keep Source Formatting, Merge Formatting, Picture, Keep Text Only
+    // Dynamic options strip based on clipboard contents and selection context:
+    // - Rich formatted content -> Keep Source Formatting, Merge Formatting, (Paste as Nested Table
+    //   when in a table cell with a table on the clipboard), Picture, Keep Text Only
     // - Picture-only clipboard -> 1 icon: Paste (Picture)
     // - Plain text / empty clipboard -> 1 icon: Paste
     let choices: Vec<(PasteChoice, &'static str, String, String)> = if has_rich {
-        vec![
+        let mut list = vec![
             (
                 PasteChoice::KeepSource,
                 "pasteKeepSource",
@@ -513,56 +601,86 @@ fn paste_options_section(app: &mut WordApp, ui: &mut Ui) -> bool {
                 tl!("Keep Source Formatting").to_string(),
             ),
             (PasteChoice::MergeFormatting, "pasteMerge", tl!("Merge Formatting").to_string(), tl!("Merge Formatting").to_string()),
-            (PasteChoice::Picture, "pastePicture", tl!("Picture").to_string(), tl!("Picture").to_string()),
-            (PasteChoice::KeepTextOnly, "pasteTextOnly", tl!("Keep Text Only").to_string(), tl!("Keep Text Only").to_string()),
-        ]
+        ];
+        if in_table_cell && paste_state.has_table {
+            list.push((PasteChoice::NestedTable, "table", tl!("Paste as Nested Table").to_string(), tl!("Paste as Nested Table").to_string()));
+        }
+        list.push((PasteChoice::Picture, "pastePicture", tl!("Picture").to_string(), tl!("Picture").to_string()));
+        list.push((PasteChoice::KeepTextOnly, "pasteTextOnly", tl!("Keep Text Only").to_string(), tl!("Keep Text Only").to_string()));
+        list
     } else if has_picture_only {
         vec![(PasteChoice::Picture, "pastePicture", tl!("Paste").to_string(), tl!("Picture").to_string())]
     } else {
         vec![(PasteChoice::PlainPaste, "paste", tl!("Paste").to_string(), tl!("Paste").to_string())]
     };
 
+    let icons: Vec<MenuIcon<'_>> = choices
+        .iter()
+        .map(|(choice, icon, label, _tip)| {
+            let enabled = match choice {
+                PasteChoice::KeepSource | PasteChoice::PlainPaste => can_paste,
+                PasteChoice::MergeFormatting => {
+                    can_paste && craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.pasteMerge")).enabled
+                }
+                PasteChoice::NestedTable => {
+                    can_paste && craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.pasteNestedTable")).enabled
+                }
+                PasteChoice::KeepTextOnly => can_paste && craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.pasteText")).enabled,
+                PasteChoice::Picture => can_paste && app.session.math.is_none(),
+            };
+            MenuIcon::new(crate::icons::spec(icon), label.clone()).enabled(enabled)
+        })
+        .collect();
+
+    let row_out = MenuIconRow::new(tl!("Paste Options:").to_string(), &icons).show(ui);
+
+    // Determine hovered icon index using the same Flow geometry as MenuIconRow::parts.
+    let env = craft::ui::runtime::env::Env::of(ui);
+    let rtl = env.direction.is_rtl();
+    let pad = env.tokens.space.pad.regular;
+    let gap = env.tokens.space.gap.item;
+    let rect = row_out.response.rect;
+    let cell = rect.height();
+    let content = Rect::from_min_max(pos2(rect.min.x + pad, rect.min.y), pos2(rect.max.x - pad, rect.max.y));
+    let mut flow = craft::behavior::Flow::new(content, rtl);
+    let pointer = ui.ctx().pointer_hover_pos().filter(|p| rect.contains(*p));
     let mut hovered: Option<PasteChoice> = None;
-    let mut clicked: Option<PasteChoice> = None;
-
-    ui.horizontal(|ui| {
-        ui.add_space(28.0);
-        let _ = Row::new().gap(Gap::Tight).align(RowAlign::Center).show(ui, |ui, _| {
-            for (choice, icon, label, tip) in &choices {
-                let enabled = match choice {
-                    PasteChoice::KeepSource | PasteChoice::PlainPaste => can_paste,
-                    PasteChoice::MergeFormatting => {
-                        can_paste && craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.pasteMerge")).enabled
-                    }
-                    PasteChoice::KeepTextOnly => {
-                        can_paste && craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.pasteText")).enabled
-                    }
-                    PasteChoice::Picture => can_paste && app.session.math.is_none(),
-                };
-                let mut button = IconButton::new(crate::icons::spec(icon)).label(label.clone()).enabled(enabled);
-                if !enabled && let Some(hint) = &resolved.hint {
-                    button = button.tooltip(TooltipSpec::new(tip.clone()).disabled_text(hint.clone()));
-                } else {
-                    button = button.tooltip(tip.clone());
-                }
-                let out = button.show(ui);
-                if enabled && out.hover.over && !out.hover.clicked {
-                    hovered = Some(*choice);
-                }
-                if enabled && out.clicks > 0 {
-                    clicked = Some(*choice);
-                }
+    for (_i, (choice, _, _, _)) in choices.iter().enumerate() {
+        let (slot, rest) = flow.take_start(cell);
+        flow = rest.take_start(gap).1;
+        let enabled = match choice {
+            PasteChoice::KeepSource | PasteChoice::PlainPaste => can_paste,
+            PasteChoice::MergeFormatting => can_paste && craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.pasteMerge")).enabled,
+            PasteChoice::NestedTable => {
+                can_paste && craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.pasteNestedTable")).enabled
             }
-        });
-    });
+            PasteChoice::KeepTextOnly => can_paste && craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.pasteText")).enabled,
+            PasteChoice::Picture => can_paste && app.session.math.is_none(),
+        };
+        if enabled && pointer.is_some_and(|p| slot.contains(p)) {
+            hovered = Some(*choice);
+            break;
+        }
+    }
 
-    // Live hover preview directly on the document page without mutating undo history.
-    if let Some(choice) = hovered
+    let focused: Option<PasteChoice> = craft::ui::runtime::focus::focused_rec(ui.ctx())
+        .filter(|rec| rec.stop.id == row_out.response.id)
+        .and_then(|rec| rec.stop.part)
+        .and_then(|part| part.index)
+        .and_then(|i| usize::try_from(i).ok())
+        .and_then(|i| choices.get(i).map(|(c, _, _, _)| *c));
+
+    let clicked: Option<PasteChoice> = row_out.picked.and_then(|i| choices.get(i).map(|(c, _, _, _)| *c));
+
+    // Live hover or keyboard-focus preview directly on the document page without mutating undo history.
+    if !exiting
         && clicked.is_none()
+        && let Some(choice) = hovered.or(focused)
     {
         let preview = match choice {
             PasteChoice::KeepSource | PasteChoice::PlainPaste => Some(("edit.paste".to_string(), paste_state.paste_preview_params("edit.paste"))),
             PasteChoice::MergeFormatting => Some(("edit.pasteMerge".to_string(), paste_state.paste_preview_params("edit.pasteMerge"))),
+            PasteChoice::NestedTable => Some(("edit.pasteNestedTable".to_string(), paste_state.paste_preview_params("edit.pasteNestedTable"))),
             PasteChoice::KeepTextOnly => Some(("edit.pasteText".to_string(), paste_state.paste_preview_params("edit.pasteText"))),
             PasteChoice::Picture => app
                 .canvas
@@ -580,13 +698,16 @@ fn paste_options_section(app: &mut WordApp, ui: &mut Ui) -> bool {
         app.canvas.command_preview = None;
         match choice {
             PasteChoice::KeepSource | PasteChoice::PlainPaste => {
-                let _ = app.run("edit.paste", json!({}));
+                let _ = app.run("edit.paste", paste_state.paste_commit_params("edit.paste"));
             }
             PasteChoice::MergeFormatting => {
-                let _ = app.run("edit.pasteMerge", json!({}));
+                let _ = app.run("edit.pasteMerge", paste_state.paste_commit_params("edit.pasteMerge"));
+            }
+            PasteChoice::NestedTable => {
+                let _ = app.run("edit.pasteNestedTable", paste_state.paste_commit_params("edit.pasteNestedTable"));
             }
             PasteChoice::KeepTextOnly => {
-                let _ = app.run("edit.pasteText", json!({}));
+                let _ = app.run("edit.pasteText", paste_state.paste_commit_params("edit.pasteText"));
             }
             PasteChoice::Picture => {
                 if let Some(data) = app.canvas.context_paste.as_mut().and_then(|st| st.ensure_picture_b64(&app.session)) {
@@ -605,7 +726,7 @@ fn paste_options_section(app: &mut WordApp, ui: &mut Ui) -> bool {
 
 /// The text menu's rows. Returns `true` if a custom interactive control (such as a Paste Options
 /// icon button) ran and requests closing the menu.
-fn rows(app: &mut WordApp, ui: &mut Ui) -> bool {
+fn rows(app: &mut WordApp, ui: &mut Ui, exiting: bool) -> bool {
     if let Some(issue) = app.canvas.context_issue.clone() {
         let sugg: Vec<String> = issue
             .get("suggestions")
@@ -630,7 +751,7 @@ fn rows(app: &mut WordApp, ui: &mut Ui) -> bool {
     }
     item(app, ui, "Cut", "cut", "edit.cut", json!({}));
     item(app, ui, "Copy", "copy", "edit.copy", json!({}));
-    let pasted = paste_options_section(app, ui);
+    let pasted = paste_options_section(app, ui, exiting);
     rule(ui);
     item(app, ui, "Font…", "fontMenu", "ui.dialog", json!({"name": "font"}));
     item(app, ui, "Paragraph…", "paragraph", "ui.dialog", json!({"name": "paragraph"}));
@@ -770,5 +891,84 @@ fn table_pick(s: &wordcraft_engine::Session) -> TablePick {
     match (s.sel.anchor.path.cell(), s.sel.focus.path.cell()) {
         (Some((ta, ra, ca)), Some((tb, rb, cb))) if ta == tb && (ra, ca) != (rb, cb) => TablePick::Cells,
         _ => TablePick::Cell,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wordcraft_doc::{Document, Path, Pos};
+    use wordcraft_engine::{CellRange, ColumnBlock, Selection, Session};
+
+    fn table_session() -> Session {
+        let mut s = Session::new(Document::new());
+        s.run("insert.table", &json!({"rows": 2, "cols": 3})).unwrap();
+        s
+    }
+
+    #[test]
+    fn table_pick_follows_selection() {
+        let mut s = table_session();
+        assert_eq!(table_pick(&s), TablePick::Cell, "caret in a cell");
+
+        let table = s.sel.focus.path.cell().unwrap().0;
+        let story = s.sel.focus.story;
+        let t_idx = table.0[0];
+
+        s.run("table.selectCell", &json!({})).unwrap();
+        assert_eq!(table_pick(&s), TablePick::Cell, "single-cell selection");
+
+        s.column = Some(ColumnBlock {
+            sel: s.sel.clone(),
+            anchor_x: 0.0,
+            focus_x: 0.0,
+            segments: Vec::new(),
+            cells: Some(CellRange { story, table, rows: (0, 0), cols: (0, 1), stream: true }),
+        });
+        assert_eq!(table_pick(&s), TablePick::Cells, "partial-row cell range");
+
+        s.run("table.selectRow", &json!({})).unwrap();
+        assert_eq!(table_pick(&s), TablePick::Rows, "whole row selected");
+
+        s.column = None;
+        s.sel = Selection::caret(Pos::new(story, Path(vec![t_idx, 0, 0, 0]), 0));
+        s.run("table.selectColumn", &json!({})).unwrap();
+        assert_eq!(table_pick(&s), TablePick::Columns, "whole column selected");
+
+        s.run("table.selectTable", &json!({})).unwrap();
+        assert_eq!(table_pick(&s), TablePick::Table, "whole table selected");
+
+        s.column = None;
+        s.sel = Selection { anchor: Pos::new(story, Path(vec![t_idx, 0, 0, 0]), 0), focus: Pos::new(story, Path(vec![t_idx, 1, 2, 0]), 0) };
+        assert_eq!(table_pick(&s), TablePick::Cells, "cross-cell text selection");
+    }
+
+    #[test]
+    fn companion_side_falls_back_horizontally_when_vertical_sides_lack_room() {
+        let viewport = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 320.0));
+        let menu_rect = Rect::from_min_max(pos2(120.0, 10.0), pos2(320.0, 310.0));
+        // Neither above (0 px) nor below (0 px) fits ESTIMATED_TOOLBAR_H (72 px); right side has 670 px.
+        assert_eq!(companion_side(Some(Side::Below), Some(menu_rect), pos2(120.0, 10.0), viewport, ESTIMATED_TOOLBAR_H, false), Side::End);
+        assert_eq!(companion_side(Some(Side::Below), Some(menu_rect), pos2(120.0, 10.0), viewport, ESTIMATED_TOOLBAR_H, true), Side::Start);
+
+        // Menu near right edge -> left side has more room.
+        let right_menu = Rect::from_min_max(pos2(760.0, 10.0), pos2(960.0, 310.0));
+        assert_eq!(companion_side(Some(Side::Below), Some(right_menu), pos2(760.0, 10.0), viewport, ESTIMATED_TOOLBAR_H, false), Side::Start);
+        assert_eq!(companion_side(Some(Side::Below), Some(right_menu), pos2(760.0, 10.0), viewport, ESTIMATED_TOOLBAR_H, true), Side::End);
+    }
+
+    #[test]
+    fn rasterize_clipboard_as_png_preserves_full_multipage_content_and_scales_within_limits() {
+        let text = (0..120).map(|i| format!("Paragraph line {i} for full capture")).collect::<Vec<_>>().join("\n");
+        let mut session = Session::new(Document::from_text(&text));
+        session.run("select.all", &json!({})).unwrap();
+        session.run("edit.copy", &json!({})).unwrap();
+
+        let png = rasterize_clipboard_as_png(&session, &json!({"privateClipboard": true})).expect("multi-page PNG renders");
+        let img = image::load_from_memory(&png).expect("valid PNG");
+        // 120 lines span well beyond 480 pt (multiple pages); unclipped height at 2x exceeds 2000 px.
+        assert!(img.height() > 1600, "expected full multi-page height > 1600 px (not clamped to 480 pt), got {}x{}", img.width(), img.height());
+        assert!(img.width() <= wordcraft_render::MAX_SIDE && img.height() <= wordcraft_render::MAX_SIDE);
     }
 }

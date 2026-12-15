@@ -188,6 +188,7 @@ impl Session {
         copy.system_region = self.system_region.clone();
         copy.editing_lang = self.editing_lang.clone();
         copy.clipboard = self.clipboard.clone();
+        copy.clipboard_styles = self.clipboard_styles.clone();
         copy.clipboard_text = self.clipboard_text.clone();
         // The copy shares the paragraph layouts, so only what the command changed is laid out.
         std::mem::swap(&mut copy.cache, &mut self.cache);
