@@ -72,7 +72,7 @@ enum Attempt {
 
 /// Serialize physical sheet sides while mapping link and outline destinations onto their cells.
 fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[usize], outlined: &HashSet<u32>) -> Result<Attempt, PdfError> {
-    let one_copy = opts.imposition.sheets(lay, pages, opts.paper)?;
+    let one_copy = opts.imposition.sheets_in_order(lay, pages, opts.paper, opts.reverse_booklet_sheets)?;
     let copies = opts.sheet_copies.clamp(1, 999) as usize;
     if (opts.imposition != imposition::Imposition::Single || copies > 1) && one_copy.len().checked_mul(copies).is_none_or(|n| n > 5000) {
         return Err(PdfError::Write("the print job exceeds 5000 sheet sides".into()));

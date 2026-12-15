@@ -44,6 +44,17 @@ impl Imposition {
     /// Plan one copy, keeping selected page order and padding only after its last page.
     /// Paper defaults to the first selected page. Two-up and booklets use landscape sheets.
     pub fn sheets(self, lay: &DocLayout, pages: &[usize], paper: Option<(f32, f32)>) -> Result<Vec<Sheet>, PdfError> {
+        self.sheets_in_order(lay, pages, paper, false)
+    }
+
+    /// Plan one copy, optionally reversing the delivery order of booklet sheets.
+    pub fn sheets_in_order(
+        self,
+        lay: &DocLayout,
+        pages: &[usize],
+        paper: Option<(f32, f32)>,
+        reverse_booklet_sheets: bool,
+    ) -> Result<Vec<Sheet>, PdfError> {
         if pages.is_empty() {
             return Err(PdfError::NoPages);
         }
@@ -92,6 +103,13 @@ impl Imposition {
                     let pair = if side % 2 == 0 { [padded - 1 - side, side] } else { [side, padded - 1 - side] };
                     for index in if reverse { [pair[1], pair[0]] } else { pair } {
                         out.push(pages.get(index).copied());
+                    }
+                }
+                if reverse_booklet_sheets {
+                    // Four slots per physical sheet, including blanks, with the front first.
+                    out.reverse();
+                    for sheet in out.as_chunks_mut::<4>().0 {
+                        sheet.reverse();
                     }
                 }
                 out

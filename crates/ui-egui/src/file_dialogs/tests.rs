@@ -609,6 +609,24 @@ fn file_commands_without_a_path_ask_for_one() {
     assert!(r.file_name.as_deref().is_some_and(|n| n.ends_with(".png")));
 }
 
+#[test]
+fn save_these_pages_as_pdf_captures_the_selected_pages_in_reverse_order() {
+    let files = Arc::new(ScriptedFiles::held());
+    let mut doc = wordcraft_doc::Document::from_text("First\u{c}Second\u{c}Third");
+    doc.core.created = "2026-01-01T00:00:00Z".into();
+    let mut app = app_over(&files, doc);
+    app.run("ui.printPage", json!({"pages": "2-3", "range": "custom", "reverseOrder": true})).unwrap();
+    let (expected, _) = app.session.print_pdf(&json!({"pages": "2-3", "reverseOrder": true})).unwrap();
+    app.print_pdf_dialog();
+    app.run("ui.printPage", json!({"reverseOrder": false})).unwrap();
+    let dir = scratch("reverse-print");
+    let path = dir.join("selected.pdf");
+    answer(&files, Some(&path.to_string_lossy()));
+    assert_eq!(app.poll_file_dialog().unwrap().unwrap()["pages"], 2);
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// One row per entry point: what it asks for, with which file types and name.
 #[test]
 fn each_purpose_asks_with_its_filters_and_name() {

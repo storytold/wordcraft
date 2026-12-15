@@ -11,13 +11,13 @@ pub fn commands(app: &crate::WordApp) -> Vec<Value> {
         Some(_) => true,
         None => false,
     };
-    let submit_params = "pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; copies?: integer 1..999; collate?: bool; orientation?: auto|portrait|landscape; paper?: none|Letter|Legal|A4|… (Layout › Size names: Scale to paper size, every page scaled onto that paper and centred; the document is unchanged). Native uses the selected printer, duplex and grayscale from ui.printSettings; omitted copies/collation use current settings. Browser printing opens its dialog. Submits only when explicitly executed.";
+    let submit_params = "pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; reverseOrder?: bool; copies?: integer 1..999; collate?: bool; orientation?: auto|portrait|landscape; paper?: none|Letter|Legal|A4|… (Layout › Size names: Scale to paper size, every page scaled onto that paper and centred; the document is unchanged). Native uses the selected printer, duplex and grayscale from ui.printSettings; omitted copies/collation use current settings. Browser printing opens its dialog. Submits only when explicitly executed.";
     vec![
         json!({"id":"ui.printSettings", "label":"Print settings", "location":"File › Print", "shortcut":null,
             "params":"printer?: discovered name; copies?: integer 1..999; duplex?: printerDefault|off|longEdge|shortEdge|null; grayscale?: bool; refresh?: bool. Empty params inspect printer/copies/duplex/grayscale, printers, busy/discovering/ready and status/detail. Updates are atomic; refresh discovers only on native hosts. Never submits or opens a dialog.",
             "enabled":true}),
         json!({"id":"ui.printPage", "label":"Print page settings", "location":"File › Print", "shortcut":null,
-            "params":"range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; orientation?: auto|portrait|landscape; pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; paper?: none|Layout › Size name; preview?: sheet index (0-based); zoom?: number 0.1..5 or null (fit). Empty params inspect. Updates are atomic. Never prints or opens a dialog.",
+            "params":"range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; reverseOrder?: bool; orientation?: auto|portrait|landscape; pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; paper?: none|Layout › Size name; preview?: sheet index (0-based); zoom?: number 0.1..5 or null (fit). Empty params inspect. Updates are atomic. Never prints or opens a dialog.",
             "enabled":true}),
         json!({"id":"ui.printSubmit", "label":"Submit print job", "location":"File › Print", "shortcut":null, "params":submit_params, "enabled":enabled}),
         json!({"id":"ui.print", "label":"Print (alias of ui.printSubmit)", "location":"File › Print", "shortcut":null, "params":submit_params, "enabled":enabled}),
@@ -105,9 +105,9 @@ fn one_of<'a>(object: &'a serde_json::Map<String, Value>, key: &str, ids: impl I
 /// Never prints, opens a dialog or starts discovery.
 pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Value, String> {
     let object = params.as_object().ok_or("print page settings must be an object")?;
-    const KEYS: [&str; 8] = ["range", "pages", "parity", "orientation", "pagesPerSheet", "paper", "preview", "zoom"];
+    const KEYS: [&str; 9] = ["range", "pages", "parity", "reverseOrder", "orientation", "pagesPerSheet", "paper", "preview", "zoom"];
     if object.keys().any(|key| !KEYS.contains(&key.as_str())) {
-        return Err("unknown print page setting; use range, pages, parity, orientation, pagesPerSheet, paper, preview or zoom".into());
+        return Err("unknown print page setting; use range, pages, parity, reverseOrder, orientation, pagesPerSheet, paper, preview or zoom".into());
     }
     let mut next = app.print.settings.clone();
     let mut view = app.print.view.clone();
@@ -116,6 +116,9 @@ pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Val
     }
     if let Some(parity) = one_of(object, "parity", PARITIES.iter().map(|(id, _)| *id))? {
         next.parity = parity;
+    }
+    if let Some(value) = object.get("reverseOrder") {
+        next.reverse_order = value.as_bool().ok_or("reverseOrder must be a boolean")?;
     }
     if let Some(orientation) = one_of(object, "orientation", ORIENTATIONS.iter().map(|(id, _)| *id))? {
         next.orientation = orientation;
@@ -137,7 +140,10 @@ pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Val
         let pages = value.as_str().filter(|pages| pages.chars().count() <= wordcraft_engine::print::MAX_SPEC_CHARS);
         next.pages = pages.ok_or("pages must be a page list of at most 500 characters")?.to_owned();
     }
-    let restarts = next.range != app.print.settings.range || next.pages != app.print.settings.pages || next.parity != app.print.settings.parity;
+    let restarts = next.range != app.print.settings.range
+        || next.pages != app.print.settings.pages
+        || next.parity != app.print.settings.parity
+        || next.reverse_order != app.print.settings.reverse_order;
     if restarts {
         // As on the page: a new range starts at its first sheet.
         next.preview = 0;
@@ -156,7 +162,7 @@ pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Val
     app.print.view = view;
     let settings = &app.print.settings;
     Ok(json!({
-        "range": settings.range, "pages": settings.pages, "parity": settings.parity, "orientation": settings.orientation,
+        "range": settings.range, "pages": settings.pages, "parity": settings.parity, "reverseOrder": settings.reverse_order, "orientation": settings.orientation,
         "pagesPerSheet": settings.pages_per_sheet, "paper": settings.paper, "preview": settings.preview,
         "zoom": if app.print.view.fit { Value::Null } else { json!(app.print.view.transform.scale) },
     }))
@@ -310,7 +316,7 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
         let orientation = params.get("orientation").and_then(|v| v.as_str()).unwrap_or(&app.print.settings.orientation);
         let mode = wordcraft_engine::print::imposition(params).map_err(|e| e.to_string())?;
         let markup = wordcraft_engine::cmd::file::export_options(&app.session, &pdf_params).markup;
-        let lay = app.session.export_layout_with(markup);
+        let lay = app.session.print_layout(markup);
         // The job's first physical sheet, in points: the paper the printer must load.
         let sheet = if mode != wordcraft_engine::print::Imposition::Single {
             wordcraft_engine::print::sheets(params, &lay, app.session.current_pages(&lay))
@@ -318,17 +324,12 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
                 .first()
                 .map(|s| (s.width, s.height))
         } else {
-            plan.pages.first().and_then(|&page| lay.pages.get(page)).map(|p| (p.w, p.h))
+            plan.pages.first().and_then(|&page| lay.pages.get(page)).map(|p| (p.w - p.markup, p.h))
         };
-        let is_landscape = if mode != wordcraft_engine::print::Imposition::Single {
-            sheet.is_some_and(|(w, h)| w > h)
-        } else if orientation == "landscape" {
-            true
-        } else if orientation == "portrait" {
-            false
-        } else {
-            let lay = app.session.export_layout();
-            lay.pages.first().is_some_and(|p| p.w > p.h)
+        let is_landscape = match (mode, orientation) {
+            (wordcraft_engine::print::Imposition::Single, "landscape") => true,
+            (wordcraft_engine::print::Imposition::Single, "portrait") => false,
+            _ => sheet.is_some_and(|(w, h)| w > h),
         };
         // Ask the printer for the job's paper so it takes it from the right tray: the Scale to
         // paper size choice, else the printed pages' own size. Without it the spooler falls

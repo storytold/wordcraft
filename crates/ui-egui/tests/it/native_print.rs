@@ -342,6 +342,28 @@ fn native_print_passes_orientation_options_to_spooler() {
     assert_eq!(fake.last_options(), vec![letter, ("orientation-requested".to_owned(), "3".to_owned())]);
 }
 
+#[test]
+fn native_print_keeps_portrait_paper_when_the_first_sheet_has_comment_balloons() {
+    use wordcraft_doc::{Comment, Document, InlineObject, Paragraph, PartKind, Pos, para_block};
+
+    let mut doc = Document::from_text("First page\u{c}Second page");
+    let part = doc.add_part(PartKind::Comment, vec![para_block(Paragraph::with_text("Check this page", Default::default()))]);
+    doc.comments.insert(0, Comment { author: "Reviewer".into(), part, ..Default::default() });
+    doc.insert_object(&Pos::body(0, "First page\u{c}".len()), InlineObject::CommentStart { id: 0 }, &Default::default()).unwrap();
+    let fake = Fake::accepting();
+    let mut app = app_with(Session::new(doc), &fake);
+    app.session.prefs.markup.comments = true;
+    let marked = app.session.export_layout_with(true);
+    let second = &marked.pages[1];
+    assert!(second.markup > 0.0 && second.w > second.h, "the markup makes this portrait page look wide");
+
+    choose_queue(&mut app, json!({}));
+    app.run("ui.printSubmit", json!({"markup": true, "reverseOrder": true})).unwrap();
+    let options = fake.last_options();
+    assert!(options.contains(&("orientation-requested".into(), "3".into())), "{options:?}");
+    assert!(options.contains(&("media".into(), "na_letter_8.5x11in".into())), "{options:?}");
+}
+
 /// Scale to paper size (#2108): the job's PDF goes on the chosen paper, the spooler is asked
 /// for that media, and the document keeps its own page size.
 #[test]
@@ -498,6 +520,35 @@ fn print_range_changes_start_at_the_first_planned_sheet() {
             }
         }
     }
+}
+
+#[test]
+fn toggling_reverse_print_order_with_the_keyboard_restarts_the_preview() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let doc = wordcraft_doc::Document::from_text("First\u{c}Second\u{c}Third");
+    let mut app = WordApp::new(Session::new(doc), Services::default());
+    app.ui.language = "en".into();
+    app.run("file.print", json!({})).unwrap();
+    app.run("ui.printPage", json!({"preview": 2})).unwrap();
+    let mut h = crate::harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    before_frames(&mut h, 4);
+    assert_eq!(page_of(h.state_mut())["preview"], 2);
+    h.get_by_role_and_label(Role::CheckBox, "Reverse page order").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    let state = page_of(h.state_mut());
+    assert_eq!(state["preview"], 0);
+    assert_eq!(state["reverseOrder"], true);
+    assert_eq!(h.get_by_role_and_label(Role::CheckBox, "Reverse page order").accesskit_node().toggled(), Some(Toggled::True));
 }
 
 /// Native N-up accepts comment balloons and custom ranges from preferences or an explicit markup override.
