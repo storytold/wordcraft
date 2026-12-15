@@ -1296,6 +1296,19 @@ fn inert_signature_tokens(stream: TokenStream) -> bool {
     true
 }
 
+// A definition whose body carries `macro_rules` or `macro_export` anywhere,
+// even as plain tokens forwarded to another macro, can mint a macro wherever
+// it expands. That includes call sites in pinned companions, which are never
+// scanned, so the minted macro can reach the root unseen (#10829 G1). Only
+// idents match: literal contents are not idents, and comments are not tokens.
+fn mints_macros(stream: TokenStream) -> bool {
+    stream.into_iter().any(|tree| match tree {
+        TokenTree::Ident(id) => matches!(ident(&id).as_str(), "macro_rules" | "macro_export"),
+        TokenTree::Group(group) => mints_macros(group.stream()),
+        _ => false,
+    })
+}
+
 fn scope_free_meta(stream: TokenStream) -> bool {
     stream.into_iter().all(|tree| match tree {
         TokenTree::Ident(id) => !matches!(ident(&id).as_str(), "macro_use" | "macro_export"),
@@ -1338,6 +1351,7 @@ impl SpanSurface<'_, '_> {
                         return Err("macro shadowing is unsupported".into());
                     }
                     self.state.incomplete |= !opaque_surface(m.mac.tokens.clone(), self.output, !self.output);
+                    self.state.incomplete |= mints_macros(m.mac.tokens.clone());
                     self.state.incomplete |= !root || self.output || has_condition(&m.attrs) || !m.mac.path.is_ident("macro_rules");
                     for attr in &m.attrs {
                         self.visit_attribute(attr);
@@ -2108,6 +2122,18 @@ mod cache_tests {
 #[cfg(test)]
 mod fn_spans_tests {
     use super::*;
+
+    // #10829 G1: a definition whose body forwards `macro_export` or
+    // `macro_rules` as plain tokens can mint a macro at a call site the
+    // recognizer never scans. Those idents refuse; string contents do not.
+    #[test]
+    fn definitions_that_can_mint_macros_are_incomplete() {
+        let incomplete = |s: &str| fn_spans(s).unwrap()["incomplete"].as_bool().unwrap();
+        for body in ["mk!(macro_export macro_rules)", "mk!(r#macro_rules)", "[(macro_export)]"] {
+            assert!(incomplete(&format!("macro_rules! env {{ ($($t:tt)*) => {{ {body} }}; }}\nfn check_rels() {{}}\n")), "{body}");
+        }
+        assert!(!incomplete("macro_rules! env { ($($t:tt)*) => { \"macro_rules macro_export\" }; }\nfn check_rels() {}\n"));
+    }
 
     fn extract(source: &str) -> (Vec<(String, String)>, Vec<String>) {
         let value = fn_spans(source).unwrap();

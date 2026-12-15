@@ -1220,7 +1220,10 @@ def span_admission_fix1_cases(target):
         yield ('M4 platform guard', mod_attr + '\nmod sub;\n' + target,
                {'src/sub.rs': f'{fn_attr} fn f() {{ {platform_guard} }}'}, True)
 
-    yield ('Minor stringify', 'macro_rules! bad { ($($t:tt)*) => {stringify!(macro_rules! x);}; }\n' + target, None, False)
+    # A definition carrying the `macro_rules` ident anywhere refuses (#10829
+    # G1), even inside stringify!: a root can shadow stringify with a
+    # forwarding macro, so the tokens are not known to stay data.
+    yield ('Minor stringify', 'macro_rules! bad { ($($t:tt)*) => {stringify!(macro_rules! x);}; }\n' + target, None, True)
     yield ('Minor grouped self', 'use std::fmt::{{self}}; macro_rules! fmt { () => {}; } fmt!();\n' + target, None, True)
 
 
@@ -1328,6 +1331,17 @@ def span_manifest_self_test(lib, span_sources):
             assert r18(span_sources, source) == source.replace(SPAN_NEEDLE, '', 1), prelude
         else:
             refuses(f'pinned file through an unlisted edge: {prelude!r}', span_sources, source)
+
+    # G1: a root definition that forwards `macro_export`/`macro_rules` as
+    # plain tokens mints a macro when a pinned companion calls it, so the
+    # root can consume a macro the recognizer never sees.
+    mk = 'macro_rules! mk { ($a:ident $m:ident) => { #[$a] $m! danger { () => { u8 } } }; }\n'
+    for shadow, module in (('env', 'contract_tests'), ('assert', 'observed')):
+        source = (mk + f'macro_rules! {shadow} {{ ($($t:tt)*) => {{{{ mk!(macro_export macro_rules); "." }}}}; }}\n'
+                  f'mod {module};\n#[cfg(test)] fn proof() -> danger!{{}} {{7}}\n' + SPAN_TARGET)
+        snapshot = dict(span_sources, **{'src/lib.rs': source})
+        assert read_fn_spans(['fn_spans', source, 'check_rels', 'src/lib.rs', snapshot])[2] is True, f'G1 {shadow}'
+        refuses(f'G1 root {shadow} shadow minting through {module}', snapshot, source)
 
     for label, path, source, snapshot in span_manifest_cases():
         assert read_fn_spans(['fn_spans', source, 'check_rels', path, snapshot])[2] is True, label
