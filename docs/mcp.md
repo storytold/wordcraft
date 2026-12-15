@@ -98,6 +98,11 @@ both roots it stops with an error naming the two flags (shared rule 18, #7124). 
 `--headless`, while agents are let into the window and the roots are its agent folders, `mcp` goes
 to the window instead.
 
+A headless session, also the one `mcp` falls back to when the window is closed, uses the system region for
+its initial blank page, New documents and plain-text, Markdown and HTML imports. `WORDCRAFT_REGION` overrides
+locale detection, as in `run` and `convert`. Opening a file with an explicit page size keeps that size. RTF
+and ODT retain their existing format-specific geometry defaults.
+
 `--author NAME` names the agent on tracked changes and comments in a headless session ([Tracked
 changes by an agent](#tracked-changes-by-an-agent)).
 

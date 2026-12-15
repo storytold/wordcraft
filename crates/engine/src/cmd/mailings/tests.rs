@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn inline_csv_signature_is_not_a_field_character() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"csv": "\u{feff}\r\nName,City\r\nAna,Bled"})).unwrap();
+    s.run("mailings.insertField", &json!({"field": "Name"})).unwrap();
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Ana");
+    s.run("mailings.recipients", &json!({"csv": "\u{feff}Ana,Bl\u{feff}ed", "headers": false})).unwrap();
+    assert_eq!(s.merge.rows[0], ["Ana", "Bl\u{feff}ed"]);
+}
+
+#[test]
 fn csv_parsing() {
     let r = parse_csv("Name,City\n\"Smith, Ann\",Paris\r\nBo,\"Oslo \"\"N\"\"\"\n\n", &RECIPIENT_LIMITS).unwrap();
     assert_eq!(r, vec![vec!["Name", "City"], vec!["Smith, Ann", "Paris"], vec!["Bo", "Oslo \"N\""]]);
@@ -202,6 +213,19 @@ fn merge_field_types_ignore_case() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Alpha\nBeta (b)");
 }
 
+#[test]
+fn check_errors_includes_conditions_but_not_quoted_field_names() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"csv": "First Name\nAna"})).unwrap();
+    for (rule, field) in [("IF", "City"), ("SKIPIF", "Skip"), ("NEXTIF", "Batch"), ("IF", "City"), ("IF", "First_Name")] {
+        s.run("mailings.rules", &json!({"rule": rule, "field": field, "value": "yes"})).unwrap();
+    }
+    s.run("insert.field", &json!({"instr": r#"IF { PAGE } = "1" "MERGEFIELD" "other""#})).unwrap();
+    let report = s.run("mailings.checkErrors", &json!({})).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["unknownFields"], json!(["City", "Skip", "Batch"]));
+}
+
 /// A merge field's capitalization switch (`\* Upper`, `\* Lower`, `\* Caps`, `\* FirstCap`)
 /// applies to the record's value in Preview Results and Finish & Merge.
 #[test]
@@ -261,6 +285,21 @@ fn merge_fields_reject_ambiguous_underscore_fallback_in_either_column_order() {
         s.run("mailings.finish", &json!({})).unwrap();
         assert_eq!(s.doc.plain_text(StoryRef::Body), "");
     }
+}
+
+#[test]
+fn merge_rules_read_unquoted_numbers() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"csv": "Age\n17\n18\n21"})).unwrap();
+    s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+    s.run("insert.field", &json!({"instr": r#"IF { MERGEFIELD Age } >=18 "Adult" "Minor""#})).unwrap();
+    s.run("mailings.first", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Minor");
+    s.run("mailings.next", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Adult");
+    s.run("insert.field", &json!({"instr": "SKIPIF { MERGEFIELD Age } = 21"})).unwrap();
+    s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Minor\nAdult");
 }
 
 /// An IF, NEXTIF or SKIPIF compares the tested merge field after its capitalization switch.
@@ -398,6 +437,21 @@ fn merged_text(rule: Option<Value>, rows: Value) -> String {
     s.doc.plain_text(StoryRef::Body)
 }
 
+#[test]
+fn unknown_merge_rules_leave_the_selection_intact() {
+    let mut s = Session::new(Document::from_text("Keep this"));
+    s.run("select.text", &json!({"text": "this"})).unwrap();
+    let selection = s.sel.clone();
+    for rule in [json!("NXT"), json!(""), json!(5), Value::Null] {
+        assert!(matches!(s.run("mailings.rules", &json!({"rule": rule})), Err(CmdError::Params(_))));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Keep this");
+        assert_eq!(s.sel, selection);
+    }
+    s.run("mailings.rules", &json!({})).unwrap();
+    s.run("mailings.rules", &json!({"rule": "next"})).unwrap();
+    assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().objects.len(), 2);
+}
+
 /// #427: SKIPIF leaves out the recipients that match its condition.
 #[test]
 fn skipif_drops_matching_records() {
@@ -486,6 +540,46 @@ fn record_navigation_and_merge_ranges() {
     s.ui_requests.clear();
     assert!(s.run("mailings.printDocuments", &json!({"from": 9})).is_err());
     assert!(s.ui_requests.is_empty(), "nothing to print, no Print dialog");
+}
+
+#[test]
+fn malformed_merge_bounds_do_not_expand_the_job() {
+    let mut s = people();
+    let id = s.document_id();
+    for command in ["mailings.finish", "mailings.printDocuments"] {
+        for bad in [
+            json!({"from": "2"}),
+            json!({"from": 0}),
+            json!({"to": -1}),
+            json!({"to": 1.5}),
+            json!({"records": false}),
+            json!({"from": 4_294_967_297_u64}),
+        ] {
+            assert!(s.run(command, &bad).is_err(), "{command} accepted {bad}");
+            assert_eq!(s.document_id(), id);
+            assert!(s.ui_requests.is_empty());
+        }
+    }
+}
+
+#[test]
+fn null_merge_parameters_count_as_not_given() {
+    let names = ["Alpha", "Beta", "Gamma", "Delta"];
+    let fresh = || {
+        let mut s = Session::new(Document::new());
+        s.run("mailings.recipients", &json!({"rows": names.map(|n| json!({"Name": n}))})).unwrap();
+        s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+        s.run("mailings.insertField", &json!({"field": "Name"})).unwrap();
+        s
+    };
+    for command in ["mailings.finish", "mailings.printDocuments"] {
+        let mut s = fresh();
+        let all = s.run(command, &json!({"records": "all", "from": null, "to": null})).unwrap();
+        assert_eq!(all["records"], 4, "{command}");
+        let mut s = fresh();
+        let range = s.run(command, &json!({"records": null, "from": 2, "to": 3})).unwrap();
+        assert_eq!(range["records"], 2, "{command}");
+    }
 }
 
 /// #429: an IF rule shows its true / false text in Preview Results, as Finish & Merge does.
@@ -825,6 +919,16 @@ fn filter_recipients_comparisons_and_joins() {
     s.run("mailings.recipients", &json!({"csv": "Name\nA\nB"})).unwrap();
     assert_eq!(names(&s), ["A", "B"]);
     assert!(s.merge.filter.is_empty());
+}
+
+#[test]
+fn recipient_filters_and_sort_treat_signed_zero_as_a_tie() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"csv": "Name,Balance\nAna,0\nBo,-0.00\nCy,-1"})).unwrap();
+    s.run("mailings.sortRecipients", &json!({"field": "Balance"})).unwrap();
+    assert_eq!(names(&s), ["Cy", "Ana", "Bo"]);
+    assert_eq!(filter(&mut s, json!([{"field": "Balance", "value": 0}])), ["Ana", "Bo"]);
+    assert_eq!(filter(&mut s, json!([{"field": "Balance", "op": "<", "value": 0}])), ["Cy"]);
 }
 
 /// #778: Sort Recipients: by one or more columns, numbers as numbers, ties in list order.
