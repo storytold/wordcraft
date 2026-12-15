@@ -232,6 +232,16 @@ def replace_in_fn(source, fn_name, needle, replacement):
         raise ValueError(f'empty replacement needle for function {fn_name!r}')
     fns, macro_fns = top_fn_spans(source)
     target = _ascii_fn_name(fn_name)
+    if snapshot is None:
+        fns, macro_fns, incomplete = top_fn_spans(source, target)
+    else:
+        fns, macro_fns, incomplete = read_fn_spans(['fn_spans', source, target, path, snapshot])
+    if incomplete:
+        raise ValueError(
+            'fn_spans result is incomplete: the file is outside the admitted '
+            'macro surface or reaches a companion that does not match '
+            'recognizer/span-companions.manifest, so the function spans cannot be verified'
+        )
     for name, _, _ in fns:
         _ascii_fn_name(name)
     for name in macro_fns:
@@ -1196,16 +1206,19 @@ def span_admission_fix1_cases(target):
     for calls in ('include!("other.rs"); go!();', 'go!(); include!("other.rs");'):
         prelude = f'macro_rules! go {{ () => {{}}; }}\nmod y {{ {calls} }}\n'
         for text in ('use std::*;', 'use std::fmt as go;', 'use std::fmt as K;', ''):
-            yield f'M3 {calls} {text or "clean"}', prelude + target, {'src/other.rs': text}, bool(text)
+            # The clean splice is not a manifest-pinned file, so it refuses too.
+            yield f'M3 {calls} {text or "clean"}', prelude + target, {'src/other.rs': text}, True
 
     conditional = 'fn f(){ #[cfg(any())] println!("x"); }'
     yield 'M4 direct', conditional + '\n' + target, None, True
     for child in (conditional, 'fn f(){ #[r#cfg_attr(all(),cfg(any()))] assert!(true); }'):
         yield f'M4 {child}', 'mod sub;\n' + target, {'src/sub.rs': child}, True
     platform_guard = '#[cfg(unix)] assert!(true);'
+    # The former cfg(unix) test exception is gone with companion scanning:
+    # an unlisted companion refuses whatever it contains.
     for fn_attr, mod_attr in (('', ''), ('#[test]', ''), ('', '#[cfg(test)]'), ('#[test]', '#[cfg(test)]')):
         yield ('M4 platform guard', mod_attr + '\nmod sub;\n' + target,
-               {'src/sub.rs': f'{fn_attr} fn f() {{ {platform_guard} }}'}, not (fn_attr and mod_attr))
+               {'src/sub.rs': f'{fn_attr} fn f() {{ {platform_guard} }}'}, True)
 
     yield ('Minor stringify', 'macro_rules! bad { ($($t:tt)*) => {stringify!(macro_rules! x);}; }\n' + target, None, False)
     yield ('Minor grouped self', 'use std::fmt::{{self}}; macro_rules! fmt { () => {}; } fmt!();\n' + target, None, True)
@@ -1459,15 +1472,16 @@ def replace_in_fn_self_test(mutations):
         (missing_child, 'sub.rs', '#![macro_use]\nmacro_rules! go { () => { fn check_rels() {} }; }'),
         ('mod inner { include!("export.rs"); }\n', 'export.rs', '#[macro_export] macro_rules! exported { () => {}; }'),
     ):
-        clean = checked_mutations({f'src/{companion}': ''})['R18 missing Unknown'][1]
-        assert clean(prelude + nested_check_rels) == prelude + replacement_target
-        suspect = checked_mutations({f'src/{companion}': text})['R18 missing Unknown'][1]
-        try:
-            suspect(prelude + nested_check_rels)
-        except ValueError as error:
-            assert 'incomplete' in str(error), str(error)
-        else:
-            raise AssertionError(f'replace_in_fn accepted scope-moving companion: {companion}')
+        # Neither file is pinned in the span companion manifest, so even the
+        # empty one refuses; admission is by hash, not by content.
+        for kind, child in (('empty', ''), ('scope-moving', text)):
+            r18 = checked_mutations({f'src/{companion}': child})['R18 missing Unknown'][1]
+            try:
+                r18(prelude + nested_check_rels)
+            except ValueError as error:
+                assert 'incomplete' in str(error), str(error)
+            else:
+                raise AssertionError(f'replace_in_fn accepted unlisted {kind} companion: {companion}')
 
     macro_sig_and_body_prefix = (
         'macro_rules! ty { ($($t:tt)*) => { bool } }\n'

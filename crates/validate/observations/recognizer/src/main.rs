@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod companions;
 mod semantics;
 
 use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
@@ -1087,9 +1088,9 @@ struct FnSpansState {
     emitted_items: usize,
     expanded_bytes: usize,
     incomplete: bool,
-    // Macro and attribute names this file and its companions looked up in
-    // the inherited scope chain. A revisited companion compares only these.
-    queried: HashSet<String>,
+    // Companion edges the root followed. They are admitted only by exact
+    // match against the hash manifest (companions.rs), never by scanning.
+    companions: Vec<(PathBuf, bool)>,
 }
 
 fn has_attr(attrs: &[Attribute], name: &str) -> bool {
@@ -1121,59 +1122,6 @@ struct SpanSource<'a> {
     module_dir: PathBuf,
     sources: &'a serde_json::Map<String, Value>,
     observation_contract: Option<&'a Template>,
-    included: bool,
-    test_module: bool,
-}
-
-struct MacroNames<'a> {
-    local: HashSet<String>,
-    imports: &'a ImportPresence,
-    parent: Option<&'a MacroNames<'a>>,
-}
-
-// The evidence a companion scan depended on. A second edge to the same file
-// is admitted only when it would have supplied exactly the same evidence.
-#[derive(PartialEq, Eq)]
-struct CompanionContext {
-    module_dir: PathBuf,
-    test_module: bool,
-    contract: Option<String>,
-    // Names the companion subtree queried, with the parent chain's
-    // (definition, import) evidence for each. None while the scan runs.
-    conflicts: Option<Vec<(String, bool, bool)>>,
-}
-
-impl CompanionContext {
-    fn conflicts(&mut self, queried: &HashSet<String>, parent: Option<&MacroNames<'_>>) {
-        let mut conflicts: Vec<_> = queried
-            .iter()
-            .filter_map(|name| {
-                let definition = parent.is_some_and(|names| names.contains(name));
-                let import = parent.is_some_and(|names| names.imports.collides(name) || names.inherited_import(name));
-                (definition || import).then(|| (name.clone(), definition, import))
-            })
-            .collect();
-        conflicts.sort_unstable();
-        self.conflicts = Some(conflicts);
-    }
-}
-
-impl MacroNames<'_> {
-    fn contains(&self, name: &str) -> bool {
-        self.local.contains(name) || self.inherited(name)
-    }
-
-    fn inherited(&self, name: &str) -> bool {
-        self.parent.is_some_and(|parent| parent.contains(name))
-    }
-
-    fn nonempty(&self) -> Option<&Self> {
-        if self.local.is_empty() && self.imports.names.is_empty() && !self.imports.non_ascii { self.parent } else { Some(self) }
-    }
-
-    fn inherited_import(&self, name: &str) -> bool {
-        self.parent.is_some_and(|parent| parent.imports.collides(name) || parent.inherited_import(name))
-    }
 }
 
 fn source_path(path: &FsPath) -> Option<PathBuf> {
@@ -1364,16 +1312,12 @@ struct SpanSurface<'a, 'src> {
     imports: &'a ImportPresence,
     file_has_glob: bool,
     source: Option<&'a SpanSource<'src>>,
-    macro_names: &'a MacroNames<'a>,
-    seen: &'a mut HashMap<(PathBuf, bool), (CompanionContext, HashSet<String>)>,
+    local_macros: &'a HashSet<String>,
     inline_modules: &'a mut Vec<String>,
     depth: usize,
     output: bool,
-    companion: bool,
-    included: bool,
     signature: bool,
     test_module: bool,
-    test_fn: bool,
     macro_arguments: bool,
     error: Check<()>,
 }
@@ -1394,7 +1338,7 @@ impl SpanSurface<'_, '_> {
                         return Err("macro shadowing is unsupported".into());
                     }
                     self.state.incomplete |= !opaque_surface(m.mac.tokens.clone(), self.output, !self.output);
-                    self.state.incomplete |= !root || self.included || self.output || has_condition(&m.attrs) || !m.mac.path.is_ident("macro_rules");
+                    self.state.incomplete |= !root || self.output || has_condition(&m.attrs) || !m.mac.path.is_ident("macro_rules");
                     for attr in &m.attrs {
                         self.visit_attribute(attr);
                     }
@@ -1404,7 +1348,7 @@ impl SpanSurface<'_, '_> {
                     }
                 }
                 Item::Macro(m) => self.call(&m.mac, &m.attrs, root, false)?,
-                Item::Fn(f) if root && self.output && !self.companion => {
+                Item::Fn(f) if root && self.output => {
                     self.state.macro_fns.push(ident(&f.sig.ident));
                     self.state.incomplete |= has_condition(&f.attrs);
                     visit::visit_item(self, item);
@@ -1436,15 +1380,11 @@ impl SpanSurface<'_, '_> {
         if !path.is_ascii() {
             return Err("non-ASCII item macro identity cannot be verified".into());
         }
-        self.state.queried.insert(path.clone());
-        let inherited = self.macro_names.inherited(&path);
-        let local_definition = self.macro_names.local.contains(&path) || self.state.defined_macros.contains(&path);
-        let collision = self.imports.collides(&path)
-            || self.macro_names.inherited_import(&path)
-            || inherited && (path != "observation_contract" || local_definition);
-        let no_local_definition = !collision && !inherited && !local_definition;
+        let local_definition = self.local_macros.contains(&path) || self.state.defined_macros.contains(&path);
+        let collision = self.imports.collides(&path);
+        let no_local_definition = !collision && !local_definition;
         let ordinary_statement = statement && ordinary_macro(&path) && (!self.output || matches!(path.as_str(), "format" | "matches"));
-        self.call_attrs(attrs, ordinary_statement && no_local_definition);
+        self.call_attrs(attrs);
         if path == "include"
             && !root
             && !statement
@@ -1460,28 +1400,14 @@ impl SpanSurface<'_, '_> {
                 && let Some(source) = self.source
                 && let Some(path) = include_path(&source.path, &path)
             {
-                let dir = path.parent().map(FsPath::to_path_buf);
-                return self.companion_file(path, dir, true);
+                self.companion_file(path, true);
+                return Ok(());
             }
             self.state.incomplete = true;
             return Ok(());
         }
-        if no_local_definition {
-            if ordinary_statement {
-                return self.ordinary_arguments(&path, mac);
-            }
-            if root
-                && self.companion
-                && !self.included
-                && path == "thread_local"
-                && !self.imports.glob
-                && !has_condition(attrs)
-                && let Ok(item) = syn::parse2::<ItemStatic>(mac.tokens.clone())
-                && item.attrs.is_empty()
-            {
-                self.visit_item_static(&item);
-                return self.error.clone();
-            }
+        if no_local_definition && ordinary_statement {
+            return self.ordinary_arguments(&path, mac);
         }
         if statement && !collision && !local_definition && self.observation_contract(&path, mac) {
             return Ok(());
@@ -1510,16 +1436,12 @@ impl SpanSurface<'_, '_> {
             imports: self.imports,
             file_has_glob: self.file_has_glob,
             source: self.source,
-            seen: self.seen,
-            macro_names: self.macro_names,
+            local_macros: self.local_macros,
             inline_modules: self.inline_modules,
             depth: self.depth + 1,
             output: true,
-            companion: self.companion,
-            included: self.included,
             signature: false,
             test_module: self.test_module,
-            test_fn: false,
             macro_arguments: self.macro_arguments,
             error: Ok(()),
         };
@@ -1547,20 +1469,11 @@ impl SpanSurface<'_, '_> {
         }
     }
 
-    fn call_attrs(&mut self, attrs: &[Attribute], ordinary: bool) {
+    fn call_attrs(&mut self, attrs: &[Attribute]) {
         for attr in attrs {
             self.visit_attribute(attr);
         }
-        if has_condition(attrs) {
-            // Even in isolated tests only the Unix guard on an admitted
-            // ordinary call is allowed. Its arguments still get visited.
-            self.state.incomplete |= !(ordinary
-                && self.companion
-                && self.test_module
-                && self.test_fn
-                && !self.output
-                && attrs.iter().all(|attr| bare_cfg(attr, "unix") || inert_target_attr(attr)));
-        }
+        self.state.incomplete |= has_condition(attrs);
     }
 
     fn ordinary_arguments(&mut self, path: &str, mac: &Macro) -> Check<()> {
@@ -1609,70 +1522,15 @@ impl SpanSurface<'_, '_> {
         match_captures(template, Some(mac.tokens.clone())).is_ok()
     }
 
-    fn companion_file(&mut self, path: PathBuf, module_dir: Option<PathBuf>, included: bool) -> Check<()> {
-        let Some(source) = self.source else {
-            self.state.incomplete = true;
-            return Ok(());
-        };
-        let Some(text) = path.to_str().and_then(|path| source.sources.get(path)).and_then(Value::as_str) else {
-            self.state.incomplete = true;
-            return Ok(());
-        };
-        if self.depth >= MAX_MACRO_DEPTH {
-            self.state.incomplete = true;
-            return Ok(());
+    // A companion is not scanned. The edge is recorded for the hash manifest,
+    // which admits it only on an exact (path, sha256) match (#10829).
+    fn companion_file(&mut self, path: PathBuf, included: bool) {
+        match self.source {
+            Some(source) if path.to_str().and_then(|path| source.sources.get(path)).and_then(Value::as_str).is_some() => {
+                self.state.companions.push((path, included));
+            }
+            _ => self.state.incomplete = true,
         }
-        let contract = if self.macro_names.local.contains("observation_contract") {
-            self.state.queried.insert("observation_contract".into());
-            self.state.templates.get("observation_contract").filter(|t| t.body.is_empty() && !self.macro_names.inherited("observation_contract"))
-        } else {
-            source.observation_contract
-        };
-        let mut context = CompanionContext {
-            module_dir: module_dir.unwrap_or_default(),
-            test_module: self.test_module,
-            contract: contract.map(|t| t.text.clone()),
-            conflicts: None,
-        };
-        let key = (path.clone(), included);
-        if let Some((previous, queried)) = self.seen.get(&key) {
-            // An edge reached again while its first scan is still running is
-            // a cycle; refuse it rather than compare partial evidence.
-            let parent = self.macro_names.nonempty();
-            context.conflicts(queried, parent);
-            self.state.incomplete |= previous.conflicts.is_none() || previous != &context;
-            self.state.queried.extend(queried.iter().cloned());
-            return Ok(());
-        }
-        let file = syn::parse_file(text).map_err(|e| format!("Rust parse failed in span companion: {e}"))?;
-        let child = SpanSource {
-            path,
-            module_dir: context.module_dir.clone(),
-            sources: source.sources,
-            included,
-            test_module: self.test_module,
-            observation_contract: contract,
-        };
-        self.seen.insert(key.clone(), (CompanionContext { conflicts: None, ..context }, HashSet::new()));
-        let mut state = FnSpansState {
-            expansions: self.state.expansions,
-            emitted_items: self.state.emitted_items,
-            expanded_bytes: self.state.expanded_bytes,
-            ..FnSpansState::default()
-        };
-        // A companion's top-level functions do not belong to the audited
-        // file. Its macros must independently pass the same presence checks.
-        scan_span_file(&mut state, &file, Some(&child), self.seen, self.macro_names.nonempty(), self.depth + 1)?;
-        self.state.expansions = state.expansions;
-        self.state.emitted_items = state.emitted_items;
-        self.state.expanded_bytes = state.expanded_bytes;
-        if let Some((context, queried)) = self.seen.get_mut(&key) {
-            context.conflicts(&state.queried, self.macro_names.nonempty());
-            queried.clone_from(&state.queried);
-        }
-        self.state.queried.extend(state.queried);
-        self.state.incomplete |= state.incomplete;
-        Ok(())
     }
 
     fn module(&mut self, item: &ItemMod) -> Check<()> {
@@ -1702,11 +1560,16 @@ impl SpanSurface<'_, '_> {
         match paths.as_slice() {
             [] => {
                 let flat = dir.join(format!("{name}.rs"));
-                let nested_dir = dir.join(&name);
-                let nested = nested_dir.join("mod.rs");
+                let nested = dir.join(&name).join("mod.rs");
                 match (exists(&flat), exists(&nested)) {
-                    (true, false) => return self.companion_file(flat, Some(nested_dir), false),
-                    (false, true) => return self.companion_file(nested, Some(nested_dir), false),
+                    (true, false) => {
+                        self.companion_file(flat, false);
+                        return Ok(());
+                    }
+                    (false, true) => {
+                        self.companion_file(nested, false);
+                        return Ok(());
+                    }
                     _ => (),
                 }
             }
@@ -1716,8 +1579,8 @@ impl SpanSurface<'_, '_> {
                     && let Some(base) = if self.inline_modules.is_empty() { source.path.parent() } else { Some(dir.as_path()) }
                     && let Some(path) = source_path(&base.join(path.value()))
                 {
-                    let module_dir = path.parent().map(FsPath::to_path_buf);
-                    return self.companion_file(path, module_dir, false);
+                    self.companion_file(path, false);
+                    return Ok(());
                 }
             }
             _ => (),
@@ -1824,18 +1687,6 @@ impl<'ast> Visit<'ast> for SpanSurface<'_, '_> {
         }
     }
 
-    fn visit_item_fn(&mut self, item: &'ast ItemFn) {
-        let previous = self.test_fn;
-        self.state.queried.insert("test".into());
-        let bare_test = |attr: &Attribute| matches!(&attr.meta, Meta::Path(path) if path.is_ident("test"));
-        self.test_fn = !self.imports.collides("test")
-            && !self.macro_names.inherited_import("test")
-            && item.attrs.iter().any(bare_test)
-            && item.attrs.iter().all(|attr| bare_test(attr) || inert_target_attr(attr));
-        visit::visit_item_fn(self, item);
-        self.test_fn = previous;
-    }
-
     fn visit_stmt_macro(&mut self, item: &'ast StmtMacro) {
         if self.error.is_ok() {
             self.error = self.call(&item.mac, &item.attrs, false, true);
@@ -1865,14 +1716,12 @@ impl<'ast> Visit<'ast> for SpanSurface<'_, '_> {
             return;
         }
         let path = item.mac.path.get_ident().map_or_else(|| tokens(&item.mac.path), ident);
-        self.state.queried.insert(path.clone());
         let ordinary = ordinary_macro(&path)
             && (!self.output || matches!(path.as_str(), "format" | "matches"))
-            && !self.macro_names.contains(&path)
+            && !self.local_macros.contains(&path)
             && !self.state.defined_macros.contains(&path)
-            && !self.imports.collides(&path)
-            && !self.macro_names.inherited_import(&path);
-        self.call_attrs(&item.attrs, ordinary);
+            && !self.imports.collides(&path);
+        self.call_attrs(&item.attrs);
         self.state.incomplete |= !ordinary;
         if ordinary {
             self.error = self.ordinary_arguments(&path, &item.mac);
@@ -1880,20 +1729,13 @@ impl<'ast> Visit<'ast> for SpanSurface<'_, '_> {
     }
 
     fn visit_type_macro(&mut self, item: &'ast TypeMacro) {
-        if let Some(id) = item.mac.path.get_ident() {
-            self.state.queried.insert(ident(id));
-        }
         let allowed = self.signature
             && matches!(item.mac.delimiter, MacroDelimiter::Brace(_))
             && !self.imports.glob
             && !self.imports.non_ascii
             && item.mac.path.get_ident().is_some_and(|id| {
                 let name = ident(id);
-                name.is_ascii()
-                    && !self.imports.names.contains(&name)
-                    && !self.state.opaque_signature_macros.contains(&name)
-                    && !self.macro_names.inherited(&name)
-                    && name != "include"
+                name.is_ascii() && !self.imports.names.contains(&name) && !self.state.opaque_signature_macros.contains(&name) && name != "include"
             })
             && inert_signature_tokens(item.mac.tokens.clone());
         self.state.incomplete |= !allowed;
@@ -1907,14 +1749,7 @@ impl<'ast> Visit<'ast> for SpanSurface<'_, '_> {
     }
 }
 
-fn scan_span_file(
-    state: &mut FnSpansState,
-    file: &File,
-    source: Option<&SpanSource<'_>>,
-    seen: &mut HashMap<(PathBuf, bool), (CompanionContext, HashSet<String>)>,
-    parent_names: Option<&MacroNames<'_>>,
-    depth: usize,
-) -> Check<()> {
+fn scan_span_file(state: &mut FnSpansState, file: &File, source: Option<&SpanSource<'_>>) -> Check<()> {
     let mut imports = ImportPresence::default();
     imports.visit_file(file);
     let file_has_glob = imports.glob;
@@ -1927,25 +1762,20 @@ fn scan_span_file(
     if let Some(source) = source {
         let includes = std::mem::take(&mut imports.includes);
         let mut snapshot = SpanSnapshot { sources: source.sources, files: HashMap::new() };
-        splice_imports(&mut imports, includes, &source.path, &mut snapshot, &mut HashSet::new(), depth)?;
+        splice_imports(&mut imports, includes, &source.path, &mut snapshot, &mut HashSet::new(), 0)?;
     }
-    let local = std::mem::take(&mut imports.macro_names);
-    let macro_names = MacroNames { local, imports: &imports, parent: parent_names };
+    let local_macros = std::mem::take(&mut imports.macro_names);
     let mut surface = SpanSurface {
         state,
         imports: &imports,
         file_has_glob,
         source,
-        seen,
-        macro_names: &macro_names,
+        local_macros: &local_macros,
         inline_modules: &mut Vec::new(),
-        depth,
+        depth: 0,
         output: false,
-        companion: depth != 0,
-        included: source.is_some_and(|source| source.included),
         signature: false,
-        test_module: source.is_some_and(|source| source.test_module),
-        test_fn: false,
+        test_module: false,
         macro_arguments: false,
         error: Ok(()),
     };
@@ -2032,9 +1862,11 @@ impl FnSpansState {
 
 }
 
-// cannot certify unseen modules or source splices. A snapshot admits only
-// the explicit edges inspected below; their functions never become spans
-// of the requested file. Statement/value and braced signature controls
+// S1–S6 certify by syntax and supplied source presence. A plain request
+// cannot certify unseen modules or source splices. A snapshot admits a
+// companion edge only by exact (path, sha256) match against the tracked
+// span-companions.manifest (companions.rs); companions are never scanned,
+// and their functions never become spans of the requested file. Statement/value and braced signature controls
 // have narrower exceptions than item invocations (see SpanSurface).
 // Files outside the admitted surface receive no fn-span mutation coverage,
 // and the audit says so instead of editing.
@@ -2063,7 +1895,16 @@ fn fn_spans_for(source: &str, target: Option<&str>, snapshot: Option<SpanSource<
             fns.push(json!([name, open, close]));
         }
     }
-    scan_span_file(&mut state, &file, snapshot.as_ref(), &mut HashMap::new(), None, 0)?;
+    scan_span_file(&mut state, &file, snapshot.as_ref())?;
+    if let Some(snapshot) = &snapshot {
+        // A request directed at any file but the library root targets a
+        // companion, so that file must be pinned as well.
+        let child = snapshot.path != FsPath::new("src/lib.rs");
+        if child || !state.companions.is_empty() {
+            let admitted = companions::manifest()?.admits(&snapshot.path, child.then_some(source), &state.companions, snapshot.sources);
+            state.incomplete |= !admitted;
+        }
+    }
     if target_conditional && let Some(target) = target {
         let total = fns.iter().filter(|span| span[0].as_str() == Some(target)).count()
             + state.macro_fns.iter().filter(|name| name.as_str() == target).count();
@@ -2113,7 +1954,7 @@ fn dispatch(cache: &mut Cache, value: Value) -> Check<Value> {
                     path.with_extension("")
                 };
                 let contract = if path == FsPath::new("src/lib.rs") { None } else { snapshot_contract(sources)? };
-                let snapshot = SpanSource { path, module_dir, sources, observation_contract: contract.as_ref(), included: false, test_module: false };
+                let snapshot = SpanSource { path, module_dir, sources, observation_contract: contract.as_ref() };
                 fn_spans_for(source, target, Some(snapshot))
             }
             _ => Err("expected fn_spans request".into()),
