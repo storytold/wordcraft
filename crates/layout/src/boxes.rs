@@ -860,6 +860,7 @@ impl Joint {
         }
         let mut para = p.clone();
         para.props.space_before = Some(0.0);
+        para.props.space_before_lines = Some(0.0);
         para.props.space_before_auto = Some(false);
         ctx.joined = Some(Joining::new(para.rev, 0.0));
         let (gap, areas) = self.fit(ctx, &para, width, table);
