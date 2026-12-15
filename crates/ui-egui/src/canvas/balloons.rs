@@ -172,16 +172,14 @@ fn app_id(thread: ThreadId) -> Option<u32> {
     u32::try_from(thread.0).ok()
 }
 
-/// The ids of a thread's messages in card order: the comment, then its replies by id.
+/// The ids of a thread's messages in card order: the comment, then all descendant replies by id.
 fn message_ids(app: &WordApp, id: u32) -> Vec<u32> {
-    let mut replies: Vec<u32> = app.session.doc.comments.iter().filter(|(_, c)| c.parent == Some(id)).map(|(k, _)| *k).collect();
-    replies.sort_unstable();
-    std::iter::once(id).chain(replies).collect()
+    crate::panes::thread_message_ids(&app.session.doc, id)
 }
 
 /// The comment id of message `index` of thread `id`.
 fn message_id(app: &WordApp, id: u32, index: usize) -> Option<u32> {
-    message_ids(app, id).get(index).copied()
+    crate::panes::thread_message_id(&app.session.doc, id, index)
 }
 
 /// Seconds since the epoch of a comment's ISO 8601 date; a date without a zone is read as UTC, an unreadable one is 0.

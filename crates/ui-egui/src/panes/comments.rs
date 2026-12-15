@@ -65,11 +65,12 @@ pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
         order.push(id);
         by_id.insert(id, entry);
     }
+    let children = children_by_parent(&app.session.doc);
     let mut covered: HashSet<u32> = HashSet::with_capacity(order.len());
     let mut thread_map: HashMap<u32, Vec<u32>> = HashMap::with_capacity(roots.len());
     for &root_id in &roots {
         covered.insert(root_id);
-        let desc = replies(&app.session.doc, root_id);
+        let desc = replies_from(&children, root_id);
         for &rid in &desc {
             covered.insert(rid);
         }
@@ -78,7 +79,7 @@ pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
     // Promote any remaining entry (e.g. a parent cycle without an external root) so nothing is dropped.
     for id in order {
         if covered.insert(id) {
-            let desc = replies(&app.session.doc, id);
+            let desc = replies_from(&children, id);
             for &rid in &desc {
                 covered.insert(rid);
             }
@@ -343,7 +344,7 @@ fn thread_of(app: &WordApp, id: u32) -> ThreadId {
     ThreadId(u64::from(thread_root(&app.session.doc, id)))
 }
 
-/// The place of comment `id` in its thread: 0 for the comment, then its replies in id order.
+/// The place of comment `id` in its thread: 0 for the comment, then all descendant replies in id order.
 fn message_index(doc: &Document, id: u32) -> usize {
     let root = thread_root(doc, id);
     if root == id {
@@ -352,29 +353,52 @@ fn message_index(doc: &Document, id: u32) -> usize {
     replies(doc, root).iter().position(|r| *r == id).map_or(0, |at| at + 1)
 }
 
-/// The comment at message `index` of the thread rooted at `root`.
-fn message_id(doc: &Document, root: u32, index: usize) -> Option<u32> {
-    match index {
-        0 => doc.comments.contains_key(&root).then_some(root),
-        _ => replies(doc, root).get(index - 1).copied(),
+/// The ids of a thread's messages in display order: the root comment, then all descendant replies by id.
+pub(crate) fn thread_message_ids(doc: &Document, root: u32) -> Vec<u32> {
+    if !doc.comments.contains_key(&root) {
+        return Vec::new();
     }
+    std::iter::once(root).chain(replies(doc, root)).collect()
 }
 
-/// All descendant reply ids of `root`, in id order, with cycle protection.
-fn replies(doc: &Document, root: u32) -> Vec<u32> {
+/// The comment at message `index` of the thread rooted at `root`.
+pub(crate) fn thread_message_id(doc: &Document, root: u32, index: usize) -> Option<u32> {
+    thread_message_ids(doc, root).get(index).copied()
+}
+
+/// Parent-to-children index over `doc.comments` for thread traversals.
+fn children_by_parent(doc: &Document) -> HashMap<u32, Vec<u32>> {
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&id, c) in &doc.comments {
+        if let Some(parent) = c.parent {
+            children.entry(parent).or_default().push(id);
+        }
+    }
+    children
+}
+
+/// All descendant reply ids of `root` from a prebuilt parent-to-children index, in id order, with cycle protection.
+fn replies_from(children: &HashMap<u32, Vec<u32>>, root: u32) -> Vec<u32> {
     let mut seen = BTreeSet::from([root]);
     let mut queue = VecDeque::from([root]);
     let mut out = Vec::new();
     while let Some(parent) = queue.pop_front() {
-        for (&id, c) in &doc.comments {
-            if c.parent == Some(parent) && seen.insert(id) {
-                out.push(id);
-                queue.push_back(id);
+        if let Some(kids) = children.get(&parent) {
+            for &id in kids {
+                if seen.insert(id) {
+                    out.push(id);
+                    queue.push_back(id);
+                }
             }
         }
     }
     out.sort_unstable();
     out
+}
+
+/// All descendant reply ids of `root`, in id order, with cycle protection.
+fn replies(doc: &Document, root: u32) -> Vec<u32> {
+    replies_from(&children_by_parent(doc), root)
 }
 
 /// The pending draft of comment `id`'s text in the open document, if any.
@@ -392,8 +416,12 @@ pub(crate) fn set_comment_draft(app: &mut WordApp, id: u32, text: String) {
 
 /// The shared balloons can start an edit by ordinal. Bind it against the document just shown.
 pub(crate) fn bind_balloon_comment_draft(app: &mut WordApp) {
-    app.canvas.comment_draft_id =
-        app.canvas.comments.editing.as_ref().and_then(|(thread, index, _)| message_id(&app.session.doc, u32::try_from(thread.0).ok()?, *index));
+    app.canvas.comment_draft_id = app
+        .canvas
+        .comments
+        .editing
+        .as_ref()
+        .and_then(|(thread, index, _)| thread_message_id(&app.session.doc, u32::try_from(thread.0).ok()?, *index));
 }
 
 fn clear_comment_draft(app: &mut WordApp) {

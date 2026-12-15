@@ -1065,6 +1065,38 @@ mod comment_wrapping {
         let resolve_btns: Vec<egui::Rect> = h.query_all_by_role_and_label(Role::Button, "Resolve").map(|n| n.rect()).collect();
         assert_eq!(resolve_btns.len(), 2, "Resolve/Reopen remains reachable on both cards after switching");
     }
+
+    /// Balloon and pane share the same descendant-inclusive message ordering: editing a direct reply
+    /// after a nested reply binds and saves the draft to the right comment without touching the nested reply.
+    #[test]
+    fn nested_reply_and_direct_reply_share_consistent_balloon_and_pane_ordinals() {
+        use crate::{Services, WordApp};
+        use serde_json::json;
+        use wordcraft_doc::Document;
+        use wordcraft_engine::Session;
+
+        let mut app = WordApp::new(Session::new(Document::from_text("Hello world")), Services::default());
+        app.run("select.text", json!({"text": "Hello"})).unwrap();
+        let a = app.run("review.newComment", json!({"text": "Root A"})).unwrap()["id"].as_u64().unwrap() as u32;
+        let b = app.run("review.reply", json!({"id": a, "text": "Reply B"})).unwrap()["id"].as_u64().unwrap() as u32;
+        let c = app.run("review.reply", json!({"id": b, "text": "Nested C"})).unwrap()["id"].as_u64().unwrap() as u32;
+        let d = app.run("review.reply", json!({"id": a, "text": "Reply D"})).unwrap()["id"].as_u64().unwrap() as u32;
+
+        assert_eq!(crate::panes::thread_message_ids(&app.session.doc, a), vec![a, b, c, d]);
+        assert_eq!(crate::panes::thread_message_id(&app.session.doc, a, 2), Some(c));
+        assert_eq!(crate::panes::thread_message_id(&app.session.doc, a, 3), Some(d));
+
+        app.canvas.comments.edit(craft::review::ThreadId(u64::from(a)), 3, "Edited D".to_owned());
+        crate::panes::bind_balloon_comment_draft(&mut app);
+        assert_eq!(app.canvas.comment_draft_id, Some(d));
+        crate::panes::reconcile_active_comment_draft(&mut app);
+        assert_eq!(app.canvas.comments.editing.as_ref().map(|(t, i, _)| (t.0, *i)), Some((u64::from(a), 3)));
+
+        crate::panes::commit_comment(&mut app, d).unwrap();
+        let text_of = |id: u32| app.session.doc.plain_text(wordcraft_doc::StoryRef::Part(app.session.doc.comments[&id].part));
+        assert_eq!(text_of(d), "Edited D");
+        assert_eq!(text_of(c), "Nested C");
+    }
 }
 
 /// Numbered headings are listed with the number they show, and numbered body paragraphs in
