@@ -1146,6 +1146,89 @@ def artifact_self_test():
                     raise AssertionError('missing or ambiguous Cargo artifact was accepted')
 
 
+def span_admission_fix1_cases(target):
+    attributed_target = (
+        '#[cfg(not(test))]\nuse core::mem::size_of as check_rels;\n{attribute}\n'
+        'fn check_rels() {{\n'
+        '    enum Resolution {{ Unknown(u8), Absent }}\n'
+        '    let x = Resolution::Absent;\n    let _ = match x {{\n'
+        '                Resolution::Unknown(_) => false,\n'
+        '                Resolution::Absent => true,\n                _ => true,\n    }};\n}}\n'
+        '#[cfg(not(test))]\nconst _: () = assert!(check_rels::<u8>() == 1);\n'
+    )
+    for label, attribute in (
+        ('qualified', '#[core::prelude::v1::test]'),
+        ('renamed', 'use core::prelude::v1::test as mark;\n#[mark]'),
+        ('plain', '#[test]'),
+    ):
+        for snapshot in (None, {}):
+            yield f'B1 {label}', attributed_target.format(attribute=attribute), snapshot, True
+
+    bad = 'macro_rules! bad { ($($n:ident)*) => { $(fn $n() {})* }; }\n'
+    export = '#[macro_export] macro_rules! exported { () => {}; }'
+    for label, prelude, companions in (
+        ('statement', bad + 'fn f() { assert!({ bad!(x); true }); }', {}),
+        ('output', bad + 'macro_rules! w { () => { fn f(){ let _ = format!("{}", { bad!(x); 1 }); } }; }\nw!();', {}),
+        ('module', 'fn f(){assert!({ #[path="sub.rs"] mod sub; true });}', {'src/sub.rs': export}),
+        ('include', 'fn f(){assert!({ include!("sub.rs"); true });}', {'src/sub.rs': '{' + export + '}'}),
+        ('raw cfg', 'fn f(){assert!({ #[r#cfg(any())] println!(); true });}', {}),
+    ):
+        for snapshot in (None, companions):
+            yield f'M1 {label}', prelude + '\n' + target, snapshot, True
+
+    for name, declaration, assertion, child, extra in (
+        ('thread_local', 'pub const fn generated() -> usize { 7 }', 'const _: () = assert!(sub::generated()==7);',
+         'thread_local!{ static X: u8 = 0; }', {}),
+        ('include', 'pub const fn generated() -> usize { 7 }', 'const _: () = assert!(sub::inner::generated()==7);',
+         'pub mod inner { include!("empty.rs"); }', {'src/empty.rs': ''}),
+        ('println', '$(fn $t(){})*', '', 'fn f(){ println!(x); x(); }', {}),
+    ):
+        prelude = f'macro_rules! {name} {{ ($($t:tt)*) => {{ {declaration} }}; }}\nmod sub;\n'
+        if assertion:
+            prelude += assertion + '\n'
+        yield f'M2 {name}', prelude + target, {'src/sub.rs': child, **extra}, True
+
+    yield ('M2 repeated path with new conflicts', 'mod a; mod b;\n' + target,
+           {'src/a.rs': '#[path="shared.rs"] mod shared;',
+            'src/b.rs': 'macro_rules! println { ($($t:tt)*) => {}; } #[path="shared.rs"] mod shared;',
+            'src/shared.rs': 'fn f() { println!("x"); }'}, True)
+
+    for calls in ('include!("other.rs"); go!();', 'go!(); include!("other.rs");'):
+        prelude = f'macro_rules! go {{ () => {{}}; }}\nmod y {{ {calls} }}\n'
+        for text in ('use std::*;', 'use std::fmt as go;', 'use std::fmt as K;', ''):
+            yield f'M3 {calls} {text or "clean"}', prelude + target, {'src/other.rs': text}, bool(text)
+
+    conditional = 'fn f(){ #[cfg(any())] println!("x"); }'
+    yield 'M4 direct', conditional + '\n' + target, None, True
+    for child in (conditional, 'fn f(){ #[r#cfg_attr(all(),cfg(any()))] assert!(true); }'):
+        yield f'M4 {child}', 'mod sub;\n' + target, {'src/sub.rs': child}, True
+    platform_guard = '#[cfg(unix)] assert!(true);'
+    for fn_attr, mod_attr in (('', ''), ('#[test]', ''), ('', '#[cfg(test)]'), ('#[test]', '#[cfg(test)]')):
+        yield ('M4 platform guard', mod_attr + '\nmod sub;\n' + target,
+               {'src/sub.rs': f'{fn_attr} fn f() {{ {platform_guard} }}'}, not (fn_attr and mod_attr))
+
+    yield ('Minor stringify', 'macro_rules! bad { ($($t:tt)*) => {stringify!(macro_rules! x);}; }\n' + target, None, False)
+    yield ('Minor grouped self', 'use std::fmt::{{self}}; macro_rules! fmt { () => {}; } fmt!();\n' + target, None, True)
+
+
+def span_admission_fix1_self_test(target, needle):
+    for label, source, snapshot, incomplete in span_admission_fix1_cases(target):
+        request = ['fn_spans', source, 'check_rels']
+        if snapshot is not None:
+            request += ['src/lib.rs', snapshot]
+        assert read_fn_spans(request)[2] is incomplete, f'{label}: wrong completeness flag (snapshot={snapshot is not None})'
+        mutation = checked_mutations(snapshot)['R18 missing Unknown'][1]
+        if not incomplete:
+            assert mutation(source) == source.replace(needle, '', 1), f'{label}: wrong R18 edit'
+            continue
+        try:
+            mutation(source)
+        except ValueError as error:
+            assert 'incomplete' in str(error), f'{label}: {error}'
+        else:
+            raise AssertionError(f'{label}: R18 edited an incomplete source')
+
+
 def replace_in_fn_self_test(mutations):
     _, r18_missing_unknown = mutations['R18 missing Unknown']
     needle = '                Resolution::Unknown(_) => false,\n'
@@ -1364,6 +1447,27 @@ def replace_in_fn_self_test(mutations):
             assert expected_error in str(error), f'{label}: unexpected ValueError {str(error)!r}'
         else:
             raise AssertionError(f'replace_in_fn accepted: {label}')
+
+    replacement_target = nested_check_rels.replace(needle, '', 1)
+    span_admission_fix1_self_test(nested_check_rels, needle)
+    for prefix in (
+        discarded,
+        'macro_rules! wrap { () => { mod a { fn check_rels(){} } }; }\nwrap!();\n',
+    ):
+        assert r18_missing_unknown(prefix + nested_check_rels) == prefix + replacement_target
+    for prelude, companion, text in (
+        (missing_child, 'sub.rs', '#![macro_use]\nmacro_rules! go { () => { fn check_rels() {} }; }'),
+        ('mod inner { include!("export.rs"); }\n', 'export.rs', '#[macro_export] macro_rules! exported { () => {}; }'),
+    ):
+        clean = checked_mutations({f'src/{companion}': ''})['R18 missing Unknown'][1]
+        assert clean(prelude + nested_check_rels) == prelude + replacement_target
+        suspect = checked_mutations({f'src/{companion}': text})['R18 missing Unknown'][1]
+        try:
+            suspect(prelude + nested_check_rels)
+        except ValueError as error:
+            assert 'incomplete' in str(error), str(error)
+        else:
+            raise AssertionError(f'replace_in_fn accepted scope-moving companion: {companion}')
 
     macro_sig_and_body_prefix = (
         'macro_rules! ty { ($($t:tt)*) => { bool } }\n'
