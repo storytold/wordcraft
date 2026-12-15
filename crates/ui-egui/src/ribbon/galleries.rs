@@ -17,7 +17,7 @@ use craft::ui::runtime::env::Env;
 use craft::ui::tile_grid::{CaptionPlace, GridZoom, Tile, TileGrid};
 use egui::{Color32, ColorImage, Pos2, Ui};
 use serde_json::json;
-use wordcraft_doc::props::CharProps;
+use wordcraft_doc::props::{CharProps, DEFAULT_FONT_SIZE};
 use wordcraft_doc::{Block, Document, Paragraph, Table, para_block};
 
 use super::common::{body_gallery, gallery_rows};
@@ -43,8 +43,7 @@ const SHAPE_COLUMNS: usize = 5;
 const WORDART_COLUMNS: usize = 4;
 /// Style sets shown in the Design tab's gallery, in order.
 const STYLE_SETS: [&str; 7] = ["default", "basic", "lines", "shaded", "casual", "centered", "minimalist"];
-/// Width of the rendered style sample in page points, the same class as the snippet sizes beside it: the
-/// first letters of the sample. The tile scales the picture into its own extent.
+/// Width of a large 17:12 gallery thumbnail, in points.
 const STYLE_TILE_W: f32 = 68.0;
 
 /// The interface mode, read once per gallery.
@@ -60,24 +59,30 @@ fn blank_image() -> ColorImage {
     ColorImage::filled([1, 1], Color32::TRANSPARENT)
 }
 
-/// `img` cut to its left `width` pixels.
-fn crop_left(img: &ColorImage, width: usize) -> ColorImage {
+/// Trim only blank paper. The gallery fits a wider sample (for example a translated
+/// run in a wide font) into the same tile without losing the last letter.
+fn fit_style_sample(img: ColorImage, ppp: f32) -> ColorImage {
     let [w, h] = img.size;
-    let keep = width.clamp(1, w.max(1));
-    if w == 0 || keep >= w {
-        return img.clone();
+    let Some(&paper) = img.pixels.first() else { return img };
+    let (mut left, mut right) = (w, 0_usize);
+    for row in img.pixels.chunks_exact(w) {
+        if let Some(first) = row.iter().position(|&px| px != paper) {
+            left = left.min(first);
+            right = right.max(row.iter().rposition(|&px| px != paper).unwrap_or(first) + 1);
+        }
     }
-    let mut pixels = Vec::with_capacity(keep.saturating_mul(h));
-    for row in img.pixels.chunks(w) {
-        pixels.extend_from_slice(row.get(..keep).unwrap_or(row));
-    }
-    ColorImage::new([keep, h], pixels)
+    let margin = (ppp.ceil().max(1.0) as usize).min(w);
+    let tile = (STYLE_TILE_W * ppp).round().max(1.0) as usize;
+    let width = tile.max(right.saturating_sub(left) + 2 * margin).min(w);
+    let start = left.saturating_sub(margin).min(w - width);
+    img.region_by_pixels([start, 0], [width, h])
 }
 
-/// A Styles gallery tile: the sample letters in style `id`, the first line starting at the tile's edge.
+/// A Styles gallery tile. Only the sample run gets a common size, including complex scripts.
 pub(crate) fn style_tile_image(doc: &Document, id: &str, ppp: f32, dark_page: bool, dark: bool) -> ColorImage {
     // Sample letters in the interface's script (`АаБбВвГг` in Russian).
-    let mut p = Paragraph::with_text(tl!("AaBbCcDd"), CharProps::default()).styled(id);
+    let sample = CharProps { size: Some(DEFAULT_FONT_SIZE), size_cs: Some(DEFAULT_FONT_SIZE), ..Default::default() };
+    let mut p = Paragraph::with_text(tl!("AaBbCcDd"), sample).styled(id);
     p.props.space_before = Some(0.0);
     p.props.align = Some(wordcraft_doc::Align::Left);
     // Keep hanging indents (bullets) but start the first line at the tile's left edge.
@@ -86,7 +91,7 @@ pub(crate) fn style_tile_image(doc: &Document, id: &str, ppp: f32, dark_page: bo
     p.props.borders = None;
     p.props.shading = None;
     let Some(img) = style_snippet(doc, p, 220.0, 30.0, ppp, 1.0, dark_page) else { return blank_image() };
-    let mut img = crop_left(&img, (STYLE_TILE_W * ppp).round().max(1.0) as usize);
+    let mut img = fit_style_sample(img, ppp);
     if dark && !dark_page {
         dim(&mut img);
     }
@@ -155,8 +160,6 @@ pub(crate) fn styles(ui: &mut Ui, app: &mut WordApp, current: Option<&str>) {
         let makers: Vec<Maker<'_>> =
             entries.iter().map(|(id, _)| Box::new(move || style_tile_image(doc, id, ppp, dark_page, dark)) as Maker<'_>).collect();
         let items = image_items("style", &entries, &makers, ppp, revision);
-        // Each tile shows the sample's first letters at their size: a large thumbnail as wide as `STYLE_TILE_W` crops
-        // them (68 by 48 points), so the sample is not scaled down, with the style's name under it.
         body_gallery(ui, |ui| {
             Gallery::new(tl!("Styles"), &items, Some(&current))
                 .tiles(6, 3)
@@ -403,6 +406,33 @@ mod tests {
             "dark-page Normal tile needs >= 4.5:1 contrast (got {:.2}:1)",
             contrast_ratio(dark_page_paper, dark_page_ink)
         );
+    }
+
+    #[test]
+    fn style_tiles_share_a_sample_size_and_keep_the_styles_ink() {
+        let mut doc = Document::new();
+        let tile = |doc: &Document, id| style_tile_image(doc, id, 1.0, false, false);
+        let heading = tile(&doc, "Heading1");
+        assert!(heading.pixels != tile(&doc, "Normal").pixels, "the heading keeps its own formatting");
+
+        let style = Arc::make_mut(&mut doc.styles).get_mut("Heading1").expect("built-in heading");
+        style.chr.size = Some(48.0);
+        assert!(tile(&doc, "Heading1").pixels == heading.pixels, "a larger document size must not enlarge the sample");
+    }
+
+    #[test]
+    fn wide_style_sample_keeps_its_last_letter() {
+        let plain = Document::new();
+        let mut wide = plain.clone();
+        Arc::make_mut(&mut wide.styles).get_mut("Normal").expect("built-in style").chr.scale = Some(200.0);
+        for ppp in [1.0, 1.5] {
+            let normal = style_tile_image(&plain, "Normal", ppp, false, false);
+            let img = style_tile_image(&wide, "Normal", ppp, false, false);
+            let paper = paper_color(&img);
+            let last = img.pixels.chunks_exact(img.width()).filter_map(|row| row.iter().rposition(|&p| p != paper)).max().expect("sample");
+            assert!(last >= normal.width(), "the wider sample is cut at the regular thumbnail width");
+            assert!(last + 1 < img.width(), "ink reaches the right edge at {ppp} pixels per point");
+        }
     }
 
     /// #2: a style whose hanging indent is larger than its left indent previewed with its first line
