@@ -10,6 +10,8 @@ Select Similar selects only the first matching run and returns every matching ra
 
 Recovery discovery no longer interrupts an explicitly created or opened document. Older copies remain in File › Recover, whose buttons use the interface palette. See [local recovery](recovery.md).
 
+> **Export folder update:** 2026-12-11 · Both File › Export choosers start PDF and other exports in the saved document’s folder (#7855).
+
 How WordCraft looks and feels next to Word: ribbon, dialogs, panes, keyboard, mouse and touch.
 Typing behaviour has its own checklist ([`typing-parity.md`](typing-parity.md)). All assets are our
 own (`AGENTS.md`: no Microsoft iconography, ever).
@@ -89,6 +91,8 @@ The Language dialog reads effective character formatting, including document def
 
 The `table.sort` command requires an explicit `column` to be a non-negative JSON integer naming a column in the table, indexed from 0 (#5531). Omitting it still sorts by column 0. Invalid selectors return an error before changing rows or history; the Sort dialog and collation rules are unchanged.
 
+> **Table gridlines update:** 2026-12-11 · Table gridlines start hidden. Table Layout › View Gridlines shows the guides without printing them (#7990).
+
 ## Screen paper colors (#3398)
 
 File › Options › General › Screen paper color selects Document background (the default),
@@ -148,6 +152,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-03 | trivial | Navigation result refresh integrated with current engine tests and language packs (#4891); original search behavior retained |
 | 2026-10-29 | trivial | Navigation search results follow document edits without moving the caret or adding an undo step (#4891); readiness estimates unchanged |
 | 2026-11-15 | trivial | File › Options › Save: Default local file location supplies a fallback for Open and Save As (of a document that was never saved) in the system dialog and the built-in file browser. The chooser's remembered folder takes priority (#6721) |
+| 2026-12-11 | trivial | Both File › Export choosers start PDF and other exports in the saved document’s folder (#7855). |
 | 2026-12-04 | trivial | View › Window › Full Screen fills the screen and a maximized document window stays maximized on Windows again (#8838); v0.20.0 moved the window back to its normal place. |
 | 2026-11-27 | trivial | Tracked changes: resting the pointer on an insertion, deletion, move or formatting change shows a tip with its kind (Inserted, Deleted, Moved to, Moved from, Formatted), its author and, when it has one, its time (in local time for a change WordCraft made, which keeps its UTC time; for a file's own change that has only `w:date`, as written when that ends in `Z` or names no offset, and in local time when it names a `±HH:MM` offset); only for the changes Show Markup marks, and a link's tip comes first (#7887, `canvas::tests::markup::hovering_a_tracked_change_shows_its_author_and_time`) |
 | 2026-11-21 | minor | Page pictures are made exactly as many pixels each way as their place on screen once the view rests (the row "Page pictures at the screen's own scale" is now "…own size"): the first version, a pixel or two too large, was scaled by the shared painter and looked blurry. Also: stretched hinted text and synthetic bold are darkened correctly |
@@ -255,6 +260,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-10-21 | trivial | File › Recover uses the same fills and text colours as the other Backstage pages; it no longer draws black with forced white text in the light theme (#3243, part of #2348) |
 | 2026-10-21 | trivial | The ribbon's font name and size boxes, and the dropdown arrows beside them, say what they are to a screen reader (#3172) |
 | 2026-10-20 | trivial | Tables on the page: the move and resize handles show while the caret is in the table, not only under the pointer (#2428) |
+| 2026-12-11 | trivial | Table gridlines start hidden. Table Layout › View Gridlines shows the guides without printing them (#7990). |
 | 2026-10-20 | trivial | Closing the header or footer (Esc, Close Header and Footer) puts the caret back where it was in the body, not on page 1 (#3331) |
 | 2026-10-22 | trivial | File › Options disables the User name field while Restrict Editing is active (#3279 follow-up). |
 | 2026-10-20 | trivial | Read only and comments-only protection without an exception the author may edit grey out every edit, their tooltips saying why, and tracked-changes protection greys out Accept, Reject and Track Changes; what decides it is cached per document revision, so the ribbon doesn't walk the document on every frame |

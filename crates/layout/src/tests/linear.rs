@@ -560,3 +560,38 @@ fn text_after_a_decimal_tab_is_looked_at_once() {
     assert!((end.x - start.x - 200.0).abs() < 1.0, "the text ends at the stop: {} from {}", end.x, start.x);
     assert_layout_linear("decimal tab", 2000, |n| after_decimal_tab(&format!("1{}", "\u{AD}".repeat(n))), &opts);
 }
+
+/// #8526: a table whose first column is vertically merged in groups of five rows laid out the
+/// whole table again for every merge that crossed a page break, taking quadratic time.
+#[test]
+fn grouped_vertical_merges_across_page_breaks_lay_out_in_linear_time() {
+    use wordcraft_doc::props::{TextDirection, VAlign, VMerge};
+    let opts = LayoutOptions::default();
+    let grouped = |n: usize, valign: VAlign, dir: TextDirection| {
+        let mut t = Table::new(n, 2, 468.0);
+        for (i, row) in t.rows.iter_mut().enumerate() {
+            row.props.height = Some(40.0);
+            row.props.height_rule = HeightRule::Exact;
+            let start = i % 5 == 0;
+            row.cells[0].props.vmerge = if start { VMerge::Restart } else { VMerge::Continue };
+            if start {
+                row.cells[0].props.valign = Some(valign);
+                row.cells[0].props.text_direction = dir;
+                row.cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Group", CharProps::default()))];
+            }
+            row.cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("item", CharProps::default()))];
+        }
+        let mut d = Document::from_text("before");
+        d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(t)).unwrap();
+        d
+    };
+    let pages = lay(&grouped(SCALE * 80, VAlign::Center, TextDirection::Horizontal), &opts).pages.len();
+    assert!(pages > 30, "the grouped table spans many pages: {pages}");
+    for (name, valign, dir) in [
+        ("grouped vertical merges (top)", VAlign::Top, TextDirection::Horizontal),
+        ("grouped vertical merges (center)", VAlign::Center, TextDirection::Horizontal),
+        ("grouped vertical merges (turned)", VAlign::Bottom, TextDirection::Up),
+    ] {
+        assert_layout_linear(name, 80, |n| grouped(n, valign, dir), &opts);
+    }
+}

@@ -199,6 +199,8 @@ fn style_set(s: &mut Session, v: &Value) -> CmdResult {
     sel_result(s)
 }
 
+/// Design › Paragraph Spacing: a named preset sets the document defaults' space before, space
+/// after and line spacing, replacing any defaults' spacing in lines.
 fn para_spacing(s: &mut Session, v: &Value) -> CmdResult {
     let (before, after, line) = match p::req_str(v, "value")? {
         "none" => (0.0, 0.0, 1.0),
@@ -213,6 +215,7 @@ fn para_spacing(s: &mut Session, v: &Value) -> CmdResult {
     let apply = |p: &mut wordcraft_doc::props::ParaProps| {
         p.space_before = Some(before);
         p.space_after = Some(after);
+        (p.space_before_lines, p.space_after_lines) = (None, None);
         p.line_spacing = Some(LineSpacing::Multiple(line));
     };
     apply(&mut st.default_para);

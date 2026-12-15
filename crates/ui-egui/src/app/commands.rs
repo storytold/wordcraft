@@ -277,6 +277,9 @@ impl WordApp {
         }
         // Web: saving and exporting become downloads.
         if self.browser_saves() && matches!(id, "file.save" | "file.saveAs" | "file.exportPdf" | "file.exportPng") {
+            // Text typed in Markdown Source goes into the document first, as for the engine's own
+            // save: otherwise the file would lack it while the document says it is saved (#8349).
+            wordcraft_engine::cmd::md_source::apply(&mut self.session);
             let name = params.get("path").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| self.web_save_name(id));
             // Inspect only the suffix bytes: no full-name allocation or UTF-8 slicing.
             let has_pdf_suffix = name.as_bytes().last_chunk::<4>().is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".pdf"));
@@ -302,7 +305,18 @@ impl WordApp {
                 return Err(e);
             }
             // Like a failed native save, a failed serialization or delivery keeps the save stamps.
-            let dirty_before = self.session.dirty;
+            // A Save while an earlier one of the same text is still unanswered finds the document
+            // marked saved by that one: if both fail, it is as unsaved as before the first.
+            // An export is a copy, and so is a save in a format that doesn't keep everything (a
+            // page image, plain text): the document itself still has unsaved changes. So only a
+            // save that will itself be marked saved carries the in-flight flag over; a lossy one
+            // puts back the flag it saw.
+            let marked_saved = matches!(id, "file.save" | "file.saveAs") && !as_copy && keeps_everything(&name);
+            let dirty_before = self.session.dirty
+                || (marked_saved
+                    && self.saves_in_flight.iter().any(|s| {
+                        s.marked_saved && s.document == self.session.document_id() && s.rev == crate::save_state(&self.session) && s.dirty_before
+                    }));
             let before_stamp = (
                 self.session.doc.settings.zoom,
                 self.session.doc.core.last_modified_by.clone(),
@@ -333,14 +347,10 @@ impl WordApp {
                 }
             };
             self.restore_copy_stamps(as_copy, &before_stamp);
-            // An export is a copy, and so is a save in a format that doesn't keep everything (a
-            // page image, plain text): the document itself still has unsaved changes.
-            let marked_saved = matches!(id, "file.save" | "file.saveAs") && !as_copy && keeps_everything(&name);
             // The ticket's answer may be a failure: what the save stamped is put back then (`settle_saves`).
             // A copy already restored its stamps above, so settling it leaves the document's own stamps alone.
             let undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>> =
                 (matches!(id, "file.save" | "file.saveAs") && !as_copy).then(|| {
-                    let dirty = dirty_before;
                     Box::new(move |session: &mut wordcraft_engine::Session| {
                         (
                             session.doc.settings.zoom,
@@ -349,7 +359,6 @@ impl WordApp {
                             session.doc.core.modified,
                             session.doc.core.revision,
                         ) = before_stamp;
-                        session.dirty = dirty;
                     }) as Box<dyn FnOnce(&mut wordcraft_engine::Session)>
                 });
             // Save As tells the host page the document is now this file, which it only is when the
@@ -368,9 +377,19 @@ impl WordApp {
             // The browser's picker writes the file later (#1315): until it says how that went
             // (`settle_saves` reads the ticket), the document's save isn't confirmed.
             let document = self.session.document_id();
-            let rev = self.session.rev();
+            let rev = crate::save_state(&self.session);
             let pending = ticket.0;
-            self.saves_in_flight.push(SaveInFlight { ticket, name: name.clone(), document, marked_saved, rev, undo_stamp });
+            self.saves_in_flight.push(SaveInFlight {
+                ticket,
+                name: name.clone(),
+                document,
+                marked_saved,
+                rev,
+                dirty_before,
+                after_failed: false,
+                written_rev: None,
+                undo_stamp,
+            });
             return Ok(json!({"downloaded": name, "bytes": len, "pendingSave": pending}));
         }
         let document = self.session.document_id();
@@ -738,14 +757,18 @@ impl WordApp {
                 json!({"tab": self.ui.tab})
             }
             "ui.backstage" => {
+                let pg = s("page");
+                if pg == Some("close") && p.get("value").and_then(Value::as_bool) != Some(false) {
+                    return Some(self.close_document(p));
+                }
                 self.ui.backstage = p.get("value").and_then(Value::as_bool).unwrap_or(!self.ui.backstage);
-                if let Some(pg) = s("page") {
-                    self.ui.backstage_page = pg.into();
+                if let Some(pg) = pg.filter(|p| *p != "close") {
+                    crate::backstage::go_to_page(self, pg);
                 }
                 if let Some(pane) = s("pane") {
                     self.ui.options_pane = pane.into();
                 }
-                json!({"backstage": self.ui.backstage})
+                json!({"backstage": self.ui.backstage, "page": self.ui.backstage_page})
             }
             "ui.dialog" if s("name") == Some("colors") => {
                 // The font colour's More Colors… (#606); `tab`: standard or custom.
@@ -1200,14 +1223,7 @@ impl WordApp {
             }
             "export" => {
                 let ext = pending.unwrap_or_else(|| "pdf".into());
-                let file_ext = crate::print_page::export_file_ext(&ext).to_string();
-                let mut request =
-                    PickRequest::save("export").file_name(format!("{}.{}", self.title_stem(), file_ext)).suggested_extension(file_ext.clone());
-                // The chosen format's type, so the chooser's type menu shows it (as `export_dialog` does).
-                if let Some(&(label, _)) = crate::print_page::EXPORT_FORMATS.iter().find(|&&(_, e)| e == ext) {
-                    request = request.filter(tl!(label), &[file_ext.as_str()]);
-                }
-                (request, file_dialogs::AfterPick::Export { ext })
+                (self.export_request(&ext), file_dialogs::AfterPick::Export { ext })
             }
             _ => (PickRequest::open("document"), file_dialogs::AfterPick::OpenDocument { document }),
         };
@@ -1472,6 +1488,9 @@ fn flushes_comment_drafts(id: &str, params: &Value) -> bool {
 /// User commands that close the shown document: Close. New, Open, restoring a recovered copy,
 /// Envelopes, Labels, Finish & Merge and Print Documents open their document beside it (Open and restoring
 /// replace only an untouched blank document, which has nothing to lose).
-pub(crate) fn discards_document(id: &str, _params: &Value) -> bool {
+pub(crate) fn discards_document(id: &str, params: &Value) -> bool {
     id == "file.close"
+        || (id == "ui.backstage"
+            && params.get("page").and_then(Value::as_str) == Some("close")
+            && params.get("value").and_then(Value::as_bool) != Some(false))
 }

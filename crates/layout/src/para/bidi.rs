@@ -78,6 +78,11 @@ fn keep_latin_text_together(text: &str, base: u8, levels: &mut [u8]) {
         let word_end = seg.get(last..).and_then(|s| s.iter().position(|(_, _, c)| *c == WS)).map_or(seg.len(), |k| last + k);
         let end = seg.get(..word_end).and_then(|s| s.iter().rposition(|&(_, c, _)| !sentence_end(c))).map_or(0, |k| k + 1).max(last + 1);
         let Some(span) = seg.get(start..end) else { continue };
+        // Keep the Unicode-resolved neutrals around plain Latin text in an RTL paragraph.
+        // Only the mixed letter/number case needs the Word-compatible adjustment there.
+        if base == 1 && !span.iter().any(|(_, _, class)| matches!(class, EN | AN)) {
+            continue;
+        }
         let mut letter_levels = span.iter().filter(|(_, _, c)| *c == L).filter_map(|&(i, _, _)| levels.get(i).copied());
         let Some(lv) = letter_levels.next() else { continue };
         if !letter_levels.all(|l| l == lv) {
