@@ -101,7 +101,8 @@ impl Recorder<'_> {
     }
 
     /// Record the formatting changes between `b` and `a` (the same text) into `a`.
-    fn para(&mut self, b: &Paragraph, a: &mut Paragraph) {
+    /// Returns `true` when any run, mark, or paragraph-property formatting change was written.
+    fn para(&mut self, b: &Paragraph, a: &mut Paragraph) -> bool {
         let mut runs = Vec::new();
         let (rb, ra): (Vec<_>, Vec<_>) = (b.run_ranges().collect(), a.run_ranges().collect());
         let (mut i, mut j) = (0, 0);
@@ -125,7 +126,7 @@ impl Recorder<'_> {
         let mark = self.change(&b.mark, &a.mark, CharProps::formatting, |c| &c.fmt_change);
         let props = self.change(&b.props, &a.props, ParaProps::formatting, |p| &p.fmt_change);
         if runs.is_empty() && mark.is_none() && props.is_none() {
-            return;
+            return false;
         }
         for (from, to, want) in runs {
             let _ = a.format(from, to, &|c| c.fmt_change = want.clone());
@@ -138,6 +139,7 @@ impl Recorder<'_> {
         }
         a.normalize();
         a.touch();
+        true
     }
 
     fn blocks(&mut self, before: &Blocks, after: &mut Blocks, depth: usize) {
@@ -292,10 +294,11 @@ pub(crate) fn record_para_props(s: &mut Session, story: StoryRef, path: &Path, b
 }
 
 /// Compare Documents: record how paragraph `new` (the revised version, same text) is formatted
-/// differently from `old` as tracked formatting changes by `author`.
-pub(crate) fn compare_formatting(old: &Paragraph, new: &mut Paragraph, revisions: &mut Vec<Revision>, author: &str, date: &str) {
+/// differently from `old` as tracked formatting changes by `author`. Returns `true` when any
+/// formatting change was recorded.
+pub(crate) fn compare_formatting(old: &Paragraph, new: &mut Paragraph, revisions: &mut Vec<Revision>, author: &str, date: &str) -> bool {
     let mut r = Recorder { author: author.to_string(), date: date.to_string(), before: &[], revisions, rid: None };
-    r.para(old, new);
+    r.para(old, new)
 }
 
 /// The properties a change sets, as the Style Inspector lists them: `[{"prop", "value"}]` in

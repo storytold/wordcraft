@@ -225,6 +225,53 @@ pub struct ShapeExtra {
     /// line, and is drawn across [`HorizontalRule::pct`] of it or at the shape's own width.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hr: Option<HorizontalRule>,
+    /// Preserved legacy VML (`w:pict`) markup for a relationship-free shape read from DOCX, so
+    /// saving writes it back as VML instead of converting it to DrawingML (`wps:wsp`) when its
+    /// non-text properties have not changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vml: Option<std::sync::Arc<VmlShape>>,
+}
+
+/// Preserved legacy VML (`w:pict`) template for a relationship-free shape read from DOCX (main
+/// body, headers, footers, and nested textboxes).
+///
+/// For text-bearing VML shapes, `before_txbx` holds `<w:pict>…` up to (but not including)
+/// `<w:txbxContent>` and `after_txbx` holds everything after `</w:txbxContent>` through
+/// `</w:pict>`, so saving splices the freshly serialized `<w:txbxContent>` between them.
+/// For shapes without a textbox, `after_txbx` is `None` and `before_txbx` holds the full
+/// `<w:pict>…</w:pict>` element. Shapes whose outer VML shell carries relationship attributes
+/// (such as VML image fills) are excluded and take the ordinary DOCX writer fallback.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VmlShape {
+    /// Complete `<w:pict>…</w:pict>` XML (when `after_txbx` is `None`), or the prefix before
+    /// `<w:txbxContent>`.
+    pub before_txbx: String,
+    /// Suffix after `</w:txbxContent>` through `</w:pict>`, for text-bearing VML shapes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_txbx: Option<String>,
+    /// Serialized snapshot of the shape's non-text model properties when read, used to detect
+    /// in-memory property edits before re-emitting the preserved VML markup.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub baseline: String,
+    /// Canonicalized VML shell XML (sorted attributes, canonicalized CSS style declarations and
+    /// numeric/boolean literals) for semantic equality checks across attribute ordering and
+    /// equivalent numeric spellings (e.g. `80pt` vs `80.0pt`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub canonical_shell: String,
+}
+
+impl VmlShape {
+    /// Whether this preserved VML template has a `<w:txbxContent>` slot.
+    pub fn has_textbox(&self) -> bool {
+        self.after_txbx.is_some()
+    }
+
+    /// Canonical key for comparing whether two VML shells are semantically equivalent regardless
+    /// of XML attribute order or numeric literal spelling.
+    pub fn shell_key(&self) -> (&str, Option<&str>) {
+        if !self.canonical_shell.is_empty() { (self.canonical_shell.as_str(), None) } else { (self.before_txbx.as_str(), self.after_txbx.as_deref()) }
+    }
 }
 
 /// How a horizontal rule sits on its line (VML `o:hrpct`, `o:hralign`), as Word draws one:
