@@ -1242,6 +1242,103 @@ def span_admission_fix1_self_test(target, needle):
             raise AssertionError(f'{label}: R18 edited an incomplete source')
 
 
+SPAN_TARGET = (
+    'fn check_rels() {\n'
+    '    enum Resolution { Unknown(u8), Absent }\n'
+    '    let x = Resolution::Absent;\n'
+    '    let _ = match x {\n'
+    '                Resolution::Unknown(_) => false,\n'
+    '                Resolution::Absent => true,\n'
+    '                _ => true,\n'
+    '    };\n'
+    '}\n'
+)
+SPAN_NEEDLE = '                Resolution::Unknown(_) => false,\n'
+
+
+def span_manifest_cases():
+    """Confirmation-review round 2 reproductions (N1, N2, N3, N7, N9): each
+    reaches a companion that is not pinned in recognizer/span-companions.manifest
+    and must refuse. Each is (label, root path, source, snapshot)."""
+    n1_a = ('macro_rules! new { ($($a:ident,$m:ident)*) => { $(#[$a] $m! danger { () => { u8 } })* }; } '
+            'pub(crate) use new as println;')
+    yield ('N1 glob-supplied discarded macro', 'src/lib.rs',
+           '#![no_std]\nmod a;\n#[cfg(test)] mod sub;\n#[cfg(all(test,unix))] fn proof() -> danger!{} {7}\n' + SPAN_TARGET,
+           {'src/a.rs': n1_a,
+            'src/sub.rs': 'use crate::a::*; #[test] fn t(){#[cfg(unix)] println!(macro_export,macro_rules);}'})
+    yield ('N2 import inside thread_local', 'src/lib.rs', 'mod sub; mod a;\n' + SPAN_TARGET,
+           {'src/a.rs': 'macro_rules! new { ($($t:ident)*) => { $(fn $t() -> u8 {7})* }; } pub(crate) use new;',
+            'src/sub.rs': 'thread_local!{static X: u8 = {use crate::a::new as println; println!(x); x() };}'})
+    for alias in ('use std::fmt as go;', 'use std::*;', 'use std::fmt as K;'):
+        yield (f'N2 standalone {alias}', 'src/lib.rs', 'mod sub;\n' + SPAN_TARGET,
+               {'src/sub.rs': f'macro_rules! go {{ () => {{}}; }}\nthread_local!{{static X: u8 = {{ {alias} go!(); 0 }};}}'})
+    for lib, child in (
+        ('macro_rules! println { ($($n:ident)*) => { $(fn $n() {})* }; } mod sub;', 'fn f(){ println!(x); x(); }'),
+        ('macro_rules! observation_contract { ($caf\u00e9:ident) => {}; } mod sub;', 'fn f(){ observation_contract!(x); }'),
+    ):
+        source = child + '\n' + SPAN_TARGET
+        snapshot = {'src/lib.rs': lib.replace(' mod sub;', '\nmod sub;'), 'src/sub.rs': source}
+        yield (f'N3 child-directed {child}', 'src/sub.rs', source, snapshot)
+    for nested in ('struct X; impl X {fn f(){#[cfg(unix)] assert!(true);}}', 'trait T {fn f(){#[cfg(unix)] assert!(true);}}'):
+        yield (f'N7 {nested}', 'src/lib.rs', '#[cfg(test)] mod sub;\n' + SPAN_TARGET, {'src/sub.rs': f'#[test] fn t(){{{nested}}}'})
+    chain = {'src/s.rs': '#[path="leaf.rs"] mod leaf;', 'src/leaf.rs': ''}
+    chain.update({f'src/n{i}.rs': f'#[path="n{i + 1}.rs"] mod m;' for i in range(1, 31)})
+    chain['src/n31.rs'] = '#[path="s.rs"] mod m;'
+    yield ('N9 cached companion depth', 'src/lib.rs', '#[path="s.rs"] mod s; mod n1;\n' + SPAN_TARGET, chain)
+
+
+def span_manifest_self_test(lib, span_sources):
+    """Companions are admitted only by exact (path, sha256) match against the
+    tracked manifest. Drift in one byte of a pinned file, direct or transitive,
+    refuses R18; restoring the byte admits it again."""
+    def r18(snapshot, source=lib):
+        return checked_mutations(snapshot)['R18 missing Unknown'][1](source)
+
+    def refuses(label, snapshot, source=lib):
+        try:
+            r18(snapshot, source)
+        except ValueError as error:
+            assert 'incomplete' in str(error), f'{label}: {error}'
+        else:
+            raise AssertionError(f'{label}: R18 edited past the span companion manifest')
+
+    pristine = r18(span_sources)
+    for path in ('src/evidence_audit_tests.rs', 'tests/common/raw_zip.rs'):
+        text = span_sources[path]
+        index = next(i for i in range(len(text) // 2, len(text)) if text[i].isascii() and text[i].isalpha())
+        drifted = dict(span_sources, **{path: text[:index] + text[index].swapcase() + text[index + 1:]})
+        assert len(drifted[path].encode()) == len(text.encode()), path
+        assert read_fn_spans(['fn_spans', lib, 'check_rels', 'src/lib.rs', drifted])[2] is True, f'drift {path}'
+        refuses(f'one-byte drift in {path}', drifted)
+        restored = dict(drifted, **{path: text})
+        assert read_fn_spans(['fn_spans', lib, 'check_rels', 'src/lib.rs', restored])[2] is False, f'restore {path}'
+        assert r18(restored) == pristine, f'restored {path}: R18 edit changed'
+    appended = dict(span_sources)
+    appended['src/contract_tests.rs'] += '\nmacro_rules! go { () => {}; }\nthread_local!{static X: u8 = { use std::fmt as go; go!(); 0 };}\n'
+    refuses('N2 appended to the real contract_tests.rs', appended)
+    extended = lib.replace('\nmod xml;\n', '\nmod xml;\nmod extra;\n', 1)
+    assert extended != lib, 'library module list moved'
+    refuses('new unlisted module edge', dict(span_sources, **{'src/extra.rs': ''}), extended)
+
+    # A synthetic root reaching a pinned corpus file through its pinned edge
+    # is still admitted and edited; an unlisted edge kind to it is not.
+    for prelude, expect in (('mod observed;\n', True), ('mod y { include!("observed.rs"); }\n', False)):
+        source = prelude + SPAN_TARGET
+        if expect:
+            assert r18(span_sources, source) == source.replace(SPAN_NEEDLE, '', 1), prelude
+        else:
+            refuses(f'pinned file through an unlisted edge: {prelude!r}', span_sources, source)
+
+    for label, path, source, snapshot in span_manifest_cases():
+        assert read_fn_spans(['fn_spans', source, 'check_rels', path, snapshot])[2] is True, label
+        try:
+            replace_in_fn(source, 'check_rels', SPAN_NEEDLE, '', path=path, snapshot=snapshot)
+        except ValueError as error:
+            assert 'incomplete' in str(error), f'{label}: {error}'
+        else:
+            raise AssertionError(f'{label}: R18 edited an unlisted companion')
+
+
 def replace_in_fn_self_test(mutations):
     _, r18_missing_unknown = mutations['R18 missing Unknown']
     needle = '                Resolution::Unknown(_) => false,\n'
@@ -1646,8 +1743,9 @@ def case_pool(rows, mutations, controls, jobs, timings):
 
 def self_test(sources, rows, jobs=1, timings=False):
     artifact_self_test()
-    mutations=checked_mutations()
-    replace_in_fn_self_test(mutations)
+    mutations=checked_mutations(span_sources)
+    replace_in_fn_self_test(checked_mutations())
+    span_manifest_self_test(sources['lib.rs'], span_sources)
     controls=checked_controls(sources)
     if jobs == 1:
         results={label: reject_mutation(sources, label, case) for label, case in mutations.items()}
