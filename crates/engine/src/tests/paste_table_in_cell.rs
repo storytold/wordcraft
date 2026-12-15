@@ -810,3 +810,40 @@ fn rows_are_inserted_into_a_destination_with_merged_cells_unless_that_splits_a_v
     assert!(!nested(t0(&s)));
     assert_eq!(t0(&s).rows[2].cells[1].props.vmerge, VMerge::Restart);
 }
+
+#[test]
+fn inserted_rows_clear_template_fmt_and_merge_changes() {
+    use wordcraft_doc::props::{CellMergeChange, CellProps, MergeMark, PropChange};
+
+    let template_changes = |t: &mut Table, row: usize| {
+        for cell in &mut t.rows[row].cells {
+            cell.props.fmt_change = PropChange::boxed(0, CellProps { width: Some(42.0), ..Default::default() });
+            cell.props.merge_change = Some(CellMergeChange { rev: 0, v_merge: Some(MergeMark::Restart), v_merge_orig: None });
+        }
+    };
+
+    // Merged-header copy inserted above a destination row with tracked cell changes.
+    let mut s = dest(1, 0);
+    edit_table(&mut s, |t| template_changes(t, 1));
+    copy(&mut s, merged_header(2, 3));
+    paste(&mut s);
+    let t = t0(&s);
+    assert!(t.rows[1].cells[0].props.fmt_change.is_none());
+    assert!(t.rows[1].cells[0].props.merge_change.is_none());
+    assert!(t.rows[2].cells.iter().all(|c| c.props.fmt_change.is_none() && c.props.merge_change.is_none()));
+    assert!(t.rows[3].cells.iter().all(|c| c.props.fmt_change.is_some() && c.props.merge_change.is_some()));
+
+    // Plain copy inserted above a merged destination template row with tracked cell changes.
+    let mut s = dest(1, 0);
+    edit_table(&mut s, |t| {
+        t.rows[1].cells[0].props.span = 2;
+        t.rows[1].cells.remove(1);
+        template_changes(t, 1);
+    });
+    copy(&mut s, table("s", 1, 3));
+    paste(&mut s);
+    let t = t0(&s);
+    assert_eq!(t.rows[1].cells.len(), 3);
+    assert!(t.rows[1].cells.iter().all(|c| c.props.fmt_change.is_none() && c.props.merge_change.is_none()));
+    assert!(t.rows[2].cells.iter().all(|c| c.props.fmt_change.is_some() && c.props.merge_change.is_some()));
+}

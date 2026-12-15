@@ -357,6 +357,7 @@ fn insert_source_rows(t: &mut Table, src: &Table, at: usize, formatting: CellFor
                     }
                     c.props.span = sc.span() as u32;
                     c.props.vmerge = sc.props.vmerge;
+                    c.props.fmt_change = None;
                     c.props.merge_change = None;
                     formatting.apply(&mut c.props, &sc.props);
                     c.blocks = sc.blocks.clone();
