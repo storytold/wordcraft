@@ -162,7 +162,7 @@ pub fn shown_as(doc: &Document, font: &str) -> Option<String> {
 /// The family Chinese, Japanese and Korean text is drawn in when its East Asian font `font_ea`
 /// isn't installed (None when it is), the run's font being `font`, as layout picks it for `doc`.
 pub fn east_asian_shown_as(doc: &Document, font_ea: &str, font: &str) -> Option<String> {
-    wordcraft_layout::para::east_asian_substitute_face(doc, font_ea, font).map(|f| f.get().family.clone())
+    wordcraft_layout::para::east_asian_substitute_face(doc, font_ea, font).map(|f| f.get().legacy_family.clone())
 }
 
 /// Whether text in `font` drawn in `substitute` is worth a warning: the substitute measures
