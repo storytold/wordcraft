@@ -3897,6 +3897,44 @@ fn compare_plain_text_input_keeps_the_documents_final_section() {
     assert_eq!(s.doc.last_section.page_w, 595.0);
 }
 
+#[test]
+fn compare_uses_the_imported_files_page_layout_only_when_the_format_provides_it() {
+    let mut original = Document::from_text("Same text.");
+    original.last_section.margin_left = 144.0;
+    let mut revised = original.clone();
+    revised.last_section.margin_left = 100.0;
+
+    let docx = crate::io::save_bytes("revised.docx", &revised).unwrap();
+    let mut utf32 = vec![0xff, 0xfe, 0, 0];
+    utf32.extend("Same text.".chars().flat_map(|c| (c as u32).to_le_bytes()));
+    let cases: [(&str, &[u8], bool); 7] = [
+        ("utf32", &utf32, false),
+        ("utf32.log", &utf32, false),
+        ("utf32.txt", &utf32, false),
+        ("markdown.md", b"**Same text.**", false),
+        ("web.doc", b"<!DOCTYPE html><html><body><p>Same text.</p></body></html>", false),
+        ("document", &docx, true),
+        ("document.log", &docx, true),
+    ];
+    for (name, bytes, authored_layout) in cases {
+        let path = std::env::temp_dir().join(format!("wc-compare-page-layout-{}-{name}", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let mut s = Session::new(original.clone());
+        let result = s.run("review.compare", &json!({"path": path.to_string_lossy()}));
+        std::fs::remove_file(path).unwrap();
+        result.unwrap();
+
+        assert_eq!(s.doc.last_section.fmt_change.is_some(), authored_layout, "{name}");
+        let expected = if authored_layout { revised.last_section.margin_left } else { original.last_section.margin_left };
+        assert_eq!(s.doc.last_section.margin_left, expected, "{name}");
+        if name == "markdown.md" {
+            assert_eq!(s.doc.body[0].as_para().unwrap().runs[0].props.bold, Some(true), "Markdown still contributes run formatting");
+        }
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(s.doc.last_section, original.last_section, "{name}");
+    }
+}
+
 /// A paragraph-embedded section change (`w:sectPr` in `w:pPr`) is tracked as `w:sectPrChange`.
 #[test]
 fn compare_records_a_paragraph_sections_properties() {

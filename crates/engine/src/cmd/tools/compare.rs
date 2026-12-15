@@ -68,10 +68,11 @@ const MAX_CHAR_DIFF: usize = 2000;
 pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     // A revised side given as plain text carries no real runs or properties; one opened from a
     // path does. The diff takes the revised formatting only in the latter case.
-    let (revised, plain_revised) = if let Some(t) = p::str(v, "text") {
-        (Document::from_text(t), true)
+    let (revised, plain_revised, has_page_layout) = if let Some(t) = p::str(v, "text") {
+        (Document::from_text(t), true, false)
     } else if let Some(path) = p::str(v, "path") {
-        (crate::io::open_path(std::path::Path::new(path)).map_err(CmdError::Failed)?, false)
+        let (doc, has_page_layout) = crate::io::open_path_with_page_layout(std::path::Path::new(path)).map_err(CmdError::Failed)?;
+        (doc, false, has_page_layout)
     } else {
         return Err(CmdError::Params("`path` or `text` of the revised document is required".into()));
     };
@@ -156,10 +157,9 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     s.doc.body = out;
     // The final section has no block of its own: compare it explicitly. A section-only
     // difference is tracked (`w:sectPrChange`) and the revised section's properties win, so
-    // rejecting restores the original's. Plain-text input has no section of its own — the one
-    // `Document::from_text` builds is a synthetic default, not an authored layout — so the
-    // original's final section is kept untouched on that path.
-    if opts.formatting && !plain_revised {
+    // rejecting restores the original's. Inline text and imports that supply no page layout
+    // get a synthetic section, so keep the original's final section on those paths.
+    if opts.formatting && has_page_layout {
         let mut section = revised.last_section.clone();
         if crate::cmd::fmt_revisions::compare_section(&s.doc.last_section, &mut section, &mut s.doc.revisions, &author, &date) {
             // References are content, not formatting: `strip_section` keeps them out of the
