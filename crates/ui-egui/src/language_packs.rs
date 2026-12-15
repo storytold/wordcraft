@@ -25,7 +25,7 @@ use craft::ui::patterns::form_dialogs::AboutAppTab;
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::{DialogRole, FooterButton, GroupBox};
-use craft::ui::style::{Span, StyleCx};
+use craft::ui::style::{Span, StyleCx, TypeRole};
 use craft::ui::table::Table;
 use craft::ui::text::TextField;
 use egui::Ui;
@@ -699,35 +699,31 @@ pub(crate) fn your_languages(app: &mut WordApp, ui: &mut Ui) {
     // The table has no horizontal scroll, so it only shows once every column fits at the width its
     // widest cell and header take in this language and density.
     let table_needs = {
-        let gap = env.tokens.space.gap.inline;
-        let width_of = |ui: &mut Ui, show: &mut dyn FnMut(&mut Ui)| craft::ui::layout::measure_slot(ui, f32::INFINITY, |ui| show(ui)).x + 2.0 * gap;
-        let text_width = |ui: &mut Ui, text: &str| width_of(ui, &mut |ui| _ = Text::new(text.to_string()).show(ui));
+        let style = StyleCx::of_env(&ctx, &env);
+        let control = style.control();
+        // Table headers use the inline gap. ListRow pads each cell, with a separate trailing pad for its main label.
+        let header = |text: &str| style.text_width(TypeRole::Label, text) + 2.0 * control.gap;
+        let cell_pad = 2.0 * control.pad_x;
+        let label_pad = control.pad_x + env.tokens.space.pad.regular;
         // language, names, status, install, default, remove
-        let mut widest = [
-            text_width(ui, tl!("Language")),
-            text_width(ui, tl!("Own name and code")),
-            text_width(ui, tl!("Status")),
-            text_width(ui, tl!("Actions")),
-            0.0,
-            0.0,
-        ];
+        let mut widest = [header(tl!("Language")), header(tl!("Own name and code")), header(tl!("Status")), header(tl!("Actions")), 0.0, 0.0];
         for (at, (_, detail, _)) in view.iter().enumerate() {
-            widest[0] = widest[0].max(text_width(ui, &language_name(at)));
-            widest[1] = widest[1].max(text_width(ui, detail));
+            widest[0] = widest[0].max(style.text_width(TypeRole::Body, &language_name(at)) + label_pad);
+            widest[1] = widest[1].max(style.text_width(TypeRole::Body, detail) + cell_pad);
             let (status, buttons) = controls(at);
-            widest[2] = widest[2].max(text_width(ui, &status));
+            widest[2] = widest[2].max(style.text_width(TypeRole::Body, &status) + cell_pad);
             for (column, button, _) in buttons {
                 let at = match column {
                     "install" => 3,
                     "default" => 4,
                     _ => 5,
                 };
-                let mut button = Some(button);
-                widest[at] = widest[at].max(width_of(ui, &mut |ui| _ = button.take().map(|b| b.show(ui))));
+                let size = craft::ui::layout::measure_slot(ui, f32::INFINITY, |ui| _ = button.show(ui));
+                widest[at] = widest[at].max(size.x + cell_pad);
             }
         }
         // Match the table header's two-control-height minimum, even for empty action columns.
-        let min_column = 2.0 * StyleCx::of_env(&ctx, &env).control().height;
+        let min_column = 2.0 * control.height;
         widest.into_iter().map(|width| width.max(min_column)).sum::<f32>()
     };
     if ui.available_width() < table_needs {
@@ -1804,6 +1800,7 @@ mod tests {
 
     #[test]
     fn the_language_table_starts_at_the_density_scaled_boundary() {
+        use craft::ui::style::{StyleCx, TypeRole};
         use egui::accesskit::Role;
         use egui_kittest::kittest::Queryable;
 
@@ -1827,6 +1824,10 @@ mod tests {
             if let Some(table) = h.query_by_role_and_label(Role::Table, "Your languages") {
                 tables += 1;
                 let pane = table.rect();
+                let label = "English (United States) (default)";
+                let cell = h.get_by_role_and_label(Role::Cell, label).rect();
+                let needed = StyleCx::with_root(&h.ctx, |cx| cx.text_width(TypeRole::Body, label) + cx.control().pad_x + cx.tokens.space.pad.regular);
+                assert!(cell.width() + 0.5 >= needed, "{label} needs {needed} pt at {width} pt, got {cell:?}");
                 for name in ["Set as default", "Remove"] {
                     let buttons: Vec<_> = h.query_all_by_role_and_label(Role::Button, name).collect();
                     assert!(!buttons.is_empty(), "{name} is shown at {width} pt");
