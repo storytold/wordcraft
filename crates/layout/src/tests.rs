@@ -646,6 +646,77 @@ fn contextual_spacing_applies_across_a_continuous_section_break() {
     }
 }
 
+/// An empty mark closing a continuous section, with 10 pt after the paragraph above it and 12 pt
+/// before the one below (all one contextual style unless told otherwise): the space after drops
+/// once, at the mark, and never comes off the space before as well; a hidden mark is no paragraph
+/// at all, whatever its style.
+#[test]
+fn a_closing_mark_settles_the_space_above_it_once() {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let gap = |mark_style: &str, hidden: bool, below_contextual: bool| {
+        let mut d = Document::new();
+        for id in ["SpacingA", "SpacingB"] {
+            Arc::make_mut(&mut d.styles).upsert(wordcraft_doc::Style { id: id.into(), name: id.into(), ..Default::default() });
+        }
+        let para = |text: &str, style: &str, contextual: bool| {
+            let mut p = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            p.props = ParaProps {
+                style: Some(style.into()),
+                space_before: Some(12.0),
+                space_after: Some(10.0),
+                contextual_spacing: Some(contextual),
+                line_spacing: Some(wordcraft_doc::props::LineSpacing::Exactly(24.0)),
+                ..Default::default()
+            };
+            p
+        };
+        let mut mark = para("", mark_style, true);
+        mark.mark.hidden = Some(hidden);
+        mark.section = Some(Box::new(SectionProps::default()));
+        d.body =
+            [para("Above", "SpacingA", true), mark, para("Below", "SpacingA", below_contextual)].into_iter().map(wordcraft_doc::para_block).collect();
+        d.last_section.start = SectionStart::Continuous;
+        let l = lay(&d);
+        let top = |i: usize| l.caret(&Pos::body(i, 0)).unwrap().top;
+        top(2) - top(0) - 24.0
+    };
+    for (style, hidden, below_contextual, expected) in
+        [("SpacingA", false, true, 0.0), ("SpacingA", false, false, 12.0), ("SpacingA", true, true, 0.0), ("SpacingB", true, true, 0.0)]
+    {
+        let g = gap(style, hidden, below_contextual);
+        assert!((g - expected).abs() < 0.01, "{style}, hidden={hidden}, below contextual={below_contextual}: gap {g}, expected {expected}");
+    }
+}
+
+/// An empty list item closing a continuous section under plain text is the list item above the
+/// next one: the automatic space before it drops, as between any two items.
+#[test]
+fn an_empty_list_mark_under_plain_text_is_the_item_above_the_next_one() {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let mut d = Document::new();
+    let list = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    let plain = ParaProps { space_before: Some(0.0), space_after: Some(0.0), ..Default::default() };
+    let item = ParaProps {
+        numbering: Some(wordcraft_doc::props::NumRef { num: list, level: 0 }),
+        space_before_auto: Some(true),
+        space_after_auto: Some(true),
+        ..Default::default()
+    };
+    let para = |text: &str, props: &ParaProps| {
+        let mut p = wordcraft_doc::Paragraph::with_text(text, Default::default());
+        p.props = props.clone();
+        p
+    };
+    let mut mark = para("", &item);
+    mark.section = Some(Box::new(SectionProps::default()));
+    d.body = [para("One", &plain), para("Two", &plain), mark, para("Item", &item)].into_iter().map(wordcraft_doc::para_block).collect();
+    d.last_section.start = SectionStart::Continuous;
+    let l = lay(&d);
+    let top = |i: usize| l.caret(&Pos::body(i, 0)).unwrap().top;
+    let line = top(1) - top(0);
+    assert!((top(3) - top(1) - line).abs() < 0.01, "the item right below the text: {} vs one line {line}", top(3) - top(1));
+}
+
 /// A framed empty mark of another style closing a continuous section is still the paragraph
 /// above: the same-style paragraph after it keeps its contextual space before (docxide-pdf
 /// `continuous-context-frame1-same0-ctx1`, 12 pt kept in Word). Guards the framed path too: a mark

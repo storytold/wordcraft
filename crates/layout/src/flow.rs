@@ -263,9 +263,9 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
         // would before any other paragraph: a list item ends the automatic space after the item
         // above, a same-style one the contextual spacing (measured in Word, #3976). An empty
         // paragraph with a hidden mark is laid out as nothing at all (#3982).
+        let closes_section = p.section.is_some() && (ctx.opts.show_hidden || !ctx.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark).hidden);
         let mut y_left = y;
-        if p.section.is_some()
-            && (ctx.opts.show_hidden || !ctx.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark).hidden)
+        if closes_section
             && !pb.at_top()
             && let Some(above) = prev.as_mut()
             && drops_space_after(above, &ctx.doc.styles.resolve_para(&p.props), ctx.has_label(p))
@@ -281,10 +281,10 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
             // It is still the paragraph above for the next one's spacing: a mark of another style
             // keeps a same-style paragraph's space before after it (Word). What the mark left of the
             // space after above it (`y_left`) drops only as it would before the mark itself.
-            // (Only a section's closing mark: a hidden empty paragraph is no paragraph at all.)
+            // (Only a section's visible closing mark: a hidden empty paragraph is no paragraph at all.)
             let (style, labelled) = (ctx.doc.styles.resolve_para(&p.props).style, ctx.has_label(p));
-            let prev = if p.section.is_some() {
-                prev.map(|(above, ctxl, after, after_auto, listed)| (style.clone(), ctxl && above == style, after, after_auto, listed && labelled))
+            let prev = if closes_section {
+                prev.map(|(above, ctxl, after, after_auto, listed)| (style.clone(), ctxl && above == style, after, after_auto && listed, labelled))
             } else {
                 prev
             };
@@ -535,6 +535,8 @@ impl<'a> Flow<'a> {
         // The top of a continuous section mid-page right under the paragraph above: the gap between
         // them is settled as anywhere else (Word: same-style contextual spacing drops it).
         // (Not a quiet mark: it takes no room, so it moves no top; the paragraph after it settles the gap.)
+        // shortcut: not when that mark is alone in its section and the space after above it is not
+        // zero: the space stays, as before. Settle it here once Word's gap for that shape is measured.
         let under_prev = pb.at_top() && !self.fresh(pb) && pb.col == 0 && pb.prev_at_top && ctx.quiet_marks.binary_search(&self.block).is_err();
         if pb.at_top() && (after_break_mark || (broke_before && ctx.doc.settings.effective_compat_mode() >= 15)) {
             before = 0.0;
