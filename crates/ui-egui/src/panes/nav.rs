@@ -135,12 +135,7 @@ fn move_before(shown: &[usize], items: &[(Path, u8, String)], moved: &ReorderMov
 fn secondary_release_at(ctx: &egui::Context) -> Option<(usize, Pos2)> {
     ctx.input(|i| {
         i.events.iter().enumerate().rev().find_map(|(idx, event)| match event {
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Secondary,
-                pressed: false,
-                ..
-            } => Some((idx, *pos)),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: false, .. } => Some((idx, *pos)),
             _ => None,
         })
     })
@@ -153,23 +148,11 @@ fn secondary_press_before(ctx: &egui::Context, release_idx: usize) -> Option<(us
     ctx.input(|i| {
         // Focus loss drops the gesture: only a press after the last cancellation may pair with
         // this release. A press after focus returns is still eligible (#10132 local review).
-        let after_focus_loss = i.events[..release_idx]
-            .iter()
-            .rposition(|e| matches!(e, egui::Event::WindowFocused(false)))
-            .map_or(0, |idx| idx + 1);
-        i.events[after_focus_loss..release_idx]
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(idx, event)| match event {
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Secondary,
-                    pressed: true,
-                    ..
-                } => Some((after_focus_loss + idx, *pos)),
-                _ => None,
-            })
+        let after_focus_loss = i.events[..release_idx].iter().rposition(|e| matches!(e, egui::Event::WindowFocused(false))).map_or(0, |idx| idx + 1);
+        i.events[after_focus_loss..release_idx].iter().enumerate().rev().find_map(|(idx, event)| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, .. } => Some((after_focus_loss + idx, *pos)),
+            _ => None,
+        })
     })
 }
 
@@ -185,10 +168,7 @@ fn held_secondary_press(app: &WordApp, ctx: &egui::Context, release_idx: usize) 
     if cancelled {
         return None;
     }
-    app.canvas
-        .secondary_press_release_pending
-        .then(|| app.canvas.secondary_press_release_base.map(|(pos, _)| pos))
-        .flatten()
+    app.canvas.secondary_press_release_pending.then(|| app.canvas.secondary_press_release_base.map(|(pos, _)| pos)).flatten()
 }
 
 /// A heading's context menu. The menu is opened by the list's context request and kept across
@@ -256,17 +236,13 @@ fn heading_menu(
     let stored = ui.data(|d| d.get_temp::<SectionMenuState>(id));
     // A stale menu closes, but a fresh context request in the same frame wins: otherwise an
     // outline edit followed immediately by a right click would swallow the new menu.
-    if asked.is_none()
-        && stored.as_ref().is_some_and(|(_, _, _, key)| *key != outline_key)
-    {
+    if asked.is_none() && stored.as_ref().is_some_and(|(_, _, _, key)| *key != outline_key) {
         ui.data_mut(|d| d.remove::<SectionMenuState>(id));
         return None;
     }
     let asked_present = asked.is_some();
     let asked_touch = asked.as_ref().and_then(|(_, _, _, touch)| *touch);
-    let (path, at, from_pointer, key) = asked
-        .map(|(path, at, from_pointer, _)| (path, at, from_pointer, outline_key))
-        .or(stored)?;
+    let (path, at, from_pointer, key) = asked.map(|(path, at, from_pointer, _)| (path, at, from_pointer, outline_key)).or(stored)?;
     if asked_present {
         set_section_menu_touch(ui.ctx(), id, asked_touch);
     }
@@ -442,10 +418,12 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     // A heading drag owns its expanded section, not just the grabbed row. Reject drops between
     // its children: `move_before` would otherwise return a child's path as the destination
     // (#10132 review).
-    let sections: Vec<Vec<usize>> = (0..items.len()).map(|i| {
-        let level = items[i].1;
-        (i + 1..items.len()).take_while(|j| items[*j].1 > level).collect()
-    }).collect();
+    let sections: Vec<Vec<usize>> = (0..items.len())
+        .map(|i| {
+            let level = items[i].1;
+            (i + 1..items.len()).take_while(|j| items[*j].1 > level).collect()
+        })
+        .collect();
     let out = List::<usize>::new(tl!("Headings").to_owned())
         .natural_height(true)
         .tree(true)
@@ -454,10 +432,7 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         .reorder(ReorderRule::new())
         .can_drag(|_: &usize| true)
         .accepts(move |drag: &ListDrag<usize>, over: Option<&usize>, _: usize| {
-            over.is_none_or(|row| {
-                !drag.keys.contains(row)
-                    && !drag.keys.iter().any(|key| sections.get(*key).is_some_and(|rows| rows.contains(row)))
-            })
+            over.is_none_or(|row| !drag.keys.contains(row) && !drag.keys.iter().any(|key| sections.get(*key).is_some_and(|rows| rows.contains(row))))
         })
         .row_menu()
         .selection(Bind::given(current.map_or_else(Selection::default, Selection::single)))
@@ -515,6 +490,7 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         && let Some((release_idx, at)) = secondary
         && !app.row_menu_body_contains(ui.ctx(), at)
         && let Some(press) = secondary_press_before(ctx, release_idx).map(|(_, p)| p).or_else(|| held_secondary_press(app, ctx, release_idx))
+        && !app.canvas.secondary_popup_presses.contains(&press)
         && !crate::canvas::secondary_drag_exceeded(app, at, press)
         && !app.row_menu_body_contains(ui.ctx(), press)
         && let Some(shown) = out.shown.iter().find(|shown| shown.rect.contains(at) && shown.rect.contains(press))
@@ -610,11 +586,7 @@ mod tests {
     fn outline_doc() -> Document {
         let para = |text: &str, style: &str| para_block(Paragraph::with_text(text, CharProps::default()).styled(style));
         let mut doc = Document::new();
-        doc.body = vec![
-            para("Parent heading", "Heading1"),
-            para("Child heading", "Heading2"),
-            para("Leaf heading", "Heading1"),
-        ];
+        doc.body = vec![para("Parent heading", "Heading1"), para("Child heading", "Heading2"), para("Leaf heading", "Heading1")];
         doc
     }
 
@@ -650,9 +622,7 @@ mod tests {
 
     #[test]
     fn move_before_uses_only_visible_rows() {
-        let items: Vec<(Path, u8, String)> = (0..4)
-            .map(|i| (Path::top(i), if i == 1 { 2 } else { 1 }, format!("H{i}")))
-            .collect();
+        let items: Vec<(Path, u8, String)> = (0..4).map(|i| (Path::top(i), if i == 1 { 2 } else { 1 }, format!("H{i}"))).collect();
         // A is collapsed, so A.1 (index 1) is hidden. The list reports `to` in shown-row order.
         let shown = [0usize, 2, 3];
         let moved = ReorderMove::new(3usize, vec![3usize], 1, false);
@@ -905,23 +875,10 @@ mod tests {
         let second = h.get_by_label("Leaf heading").rect().left_center() + egui::vec2(8.0, 0.0);
         h.event(egui::Event::PointerMoved(second));
         h.run_steps(1);
-        h.event(egui::Event::PointerButton {
-            pos: second,
-            button: egui::PointerButton::Secondary,
-            pressed: true,
-            modifiers: Default::default(),
-        });
+        h.event(egui::Event::PointerButton { pos: second, button: egui::PointerButton::Secondary, pressed: true, modifiers: Default::default() });
         h.run_steps(1);
-        assert!(
-            h.state().canvas.secondary_press_origin.is_some(),
-            "the canvas pass must keep a press held for the navigation menu"
-        );
-        h.event(egui::Event::PointerButton {
-            pos: second,
-            button: egui::PointerButton::Secondary,
-            pressed: false,
-            modifiers: Default::default(),
-        });
+        assert!(h.state().canvas.secondary_press_origin.is_some(), "the canvas pass must keep a press held for the navigation menu");
+        h.event(egui::Event::PointerButton { pos: second, button: egui::PointerButton::Secondary, pressed: false, modifiers: Default::default() });
         h.run_steps(3);
 
         assert!(h.query_by_label("Select Section").is_some(), "the Section menu stays open");
@@ -949,24 +906,11 @@ mod tests {
 
         h.event(egui::Event::PointerMoved(search));
         h.run_steps(1);
-        h.event(egui::Event::PointerButton {
-            pos: search,
-            button: egui::PointerButton::Secondary,
-            pressed: true,
-            modifiers: Default::default(),
-        });
-        h.event(egui::Event::PointerButton {
-            pos: heading,
-            button: egui::PointerButton::Secondary,
-            pressed: false,
-            modifiers: Default::default(),
-        });
+        h.event(egui::Event::PointerButton { pos: search, button: egui::PointerButton::Secondary, pressed: true, modifiers: Default::default() });
+        h.event(egui::Event::PointerButton { pos: heading, button: egui::PointerButton::Secondary, pressed: false, modifiers: Default::default() });
         h.run_steps(3);
 
-        assert!(
-            h.query_by_label("Select Section").is_none(),
-            "a drag from outside the heading list must not open a Section menu"
-        );
+        assert!(h.query_by_label("Select Section").is_none(), "a drag from outside the heading list must not open a Section menu");
     }
 
     /// A menu opened on one outline must not survive an edit that renumbers or removes headings:
@@ -1013,6 +957,9 @@ mod tests {
         // Same outline, new document id: only the document identity can tell them apart.
         h.state_mut().session = wordcraft_engine::Session::new(outline_doc());
         assert_ne!(h.state().session.document_id(), old_id, "a replacement gets a fresh document id");
+        // Go through the same path New/Open use, not just the Session swap: `sync_document`
+        // must invalidate the menu before the replacement document is drawn (#10132 re-review).
+        h.state_mut().sync_document();
         h.run_steps(3);
         assert!(h.query_by_label("Select Section").is_none(), "a document switch dismisses the stale section menu");
     }
@@ -1036,12 +983,8 @@ mod tests {
     fn a_nav_release_does_not_pair_across_focus_loss() {
         let ctx = egui::Context::default();
         let a = egui::pos2(200.0, 200.0);
-        let btn = |pos, pressed| egui::Event::PointerButton {
-            pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
-        };
-        ctx.input_mut(|i| {
-            i.events = vec![btn(a, true), egui::Event::WindowFocused(false), egui::Event::WindowFocused(true), btn(a, false)]
-        });
+        let btn = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+        ctx.input_mut(|i| i.events = vec![btn(a, true), egui::Event::WindowFocused(false), egui::Event::WindowFocused(true), btn(a, false)]);
         assert!(super::secondary_press_before(&ctx, 3).is_none(), "focus loss breaks the nav press/release pair");
     }
 
@@ -1050,17 +993,11 @@ mod tests {
         let ctx = egui::Context::default();
         let a = egui::pos2(200.0, 200.0);
         let b = egui::pos2(500.0, 500.0);
-        let btn = |pos, pressed| egui::Event::PointerButton {
-            pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
-        };
+        let btn = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
         ctx.input_mut(|i| {
             i.events = vec![btn(a, true), egui::Event::WindowFocused(false), egui::Event::WindowFocused(true), btn(b, true), btn(b, false)]
         });
-        assert_eq!(
-            super::secondary_press_before(&ctx, 4),
-            Some((3, b)),
-            "the nav fallback pairs the later press with its own release"
-        );
+        assert_eq!(super::secondary_press_before(&ctx, 4), Some((3, b)), "the nav fallback pairs the later press with its own release");
     }
 
     /// The stored press is also unusable after focus loss: an old heading origin must not be
@@ -1070,9 +1007,7 @@ mod tests {
     fn a_nav_held_press_is_not_borrowed_across_focus_loss() {
         let ctx = egui::Context::default();
         let a = egui::pos2(200.0, 200.0);
-        let btn = |pos, pressed| egui::Event::PointerButton {
-            pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
-        };
+        let btn = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
         let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
         app.canvas.secondary_press_release_base = Some((a, 0.0));
         app.canvas.secondary_press_release_pending = true;

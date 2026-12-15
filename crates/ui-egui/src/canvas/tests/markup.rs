@@ -1202,17 +1202,12 @@ fn read_mode_pointer_menu_is_read_only() {
     let columns = h.state().canvas.shown.rect;
     let layout = h.state_mut().session.layout();
     let pages = super::super::reading::reading_pages(&layout, columns, zoom, 12.0, 0, false);
-    let at = pages
-        .first()
-        .map(|page| page.rect.left_top() + egui::vec2(60.0, 60.0))
-        .expect("a laid-out reading page");
+    let at = pages.first().map(|page| page.rect.left_top() + egui::vec2(60.0, 60.0)).expect("a laid-out reading page");
     h.state_mut().canvas.context_request = Some(crate::canvas::context_menu::ContextAsk::AtPointer(at));
     steps(&mut h, 3);
     assert!(h.state().canvas.context_menu_open, "the Read Mode menu opens");
-    assert!(
-        h.state().session.sel.focus.story == wordcraft_doc::StoryRef::Body,
-        "a pointer ask selects clicked body text for Copy"
-    );
+    assert!(h.state().session.sel.focus.story == wordcraft_doc::StoryRef::Body, "a pointer ask selects clicked body text for Copy");
+    assert!(!h.state().session.sel.is_collapsed(), "a pointer ask selects a copyable word range");
     assert!(menu_has(&h, "Copy"), "Copy stays available for reading");
     for label in [
         "Cut",
@@ -1232,28 +1227,41 @@ fn read_mode_pointer_menu_is_read_only() {
     }
 }
 
+/// A real right click opens the Read Mode menu from closed state and leaves Copy with a copyable
+/// word. The reading response does not sense secondary clicks, so the raw gesture fallback is the
+/// only path here; injecting `AtPointer` would not cover it (#10132 re-review).
+#[test]
+fn a_real_right_click_opens_the_read_mode_menu_from_closed_state() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("alpha beta gamma")), Default::default());
+    a.run("view.readMode", json!({})).unwrap();
+    let mut h = window(a);
+    assert!(!h.state().canvas.context_menu_open, "the menu starts closed");
+    let zoom = h.state().session.view.read_zoom.clamp(0.75, 1.5);
+    let columns = h.state().canvas.shown.rect;
+    let layout = h.state_mut().session.layout();
+    let pages = super::super::reading::reading_pages(&layout, columns, zoom, 12.0, 0, false);
+    let at = pages.first().map(|page| page.rect.left_top() + egui::vec2(60.0, 60.0)).expect("a laid-out reading page");
+    right_click(&mut h, at);
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "the raw secondary gesture opens the menu");
+    assert!(menu_has(&h, "Copy"), "Copy stays available for reading");
+    assert!(
+        !h.state().session.sel.is_collapsed() && h.state().session.sel.focus.story == wordcraft_doc::StoryRef::Body,
+        "the clicked word is selected for Copy"
+    );
+}
+
 /// A caret position whose selection holds a field. `range` asks for the imported field form:
 /// `FieldStart` … `FieldEnd`, as the DOCX reader keeps an imported TOC (#10132 re-review).
 fn caret_in_selected_field(h: &mut H, range: bool) -> Pos {
-    let paras: Vec<(usize, usize)> = h
-        .state()
-        .session
-        .doc
-        .body
-        .iter()
-        .enumerate()
-        .filter_map(|(i, b)| b.as_para().map(|p| (i, p.len())))
-        .collect();
+    let paras: Vec<(usize, usize)> = h.state().session.doc.body.iter().enumerate().filter_map(|(i, b)| b.as_para().map(|p| (i, p.len()))).collect();
     for (para, len) in paras {
         for off in 0..=len {
             let pos = Pos::body(para, off);
             h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(pos.clone()));
             let selected = wordcraft_engine::cmd::fields::selected(&h.state().session);
-            let hit = if range {
-                selected.iter().any(|f| f.end.is_some() && f.instr.starts_with("TOC"))
-            } else {
-                selected.iter().any(|f| f.end.is_none())
-            };
+            let hit =
+                if range { selected.iter().any(|f| f.end.is_some() && f.instr.starts_with("TOC")) } else { selected.iter().any(|f| f.end.is_none()) };
             if hit {
                 return pos;
             }
@@ -1273,12 +1281,8 @@ fn imported_toc_range_window() -> (H, Pos) {
         let p = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
         let n = p.len();
         p.insert_object(n, InlineObject::FieldEnd, &CharProps::default()).unwrap();
-        p.insert_object(
-            0,
-            InlineObject::FieldStart { instr: r#"TOC \o "1-2" \h"#.into(), locked: false, dirty: false },
-            &CharProps::default(),
-        )
-        .unwrap();
+        p.insert_object(0, InlineObject::FieldStart { instr: r#"TOC \o "1-2" \h"#.into(), locked: false, dirty: false }, &CharProps::default())
+            .unwrap();
     }
     let mut a = WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
     a.run("view.readMode", json!({})).unwrap();
@@ -1295,10 +1299,7 @@ fn assert_read_mode_hides_field_editing_rows(h: &mut H, at_field: &Pos, range: b
     steps(h, 2);
     let selected = wordcraft_engine::cmd::fields::selected(&h.state().session);
     if range {
-        assert!(
-            selected.iter().any(|f| f.end.is_some() && f.instr.starts_with("TOC")),
-            "the selected field is the imported TOC range: {selected:?}"
-        );
+        assert!(selected.iter().any(|f| f.end.is_some() && f.instr.starts_with("TOC")), "the selected field is the imported TOC range: {selected:?}");
     } else {
         assert!(selected.iter().any(|f| f.end.is_none()), "the selected field is the simple TOC field: {selected:?}");
     }

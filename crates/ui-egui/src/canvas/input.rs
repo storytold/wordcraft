@@ -334,15 +334,13 @@ fn secondary_click_in_selection(app: &WordApp, layout: &DocLayout, page: usize, 
     if app.session.sel.is_collapsed() {
         return false;
     }
-    let ranges: Vec<_> = app.session.column_segments()
-        .map(|segs| segs.to_vec())
-        .unwrap_or_else(|| {
-            let (from, to) = app.session.sel.ordered();
-            vec![(from, to)]
-        });
-    ranges.iter().any(|(from, to)| {
-        layout.selection_rects(&app.session.doc, from, to, page).into_iter().any(|(pi, r)| pi == page && r.contains(point))
-    })
+    let ranges: Vec<_> = app.session.column_segments().map(|segs| segs.to_vec()).unwrap_or_else(|| {
+        let (from, to) = app.session.sel.ordered();
+        vec![(from, to)]
+    });
+    ranges
+        .iter()
+        .any(|(from, to)| layout.selection_rects(&app.session.doc, from, to, page).into_iter().any(|(pi, r)| pi == page && r.contains(point)))
 }
 
 /// goes there.
@@ -359,9 +357,8 @@ pub(crate) fn select_secondary_text(app: &mut WordApp, layout: &DocLayout, pages
     // ordinary text-selection check below would otherwise keep the cells because their endpoints
     // span the intervening text.
     if let Some(range) = app.session.cell_range() {
-        let on_cells = wordcraft_engine::cmd::table_mouse::cell_rects(layout, &app.session.doc, range)
-            .iter()
-            .any(|(pi, r)| *pi == page && r.contains(point));
+        let on_cells =
+            wordcraft_engine::cmd::table_mouse::cell_rects(layout, &app.session.doc, range).iter().any(|(pi, r)| *pi == page && r.contains(point));
         if on_cells {
             // An equation can stay open across `table.selectColumn`. Its context menu rows must
             // not appear while the cells are selected, so leave equation mode first. `exit` puts
@@ -443,13 +440,18 @@ pub(crate) fn select_secondary_text(app: &mut WordApp, layout: &DocLayout, pages
     // In Read Mode the focus story may belong to a header/footer the user is not clicking.
     // Resolve the story from the content under the pointer so an ordinary body right-click
     // targets the clicked text (#10132 review, finding 4901369398).
-    let story = if app.session.view.read_mode {
-        layout.story_at(page, x, y).unwrap_or(app.session.sel.focus.story)
-    } else {
-        app.session.sel.focus.story
-    };
+    let story =
+        if app.session.view.read_mode { layout.story_at(page, x, y).unwrap_or(app.session.sel.focus.story) } else { app.session.sel.focus.story };
     if let Some(pos) = layout.hit(page, x, y, story) {
         app.session.set_selection(wordcraft_engine::Selection::caret(pos));
+        // A reading menu is a reading menu: Copy must act on the word that was right-clicked.
+        // Leave a caret in Page View, but in Read Mode select the trimmed word at that caret so
+        // `edit.copy` has a non-collapsed range to copy (#10132 re-review).
+        if app.session.view.read_mode
+            && let Some((from, to)) = wordcraft_engine::cmd::review::thesaurus_word(&app.session)
+        {
+            app.session.set_selection(wordcraft_engine::Selection { anchor: from, focus: to });
+        }
         app.session.set_page_hint(page);
     }
 }

@@ -331,6 +331,10 @@ pub struct CanvasState {
     /// a secondary release is seen, so a new press later in the same batch cannot overwrite it
     /// (#10132 re-review, release-then-press batch).
     pub(crate) secondary_release_max_drag: f32,
+    /// Secondary presses in this event batch that began on another owner's popup. A popup may
+    /// close while the button is held, so a fallback must reject the gesture by its *press* point,
+    /// not merely because some other press in the batch hit a popup (#10132 re-review).
+    pub(crate) secondary_popup_presses: Vec<Pos2>,
 }
 
 type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
@@ -360,6 +364,7 @@ impl CanvasState {
         self.secondary_press_release_pending = false;
         self.secondary_press_max_drag = 0.0;
         self.secondary_release_max_drag = 0.0;
+        self.secondary_popup_presses.clear();
     }
 
     /// Another document is shown in the window: everything about the page that was shown (drags,
@@ -582,6 +587,7 @@ impl Default for CanvasState {
             secondary_press_release_pending: false,
             secondary_press_max_drag: 0.0,
             secondary_release_max_drag: 0.0,
+            secondary_popup_presses: Vec::new(),
         }
     }
 }
@@ -865,6 +871,19 @@ pub(crate) fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
     let was_held = app.canvas.secondary_press_pending;
     let origin_state_before = app.canvas.secondary_press_origin;
     let origin_before = origin_state_before.map(|(p, _)| p);
+    // Read popup coverage before the input closure: overlay queries touch ctx state of their
+    // own, and re-entering `ctx.input` from inside it deadlocks the egui lock (#10132 re-review).
+    let secondary_presses: Vec<egui::Pos2> = ctx.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, .. } => Some(*pos),
+                _ => None,
+            })
+            .collect()
+    });
+    let popup_presses: Vec<egui::Pos2> = secondary_presses.into_iter().filter(|pos| app.popup_over_document_contains(ctx, *pos)).collect();
+    app.canvas.secondary_popup_presses = popup_presses.clone();
     let (press, release, _time, held, consumed, max_drag, release_drag, eligible_pending, cancelled, release_completed) = ctx.input(|i| {
         let time = i.time;
         let mut press = None;
@@ -895,17 +914,25 @@ pub(crate) fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
         let mut release_drag = 0.0;
         for event in &i.events {
             match event {
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Secondary,
-                    pressed,
-                    ..
-                } => {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, .. } => {
                     if *pressed {
-                        press = Some((*pos, time));
-                        origin = Some(*pos);
-                        held = true;
-                        max_drag = 0.0;
+                        // A press that begins on another owner's popup belongs to that popup for
+                        // the whole gesture: closing the popup with Escape while the button is
+                        // held must not let the later release open the document menu underneath
+                        // (#10132 re-review).
+                        if popup_presses.contains(pos) {
+                            press = None;
+                            origin = None;
+                            held = false;
+                            eligible_pending = false;
+                            max_drag = 0.0;
+                            cancelled = true;
+                        } else {
+                            press = Some((*pos, time));
+                            origin = Some(*pos);
+                            held = true;
+                            max_drag = 0.0;
+                        }
                     } else {
                         release = true;
                         if held {
@@ -998,11 +1025,7 @@ pub(crate) fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
 /// used only while it is still held: an age check alone would reuse a released press for an unrelated
 /// web pointer-up and move the menu and selection (#10132 review finding 4907628712).
 
-fn secondary_release_at(
-    ctx: &egui::Context,
-    stored_press: Option<(Pos2, f64)>,
-    press_pending: bool,
-) -> Option<(Pos2, Pos2)> {
+fn secondary_release_at(ctx: &egui::Context, stored_press: Option<(Pos2, f64)>, press_pending: bool) -> Option<(Pos2, Pos2)> {
     ctx.input(|i| {
         // Pair the release with a press that came BEFORE it in this event batch. Searching for
         // the last press independently can pair a release with a press that follows it in the
@@ -1010,31 +1033,18 @@ fn secondary_release_at(
         // would let the fallback move the menu and selection (#10132 follow-up, finding
         // 4897923491). Only when no earlier press is in the batch do we use the stored one.
         let (release_idx, release) = i.events.iter().enumerate().rev().find_map(|(idx, event)| match event {
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Secondary,
-                pressed: false,
-                ..
-            } => Some((idx, *pos)),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: false, .. } => Some((idx, *pos)),
             _ => None,
         })?;
         // A focus loss breaks the gesture: a later release must not pair with a press from
         // before it, whether that press was in this batch or held from an earlier frame
         // (#10132 local review). A press after focus returns is still eligible.
-        let after_focus_loss = i.events[..release_idx]
-            .iter()
-            .rposition(|e| matches!(e, egui::Event::WindowFocused(false)))
-            .map_or(0, |idx| idx + 1);
+        let after_focus_loss = i.events[..release_idx].iter().rposition(|e| matches!(e, egui::Event::WindowFocused(false))).map_or(0, |idx| idx + 1);
         let press = i.events[after_focus_loss..release_idx]
             .iter()
             .rev()
             .find_map(|event| match event {
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Secondary,
-                    pressed: true,
-                    ..
-                } => Some(*pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, .. } => Some(*pos),
                 _ => None,
             })
             .or_else(|| {
@@ -1097,21 +1107,23 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
         r.secondary_clicked().then(|| r.interact_pointer_pos()).flatten().map(ContextAsk::AtPointer)
     });
     let ask = ask.or_else(|| {
-        if !app.canvas.context_menu_open || app.modal_open() {
+        // The reading response does not sense secondary clicks, so this raw gesture is the only
+        // way to open the menu from closed state. Keep the modal, popup, origin and drag checks
+        // below, but do not require an already-open menu (#10132 re-review).
+        if app.modal_open() {
             return None;
         }
-        let (at, press) = secondary_release_at(
-            ui.ctx(),
-            app.canvas.secondary_press_release_base,
-            app.canvas.secondary_press_release_pending,
-        )?;
-        if !out.response.rect.contains(at) || app.row_menu_body_contains(ui.ctx(), at) {
+        let (at, press) = secondary_release_at(ui.ctx(), app.canvas.secondary_press_release_base, app.canvas.secondary_press_release_pending)?;
+        if app.canvas.secondary_popup_presses.contains(&press) {
+            return None;
+        }
+        if !out.response.rect.contains(at) || app.row_menu_body_contains(ui.ctx(), at) || app.popup_over_document_contains(ui.ctx(), at) {
             return None;
         }
         // Both the press and the release must belong to the document surface: a gesture that
         // starts on the ribbon and ends over the reading columns must not move the open menu
         // (#10132 review 6322943177). A stationary document click keeps both points inside.
-        if !out.response.rect.contains(press) || app.row_menu_body_contains(ui.ctx(), press) {
+        if !out.response.rect.contains(press) || app.row_menu_body_contains(ui.ctx(), press) || app.popup_over_document_contains(ui.ctx(), press) {
             return None;
         }
         // A drag from one document position to another is not a click: it must not retarget the
@@ -1439,11 +1451,10 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         if !app.canvas.context_menu_open || app.modal_open() {
             return None;
         }
-        let (at, press) = secondary_release_at(
-            ui.ctx(),
-            app.canvas.secondary_press_release_base,
-            app.canvas.secondary_press_release_pending,
-        )?;
+        let (at, press) = secondary_release_at(ui.ctx(), app.canvas.secondary_press_release_base, app.canvas.secondary_press_release_pending)?;
+        if app.canvas.secondary_popup_presses.contains(&press) {
+            return None;
+        }
         if !out.canvas.response.rect.contains(at) || app.row_menu_body_contains(ui.ctx(), at) {
             return None;
         }

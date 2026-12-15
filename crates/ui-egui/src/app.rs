@@ -469,17 +469,23 @@ impl WordApp {
     /// lower edge still moves the menu. The menu body is recorded as the entry's anchor; `rect`
     /// covers its companion toolbar. The whole canvas is neither, so document clicks remain free.
     pub(crate) fn row_menu_body_contains(&self, ctx: &egui::Context, at: egui::Pos2) -> bool {
-        [self.window_id("canvas_row_menu"), self.window_id("nav_row_menu")]
-            .iter()
-            .any(|menu| {
-                craft::ui::runtime::overlay::family(ctx, *menu)
-                    .iter()
-                    .filter_map(|id| craft::ui::runtime::overlay::entry(ctx, *id))
-                    .any(|entry| {
-                        entry.rect.expand(-1.0).contains(at)
-                            || entry.anchor.is_some_and(|rect| rect.expand(-1.0).contains(at))
-                    })
-            })
+        [self.window_id("canvas_row_menu"), self.window_id("nav_row_menu")].iter().any(|menu| {
+            craft::ui::runtime::overlay::family(ctx, *menu)
+                .iter()
+                .filter_map(|id| craft::ui::runtime::overlay::entry(ctx, *id))
+                .any(|entry| entry.rect.expand(-1.0).contains(at) || entry.anchor.is_some_and(|rect| rect.expand(-1.0).contains(at)))
+        })
+    }
+
+    /// A popup from another owner that lies over the document surface: a ribbon dropdown, a
+    /// palette, a list. The document's own row menus are excluded so a right click can still move
+    /// an open context menu; every other popup owns the click and the document must not act on it
+    /// (#10132 re-review).
+    pub(crate) fn popup_over_document_contains(&self, ctx: &egui::Context, at: egui::Pos2) -> bool {
+        use craft::ui::runtime::overlay::{family, open_popups};
+        let document_menus: Vec<_> =
+            [self.window_id("canvas_row_menu"), self.window_id("nav_row_menu")].into_iter().flat_map(|menu| family(ctx, menu)).collect();
+        open_popups(ctx).iter().any(|(id, opener, rect)| !document_menus.contains(id) && (rect.contains(at) || opener.contains(at)))
     }
 
     /// A primary release on the menu body, its anchor or a companion control must not dismiss
@@ -488,16 +494,12 @@ impl WordApp {
         if self.row_menu_body_contains(ctx, at) {
             return true;
         }
-        [self.window_id("canvas_row_menu"), self.window_id("nav_row_menu")]
-            .iter()
-            .any(|menu| {
-                craft::ui::runtime::overlay::family(ctx, *menu)
-                    .iter()
-                    .filter_map(|id| craft::ui::runtime::overlay::entry(ctx, *id))
-                    .any(|entry| {
-                        entry.rect.contains(at) || entry.anchor.is_some_and(|rect| rect.contains(at))
-                    })
-            })
+        [self.window_id("canvas_row_menu"), self.window_id("nav_row_menu")].iter().any(|menu| {
+            craft::ui::runtime::overlay::family(ctx, *menu)
+                .iter()
+                .filter_map(|id| craft::ui::runtime::overlay::entry(ctx, *id))
+                .any(|entry| entry.rect.contains(at) || entry.anchor.is_some_and(|rect| rect.contains(at)))
+        })
     }
 
     /// A left click outside a context menu closes it. The overlay absorbs the primary press, so
@@ -506,45 +508,50 @@ impl WordApp {
     /// why a plain left click could fail to dismiss it. Decide from the release point alone: if it
     /// is outside the menu family (rows and the companion toolbar included), clear the app state
     /// that would otherwise reopen the menu on the next pass.
+    fn primary_releases(ctx: &egui::Context) -> Vec<(usize, egui::Pos2)> {
+        ctx.input(|i| {
+            i.events
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, event)| match event {
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some((idx, *pos)),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    /// Whether any primary release in this batch dismisses one menu. Checking every release (not
+    /// just the last) keeps an earlier outside release from being hidden by a later inside one
+    /// (#10132 re-review). A touch at or after a release opened that menu in this batch, so that
+    /// release must not close it.
+    fn release_dismisses(open: bool, touch: Option<usize>, releases: &[(usize, egui::Pos2)], inside: impl Fn(egui::Pos2) -> bool) -> bool {
+        open && releases.iter().any(|(idx, at)| !inside(*at) && touch.is_none_or(|t| t < *idx))
+    }
+
     fn dismiss_context_menus_after_primary_release(&mut self, ctx: &egui::Context) {
-        let Some((at, primary_idx)) = ctx.input(|i| {
-            i.events.iter().enumerate().rev().find_map(|(idx, event)| match event {
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    ..
-                } => Some((*pos, idx)),
-                _ => None,
-            })
-        }) else {
-            return;
-        };
-        if self.row_menu_contains(ctx, at) {
+        let releases = Self::primary_releases(ctx);
+        if releases.is_empty() {
             return;
         }
-        // Each menu owns its opening event. A secondary release later in the same batch may have
-        // opened or moved the canvas menu, and an equation strip's primary release opens it too;
-        // `touch == primary_idx` then protects that menu. The navigation menu opens on a secondary
-        // event, so record its own touch and let a later outside primary release close it
-        // (#10132 review finding 4907628704).
         let nav_menu = self.window_id("nav_row_menu");
-        let canvas_opening = self.canvas.context_menu_open
-            && self.canvas.context_menu_touch.is_some_and(|touch| touch >= primary_idx);
         let nav_open = crate::panes::section_menu_open(ctx, nav_menu);
-        let nav_opening = nav_open && crate::panes::section_menu_touch(ctx, nav_menu).is_some_and(|touch| touch >= primary_idx);
-        if canvas_opening && nav_opening {
+        let nav_touch = crate::panes::section_menu_touch(ctx, nav_menu);
+        let canvas_dismiss =
+            Self::release_dismisses(self.canvas.context_menu_open, self.canvas.context_menu_touch, &releases, |at| self.row_menu_contains(ctx, at));
+        let nav_dismiss = Self::release_dismisses(nav_open, nav_touch, &releases, |at| self.row_menu_contains(ctx, at));
+        if !canvas_dismiss && !nav_dismiss {
             return;
         }
         let mut dismissed = false;
-        if self.canvas.context_menu_open && !canvas_opening {
+        if canvas_dismiss {
             self.canvas.context_menu_open = false;
             self.canvas.context_menu_at = None;
             self.canvas.context_menu_touch = None;
             self.canvas.clear_secondary_press();
             dismissed = true;
         }
-        if nav_open && !nav_opening && crate::panes::clear_section_menu_state(ctx, nav_menu) {
+        if nav_dismiss && crate::panes::clear_section_menu_state(ctx, nav_menu) {
             dismissed = true;
         }
         if dismissed {
@@ -616,10 +623,7 @@ mod tests {
     /// (#10132 finding 4901369395 follow-up).
     #[test]
     fn opening_primary_release_does_not_dismiss_the_menu_it_opened() {
-        let mut app = WordApp::new(
-            wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")),
-            Default::default(),
-        );
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("teh")), Default::default());
         let ctx = egui::Context::default();
         let at = egui::pos2(40.0, 60.0);
         app.canvas.context_menu_open = true;
@@ -637,15 +641,33 @@ mod tests {
         assert!(app.canvas.context_menu_open, "the opening release must not close its own menu");
     }
 
+    /// A later release on the menu must not hide an earlier outside release in the same batch,
+    /// while a touch at/after both releases still protects the menu they opened (#10132 re-review).
+    #[test]
+    fn an_earlier_outside_release_dismisses_even_with_a_later_inside_release() {
+        let ctx = egui::Context::default();
+        let outside = egui::pos2(40.0, 60.0);
+        let inside = egui::pos2(400.0, 400.0);
+        let btn = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        ctx.input_mut(|i| i.events = vec![btn(outside, true), btn(outside, false), btn(inside, true), btn(inside, false)]);
+        let releases = WordApp::primary_releases(&ctx);
+        assert_eq!(releases.len(), 2, "both primary releases are considered");
+        assert!(
+            WordApp::release_dismisses(true, None, &releases, |at| at == inside),
+            "the outside release dismisses even though a later one is inside"
+        );
+        assert!(
+            !WordApp::release_dismisses(true, Some(3), &releases, |at| at == inside),
+            "a touch at or after the releases still protects the menu they opened"
+        );
+    }
+
     /// A Section menu opened by a secondary release records a secondary touch. A later primary
     /// release in the same batch is outside that menu and must clear it; the canvas menu's touch
     /// must not protect the navigation pane (#10132 review finding 4907628704).
     #[test]
     fn outside_primary_release_clears_nav_menu_opened_by_secondary() {
-        let mut app = WordApp::new(
-            wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("alpha")),
-            Default::default(),
-        );
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("alpha")), Default::default());
         let ctx = egui::Context::default();
         let nav = app.window_id("nav_row_menu");
         let at = egui::pos2(40.0, 60.0);
@@ -654,12 +676,7 @@ mod tests {
         ctx.data_mut(|d| d.insert_temp(nav.with("opening_touch"), Some(0usize)));
         ctx.input_mut(|i| {
             i.events = vec![
-                egui::Event::PointerButton {
-                    pos: at,
-                    button: egui::PointerButton::Secondary,
-                    pressed: false,
-                    modifiers: Default::default(),
-                },
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: false, modifiers: Default::default() },
                 egui::Event::PointerButton {
                     pos: egui::pos2(400.0, 400.0),
                     button: egui::PointerButton::Primary,
