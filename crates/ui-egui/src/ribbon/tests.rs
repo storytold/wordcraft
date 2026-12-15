@@ -75,6 +75,72 @@ fn checked(h: &Harness) -> Vec<String> {
     h.query_all(By::new().predicate(|n| n.toggled() == Some(egui::accesskit::Toggled::True))).filter_map(|n| n.accesskit_node().label()).collect()
 }
 
+/// Hovering a font family in Home previews only the selected text. Leaving the list or changing
+/// selection ends the preview without changing the session.
+#[test]
+fn hovering_a_home_font_family_previews_selected_text_without_committing() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), crate::Services::default());
+    app.ui.language = "en".into();
+    app.font_catalog = Some(crate::test_harness::fixed_catalog());
+    app.session.sel = wordcraft_engine::Selection { anchor: wordcraft_doc::Pos::body(0, 0), focus: wordcraft_doc::Pos::body(0, 6) };
+    let mut h = app_harness(app, vec2(1600.0, 900.0));
+    let revision = h.state().session.rev();
+    let document = h.state().session.doc.clone();
+
+    if h.query_by_role_and_label(egui::accesskit::Role::TreeItem, "Inter").is_none() {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Fonts").click();
+        h.run_steps(2);
+    }
+    h.get_by_role_and_label(egui::accesskit::Role::TreeItem, "Inter").hover();
+    h.run_steps(3);
+    assert_eq!(
+        h.state().canvas.command_previewed,
+        Some(("format.font".into(), json!({"name": "Inter"}))),
+        "the page uses the existing cloned command-preview path"
+    );
+    let preview = crate::canvas::page_doc(h.state()).para_at(&wordcraft_doc::Pos::body(0, 0)).unwrap();
+    assert_eq!(preview.runs[0].props.font.as_deref(), Some("Inter"), "the page draws selected text in the previewed family");
+    assert_eq!(h.state().session.rev(), revision, "hover does not add an undo step");
+    assert_eq!(h.state().session.doc, document, "hover does not alter the document");
+
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert_eq!(h.state().canvas.command_previewed, None, "Escape ends the transient preview");
+    assert_eq!(h.state().session.doc, document);
+
+    if h.query_by_role_and_label(egui::accesskit::Role::TreeItem, "Inter").is_none() {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Fonts").click();
+        h.run_steps(2);
+    }
+    h.get_by_role_and_label(egui::accesskit::Role::TreeItem, "Inter").hover();
+    h.run_steps(3);
+    assert!(h.state().canvas.command_previewed.is_some(), "hover starts again after Escape");
+
+    h.state_mut().session.sel = wordcraft_engine::Selection { anchor: wordcraft_doc::Pos::body(0, 0), focus: wordcraft_doc::Pos::body(0, 5) };
+    h.run_steps(3);
+    assert_eq!(h.state().canvas.command_previewed, None, "a changed selection cancels the captured preview");
+    assert_eq!(h.state().session.rev(), revision, "selection change does not commit the preview");
+    assert_eq!(h.state().session.doc, document);
+
+    h.event(egui::Event::PointerMoved(egui::pos2(10.0, 10.0)));
+    h.run_steps(2);
+    h.state_mut().session.sel = wordcraft_engine::Selection { anchor: wordcraft_doc::Pos::body(0, 0), focus: wordcraft_doc::Pos::body(0, 6) };
+    h.get_by_role_and_label(egui::accesskit::Role::TreeItem, "Inter").hover();
+    h.run_steps(3);
+    assert!(h.state().canvas.command_previewed.is_some(), "the same row can begin a new preview");
+    h.event(egui::Event::PointerMoved(egui::pos2(10.0, 10.0)));
+    h.run_steps(3);
+    assert_eq!(h.state().canvas.command_previewed, None, "leaving the picker cancels the preview");
+    assert_eq!(h.state().session.rev(), revision, "cancelling hover remains nonmutating");
+    assert_eq!(h.state().session.doc, document);
+
+    h.get_by_role_and_label(egui::accesskit::Role::TreeItem, "Inter").click();
+    h.run_steps(3);
+    assert_ne!(h.state().session.doc, document, "a click commits through the normal formatting command");
+    h.state_mut().session.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(h.state().session.doc, document, "one Undo restores the unformatted document");
+}
+
 /// The size of the selected object, in points.
 fn object_size(a: &WordApp) -> Option<(f32, f32)> {
     wordcraft_engine::cmd::objects::selected(&a.session).and_then(|(_, o)| o.frame().map(|(w, h, _)| (w, h)))
