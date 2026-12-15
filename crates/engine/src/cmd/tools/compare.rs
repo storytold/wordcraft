@@ -1406,6 +1406,33 @@ fn fmt_prop_change<T: PartialEq>(doc: &mut Document, ctx: &DiffCtx<'_>, old: T, 
     wordcraft_doc::props::PropChange::boxed(fmt_rev, old)
 }
 
+/// Build a formatting [`wordcraft_doc::props::PropChange`] while preserving an existing own-author
+/// baseline so Reject restores the formatting from before the author's first edit, or clearing the
+/// change if formatting was reverted back to that baseline.
+fn merge_fmt_change<T: Clone + PartialEq>(
+    doc: &mut Document,
+    ctx: &DiffCtx<'_>,
+    old: T,
+    new: &T,
+    prior: Option<&wordcraft_doc::props::PropChange<T>>,
+) -> Option<Box<wordcraft_doc::props::PropChange<T>>> {
+    if ctx.plain_revised {
+        return prior.cloned().map(Box::new);
+    }
+    let own = prior.filter(|c| doc.revisions.get(c.rev as usize).is_some_and(|r| r.author == ctx.author));
+    let baseline = own.map(|c| c.old.clone()).unwrap_or(old);
+    if baseline == *new {
+        // Reverted to the author's own baseline: nothing left to reject. Another author's pending
+        // change stays, so it remains rejectable.
+        return if own.is_some() { None } else { prior.cloned().map(Box::new) };
+    }
+    if !ctx.opts.formatting {
+        return prior.cloned().map(Box::new);
+    }
+    let rev = own.map(|c| c.rev).unwrap_or_else(|| format_revision(doc, ctx.author, ctx.date));
+    wordcraft_doc::props::PropChange::boxed(rev, baseline)
+}
+
 /// Like [`fmt_prop_change`], also counting a container-level formatting change in `ctx.changes`.
 fn record_prop_change<T: PartialEq>(doc: &mut Document, ctx: &mut DiffCtx<'_>, old: T, new: &T) -> Option<Box<wordcraft_doc::props::PropChange<T>>> {
     let ch = fmt_prop_change(doc, ctx, old, new);
@@ -1859,9 +1886,16 @@ impl<'a> TokRuns<'a> {
             Self::Multi(v) => v.first().map(|&(_, p)| p),
         }
     }
+
+    fn slices<'b>(&'b self, total_len: usize, slot: &'b mut Option<[(usize, &'a CharProps); 1]>) -> &'b [(usize, &'a CharProps)] {
+        match self {
+            Self::Single(p) => slot.insert([(total_len, *p)]).as_slice(),
+            Self::Multi(v) => v,
+        }
+    }
 }
 
-fn emit_tok_runs(p: &mut Paragraph, text: &str, runs: &TokRuns<'_>, map_props: impl Fn(&CharProps) -> CharProps) {
+fn emit_tok_runs(p: &mut Paragraph, text: &str, runs: &TokRuns<'_>, mut map_props: impl FnMut(&CharProps) -> CharProps) {
     match runs {
         TokRuns::Single(props) => {
             p.append_text_runs(text, std::iter::once((text.len(), map_props(props))));
@@ -1870,6 +1904,42 @@ fn emit_tok_runs(p: &mut Paragraph, text: &str, runs: &TokRuns<'_>, map_props: i
             p.append_text_runs(text, v.iter().map(|&(len, props)| (len, map_props(props))));
         }
     }
+}
+
+fn emit_paired_runs(
+    p: &mut Paragraph,
+    text: &str,
+    runs_a: &TokRuns<'_>,
+    runs_b: &TokRuns<'_>,
+    mut map_props: impl FnMut(&CharProps, &CharProps) -> CharProps,
+) {
+    if let (TokRuns::Single(pa), TokRuns::Single(pb)) = (runs_a, runs_b) {
+        p.append_text_runs(text, std::iter::once((text.len(), map_props(pa, pb))));
+        return;
+    }
+    let (mut slot_a, mut slot_b) = (None, None);
+    let sa = runs_a.slices(text.len(), &mut slot_a);
+    let sb = runs_b.slices(text.len(), &mut slot_b);
+    let (mut ia, mut ib) = (0usize, 0usize);
+    let (mut rem_a, mut rem_b) = (sa.first().map_or(0, |r| r.0), sb.first().map_or(0, |r| r.0));
+    let mut paired = Vec::with_capacity(sa.len() + sb.len());
+    while ia < sa.len() && ib < sb.len() {
+        let take = rem_a.min(rem_b);
+        if take > 0 {
+            paired.push((take, map_props(sa[ia].1, sb[ib].1)));
+        }
+        rem_a -= take;
+        rem_b -= take;
+        if rem_a == 0 {
+            ia += 1;
+            rem_a = sa.get(ia).map_or(0, |r| r.0);
+        }
+        if rem_b == 0 {
+            ib += 1;
+            rem_b = sb.get(ib).map_or(0, |r| r.0);
+        }
+    }
+    p.append_text_runs(text, paired);
 }
 
 /// A token of a changed paragraph: a word (or character), or an inline object without text
@@ -2082,7 +2152,7 @@ pub(super) fn token_borrowing_stats(p: &Paragraph, characters: bool) -> (usize, 
     (toks.len(), borrowed, single_run, std::mem::size_of::<Tok<'_>>())
 }
 
-fn tok_props(t: Option<&Tok<'_>>, fallback: &CharProps) -> CharProps {
+fn tok_raw_props(t: Option<&Tok<'_>>, fallback: &CharProps) -> CharProps {
     let c = match t {
         Some(Tok::Text { runs, .. }) => runs.first_props().unwrap_or(fallback),
         Some(Tok::Obj(_, props)) => props,
@@ -2091,9 +2161,29 @@ fn tok_props(t: Option<&Tok<'_>>, fallback: &CharProps) -> CharProps {
             fallback
         }
     };
-    CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
+    c.clone()
 }
 
+fn tok_props(t: Option<&Tok<'_>>, fallback: &CharProps) -> CharProps {
+    CharProps { ins: None, del: None, fmt_change: None, ..tok_raw_props(t, fallback) }
+}
+
+fn same_token_props(doc: &mut Document, props_a: &CharProps, raw_b: &CharProps, b_present: bool, ctx: &DiffCtx<'_>) -> CharProps {
+    if ctx.plain_revised {
+        return props_a.clone();
+    }
+    let mut pr = CharProps { ins: None, del: None, fmt_change: None, ..raw_b.clone() };
+    pr.ins = props_a.ins;
+    // A pending deletion stays only where the revised side has the text deleted too; where it
+    // is live there, Accept All must give the revised text.
+    pr.del = props_a.del.filter(|_| b_present && raw_b.del.is_some());
+    pr.fmt_change = merge_fmt_change(doc, ctx, props_a.formatting(), &pr.formatting(), props_a.fmt_change.as_deref());
+    pr
+}
+
+fn strip_section(s: &wordcraft_doc::SectionProps) -> wordcraft_doc::SectionProps {
+    wordcraft_doc::SectionProps { fmt_change: None, headers: Default::default(), footers: Default::default(), ..s.clone() }
+}
 fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
     let at = p.len();
     match t {
@@ -2169,7 +2259,6 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             && para_mostly_cjk(a)
             && para_mostly_cjk(b)
     };
-    let plain_revised = ctx.plain_revised;
     let (ta, tb) = (tokens(a, chars), tokens(b, chars));
     let (ka, kb): (Vec<_>, Vec<_>) =
         { (ta.iter().map(|t| tok_key(t, &doc.parts, ctx.opts)).collect(), tb.iter().map(|t| tok_key(t, &doc.parts, ctx.opts)).collect()) };
@@ -2179,67 +2268,97 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     // a short interior match need folding back into its surrounding edit.
     let ops = if chars { collapse_noise_matches(&ops) } else { ops };
     let mut p = Paragraph::new();
-    // The revised paragraph's properties are used with its revision bookkeeping stripped, like runs
-    // (`SideProps::props_of`) and the mark, because `fmt_change`/`num_change` are indices into the revised
-    // document's own revision table and are meaningless in the result document. A plain-text
-    // revised side, which carries no paragraph properties of its own, falls back to the original's,
-    // stripped the same way, so pre-existing revision state never leaks into the rebuilt paragraph.
-    p.props = if plain_revised && b.props.is_empty() { a.props.formatting() } else { b.props.formatting() };
-    p.props.fmt_change = fmt_prop_change(doc, ctx, a.props.formatting(), &p.props);
-    // The paragraph mark (the formatting typing into the paragraph's end would get) is the revised
-    // paragraph's when it comes from a document, and the original's when the revised side is plain
-    // text and has no mark of its own. Its own revision bookkeeping (`ins`, `del`, `fmt_change`)
-    // is cleared because those indices belong to another document's revision table.
-    p.mark = if plain_revised {
-        CharProps { ins: None, del: None, fmt_change: None, ..a.mark.clone() }
+    if ctx.plain_revised && b.props.is_empty() {
+        p.props = a.props.clone();
     } else {
-        CharProps { ins: None, del: None, fmt_change: None, ..b.mark.clone() }
+        p.props = b.props.formatting();
+        p.props.fmt_change = merge_fmt_change(doc, ctx, a.props.formatting(), &b.props.formatting(), a.props.fmt_change.as_deref());
+    }
+    p.mark = if ctx.plain_revised {
+        a.mark.clone()
+    } else {
+        CharProps {
+            ins: a.mark.ins,
+            del: a.mark.del,
+            fmt_change: merge_fmt_change(doc, ctx, a.mark.formatting(), &b.mark.formatting(), a.mark.fmt_change.as_deref()),
+            ..b.mark.formatting()
+        }
     };
-    p.mark.fmt_change = fmt_prop_change(doc, ctx, a.mark.formatting(), &p.mark.formatting());
-    let fallback = a.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
-    let fallback_b = b.runs.first().map(|r| CharProps { ins: None, del: None, fmt_change: None, ..r.props.clone() }).unwrap_or_default();
+    p.section = match (&a.section, &b.section) {
+        (Some(sa), Some(sb)) if !ctx.plain_revised => {
+            let mut sec = (**sb).clone();
+            sec.headers = sa.headers;
+            sec.footers = sa.footers;
+            sec.fmt_change = merge_fmt_change(doc, ctx, strip_section(sa), &strip_section(sb), sa.fmt_change.as_deref());
+            Some(Box::new(sec))
+        }
+        (Some(sa), Some(_)) => Some(sa.clone()),
+        (None, Some(sb)) if !ctx.plain_revised => {
+            let mut sec = (**sb).clone();
+            sec.headers = Default::default();
+            sec.footers = Default::default();
+            sec.fmt_change = None;
+            // The break exists only in the revised file, but the paragraph mark it sits on exists
+            // in both: marking that mark inserted would make Reject All join this paragraph with
+            // the next one. The model has no separate insertion mark for a section break, so the
+            // break is kept untracked.
+            Some(Box::new(sec))
+        }
+        (Some(sa), None) if ctx.plain_revised => Some(sa.clone()),
+        _ => None,
+    };
+    let fallback = a.runs.first().map(|r| r.props.clone()).unwrap_or_else(|| a.mark.clone());
+    let fallback_b = b.runs.first().map(|r| r.props.formatting()).unwrap_or_else(|| b.mark.formatting());
     let (mut i, mut j) = (0, 0);
     for op in ops {
         match op {
             Op::Same => {
-                // Equal as compared (perhaps up to case or spacing): the revised text, but the
-                // formatting of the run it stands for. For a document revised side that is the
-                // revised run, as issue #3749 prescribes ("Copy unchanged tokens from the revised
-                // paragraph with their own properties"), recording a formatting revision when
-                // `ctx.opts.formatting` is enabled so Reject All restores the original formatting;
-                // a plain-text revised side has no runs to speak of, so the original run's
-                // formatting is kept instead.
-                let old_props = tok_props(ta.get(i), &fallback);
-                let props = if plain_revised {
-                    old_props
-                } else {
-                    let mut p_b = tok_props(tb.get(j), &fallback_b);
-                    p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
-                    p_b
-                };
-                put(&mut p, tb.get(j), &props);
+                let (tok_a, tok_b) = (ta.get(i), tb.get(j));
+                match (tok_a, tok_b) {
+                    (Some(Tok::Text { text: text_a, runs: runs_a }), Some(Tok::Text { text: text_b, runs: runs_b })) if text_a == text_b => {
+                        emit_paired_runs(&mut p, text_b, runs_a, runs_b, |raw_a, raw_b| same_token_props(doc, raw_a, raw_b, true, ctx));
+                    }
+                    (_, Some(Tok::Text { text: text_b, runs: runs_b })) => {
+                        let old_props = tok_raw_props(tok_a, &fallback);
+                        emit_tok_runs(&mut p, text_b, runs_b, |raw_b| same_token_props(doc, &old_props, raw_b, true, ctx));
+                    }
+                    _ => {
+                        let old_props = tok_raw_props(tok_a, &fallback);
+                        let raw_b = tok_raw_props(tok_b, &fallback_b);
+                        let props = same_token_props(doc, &old_props, &raw_b, tok_b.is_some(), ctx);
+                        put(&mut p, tok_b, &props);
+                    }
+                }
                 i += 1;
                 j += 1;
             }
             Op::Del => {
-                if let Some(Tok::Text { text, runs }) = ta.get(i) {
-                    emit_tok_runs(&mut p, text, runs, |props_a| CharProps { ins: None, del: Some(ctx.del), fmt_change: None, ..props_a.clone() });
+                let tok = ta.get(i);
+                if let Some(Tok::Text { text, runs }) = tok {
+                    emit_tok_runs(&mut p, text, runs, |props_a| {
+                        let mut props = props_a.clone();
+                        props.del.get_or_insert(ctx.del);
+                        props
+                    });
                 } else {
-                    let props = tok_props(ta.get(i), &fallback);
-                    put(&mut p, ta.get(i), &CharProps { del: Some(ctx.del), ..props });
+                    let mut props = tok_raw_props(tok, &fallback);
+                    props.del.get_or_insert(ctx.del);
+                    put(&mut p, tok, &props);
                 }
                 i += 1;
             }
             Op::Ins => {
-                if let Some(Tok::Text { text, runs }) = tb.get(j) {
+                let tok = tb.get(j);
+                if let Some(Tok::Text { text, runs }) = tok {
                     emit_tok_runs(&mut p, text, runs, |props_b| CharProps { ins: Some(ctx.ins), del: None, fmt_change: None, ..props_b.clone() });
                 } else {
-                    let props = tok_props(tb.get(j), &fallback);
-                    put(&mut p, tb.get(j), &CharProps { ins: Some(ctx.ins), ..props });
+                    let props = tok_props(tok, &fallback_b);
+                    put(&mut p, tok, &CharProps { ins: Some(ctx.ins), ..props });
                 }
                 j += 1;
             }
         }
     }
+    p.normalize();
     p
 }

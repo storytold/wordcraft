@@ -3669,6 +3669,193 @@ fn language_document_scope_is_refused_under_protection() {
     }
 }
 
+/// #5861: Verifies that Op::Del preserves another author's existing deletion revision.
+#[test]
+fn compare_word_diff_put_del_preserves_existing_deletion_author() {
+    let mut orig = Document::from_text("keep gone changed");
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Delete,
+        author: "Alice".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(5, 10, &|c| c.del = Some(0));
+    }
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"text": "keep revised"})).unwrap();
+    let p = s.doc.body[0].as_para().unwrap();
+    let gone = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("gone")).unwrap();
+    assert_eq!(gone.1.del, Some(0));
+}
+
+#[test]
+fn compare_formatting_off_edited_para_keeps_revised_formatting() {
+    let mut orig = Document::from_text("keep old");
+    {
+        let p = orig.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.props.style = Some("Normal".into());
+    }
+    let mut s = Session::new(orig);
+
+    let mut rev = Document::from_text("keep new");
+    {
+        let p = rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.props.style = Some("Heading1".into());
+        p.mark.bold = Some(true);
+        let _ = p.format(0, p.len(), &|c| c.bold = Some(true));
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-fmt-off-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "formatting": false})).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.props.style.as_deref(), Some("Heading1"));
+    assert!(p.props.fmt_change.is_none());
+    assert_eq!(p.mark.bold, Some(true));
+    assert!(p.mark.fmt_change.is_none());
+    let keep = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("keep")).unwrap();
+    assert_eq!(keep.1.bold, Some(true));
+    assert!(keep.1.fmt_change.is_none());
+}
+
+#[test]
+fn compare_revised_only_section_break_strips_foreign_fmt_change() {
+    let orig = Document::from_text("keep old");
+    let mut s = Session::new(orig);
+
+    let mut rev = Document::from_text("keep new");
+    rev.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "ForeignAuthor".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    {
+        let p = rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let sec = wordcraft_doc::section::SectionProps {
+            fmt_change: wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::section::SectionProps::default()),
+            ..Default::default()
+        };
+        p.section = Some(Box::new(sec));
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-sec-fmt-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let p = s.doc.body[0].as_para().unwrap();
+    assert!(p.section.as_ref().is_some_and(|sec| sec.fmt_change.is_none()));
+}
+
+/// Compare `orig` against `rev` (saved to a temp docx) and return the session.
+fn compare_docs_for_revision_tests(orig: Document, rev: &Document, tag: &str) -> Session {
+    let mut s = Session::new(orig);
+    let path = std::env::temp_dir().join(format!("wc-compare-{tag}-{}.docx", std::process::id()));
+    crate::io::save_path(&path, rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    s
+}
+
+/// A tracked insertion on the start of a word ("un" of "unhappy") stays on those bytes: with
+/// another edit in the paragraph, Reject All removes "un" but keeps "happy".
+#[test]
+fn compare_revision_on_word_prefix_does_not_spread_to_the_word_insert() {
+    let mut orig = Document::from_text("unhappy world");
+    orig.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Alice", ""));
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(0, 2, &|c| c.ins = Some(0));
+    }
+    let mut rev = Document::from_text("unhappy there");
+    rev.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Alice", ""));
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        let _ = p.format(0, 2, &|c| c.ins = Some(0));
+    }
+    let mut s = compare_docs_for_revision_tests(orig, &rev, "prefix-ins");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "happy world");
+}
+
+/// A tracked deletion on a word prefix stays on those bytes: Accept All keeps the rest.
+#[test]
+fn compare_revision_on_word_prefix_does_not_spread_to_the_word_delete() {
+    let mut orig = Document::from_text("unhappy world");
+    orig.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Alice", ""));
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(0, 2, &|c| c.del = Some(0));
+    }
+    let mut rev = Document::from_text("unhappy there");
+    rev.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Alice", ""));
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        let _ = p.format(0, 2, &|c| c.del = Some(0));
+    }
+    let mut s = compare_docs_for_revision_tests(orig, &rev, "prefix-del");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "happy there");
+}
+
+/// A pending deletion is kept on an unchanged token only where the revised side has the text
+/// deleted too: where it is live, Accept All gives the revised document.
+#[test]
+fn compare_pending_deletion_is_dropped_where_revised_text_is_live() {
+    let mut orig = Document::from_text("keep gone old");
+    orig.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Alice", ""));
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(5, 10, &|c| c.del = Some(0));
+    }
+    let rev = Document::from_text("keep gone new");
+    let mut s = compare_docs_for_revision_tests(orig, &rev, "live-del");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "keep gone new");
+}
+
+/// A section break only in the revised file sits on a paragraph mark both files have, so it is
+/// not tracked as an inserted mark: Reject All must keep the paragraph boundary instead of
+/// joining the paragraph with the next one, and Accept All keeps the break.
+#[test]
+fn compare_revised_only_section_break_keeps_paragraph_boundary() {
+    let orig = Document::from_text("keep old\nnext");
+    let mut rev = Document::from_text("keep new\nnext");
+    rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(wordcraft_doc::section::SectionProps::default()));
+
+    let mut rejected = compare_docs_for_revision_tests(orig.clone(), &rev, "sec-reject");
+    rejected.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(rejected.doc.plain_text(StoryRef::Body), orig.plain_text(StoryRef::Body), "Reject All must not merge paragraphs");
+
+    let mut accepted = compare_docs_for_revision_tests(orig, &rev, "sec-accept");
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(accepted.doc.plain_text(StoryRef::Body), rev.plain_text(StoryRef::Body));
+    assert!(accepted.doc.body[0].as_para().unwrap().section.is_some(), "Accept All keeps the added section break");
+}
+
+/// A run boundary inside the revised side's literal text does not map into the original side's
+/// flattened field text: matched text there must not take the revision of a later original run.
+#[test]
+fn compare_literal_side_cut_does_not_pull_revision_from_next_token() {
+    let mut orig = Document::new();
+    orig.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Alice", ""));
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    let field = InlineObject::Field { instr: "QUOTE".into(), result: "abcdef".into(), locked: false, dirty: false, code: false, form: String::new() };
+    p.insert_object(p.len(), field, &CharProps::default()).unwrap();
+    let at = p.len();
+    p.insert_text(at, " old", &CharProps::default()).unwrap();
+    let old_at = p.text.rfind("old").unwrap();
+    p.format(old_at, old_at + 3, &|c| c.ins = Some(0)).unwrap();
+    orig.body = vec![Arc::new(Block::Para(p))];
+
+    let mut rev = Document::from_text("xabcdef new");
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        p.format(5, p.text.len(), &|c| c.bold = Some(true)).unwrap();
+    }
+    let mut s = compare_docs_for_revision_tests(orig, &rev, "literal-cut");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert!(s.doc.plain_text(StoryRef::Body).contains("abcdef"), "matched text must survive Reject All: {:?}", s.doc.plain_text(StoryRef::Body));
+}
+
 /// Verifies that paired CJK paragraphs diff by character by default when within MAX_CHAR_DIFF.
 #[test]
 fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
@@ -3688,6 +3875,39 @@ fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
     assert!(runs.iter().any(|(t, ins, _)| *t == "四" && ins.is_some()), "四 must be marked as inserted");
     assert!(runs.iter().any(|(t, ins, del)| t.contains("会议改到周") && ins.is_none() && del.is_none()));
     assert!(runs.iter().any(|(t, ins, del)| t.contains("下午。") && ins.is_none() && del.is_none()));
+}
+
+/// #5861: an unchanged paragraph keeps another author's pending formatting change, so it stays
+/// rejectable.
+#[test]
+fn compare_unchanged_formatting_keeps_foreign_fmt_change() {
+    let mut orig = Document::from_text("keep old");
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Format,
+        author: "Alice".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    {
+        let p = orig.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.props.style = Some("Heading1".into());
+        p.props.fmt_change =
+            wordcraft_doc::props::PropChange::boxed(0, wordcraft_doc::props::ParaProps { style: Some("Normal".into()), ..Default::default() });
+    }
+    let mut s = Session::new(orig);
+
+    let mut rev = Document::from_text("keep new");
+    rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("Heading1".into());
+    let path = std::env::temp_dir().join(format!("wc-compare-foreign-fmt-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let p = s.doc.body[0].as_para().unwrap();
+    let ch = p.props.fmt_change.as_ref().expect("Alice's pending formatting change must survive");
+    assert_eq!(s.doc.revisions[ch.rev as usize].author, "Alice");
+    assert_eq!(ch.old.style.as_deref(), Some("Normal"));
 }
 
 /// #5861: Verifies that WordBuilder borrows source text and CharProps references without cloning.
