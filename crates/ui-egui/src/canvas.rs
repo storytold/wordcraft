@@ -1061,6 +1061,19 @@ fn secondary_release_at(ctx: &egui::Context, stored_press: Option<(Pos2, f64)>, 
 /// A secondary gesture that moved this far is a drag, not a click: it must not retarget the open
 /// menu or its selection. Both canvas fallbacks and the navigation fallback use this one check so
 /// an out-and-back drag cannot slip through on matching endpoints (#10132 re-review).
+/// Index of the batch's matched secondary release, for the menu's opening touch. Kept as a
+/// separate lookup so `secondary_release_at` keeps its two-point return used by the pairing tests:
+/// dismissal must compare against this release, not a later outside primary release in the batch
+/// (#10132 re-review).
+fn secondary_release_idx(ctx: &egui::Context) -> Option<usize> {
+    ctx.input(|i| {
+        i.events.iter().enumerate().rev().find_map(|(idx, event)| match event {
+            egui::Event::PointerButton { button: egui::PointerButton::Secondary, pressed: false, .. } => Some(idx),
+            _ => None,
+        })
+    })
+}
+
 const SECONDARY_CLICK_MAX_DRAG: f32 = 6.0;
 
 /// Whether a secondary gesture from `press` to `at` was a drag. Uses the largest movement while
@@ -1132,12 +1145,12 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
         if crate::canvas::secondary_drag_exceeded(app, at, press) {
             return None;
         }
-        Some(ContextAsk::AtPointer(at))
+        Some(ContextAsk::AtPointerTouched(at, secondary_release_idx(ui.ctx())?))
     });
     // Read Mode has no tool pass, so no `PageBody` sets the selection before the menu opens. Both
     // a fresh right click and the fallback that moves the open menu must select the clicked text,
     // or Copy and Lookup act on stale text. Hit-test the reading columns' own geometry.
-    if let Some(ContextAsk::AtPointer(at)) = ask {
+    if let Some(ContextAsk::AtPointer(at)) | Some(ContextAsk::AtPointerTouched(at, _)) = ask {
         let pages = reading::reading_pages(layout, columns, zoom, metrics.column_gap, app.canvas.reading.column, crate::i18n::current().rtl());
         input::select_secondary_text(app, layout, &pages, at);
     }
@@ -1455,12 +1468,14 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         if app.canvas.secondary_popup_presses.contains(&press) {
             return None;
         }
-        if !out.canvas.response.rect.contains(at) || app.row_menu_body_contains(ui.ctx(), at) {
+        // A popup that opened during the hold must own the release: Read Mode already rejects a
+        // press/release under an overlay, so Page View must too (#10132 re-review).
+        if !out.canvas.response.rect.contains(at) || app.row_menu_body_contains(ui.ctx(), at) || app.popup_over_document_contains(ui.ctx(), at) {
             return None;
         }
         // Both press and release must start on the document, not on the ribbon (#10132 review
         // 6322943177). A stationary click on the document keeps both inside the canvas.
-        if !out.canvas.response.rect.contains(press) || app.row_menu_body_contains(ui.ctx(), press) {
+        if !out.canvas.response.rect.contains(press) || app.row_menu_body_contains(ui.ctx(), press) || app.popup_over_document_contains(ui.ctx(), press) {
             return None;
         }
         // A secondary drag must not retarget the menu; only a stationary click qualifies
@@ -1472,7 +1487,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         // fallback moves the menu on a second right click, so do the same here or menu commands
         // would act on the first click's text.
         input::select_secondary_text(app, &layout, &out.pages, at);
-        Some(ContextAsk::AtPointer(at))
+        Some(ContextAsk::AtPointerTouched(at, secondary_release_idx(ui.ctx())?))
     });
     context_menu::show(app, ui, &out.canvas.response, ask);
 }

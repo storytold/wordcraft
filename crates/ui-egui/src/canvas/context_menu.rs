@@ -16,6 +16,10 @@ use crate::WordApp;
 pub(crate) enum ContextAsk {
     /// At a point on screen: a right click, or the equation strip's lower left corner.
     AtPointer(Pos2),
+    /// A right click whose matched secondary release index is known. The index, not the last
+    /// release of any button in the batch, is the opening touch dismissal must compare against
+    /// (#10132 re-review): an outside left release later in the same batch must still close it.
+    AtPointerTouched(Pos2, usize),
     /// Below the caret: the Menu key, Shift+F10 or `ui.contextMenu`.
     AtCaret,
 }
@@ -68,9 +72,13 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
     let mut open = app.canvas.context_menu_open;
     // A pointer ask opens or moves the menu at this pass's secondary release. Remember that
     // event's index so dismissal compares against it, not an earlier release in the same batch
-    // (#10132 review). A keyboard ask (AtCaret) has no release to touch.
-    if matches!(ask, Some(ContextAsk::AtPointer(_))) {
-        app.canvas.context_menu_touch = touch_index(ui.ctx());
+    // (#10132 review). A fallback that paired the exact release passes it in `AtPointerTouched`;
+    // other producers (the equation strip's primary opener) fall back to the last release.
+    // A keyboard ask (AtCaret) has no release to touch.
+    match ask {
+        Some(ContextAsk::AtPointerTouched(_, idx)) => app.canvas.context_menu_touch = Some(idx),
+        Some(ContextAsk::AtPointer(_)) => app.canvas.context_menu_touch = touch_index(ui.ctx()),
+        _ => {}
     }
     match ask {
         Some(ContextAsk::AtCaret) => {
@@ -81,7 +89,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
             }
             open = true;
         }
-        Some(ContextAsk::AtPointer(p)) => {
+        Some(ContextAsk::AtPointer(p)) | Some(ContextAsk::AtPointerTouched(p, _)) => {
             app.canvas.context_menu_at = Some(p);
             app.canvas.context_menu_pointer = true;
             // The equation strip's menu is the equation's own: it has no proofing rows.

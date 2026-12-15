@@ -129,6 +129,44 @@ fn move_before(shown: &[usize], items: &[(Path, u8, String)], moved: &ReorderMov
     remaining.get(moved.to).map(|i| json!(items[*i].0.0)).unwrap_or(Value::Null)
 }
 
+/// The collapsed headings' old paths paired with their containing top-level block, captured
+/// before a path-shifting command. A move/cut/delete reorders, removes, or inserts `Arc<Block>`s
+/// but leaves the surviving ones identical, so the pointer is a stable identity for the heading
+/// the reader collapsed. Unlike `(level, text, occurrence)` it survives level changes, generated
+/// numbering and equal-heading reordering (#10132 re-review). A heading inside a table contributes
+/// its full path; the containing block's new index is used and the nested suffix is preserved.
+fn collapsed_block_ptrs(app: &WordApp) -> Vec<(Path, *const wordcraft_doc::Block)> {
+    app.ui.nav_collapsed
+        .iter()
+        .filter_map(|p| {
+            let top = usize::try_from(*p.0.first()?).ok()?;
+            app.session.doc.body.get(top).map(|b| (p.clone(), std::sync::Arc::as_ptr(b) as *const wordcraft_doc::Block))
+        })
+        .collect()
+}
+
+/// Re-key the captured heading paths to their blocks' new positions. Surviving blocks follow
+/// their identity; a cut or deleted block has no pointer in the new body and drops its state.
+/// Removals and insertions are separate passes so a swap cannot have one heading's new path
+/// erased as another's old path, and nested suffixes are kept (#10132 re-review).
+fn remap_collapsed_after_edit(app: &mut WordApp, before: &[(Path, *const wordcraft_doc::Block)]) {
+    let remapped: Vec<(Path, Path)> = before
+        .iter()
+        .filter_map(|(old, ptr)| {
+            let top = app.session.doc.body.iter().position(|b| std::sync::Arc::as_ptr(b) as *const wordcraft_doc::Block == *ptr)?;
+            let mut new = Path::top(top);
+            new.0.extend_from_slice(&old.0[1..]);
+            Some((old.clone(), new))
+        })
+        .collect();
+    for (old, _) in before {
+        app.ui.nav_collapsed.remove(old);
+    }
+    for (_, new) in remapped {
+        app.ui.nav_collapsed.insert(new);
+    }
+}
+
 /// The secondary release in this pass, when a context menu was opened by a right click. A
 /// collection's context request reports the row's rect, not the pointer: anchoring at that rect
 /// puts the menu at the row's left edge instead of under the pointer the user clicked.
@@ -219,6 +257,17 @@ fn set_section_menu_touch(ctx: &egui::Context, id: egui::Id, touch: Option<usize
 /// dismissal (#10132 re-review).
 pub(crate) fn clear_section_menu_touch(ctx: &egui::Context, id: egui::Id) {
     ctx.data_mut(|d| d.remove::<Option<usize>>(id.with("opening_touch")));
+}
+
+/// The key that binds an open Section menu to the exact document/outline it opened on. The
+/// document id and revision distinguish a document swap and an in-place reorder that leave the
+/// heading tuples unchanged; the tuples themselves cover ordinary outline edits (#10132 review).
+fn section_menu_key(app: &WordApp, items: &[(Path, u8, String)]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    app.session.document_id().hash(&mut hasher);
+    app.session.rev().hash(&mut hasher);
+    items.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// a primary click on a heading is swallowed instead of closing the menu.
@@ -486,13 +535,16 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     // must lie on that row and be close together. A drag from the search field onto a heading has
     // a press outside every row and must not open the Section menu (#10132 review finding 4907628739).
     if asked.is_none()
+        && !app.modal_open()
         && section_menu_open(ctx, menu_id)
         && let Some((release_idx, at)) = secondary
         && !app.row_menu_body_contains(ui.ctx(), at)
+        && !app.popup_over_document_contains(ui.ctx(), at)
         && let Some(press) = secondary_press_before(ctx, release_idx).map(|(_, p)| p).or_else(|| held_secondary_press(app, ctx, release_idx))
         && !app.canvas.secondary_popup_presses.contains(&press)
         && !crate::canvas::secondary_drag_exceeded(app, at, press)
         && !app.row_menu_body_contains(ui.ctx(), press)
+        && !app.popup_over_document_contains(ui.ctx(), press)
         && let Some(shown) = out.shown.iter().find(|shown| shown.rect.contains(at) && shown.rect.contains(press))
         && let Some((path, ..)) = items.get(shown.key)
     {
@@ -502,26 +554,29 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         && let Some((path, ..)) = items.get(after.key)
     {
         let before = move_before(&outline.shown, &items, &after);
-        let _ = app.run("nav.move", json!({"path": path.0, "before": before}));
+        let collapsed = collapsed_block_ptrs(app);
+        if app.run("nav.move", json!({"path": path.0, "before": before})).is_ok() {
+            remap_collapsed_after_edit(app, &collapsed);
+        }
         app.canvas.focus_page(ctx);
     }
-    // Bind the menu's validation key to the document as well as the outline. Two documents can
-    // share identical heading paths across a `sync_document` that leaves this menu stored; without
-    // the document id the old path passes validation and the action hits the new document
-    // (#10132 review finding, Section menu identity).
-    let outline_key = {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        app.session.document_id().hash(&mut hasher);
-        items.hash(&mut hasher);
-        hasher.finish()
-    };
+    let outline_key = section_menu_key(app, &items);
     if let Some((path, picked)) = heading_menu(ui, tl!("Section"), &out.response, asked, menu_id, outline_key)
         && items.iter().any(|(item, ..)| item == &path)
     {
         // The menu takes focus away from the canvas; give it back so Command+C copies a section
         // selected by the menu (the V1.12 fix). Resolve by path, so an outline edit while the
         // menu was open cannot redirect a destructive action to another heading (#10132 review).
-        let _ = app.run(picked, json!({"path": path.0}));
+        // Cut/delete/move shift paragraph paths; promote/demote change only the level and leave
+        // paths alone. Capture block identity before the command so collapse follows its heading
+        // without depending on level, generated numbering or equal-heading order (#10132 re-review).
+        let shifts_paths = matches!(picked, "nav.cut" | "nav.remove" | "nav.move");
+        let collapsed = shifts_paths.then(|| collapsed_block_ptrs(app));
+        if app.run(picked, json!({"path": path.0})).is_ok()
+            && let Some(collapsed) = collapsed
+        {
+            remap_collapsed_after_edit(app, &collapsed);
+        }
         app.canvas.focus_page(ctx);
     }
     if let Some((path, ..)) = go.and_then(|i| items.get(i)) {
@@ -936,6 +991,84 @@ mod tests {
         assert_eq!(h.state().session.document_id(), id_before, "an in-place edit keeps the document id");
         h.run_steps(3);
         assert!(h.query_by_label("Select Section").is_none(), "an outline change dismisses the stale section menu");
+    }
+
+    /// A whole-section move shifts the paths of the headings it passes. Collapse state is stored
+    /// by path, so it must be re-keyed to the same heading after a successful move (#10132
+    /// re-review). The body is reordered directly here: the engine's `nav.move` lives on the
+    /// core branch, not this UI-only one, so the test drives the remap against the resulting
+    /// document rather than through an unregistered command.
+    #[test]
+    fn collapse_state_follows_its_heading_after_a_move() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
+        app.ui.nav_collapsed.insert(Path::top(0));
+        let collapsed = collapsed_block_ptrs(&app);
+        // Move the Leaf section before Parent (take it out and insert at the front), shifting
+        // Parent from [0] to [1] and Child from [1] to [2]. The Arc blocks survive the reorder.
+        let leaf = app.session.doc.body.remove(2);
+        app.session.doc.body.insert(0, leaf);
+        remap_collapsed_after_edit(&mut app, &collapsed);
+        let after = nav_headings(&app.session.doc);
+        let parent = after.iter().find(|(_, _, text)| text == "Parent heading").expect("the parent survived");
+        assert_eq!(parent.0, Path::top(1), "Parent moved down one paragraph");
+        assert!(app.ui.nav_collapsed.contains(&parent.0), "collapse state follows Parent to its new path");
+        assert!(!app.ui.nav_collapsed.contains(&Path::top(0)), "the old path no longer means Parent");
+        assert!(!app.ui.nav_collapsed.contains(&Path::top(2)), "Leaf did not inherit Parent's collapse");
+    }
+
+    /// Two equal-labelled headings swap places. A text+occurrence identity cannot tell which one
+    /// the reader collapsed and would move the state to the other; the block pointer keeps it on
+    /// the original heading (#10132 re-review).
+    #[test]
+    fn collapse_follows_the_original_of_two_equal_headings() {
+        let para = |text: &str, style: &str| para_block(Paragraph::with_text(text, CharProps::default()).styled(style));
+        let mut doc = Document::new();
+        doc.body = vec![para("Same", "Heading1"), para("A child", "Heading2"), para("Same", "Heading1"), para("B child", "Heading2")];
+        let mut app = WordApp::new(wordcraft_engine::Session::new(doc), crate::Services::default());
+        app.ui.nav_collapsed.insert(Path::top(0));
+        let collapsed = collapsed_block_ptrs(&app);
+        app.session.doc.body.swap(0, 2);
+        remap_collapsed_after_edit(&mut app, &collapsed);
+        assert!(app.ui.nav_collapsed.contains(&Path::top(2)), "collapse follows the original block, now at [2]");
+        assert!(!app.ui.nav_collapsed.contains(&Path::top(0)), "the equal-labelled heading that slid in did not inherit it");
+    }
+
+    /// Two collapsed headings swap positions. Removing every old path before inserting any new
+    /// one keeps both records: inserting one heading's new path first would otherwise be erased
+    /// when the other's old path (the same path) is removed (#10132 re-review).
+    #[test]
+    fn collapse_survives_two_headings_swapping_paths() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
+        app.ui.nav_collapsed.insert(Path::top(0));
+        app.ui.nav_collapsed.insert(Path::top(2));
+        let collapsed = collapsed_block_ptrs(&app);
+        // Swap Parent [0] and Leaf [2]; Child [1] stays.
+        let parent = app.session.doc.body.remove(0);
+        let leaf = app.session.doc.body.remove(1);
+        app.session.doc.body.insert(0, leaf);
+        app.session.doc.body.insert(2, parent);
+        remap_collapsed_after_edit(&mut app, &collapsed);
+        assert_eq!(app.ui.nav_collapsed.len(), 2, "both collapse records survive the swap");
+        assert!(app.ui.nav_collapsed.contains(&Path::top(0)), "the block that was at [2] keeps its collapse at [0]");
+        assert!(app.ui.nav_collapsed.contains(&Path::top(2)), "the block that was at [0] keeps its collapse at [2]");
+    }
+
+    /// Equal headings keep the same outline tuple when a command swaps them. The document
+    /// revision must still change so a stored Section menu is invalidated rather than acting on
+    /// the heading that moved into its old path (#10132 re-review). `section_menu_key` is the
+    /// validation key the menu stores; it must reflect a revision bump even when the tuples don't
+    /// change.
+    #[test]
+    fn a_section_reorder_changes_the_menu_validation_revision() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(outline_doc()), crate::Services::default());
+        let items = nav_headings(&app.session.doc);
+        let key_before = section_menu_key(&app, &items);
+        // A reorder can leave the heading tuples byte-for-byte equal. The revision bump is the
+        // only witness, so the key must move with it.
+        app.session.touch();
+        assert_eq!(nav_headings(&app.session.doc), items, "the outline tuples are unchanged");
+        let key_after = section_menu_key(&app, &items);
+        assert_ne!(key_after, key_before, "the outline-key revision witnesses the reorder");
     }
 
     /// Two documents with identical outlines must not share an open Section menu: the stored path

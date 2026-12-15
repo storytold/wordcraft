@@ -446,9 +446,20 @@ pub(crate) fn select_secondary_text(app: &mut WordApp, layout: &DocLayout, pages
         app.session.set_selection(wordcraft_engine::Selection::caret(pos));
         // A reading menu is a reading menu: Copy must act on the word that was right-clicked.
         // Leave a caret in Page View, but in Read Mode select the trimmed word at that caret so
-        // `edit.copy` has a non-collapsed range to copy (#10132 re-review).
+        // `edit.copy` has a non-collapsed range to copy (#10132 re-review). A click in the blank
+        // margin still hits the nearest caret; only widen it to a word when the pointer actually
+        // lies in that word's laid-out rect, so Copy never targets text the user did not click
+        // (#10132 re-review).
         if app.session.view.read_mode
             && let Some((from, to)) = wordcraft_engine::cmd::review::thesaurus_word(&app.session)
+            && layout
+                .selection_rects(&app.session.doc, &from, &to, page)
+                .into_iter()
+                .any(|(pi, r)| {
+                        pi == page
+                            && r.y - 3.0 <= point.y && point.y <= r.y + r.h + 3.0
+                            && r.x - 6.0 <= point.x && point.x <= r.x + r.w + 6.0
+                    })
         {
             app.session.set_selection(wordcraft_engine::Selection { anchor: from, focus: to });
         }
