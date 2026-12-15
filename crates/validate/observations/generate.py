@@ -1290,7 +1290,19 @@ def span_manifest_cases():
     yield ('N9 cached companion depth', 'src/lib.rs', '#[path="s.rs"] mod s; mod n1;\n' + SPAN_TARGET, chain)
 
 
-def span_manifest_self_test(lib, span_sources):
+def read_sources(root):
+    """Snapshot the audited inputs and their test support, as rustc compiles
+    them: raw UTF-8 bytes, never universal-newline text, so a CR or CRLF in a
+    pinned file changes its manifest hash (#10829 M-1). The recognizer reads
+    only supplied bytes and refuses module/include edges it cannot inspect."""
+    sources = {p.name: p.read_bytes().decode('utf-8') for p in (root/'src').glob('*.rs')}
+    span_sources = {f'src/{name}': text for name, text in sources.items()}
+    span_sources.update({p.relative_to(root).as_posix(): p.read_bytes().decode('utf-8')
+                         for p in (root/'tests/common').glob('*.rs')})
+    return sources, span_sources
+
+
+def span_manifest_self_test(lib, span_sources, root):
     """Companions are admitted only by exact (path, sha256) match against the
     tracked manifest. Drift in one byte of a pinned file, direct or transitive,
     refuses R18; restoring the byte admits it again."""
@@ -1363,6 +1375,28 @@ def span_manifest_self_test(lib, span_sources):
         source = span_sources[path]
         assert f'#[path = "{target}"]' in source, f'G2 leading-.. control moved: {path}'
         assert read_fn_spans(['fn_spans', source, None, path, span_sources])[2] is False, f'G2 leading .. in {path}'
+
+    # M-1: the snapshot hashes the bytes rustc compiles. A CR or CRLF where a
+    # pinned file has LF changes the hash and refuses; restoring LF admits.
+    with tempfile.TemporaryDirectory() as scratch:
+        scratch = Path(scratch)
+        for part in ('src', 'tests/common'):
+            (scratch/part).mkdir(parents=True)
+            for file in (root/part).glob('*.rs'):
+                shutil.copyfile(file, scratch/part/file.name)
+        assert read_sources(scratch)[1] == span_sources, 'M-1 snapshot copy differs'
+        target = scratch/'src/contract_tests.rs'
+        pinned = target.read_bytes()
+        assert b'\r' not in pinned and b'\n' in pinned, 'M-1 pinned file is not LF'
+        for label, newline in (('CRLF', b'\r\n'), ('lone CR', b'\r')):
+            target.write_bytes(pinned.replace(b'\n', newline, 1))
+            carried = read_sources(scratch)[1]
+            assert read_fn_spans(['fn_spans', lib, 'check_rels', 'src/lib.rs', carried])[2] is True, f'M-1 {label}'
+            refuses(f'M-1 {label} in a pinned companion', carried)
+            target.write_bytes(pinned)
+            restored = read_sources(scratch)[1]
+            assert read_fn_spans(['fn_spans', lib, 'check_rels', 'src/lib.rs', restored])[2] is False, f'M-1 {label} restored'
+            assert r18(restored) == pristine, f'M-1 {label} restored: R18 edit changed'
 
     for label, path, source, snapshot in span_manifest_cases():
         assert read_fn_spans(['fn_spans', source, 'check_rels', path, snapshot])[2] is True, label
@@ -1780,7 +1814,7 @@ def self_test(sources, rows, jobs=1, timings=False):
     artifact_self_test()
     mutations=checked_mutations(span_sources)
     replace_in_fn_self_test(checked_mutations())
-    span_manifest_self_test(sources['lib.rs'], span_sources)
+    span_manifest_self_test(sources['lib.rs'], span_sources, Path(__file__).resolve().parents[1])
     controls=checked_controls(sources)
     if jobs == 1:
         results={label: reject_mutation(sources, label, case) for label, case in mutations.items()}
@@ -1837,7 +1871,7 @@ def main():
     if args.no_verify != (args.shard is not None) or (args.shard is not None and (not args.self_test or args.check)):
         parser.error('--no-verify is only for --self-test --shard i/n workers without --check')
     root=Path(__file__).resolve().parents[1]
-    sources={p.name:p.read_text() for p in (root/'src').glob('*.rs')}
+    sources, span_sources=read_sources(root)
     start=time.perf_counter()
     if args.shard is not None:
         index, count=args.shard
