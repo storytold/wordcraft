@@ -39,14 +39,14 @@ Table Sort refuses tables with vertically merged cells before moving any rows (#
 | Number | Value | Kind |
 | --- | --- | --- |
 | Ribbon/menu catalog coverage | **517 / 529 (97.7%)** | measured (`cargo xtask parity` → [`docs/parity-checklist.md`](docs/parity-checklist.md)) |
-| **Feature breadth** (weighted, incl. dialog options, styles, languages beyond the ribbon) | **~85%** (was ~80%) | estimated (2026-11-28): 105 dialog names (`106` routes), 29 UI languages + English, 10 built-in proofing languages |
+| **Feature breadth** (weighted, incl. dialog options, styles, languages beyond the ribbon) | **~85%** (was ~80%) | estimated (2026-11-28): 105 dialog names (`106` routes), 29 UI languages + English, 10 built-in + installed proofing languages |
 | **Ready for real work** (full target) | **~63%** (58–66%; was ~60%) | estimated (2026-11-28), additive weighted sum over the dimensions |
 | **Mainstream practitioner** | **~56%** (was ~55%) | estimated (2026-11-28): weekly-work depth × discounts for interaction (×0.93), stability (×0.87), file exchange (×0.92) |
 | **Essentials user** | **~62%** (was ~63%) | estimated (2026-11-28): core-feature depth × discounts for launch (×0.90), discoverability (×0.93), opening received files (×0.92) |
 | Remaining to **beta** | **~175–275 h** of Opus 5.5 agent wall-clock (#8994/#10029 + gaps #1–#7) | estimated (2026-11-28) |
 | Remaining to **full parity** with Word desktop | **~775–1,300 h** (70–80% parallelizable) | estimated (2026-11-28) |
 | Commands / tests / code | 686 engine commands · 7,595 `#[test]` + 5 `proptest!` blocks · ~466,300 lines of Rust (466,329) | measured (source, 2026-12-14) |
-| Releases | v0.21.0 (2026-12-09): signed macOS universal DMG, Windows MSI x64/x86/arm64, Linux AppImage/deb/rpm/Flatpak, FreeBSD, web | measured |
+| Releases | v0.21.0 (2026-12-09): signed macOS universal DMG, Windows MSI x64/arm64, Linux AppImage/deb/rpm/Flatpak, FreeBSD, web | measured |
 
 Hours are calibrated from this repo's PRs (equations #191: ~9.7k lines in ~5 h; `.doc` reader
 #145: ~4.5k lines in ~10 h; layout fidelity PRs run 5–10× slower per line). See
