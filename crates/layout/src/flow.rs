@@ -124,6 +124,13 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         pb.frame_column = None;
         return true;
     }
+    // A break before it moves it on to the next page, as it moves a paragraph in the flow; the
+    // frames before it on the page are no content above it (#8577).
+    if ctx.doc.styles.resolve_para(&p.props).page_break_before && !pb.at_page_top() {
+        pb.new_page(block, body_top);
+    }
+    // Its fields show the page it stands on, also after text that ended with a break (#11014).
+    ctx.fields.page = pb.number;
     let width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
     let label = ctx.next_label(p);
     let page = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };

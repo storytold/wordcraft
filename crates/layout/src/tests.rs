@@ -23632,6 +23632,53 @@ fn a_body_frame_anchored_down_the_page_and_across_the_margin_goes_where_its_fram
     }
 }
 
+/// A frame placed on the page after a page break stands on the new page and its PAGE field shows
+/// that page's number: after a paragraph ending in a break, and with a break before it of its own
+/// (#11014), whether it is anchored to the margin or the page across.
+#[test]
+fn a_page_placed_frame_after_a_break_is_on_the_next_page_and_shows_its_number() {
+    crate::test_fonts();
+    use wordcraft_doc::props::TextFrame;
+    let brk = wordcraft_doc::para::PAGE_BREAK;
+    for h_anchor in ["margin", "page"] {
+        for break_in_text in [true, false] {
+            let text = if break_in_text { format!("Body{brk}") } else { "Body".to_string() };
+            let body = wordcraft_doc::Paragraph::with_text(&text, Default::default());
+            let mut framed = wordcraft_doc::Paragraph::with_text("Page ", Default::default());
+            let n = framed.len();
+            framed
+                .insert_object(
+                    n,
+                    InlineObject::Field {
+                        instr: "PAGE".into(),
+                        result: String::new(),
+                        locked: false,
+                        dirty: false,
+                        code: false,
+                        form: String::new(),
+                    },
+                    &Default::default(),
+                )
+                .unwrap();
+            framed.props.page_break_before = Some(!break_in_text);
+            framed.props.frame = Some(TextFrame {
+                w: Some(150.0),
+                x: 100.0,
+                y: 200.0,
+                h_anchor: h_anchor.into(),
+                v_anchor: "page".into(),
+                wrap: "notBeside".into(),
+                ..Default::default()
+            });
+            let mut d = Document::new();
+            d.body = vec![wordcraft_doc::para_block(body), wordcraft_doc::para_block(framed)];
+            let l = lay(&d);
+            let (shown, _) = shown_and_ranges(&l, 1);
+            assert_eq!(shown, [vec![], vec!["2".to_string()]], "{h_anchor} frame, break in the text before it: {break_in_text}");
+        }
+    }
+}
+
 /// Body text after a page-anchored text frame wraps around the frame as its wrap mode says:
 /// below it for `notBeside`, beside it for `around`.
 #[test]
