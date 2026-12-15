@@ -389,7 +389,9 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 if above {
                     edges.up = (y + lead - prev_end).max(0.0);
                 }
+                let pushed = items.len();
                 prev_end = push_para(&mut items, (story, &path), &pl, (0, pl.lines.len()), (0.0, y + lead), width, edges);
+                shade_to_cell_edges(items.get_mut(pushed..).unwrap_or_default(), &pl, width, cell_edges);
                 joint = Joint::after(&pl, (0, pl.lines.len()), i, (0.0, y + lead), edges.bottom).filter(|_| mark_hidden && !shows_nothing).or(joint);
                 // Pictures, shapes and text boxes: drawn, their areas and text boxes' text.
                 if !p.objects.is_empty() {
@@ -858,6 +860,7 @@ impl Joint {
         }
         let mut para = p.clone();
         para.props.space_before = Some(0.0);
+        para.props.space_before_lines = Some(0.0);
         para.props.space_before_auto = Some(false);
         ctx.joined = Some(Joining::new(para.rev, 0.0));
         let (gap, areas) = self.fit(ctx, &para, width, table);
@@ -896,6 +899,32 @@ impl TakenUp {
         let Some(t) = taken else { return y + after };
         ctx.joined = outer;
         y.max(t.joint.bottom()) + after
+    }
+}
+
+/// In a cell (`cell_edges`), shading that reaches the text column's edge runs on over the cell
+/// margin to the cell's edge, so the cell's own fill doesn't show beside it (Word). A side with a
+/// border keeps its shading inside the border (Word). Other fills are left alone.
+fn shade_to_cell_edges(items: &mut [Placed], pl: &ParaLayout, width: f32, cell_edges: Option<(f32, f32)>) {
+    let (Some((left, right)), Some(shade)) = (cell_edges, pl.rp.shading) else { return };
+    let b = pl.rp.borders.unwrap_or_default();
+    let left = b.left.is_none_or(|l| !l.is_visible()).then_some(left);
+    let right = b.right.is_none_or(|r| !r.is_visible()).then_some(right);
+    for it in items {
+        let Placed::Fill { rect, color } = it else { continue };
+        if *color != shade {
+            continue;
+        }
+        let l = match left {
+            Some(left) if rect.x <= 0.01 => rect.x.min(left),
+            _ => rect.x,
+        };
+        let r = rect.right();
+        let r = match right {
+            Some(right) if r >= width - 0.01 => r.max(right),
+            _ => r,
+        };
+        *rect = Rect::new(l, rect.y, r - l, rect.h);
     }
 }
 
@@ -951,6 +980,66 @@ pub(crate) fn push_para(
         box_rules(items, (cl, ty, cr, by), [tb, bb, b.left, b.right], [e.joined[0] || shared, e.joined[1]]);
     }
     y + h
+}
+
+/// Neighbouring paragraphs with the same shading are one band, as Word draws them (#10496): a
+/// paragraph's shading ([`push_para`]: a fill just before its lines, in their shading colour)
+/// that starts where the one above it ends, with the same colour and sides, is joined to that one,
+/// which reaches down over it. Drawn as two, their anti-aliased edges would meet part way across a
+/// pixel row and leave a faint line. Only lines and border rules may come between the two; the
+/// items of a clip are joined among themselves. `reading` ([`crate::Page::reading`]) loses the
+/// entries of the fills taken out, keeping the order of the rest. The joined fills are marked
+/// and taken out together, so a long run of shaded paragraphs (Web view's one page) costs one pass.
+pub(crate) fn join_shading(items: &mut Vec<Placed>, reading: &mut Vec<usize>) {
+    let shading = |items: &[Placed], k: usize| match (items.get(k), items.get(k + 1)) {
+        (Some(Placed::Fill { rect, color }), Some(Placed::Lines { para, .. })) if para.rp.shading == Some(*color) => Some((*rect, *color)),
+        _ => None,
+    };
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    // The paragraph shading that the next one may join.
+    let mut open: Option<usize> = None;
+    let mut gone = vec![false; items.len()];
+    let mut k = 0;
+    while k < items.len() {
+        if let Some((rect, color)) = shading(items, k) {
+            if let Some(o) = open
+                && let Some(Placed::Fill { rect: above, color: c }) = items.get_mut(o)
+                && *c == color
+                && near(above.x, rect.x)
+                && near(above.w, rect.w)
+                && near(above.bottom(), rect.y)
+            {
+                *above = Rect::new(above.x, above.y, above.w, rect.bottom() - above.y);
+                if let Some(g) = gone.get_mut(k) {
+                    *g = true;
+                }
+                k += 1;
+                continue;
+            }
+            open = Some(k);
+        } else {
+            match items.get_mut(k) {
+                Some(Placed::Lines { .. } | Placed::Rule { .. }) => {}
+                Some(Placed::Clip { items: inner, .. }) => {
+                    join_shading(inner, &mut Vec::new());
+                    open = None;
+                }
+                _ => open = None,
+            }
+        }
+        k += 1;
+    }
+    if !gone.contains(&true) {
+        return;
+    }
+    // The reading places of the fills taken out, in order: each one left moves up past those below it.
+    let mut out: Vec<usize> = reading.iter().zip(&gone).filter(|(_, g)| **g).map(|(r, _)| *r).collect();
+    out.sort_unstable();
+    let mut keep = gone.iter().map(|g| !g);
+    reading.retain(|_| keep.next().unwrap_or(true));
+    reading.iter_mut().for_each(|r| *r = r.saturating_sub(out.partition_point(|o| o < r)));
+    let mut keep = gone.iter().map(|g| !g);
+    items.retain(|_| keep.next().unwrap_or(true));
 }
 
 /// The visible lines of a border box with corners `(x0, y0)` and `(x1, y1)` (`[top, bottom, left,
