@@ -2030,13 +2030,27 @@ impl Document {
     /// out-of-range revision index.
     pub fn remap_fragment_revisions(&mut self, frag: &mut Fragment, src_revisions: &[crate::Revision]) {
         let mut map = BTreeMap::new();
+        let mut move_names: BTreeMap<String, String> = BTreeMap::new();
+        let mut used_move_names: std::collections::BTreeSet<String> = self.revisions.iter().filter_map(|r| r.move_name.clone()).collect();
         let mut rev_id = |r: u32| -> Option<u32> {
             if let Some(&mapped) = map.get(&r) {
                 return Some(mapped);
             }
             let src_rev = src_revisions.get(usize::try_from(r).ok()?)?;
             let next = u32::try_from(self.revisions.len()).ok()?;
-            self.revisions.push(src_rev.clone());
+            let mut imported = src_rev.clone();
+            if let Some(source_name) = &src_rev.move_name {
+                let destination_name = if let Some(name) = move_names.get(source_name) {
+                    name.clone()
+                } else {
+                    let name = (1..).map(|n: u64| format!("move{n}")).find(|n| !used_move_names.contains(n))?;
+                    used_move_names.insert(name.clone());
+                    move_names.insert(source_name.clone(), name.clone());
+                    name
+                };
+                imported.move_name = Some(destination_name);
+            }
+            self.revisions.push(imported);
             map.insert(r, next);
             Some(next)
         };

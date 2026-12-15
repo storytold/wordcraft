@@ -427,12 +427,23 @@ impl ClipHistory {
         // Text plus per-paragraph overhead, plus the picture bytes the fragment keeps alive.
         let paras = text.matches('\n').count().saturating_add(f.blocks.len()).saturating_add(f.parts.len()).saturating_add(1);
         let media = f.media.values().map(|m| m.len()).fold(0, usize::saturating_add);
-        let bytes = text.len().saturating_mul(2).saturating_add(paras.saturating_mul(256)).saturating_add(media);
+        let revision_bytes =
+            revisions.iter().fold(revisions.len().saturating_mul(std::mem::size_of::<wordcraft_doc::Revision>()), |bytes, revision| {
+                [
+                    revision.author.len(),
+                    revision.date.len(),
+                    revision.move_name.as_ref().map_or(0, String::len),
+                    revision.date_utc.as_ref().map_or(0, String::len),
+                ]
+                .into_iter()
+                .fold(bytes, usize::saturating_add)
+            });
+        let bytes = text.len().saturating_mul(2).saturating_add(paras.saturating_mul(256)).saturating_add(media).saturating_add(revision_bytes);
         if bytes > CLIP_ITEM_BYTES || f.blocks.is_empty() {
             return;
         }
         // Copying the same thing again doesn't add a second item.
-        if self.items.first().is_some_and(|i| i.text == text && i.fragment == *f) {
+        if self.items.first().is_some_and(|i| i.text == text && i.fragment == *f && i.source == source && i.revisions.as_slice() == revisions) {
             return;
         }
         self.items.insert(0, ClipItem { fragment: f.clone(), text: text.to_string(), bytes, source, revisions: revisions.to_vec() });
@@ -458,6 +469,41 @@ impl ClipHistory {
                 })
                 .collect(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wordcraft_doc::{Revision, RevisionKind};
+
+    #[test]
+    fn clip_history_deduplication_keeps_revision_provenance() {
+        let fragment = Fragment::from_text("same");
+        let alice = [Revision::new(RevisionKind::Format, "Alice", "")];
+        let bob = [Revision::new(RevisionKind::Format, "Bob", "")];
+        let mut history = ClipHistory::default();
+
+        history.push_from(&fragment, "same", 1, &alice);
+        history.push_from(&fragment, "same", 2, &bob);
+        history.push_from(&fragment, "same", 2, &bob);
+
+        assert_eq!(history.len(), 2);
+        assert_eq!(history.items()[0].source, Some(2));
+        assert_eq!(history.items()[0].revisions[0].author, "Bob");
+        assert_eq!(history.items()[1].source, Some(1));
+        assert_eq!(history.items()[1].revisions[0].author, "Alice");
+    }
+
+    #[test]
+    fn clip_history_budget_includes_revision_strings() {
+        let fragment = Fragment::from_text("same");
+        let revisions = [Revision::new(RevisionKind::Format, "x".repeat(CLIP_ITEM_BYTES), "")];
+        let mut history = ClipHistory::default();
+
+        history.push_from(&fragment, "same", 1, &revisions);
+
+        assert!(history.is_empty());
     }
 }
 
