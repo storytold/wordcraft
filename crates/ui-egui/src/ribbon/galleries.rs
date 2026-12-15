@@ -94,6 +94,8 @@ pub(crate) fn style_tile_image(doc: &Document, id: &str, ppp: f32, dark_page: bo
     for style in doc.styles.chain(id) {
         sample.overlay(&style.chr);
     }
+    // Resolve an unnamed font before the blank preview document can supply its own default.
+    sample.font.get_or_insert_with(|| wordcraft_doc::styles::UNNAMED_FONT.into());
     sample.size = Some(STYLE_SAMPLE_PT);
     sample.size_cs = Some(STYLE_SAMPLE_PT);
 
@@ -420,6 +422,18 @@ mod tests {
             "dark-page Normal tile needs >= 4.5:1 contrast (got {:.2}:1)",
             contrast_ratio(dark_page_paper, dark_page_ink)
         );
+    }
+
+    #[test]
+    fn style_sample_uses_the_page_fallback_when_no_font_is_named() {
+        let mut doc = Document::new();
+        let tile = |doc: &Document| style_tile_image(doc, "Normal", 1.0, false, false);
+        Arc::make_mut(&mut doc.styles).default_chr.font = None;
+        let unnamed = tile(&doc);
+        let paper = paper_color(&unnamed);
+        assert!(unnamed.pixels.iter().any(|&pixel| pixel != paper), "the sample must contain visible letters");
+        Arc::make_mut(&mut doc.styles).default_chr.font = Some(wordcraft_doc::styles::UNNAMED_FONT.into());
+        assert!(unnamed.pixels == tile(&doc).pixels, "the blank preview document must not supply its own default font");
     }
 
     #[test]
