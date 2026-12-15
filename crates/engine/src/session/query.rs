@@ -166,17 +166,22 @@ impl Session {
         self.find.highlights.as_ref().map(|(_, v)| v.as_slice()).unwrap_or(&[])
     }
 
-    /// Whether the markup area beside the page can show balloons: markup shown in Print Layout
-    /// (not Read Mode or pages side by side), comments not listed in the Comments pane instead,
-    /// and Track Changes Options not set to show every revision inline.
-    pub fn balloons_shown(&self) -> bool {
+    /// Whether the view and markup preferences allow margin balloons, ignoring whether the
+    /// Comments pane is currently open.
+    pub fn balloons_available(&self) -> bool {
         let v = &self.view;
         v.show_markup
-            && !v.comments_pane
             && !v.read_mode
             && !v.multi_page
             && v.mode == ViewMode::Print
             && self.prefs.markup.balloons != wordcraft_layout::display::BalloonMode::Inline
+    }
+
+    /// Whether the markup area beside the page can show balloons: markup shown in Print Layout
+    /// (not Read Mode or pages side by side), comments not listed in the Comments pane instead,
+    /// and Track Changes Options not set to show every revision inline.
+    pub fn balloons_shown(&self) -> bool {
+        !self.view.comments_pane && self.balloons_available()
     }
 
     /// Show revisions in balloons, with the balloons on screen: tracked deletions in the body leave

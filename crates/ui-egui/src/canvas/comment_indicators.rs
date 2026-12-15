@@ -8,7 +8,7 @@ use craft::pages::ui::PageBody;
 use craft::ui::contract::{
     Access, Common, Component, Cx, MeasureCx, Name, NoValue, Outcome, PaintUi, PartsCx, Pointer as _, Props as _, Role, Show as _,
 };
-use craft::ui::primitives::{IconSpec, PaintShape};
+use craft::ui::primitives::{IconSpec, PaintShape, StrokeWidth};
 use craft::ui::style::{ComponentStyle, StyleColor, StyleCx};
 use egui::{CornerRadius, Rect, Response, Ui, Vec2, pos2, vec2};
 use serde_json::json;
@@ -123,6 +123,9 @@ impl Component for CommentIndicators {
             if hovered {
                 draw.fill(&PaintShape::Rect(item.rect, corner), style.hover);
             }
+            if item.active {
+                draw.stroke(&PaintShape::Rect(item.rect, corner), StrokeWidth::Medium, style.accent);
+            }
             let color = if item.active { style.accent } else { style.muted };
             let icon_rect = Rect::from_center_size(item.rect.center(), Vec2::splat(style.icon_side));
             draw.icon(icon_rect, &IconSpec::svg(IconId::new("comment")).color(color));
@@ -133,6 +136,7 @@ impl Component for CommentIndicators {
         for item in &self.items {
             let node = access.node(INDICATOR.at(u64::from(item.id)), Role::BUTTON);
             node.name = Name::Text(item.label.clone());
+            node.flags.set(craft::theme::Flags::SELECTED, item.active);
         }
     }
 
@@ -218,6 +222,7 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
         app.session.set_selection(wordcraft_engine::Selection::caret(pos));
         if app.session.view.comments_mode == CommentViewMode::List || app.session.view.comments_pane {
             comment_mark::select_pane_comment(app, id, true);
+            app.canvas.pending_comment_card = Some((app.session.document_id(), id));
         } else {
             super::balloons::select_balloon(app, id);
             comment_mark::announce(app);

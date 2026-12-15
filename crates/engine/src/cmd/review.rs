@@ -49,7 +49,8 @@ pub fn specs() -> Vec<CommandSpec> {
             } else {
                 s.view.show_comments = p::bool(v, "value").unwrap_or(!s.view.show_comments);
             }
-            s.view.comments_pane = s.view.show_comments && s.view.comments_mode == crate::CommentViewMode::List;
+            s.view.comments_pane = s.view.show_comments
+                && (s.view.comments_mode == crate::CommentViewMode::List || !s.balloons_available() || !s.prefs.markup.comments);
             Ok(json!({
                 "shown": s.view.show_comments,
                 "mode": s.view.comments_mode.name(),

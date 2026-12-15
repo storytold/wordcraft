@@ -1758,4 +1758,24 @@ fn hiding_comments_shows_clickable_margin_indicator_that_reopens_and_selects_bal
 
     assert!(h.state().session.view.show_comments, "clicking the indicator re-enables Show Comments");
     assert_eq!(h.state().canvas.selected_balloon(), Some(id), "clicking the indicator selects that comment's balloon");
+
+    // In List mode, a resolved (read-only) comment's indicator exposes its active state via
+    // accessibility and clicking it reveals and focuses the card without requiring edit mode.
+    h.state_mut().run("review.resolveComment", json!({"id": id, "value": true})).unwrap();
+    h.state_mut().run("review.showComments", json!({"mode": "list"})).unwrap();
+    steps(&mut h, 3);
+    let active_indicator = h
+        .query_all_by_role(Role::Button)
+        .find(|n| n.accesskit_node().label().is_some_and(|l| l.contains("Original")))
+        .expect("List mode keeps margin indicator visible");
+    assert_eq!(active_indicator.accesskit_node().is_selected(), Some(true), "active indicator exposes selected state");
+    let at = active_indicator.rect().center();
+
+    // Clear focus, then click the indicator again to verify card-level focus on a read-only card.
+    h.state_mut().canvas.pane_comment = None;
+    click_at(&mut h, at);
+    steps(&mut h, 3);
+    assert_eq!(h.state().canvas.pane_comment, Some((h.state().session.document_id(), id)));
+    let goto = h.get_by_role_and_label(Role::Button, "Go to");
+    assert!(goto.is_focused(), "clicking a List-mode indicator focuses the read-only card's Go to button");
 }

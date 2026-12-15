@@ -131,6 +131,8 @@ pub struct CanvasState {
     pub(crate) comment_draft_id: Option<u32>,
     /// `(document_id, comment_id)` whose edit field in the Comments pane should receive focus (#10027).
     pub(crate) pending_comment_focus: Option<(u64, u32)>,
+    /// `(document_id, comment_id)` whose card in the Comments pane should be scrolled into view and focused (#10943).
+    pub(crate) pending_comment_card: Option<(u64, u32)>,
     /// `(document_id, comment_id)` picked in the Comments pane: its range is outlined on the page while the pane shows
     /// (#10108). A click on the page drops it, as it does a selected balloon.
     pub(crate) pane_comment: Option<(u64, u32)>,
@@ -454,6 +456,7 @@ impl Default for CanvasState {
             comments: Default::default(),
             comment_draft_id: None,
             pending_comment_focus: None,
+            pending_comment_card: None,
             pane_comment: None,
             context_request: None,
             ruler_gesture: None,

@@ -85,18 +85,21 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 .icon(IconId::new("nextComment"))
                 .show(ui);
         });
-        let shown = app.session.view.show_comments && app.session.view.show_markup;
         let mode = app.session.view.comments_mode;
+        let pane = app.session.view.comments_pane;
+        let contextual_active = app.session.view.show_comments && app.session.view.show_markup && mode == CommentViewMode::Contextual && !pane;
+        let list_active = pane || (app.session.view.show_comments && mode == CommentViewMode::List);
+        let shown = contextual_active || list_active;
         let mut show_comments = SplitButton::<u8>::command(
             CommandRef::new("review.showComments"),
             SplitMenu::Body(Box::new(move |ui, _| {
                 MenuItem::command(CommandRef::with_params("review.showComments", json!({"mode": "contextual"})))
                     .label(tl!("Contextual").to_string())
-                    .radio_mark(shown && mode == CommentViewMode::Contextual)
+                    .radio_mark(contextual_active)
                     .show(ui);
                 MenuItem::command(CommandRef::with_params("review.showComments", json!({"mode": "list"})))
                     .label(tl!("List").to_string())
-                    .radio_mark(shown && mode == CommentViewMode::List)
+                    .radio_mark(list_active)
                     .show(ui);
             })),
         )

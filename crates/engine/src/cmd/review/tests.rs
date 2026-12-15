@@ -2514,3 +2514,24 @@ fn show_comments_toggles_visibility_and_switches_between_contextual_and_list() {
     assert!(s.view.show_comments);
     assert!(!s.view.comments_pane);
 }
+
+#[test]
+fn show_comments_falls_back_to_pane_when_balloons_unavailable() {
+    let mut s = Session::new(Document::from_text("Hello world."));
+    s.run("review.trackingOptions", &json!({"balloons": "inline"})).unwrap();
+    s.run("review.showComments", &json!({"value": false})).unwrap();
+    assert!(!s.view.comments_pane);
+
+    // Showing comments in Contextual mode when balloons are unavailable opens the pane
+    // without overwriting the preferred Contextual mode.
+    let res = s.run("review.showComments", &json!({"value": true})).unwrap();
+    assert_eq!(res, json!({"shown": true, "mode": "contextual", "commentsPane": true}));
+    assert_eq!(s.view.comments_mode, crate::CommentViewMode::Contextual);
+    assert!(s.view.comments_pane);
+
+    // Once balloons are available again in Print Layout, Contextual mode closes the pane.
+    s.run("review.trackingOptions", &json!({"balloons": "revisions"})).unwrap();
+    let res = s.run("review.showComments", &json!({"mode": "contextual"})).unwrap();
+    assert_eq!(res, json!({"shown": true, "mode": "contextual", "commentsPane": false}));
+    assert!(!s.view.comments_pane);
+}
