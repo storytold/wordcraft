@@ -26,11 +26,15 @@ pub(crate) fn place_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     }
     let joint = pb.joint.take().filter(|j| !pb.web && j.next == block && j.page == pb.pages.len() && j.col == pb.col);
     let mark_hidden = ctx.mark_hidden(p, None);
+    // The closing rule's room of the border group it ends, where it draws no box itself: what goes
+    // on from its line leaves it below that.
+    let rule_room = pb.rule_room();
+    let closed = |pb: &PageBuilder| if pb.group_close.0.is_empty() { rule_room } else { 0.0 };
     // Nothing of it is shown: the place passes on to the paragraph after it.
     if mark_hidden && ctx.text_hidden(p, None) {
         place_para_alone(ctx, pb, p, block, body_top);
         pb.joint = joint.map(|mut j| {
-            j.next = block + 1;
+            (j.next, j.room) = (block + 1, j.room.max(closed(pb)));
             j
         });
         return;
@@ -51,7 +55,7 @@ pub(crate) fn place_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         pb.joint = pb.pages.last().and_then(|page| {
             page.items.iter().rev().find_map(|it| match it {
                 Placed::Lines { story: StoryRef::Body, path: at, para, l0, l1, x, y, turn: TextDirection::Horizontal, .. } if *at == path => {
-                    let room = if *l1 >= para.lines.len() { Rooms::of(ctx, pb, block, para).bottom() } else { 0.0 };
+                    let room = if *l1 >= para.lines.len() { Rooms::of(ctx, pb, block, para).bottom().max(closed(pb)) } else { 0.0 };
                     Joint::after(para, (*l0, *l1), block, (*x, *y), room)
                 }
                 _ => None,
@@ -275,7 +279,7 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
         }
         // As the last of a border group it closes the box of the member above, whose bottom rule
         // then takes its room here.
-        let rule_room = pb.para_end.filter(|_| !pb.group_close.0.is_empty()).map_or(0.0, |(_, _, end)| pb.group_close.1 - end);
+        let rule_room = pb.rule_room();
         let drawn = pb.page().map_or(0, |page| page.items.len());
         pb.bottom = f32::MAX / 4.0;
         place_para_in_flow(ctx, pb, p, block, body_top);
@@ -639,33 +643,39 @@ impl<'a> Flow<'a> {
         // margin (Word moves a kept double-spaced caption whose text ends above the margin), and with
         // its group's bottom border room as the line loop takes it (`end_room`).
         let noted = self.pl.lines.last().is_some_and(|l| footnote_before(ctx.doc, &para_notes(ctx.doc, self.p, &self.pl), l.c1));
-        let room = if pb.notes.is_empty() && !noted { pb.hang_room() } else { 0.0 };
-        let hang = line_hang(&self.pl, self.n().saturating_sub(1), room);
-        let alone = self.pl.height + rooms.head.top + (if break_mark { 0.0 } else { end_room(&self.pl) }) - hang;
-        if !(rp.keep_lines || pb.y + alone <= pb.bottom + 0.01) {
+        let hang = |room: f32| if noted { 0.0 } else { room };
+        let room = hang(if pb.notes.is_empty() { pb.hang_room() } else { 0.0 });
+        let own = self.pl.height + rooms.head.top + if break_mark { 0.0 } else { end_room(&self.pl) };
+        let alone = |room: f32| own - line_hang(&self.pl, self.n().saturating_sub(1), room);
+        if !(rp.keep_lines || pb.y + alone(room) <= pb.bottom + 0.01) {
             return before;
         }
         // A paragraph closing a section that the next one starts on a new page keeps with
         // nothing: what follows is not on this page (Word ignores Keep with next there; measured for a next-page break, odd and even by analogy).
-        let closes_page = pb.next_starts_page && self.p.section.is_some();
+        let new_page = pb.next_starts_page;
+        let closes_page = new_page && self.p.section.is_some();
         // The space after it comes between the two, merged with the next one's space before (or
         // above a table); the document's last paragraph keeps with nothing, its last line hanging
         // as any other's.
-        let need = if rp.keep_next && !closes_page && ctx.doc.body.get(self.block + 1).is_some() {
-            (height
-                + gap_after(ctx, self.block, rp, self.label.is_some())
-                + next_first_line(ctx, self.block, self.laid_width, room, 0, pb.next_starts_page, &mut ctx.counters.clone()))
-            .max(alone)
-        } else {
-            alone
+        let with_next = rp.keep_next && !closes_page && ctx.doc.body.get(self.block + 1).is_some();
+        let need = |ctx: &mut Ctx, room: f32| {
+            if !with_next {
+                return alone(room);
+            }
+            let next = next_first_line(ctx, self.block, self.laid_width, room, 0, new_page, &mut ctx.counters.clone());
+            (height + gap_after(ctx, self.block, rp, self.label.is_some()) + next).max(alone(room))
         };
         // (Against the whole column: balanced columns grow to hold it.)
         // With the 0.01 pt of slack the other fit checks take. Balancing from Word 2013's layout
         // keeps the lines and the next paragraph together at the top of a column too (#6821).
         // There it starts its border group anew, with its own top border, also when it goes on
         // from a line it shares here (`unjoin`: there it shares none).
-        let there = need + Edges::grouped(&self.pl, false, rooms.below).top - rooms.head.top;
-        if pb.y + need > pb.bottom + 0.01 && (!self.fresh(pb) || Self::strict_widow_control(ctx, pb)) && there <= pb.next_room(self.body_top) {
+        // Its last line's leading hangs there as that page or column lets it.
+        let head = Edges::grouped(&self.pl, false, rooms.below).top - rooms.head.top;
+        if pb.y + need(ctx, room) > pb.bottom + 0.01
+            && (!self.fresh(pb) || Self::strict_widow_control(ctx, pb))
+            && need(ctx, hang(pb.next_hang_room(self.body_top))) + head <= pb.next_room(self.body_top)
+        {
             pb.advance(self.block, self.body_top);
             rooms.head = rooms.lone;
             unjoin(ctx, self.p);
@@ -953,12 +963,20 @@ impl<'a> Flow<'a> {
         // hidden and its text empty or hidden, #3982). Of that one's group, it goes on in its box,
         // keeping its end and its pending close (and ends it below, ending the group); else the next
         // member draws its own top border.
-        let boxed = self.pl.rp.borders.is_some() && !(l0 == 0 && l1 <= 1 && self.pl.shares_line());
+        // (A shared line taller than that paragraph's stretches the box, its shading under the text.)
+        let shared = l0 == 0 && l1 <= 1 && self.pl.shares_line();
+        let boxed = self.pl.rp.borders.is_some() && !shared;
         if boxed {
             pb.para_end = Some((pb.pages.len(), pb.col, end));
             pb.group_close = if l1 >= n && rooms.below { group_end(&self.pl, x, self.width, end) } else { (Vec::new(), end) };
         } else if !rooms.above {
             (pb.para_end, pb.group_close) = (None, (Vec::new(), end));
+        } else {
+            // What closes the box comes after this: no gap between the two for justified alignment.
+            pb.unmark_block();
+            if shared {
+                items.splice(0..0, pb.stretch_group(end));
+            }
         }
         // Late floats whose anchor line came here after all are placed with these lines.
         self.late.piece = (pb.pages.len(), pb.col);
@@ -1000,6 +1018,7 @@ impl<'a> Flow<'a> {
             pb.content_bottom = pb.content_bottom.max(pb.y);
         }
         if !boxed && rooms.above && !rooms.below {
+            pb.y += pb.rule_room();
             pb.close_group();
         }
         self.l0 = l1;

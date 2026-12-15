@@ -403,7 +403,7 @@ impl PageBuilder<'_> {
         self.number = self.restart_at.take().unwrap_or_else(|| self.number.saturating_add(1));
         let (w, h) = if self.web { (s.page_w, f32::MAX / 4.0) } else { (s.page_w, s.page_h) };
         let bottom = self.body_bottom(body_top);
-        self.leading_floor = (s.page_h - s.margin_bottom.abs()).min(self.foot_top);
+        self.leading_floor = self.leading_floor();
         let body = Rect::new(s.margin_left + s.gutter, body_top, s.text_width(), (bottom - body_top).max(36.0));
         let mut decor = Vec::new();
         if !self.web {
@@ -532,6 +532,22 @@ impl PageBuilder<'_> {
         }
         (self.sect.page_h - self.bottom).max(0.0)
     }
+    /// [`Self::hang_room`] where [`Self::next_room`] measures: none with notes carried onto the
+    /// page, nor above a footer kept clear of the text (ODF).
+    pub(crate) fn next_hang_room(&self, body_top: f32) -> f32 {
+        if self.web || self.col + 1 < self.cols.len() {
+            return if self.notes.is_empty() { self.hang_room() } else { 0.0 };
+        }
+        let bottom = self.body_bottom(body_top);
+        if !self.carry.is_empty() || bottom < self.leading_floor() - 0.01 {
+            return 0.0;
+        }
+        (self.sect.page_h - bottom).max(0.0)
+    }
+    /// The bottom margin's top, or that of a footer reaching above it, on a page started now.
+    fn leading_floor(&self) -> f32 {
+        (self.sect.page_h - self.sect.margin_bottom.abs()).min(self.foot_top)
+    }
     /// The bottom of the columns without balancing: above the footnotes.
     pub(crate) fn uncapped_bottom(&self) -> f32 {
         self.orig_bottom - self.notes_h()
@@ -594,6 +610,33 @@ impl PageBuilder<'_> {
         } else {
             self.new_page(block, body_top);
         }
+    }
+    /// The room the open border group's closing rule takes below its box (see `group_close`).
+    pub(crate) fn rule_room(&self) -> f32 {
+        self.para_end.filter(|_| !self.group_close.0.is_empty()).map_or(0.0, |(_, _, end)| self.group_close.1 - end)
+    }
+    /// The open border group's box goes on down to `end`, the bottom of a line it shares with a
+    /// taller member: moves its pending close there, and returns the sides and shading between.
+    pub(crate) fn stretch_group(&mut self, end: f32) -> Vec<Placed> {
+        let (close, reach) = &mut self.group_close;
+        let Some((_, _, old)) = self.para_end.as_mut().filter(|e| !close.is_empty() && end > e.2) else { return Vec::new() };
+        let by = end - *old;
+        (*old, *reach) = (end, *reach + by);
+        let mut between = Vec::new();
+        for it in close {
+            let mut part = it.clone();
+            match &mut part {
+                Placed::Fill { rect, .. } => rect.h = by,
+                Placed::Rule { y0, y1, .. } if *y0 < *y1 => *y1 = *y0 + by,
+                _ => {
+                    it.translate(0.0, by);
+                    continue;
+                }
+            }
+            between.push(part);
+            it.translate(0.0, by);
+        }
+        between
     }
     /// Ends a border group left open on the page or column being left (see `group_close`).
     pub(crate) fn close_group(&mut self) {

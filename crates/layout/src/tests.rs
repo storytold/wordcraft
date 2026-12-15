@@ -22134,6 +22134,227 @@ fn a_hidden_empty_paragraph_leaves_its_border_group_whole() {
     assert_eq!((on(0), on(1)), (2, 2), "a top and a bottom rule on each page: {rules:?}");
 }
 
+/// Justified vertical alignment leaves a border group's closing rule under its box when a hidden
+/// empty paragraph ends the group, or ends it on that page: the page is as without that paragraph.
+#[test]
+fn a_hidden_empty_paragraph_keeps_its_groups_closing_rule_under_justified_text() {
+    use wordcraft_doc::para_block;
+    let build = |paras: &[(&str, bool)], breaks: bool| {
+        let mut d = Document::from_text("");
+        d.body = paras
+            .iter()
+            .map(|(t, b)| {
+                let mut p = ruled_para(t, if *b { boxed(1.0) } else { None });
+                p.mark.hidden = t.is_empty().then_some(true);
+                p.props.page_break_before = Some(breaks && *t == "Last");
+                para_block(p)
+            })
+            .collect();
+        d.last_section.valign = wordcraft_doc::section::PageVAlign::Justify;
+        lay(&d)
+    };
+    for (last, breaks) in [(false, false), (true, true)] {
+        let with = build(&[("Text", false), ("One", true), ("", true), ("Last", last)], breaks);
+        let without = build(&[("Text", false), ("One", true), ("Last", last)], breaks);
+        assert_eq!(horizontal_rules(&with), horizontal_rules(&without), "Last in the box: {last}");
+        assert_eq!(pieces_of(&with, 3)[0].2, pieces_of(&without, 2)[0].2, "Last in the box: {last}");
+    }
+}
+
+/// The box of a border group reaches down to the end of a line two of its members share when the
+/// second one's line is the taller, and closes there: at the end of the group, below a hidden empty
+/// paragraph too, and at a page break. A third member goes on from there. A second one that isn't
+/// taller leaves the box as it is.
+#[test]
+fn a_taller_member_on_a_shared_line_stretches_its_border_group() {
+    use wordcraft_doc::para_block;
+    use wordcraft_doc::props::LineSpacing;
+    let grey = wordcraft_doc::props::Rgb(0xd9, 0xd9, 0xd9);
+    let para = |text: &str, ruled: bool, spacing: f32| {
+        let mut p = ruled_para(text, if ruled { boxed(1.0) } else { None });
+        p.props.line_spacing = Some(LineSpacing::Multiple(spacing));
+        p.props.shading = ruled.then_some(grey);
+        p
+    };
+    for spacing in [1.0, 3.0] {
+        for (hidden_end, last_ruled, breaks) in [(false, false, false), (true, false, false), (false, true, true), (false, true, false)] {
+            let what = format!("spacing {spacing}, hidden end {hidden_end}, last ruled {last_ruled}, on the next page {breaks}");
+            let mut a = para("Alpha", true, 1.0);
+            a.mark.hidden = Some(true);
+            let mut last = para("Last", last_ruled, 1.0);
+            last.props.page_break_before = Some(breaks);
+            let mut d = Document::from_text("");
+            d.body = vec![para_block(a), para_block(para("Beta", true, spacing))];
+            if hidden_end {
+                let mut h = para("", true, 1.0);
+                h.mark.hidden = Some(true);
+                d.body.push(para_block(h));
+            }
+            d.body.push(para_block(last));
+            let l = lay(&d);
+            let shared = l.pages[0]
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Placed::Lines { path, para, y, .. } if *path == Path::top(1) => Some(y + para.height),
+                    _ => None,
+                })
+                .unwrap();
+            let top = pieces_of(&l, d.body.len() - 1)[0].2;
+            let rules: Vec<f32> = horizontal_rules(&l).into_iter().filter(|r| r.0 == 0).map(|r| r.1).collect();
+            assert_eq!(rules.len(), 2, "{what}: {rules:?}");
+            let bottom = rules[0].max(rules[1]);
+            if last_ruled && !breaks {
+                assert!((top - shared).abs() < 0.01 && bottom > top, "{what}: Last at {top}, line ends at {shared}, {rules:?}");
+            } else {
+                assert!((bottom - (shared + 1.25)).abs() < 0.01, "{what}: line ends at {shared}, {rules:?}");
+            }
+            if !last_ruled {
+                assert!((top - (shared + 1.5)).abs() < 0.01, "{what}: Last at {top}, line ends at {shared}");
+            }
+            // The sides and the shading run on from the top rule to the bottom one.
+            let covered = |mut spans: Vec<(f32, f32)>| {
+                spans.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                spans.iter().fold(rules[0].min(rules[1]) + 0.01, |to, (a, b)| if *a <= to + 0.02 { to.max(*b) } else { to }) >= bottom - 0.01
+            };
+            let items = &l.pages[0].items;
+            let sides = items.iter().filter_map(|i| if let Placed::Rule { y0, y1, .. } = i { (y0 < y1).then_some((*y0, *y1)) } else { None });
+            assert!(covered(sides.collect()), "{what}: the sides have a gap");
+            let fills = items.iter().filter_map(|i| if let Placed::Fill { rect, .. } = i { Some((rect.y, rect.bottom())) } else { None });
+            assert!(covered(fills.collect()), "{what}: the shading has a gap");
+        }
+    }
+}
+
+/// The closing rule of a border group takes its room above the space after, also when the group
+/// ends in a paragraph that draws no box: one of hidden text, or one going on from a line it
+/// shares. What goes on from that line too, outside the box, leaves the room below it.
+#[test]
+fn a_border_groups_closing_rule_takes_its_room_above_the_space_after() {
+    use wordcraft_doc::para_block;
+    // Each paragraph's text, whether it is bordered, its mark hidden and its text hidden.
+    let build = |paras: &[(&str, bool, bool, bool)]| {
+        let mut d = Document::from_text("");
+        d.body = paras
+            .iter()
+            .map(|&(text, ruled, mark, hidden)| {
+                let chr = wordcraft_doc::CharProps { hidden: hidden.then_some(true), ..Default::default() };
+                let mut p = wordcraft_doc::Paragraph::with_text(text, chr);
+                p.props = ruled_para("", if ruled { boxed(1.0) } else { None }).props;
+                p.props.space_after = Some(10.0);
+                p.mark.hidden = mark.then_some(true);
+                para_block(p)
+            })
+            .collect();
+        lay(&d)
+    };
+    let after = ("After", false, false, false);
+    let plain = build(&[("One", true, false, false), after]);
+    for paras in [
+        vec![("One", true, false, false), ("secret", true, true, true), after],
+        vec![("One", true, true, false), ("two", true, false, false), after],
+        vec![("One", true, true, false), ("secret", true, true, true), after],
+        vec![("One", true, true, false), ("two", true, true, false), ("three", false, false, false), after],
+        vec![("One", true, true, false), ("secret", true, true, true), ("three", false, false, false), after],
+    ] {
+        // "One" with a hidden mark and only hidden text after it goes on in "After" itself.
+        let shares = paras.len() == 3 && paras[0].2 && paras[1].3;
+        let l = build(&paras);
+        assert_eq!(horizontal_rules(&l), horizontal_rules(&plain), "{paras:?}");
+        if !shares {
+            assert_eq!(line_tops(&l).last(), line_tops(&plain).last(), "{paras:?}");
+        }
+    }
+}
+
+/// A kept paragraph moves to the next page only if it fits there with the leading that page lets
+/// its last line hang: ODF's space above a tall footer lets none, though the first page (with no
+/// footer of its own) does. It stays and splits instead, kept with the next one too.
+#[test]
+fn a_kept_paragraph_fits_the_next_page_with_that_pages_leading() {
+    use wordcraft_doc::para_block;
+    use wordcraft_doc::props::LineSpacing;
+    // 20 double-spaced lines, kept together or with a heading before them.
+    let starts = |keep_next: bool, gap: f32, page_h: f32| {
+        let mut d = Document::from_text("");
+        let text = vec!["x"; 20].join(&wordcraft_doc::para::LINE_BREAK.to_string());
+        let mut kept = ruled_para(if keep_next { "Heading" } else { &text }, None);
+        kept.props.line_spacing = Some(LineSpacing::Multiple(2.0));
+        kept.props.keep_lines = Some(true);
+        kept.props.keep_next = Some(keep_next);
+        let mut filler = ruled_para("Text", None);
+        filler.props.line_spacing = Some(LineSpacing::Exactly(300.0));
+        d.body = vec![para_block(filler), para_block(kept)];
+        if keep_next {
+            let mut next = ruled_para(&text, None);
+            next.props.line_spacing = Some(LineSpacing::Multiple(2.0));
+            next.props.keep_lines = Some(true);
+            d.body.push(para_block(next));
+        }
+        let footer = d.add_part(wordcraft_doc::PartKind::Footer, (0..6).map(|_| para_block(ruled_para("foot", None))).collect());
+        d.last_section.footers.default = Some(footer);
+        d.last_section.title_page = true;
+        d.last_section.footer_gap = gap;
+        d.last_section.page_h = page_h;
+        let l = lay(&d);
+        (pieces_of(&l, 1), l.pages[1].body.h, l)
+    };
+    for keep_next in [false, true] {
+        // The kept lines' height, all their leading included, and how much the last one can hang.
+        let (_, body, l) = starts(keep_next, 10.0, 792.0);
+        let lines = |block: usize| {
+            l.pages
+                .iter()
+                .flat_map(|p| &p.items)
+                .find_map(|i| match i {
+                    Placed::Lines { path, para, .. } if *path == Path::top(block) => {
+                        Some((para.height, para.lines.last().map_or(0.0, |l| l.leading)))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (height, leading) = if keep_next { (lines(1).0 + lines(2).0, lines(2).1) } else { lines(1) };
+        assert!(leading > 5.0, "{leading}");
+        // A page whose body is half that leading too short for the lines with a space above the
+        // footer, and one just tall enough.
+        for (short, page) in [(leading / 2.0, 0), (-1.0, 1)] {
+            let (pieces, body, _) = starts(keep_next, 10.0, 792.0 + height - short - body);
+            assert!((body - (height - short)).abs() < 0.01, "{body}, {height}");
+            assert_eq!(pieces[0].0, page, "keep with next {keep_next}, {short}pt short: {pieces:?}");
+        }
+        // Without a space above the footer the leading hangs there: it moves.
+        let (_, body, _) = starts(keep_next, 0.0, 792.0);
+        let (pieces, ..) = starts(keep_next, 0.0, 792.0 + height - leading / 2.0 - body);
+        assert_eq!(pieces[0].0, 1, "keep with next {keep_next}, no space above the footer: {pieces:?}");
+    }
+}
+
+/// Text beside a float in a row with a tall picture on the float's other side stands on the
+/// picture's baseline under exact spacing, one for the whole row; a row without a picture keeps
+/// its text's own.
+#[test]
+fn an_exact_row_split_by_a_float_has_one_baseline() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    use wordcraft_doc::props::LineSpacing;
+    for pictured in [true, false] {
+        let mut d = Document::from_text("words beside the float in the same row");
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.line_spacing = Some(LineSpacing::Exactly(160.0));
+        if pictured {
+            p.insert_object(0, picture(100.0, 100.0, Default::default()), &Default::default()).unwrap();
+        }
+        let float = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 120.0, ..Default::default() };
+        p.insert_object(0, picture(150.0, 100.0, float), &Default::default()).unwrap();
+        let l = lay(&d);
+        let Some(Placed::Lines { para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })) else { panic!() };
+        let (one, two) = (&para.lines[0], &para.lines[1]);
+        assert!(two.beside, "{two:?}");
+        assert_eq!(one.baseline, two.baseline, "pictured {pictured}");
+        assert_eq!((one.baseline - one.top - 128.0).abs() < 0.01, pictured, "{one:?}");
+    }
+}
+
 /// A paragraph with a deleted mark ends a border group: in the final text a paragraph deleted
 /// whole takes no room, and the member above it keeps its bottom border (it lost it to the
 /// deleted one, which draws nothing), also when the next member starts the next page.

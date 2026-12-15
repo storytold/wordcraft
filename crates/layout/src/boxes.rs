@@ -859,7 +859,7 @@ pub(crate) struct Joint {
     end: f32,
     /// The room under the line for the paragraph's bottom border: what follows the shared line
     /// starts below it.
-    room: f32,
+    pub(crate) room: f32,
 }
 
 impl Joint {
