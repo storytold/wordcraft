@@ -95,7 +95,7 @@ pub use settings::{
     THEME_COLORS, Watermark, Zoom, ZoomFit,
 };
 pub(crate) use text_walk::walk_between;
-pub use text_walk::{PARA_WALK_DEPTH, count_chars, count_chars_no_spaces, count_words};
+pub use text_walk::{PARA_WALK_DEPTH, count_chars, count_chars_no_spaces, count_words, is_cjk_word};
 
 /// A document.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

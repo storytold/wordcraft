@@ -3730,6 +3730,9 @@ fn compare_splits_the_cjk_text_of_a_field_into_characters() {
     // Latin word before it. Full-width digits and Hangul stay words.
     let p = Paragraph::with_text("下午。 「Wordcraft」：２０２６年 회의는", CharProps::default());
     assert_eq!(super::token_texts(&p, true), ["下", "午", "。", " ", "「", "Wordcraft」：２０２６", "年", " ", "회의는"]);
+    // The kana block's middle dot is punctuation, and supplementary kana are letters.
+    let p = Paragraph::with_text("budget・ 世・界 hello\u{1B001}", CharProps::default());
+    assert_eq!(super::token_texts(&p, true), ["budget・ ", "世", "・", "界", " ", "hello", "\u{1B001}"]);
 }
 
 /// A Latin paragraph that merely contains a full-width colon and a short CJK name must still

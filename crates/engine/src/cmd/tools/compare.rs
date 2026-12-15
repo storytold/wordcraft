@@ -1890,7 +1890,7 @@ struct WordBuilder<'a> {
     cur_run_len: usize,
     cur_run_props: Option<&'a CharProps>,
     characters: bool,
-    /// Each Han or kana character is a word of its own ([`cjk_letter`]).
+    /// Each Han or kana character is a word of its own ([`wordcraft_doc::is_cjk_word`]).
     split_cjk: bool,
 }
 
@@ -1913,7 +1913,7 @@ impl<'a> WordBuilder<'a> {
     /// is open for (after Han or kana, or a space). Punctuation right after a Latin word stays with
     /// it, as ASCII punctuation does ("budget：", #10471).
     fn alone(&self, c: char) -> bool {
-        self.split_cjk && (cjk_letter(c) || (cjk_mark(c) && self.span.is_none() && self.owned.is_empty()))
+        self.split_cjk && (wordcraft_doc::is_cjk_word(c) || (cjk_mark(c) && self.span.is_none() && self.owned.is_empty()))
     }
 
     fn record_run_char(&mut self, byte_len: usize, props: &'a CharProps) {
@@ -2157,30 +2157,12 @@ fn tok_key<'a>(t: &'a Tok<'_>, parts: &BTreeMap<u32, wordcraft_doc::Part>, opts:
     }
 }
 
-/// Whether `c` is a Han or kana character (bopomofo too), which Chinese and Japanese write with
-/// no spaces between words. Hangul is not: Korean puts spaces between words.
-fn cjk_letter(c: char) -> bool {
-    matches!(c,
-        '\u{2E80}'..='\u{2FDF}' // radicals
-        | '\u{3005}'..='\u{3007}' // iteration mark, closing mark, ideographic zero
-        | '\u{3021}'..='\u{3029}' // Hangzhou numerals
-        | '\u{3038}'..='\u{303B}' // Hangzhou numerals, vertical iteration mark
-        | '\u{3040}'..='\u{30FF}' // hiragana, katakana
-        | '\u{3100}'..='\u{312F}' // bopomofo
-        | '\u{31A0}'..='\u{31BF}' // bopomofo extended
-        | '\u{31F0}'..='\u{31FF}' // katakana phonetic extensions
-        | '\u{3400}'..='\u{4DBF}' // extension A
-        | '\u{4E00}'..='\u{9FFF}' // unified ideographs
-        | '\u{F900}'..='\u{FAFF}' // compatibility ideographs
-        | '\u{FF66}'..='\u{FF9F}' // half-width katakana
-        | '\u{20000}'..='\u{3FFFF}' // extensions B and later
-    )
-}
-
-/// Whether `c` is CJK punctuation or a full-width symbol: a CJK character that is neither Han, kana
-/// nor a letter or digit (Hangul, full-width Latin letters and digits stay in words).
+/// Whether `c` is CJK punctuation or a full-width symbol: a CJK character that is not a letter or
+/// digit. Han and kana are words of their own as Word counts them ([`wordcraft_doc::is_cjk_word`]),
+/// and Hangul, which Korean writes with spaces between words, and full-width Latin letters and
+/// digits stay in words.
 fn cjk_mark(c: char) -> bool {
-    wordcraft_fonts::is_cjk(c) && !cjk_letter(c) && !c.is_alphanumeric()
+    wordcraft_fonts::is_cjk(c) && !c.is_alphanumeric()
 }
 
 /// Returns `true` if paragraph `p` contains more characters than `limit`.
