@@ -415,10 +415,6 @@ impl ClipHistory {
         self.items.is_empty()
     }
 
-    pub(crate) fn push(&mut self, f: &Fragment, text: &str) {
-        self.push_with(f, text, None, &[]);
-    }
-
     pub(crate) fn push_from(&mut self, f: &Fragment, text: &str, source: u64, revisions: &[wordcraft_doc::Revision]) {
         self.push_with(f, text, Some(source), revisions);
     }
