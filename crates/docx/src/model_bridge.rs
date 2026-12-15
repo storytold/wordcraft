@@ -535,7 +535,6 @@ mod tests {
             .collect()
     }
 
-    /// A picture frame shape opens as a frame and keeps its own border width.
     /// A value WordCraft has no name for would stop the whole file from opening.
     #[test]
     fn every_shared_underline_and_vertical_direction_opens() {
@@ -553,6 +552,7 @@ mod tests {
         }
     }
 
+    /// A picture frame shape opens as a frame and keeps its own border width.
     #[test]
     fn a_frame_shape_keeps_its_kind_and_border_width() {
         let shape = |kind| craft_wordmodel::para::InlineObject::Shape {

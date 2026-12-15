@@ -741,7 +741,7 @@ fn a_toc_before_a_wrapped_bibliography_leaves_room_for_body_text() {
     let props = CharProps::default();
     doc.para_mut(StoryRef::Body, &Path::top(0))
         .unwrap()
-        .insert_object(0, InlineObject::FieldStart { instr: "BIBLIOGRAPHY".into(), locked: false, dirty: false }, &props)
+        .insert_object(0, InlineObject::FieldStart { instr: "BIBLIOGRAPHY".into(), locked: false, dirty: false, form: String::new() }, &props)
         .unwrap();
     doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().insert_object(last_entry.len(), InlineObject::FieldEnd, &props).unwrap();
 

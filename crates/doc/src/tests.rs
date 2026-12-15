@@ -631,6 +631,24 @@ fn adopting_a_table_keeps_the_author_of_a_merge_in_earlier_cell_formatting() {
 }
 
 #[test]
+fn adopting_a_table_keeps_the_author_of_a_change_to_a_rows_table_properties() {
+    use crate::props::{PropChange, TableProps};
+    let revision = |author| Revision::new(RevisionKind::Format, author, "");
+    let mut target = Document::new();
+    target.revisions.push(revision("Destination editor"));
+    let mut source = Document::new();
+    source.revisions = vec![revision("Row editor")];
+    let mut table = Table::new(1, 1, 100.0);
+    table.rows[0].props.exceptions = Some(Box::new(TableProps { fmt_change: PropChange::boxed(0, TableProps::default()), ..Default::default() }));
+    source.body = vec![Arc::new(Block::Table(table))];
+
+    let pasted = target.adopt(source);
+    let Some(Block::Table(table)) = pasted.blocks.first() else { panic!("expected the pasted table") };
+    let rev = table.rows[0].props.exceptions.as_ref().and_then(|e| e.fmt_change.as_ref()).unwrap().rev;
+    assert_eq!(target.revisions[rev as usize].author, "Row editor");
+}
+
+#[test]
 fn text_boxes_shown_from_deeply_nested_tables_are_kept() {
     // #1339: the paragraph walk stopped 16 tables down, so a box shown only from deeper was taken
     // for unshown and the next edit pruned its story.
@@ -711,7 +729,7 @@ fn notes_in_text_box_follow_nested_boxes_once() {
 }
 
 fn fs(instr: &str) -> InlineObject {
-    InlineObject::FieldStart { instr: instr.into(), locked: false, dirty: false }
+    InlineObject::FieldStart { instr: instr.into(), locked: false, dirty: false, form: String::new() }
 }
 
 #[test]

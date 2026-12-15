@@ -324,7 +324,7 @@ impl<'a, 'o> Walk<'a, 'o> {
                             },
                             None => pid,
                         };
-                        // Turned and bidirectional text keeps no per-character boxes, so its direction isn't told either.
+                        // Turned and bidirectional text keeps no per-character boxes, so any direction does.
                         let chars: Vec<(f32, f32)> = if horizontal {
                             seg.chars
                                 .iter()

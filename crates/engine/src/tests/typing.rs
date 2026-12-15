@@ -1731,7 +1731,12 @@ fn a_link_keeps_a_selection_it_cannot_retype() {
     let c = CharProps::default();
     let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
     let start = p.len();
-    p.insert_object(start, InlineObject::FieldStart { instr: "ADDIN ZOTERO_ITEM CSL_CITATION {}".into(), locked: false, dirty: false }, &c).unwrap();
+    p.insert_object(
+        start,
+        InlineObject::FieldStart { instr: "ADDIN ZOTERO_ITEM CSL_CITATION {}".into(), locked: false, dirty: false, form: String::new() },
+        &c,
+    )
+    .unwrap();
     let n = p.insert_text(p.len(), "(Smith 2020)", &c).unwrap();
     p.insert_object(start + 3 + n, InlineObject::FieldEnd, &c).unwrap();
     let mut s = Session::new(doc);
@@ -3060,7 +3065,12 @@ fn typing_after_a_citation_goes_outside_its_field() {
     let c = CharProps::default();
     let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
     let start = p.len();
-    p.insert_object(start, InlineObject::FieldStart { instr: "ADDIN ZOTERO_ITEM CSL_CITATION {}".into(), locked: false, dirty: false }, &c).unwrap();
+    p.insert_object(
+        start,
+        InlineObject::FieldStart { instr: "ADDIN ZOTERO_ITEM CSL_CITATION {}".into(), locked: false, dirty: false, form: String::new() },
+        &c,
+    )
+    .unwrap();
     let n = p.insert_text(p.len(), "(Smith 2020)", &c).unwrap();
     p.insert_object(start + 3 + n, InlineObject::FieldEnd, &c).unwrap();
     let mut s = Session::new(doc);
@@ -5613,7 +5623,7 @@ fn a_caret_after_a_field_result_checks_what_follows_the_field() {
         let mut doc = wordcraft_doc::Document::from_text("");
         let c = CharProps::default();
         let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
-        p.insert_object(0, InlineObject::FieldStart { instr: "ADDIN X".into(), locked: false, dirty: false }, &c).unwrap();
+        p.insert_object(0, InlineObject::FieldStart { instr: "ADDIN X".into(), locked: false, dirty: false, form: String::new() }, &c).unwrap();
         let n = p.insert_text(p.len(), "One.", &c).unwrap();
         let end = p.len();
         p.insert_object(end, InlineObject::FieldEnd, &c).unwrap();

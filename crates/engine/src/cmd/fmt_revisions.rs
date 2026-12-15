@@ -520,8 +520,19 @@ pub fn resolve_table(t: &mut Table, accept: bool) {
     }
 }
 
-/// Accept or reject a row's change.
+/// Whether a row has a tracked change, of its own properties or of the table properties it overrides
+/// (`w:tblPrExChange`).
+pub fn row_changed(r: &RowProps) -> bool {
+    r.fmt_change.is_some() || r.exceptions.as_ref().is_some_and(|e| e.fmt_change.is_some())
+}
+
+/// Accept or reject a row's changes.
 pub fn resolve_row(r: &mut Row, accept: bool) {
+    if let Some(ex) = r.props.exceptions.as_deref_mut()
+        && let Some(ch) = ex.fmt_change.take().filter(|_| !accept)
+    {
+        *ex = TableProps { fmt_change: None, ..ch.old };
+    }
     if let Some(ch) = r.props.fmt_change.take().filter(|_| !accept) {
         r.props = RowProps { fmt_change: None, ..ch.old };
     }
@@ -596,6 +607,28 @@ pub fn cell_diff(c: &CellProps) -> Vec<Value> {
 mod tests {
     use super::*;
     use wordcraft_doc::props::BreakClear;
+
+    /// A row's own table properties can carry a change (`w:tblPrExChange`): it is listed, and
+    /// Accept and Reject, all or at the caret, resolve it.
+    #[test]
+    fn a_change_to_a_rows_table_properties_is_listed_and_resolved() {
+        for (id, indent) in [("review.acceptAll", 20.0), ("review.rejectAll", 10.0), ("review.accept", 20.0), ("review.reject", 10.0)] {
+            let mut s = Session::new(Document::new());
+            s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+            s.doc.revisions.push(Revision::new(RevisionKind::Format, "Reviewer", ""));
+            let with = |indent| TableProps { indent: Some(indent), ..Default::default() };
+            let path = s.doc.para_paths(StoryRef::Body).into_iter().find_map(|p| p.cell().map(|(t, ..)| t)).unwrap();
+            let t = s.doc.table_mut(StoryRef::Body, &path).unwrap();
+            t.rows[0].props.exceptions = Some(Box::new(TableProps { fmt_change: PropChange::boxed(0, with(10.0)), ..with(20.0) }));
+            s.touch();
+            let listed = s.run("review.changes", &json!({})).unwrap();
+            assert_eq!(listed.to_string().matches("Reviewer").count(), 1, "{listed}");
+            s.run(id, &json!({})).unwrap();
+            let ex = s.doc.table(StoryRef::Body, &path).unwrap().rows[0].props.exceptions.clone().unwrap();
+            assert_eq!((ex.indent, ex.fmt_change.is_none()), (Some(indent), true), "{id}");
+            assert_eq!(s.run("review.changes", &json!({})).unwrap(), json!([]), "{id}");
+        }
+    }
 
     #[test]
     fn rejecting_a_formatting_change_keeps_a_breaks_clear() {

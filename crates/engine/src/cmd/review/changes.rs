@@ -131,7 +131,7 @@ fn resolve_cell(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, ac
     let has = s.doc.table(story, &tp).is_some_and(|t| {
         let row = t.rows.get(r);
         t.props.fmt_change.is_some()
-            || row.is_some_and(|x| x.props.fmt_change.is_some())
+            || row.is_some_and(|x| fmt_revisions::row_changed(&x.props))
             || row.and_then(|x| x.cells.get(c)).is_some_and(|x| x.props.fmt_change.is_some() || x.props.merge_change.is_some())
     });
     if !has {
@@ -232,7 +232,7 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
     let cell = t.rows.get(r).and_then(|x| x.cells.get(c));
     let there = match scope {
         Scope::Table => t.props.fmt_change.is_some(),
-        Scope::Row => t.rows.get(r).is_some_and(|x| x.props.fmt_change.is_some()),
+        Scope::Row => t.rows.get(r).is_some_and(|x| fmt_revisions::row_changed(&x.props)),
         Scope::Cell => cell.is_some_and(|x| x.props.fmt_change.is_some()),
         Scope::Merge => cell.is_some_and(|x| x.props.merge_change.is_some()),
     };
@@ -1172,7 +1172,13 @@ fn changes(s: &Session) -> Vec<Change> {
                     .then(|| t.props.fmt_change.as_ref().map(|ch| (Scope::Table, ch.rev, fmt_revisions::table_diff(&t.props))))
                     .flatten(),
                 (c == 0)
-                    .then(|| row.and_then(|x| x.props.fmt_change.as_ref().map(|ch| (Scope::Row, ch.rev, fmt_revisions::row_diff(&x.props)))))
+                    .then(|| {
+                        let own = row.and_then(|x| x.props.fmt_change.as_ref().map(|ch| (Scope::Row, ch.rev, fmt_revisions::row_diff(&x.props))));
+                        own.or_else(|| {
+                            let ex = row?.props.exceptions.as_deref()?;
+                            Some((Scope::Row, ex.fmt_change.as_ref()?.rev, fmt_revisions::table_diff(ex)))
+                        })
+                    })
                     .flatten(),
                 cell.and_then(|x| x.props.fmt_change.as_ref().map(|ch| (Scope::Cell, ch.rev, fmt_revisions::cell_diff(&x.props)))),
             ];
@@ -1267,7 +1273,9 @@ pub fn has_format_changes(doc: &wordcraft_doc::Document) -> bool {
                 || p.section.as_ref().is_some_and(|x| x.fmt_change.is_some())
                 || path.cell().and_then(|(tp, r, c)| doc.table(StoryRef::Body, &tp).map(|t| (t, r, c))).is_some_and(|(t, r, c)| {
                     t.props.fmt_change.is_some()
-                        || t.rows.get(r).is_some_and(|x| x.props.fmt_change.is_some() || x.cells.get(c).is_some_and(|x| x.props.fmt_change.is_some()))
+                        || t.rows
+                            .get(r)
+                            .is_some_and(|x| fmt_revisions::row_changed(&x.props) || x.cells.get(c).is_some_and(|x| x.props.fmt_change.is_some()))
                 })
         })
     })
