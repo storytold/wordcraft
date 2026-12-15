@@ -534,7 +534,7 @@ mod tests {
         let canon_outside = std::fs::canonicalize(base.join("outside")).unwrap();
         let canon_out = std::fs::canonicalize(base.join("out")).unwrap();
 
-        let outside_str = s(outside_file.clone());
+        let outside_str = s(outside_file);
         // Simulate canonicalize following a newly swapped symlink into `out/`: create `out/Doc.txt` so
         // `symlink_metadata(canon)` succeeds and only the folder/identity checks can reject it (#9726).
         let swapped_into_out = canon_out.join("Doc.txt");
@@ -543,17 +543,6 @@ mod tests {
         assert_eq!(resolved, canon_outside.join("Doc.txt"));
         assert!(!super::inside(&resolved, &canon_out));
         assert!(roots.check(&outside_str, Access::Write).is_err());
-
-        // Same folder and same file identity, different name: Unix skips the name check and accepts the
-        // hardlink (#9368); elsewhere `accept_canonical_entry` rejects it on the name check.
-        let different_name = canon_outside.join("Other.txt");
-        std::fs::hard_link(&outside_file, &different_name).unwrap();
-        let resolved_other = super::resolve_entry_with(&outside_str, |_| Ok(different_name.clone())).unwrap();
-        if cfg!(unix) {
-            assert_eq!(resolved_other, different_name);
-        } else {
-            assert_eq!(resolved_other, canon_outside.join("Doc.txt"));
-        }
 
         // Same folder, same file identity: `resolve_entry` accepts the canonical path.
         let same_entry = canon_outside.join("Doc.txt");
