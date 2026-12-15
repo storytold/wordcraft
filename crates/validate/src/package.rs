@@ -2462,13 +2462,11 @@ fn is_media_token(s: &str) -> bool {
 /// backslash escapes, then a closing double quote.
 ///
 /// Inside a quoted string a backslash is ambiguous in the schema grammar: it is
-/// itself an ordinary quoted character (Basic Latin other than Cc, `"` and newline)
+/// itself an ordinary quoted character (Basic Latin or Latin-1 Supplement other than Cc and `"`)
 /// and also the start of a `\` + Basic Latin escape, so `"\é"` and `"abc\"` are
-/// valid alongside `"a\"b"`. Validity is therefore existential. A single
-/// right-to-left pass computes, for every character position, whether the suffix
-/// there is a valid sequence of further segments (`segments`) and whether quoted
-/// content starting there can still close with a valid suffix after the closing
-/// quote (`quoted`), which keeps the check linear with no backtracking blow-up.
+/// valid alongside `"a\"b"`. Validity is therefore existential. A left-to-right
+/// finite-state simulation tracks all live parses in a fixed set of modes,
+/// taking linear time and constant auxiliary memory.
 fn valid_media_params(params: &str) -> bool {
     observation_contract! {
         rules: "-";
@@ -2479,52 +2477,43 @@ fn valid_media_params(params: &str) -> bool {
         package_loss: "independent";
     }
 
-    let chars: Vec<char> = params.chars().collect();
-    let n = chars.len();
-    let token_char = |c: char| c.is_ascii() && is_media_token_byte(c as u8);
-    // Run-end tables, computed in one right-to-left pass each so that no position
-    // ever rescans a whitespace or token run: `next_non_ws[i]` is the first
-    // non-whitespace position at or after `i`, `token_end[i]` the first
-    // non-token position at or after `i`. With these, every step below is O(1)
-    // and the whole check stays linear even on pathological whitespace runs.
-    let mut next_non_ws = vec![0usize; n + 1];
-    let mut token_end = vec![0usize; n + 1];
-    next_non_ws[n] = n;
-    token_end[n] = n;
-    for i in (0..n).rev() {
-        next_non_ws[i] = if chars[i].is_ascii_whitespace() { next_non_ws[i + 1] } else { i };
-        token_end[i] = if token_char(chars[i]) { token_end[i + 1] } else { i };
+    #[derive(Default)]
+    struct Modes {
+        at_boundary: bool,
+        boundary_ws: bool,
+        after_semi: bool,
+        in_name: bool,
+        expect_value: bool,
+        in_token_value: bool,
+        in_quote: bool,
+        in_quote_after_backslash: bool,
     }
-    let mut segments = vec![false; n + 1];
-    let mut quoted = vec![false; n + 1];
-    segments[n] = true;
-    for i in (0..n).rev() {
-        let j = next_non_ws[i];
-        if j < n && chars[j] == ';' {
-            let k = next_non_ws[j + 1];
-            let m = token_end[k];
-            if m > k && m < n && chars[m] == '=' {
-                let v = m + 1;
-                segments[i] = if v < n && chars[v] == '"' {
-                    quoted[v + 1]
-                } else {
-                    let t = token_end[v];
-                    t > v && segments[t]
-                };
-            }
-        }
-        let c = chars[i];
-        quoted[i] = if c == '"' {
-            segments[i + 1]
-        } else if c == '\\' {
-            quoted[i + 1] || (i + 1 < n && chars[i + 1].is_ascii() && quoted[i + 2])
-        } else if matches!(c, ' ' | '\t' | '\n' | '\r') || valid_quoted_char(c) {
-            quoted[i + 1]
-        } else {
-            false
+
+    let mut live = Modes { at_boundary: true, ..Modes::default() };
+    for c in params.chars() {
+        let ascii = c.is_ascii();
+        let whitespace = c.is_ascii_whitespace();
+        let token = ascii && is_media_token_byte(c as u8);
+        let backslash = c == '\\';
+        let can_separate = live.at_boundary || live.boundary_ws || live.in_token_value;
+
+        // A preceding backslash can be ordinary content or can escape this ASCII character.
+        let read_quoted = live.in_quote || live.in_quote_after_backslash;
+        let escaped = live.in_quote_after_backslash && ascii;
+        let ordinary_quoted = read_quoted && !backslash && (matches!(c, ' ' | '\t' | '\n' | '\r') || valid_quoted_char(c));
+
+        live = Modes {
+            at_boundary: read_quoted && c == '"',
+            boundary_ws: can_separate && whitespace,
+            after_semi: (can_separate && c == ';') || (live.after_semi && whitespace),
+            in_name: (live.after_semi || live.in_name) && token,
+            expect_value: live.in_name && c == '=',
+            in_token_value: (live.expect_value || live.in_token_value) && token,
+            in_quote: (live.expect_value && c == '"') || escaped || ordinary_quoted,
+            in_quote_after_backslash: read_quoted && backslash,
         };
     }
-    segments[0]
+    live.at_boundary || live.in_token_value
 }
 
 /// Whether `c` may appear unescaped inside an `ST_ContentType` quoted parameter value:
@@ -2789,5 +2778,23 @@ mod tests {
         assert!(!ct.incomplete);
         assert_eq!(ct.of("word/data.big"), Some(format!("text/plain; note=\"{spaces}\"").as_str()));
         assert_eq!(ct.of("word/data.gap"), Some("text/plain; x=1 ; y=2"));
+    }
+
+    #[test]
+    fn media_params_accept_complete_segments() {
+        for params in ["", r#"; note="café""#, r#"; a="\é""#, r#"; a="abc\""#, r#"; a="a\"b""#, "; a=b ; c=d", "; a=\"\\\x0c\""] {
+            assert!(valid_media_params(params), "rejected {params:?}");
+        }
+        for params in ["; a=b ", r#"; a="b" "#, " \t\n\x0c\r", "; a=\"\x0c\""] {
+            assert!(!valid_media_params(params), "accepted {params:?}");
+        }
+    }
+
+    #[test]
+    fn media_params_large_quoted_value_must_close() {
+        let mut params = format!("; a=\"{}\"", "x".repeat(1024 * 1024));
+        assert!(valid_media_params(&params));
+        params.pop();
+        assert!(!valid_media_params(&params));
     }
 }
