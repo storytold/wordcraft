@@ -2469,7 +2469,7 @@ mod tests {
 
     #[test]
     fn dropped_leading_whitespace_maps_onto_the_other_sides_whitespace() {
-        let opts = CompareOptions { case: true, white_space: false, formatting: true, characters: false };
+        let opts = CompareOptions { case: true, white_space: false, formatting: true, characters: false, word_level_explicit: false };
         // An interior byte of the original's leading white space lands inside the revised side's
         // leading white space, not on its first retained character.
         let m = map_byte_offsets("   foo", "  foo", &opts);
@@ -2481,7 +2481,7 @@ mod tests {
 
     #[test]
     fn dropped_trailing_whitespace_maps_onto_the_other_sides_whitespace() {
-        let opts = CompareOptions { case: false, white_space: false, formatting: true, characters: false };
+        let opts = CompareOptions { case: false, white_space: false, formatting: true, characters: false, word_level_explicit: false };
         // Trailing whitespace dropped by `whiteSpace: false` maps character by character onto the
         // other side's trailing whitespace instead of clamping to `b.len()`.
         let m = map_byte_offsets("FOO\t ", "foo\t ", &opts);
@@ -2499,7 +2499,7 @@ mod tests {
 
     #[test]
     fn collapsed_interior_whitespace_maps_inside_the_other_sides_whitespace() {
-        let opts = CompareOptions { case: false, white_space: false, formatting: true, characters: false };
+        let opts = CompareOptions { case: false, white_space: false, formatting: true, characters: false, word_level_explicit: false };
         // The second tab of the original lands on the revised side's second tab, not on "b",
         // so Reject restores that tab's own formatting.
         let m = map_byte_offsets("a\t\tb", "A\t\tB", &opts);
