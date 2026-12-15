@@ -1,5 +1,7 @@
 # Where WordCraft falls short of Word
 
+> **Last updated:** 2026-12-15 · Gap 5 narrowed. Resolving a tracked paragraph break preserves the following mark's pending formatting (#10893). Terminal marks without a following paragraph remain a separate case (#8113).
+
 > **Equation preservation update:** 2026-10-28 · The equation editor refuses newly excessive nesting before save (#3618), including typed build-up and build-up on caret movement. Empty and hidden arguments count toward a reader-safe budget, with room for native matrix/list containers and enclosing table cells. Existing deeper trees can be reduced. This does not change table/content-control import limits or readiness estimates.
 
 > **CLI path update:** 2026-11-04 · Options before a non-Unicode input filename no longer make the CLI reject that filename; text option values still require Unicode; `run --file` and `run --script` retain native paths. No ranked gap or readiness estimate changes.
@@ -236,6 +238,8 @@ Table rows and cells inside `mc:AlternateContent` use the same selected-branch p
 Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
 
 ## Revision history
+
+> 2026-12-15 · A formatting revision on the surviving paragraph mark remains available after joining paragraphs and reopening a DOCX (#10893).
 
 > 2026-12-12 · Font rescans invalidate fallback searches that started against an older catalog (#8934).
 

@@ -238,15 +238,14 @@ pub fn has_next_para(s: &Session, story: StoryRef, path: &wordcraft_doc::Path) -
 /// mark (and that mark's revisions). Returns `false`, changing nothing, when no paragraph follows
 /// in the container (a story's or cell's last mark can't be removed).
 pub fn join_next_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path) -> Result<bool, CmdError> {
-    if !has_next_para(s, story, path) {
-        return Ok(false);
-    }
     let next = path.with_last(path.last().saturating_add(1));
+    // The first mark goes away, including its formatting change. The surviving mark's current
+    // formatting and its revision snapshot belong together, even when both marks had one.
+    let Some(mark) = s.doc.para(story, &next).map(|p| p.mark.clone()) else { return Ok(false) };
     let len = s.doc.para(story, path).map(|p| p.len()).unwrap_or(0);
-    let revs = s.doc.para(story, &next).map(|p| (p.mark.ins, p.mark.del)).unwrap_or_default();
     s.doc.delete_range(&Pos { story, path: path.clone(), off: len }, &Pos { story, path: next, off: 0 })?;
     let p = s.doc.para_mut(story, path)?;
-    (p.mark.ins, p.mark.del) = revs;
+    p.mark = mark;
     p.touch();
     Ok(true)
 }
