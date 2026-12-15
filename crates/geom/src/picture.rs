@@ -103,6 +103,7 @@ fn dynamic_to_codec(img: &DynamicImage) -> Result<CodecImage, String> {
 
 const CMYK_BAND_PIXELS: usize = 16_384;
 
+/// Bytes converting a decoded CMYK8 picture to RGBA8 holds beyond what the decoder kept.
 fn cmyk_conversion_bytes(width: u32, height: u32) -> Option<u64> {
     let pixels = u64::from(width) * u64::from(height);
     // Native CMYK8 + final RGBA8, plus the band converter's normalized CMYK and RGBA floats
@@ -111,12 +112,18 @@ fn cmyk_conversion_bytes(width: u32, height: u32) -> Option<u64> {
     pixels.checked_mul(8)?.checked_add(band * 36)
 }
 
-fn cmyk_jpeg_to_rgba(img: CodecImage, budget: u64) -> Result<DynamicImage, Refusal> {
+/// Bytes a CMYK JPEG holds at its peak while converting: what the decoder keeps (`held`) beside
+/// the conversion (see [`cmyk_conversion_bytes`]). None on overflow.
+fn cmyk_peak_bytes(width: u32, height: u32, held: u64) -> Option<u64> {
+    cmyk_conversion_bytes(width, height)?.checked_add(held)
+}
+
+fn cmyk_jpeg_to_rgba(img: CodecImage, budget: u64, held: u64) -> Result<DynamicImage, Refusal> {
     let (width, height) = (img.width(), img.height());
     let too_large = || Refusal::TooLarge { width, height };
     // Within the highest picture memory limit the user can set, as the probe's peak is.
     let budget = budget.min(crate::MAX_DECODE_BUDGET);
-    if !cmyk_conversion_bytes(width, height).is_some_and(|bytes| bytes <= budget) {
+    if !cmyk_peak_bytes(width, height, held).is_some_and(|bytes| bytes <= budget) {
         return Err(too_large());
     }
     let pixels = u64::from(width) * u64::from(height);
@@ -139,14 +146,14 @@ fn cmyk_jpeg_to_rgba(img: CodecImage, budget: u64) -> Result<DynamicImage, Refus
         .ok_or_else(|| Refusal::Broken("decoded image buffer size mismatch".into()))
 }
 
-fn codec_to_dynamic(img: CodecImage, format: CodecFormat, budget: u64) -> Result<DynamicImage, Refusal> {
+fn codec_to_dynamic(img: CodecImage, format: CodecFormat, budget: u64, held: u64) -> Result<DynamicImage, Refusal> {
     let (w, h) = (img.width(), img.height());
     let layout = img.layout();
     let st = img.sample_type();
     if st == SampleType::U8 {
         // The JPEG decoder normalizes both CMYK and YCCK to the same CMYK ink layout.
         if format == CodecFormat::Jpeg && layout == ChannelLayout::Cmyk {
-            return cmyk_jpeg_to_rgba(img, budget);
+            return cmyk_jpeg_to_rgba(img, budget, held);
         }
         // Moved, not copied: the decoded picture is never held twice.
         let raw = img.into_data();
@@ -181,7 +188,8 @@ pub fn decode_memory(bytes: &[u8]) -> Result<DynamicImage, Refusal> {
     let limits = CodecLimits::default();
     let budget = limits.max_alloc;
     let img = decode_as_with(codec_fmt, bytes, &DecodeOptions { limits, keep_orientation: true }).map_err(broken)?;
-    codec_to_dynamic(img, codec_fmt, budget)
+    let held = if codec_fmt == CodecFormat::Jpeg { jpeg_worst_case_coefficients(bytes) } else { 0 };
+    codec_to_dynamic(img, codec_fmt, budget, held)
 }
 
 /// Encode tightly-packed RGB8 pixels as JPEG at `quality` (1..=100) via `craft-image-codecs`.
@@ -223,8 +231,13 @@ pub struct Probe<'a> {
     pub width: u32,
     pub height: u32,
     peak: u64,
+    /// What the decoder keeps while it decodes (see [`peak_bytes`]).
+    held: u64,
     alpha: bool,
 }
+
+/// The peak of a picture no budget fits, not even `u64::MAX` (see [`Probe::fits`]).
+const REFUSED_PEAK: u64 = u64::MAX;
 
 /// TIFF compressions decoded within the caller's limits: none, CCITT Group 4, LZW, Deflate (both
 /// codes) and `PackBits`. The `tiff` crate decodes a JPEG strip (7) with a decoder of its own and
@@ -239,7 +252,9 @@ const TIFF_COMPRESSIONS: [u16; 6] = [1, 4, 5, 8, 32946, 32773];
 /// whose compression cannot be read or budgeted (including truncation that prevents reading
 /// its compression metadata), `Refusal::TooLarge`
 /// on size arithmetic overflow, and `Refusal::Broken` for other header or inspection errors,
-/// including TIFF errors after compression metadata is accepted.
+/// including TIFF errors after compression metadata is accepted. A CMYK JPEG whose conversion to
+/// RGBA8 (with what the decoder keeps) passes [`crate::MAX_DECODE_BUDGET`] is probed with a peak
+/// no budget fits, so [`Probe::fits`] and [`Probe::decode`] refuse it while its size stays readable.
 pub fn probe(bytes: &[u8]) -> Result<Probe<'_>, Refusal> {
     let codec_fmt = detect(bytes).ok_or(Refusal::NotAPicture)?;
     let format = from_codec_format(codec_fmt).ok_or(Refusal::NotAPicture)?;
@@ -260,23 +275,27 @@ pub fn probe(bytes: &[u8]) -> Result<Probe<'_>, Refusal> {
         let m = png_probe::pixel_model(bytes).map_err(|_| Refusal::Broken("its PNG header can't be read".into()))?;
         let (width, height, native, alpha) = (m.width, m.height, u64::from(m.bytes_per_pixel()), m.has_alpha());
         let (width, height, peak) = sized(width, height, native, 0)?;
-        return Ok(Probe { bytes: Cow::Borrowed(bytes), format, width, height, peak, alpha });
+        return Ok(Probe { bytes: Cow::Borrowed(bytes), format, width, height, peak, held: 0, alpha });
     }
     if format == ImageFormat::WebP {
         let (width, height) = probe_size(bytes).map_err(broken)?;
         let (width, height, peak) = sized(width, height, 4, 0)?;
         let alpha = webp_probe::has_alpha(bytes).unwrap_or(false);
-        return Ok(Probe { bytes: Cow::Borrowed(bytes), format, width, height, peak, alpha });
+        return Ok(Probe { bytes: Cow::Borrowed(bytes), format, width, height, peak, held: 0, alpha });
     }
     let info = inspect_raster(bytes).map_err(broken)?.ok_or_else(|| Refusal::Broken("its header can't be read".into()))?;
     let native = u64::from(info.channels.max(1)) * u64::from(info.bits_per_sample.max(8) / 8);
     let (width, height, mut peak) = sized(info.width, info.height, native, held)?;
     if format == ImageFormat::Jpeg && info.channels == 4 && info.bits_per_sample == 8 {
-        peak = peak.max(cmyk_conversion_bytes(width, height).ok_or(Refusal::TooLarge { width, height })?);
+        // Decode refuses a conversion over the cap, so such a peak fits no budget and `fits()`
+        // refuses it before decoding. The probe still succeeds: callers that read only the size
+        // (inserting or changing a picture) keep the width and height.
+        let cmyk = cmyk_peak_bytes(width, height, held).filter(|&b| b <= crate::MAX_DECODE_BUDGET);
+        peak = peak.max(cmyk.unwrap_or(REFUSED_PEAK));
     }
     let alpha = matches!(info.color_type, RasterColorType::GrayAlpha | RasterColorType::Rgba | RasterColorType::CmykAlpha)
         || info.transparent_index.is_some();
-    Ok(Probe { bytes: Cow::Borrowed(bytes), format, width, height, peak, alpha })
+    Ok(Probe { bytes: Cow::Borrowed(bytes), format, width, height, peak, held, alpha })
 }
 
 /// [`bmp_probe::dib_to_bmp`], its failure (the BMP's bytes can't be allocated) as the refusal a
@@ -313,7 +332,7 @@ pub fn probe_dib(dib: Vec<u8>) -> Result<Probe<'static>, Refusal> {
         Err(e) => return Err(broken(e)),
     };
     let (width, height, peak) = sized(width, height, native, 0)?;
-    Ok(Probe { bytes: Cow::Owned(bmp), format: ImageFormat::Bmp, width, height, peak, alpha })
+    Ok(Probe { bytes: Cow::Owned(bmp), format: ImageFormat::Bmp, width, height, peak, held: 0, alpha })
 }
 
 /// A DIB's width and height, read by the shared BMP probe. Header sizes other than 12 (core) and
@@ -350,7 +369,7 @@ impl Probe<'_> {
 
     /// Whether decoding fits `budget` bytes.
     pub fn fits(&self, budget: u64) -> bool {
-        self.peak <= budget
+        self.peak != REFUSED_PEAK && self.peak <= budget
     }
 
     /// Decode, refused before anything is allocated when the peak would pass `budget` bytes. The
@@ -371,7 +390,7 @@ impl Probe<'_> {
             CodecError::LimitExceeded(_) => Refusal::TooLarge { width: self.width, height: self.height },
             other => broken(other),
         })?;
-        codec_to_dynamic(img, codec_fmt, budget)
+        codec_to_dynamic(img, codec_fmt, budget, self.held)
     }
 }
 
@@ -430,7 +449,8 @@ pub fn decode_shrunk(bytes: &[u8], width: u32, height: u32, budget: u64) -> Resu
                     reduce::Route::JpegReduced { .. } => ShrunkRoute::JpegReduced,
                 };
                 let format = to_codec_format(p.format).ok_or(Refusal::NotAPicture)?;
-                return Ok((codec_to_dynamic(r.image, format, budget)?, route));
+                // Nothing is held beside it: the decoder is done, and a CMYK picture comes reduced to RGB.
+                return Ok((codec_to_dynamic(r.image, format, budget, 0)?, route));
             }
             Ok(None) => {}
             Err(CodecError::LimitExceeded(_)) => return Err(too_large),
@@ -501,7 +521,7 @@ pub fn decode_for_drawing(bytes: &[u8], budget: u64, max_side: u32) -> Result<Dy
     if w == 0 || h == 0 || w > max_side || h > max_side {
         return Err(Refusal::Broken("it has no pixels or a side past the limit".into()));
     }
-    codec_to_dynamic(img, codec_fmt, budget)
+    codec_to_dynamic(img, codec_fmt, budget, p.held)
 }
 
 /// Largest page-background picture the page raster draws, in pixels (hostile files).
@@ -557,7 +577,7 @@ mod tests {
 
         let resident_pixels_only = u64::from(width * height) * 8;
         let refusal = Refusal::TooLarge { width, height };
-        assert_eq!(codec_to_dynamic(inks, CodecFormat::Jpeg, resident_pixels_only).unwrap_err(), refusal);
+        assert_eq!(codec_to_dynamic(inks, CodecFormat::Jpeg, resident_pixels_only, 0).unwrap_err(), refusal);
         let probed = probe(&jpeg).unwrap();
         assert!(!probed.fits(resident_pixels_only));
         assert_eq!(decode_for_drawing(&jpeg, resident_pixels_only, width).unwrap_err(), refusal);
@@ -573,9 +593,64 @@ mod tests {
         inks[CMYK_BAND_PIXELS * 4..].as_chunks_mut::<4>().0.fill([255, 0, 0, 0]);
         let inks = CodecImage::from_u8(width, height, ChannelLayout::Cmyk, inks).unwrap();
         let budget = cmyk_conversion_bytes(width, height).unwrap();
-        let rgba = codec_to_dynamic(inks, CodecFormat::Jpeg, budget).unwrap().into_rgba8();
+        let rgba = codec_to_dynamic(inks, CodecFormat::Jpeg, budget, 0).unwrap().into_rgba8();
         assert_eq!(rgba.get_pixel(0, 0).0, [255, 255, 0, 255]);
         assert_eq!(rgba.get_pixel(width - 1, height - 1).0, [0, 255, 255, 255]);
+    }
+
+    #[test]
+    fn cmyk_conversion_is_charged_beside_what_the_decoder_holds() {
+        let (width, height) = (16, 16);
+        let inks = || CodecImage::from_u8(width, height, ChannelLayout::Cmyk, vec![0; 4 * 16 * 16]).unwrap();
+        let conversion = cmyk_conversion_bytes(width, height).unwrap();
+        assert!(codec_to_dynamic(inks(), CodecFormat::Jpeg, conversion, 0).is_ok());
+        assert_eq!(codec_to_dynamic(inks(), CodecFormat::Jpeg, conversion, 1).unwrap_err(), Refusal::TooLarge { width, height });
+    }
+
+    #[test]
+    fn progressive_cmyk_probe_peak_covers_held_coefficients_and_the_conversion() {
+        let cmyk = &[1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x11, 0];
+        let jpeg = jpeg_headers(&[(0xC2, 8, 2048, 2048, cmyk)], Some(1));
+        let held = jpeg_worst_case_coefficients(&jpeg);
+        let conversion = cmyk_conversion_bytes(2048, 2048).unwrap();
+        assert!(held > 0);
+        let p = probe(&jpeg).unwrap();
+        assert!(p.peak_bytes() >= held + conversion);
+        // A budget that covers the conversion alone, but not the coefficients beside it.
+        assert!(!p.fits(conversion));
+        assert!(p.fits(held + conversion));
+        assert_eq!(p.decode(conversion).unwrap_err(), Refusal::TooLarge { width: 2048, height: 2048 });
+    }
+
+    #[test]
+    fn cmyk_jpeg_whose_conversion_passes_the_cap_fits_no_budget_but_keeps_its_size() {
+        let cmyk = &[1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x11, 0];
+        // The smallest square past the highest limit the user can set.
+        let side = u16::try_from((crate::MAX_DECODE_BUDGET / 8).isqrt() + 1).unwrap();
+        let (w, h) = (side, side);
+        let jpeg = jpeg_headers(&[(0xC0, 8, w, h, cmyk)], Some(4));
+        let pixels = u64::from(w) * u64::from(h);
+        // The decoder's own 4 bytes a pixel fit; the conversion's 8 do not.
+        assert!(pixels * 4 + jpeg_worst_case_coefficients(&jpeg) <= crate::MAX_DECODE_BUDGET);
+        assert!(cmyk_conversion_bytes(u32::from(w), u32::from(h)).unwrap() > crate::MAX_DECODE_BUDGET);
+        let refusal = Refusal::TooLarge { width: u32::from(w), height: u32::from(h) };
+        let p = probe(&jpeg).unwrap();
+        assert_eq!((p.width, p.height), (u32::from(w), u32::from(h)));
+        assert!(!p.fits(crate::MAX_DECODE_BUDGET));
+        assert!(!p.fits(u64::MAX - 1));
+        assert!(!p.fits(u64::MAX));
+        assert_eq!(p.decode(crate::MAX_DECODE_BUDGET).unwrap_err(), refusal);
+        assert_eq!(decode_for_drawing(&jpeg, crate::MAX_DECODE_BUDGET, u32::from(w)).unwrap_err(), refusal);
+    }
+
+    /// A CMYK JPEG past the default limit shows once the user raises the limit to hold it.
+    #[test]
+    fn a_cmyk_jpeg_past_the_default_limit_fits_a_raised_one() {
+        let cmyk = &[1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x11, 0];
+        let jpeg = jpeg_headers(&[(0xC0, 8, 8200, 8200, cmyk)], Some(4));
+        let p = probe(&jpeg).unwrap();
+        assert!(!p.fits(crate::MAX_DECODED_BYTES));
+        assert!(p.fits(crate::MAX_DECODE_BUDGET));
     }
 
     // Hand-written reader the shared probe replaced; kept as the oracle.

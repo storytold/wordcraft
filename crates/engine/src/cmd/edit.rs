@@ -225,7 +225,9 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
 ///
 /// The copy goes on the clipboard whole or not at all: a copy whose HTML or RTF cannot be made
 /// is refused, and the clipboard keeps what it held.
-pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResult {
+pub(crate) fn copy_result(s: &mut Session, mut f: Fragment, text: String) -> CmdResult {
+    // Pasted back into this document, a cut text box keeps its link (#10051).
+    f.source = Some(s.document_id());
     let mut d = f.to_document();
     d.styles = s.doc.styles.clone();
     // The copy's list paragraphs point at the document's list definitions; without them the HTML
@@ -846,6 +848,7 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
     // A match already curled as the replacement would curl it is left as it is (#7307).
     if let Some(f) = results.into_iter().find(|f| f.a == a && f.b == b && !f.keep) {
         super::paste_text(s, &f.rep.unwrap_or_default())?;
+        s.edit_after = Some(crate::Selection { anchor: f.a, focus: s.sel.focus.clone() });
         replaced = 1;
     }
     // Replacement moves through whole-story matches, but Navigation retains its own search

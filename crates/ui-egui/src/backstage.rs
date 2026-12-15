@@ -338,6 +338,8 @@ fn footer_links(ui: &mut Ui, show_discord: bool, choice: &MenuChoice) {
     if clicked(&menu_button("About", IconId::new("railAbout")).id_salt("backstage-about").show(ui)) {
         choice.about.set(true);
     }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let _ = menu_button("Exit", crate::icons::id("closeOutline")).id_salt("backstage-exit").command(CommandRef::new("ui.quit")).show(ui);
 }
 
 /// All destinations use the same leading icon slot and text column, including the footer.

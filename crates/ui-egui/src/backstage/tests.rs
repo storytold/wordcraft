@@ -909,20 +909,49 @@ fn print_preview_fills_the_page_beside_the_settings() {
     assert!((370.0..=420.0).contains(&column.width()), "the settings column is production's 380 pt: {column:?}");
 }
 
-/// #6639: when the whole side menu fits, About sits in its footer, below the last page row.
+/// #6639: when the whole side menu fits, footer actions sit below the last page row.
 #[test]
-fn about_stays_at_the_bottom_of_a_side_menu_that_fits() {
+fn footer_actions_stay_at_the_bottom_of_a_side_menu_that_fits() {
     let h = file_page(new_app(), "home");
     let about = h.get_by_label("About").rect();
     let options = h.get_by_label("Options").rect();
     assert!(about.min.y >= options.max.y, "About is below Options: {about:?} {options:?}");
     assert!(about.max.y <= 900.0, "About is inside the window: {about:?}");
-    // The menu is as tall as the window, so its footer is at the window's foot, not under Options.
-    assert!(about.max.y > 820.0, "About is at the foot of the window: {about:?}");
     let discord = h.get_by_label("Discord community").rect();
     assert!(discord.max.y <= about.min.y + 1.0, "the community link is above About: {discord:?} {about:?}");
     assert!((about.min.x - options.min.x).abs() < 1.0 && about.width() > 80.0, "About spans the menu: {about:?}");
     assert!((about.min.x - options.min.x).abs() < 1.0, "in the same column: {about:?} {options:?}");
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        let exit = h.get_by_label("Exit").rect();
+        assert!(exit.min.y >= about.max.y, "Exit follows About: {about:?} {exit:?}");
+        assert!(exit.max.y <= 900.0 && exit.max.y > 820.0, "Exit is at the foot of the window: {exit:?}");
+        assert!((exit.min.x - about.min.x).abs() < 1.0, "Exit spans the menu: {about:?} {exit:?}");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    assert!(about.max.y > 820.0, "About remains at the foot of the window: {about:?}");
+}
+
+/// The Windows/Linux File Exit row is a direct app quit on both the empty Start screen and a
+/// populated File page. It is an action, not another Backstage destination.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn exit_quits_from_the_empty_start_screen_and_populated_file_page() {
+    assert!(super::PAGES.iter().all(|(id, _, _)| *id != "exit"), "Exit is not a navigable page");
+
+    let mut empty = new_app();
+    empty.start_screen();
+    let mut cases = vec![(harness(empty, egui::vec2(1440.0, 900.0)), false)];
+    cases.push((file_page(new_app(), "home"), true));
+
+    for (mut h, has_document) in cases {
+        assert_eq!(h.state().has_document(), has_document);
+        assert!(h.state().ui.backstage && h.state().ui.backstage_page == "home");
+        h.get_by_label("Exit").click();
+        h.run_steps(4);
+        assert!(h.state().quit_requested, "Exit dispatches ui.quit with has_document={has_document}");
+        assert_eq!(h.state().ui.backstage_page, "home", "Exit did not navigate to a fake page");
+    }
 }
 
 /// The side menu is production's rail: 200 pt wide (five rail columns, `LeastWidth::SideMenu`), its page rows about
@@ -958,7 +987,7 @@ fn export_refusal_shows_on_the_export_page() {
     h.run_steps(4);
     assert!(h.state().ui.backstage, "still on the Export page");
     assert!(err.contains("letter.xml already exists"), "{err}");
-    h.get_by_label(err.as_str());
+    assert!(page_text_exists(&h, err.as_str()), "the page says it");
     assert_eq!(std::fs::read_to_string(dir.join("letter.xml")).unwrap(), "taken", "nothing replaced");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -979,9 +1008,60 @@ fn export_refusal_shows_on_the_print_page() {
     h.run_steps(4);
     assert!(h.state().ui.backstage, "still on the Print page");
     assert!(err.contains("letter.xml already exists"), "{err}");
-    h.get_by_label(err.as_str());
+    assert!(page_text_exists(&h, err.as_str()), "the page says it");
     assert_eq!(std::fs::read_to_string(dir.join("letter.xml")).unwrap(), "taken", "nothing replaced");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The page's own text with this label, apart from the live region that repeats it.
+fn page_text_exists(h: &egui_kittest::Harness<'_, WordApp>, label: &str) -> bool {
+    use egui_kittest::kittest::NodeT;
+    h.query_all_by_label(label).any(|n| n.accesskit_node().data().live().is_none())
+}
+
+/// Whether a polite live region in the tree says exactly this.
+fn is_announced(h: &egui_kittest::Harness<'_, WordApp>, text: &str) -> bool {
+    use egui_kittest::kittest::NodeT;
+    h.query_all_by(|n| n.data().live() == Some(egui::accesskit::Live::Polite)).any(|n| n.accesskit_node().value().as_deref() == Some(text))
+}
+
+/// #10291: the exported format can be selected by keyboard and a browser write failure is
+/// exposed in the File page's tree while that page hides the status bar, and announced to
+/// screen readers since focus stays on the format button.
+#[test]
+fn web_export_reports_delivery_failure_on_the_file_page() {
+    for page in ["export", "print"] {
+        let files = Arc::new(ScriptedFiles::held().in_browser());
+        let mut h = file_page(app_with_files(&files), page);
+        let activate = |h: &mut egui_kittest::Harness<'_, WordApp>| {
+            h.get_by_label("PDF document (*.pdf)").focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(4);
+        };
+        activate(&mut h);
+        assert_eq!(files.requests().len(), 1, "a save was requested on {page}");
+        assert!(h.state().export_error.is_empty());
+        assert!(h.state().status.as_ref().is_none_or(|status| !status.text.starts_with("Exported")), "the save is still pending");
+        activate(&mut h);
+        assert_eq!(files.requests().len(), 1, "a second click does not overwrite the pending request");
+        let busy = h.state().export_error.clone();
+        assert!(!busy.is_empty());
+        assert!(page_text_exists(&h, &busy), "{page}: the page says it");
+        assert!(is_announced(&h, &busy), "{page}: the refusal is announced to screen readers");
+        files.answer(Picked::Failed("host refused".into()));
+        h.run_steps(4);
+        let error = h.state().export_error.clone();
+        assert!(error.contains("host refused"), "{page}: {error}");
+        assert!(page_text_exists(&h, &error), "{page}: the page says it");
+        assert!(is_announced(&h, &error), "{page}: the delivery failure is announced to screen readers");
+
+        activate(&mut h);
+        assert_eq!(files.requests().len(), 2, "retry on {page}");
+        files.answer(Picked::Cancelled);
+        h.run_steps(4);
+        assert!(!page_text_exists(&h, &error), "cancellation clears the previous export error");
+    }
 }
 
 /// A cancelled export dialog drops an earlier refusal: it is not news any more.
