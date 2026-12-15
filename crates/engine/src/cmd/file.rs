@@ -261,6 +261,10 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(z) = s.doc.settings.zoom {
         super::view::restore_zoom(s, z);
+    } else if s.view.fit.is_empty() {
+        // Plain text and DOCX saved at 100% have no zoom entry. Unless a fit mode is
+        // active, open them at 100% regardless of the previous page layout.
+        super::view::restore_zoom(s, wordcraft_doc::Zoom { percent: 100, fit: None });
     }
     s.path = Some(path.into());
     s.disk_stamp = disk_stamp;
@@ -381,7 +385,9 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
             s.clear_recovery_before_password()?;
         }
         s.password = password;
-        s.dirty = true;
+        // Counted, not only `dirty`: the password is part of what a save writes, so a save tells
+        // whether it has it (#8349 review). Not a new text revision: other windows keep their selections.
+        s.note_password_change();
     }
     Ok(json!({"encrypted": s.password.is_some()}))
 }
