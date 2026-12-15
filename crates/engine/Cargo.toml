@@ -63,6 +63,11 @@ libc = { workspace = true }
 [target.'cfg(target_vendor = "apple")'.dependencies]
 rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 
+# A file's volume serial number and file index, its identity (`same_entry`, file_access.rs).
+# Already in Cargo.lock on Windows (craft-atomic), so this adds no new crate.
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
 [dev-dependencies]
 wordcraft-doc = { workspace = true, features = ["test-support"] }
 wordcraft-formats = { workspace = true, features = ["test-support"] }
