@@ -26,6 +26,7 @@ use wordcraft_layout::{DocLayout, LineEnd, ParaLayout, Placed};
 
 use craft::pages::ui::PlacedPage;
 use craft::pages::ui::access::{AccessBuilder, AccessDescriber, AccessNode, AccessPosition, BlockRole, MAX_RUN};
+use craft::ui::contract::RunDirection;
 
 /// Where floating pictures sit on a page, by (paragraph path, byte offset of the anchor character).
 type Pictures = HashMap<(Vec<u32>, usize), Rect>;
@@ -323,7 +324,7 @@ impl<'a, 'o> Walk<'a, 'o> {
                             },
                             None => pid,
                         };
-                        // Turned and bidirectional text keeps no per-character boxes.
+                        // Turned and bidirectional text keeps no per-character boxes, so its direction isn't told either.
                         let chars: Vec<(f32, f32)> = if horizontal {
                             seg.chars
                                 .iter()
@@ -335,7 +336,7 @@ impl<'a, 'o> Walk<'a, 'o> {
                         } else {
                             Vec::new()
                         };
-                        let Some(node) = self.out.line(parent, &seg.text, &chars, line_rect) else { return false };
+                        let Some(node) = self.out.line(parent, &seg.text, &chars, line_rect, RunDirection::LeftToRight) else { return false };
                         nodes.push((node, seg.chars.len()));
                     }
                 }

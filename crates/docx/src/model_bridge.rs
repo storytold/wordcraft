@@ -536,6 +536,23 @@ mod tests {
     }
 
     /// A picture frame shape opens as a frame and keeps its own border width.
+    /// A value WordCraft has no name for would stop the whole file from opening.
+    #[test]
+    fn every_shared_underline_and_vertical_direction_opens() {
+        use craft_wordmodel::props as shared;
+        use wordcraft_doc::props::{TextDirection, TextVert, Underline};
+        for u in shared::Underline::ALL {
+            super::convert::<_, Underline>(u).unwrap_or_else(|e| panic!("{u:?}: {e}"));
+        }
+        assert_eq!(super::convert::<_, Underline>(shared::Underline::from_ooxml("dashedHeavy")).unwrap(), Underline::Dash);
+        for v in ["lrTb", "tbRl", "tbLrV", "btLr"] {
+            assert_eq!(super::convert::<_, TextDirection>(shared::TextDirection::from_ooxml(v)).unwrap(), TextDirection::from_ooxml(v), "{v}");
+        }
+        for v in ["horz", "vert", "mongolianVert", "vert270", "wordArtVert"] {
+            assert_eq!(super::convert::<_, TextVert>(shared::TextVert::from_ooxml(v)).unwrap(), TextVert::from_ooxml(v), "{v}");
+        }
+    }
+
     #[test]
     fn a_frame_shape_keeps_its_kind_and_border_width() {
         let shape = |kind| craft_wordmodel::para::InlineObject::Shape {

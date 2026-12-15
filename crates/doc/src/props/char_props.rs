@@ -12,6 +12,8 @@ pub enum Underline {
     Double,
     Thick,
     Dotted,
+    /// The shared model's heavy dashes (`dashedHeavy`) are drawn this way too.
+    #[serde(alias = "dashHeavy")]
     Dash,
     DotDash,
     DotDotDash,
@@ -241,10 +243,6 @@ pub const DEFAULT_FONT_SIZE: f32 = 11.0;
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CharProps {
-    /// The floats a text-wrapping line break in this run clears ([`BreakClear`]); read on line
-    /// breaks only, and not formatting: Clear Formatting keeps it, styles never set it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub break_clear: Option<BreakClear>,
     /// Character style id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub style: Option<String>,
@@ -378,6 +376,10 @@ pub struct CharProps {
     /// Tracked formatting change (`w:rPrChange`): the formatting before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fmt_change: Option<Box<PropChange<CharProps>>>,
+    /// The floats a text-wrapping line break in this run clears ([`BreakClear`]); read on line
+    /// breaks only, and not formatting: Clear Formatting keeps it, styles never set it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub break_clear: Option<BreakClear>,
 }
 
 /// East Asian typography settings of a run (ISO/IEC 29500-1 §17.3.2.10, `w:eastAsianLayout`):

@@ -2564,7 +2564,8 @@ fn assert_bibliography_parts(bytes: &[u8]) {
     assert!(!root_xml.contains("relationships/customXml\""), "{root_xml}");
 
     let ct_xml = String::from_utf8(zip.read("[Content_Types].xml", 16 << 20).unwrap().unwrap()).unwrap();
-    assert!(ct_xml.contains("PartName=\"/customXml/item1.xml\""), "{ct_xml}");
+    // Word finds the store only when its data part has the package's default XML type.
+    assert!(!ct_xml.contains("PartName=\"/customXml/item1.xml\""), "{ct_xml}");
     assert!(ct_xml.contains("PartName=\"/customXml/itemProps1.xml\""), "{ct_xml}");
 
     let item_xml = String::from_utf8(zip.read("customXml/item1.xml", 16 << 20).unwrap().unwrap()).unwrap();
