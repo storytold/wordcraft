@@ -18169,8 +18169,9 @@ fn a_checked_save_writes_only_over_the_file_it_expects() {
 /// out of reach) comes through the HTML Copy returns, with its bytes, not as a dropped image.
 #[test]
 fn a_copied_picture_pastes_into_another_session_from_the_copy_html() {
+    let original = tiny_png();
     let mut a = Session::new(wordcraft_doc::Document::new());
-    run(&mut a, "insert.picture", json!({"data": cmd::insert::base64_encode(&tiny_png())}));
+    run(&mut a, "insert.picture", json!({"data": cmd::insert::base64_encode(&original)}));
     run(&mut a, "select.all", json!({}));
     let copied = run(&mut a, "edit.copy", json!({}));
     let html = copied["html"].as_str().unwrap_or_default().to_string();
@@ -18179,6 +18180,7 @@ fn a_copied_picture_pastes_into_another_session_from_the_copy_html() {
     run(&mut b, "edit.paste", json!({"html": html, "text": ""}));
     assert_eq!(b.doc.media.len(), 1, "the picture came over with its bytes");
     let key = b.doc.media.keys().next().unwrap().clone();
+    assert_eq!(b.doc.media[&key].as_slice(), original.as_slice(), "pasted picture keeps the original bytes");
     let found = b.doc.body.iter().any(|blk| match &**blk {
         wordcraft_doc::Block::Para(p) => p.objects.iter().any(|o| matches!(o, wordcraft_doc::InlineObject::Image { media, .. } if *media == key)),
         _ => false,
