@@ -23440,7 +23440,8 @@ fn a_decimal_tab_by_the_margin_still_wraps_its_number() {
     assert!(end.top > first.top, "the number stays on the first line and ends at {}", end.x);
 }
 
-/// Page-anchored body text frames use page coordinates; other anchors remain in body flow.
+/// Page-anchored body text frames use page coordinates; one with no vertical place stays in the
+/// body flow, also when it is anchored to the margin across.
 #[test]
 fn a_body_text_frame_respects_its_anchors() {
     crate::test_fonts();
@@ -23585,6 +23586,96 @@ fn successive_body_frames_with_no_y_stay_in_order_in_the_flow() {
             above = end.top;
         }
         assert!(at(3, 0).top > above, "the text after the frames is below them");
+    }
+}
+
+/// A body frame placed down the page but across from the margin or the column goes where its
+/// frame puts it too (#11014): a report exported with one frame per field (`w:hAnchor="margin"
+/// w:vAnchor="page"`) has its fields side by side in rows, not run down the left edge one under
+/// the other. A frame later in the file may stand higher on the page.
+#[test]
+fn a_body_frame_anchored_down_the_page_and_across_the_margin_goes_where_its_frame_says() {
+    crate::test_fonts();
+    use wordcraft_doc::props::TextFrame;
+    let field = |h_anchor: &str, x: f32, y: f32| TextFrame {
+        w: Some(100.0),
+        h: Some(16.0),
+        h_exact: true,
+        x,
+        y,
+        h_anchor: h_anchor.into(),
+        v_anchor: "page".into(),
+        wrap: "none".into(),
+        ..Default::default()
+    };
+    // Two rows of cells, the second row first in the file; a column-anchored cell last.
+    let cells = [
+        ("Row two A", field("margin", 0.0, 260.0)),
+        ("Row two B", field("margin", 120.0, 260.0)),
+        ("Row one A", field("margin", 0.0, 240.0)),
+        ("Row one B", field("margin", 120.0, 240.0)),
+        ("Row one C", field("text", 240.0, 240.0)),
+    ];
+    let mut d = Document::new();
+    for (i, (text, frame)) in cells.iter().enumerate() {
+        let mut p = wordcraft_doc::Paragraph::with_text(text, Default::default());
+        p.props.frame = Some(frame.clone());
+        d.insert_block(StoryRef::Body, &Path::top(i), (*wordcraft_doc::para_block(p)).clone()).unwrap();
+    }
+    let l = lay(&d);
+    let at = |i: usize| l.caret(&Pos { story: StoryRef::Body, path: Path::top(i), off: 0 }).unwrap();
+    assert_eq!(l.pages.len(), 1, "the frames take no room in the flow");
+    for (i, (text, frame)) in cells.iter().enumerate() {
+        let c = at(i);
+        assert!((c.x - (72.0 + frame.x)).abs() < 0.5, "{text:?} starts at {}, its frame at {}", c.x, 72.0 + frame.x);
+        assert!((c.top - frame.y).abs() < 0.5, "{text:?} is at {}, its frame at {}", c.top, frame.y);
+    }
+}
+
+/// A frame placed on the page after a page break stands on the new page and its PAGE field shows
+/// that page's number: after a paragraph ending in a break, and with a break before it of its own
+/// (#11014), whether it is anchored to the margin or the page across.
+#[test]
+fn a_page_placed_frame_after_a_break_is_on_the_next_page_and_shows_its_number() {
+    crate::test_fonts();
+    use wordcraft_doc::props::TextFrame;
+    let brk = wordcraft_doc::para::PAGE_BREAK;
+    for h_anchor in ["margin", "page"] {
+        for break_in_text in [true, false] {
+            let text = if break_in_text { format!("Body{brk}") } else { "Body".to_string() };
+            let body = wordcraft_doc::Paragraph::with_text(&text, Default::default());
+            let mut framed = wordcraft_doc::Paragraph::with_text("Page ", Default::default());
+            let n = framed.len();
+            framed
+                .insert_object(
+                    n,
+                    InlineObject::Field {
+                        instr: "PAGE".into(),
+                        result: String::new(),
+                        locked: false,
+                        dirty: false,
+                        code: false,
+                        form: String::new(),
+                    },
+                    &Default::default(),
+                )
+                .unwrap();
+            framed.props.page_break_before = Some(!break_in_text);
+            framed.props.frame = Some(TextFrame {
+                w: Some(150.0),
+                x: 100.0,
+                y: 200.0,
+                h_anchor: h_anchor.into(),
+                v_anchor: "page".into(),
+                wrap: "notBeside".into(),
+                ..Default::default()
+            });
+            let mut d = Document::new();
+            d.body = vec![wordcraft_doc::para_block(body), wordcraft_doc::para_block(framed)];
+            let l = lay(&d);
+            let (shown, _) = shown_and_ranges(&l, 1);
+            assert_eq!(shown, [vec![], vec!["2".to_string()]], "{h_anchor} frame, break in the text before it: {break_in_text}");
+        }
     }
 }
 
