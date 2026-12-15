@@ -615,7 +615,14 @@ fn move_input(app: &mut WordApp, mv: NavMove, m: MoveMods) {
     {
         return;
     }
-    if let Some(id) = move_command(mv, m.by) {
+    // The shared input keeps Ctrl on a vertical arrow (with or without Shift) but reports a unit
+    // move. In the document canvas those chords go to a paragraph boundary.
+    let by = if m.lead && m.by == Granularity::Unit && matches!(mv, NavMove::Up | NavMove::Down) && app.session.math.is_none() {
+        Granularity::Paragraph
+    } else {
+        m.by
+    };
+    if let Some(id) = move_command(mv, by) {
         let _ = app.run(id, json!({"extend": m.extend}));
     }
 }
