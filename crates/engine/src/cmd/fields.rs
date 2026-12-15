@@ -186,7 +186,7 @@ fn shown_text(s: &mut Session, f: &FieldAt) -> String {
     let Some(InlineObject::Field { instr, result, .. }) = s.doc.para_at(&f.at).and_then(|p| p.object_at(f.at.off)).cloned() else {
         return String::new();
     };
-    let l = s.layout();
+    let l = s.page_layout();
     let page = l.caret(&f.at).and_then(|c| l.pages.get(c.page));
     let section = page.map(|p| (p.section + 1) as u32).unwrap_or(1);
     let section_pages = page
