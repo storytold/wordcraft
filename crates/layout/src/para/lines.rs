@@ -530,6 +530,8 @@ impl<'e> Breaker<'e> {
         let rp = &self.rp;
         let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, obj_desc: 0.0, text: false, single: 0.0 };
         let mut any = false;
+        // The font of the pictures' runs: it counts when the line holds something else too.
+        let mut pictures: Option<(f32, f32, f32)> = None;
         let dropped = pl.drop_cap.map_or(0, |d| d.0);
         for (k, c) in pl.clusters.get(c0..c1).into_iter().flatten().enumerate() {
             // Spaces and tabs never make a line taller, whatever their size: Word sizes a line by
@@ -569,6 +571,11 @@ impl<'e> Breaker<'e> {
                     // than its height (the line's box is fixed; its baseline stays where it was).
                     let reach = if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { c.obj_d.min(c.obj_h + c.obj_d) } else { c.obj_d };
                     ex.obj_desc = ex.obj_desc.max(reach);
+                    if !holds_text {
+                        let (a, d, h) = pictures.unwrap_or_default();
+                        pictures = Some((a.max(st.ascent), d.max(st.descent), h.max(st.ascent + st.descent)));
+                        continue;
+                    }
                     (st.ascent, st.descent, st.ascent + st.descent)
                 }
             } else {
@@ -590,6 +597,18 @@ impl<'e> Breaker<'e> {
             // descent) and a check box. A line break ending the line is no text.
             ex.text |=
                 math || check_box || holds_text || !matches!(c.kind, ClKind::Object(_) | ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak);
+        }
+        // A line of pictures alone goes by the paragraph mark's font, not their runs' (#11015):
+        // a 1.5 pt rule in a frame with a 0.5 pt mark stands at the frame's top in Word, its run
+        // being 11 pt. Where the two fonts are the same, as in the measurements above, nothing
+        // changes.
+        if let Some((a, d, h)) = pictures
+            && (any || pl.styles.get(self.mark_style as usize).is_none())
+        {
+            ex.asc = ex.asc.max(a);
+            ex.desc = ex.desc.max(d);
+            ex.single = ex.single.max(h);
+            any = true;
         }
         if (!any || (ex.asc == 0.0 && ex.desc == 0.0))
             && let Some(st) = pl.styles.get(self.mark_style as usize)

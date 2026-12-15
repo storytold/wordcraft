@@ -102,7 +102,9 @@ fn unjoin(ctx: &mut Ctx, p: &Paragraph) {
     }
 }
 
-/// A body frame anchored to the page, placed at its page position. One with no vertical offset or
+/// A body frame anchored to the page vertically, placed at its page position; across it is
+/// measured from the page, the margin or the column, as its horizontal anchor says (a report
+/// exported as one frame per field puts them at the margin, #11014). One with no vertical offset or
 /// alignment (`<w:framePr w:wrap="around"/>` reads as page anchors at 0) stays where its
 /// paragraph is, in the text flow, as Word lays it out (#10287). There it still takes the place
 /// across its frame gives it ([`flow_frame_column`]).
@@ -111,7 +113,7 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         return false;
     }
     let Some(fr) = ctx.doc.styles.resolve_para_in(&p.props, None).frame else { return false };
-    if fr.h_anchor != "page" || fr.v_anchor != "page" {
+    if fr.v_anchor != "page" {
         return false;
     }
     let float = frame_float(&fr);
@@ -122,6 +124,13 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         pb.frame_column = None;
         return true;
     }
+    // A break before it moves it on to the next page, as it moves a paragraph in the flow; the
+    // frames before it on the page are no content above it (#8577).
+    if ctx.doc.styles.resolve_para(&p.props).page_break_before && !pb.at_page_top() {
+        pb.new_page(block, body_top);
+    }
+    // Its fields show the page it stands on, also after text that ended with a break (#11014).
+    ctx.fields.page = pb.number;
     let width = fr.w.unwrap_or_else(|| pb.col_w()).clamp(1.0, 1584.0);
     let label = ctx.next_label(p);
     let page = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
