@@ -235,11 +235,11 @@ pub struct MergeRecordsForm {
     pub to: Option<f64>,
 }
 
-/// Encodes a finite dialog record bound for `merge_range`: exact whole non-negative values in `u64`
-/// range become JSON integers, while fractional, negative, or oversized values stay floats so
-/// `merge_range` refuses them instead of truncating them.
+/// Encodes a finite dialog record bound for `merge_range`: whole non-negative values become JSON
+/// integers (capped at `u64::MAX`, so a huge To still reaches the last record), while fractional or
+/// negative values stay floats so `merge_range` refuses them instead of truncating them.
 fn record_bound(value: f64) -> Value {
-    if value >= 0.0 && value.fract() == 0.0 && value < (u64::MAX as f64) { json!(value as u64) } else { json!(value) }
+    if value >= 0.0 && value.fract() == 0.0 { json!(value as u64) } else { json!(value) }
 }
 
 impl MergeRecordsForm {
