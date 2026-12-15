@@ -475,6 +475,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             fresh = true;
         }
         let last = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
+        let kept_to_page = if pb.web { None } else { table::kept_to_page(last, pb.bottom - pb.y) };
+        let last = kept_to_page.as_ref().unwrap_or(last);
         place(pb, last, true);
         table_notes(ctx, pb, &last.items);
     }

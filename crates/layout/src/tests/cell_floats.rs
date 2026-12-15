@@ -175,3 +175,35 @@ fn a_table_broken_by_a_page_closes_and_opens_with_its_own_borders() {
         assert_eq!(second.last().map(|r| r.1.color), Some(bottom.color), "the table ends with its bottom border");
     }
 }
+
+/// Measured in Word for Windows: the part of a split row left on a page closes under its last line, not at the page's
+/// end, and a row with a minimum height keeps at least that on every page it runs over.
+#[test]
+fn a_split_row_closes_under_its_last_line() {
+    use wordcraft_doc::props::{Border, BorderStyle, Borders, LineSpacing};
+    let line = Border { width: 1.5, style: BorderStyle::Single, ..Default::default() };
+    // The heights of the row's parts for a minimum height, with forty 22 pt lines on a 648 pt page.
+    let parts = |least: Option<f32>| -> Vec<f32> {
+        let mut d = Document::from_text("");
+        let mut t = Table::new(1, 1, 300.0);
+        t.props.borders = Some(Borders { top: Some(line), bottom: Some(line), ..Default::default() });
+        t.rows[0].props.height = least;
+        t.rows[0].cells[0].blocks = (0..40)
+            .map(|_| {
+                let mut p = Paragraph::with_text("Line", Default::default());
+                p.props.space_after = Some(0.0);
+                p.props.line_spacing = Some(LineSpacing::Exactly(22.0));
+                wordcraft_doc::para_block(p)
+            })
+            .collect();
+        d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+        lay(&d).pages.iter().flat_map(|p| &p.items).filter_map(|p| if let Placed::Cell { rect, .. } = p { Some(rect.h) } else { None }).collect()
+    };
+    let near =
+        |got: Vec<f32>, want: [f32; 2]| assert!(got.len() == 2 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 3.1), "{got:?}, want {want:?}");
+    // Twenty-nine lines fit on the first page, eleven go on.
+    near(parts(None), [29.0 * 22.0, 11.0 * 22.0]);
+    near(parts(Some(100.0)), [29.0 * 22.0, 11.0 * 22.0]);
+    near(parts(Some(400.0)), [29.0 * 22.0, 400.0]);
+    near(parts(Some(900.0)), [648.0, 648.0]);
+}

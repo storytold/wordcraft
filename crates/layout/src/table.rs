@@ -47,6 +47,11 @@ pub struct MergeEdges {
     pub ends: Vec<(f32, f32)>,
     /// The cells' edges where the row starts or ends a page.
     pub(crate) page: Vec<PageEdge>,
+    /// The height an "at least" row asks for, its margins and borders included; 0 without one. Every part of the row
+    /// split over pages keeps it, up to the page's end (measured in Word for Windows).
+    pub(crate) least: f32,
+    /// The width of the border that closes the row at a page's end.
+    pub(crate) close: f32,
 }
 
 /// A cell's top and bottom edges where a page ends between rows. Word closes the table there with its own bottom
@@ -126,6 +131,8 @@ pub(crate) fn at_page_top(row: &RowLayout) -> Option<RowLayout> {
             spans: row.merge.spans.clone(),
             ends: row.merge.ends.clone(),
             page: row.merge.page.clone(),
+            least: row.merge.least,
+            close: row.merge.close,
         },
     })
 }
@@ -1072,6 +1079,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
     let mut rows: Vec<Vec<CellBox>> = Vec::with_capacity(layout_count);
     let mut heights: Vec<f32> = Vec::with_capacity(layout_count);
     let mut bottoms: Vec<f32> = Vec::with_capacity(layout_count);
+    let mut leasts: Vec<f32> = Vec::with_capacity(layout_count);
     let mut edges: Vec<f32> = Vec::with_capacity(layout_count);
     for (ri, row) in t.rows.iter().take(layout_count).enumerate() {
         crate::work::steps(1);
@@ -1245,6 +1253,11 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
             });
             g += span;
         }
+        leasts.push(match (row.props.height, row.props.height_rule) {
+            (_, HeightRule::Exact) => 0.0,
+            (Some(h), _) if h > 0.0 => h + row_insets,
+            _ => 0.0,
+        });
         // Word adds the cells' top and bottom margins and border bands to an at-least row height:
         // a 30pt row with 5pt margins and 0.5pt borders is 40.5pt tall even when its text needs less.
         // An exact height gains only the bottom margin: it runs from the top border to the bottom
@@ -1266,7 +1279,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
         rows.push(cells);
     }
     grow_vertical_merges(t, &rows, &mut heights);
-    finish_table_rows(ctx, TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total })
+    finish_table_rows(ctx, TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, leasts, edges, x, total })
 }
 
 fn grow_vertical_merges(t: &Table, rows: &[Vec<CellBox>], heights: &mut [f32]) {
@@ -1313,6 +1326,8 @@ struct TableRows<'a> {
     rows: Vec<Vec<CellBox>>,
     heights: Vec<f32>,
     bottoms: Vec<f32>,
+    /// Each row's [`MergeEdges::least`].
+    leasts: Vec<f32>,
     edges: Vec<f32>,
     x: f32,
     total: f32,
@@ -1333,7 +1348,7 @@ fn cont_height(cont: &[Vec<usize>], heights: &[f32], ri: usize, g: usize, rh: f3
 /// rectangles, clipped where the row's exact height or a fixed table's column is too small for
 /// the cell's text.
 fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
-    let TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total } = input;
+    let TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, leasts, edges, x, total } = input;
     // Only top-level body tables paginate across pages and re-align crossing vertical merges.
     let record_merges = story == StoryRef::Body && depth == 1;
     // Grid columns holding a vertical-merge continuation, per row.
@@ -1503,6 +1518,8 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     merge.top.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
                 }
             }
+            merge.close = merge.close.max(page_bottom.unwrap_or(b.bottom).map_or(0.0, closing_width));
+            merge.least = leasts.get(ri).copied().unwrap_or(0.0);
             merge.page.extend(PageEdge::of_cell((hx0, hx1), page_top.filter(|_| top_vis), page_bottom.filter(|_| last_of_merge), band));
             if let Some(e) = b.left.filter(Border::is_visible) {
                 items.push(Placed::Rule { x0, y0, x1: x0, y1, border: e });
@@ -1567,12 +1584,129 @@ pub fn split_row_keeping_cells(row: &RowLayout, cut: f32) -> Option<(RowLayout, 
     split_row_with(row, cut, true)
 }
 
+/// How tall the continuation of `row` below `cut` is: as tall as the cell needing the most room (what it moves on, from
+/// `moved`, and the bottom margin; the rest of the row for turned text), and at least the row's minimum height, or the
+/// rest of the row's when a merged cell runs on.
+fn rest_height(row: &RowLayout, cut: f32, ends: &[Option<f32>], moved: &[f32], shifts: &[f32]) -> f32 {
+    let full = (row.height - shifts.iter().copied().fold(f32::MAX, f32::min)).max(4.0);
+    let merged = !row.merge.spans.is_empty() || !row.merge.ends.is_empty();
+    let least = if merged { row.height - cut } else { row.merge.least.min(row.height) };
+    let mut need = least;
+    for ((end, &m), &s) in ends.iter().zip(moved).zip(shifts) {
+        if m < f32::MAX {
+            need = need.max(end.map_or(row.height, |e| e + row.bottom) - s);
+        }
+    }
+    need.clamp(4.0, if merged { full } else { full.max(least) })
+}
+
+/// The room `border` takes where it closes a row at the bottom of a page; 0 for one not drawn.
+fn closing_width(border: Border) -> f32 {
+    if border.is_visible() { border.width.clamp(0.0, 12.0) } else { 0.0 }
+}
+
+/// The room the border closing a part of `row` takes at the bottom of a page.
+fn closing_band(row: &RowLayout) -> f32 {
+    row.merge.page.iter().filter_map(|e| e.bottom).flatten().map(closing_width).fold(0.0, f32::max)
+}
+
+/// Moves what ends at `from` in a row's `items` (its cells, shading and borders) up to `to`.
+fn end_at(items: &mut [Placed], from: f32, to: f32) {
+    if to >= from {
+        return;
+    }
+    let ends = |y: f32| (y - from).abs() < 0.01;
+    for it in items {
+        match it {
+            Placed::Fill { rect, .. } | Placed::Cell { rect, .. } | Placed::Clip { rect, .. } if ends(rect.bottom()) => {
+                rect.h = (to - rect.y).max(0.0);
+            }
+            Placed::Rule { y0, y1, .. } => {
+                for y in [y0, y1] {
+                    if ends(*y) {
+                        *y = to;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `row`, the last of a table's rows on a page or a whole one, cut down to the `room` there when only its minimum
+/// height runs past it: Word ends such a row with the page. `None` for a row that fits or whose content needs more.
+pub(crate) fn kept_to_page(row: &RowLayout, room: f32) -> Option<RowLayout> {
+    let content = row.cells.iter().map(|c| c.end.map_or(f32::MAX, |e| e + row.bottom)).fold(0.0, f32::max);
+    let to = room - row.merge.close;
+    let plain = row.merge.spans.is_empty() && row.merge.ends.is_empty() && row.cells.iter().all(|c| c.align.is_none());
+    if row.merge.least < row.height - 0.01 || row.height <= room + 0.01 || content > to || !plain || row.cells.is_empty() {
+        return None;
+    }
+    let mut items = row.items.clone();
+    end_at(&mut items, row.height, to);
+    Some(RowLayout {
+        height: to,
+        items,
+        bottom: row.bottom,
+        edge: row.edge,
+        cells: Vec::new(),
+        merge: MergeEdges { page: row.merge.page.clone(), least: row.merge.least, close: row.merge.close, ..Default::default() },
+    })
+}
+
+/// How tall the part of `row` above `cut` is: down to the lowest text its `cells` keep there (as `splits` divides
+/// them) and the row's room below it, and at least the row's minimum height. Word closes the part there, not at the bottom of the page. A merged cell running
+/// on, or a nested table the cut goes through, fills the page.
+fn part_height(
+    row: &RowLayout,
+    cells: &CellItems<'_>,
+    splits: &[Vec<usize>],
+    ends: &[Option<f32>],
+    own_depth: Option<usize>,
+    (cut, closing): (f32, f32),
+) -> f32 {
+    if !row.merge.spans.is_empty() || !row.merge.ends.is_empty() {
+        return cut;
+    }
+    let mut low = f32::MIN;
+    for ((items, splits), end) in cells.iter().zip(splits).zip(ends) {
+        let whole = items.iter().zip(splits).all(|(it, &split)| text_lines(it).is_none_or(|(_, _, l1, _)| split >= l1));
+        if whole && let Some(end) = end.filter(|e| *e <= cut) {
+            low = low.max(end);
+        }
+        for (it, &split) in items.iter().zip(splits) {
+            if it.turned_bounds().is_some() {
+                return cut;
+            }
+            if let Some((para, l0, _, y)) = text_lines(it) {
+                if split > l0
+                    && let (Some(first), Some(last)) = (para.lines.get(l0), para.lines.get(split - 1))
+                {
+                    let after = if split == para.lines.len() { para.rp.space_after.max(0.0) } else { 0.0 };
+                    low = low.max(y + last.top - first.top + last.height + after);
+                }
+            } else if let Placed::Cell { rect, table, .. } = it
+                && Some(table.0.len()) > own_depth
+            {
+                if rect.bottom() > cut + 0.01 {
+                    return cut;
+                }
+                low = low.max(rect.bottom());
+            }
+        }
+    }
+    // Room for the border that closes it stays on the page.
+    if low > 0.0 { (low + row.bottom).max(row.merge.least.min(cut - closing)).min(cut) } else { cut }
+}
+
 fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLayout, RowLayout)> {
     // Also rejects a NaN cut.
     if !(cut > 0.0 && cut < row.height) {
         return None;
     }
-    let limit = cut - row.bottom.clamp(0.0, cut);
+    // The border that closes the part left on the page takes its room there too.
+    let closing = closing_band(row);
+    let limit = cut - (row.bottom + closing).clamp(0.0, cut);
     let fits = |bottom: f32| bottom <= limit + 0.01;
     // A cell's background picture (a clip as big as the cell's area): split with the area like
     // shading, not moved on like a picture in the text.
@@ -1636,7 +1770,8 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
             return None;
         }
     }
-    align_in_part(row, &mut cells, &splits, &realign, &mut ends, cut);
+    let part = part_height(row, &cells, &splits, &ends, own_depth, (cut, row.merge.close));
+    align_in_part(row, &mut cells, &splits, &realign, &mut ends, part);
     // The top of the first thing that moves on in each cell.
     let mut moved = vec![f32::MAX; cells.len()];
     // Whether each cell keeps anything on this page, and whether a line or picture of it that
@@ -1703,16 +1838,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     }
     // Each cell resumes below its own top margin and border band.
     let shifts: Vec<f32> = moved.iter().zip(&row.cells).map(|(&m, c)| ((if m < f32::MAX { m } else { first_moved }) - c.top).max(0.0)).collect();
-    // The continuation is as tall as the cell needing the most room (what it moves on and the
-    // bottom margin, the rest of the row for turned text), and at least the rest of the row.
-    let full = (row.height - shifts.iter().copied().fold(f32::MAX, f32::min)).max(4.0);
-    let mut need = row.height - cut;
-    for ((end, &m), &s) in ends.iter().zip(&moved).zip(&shifts) {
-        if m < f32::MAX {
-            need = need.max(end.map_or(row.height, |e| e + row.bottom) - s);
-        }
-    }
-    let height = need.clamp(4.0, full);
+    let height = rest_height(row, cut, &ends, &moved, &shifts);
     // What runs to the row's bottom (cell areas, shading, side borders) ends at the
     // continuation's.
     let rest = (row.height - height).max(0.0);
@@ -1833,10 +1959,12 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
         }
         parts.push(CellPart { top: c.top, items: start..b.len(), end: end.map(|e| e - shift), align: None });
     }
+    // What ran to the cut ends with the part.
+    end_at(&mut a, cut, part);
     // The part left on the page is placed and never split again.
     Some((
         RowLayout {
-            height: cut,
+            height: part,
             items: a,
             bottom: row.bottom,
             edge: 0.0,
@@ -1844,10 +1972,12 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
             // Every merge in the row runs on from this part, those ending in the row too.
             merge: MergeEdges {
                 top: row.merge.top.clone(),
-                end: at_y(&row.merge.end, cut),
+                end: at_y(&row.merge.end, part),
                 spans: [row.merge.spans.as_slice(), &row.merge.ends].concat(),
                 ends: Vec::new(),
                 page: row.merge.page.clone(),
+                least: row.merge.least,
+                close: row.merge.close,
             },
         },
         RowLayout {
@@ -1862,6 +1992,8 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 spans: row.merge.spans.clone(),
                 ends: row.merge.ends.clone(),
                 page: row.merge.page.clone(),
+                least: row.merge.least,
+                close: row.merge.close,
             },
         },
     ))

@@ -7648,10 +7648,9 @@ fn a_nested_cell_cut_by_the_page_bottom_keeps_its_rest() {
     assert_eq!(Some(lines), total);
 }
 
-/// A row of a minimum ("at least") height taller than its text that splits across pages keeps
-/// its height over them: the continuation holds the rest of the row, not just the rest of the
-/// text (no public Word reference crosses a page with such a row; this keeps the earlier
-/// behaviour).
+/// A row of a minimum ("at least") height that splits across pages keeps that height on each of them, up to the
+/// page's end, not shared out over them (measured in Word for Windows: rows of 100, 150, 175 and 300 pt whose text
+/// splits on 200 pt pages).
 #[test]
 fn a_split_at_least_row_keeps_its_height() {
     crate::test_fonts();
@@ -7670,9 +7669,8 @@ fn a_split_at_least_row_keeps_its_height() {
         .filter_map(|it| if let Placed::Cell { rect, table, .. } = it { (table.0.len() == 1).then_some(rect.h) } else { None })
         .collect();
     assert_eq!(parts.len(), 2, "{parts:?}");
-    // 1200pt and the 0.5pt top and bottom border bands.
-    let sum: f32 = parts.iter().sum();
-    assert!((sum - 1201.0).abs() < 0.05, "{parts:?}");
+    // Both fill the page's 648 pt of text but for the border that closes them.
+    assert!(parts.iter().all(|h| (h - 647.5).abs() < 0.1), "{parts:?}");
 }
 
 /// A cut that is NaN or infinite, or a row of a NaN height, splits nothing (`clamp` used to panic
@@ -13392,7 +13390,8 @@ fn an_at_least_row_at_the_top_of_a_page_splits_instead_of_moving_on() {
         t.rows[0].cells[0].blocks = lines_in_cell(80, "Line");
     });
     assert!(
-        pages.len() >= 2 && pages.iter().all(|p| p == &vec![0]),
+        // The row's second part fills its page too (its minimum height), so the text after it starts the third.
+        pages == [vec![0], vec![0], vec![]],
         "{pages:?}; helper retains body block1 \"Text above the table\" after table block0{}",
         pagination_fixture_diagnostics("at_least_row/top_of_page", None, &l)
     );
@@ -13425,7 +13424,7 @@ fn an_at_least_row_at_the_top_of_a_page_splits_instead_of_moving_on() {
         t.rows[1].cells[0].blocks = lines_in_cell(80, "Line");
     });
     assert!(
-        pages.len() >= 3 && pages.iter().all(|p| p == &vec![0, 1]),
+        pages.len() >= 3 && pages.iter().take_while(|p| !p.is_empty()).all(|p| p == &vec![0, 1]),
         "{pages:?}; repeated100pt header plus minimum600pt row{}",
         pagination_fixture_diagnostics("at_least_row/repeated_header", None, &l)
     );
@@ -13737,7 +13736,8 @@ fn a_split_row_moves_shading_below_the_cut_with_it() {
     let fills = |r: &RowLayout| {
         r.items.iter().filter_map(|i| if let Placed::Fill { rect, .. } = i { Some((rect.y, rect.h)) } else { None }).collect::<Vec<_>>()
     };
-    assert_eq!(fills(&a), vec![(0.0, 100.0)], "only the row's shading above the cut stays");
+    assert_eq!(fills(&a), vec![(0.0, a.height)], "only the row's shading above the cut stays");
+    assert!(a.height > 10.0 && a.height < 30.0, "the part closes under its line, as in Word: {}", a.height);
     let moved = fills(&b);
     assert_eq!(moved.first().map(|f| f.0), Some(0.0), "the row's shading starts the continuation: {moved:?}");
     let nested = moved.get(1).copied().unwrap_or_default();
@@ -18556,7 +18556,8 @@ fn split_cell_moves_image_frame() {
             };
             assert_eq!(moved, Rect::new(7.0, top, 20.0, 20.0));
         }
-        assert!((rest.height - (50.0 + top)).abs() < 0.01);
+        // As tall as its content (to 170, below the picture's top at 150) and the room below it.
+        assert!((rest.height - (24.0 + top)).abs() < 0.01);
     }
 }
 
