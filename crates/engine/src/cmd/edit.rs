@@ -225,9 +225,14 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
 ///
 /// The copy goes on the clipboard whole or not at all: a copy whose HTML or RTF cannot be made
 /// is refused, and the clipboard keeps what it held.
-pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResult {
+pub(crate) fn copy_result(s: &mut Session, mut f: Fragment, text: String) -> CmdResult {
+    // Pasted back into this document, a cut text box keeps its link (#10051).
+    f.source = Some(s.document_id());
     let mut d = f.to_document();
     d.styles = s.doc.styles.clone();
+    // The copy's list paragraphs point at the document's list definitions; without them the HTML
+    // and RTF writers see no lists, and other programs get plain paragraphs (#10296).
+    d.numbering = s.doc.numbering.clone();
     if d.media.is_empty() {
         d.media = s.doc.media.clone();
     }
@@ -325,7 +330,7 @@ fn paste(s: &mut Session, v: &Value) -> CmdResult {
     }
     super::column::delete_cell_segments(s)?;
     match pasted {
-        super::paste::Pasted::Fragment(frag) => super::paste::insert_with_contrast(s, frag, external)?,
+        super::paste::Pasted::Fragment(frag) => super::paste::insert_with(s, frag, true, external)?,
         super::paste::Pasted::Text(text) => super::paste::insert_text(s, &text)?,
     }
     sel_result(s)
@@ -336,7 +341,7 @@ fn paste(s: &mut Session, v: &Value) -> CmdResult {
 fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
     let (pasted, external) = super::paste::paste_content_with_source(s, v)?;
     match pasted {
-        super::paste::Pasted::Fragment(frag) => super::paste::insert_as_is_with_contrast(s, frag, external)?,
+        super::paste::Pasted::Fragment(frag) => super::paste::insert_fragment(s, frag, true, external)?,
         super::paste::Pasted::Text(text) => super::paste::insert_text(s, &text)?,
     }
     sel_result(s)
@@ -346,7 +351,7 @@ fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
 fn paste_merge(s: &mut Session, v: &Value) -> CmdResult {
     let frag = super::paste::merge_fragment(s, v)?;
     if !super::paste_cells::paste_cells_merging_formatting(s, &frag)? {
-        super::paste::insert_as_is(s, frag)?;
+        super::paste::insert_as_is_spaced(s, frag)?;
     }
     sel_result(s)
 }
@@ -480,11 +485,16 @@ fn paste_clip_item(s: &mut Session, v: &Value) -> CmdResult {
 fn paste_all_clips(s: &mut Session, _: &Value) -> CmdResult {
     let all: Vec<Fragment> = s.clip_history.items.iter().rev().map(|x| x.fragment.clone()).collect();
     let multiple = all.len() > 1;
-    for f in all {
+    for (i, f) in all.into_iter().enumerate() {
         if multiple {
             // Insert each item at the end of the last one. Cell paste can overwrite a
-            // previous item or insert rows ahead of it.
-            super::paste::insert_as_is(s, f)?;
+            // previous item or insert rows ahead of it. Only the first item meets the text
+            // already there (and gets the space it may need); the rest follow each other as copied.
+            if i == 0 {
+                super::paste::insert_as_is_spaced(s, f)?;
+            } else {
+                super::paste::insert_as_is(s, f)?;
+            }
         } else {
             return paste_clip(s, f);
         }
@@ -500,7 +510,7 @@ fn paste_text(s: &mut Session, v: &Value) -> CmdResult {
     if text.is_empty() {
         return Err(CmdError::Failed("the clipboard is empty".into()));
     }
-    super::paste_text(s, &text.replace("\r\n", "\r").replace('\n', "\r"))?;
+    super::paste_text_spaced(s, &text.replace("\r\n", "\r").replace('\n', "\r"))?;
     sel_result(s)
 }
 
@@ -835,6 +845,7 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
     // A match already curled as the replacement would curl it is left as it is (#7307).
     if let Some(f) = results.into_iter().find(|f| f.a == a && f.b == b && !f.keep) {
         super::paste_text(s, &f.rep.unwrap_or_default())?;
+        s.edit_after = Some(crate::Selection { anchor: f.a, focus: s.sel.focus.clone() });
         replaced = 1;
     }
     // Replacement moves through whole-story matches, but Navigation retains its own search
