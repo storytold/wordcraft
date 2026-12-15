@@ -134,7 +134,18 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("view.stylesPaneDock", "Styles Pane Position", "Home › Styles", styles_pane_dock)
             .params(r#"{"dock"?: "left" | "right" | "float"}"#)
             .pure(),
-        CommandSpec::new("view.commentsPane", "Comments Pane", "Review › Comments", |s, v| toggle(s, v, |x| &mut x.comments_pane)).pure(),
+        CommandSpec::new("view.commentsPane", "Comments Pane", "Review › Comments", |s, v| {
+            let next = p::bool(v, "value").unwrap_or(!s.view.comments_pane);
+            s.view.comments_pane = next;
+            if next {
+                s.view.show_comments = true;
+                s.view.comments_mode = crate::CommentViewMode::List;
+            } else {
+                s.view.comments_mode = crate::CommentViewMode::Contextual;
+            }
+            Ok(json!({"value": next}))
+        })
+        .pure(),
         CommandSpec::new("view.accessibilityPane", "Accessibility Pane", "Review › Accessibility", |s, v| {
             toggle(s, v, |x| &mut x.accessibility_pane)
         })

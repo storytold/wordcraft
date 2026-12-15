@@ -1,10 +1,12 @@
 use craft::behavior::IconId;
 use craft::keymap::CommandRef;
 use craft::menu::ribbon::{RibbonGroup, RibbonRow}; // PLAN: assumed ribbon-w8 adds the craft-menu dependency and passes the `RibbonRow`
+use craft::theme::variant::{Emphasis, Tone, Variant};
 use craft::ui::buttons::{Arrangement, Button, IconButton, SplitButton, SplitMenu, ToggleButton};
 use craft::ui::contract::{Gap, Props as _, Show as _, ShowContainer as _};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::MenuItem;
+use wordcraft_engine::CommentViewMode;
 
 use super::common::menu_button;
 use super::language::language_menu;
@@ -83,12 +85,30 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 .icon(IconId::new("nextComment"))
                 .show(ui);
         });
-        let shown = app.session.view.comments_pane;
-        Button::command(CommandRef::with_params("view.commentsPane", json!({"value": !shown})))
-            .label(tl!("Show\nComments").to_string())
-            .icon(IconId::new("showComments"))
-            .arrangement(Arrangement::Stacked)
-            .show(ui);
+        let shown = app.session.view.show_comments && app.session.view.show_markup;
+        let mode = app.session.view.comments_mode;
+        let mut show_comments = SplitButton::<u8>::command(
+            CommandRef::new("review.showComments"),
+            SplitMenu::Body(Box::new(move |ui, _| {
+                MenuItem::command(CommandRef::with_params("review.showComments", json!({"mode": "contextual"})))
+                    .label(tl!("Contextual").to_string())
+                    .radio_mark(shown && mode == CommentViewMode::Contextual)
+                    .show(ui);
+                MenuItem::command(CommandRef::with_params("review.showComments", json!({"mode": "list"})))
+                    .label(tl!("List").to_string())
+                    .radio_mark(shown && mode == CommentViewMode::List)
+                    .show(ui);
+            })),
+        )
+        .label(tl!("Show\nComments").to_string())
+        .tooltip(tl!("Show Comments").to_string())
+        .arrow_label(crate::i18n::fmt(tl!("{name} options"), &[("name", tl!("Show Comments"))]))
+        .icon(IconId::new("showComments"))
+        .arrangement(Arrangement::Stacked);
+        if shown {
+            show_comments = show_comments.variant(Variant::look(Emphasis::Soft, Tone::Accent));
+        }
+        show_comments.show(ui);
     });
     row.group(
         RibbonGroup::new("review.tracking", tl!("Tracking").to_string(), IconId::new("trackChanges").into()).launcher("review.trackingOptions"),

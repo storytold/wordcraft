@@ -386,7 +386,7 @@ fn controls(tab: &str) -> Vec<Control> {
             c("Delete", "review.deleteComment"),
             c("Previous", "review.previousComment"),
             c("Next", "review.nextComment"),
-            c("Show Comments", "view.commentsPane"),
+            c("Show Comments", "review.showComments"),
             c("Track Changes", "review.trackChanges"),
             m("Display for Review", "review.markup"),
             c("Reviewing Pane", "review.changes"),

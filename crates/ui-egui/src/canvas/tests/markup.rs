@@ -1731,3 +1731,31 @@ fn rtl_odf_indent_drag_keeps_asymmetric_padding_on_the_correct_side() {
         assert!((marker(&h, label).x - to.x).abs() < 2.0, "{label} jumps after release");
     }
 }
+
+/// #10943: toggling Show Comments off hides margin balloons and shows a clickable margin indicator
+/// icon that re-enables comments and selects that balloon.
+#[test]
+fn hiding_comments_shows_clickable_margin_indicator_that_reopens_and_selects_balloon() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT;
+
+    let (mut h, id) = comment_harness();
+    assert!(!h.state().canvas.balloon_rects.is_empty(), "balloon starts visible in Contextual mode");
+
+    h.state_mut().run("review.showComments", json!({"value": false})).unwrap();
+    steps(&mut h, 3);
+    assert!(!h.state().session.view.show_comments);
+    assert!(h.state().canvas.balloon_rects.is_empty(), "margin balloons hide when Show Comments is off");
+    assert_eq!(super::super::geometry::markup_width(h.state()), 0.0, "markup column closes when only comments exist and Show Comments is off");
+
+    let indicator = h
+        .query_all_by_role(Role::Button)
+        .find(|n| n.accesskit_node().label().is_some_and(|l| l.contains("Original")))
+        .expect("collapsed comment shows a clickable indicator button in the page margin");
+    let at = indicator.rect().center();
+    click_at(&mut h, at);
+    steps(&mut h, 3);
+
+    assert!(h.state().session.view.show_comments, "clicking the indicator re-enables Show Comments");
+    assert_eq!(h.state().canvas.selected_balloon(), Some(id), "clicking the indicator selects that comment's balloon");
+}

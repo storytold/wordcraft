@@ -40,6 +40,24 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("review.nextComment", "Next", "Review › Comments", |s, _| nav_comment(s, 1)).pure(),
         CommandSpec::new("review.previousComment", "Previous", "Review › Comments", |s, _| nav_comment(s, -1)).pure(),
         CommandSpec::new("review.comments", "Show Comments", "Review › Comments", list_comments).pure(),
+        CommandSpec::new("review.showComments", "Show Comments", "Review › Comments", |s, v| {
+            if let Some(mode_str) = p::str(v, "mode") {
+                let mode = crate::CommentViewMode::parse(mode_str)
+                    .ok_or_else(|| CmdError::Params("`mode`: contextual|list".into()))?;
+                s.view.comments_mode = mode;
+                s.view.show_comments = p::bool(v, "value").unwrap_or(true);
+            } else {
+                s.view.show_comments = p::bool(v, "value").unwrap_or(!s.view.show_comments);
+            }
+            s.view.comments_pane = s.view.show_comments && s.view.comments_mode == crate::CommentViewMode::List;
+            Ok(json!({
+                "shown": s.view.show_comments,
+                "mode": s.view.comments_mode.name(),
+                "commentsPane": s.view.comments_pane,
+            }))
+        })
+        .params(r#"{"value"?: bool (omit to toggle), "mode"?: "contextual" | "list"}"#)
+        .pure(),
         CommandSpec::new("review.trackChanges", "Track Changes", "Review › Tracking", |s, v| {
             s.doc.settings.track_changes = p::bool(v, "value").unwrap_or(!s.doc.settings.track_changes);
             Ok(json!({"value": s.doc.settings.track_changes}))
