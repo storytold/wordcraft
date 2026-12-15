@@ -129,19 +129,38 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
 /// The Home tab's Font Size box over `current`, the selection's formatted font size.
 fn font_size_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
     let key = egui::Id::unique("home.fontSize.wheelRun");
-    let (edit, _, wheel_commit) = wheel_run_box(
+    let (edit, editing, wheel_commit) = wheel_run_box(
         ui,
         key,
         current,
         |ui, size| {
-            let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size.clone()), font_size_entries())
-                .tooltip(tl!("Font Size").to_string())
-                .show(ui);
-            (out.edit, ())
+            let (out, editing) = craft::ui::runtime::edit::watch_gestures(&ui.ctx().clone(), || {
+                craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size.clone()), font_size_entries())
+                    .tooltip(tl!("Font Size").to_string())
+                    .show(ui)
+            });
+            (out.edit, editing)
         },
-        |_: &()| None,
+        |_: &bool| None,
     );
-    if let Some(v) = edit.events.committed()
+    // Enter can reach the filtered list first. Its Set carries the field text just before the pick,
+    // including a row explicitly put there with an arrow key (#11066, #10631).
+    let committed = edit
+        .events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            EditEvent::Set { before, after, .. } => {
+                let enter = editing
+                    && craft::ui::runtime::keys::pass_events(ui.ctx())
+                        .iter()
+                        .any(|(_, event)| matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }));
+                Some(if enter { before.same().unwrap_or(after) } else { after })
+            }
+            _ => None,
+        })
+        .or_else(|| edit.events.committed());
+    if let Some(v) = committed
         && let Ok(x) = v.trim().parse::<f64>()
     {
         let _ = app.run("format.size", json!({"size": x}));
@@ -150,7 +169,7 @@ fn font_size_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
     // Enter follows Up, Down or the wheel steps with nothing left to apply.
     // Up, Down and the wheel step the size while keeping focus in the box (#9351).
     let held = ui.ctx().memory(|m| m.focused());
-    let finished = edit.events.committed().is_some() || (edit.submitted && !edit.unparsed && current.trim().parse::<f64>().is_ok());
+    let finished = committed.is_some() || (edit.submitted && !edit.unparsed && current.trim().parse::<f64>().is_ok());
     if finished && !stepped_in_box(ui.ctx(), &edit, wheel_commit) && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id)) {
         app.canvas.focus_page(ui.ctx());
     }
