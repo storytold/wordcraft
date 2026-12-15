@@ -59,9 +59,9 @@ const FIELDS: &[Field] = &[
     ("ime_state_seen", Navigation, |s| format!("{:?}", s.ime_state_seen), |s| s.ime_state_seen = None),
     ("ime_state_revision", Navigation, |s| format!("{:?}", s.ime_state_revision), |s| s.ime_state_revision = None),
     ("ime_body_epoch", Navigation, |s| format!("{:?}", s.ime_body_epoch), |s| s.ime_body_epoch += 1),
-    // `rev` first: the change to `findings` is made at the new revision.
-    ("rev", Edit, |s| format!("{:?}", s.rev), |s| s.rev += 1),
+    // Before `rev`: findings made mid-edit carry the revision from before it.
     ("findings", Edit, |s| format!("{:?}", s.findings), |s| s.findings = Some(((s.document_id, s.rev), Vec::new()))),
+    ("rev", Edit, |s| format!("{:?}", s.rev), |s| s.rev += 1),
     ("dirty", Edit, |s| format!("{:?}", s.dirty), |s| s.dirty = true),
     ("doc", Edit, |s| format!("{:?}", s.doc), |s| s.doc = Document::from_text("Changed")),
     ("history", Edit, |s| format!("{:?}", s.undo_labels()), |s| s.history.clear()),
@@ -74,7 +74,7 @@ const FIELDS: &[Field] = &[
     ("picture_looks", Edit, |s| format!("{:?}", s.picture_looks), |s| s.picture_looks = Default::default()),
     (
         "find",
-        Edit,
+        Navigation,
         |s| format!("{:?}", (&s.find.results, &s.find.results_selection, s.find.results_gen, s.find.results_revision.is_some())),
         |s| s.find.clear_results(),
     ),

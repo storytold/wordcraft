@@ -292,6 +292,10 @@ impl Session {
         self.ime_edit_outcome = ImeEditOutcome::default();
         // A failed command must not persist a new proofing default, whatever becomes of its edits.
         self.prefs.default_language = before.default_language;
+        // Nor may what it asked the front end for still happen (Close, a dialog).
+        if succeeded {
+            self.ui_requests.truncate(before.ui_requests);
+        }
         // Quick Parts aren't part of the document (the Spike).
         if let Some(blocks) = before.blocks {
             self.building_blocks = blocks;
@@ -355,8 +359,17 @@ impl Session {
         self.ime_state_seen = before.ime_state.0;
         self.ime_state_revision = before.ime_state.1;
         self.ime_body_epoch = before.ime_body_epoch;
+        // The scoped Find results; with none before it, there are none.
+        match before.find {
+            Some(results) => self.find.restore_results(results),
+            None => self.find.results_selection = None,
+        }
+        // Layouts made for the edit are not the restored document's.
+        self.restore_rev(before.rev);
         let Some((doc, _, history, redo, _, undo_evicted, _)) = before.doc else { return };
         self.doc = doc;
+        // Checked mid-edit, they can carry the revision from before it.
+        self.findings = None;
         // The undo baseline includes enforced tracking for a successful command only.
         self.doc.settings.track_changes &= !before.forced_tracking;
         self.history = history;
@@ -377,13 +390,6 @@ impl Session {
         self.bib_style = before.bib_style;
         (self.originals, self.picture_looks) = before.pictures;
         self.dirty = before.dirty;
-        // The scoped Find results; with none before it, there are none.
-        match before.find {
-            Some(results) => self.find.restore_results(results),
-            None => self.find.results_selection = None,
-        }
-        // Layouts made for the edit are not the restored document's.
-        self.restore_rev(before.rev);
     }
 
     /// The protected-region check, [`Self::finish_success`] and the Normal template's write, under
@@ -752,6 +758,8 @@ struct Before {
     pictures: Pictures,
     /// The results of a Find in a selection: an edit can clear them, not only move their bounds.
     find: Option<StashedResults>,
+    /// How many requests the front end had waiting.
+    ui_requests: usize,
     /// Quick Parts, for the commands that can change them.
     blocks: Option<std::collections::BTreeMap<String, Fragment>>,
     md: Option<MdSnapshot>,
@@ -807,6 +815,7 @@ impl Before {
             merge: (s.merge.record, s.merge.preview),
             pictures: (s.originals.clone(), s.picture_looks.clone()),
             find: s.find.scoped_results(),
+            ui_requests: s.ui_requests.len(),
             blocks: None,
             md: None,
             replaced: None,
