@@ -190,7 +190,12 @@ fn cell_value_from_shared(source: craft_wordmodel::table::Cell, graphics: &mut G
 }
 
 fn part_value_from_shared(source: craft_wordmodel::Part, graphics: &mut GraphicCache) -> Result<wordcraft_doc::Part, DocxError> {
-    Ok(wordcraft_doc::Part { kind: convert(source.kind)?, blocks: blocks_from_shared(source.blocks, graphics)?, body: convert(source.body)? })
+    Ok(wordcraft_doc::Part {
+        kind: convert(source.kind)?,
+        blocks: blocks_from_shared(source.blocks, graphics)?,
+        body: convert(source.body)?,
+        ..wordcraft_doc::Part::default()
+    })
 }
 
 fn glossary_value_from_shared(

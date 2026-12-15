@@ -1278,3 +1278,19 @@ fn next_shape_id_accounts_for_shapes_in_note_separators() {
     }
     assert_eq!(allocated, 3);
 }
+
+#[test]
+fn temporary_header_mark_follows_document_clones_but_is_not_document_content() {
+    let mut original = Document::new();
+    let id = original.add_part(PartKind::Header, Vec::new());
+    let mut marked = original.clone();
+    marked.parts.get_mut(&id).unwrap().temporary_header_footer = true;
+    assert!(marked.clone().parts[&id].temporary_header_footer);
+    assert_eq!(original, marked);
+    assert!(original.same_content(&marked));
+
+    let serialized = serde_json::to_vec(&marked).unwrap();
+    assert_eq!(serialized, serde_json::to_vec(&original).unwrap());
+    let imported: Document = serde_json::from_slice(&serialized).unwrap();
+    assert!(!imported.parts[&id].temporary_header_footer);
+}
