@@ -222,6 +222,11 @@ fn no_proof_default_applies_to_plain_text_imports() {
     assert_eq!(no_proof(&s), Some(true), "a .log the text importer takes");
     run(&mut s, "file.open", json!({"path": "notes", "data": crate::cmd::insert::base64_encode(b"An extensionless note\n")}));
     assert_eq!(no_proof(&s), Some(true), "an extensionless text file");
+    run(&mut s, "file.open", json!({"path": "notes.md", "data": crate::cmd::insert::base64_encode(b"# A markdown note\n")}));
+    assert_eq!(no_proof(&s), Some(true), "a .md file by extension");
+    // A new blank document takes the saved default too.
+    run(&mut s, "file.new", json!({}));
+    assert_eq!(no_proof(&s), Some(true), "a new blank document");
     // A format with its own importer keeps its own proofing, whatever its bytes look like.
     run(
         &mut s,
@@ -229,6 +234,24 @@ fn no_proof_default_applies_to_plain_text_imports() {
         json!({"path": "theirs.docx", "data": crate::cmd::insert::base64_encode(&crate::io::save_bytes("x.docx", &Document::from_text("Theirs")).unwrap())}),
     );
     assert_eq!(no_proof(&s), None, "a .docx keeps its own proofing");
+}
+
+/// A rejected run rolls the saved proofing default back, like the language default: a macro that
+/// sets `noProof` and then fails leaves the stored preference as it was.
+#[test]
+fn a_failing_macro_restores_the_proofing_default() {
+    let mut s = Session::new(Document::from_text("body"));
+    assert_eq!(s.prefs.default_no_proof, None);
+    let out = s.run(
+        "macro",
+        &json!({"steps": [
+            {"cmd": "review.language", "value": {"lang": "fr-FR", "default": true, "noProof": true}},
+            {"cmd": "no.such.command"},
+        ]}),
+    );
+    assert!(out.is_err(), "the macro fails on its second step");
+    assert_eq!(s.prefs.default_no_proof, None, "the failed run restores the saved default");
+    assert_eq!(s.doc.styles.default_chr.no_proof, None, "and the document's proofing default");
 }
 
 /// A damaged, oversized or unreadable template: built-in formatting and a status message, no
