@@ -360,6 +360,8 @@ impl WordApp {
         self.has_document().hash(&mut h);
         self.windows.shown().hash(&mut h);
         self.session.document_id().hash(&mut h);
+        // Reduce Size is on while the selected picture is too large to show at this limit.
+        wordcraft_geom::decode_budget().hash(&mut h);
         let home_collapsed = self.ui.tab == "Home"
             && self.session.sel.is_collapsed()
             && self.session.painter.is_none()

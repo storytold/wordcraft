@@ -127,6 +127,11 @@ impl WordApp {
             // As tall as the bar: a failure's line under the message puts Install below the first line, and a slot of
             // the default size (one options bar high) clips it, so a press on it reached nothing.
             .top(Slot::new("languagePack").size(SlotSize::Content).visible(language_packs::bar_offer(self)), |_| None, language_packs::pack_bar)
+            .top(
+                Slot::new("tooLargePictures").size(SlotSize::Content).visible(crate::too_large_bar::offer(self)),
+                |_| None,
+                crate::too_large_bar::bar,
+            )
             .status(true, WordApp::status_bar_slot_version, chrome::status_bar::show)
             .body(|ui, _cx, app: &mut WordApp| {
                 if stale(app) {

@@ -70,6 +70,7 @@ pub mod ribbon;
 mod save_types;
 pub mod screen_text;
 pub mod scroll;
+mod too_large_bar;
 pub use scroll::ScrollSpeed;
 pub mod desktop_theme; // owed by ribbon batch 2 (S-L348)
 pub mod system_clipboard;
@@ -488,6 +489,8 @@ pub struct WordApp {
     pub(crate) font_notices: bool,
     /// Language pack installs, the missing-pack bar ([`language_packs`]).
     pub(crate) packs_rt: language_packs::Runtime,
+    /// The bar for pictures too large to show ([`too_large_bar`]).
+    pub(crate) too_large_rt: too_large_bar::Runtime,
     /// The control channel's requests and replies, once a host started it.
     pub(crate) control: Option<craft::automation::control::ControlChannel>,
     /// Last document selection this window published to the primary selection (#6473), so it is

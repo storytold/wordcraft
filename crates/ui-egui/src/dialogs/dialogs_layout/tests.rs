@@ -627,6 +627,54 @@ fn size_dialog_scales_locks_and_resets_the_picture() {
     assert_eq!(selected_size(&a), (60.0, 15.0), "one undo step");
 }
 
+/// Reduce, from the keyboard, brings the picture down to print resolution at its size on the page
+/// and announces its new size (the picture changes away from the focus).
+#[test]
+fn size_dialog_reduce_works_from_the_keyboard_and_is_announced() {
+    use egui::accesskit::{Live, Role};
+    use egui_kittest::kittest::{By, NodeT as _, Queryable};
+    let mut a = picture_app(400, 300);
+    a.run("picture.size", json!({"width": 36.0})).unwrap();
+    a.run("picture.size", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 1000.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    crate::test_harness::frames(&mut h, 4);
+    h.get_by_role_and_label(Role::Button, "Reduce").focus();
+    crate::test_harness::frames(&mut h, 1);
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    let pixels = |a: &WordApp| {
+        let media = a.selected_picture_media().unwrap();
+        wordcraft_geom::picture::dimensions(&a.session.doc.media[&media]).unwrap()
+    };
+    assert!(pixels(h.state()).0 < 400, "reduced: {:?}", pixels(h.state()));
+    let live: Vec<String> = h
+        .query_all(By::new().predicate(|n| n.role() == Role::Label && n.data().live() == Some(Live::Polite)))
+        .filter_map(|n| n.accesskit_node().value())
+        .collect();
+    assert!(live.iter().any(|t| t.starts_with("Picture reduced to")), "{live:?}");
+}
+
+/// A size typed in the dialog survives Reduce, which changes only the picture's data, while the
+/// Picture resolution section reads the reduced picture.
+#[test]
+fn size_dialog_keeps_a_typed_size_through_reduce() {
+    let mut a = picture_app(400, 300);
+    a.run("picture.size", json!({"width": 36.0})).unwrap();
+    let mut f = SizeForm::read(&mut a).unwrap();
+    f.set_width(50.0);
+    a.run("picture.reduce", json!({"ratio": 0.5})).unwrap();
+    assert!(f.follow(&mut a));
+    assert!(f.reduce.as_ref().unwrap().pixels.0 < 400, "{:?}", f.reduce);
+    assert_eq!(f.params()["width"], json!(50.0), "{}", f.params());
+}
+
 /// #2573: a cropped picture's Reset is what the crop leaves of the original; a shape opens the
 /// dialog unlocked with no original size; with nothing selected nothing opens.
 #[test]

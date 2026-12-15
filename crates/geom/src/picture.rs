@@ -7,6 +7,8 @@
 
 use std::borrow::Cow;
 
+pub mod reduce;
+
 use craft_image_codecs::{
     ChannelLayout, CodecError, DecodeOptions, EncodeOptions, Format as CodecFormat, Image as CodecImage, Limits as CodecLimits, RasterColorType,
     SampleType, bmp_probe, convert_samples, decode_as_with, detect, encode as codec_encode, inspect_raster, jpeg_worst_case_coefficients, png_probe,
@@ -119,7 +121,8 @@ fn cmyk_peak_bytes(width: u32, height: u32, held: u64) -> Option<u64> {
 fn cmyk_jpeg_to_rgba(img: CodecImage, budget: u64, held: u64) -> Result<DynamicImage, Refusal> {
     let (width, height) = (img.width(), img.height());
     let too_large = || Refusal::TooLarge { width, height };
-    let budget = budget.min(crate::MAX_DECODED_BYTES);
+    // Within the highest picture memory limit the user can set, as the probe's peak is.
+    let budget = budget.min(crate::MAX_DECODE_BUDGET);
     if !cmyk_peak_bytes(width, height, held).is_some_and(|bytes| bytes <= budget) {
         return Err(too_large());
     }
@@ -152,6 +155,7 @@ fn codec_to_dynamic(img: CodecImage, format: CodecFormat, budget: u64, held: u64
         if format == CodecFormat::Jpeg && layout == ChannelLayout::Cmyk {
             return cmyk_jpeg_to_rgba(img, budget, held);
         }
+        // Moved, not copied: the decoded picture is never held twice.
         let raw = img.into_data();
         return match layout {
             ChannelLayout::Gray => ImageBuffer::from_raw(w, h, raw).map(DynamicImage::ImageLuma8),
@@ -249,7 +253,7 @@ const TIFF_COMPRESSIONS: [u16; 6] = [1, 4, 5, 8, 32946, 32773];
 /// its compression metadata), `Refusal::TooLarge`
 /// on size arithmetic overflow, and `Refusal::Broken` for other header or inspection errors,
 /// including TIFF errors after compression metadata is accepted. A CMYK JPEG whose conversion to
-/// RGBA8 (with what the decoder keeps) passes [`crate::MAX_DECODED_BYTES`] is probed with a peak
+/// RGBA8 (with what the decoder keeps) passes [`crate::MAX_DECODE_BUDGET`] is probed with a peak
 /// no budget fits, so [`Probe::fits`] and [`Probe::decode`] refuse it while its size stays readable.
 pub fn probe(bytes: &[u8]) -> Result<Probe<'_>, Refusal> {
     let codec_fmt = detect(bytes).ok_or(Refusal::NotAPicture)?;
@@ -286,7 +290,7 @@ pub fn probe(bytes: &[u8]) -> Result<Probe<'_>, Refusal> {
         // Decode refuses a conversion over the cap, so such a peak fits no budget and `fits()`
         // refuses it before decoding. The probe still succeeds: callers that read only the size
         // (inserting or changing a picture) keep the width and height.
-        let cmyk = cmyk_peak_bytes(width, height, held).filter(|&b| b <= crate::MAX_DECODED_BYTES);
+        let cmyk = cmyk_peak_bytes(width, height, held).filter(|&b| b <= crate::MAX_DECODE_BUDGET);
         peak = peak.max(cmyk.unwrap_or(REFUSED_PEAK));
     }
     let alpha = matches!(info.color_type, RasterColorType::GrayAlpha | RasterColorType::Rgba | RasterColorType::CmykAlpha)
@@ -399,6 +403,74 @@ pub fn decode(bytes: &[u8], budget: u64) -> Result<DynamicImage, Refusal> {
     probe(bytes)?.decode(budget)
 }
 
+/// How [`decode_shrunk`] read a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShrunkRoute {
+    /// A band of rows at a time, averaged as they came ([`reduce::Route::Banded`]).
+    Banded,
+    /// A JPEG decoded smaller from its coefficients ([`reduce::Route::JpegReduced`]).
+    JpegReduced,
+    /// Decoded whole within the budget, then averaged.
+    Whole,
+}
+
+impl ShrunkRoute {
+    /// The name commands report.
+    pub fn name(self) -> &'static str {
+        match self {
+            ShrunkRoute::Banded => "banded",
+            ShrunkRoute::JpegReduced => "jpegReduced",
+            ShrunkRoute::Whole => "whole",
+        }
+    }
+}
+
+/// `bytes` decoded straight to `width` × `height` pixels (each side at most the picture's; the
+/// pixels as stored, like [`decode`]), within `budget` bytes at its peak. A picture too large to
+/// decode whole within `budget` is read a band at a time where its format allows (PNG, JPEG,
+/// TIFF; see [`reduce`]), so it can be brought down to a size that shows. Others are decoded whole
+/// when they fit `budget`, then averaged down.
+///
+/// # Errors
+///
+/// [`probe`]'s refusals, and `Refusal::TooLarge` when what decoding holds would pass `budget`:
+/// a picture with no banded route that doesn't fit `budget` whole, or a reduced size too large
+/// for it.
+pub fn decode_shrunk(bytes: &[u8], width: u32, height: u32, budget: u64) -> Result<(DynamicImage, ShrunkRoute), Refusal> {
+    let p = probe(bytes)?;
+    let (width, height) = (width.clamp(1, p.width), height.clamp(1, p.height));
+    let too_large = Refusal::TooLarge { width: p.width, height: p.height };
+    if (width, height) != (p.width, p.height) {
+        let opts = DecodeOptions { limits: codec_limits(Some(p.width), Some(p.height), budget), keep_orientation: true };
+        match reduce::decode_reduced(&p.bytes, width, height, &opts) {
+            Ok(Some(r)) => {
+                let route = match r.route {
+                    reduce::Route::Banded => ShrunkRoute::Banded,
+                    reduce::Route::JpegReduced { .. } => ShrunkRoute::JpegReduced,
+                };
+                let format = to_codec_format(p.format).ok_or(Refusal::NotAPicture)?;
+                // Nothing is held beside it: the decoder is done, and a CMYK picture comes reduced to RGB.
+                return Ok((codec_to_dynamic(r.image, format, budget, 0)?, route));
+            }
+            Ok(None) => {}
+            Err(CodecError::LimitExceeded(_)) => return Err(too_large),
+            Err(e) => return Err(broken(e)),
+        }
+    }
+    if !p.fits(budget) {
+        return Err(too_large);
+    }
+    let whole = p.decode(budget)?;
+    let out = if (width, height) == (whole.width(), whole.height()) { whole } else { whole.thumbnail_exact(width, height) };
+    Ok((out, ShrunkRoute::Whole))
+}
+
+/// The quality a JPEG was most likely saved at (1–100), from its quantisation tables; None for
+/// anything else.
+pub fn jpeg_quality(bytes: &[u8]) -> Option<u8> {
+    craft_image_codecs::jpeg_quality(bytes)
+}
+
 /// Why a picture can't be drawn, as strict export reports it (#6005).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrawFailure {
@@ -465,13 +537,13 @@ pub fn background_size(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// Whether a raster picture decodes for drawing, by the rule the exporters use ([`probe`] within
-/// [`crate::MAX_DECODED_BYTES`], then [`decode_for_drawing`] with `max_side`).
+/// [`crate::decode_budget`], then [`decode_for_drawing`] with `max_side`).
 pub fn check_for_drawing(bytes: &[u8], max_side: u32) -> Result<(), DrawFailure> {
     let fail = |r: Refusal| DrawFailure::from(&r);
-    if !probe(bytes).map_err(fail)?.fits(crate::MAX_DECODED_BYTES) {
+    if !probe(bytes).map_err(fail)?.fits(crate::decode_budget()) {
         return Err(DrawFailure::Undecodable);
     }
-    decode_for_drawing(bytes, crate::MAX_DECODED_BYTES, max_side).map(|_| ()).map_err(fail)
+    decode_for_drawing(bytes, crate::decode_budget(), max_side).map(|_| ()).map_err(fail)
 }
 
 /// Bytes decoding a `width` × `height` picture holds at its peak: the decoder's output (`native`
@@ -553,20 +625,32 @@ mod tests {
     #[test]
     fn cmyk_jpeg_whose_conversion_passes_the_cap_fits_no_budget_but_keeps_its_size() {
         let cmyk = &[1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x11, 0];
-        let (w, h) = (8200u16, 8200u16);
+        // The smallest square past the highest limit the user can set.
+        let side = u16::try_from((crate::MAX_DECODE_BUDGET / 8).isqrt() + 1).unwrap();
+        let (w, h) = (side, side);
         let jpeg = jpeg_headers(&[(0xC0, 8, w, h, cmyk)], Some(4));
         let pixels = u64::from(w) * u64::from(h);
         // The decoder's own 4 bytes a pixel fit; the conversion's 8 do not.
-        assert!(pixels * 4 + jpeg_worst_case_coefficients(&jpeg) <= crate::MAX_DECODED_BYTES);
-        assert!(cmyk_conversion_bytes(u32::from(w), u32::from(h)).unwrap() > crate::MAX_DECODED_BYTES);
+        assert!(pixels * 4 + jpeg_worst_case_coefficients(&jpeg) <= crate::MAX_DECODE_BUDGET);
+        assert!(cmyk_conversion_bytes(u32::from(w), u32::from(h)).unwrap() > crate::MAX_DECODE_BUDGET);
         let refusal = Refusal::TooLarge { width: u32::from(w), height: u32::from(h) };
         let p = probe(&jpeg).unwrap();
         assert_eq!((p.width, p.height), (u32::from(w), u32::from(h)));
-        assert!(!p.fits(crate::MAX_DECODED_BYTES));
+        assert!(!p.fits(crate::MAX_DECODE_BUDGET));
         assert!(!p.fits(u64::MAX - 1));
         assert!(!p.fits(u64::MAX));
-        assert_eq!(p.decode(crate::MAX_DECODED_BYTES).unwrap_err(), refusal);
-        assert_eq!(decode_for_drawing(&jpeg, crate::MAX_DECODED_BYTES, u32::from(w)).unwrap_err(), refusal);
+        assert_eq!(p.decode(crate::MAX_DECODE_BUDGET).unwrap_err(), refusal);
+        assert_eq!(decode_for_drawing(&jpeg, crate::MAX_DECODE_BUDGET, u32::from(w)).unwrap_err(), refusal);
+    }
+
+    /// A CMYK JPEG past the default limit shows once the user raises the limit to hold it.
+    #[test]
+    fn a_cmyk_jpeg_past_the_default_limit_fits_a_raised_one() {
+        let cmyk = &[1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x11, 0];
+        let jpeg = jpeg_headers(&[(0xC0, 8, 8200, 8200, cmyk)], Some(4));
+        let p = probe(&jpeg).unwrap();
+        assert!(!p.fits(crate::MAX_DECODED_BYTES));
+        assert!(p.fits(crate::MAX_DECODE_BUDGET));
     }
 
     // Hand-written reader the shared probe replaced; kept as the oracle.

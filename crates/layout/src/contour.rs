@@ -303,7 +303,7 @@ fn decode_alpha(bytes: &[u8], decoded: &mut u64) -> Result<Option<Alpha>, OverBu
     }
     let pixels = u64::from(pic.width) * u64::from(pic.height);
     *decoded = decoded.checked_add(pixels).filter(|t| *t <= MAX_DECODED_PIXELS).ok_or(OverBudget)?;
-    let Ok(img) = pic.decode(wordcraft_geom::MAX_DECODED_BYTES) else { return Ok(None) };
+    let Ok(img) = pic.decode(wordcraft_geom::decode_budget()) else { return Ok(None) };
     let img = img.into_rgba8();
     let (w, h) = img.dimensions();
     Ok(Some(Alpha { w, h, a: img.pixels().map(|p| p.0[3]).collect() }))

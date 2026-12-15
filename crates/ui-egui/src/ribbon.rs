@@ -57,6 +57,7 @@ pub(crate) use language::{display_name, language_list, language_name, same_langu
 use layout::layout;
 use mailings::mailings;
 use picture::picture_format;
+pub(crate) use picture::too_large_to_show;
 use references::{references, zotero};
 use review::{developer, help, review};
 use shape::shape_format;
