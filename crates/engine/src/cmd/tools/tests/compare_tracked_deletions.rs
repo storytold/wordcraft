@@ -3845,6 +3845,18 @@ fn compare_coalesced_deleted_mark_chain_preserves_sections_props_and_content() {
     assert_eq!(sec.headers.default, Some(hdr_mid), "nearest-before header must win absorption");
     assert_eq!(sec.footers.default, Some(ftr_first), "earlier footer fills remaining slot");
 
+    // Force the joined paragraph to be emitted from the base; the equal match above uses the
+    // revised Accept All copy, which already has the section links and no pending insertion.
+    let mut base_diff = Session::new(doc.clone());
+    base_diff.run("review.compare", &json!({"text": "After", "author": "Compare Study", "showIn": "new"})).unwrap();
+    let base_joined = base_diff.doc.body[0].as_para().unwrap();
+    assert_eq!(base_joined.plain_text(), "Alpha Beta Gamma");
+    assert!(base_joined.mark.del.is_some());
+    let base_section = base_joined.section.as_ref().expect("base tail section survives");
+    assert_eq!(base_section.headers.default, Some(hdr_mid), "base header link");
+    assert_eq!(base_section.footers.default, Some(ftr_first), "base footer link");
+    assert_eq!(base_joined.mark.ins, Some(1), "base insertion mark");
+
     // 1b. Same chain when the tail paragraph carries no section break: absorbed headers/footers
     //     must land in `doc.last_section` in nearest-before order, matching Accept All.
     let mut doc_last = doc.clone();
