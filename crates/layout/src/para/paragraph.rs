@@ -1012,7 +1012,9 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara, cs_sla
     // slash: add those positions back. Word keeps "fitness-/1589" whole, so a slash before a digit
     // gains no break. Word also breaks between two hyphens in a row ("--------" is a ruled line
     // that wraps at any hyphen), where UAX #14 keeps them together (LB21): without it a row of
-    // hyphens after a gap moves to the next line whole instead of filling the line first. Only
+    // hyphens after a gap moves to the next line whole instead of filling the line first. Word
+    // breaks before an opening guillemet too ("«North Ural»-" / "«Branch»", "Ural-" / "«Branch»"),
+    // where UAX #14 keeps a hyphen with a quotation mark after it (LB19). Only
     // U+002D is added here; a non-breaking hyphen (U+2011) and a minus sign (U+2212) stay
     // unbreakable, and the other dashes keep their ordinary UAX #14 breaks.
     let hyphen_breaks: Vec<usize> = text
@@ -1024,6 +1026,9 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara, cs_sla
                 Some(n) if n.is_ascii_digit() => Some(i),
                 Some('/') => next.next().is_some_and(char::is_alphabetic).then_some(i),
                 Some('-') => Some(i),
+                // Only an opening «: a letter or digit follows it. In German and Danish quotes
+                // (»Haupt-« und) the « closes, and a break would strand it on the next line.
+                Some('«') => next.next().is_some_and(char::is_alphanumeric).then_some(i),
                 _ => None,
             }
         })
