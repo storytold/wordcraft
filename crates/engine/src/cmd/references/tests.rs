@@ -27,11 +27,7 @@ fn fields(s: &Session) -> Vec<(String, String)> {
 
 fn caption_test_picture() -> String {
     let pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([30, 60, 90, 255]));
-    let bytes = wordcraft_geom::picture::encode_format(
-        &image::DynamicImage::ImageRgba8(pixels),
-        image::ImageFormat::Png,
-    )
-    .unwrap();
+    let bytes = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(pixels), image::ImageFormat::Png).unwrap();
     super::super::insert::base64_encode(&bytes)
 }
 

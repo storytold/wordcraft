@@ -7,8 +7,8 @@ use super::properties::{
 };
 use super::toc::{heading_style_level, update_toc};
 use super::{
-    Block, CharProps, CmdError, CmdResult, FieldCode, InlineObject, NumFormat, Paragraph, Path, Pos, Selection, Session, StoryRef, Value,
-    p, sel_result,
+    Block, CharProps, CmdError, CmdResult, FieldCode, InlineObject, NumFormat, Paragraph, Path, Pos, Selection, Session, StoryRef, Value, p,
+    sel_result,
 };
 
 /// The `\*` format switch value for a caption's number format (OOXML names work too).
@@ -120,11 +120,7 @@ fn caption_placement(s: &Session, v: &Value) -> CaptionPlacement {
     CaptionPlacement::Block { story, at }
 }
 
-fn insert_caption(
-    doc: &mut wordcraft_doc::Document,
-    placement: &CaptionPlacement,
-    mut caption: Paragraph,
-) -> Result<(StoryRef, Path), CmdError> {
+fn insert_caption(doc: &mut wordcraft_doc::Document, placement: &CaptionPlacement, mut caption: Paragraph) -> Result<(StoryRef, Path), CmdError> {
     match placement {
         CaptionPlacement::Block { story, at } => {
             doc.insert_block(*story, at, Block::Para(caption))?;
