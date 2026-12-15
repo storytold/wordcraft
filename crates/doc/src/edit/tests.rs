@@ -2009,13 +2009,13 @@ fn pasted_floats_story_scan_skips_hidden_keeps_mixed_order_and_bounds_max() {
     assert_eq!(zs(&d, &Path::top(0)), vec![500, 0]);
     assert_eq!(zs(&d, &Path::top(1)), vec![2, 0, 0, 1]);
 
-    // Mixed-order paragraph in the story: unordered B in Q is numbered below E in R and pasted P.
+    // An unordered float before a stored one elsewhere keeps its layout order when the paste is raised.
     let mut d = Document::new();
     d.insert_block(StoryRef::Body, &Path::top(1), Block::Para(Paragraph::new())).unwrap();
-    put_objects(&mut d, &Path::top(0), &[(floating(5, false), &def), (floating(0, false), &def)]);
+    put_objects(&mut d, &Path::top(0), &[(floating(0, false), &def), (floating(5, false), &def)]);
     put_objects(&mut d, &Path::top(1), &[(floating(0, false), &def)]);
     d.insert_fragment(&Pos::body(1, 0), &src.body_fragment()).unwrap();
-    assert_eq!((zs(&d, &Path::top(0)), zs(&d, &Path::top(1))), (vec![5, 6], vec![8, 7]));
+    assert_eq!((zs(&d, &Path::top(0)), zs(&d, &Path::top(1))), (vec![0, 5], vec![7, 6]));
 
     // Story scan reaching u32::MAX for the pasted float does not overflow.
     let mut d = Document::new();
