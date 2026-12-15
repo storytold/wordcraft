@@ -15,14 +15,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// temporary file. If the destination's folder refuses the temporary file, a new file
 /// is created directly and removed on failure; an existing file is left untouched.
 pub(super) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_checked(path, bytes, || Ok(())).map(|_| ())
+    write_with_metadata(path, bytes).map(|_| ())
 }
 
-/// [`write`], calling `check` once the new bytes are ready, just before they replace (or create)
-/// the destination (and again before Windows rename retries): an error from it leaves the
-/// destination as it was. Returns the new file's metadata as it was put in place (a rename keeps
-/// its size and modified time).
-pub(super) fn write_checked(path: &Path, bytes: &[u8], mut check: impl FnMut() -> io::Result<()>) -> io::Result<fs::Metadata> {
+/// [`write`], returning the new file's metadata as it was put in place (a rename keeps its size
+/// and modified time). Transient Windows rename errors retry with short backoff.
+pub(super) fn write_with_metadata(path: &Path, bytes: &[u8]) -> io::Result<fs::Metadata> {
+    write_maybe_checked(path, bytes, None::<fn() -> io::Result<()>>)
+}
+
+/// [`write_with_metadata`] for a conditional save, calling `check` once the new bytes are ready,
+/// just before they replace (or create) the destination: an error from it leaves the destination
+/// as it was. Conditional saves make only one replacing attempt and do not retry transient
+/// Windows rename errors, so retries cannot widen the window between `check` and replacement.
+pub(super) fn write_checked(path: &Path, bytes: &[u8], check: impl FnMut() -> io::Result<()>) -> io::Result<fs::Metadata> {
+    write_maybe_checked(path, bytes, Some(check))
+}
+
+fn write_maybe_checked(path: &Path, bytes: &[u8], mut check: Option<impl FnMut() -> io::Result<()>>) -> io::Result<fs::Metadata> {
     let existing = match fs::metadata(path) {
         Ok(meta) if meta.is_file() => Some(meta),
         Ok(_) => None,
@@ -30,7 +40,7 @@ pub(super) fn write_checked(path: &Path, bytes: &[u8], mut check: impl FnMut() -
         Err(e) => return Err(e),
     };
     let permissions = existing.as_ref().map(fs::Metadata::permissions);
-    check_writable_destination(cfg!(windows), permissions.as_ref(), &mut check)?;
+    check_writable_destination(cfg!(windows), permissions.as_ref(), check.as_mut())?;
     // A new document gets the usual mode (0666 less the umask); a replaced one keeps its own,
     // and its temporary file stays private until that mode is applied.
     let private = permissions.is_some();
@@ -71,9 +81,15 @@ fn kept_windows_attributes(meta: Option<&fs::Metadata>) -> u32 {
 /// On Windows, stop before creating a temporary file if the destination is read-only,
 /// so tolerating a permission-update failure on a writable share does not bypass the
 /// destination's read-only flag (#10034).
-fn check_writable_destination(windows: bool, permissions: Option<&fs::Permissions>, check: &mut impl FnMut() -> io::Result<()>) -> io::Result<()> {
+fn check_writable_destination<F: FnMut() -> io::Result<()>>(
+    windows: bool,
+    permissions: Option<&fs::Permissions>,
+    check: Option<&mut F>,
+) -> io::Result<()> {
     if windows && permissions.is_some_and(fs::Permissions::readonly) {
-        check()?;
+        if let Some(check) = check {
+            check()?;
+        }
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "file is read-only"));
     }
     Ok(())
@@ -154,20 +170,20 @@ fn not_supported(e: &io::Error) -> bool {
 }
 
 #[cfg(test)]
-fn replace_with(
+fn replace_with<F: FnMut() -> io::Result<()>>(
     path: &Path,
     private: bool,
-    check: impl FnMut() -> io::Result<()>,
+    check: Option<F>,
     prepare: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<fs::Metadata> {
     replace_with_attributes(path, private, 0, check, prepare)
 }
 
-fn replace_with_attributes(
+fn replace_with_attributes<F: FnMut() -> io::Result<()>>(
     path: &Path,
     private: bool,
     windows_attrs: u32,
-    mut check: impl FnMut() -> io::Result<()>,
+    mut check: Option<F>,
     prepare: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<fs::Metadata> {
     let mut temp = match Temporary::create_with_attributes(path, private, windows_attrs) {
@@ -176,13 +192,15 @@ fn replace_with_attributes(
         // folder (Desktop, Documents, Downloads, iCloud Drive), not a sibling temporary file
         // (#2138); a read-only folder refuses it too.
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            check()?;
+            if let Some(check) = check.as_mut() {
+                check()?;
+            }
             return create_directly(path, e, prepare);
         }
         Err(e) => return Err(e),
     };
     prepare(temp.file()?)?;
-    temp.commit(path, &mut check)
+    temp.commit(path, check.as_mut())
 }
 
 /// No temporary file may be created beside `path` (`refused` says why). A file that doesn't exist
@@ -262,6 +280,13 @@ fn is_windows_sharing_violation(windows: bool, e: &io::Error) -> bool {
 
 fn is_transient_rename_error(windows: bool, e: &io::Error) -> bool {
     windows && (e.kind() == io::ErrorKind::PermissionDenied || is_windows_sharing_violation(windows, e))
+}
+
+/// Conditional saves (`ifUnchanged`) run at most one replacing rename so retries cannot reopen
+/// the window between the unchanged check and replacement; ordinary saves retry transient
+/// Windows sharing/permission errors with short backoff.
+fn rename_delays(windows: bool, conditional: bool) -> &'static [u64] {
+    if windows && !conditional { &[15, 30, 60] } else { &[] }
 }
 
 struct RenameAttempt<'a> {
@@ -363,18 +388,38 @@ impl Temporary {
     /// Put the file in place of `destination`; returns its metadata as it went in. It is closed
     /// first, before replacement and before the metadata is read: Windows settles a file's
     /// last-write time only once its writing handles close, and a rename keeps it.
-    fn commit(mut self, destination: &Path, check: &mut impl FnMut() -> io::Result<()>) -> io::Result<fs::Metadata> {
+    fn commit<F: FnMut() -> io::Result<()>>(self, destination: &Path, check: Option<&mut F>) -> io::Result<fs::Metadata> {
+        self.commit_with(
+            destination,
+            cfg!(windows),
+            check,
+            |from, to| fs::rename(from, to),
+            |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+        )
+    }
+
+    fn commit_with<F: FnMut() -> io::Result<()>>(
+        mut self,
+        destination: &Path,
+        windows: bool,
+        mut check: Option<&mut F>,
+        rename: impl Fn(&Path, &Path) -> io::Result<()>,
+        sleep_ms: impl FnMut(u64),
+    ) -> io::Result<fs::Metadata> {
         drop(self.file.take());
         let meta = fs::metadata(&self.path)?;
         let replacing = fs::symlink_metadata(destination).is_ok();
-        let delays_ms: &[u64] = if cfg!(windows) { &[15, 30, 60] } else { &[] };
+        let delays_ms = rename_delays(windows, check.is_some());
         let attempt = RenameAttempt { from: &self.path, to: destination, stop_if_vacant: replacing, delays_ms };
         let err = match retry_rename_with(
             attempt,
-            |e| is_transient_rename_error(cfg!(windows), e),
-            |from, to| fs::rename(from, to),
-            &mut *check,
-            |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+            |e| is_transient_rename_error(windows, e),
+            rename,
+            || match check.as_deref_mut() {
+                Some(check) => check(),
+                None => Ok(()),
+            },
+            sleep_ms,
         ) {
             Ok(()) => {
                 self.committed = true;
@@ -402,15 +447,17 @@ impl Temporary {
         Err(err)
     }
 
-    fn finish_missing_destination(
+    fn finish_missing_destination<F: FnMut() -> io::Result<()>>(
         &mut self,
         destination: &Path,
         err: io::Error,
         meta: fs::Metadata,
-        check: &mut impl FnMut() -> io::Result<()>,
+        check: Option<&mut F>,
     ) -> io::Result<fs::Metadata> {
         self.committed = true;
-        if let Err(check_err) = check() {
+        if let Some(check) = check
+            && let Err(check_err) = check()
+        {
             return Err(io::Error::new(
                 check_err.kind(),
                 format!("{check_err}; the file is no longer in its folder, and a complete copy was kept at {}", self.path.display()),
@@ -477,15 +524,10 @@ mod tests {
             let d = Scratch::new();
             let path = d.target();
             fs::write(&path, b"Original bytes.").unwrap();
-            let err = replace_with(
-                &path,
-                true,
-                || Ok(()),
-                |file| {
-                    file.write_all(if partial { b"Partial" } else { b"Complete replacement bytes." })?;
-                    Err(io::Error::other("injected preparation failure"))
-                },
-            )
+            let err = replace_with(&path, true, None::<fn() -> io::Result<()>>, |file| {
+                file.write_all(if partial { b"Partial" } else { b"Complete replacement bytes." })?;
+                Err(io::Error::other("injected preparation failure"))
+            })
             .unwrap_err();
             assert!(err.to_string().contains("injected"));
             assert_eq!(fs::read(&path).unwrap(), b"Original bytes.");
@@ -506,9 +548,9 @@ mod tests {
         first.file().unwrap().sync_all().unwrap();
         second.file().unwrap().sync_all().unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"Original bytes.");
-        first.commit(&path, &mut || Ok(())).unwrap();
+        first.commit(&path, None::<&mut fn() -> io::Result<()>>).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"First complete save.");
-        second.commit(&path, &mut || Ok(())).unwrap();
+        second.commit(&path, None::<&mut fn() -> io::Result<()>>).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"Second complete save.");
         assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
     }
@@ -537,29 +579,19 @@ mod tests {
         let d = Scratch::new();
         let path = d.target();
         fs::write(&path, b"Original bytes.").unwrap();
-        replace_with(
-            &path,
-            true,
-            || Ok(()),
-            |file| {
-                file.write_all(b"Saved on the share.")?;
-                keep_permissions(Err(io::Error::from(io::ErrorKind::Unsupported)))?;
-                file.sync_all()
-            },
-        )
+        replace_with(&path, true, None::<fn() -> io::Result<()>>, |file| {
+            file.write_all(b"Saved on the share.")?;
+            keep_permissions(Err(io::Error::from(io::ErrorKind::Unsupported)))?;
+            file.sync_all()
+        })
         .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"Saved on the share.");
         assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
 
-        let err = replace_with(
-            &path,
-            true,
-            || Ok(()),
-            |file| {
-                file.write_all(b"Refused.")?;
-                keep_permissions_on(false, Err(io::Error::from(io::ErrorKind::PermissionDenied)))
-            },
-        )
+        let err = replace_with(&path, true, None::<fn() -> io::Result<()>>, |file| {
+            file.write_all(b"Refused.")?;
+            keep_permissions_on(false, Err(io::Error::from(io::ErrorKind::PermissionDenied)))
+        })
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read(&path).unwrap(), b"Saved on the share.");
@@ -617,15 +649,10 @@ mod tests {
         let path = d.target();
         fs::write(&path, b"Original bytes.").unwrap();
         let Some(result) = in_read_only(&d.0, || {
-            replace_with(
-                &path,
-                true,
-                || Ok(()),
-                |file| {
-                    file.write_all(b"Partial")?;
-                    Err(io::Error::other("injected partial write failure"))
-                },
-            )
+            replace_with(&path, true, None::<fn() -> io::Result<()>>, |file| {
+                file.write_all(b"Partial")?;
+                Err(io::Error::other("injected partial write failure"))
+            })
         }) else {
             return;
         };
@@ -768,21 +795,28 @@ mod tests {
         readonly_perms.set_readonly(true);
 
         let mut checked = false;
-        let err = check_writable_destination(true, Some(&readonly_perms), &mut || {
-            checked = true;
-            Ok(())
-        })
+        let err = check_writable_destination(
+            true,
+            Some(&readonly_perms),
+            Some(&mut || {
+                checked = true;
+                Ok(())
+            }),
+        )
         .unwrap_err();
         assert!(checked);
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
-        let check_err = check_writable_destination(true, Some(&readonly_perms), &mut || Err(io::Error::other("changed on disk"))).unwrap_err();
+        let err_no_check = check_writable_destination(true, Some(&readonly_perms), None::<&mut fn() -> io::Result<()>>).unwrap_err();
+        assert_eq!(err_no_check.kind(), io::ErrorKind::PermissionDenied);
+
+        let check_err = check_writable_destination(true, Some(&readonly_perms), Some(&mut || Err(io::Error::other("changed on disk")))).unwrap_err();
         assert!(check_err.to_string().contains("changed on disk"));
 
         // Non-Windows platforms ignore the Windows read-only flag here (mode checks run on set_permissions).
-        assert!(check_writable_destination(false, Some(&readonly_perms), &mut || Ok(())).is_ok());
+        assert!(check_writable_destination(false, Some(&readonly_perms), Some(&mut || Ok(()))).is_ok());
         // Writable files pass on Windows too.
-        assert!(check_writable_destination(true, Some(&writable_perms), &mut || Ok(())).is_ok());
+        assert!(check_writable_destination(true, Some(&writable_perms), Some(&mut || Ok(()))).is_ok());
     }
 
     #[cfg(windows)]
@@ -838,20 +872,94 @@ mod tests {
     }
 
     #[test]
-    fn rename_retry_recovers_after_transient_windows_errors_and_rechecks_unchanged() {
+    fn conditional_save_stops_after_one_attempt_on_sharing_error_while_ordinary_save_retries() {
         use std::cell::Cell;
+        let d = Scratch::new();
+        let to = d.target();
+        fs::write(&to, b"Original bytes.").unwrap();
+
+        // Conditional save: a temporary sharing error stops after 1 replacing attempt with no backoff.
+        let mut conditional_temp = Temporary::create(&to, true).unwrap();
+        conditional_temp.file().unwrap().write_all(b"Conditional edit.").unwrap();
+        let staged_path = conditional_temp.path.clone();
+        let attempts = Cell::new(0usize);
+        let checks = Cell::new(0usize);
+        let mut sleeps = Vec::new();
+        let err = conditional_temp
+            .commit_with(
+                &to,
+                true,
+                Some(&mut || {
+                    checks.set(checks.get() + 1);
+                    Ok(())
+                }),
+                |src, dst| {
+                    let n = attempts.get();
+                    attempts.set(n + 1);
+                    if n == 0 {
+                        Err(io::Error::from_raw_os_error(32)) // ERROR_SHARING_VIOLATION
+                    } else {
+                        fs::rename(src, dst)
+                    }
+                },
+                |ms| sleeps.push(ms),
+            )
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(32));
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(checks.get(), 1);
+        assert!(sleeps.is_empty());
+        assert_eq!(fs::read(&to).unwrap(), b"Original bytes.");
+        assert!(!staged_path.exists());
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+
+        // Ordinary save: the same temporary sharing error retries and completes replacement.
+        let mut ordinary_temp = Temporary::create(&to, true).unwrap();
+        ordinary_temp.file().unwrap().write_all(b"Ordinary edit.").unwrap();
+        let attempts = Cell::new(0usize);
+        let mut sleeps = Vec::new();
+        ordinary_temp
+            .commit_with(
+                &to,
+                true,
+                None::<&mut fn() -> io::Result<()>>,
+                |src, dst| {
+                    let n = attempts.get();
+                    attempts.set(n + 1);
+                    if n == 0 {
+                        Err(io::Error::from_raw_os_error(32)) // ERROR_SHARING_VIOLATION
+                    } else {
+                        fs::rename(src, dst)
+                    }
+                },
+                |ms| sleeps.push(ms),
+            )
+            .unwrap();
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(sleeps, [15]);
+        assert_eq!(fs::read(&to).unwrap(), b"Ordinary edit.");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rename_retry_recovers_after_transient_windows_errors_and_respects_conditional_policy() {
+        use std::cell::Cell;
+        assert_eq!(rename_delays(true, false), [15, 30, 60]);
+        assert!(rename_delays(true, true).is_empty());
+        assert!(rename_delays(false, false).is_empty());
+        assert!(rename_delays(false, true).is_empty());
+
         let d = Scratch::new();
         let from = d.0.join("staged.tmp");
         let to = d.target();
         fs::write(&from, b"New bytes.").unwrap();
         fs::write(&to, b"Old bytes.").unwrap();
 
-        // Succeeds on the 3rd attempt after two transient Windows errors.
+        // Ordinary save retries: succeeds on the 3rd attempt after two transient Windows errors.
         let attempts = Cell::new(0usize);
-        let checks = Cell::new(0usize);
         let mut sleeps = Vec::new();
         retry_rename_with(
-            RenameAttempt { from: &from, to: &to, stop_if_vacant: true, delays_ms: &[15, 30, 60] },
+            RenameAttempt { from: &from, to: &to, stop_if_vacant: true, delays_ms: rename_delays(true, false) },
             |e| is_transient_rename_error(true, e),
             |src, dst| {
                 let n = attempts.get();
@@ -864,34 +972,32 @@ mod tests {
                     fs::rename(src, dst)
                 }
             },
-            || {
-                checks.set(checks.get() + 1);
-                Ok(())
-            },
+            || Ok(()),
             |ms| sleeps.push(ms),
         )
         .unwrap();
         assert_eq!(attempts.get(), 3);
-        assert_eq!(checks.get(), 3);
         assert_eq!(sleeps, [15, 30]);
         assert_eq!(fs::read(&to).unwrap(), b"New bytes.");
 
-        // Aborts retry if check detects concurrent change between attempts.
+        // Conditional policy has no retry delays: stops after 1 attempt on ERROR_LOCK_VIOLATION.
         fs::write(&from, b"Newest.").unwrap();
-        let checks = Cell::new(0usize);
+        let attempts = Cell::new(0usize);
+        let mut sleeps = Vec::new();
         let err = retry_rename_with(
-            RenameAttempt { from: &from, to: &to, stop_if_vacant: true, delays_ms: &[15, 30, 60] },
+            RenameAttempt { from: &from, to: &to, stop_if_vacant: true, delays_ms: rename_delays(true, true) },
             |e| is_transient_rename_error(true, e),
-            |_, _| Err(io::Error::from_raw_os_error(33)), // ERROR_LOCK_VIOLATION
-            || {
-                let c = checks.get();
-                checks.set(c + 1);
-                if c == 0 { Ok(()) } else { Err(io::Error::other("changed on disk")) }
+            |_, _| {
+                attempts.set(attempts.get() + 1);
+                Err(io::Error::from_raw_os_error(33)) // ERROR_LOCK_VIOLATION
             },
-            |_| {},
+            || Ok(()),
+            |ms| sleeps.push(ms),
         )
         .unwrap_err();
-        assert!(matches!(err, RenameFailure::Check { attempted_rename: true, .. }));
+        assert!(matches!(err, RenameFailure::Rename(ref e) if e.raw_os_error() == Some(33)));
+        assert_eq!(attempts.get(), 1);
+        assert!(sleeps.is_empty());
         assert_eq!(fs::read(&to).unwrap(), b"New bytes.");
 
         // Non-Windows platforms do not treat Windows sharing/permission errors as transient.
@@ -911,9 +1017,12 @@ mod tests {
         let staged_path = temp.path.clone();
 
         let err = temp
-            .finish_missing_destination(&path, io::Error::from(io::ErrorKind::PermissionDenied), fs::metadata(&staged_path).unwrap(), &mut || {
-                Err(io::Error::other("changed on disk"))
-            })
+            .finish_missing_destination(
+                &path,
+                io::Error::from(io::ErrorKind::PermissionDenied),
+                fs::metadata(&staged_path).unwrap(),
+                Some(&mut || Err(io::Error::other("changed on disk"))),
+            )
             .unwrap_err();
         assert!(err.to_string().contains("no longer in its folder"));
         assert!(staged_path.exists(), "staged copy must not be discarded when check refuses installation");
@@ -924,7 +1033,12 @@ mod tests {
         temp2.file().unwrap().write_all(b"Recovered copy.").unwrap();
         let staged_path2 = temp2.path.clone();
         temp2
-            .finish_missing_destination(&path, io::Error::from(io::ErrorKind::PermissionDenied), fs::metadata(&staged_path2).unwrap(), &mut || Ok(()))
+            .finish_missing_destination(
+                &path,
+                io::Error::from(io::ErrorKind::PermissionDenied),
+                fs::metadata(&staged_path2).unwrap(),
+                Some(&mut || Ok(())),
+            )
             .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"Recovered copy.");
         assert!(!staged_path2.exists());

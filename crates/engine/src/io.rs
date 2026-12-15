@@ -1020,11 +1020,16 @@ impl std::error::Error for ChangedOnDisk {}
 #[cfg(not(target_arch = "wasm32"))]
 fn write_checked(path: &std::path::Path, bytes: &[u8], unchanged: Option<FileStamp>) -> Result<FileStamp, String> {
     let name = || path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()).to_string();
-    let check = || match unchanged {
-        Some(stamp) if file_stamp(path) != Some(stamp) => Err(std::io::Error::other(ChangedOnDisk(name()))),
-        _ => Ok(()),
+    let result = match unchanged {
+        Some(stamp) => safe_save::write_checked(path, bytes, || {
+            if file_stamp(path) != Some(stamp) {
+                return Err(std::io::Error::other(ChangedOnDisk(name())));
+            }
+            Ok(())
+        }),
+        None => safe_save::write_with_metadata(path, bytes),
     };
-    match safe_save::write_checked(path, bytes, check) {
+    match result {
         Ok(meta) => Ok(FileStamp::of(&meta)),
         Err(e) if e.get_ref().is_some_and(|inner| inner.is::<ChangedOnDisk>()) => Err(e.to_string()),
         Err(e) => Err(format!("{}: {e}", path.display())),
