@@ -2033,6 +2033,70 @@ fn validate_textbox_stories_accepts_dag_and_rejects_cycles() {
 }
 
 #[test]
+fn adopt_fragment_only_copies_and_charges_textbox_blocks_with_remapped_media() {
+    let mut picture = Paragraph::with_text(&"caption ".repeat(256), CharProps::default());
+    picture
+        .insert_object(
+            0,
+            InlineObject::Image {
+                media: "image1.png".into(),
+                w: 9.0,
+                h: 9.0,
+                alt: String::new(),
+                float: Default::default(),
+                crop: Default::default(),
+                fx: Default::default(),
+                ole: None,
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+    let mut top = picture.clone();
+    top.insert_object(top.len(), box_shape(Some(1)), &CharProps::default()).unwrap();
+    let blocks = vec![para_block(Paragraph::with_text("Unaffected", CharProps::default())), para_block(picture)];
+    let frag = Fragment::new(
+        vec![Block::Para(top)],
+        BTreeMap::from([(1, Part { kind: PartKind::TextBox, blocks, body: Default::default() })]),
+        BTreeMap::from([("image1.png".into(), Arc::new(vec![1]))]),
+    );
+    let mut without_conflict = Document::new();
+    without_conflict.adopt_fragment_with_budget(&frag, &mut AdoptBudget::new(1, 512)).unwrap();
+
+    let mut dest = Document::new();
+    dest.media.insert("image1.png".into(), Arc::new(vec![2]));
+    let err = dest.adopt_fragment_with_budget(&frag, &mut AdoptBudget::new(1, 512)).unwrap_err();
+    assert_eq!(err, AdoptError::ByteBudgetExceeded { limit: 512 });
+    let out = dest.adopt_fragment_with_budget(&frag, &mut AdoptBudget::default()).unwrap();
+    let top = out[0].as_para().unwrap();
+    let story = box_ids(top).next().unwrap();
+    let adopted = &dest.parts[&story].blocks;
+    assert!(Arc::ptr_eq(&adopted[0], &frag.parts[&1].blocks[0]));
+    assert!(!Arc::ptr_eq(&adopted[1], &frag.parts[&1].blocks[1]));
+    for p in [top, adopted[1].as_para().unwrap()] {
+        let InlineObject::Image { media, .. } = &p.objects[0] else { panic!("expected an image") };
+        assert_eq!(dest.media[media].as_slice(), &[1]);
+    }
+}
+
+#[test]
+fn adopt_fragment_rollback_invalidates_media_lookup() {
+    let mut dest = Document::new();
+    dest.media.insert("image1.png".into(), Arc::new(vec![2]));
+    let mut top = Paragraph::new();
+    top.insert_object(0, box_shape(Some(1)), &CharProps::default()).unwrap();
+    let frag = Fragment::new(
+        vec![Block::Para(top)],
+        BTreeMap::from([(1, Part { kind: PartKind::TextBox, blocks: vec![para_block(Paragraph::new())], body: Default::default() })]),
+        BTreeMap::from([("image1.png".into(), Arc::new(vec![1]))]),
+    );
+    assert_eq!(dest.adopt_fragment_with_budget(&frag, &mut AdoptBudget::new(0, 1024)).unwrap_err(), AdoptError::StoryBudgetExceeded { limit: 0 });
+    assert_eq!(dest.media.len(), 1);
+    dest.media.insert("direct.png".into(), Arc::new(vec![3]));
+    assert_eq!(dest.add_media(vec![3], "png"), "direct.png");
+    assert_eq!(dest.media.len(), 2);
+}
+
+#[test]
 fn adopt_fragment_rollback_preserves_deduplicated_preexisting_media() {
     // Destination already has image1.png = Y and image2.png = X; fragment has image1.png = X
     // (conflicting key whose bytes deduplicate to pre-existing image2.png) plus a new image3.png = Z.

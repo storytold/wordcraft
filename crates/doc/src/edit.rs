@@ -627,9 +627,9 @@ impl BoxBudget {
     }
 }
 
-/// Rough size of a block's content, and whether it holds text boxes (and so must be copied).
-fn block_cost(b: &Block) -> (usize, bool) {
-    let (mut cost, mut boxes) = (std::mem::size_of::<Block>(), false);
+/// Rough size of a block's content, and whether text box or media remapping needs a copy.
+fn block_cost(b: &Block, media_remap: &BTreeMap<String, String>) -> (usize, bool) {
+    let (mut cost, mut needs_copy) = (std::mem::size_of::<Block>(), false);
     each_para(b, 0, &mut |p| {
         let items = p
             .runs
@@ -643,9 +643,17 @@ fn block_cost(b: &Block) -> (usize, bool) {
         let runs = p.runs.iter().filter(|r| !r.props.is_empty()).fold(0usize, |n, r| n.saturating_add(serialized_len(&r.props)));
         let props = serialized_len(&p.props).saturating_add(serialized_len(&p.mark)).saturating_add(p.section.as_ref().map_or(0, serialized_len));
         cost = cost.saturating_add(runs).saturating_add(props);
-        boxes |= box_ids(p).next().is_some();
+        needs_copy |= box_ids(p).next().is_some();
+        if !media_remap.is_empty() {
+            for o in &p.objects {
+                if let Some(extra) = media_copy_cost(o, media_remap, 0) {
+                    needs_copy = true;
+                    cost = cost.saturating_add(extra);
+                }
+            }
+        }
     });
-    (cost, boxes)
+    (cost, needs_copy)
 }
 
 /// Rough heap bytes a clone of `o` copies beyond its own storage: its strings and lists, and its
@@ -980,6 +988,44 @@ fn box_ids(p: &Paragraph) -> impl Iterator<Item = u32> + '_ {
     p.objects.iter().flat_map(InlineObject::text_boxes)
 }
 
+/// Additional allocations caused by remapping this object, if any key changes.
+fn media_copy_cost(o: &InlineObject, map: &BTreeMap<String, String>, depth: usize) -> Option<usize> {
+    let mapped = |key: &str| map.get(key).filter(|new| new.as_str() != key);
+    match o {
+        InlineObject::Image { media, .. } => mapped(media).map(|new| new.len().saturating_sub(media.len())),
+        InlineObject::Graphic { graphic, .. } => {
+            let mut keys = graphic.items.iter().filter_map(|item| match item {
+                crate::graphic::GraphicItem::Image { media, .. } => mapped(media).map(String::len),
+                _ => None,
+            });
+            let first = keys.next()?;
+            let items = graphic.items.len().saturating_mul(std::mem::size_of::<crate::graphic::GraphicItem>());
+            Some(keys.fold(first, usize::saturating_add).saturating_add(items).saturating_add(serialized_len(&graphic.items)))
+        }
+        InlineObject::Group { children, .. } if depth < MAX_STORY_DEPTH => {
+            children.iter().filter_map(|child| media_copy_cost(&child.obj, map, depth + 1)).reduce(usize::saturating_add)
+        }
+        _ => None,
+    }
+}
+
+fn block_needs_media_remap(b: &Block, map: &BTreeMap<String, String>) -> bool {
+    fn object_needs_remap(o: &InlineObject, map: &BTreeMap<String, String>, depth: usize) -> bool {
+        let changes = |key: &str| map.get(key).is_some_and(|new| new != key);
+        match o {
+            InlineObject::Image { media, .. } => changes(media),
+            InlineObject::Graphic { graphic, .. } => {
+                graphic.items.iter().any(|item| matches!(item, crate::graphic::GraphicItem::Image { media, .. } if changes(media)))
+            }
+            InlineObject::Group { children, .. } if depth < MAX_STORY_DEPTH => children.iter().any(|c| object_needs_remap(&c.obj, map, depth + 1)),
+            _ => false,
+        }
+    }
+    let mut needed = false;
+    each_para(b, 0, &mut |p| needed |= p.objects.iter().any(|o| object_needs_remap(o, map, 0)));
+    needed
+}
+
 /// Remap media references in an inline object.
 fn remap_media_object(o: &mut InlineObject, map: &BTreeMap<String, String>, depth: usize) {
     match o {
@@ -1028,7 +1074,9 @@ fn remap_media_in(blocks: &mut [Block], parts: &mut BTreeMap<u32, Part>, map: &B
     }
     for part in parts.values_mut() {
         for b in &mut part.blocks {
-            remap_media_block(Arc::make_mut(b), map);
+            if block_needs_media_remap(b, map) {
+                remap_media_block(Arc::make_mut(b), map);
+            }
         }
     }
 }
@@ -2152,17 +2200,17 @@ impl Document {
     }
 }
 
-fn story_copy_cost(src: &Part, old: u32, costs: &mut BTreeMap<u32, usize>) -> usize {
+fn story_copy_cost(src: &Part, old: u32, costs: &mut BTreeMap<u32, usize>, media_remap: &BTreeMap<String, String>) -> usize {
     *costs.entry(old).or_insert_with(|| {
         let slots = src.blocks.len().saturating_mul(std::mem::size_of::<Arc<Block>>());
-        src.blocks.iter().fold(slots, |a, b| match block_cost(b) {
+        src.blocks.iter().fold(slots, |a, b| match block_cost(b, media_remap) {
             (c, true) => a.saturating_add(c),
             (_, false) => a,
         })
     })
 }
 
-fn build_adopt_frame(new_id: u32, src: &Part) -> AdoptFrame {
+fn build_adopt_frame(new_id: u32, src: &Part, media_remap: &BTreeMap<String, String>) -> AdoptFrame {
     // The copy keeps its text direction and alignment, not its link (a copy stands alone).
     let body = crate::TextBody { next: None, ..src.body };
     let mut blocks = Vec::with_capacity(src.blocks.len());
@@ -2170,7 +2218,7 @@ fn build_adopt_frame(new_id: u32, src: &Part) -> AdoptFrame {
     for b in &src.blocks {
         let before = slots_old.len();
         each_para(b, 0, &mut |p| slots_old.extend(box_ids(p)));
-        if slots_old.len() > before {
+        if slots_old.len() > before || (!media_remap.is_empty() && block_needs_media_remap(b, media_remap)) {
             blocks.push(AdoptedBlock::Owned(Box::new((**b).clone())));
         } else {
             blocks.push(AdoptedBlock::Shared(b.clone()));
@@ -2235,7 +2283,7 @@ impl Document {
         // Charge what the copy really allocates before making any of it: the block slots, and the
         // blocks holding text boxes (deep-copied below). The rest are shared `Arc`s, however many
         // boxes show them, so they cost nothing more. Worked out once per paste.
-        let cost = story_copy_cost(src, old, &mut budget.costs);
+        let cost = story_copy_cost(src, old, &mut budget.costs, &BTreeMap::new());
         let Some(left) = budget.bytes.checked_sub(cost) else {
             budget.skipped = budget.skipped.saturating_add(1);
             return None;
@@ -2254,7 +2302,7 @@ impl Document {
         budget.created.insert(new_id);
         budget.bytes = left;
         budget.stories -= 1;
-        let mut frame = build_adopt_frame(new_id, &src_clone);
+        let mut frame = build_adopt_frame(new_id, &src_clone, &BTreeMap::new());
         if let Some(links) = &mut budget.links {
             let kept = links.keep(self, old, src_clone.body.next, parts);
             frame.body.next = kept.next;
@@ -2264,7 +2312,7 @@ impl Document {
     }
 
     /// Write a completed adoption frame's remapped blocks and body into its reserved part slot.
-    fn finish_adopt_frame(&mut self, frame: AdoptFrame) {
+    fn finish_adopt_frame(&mut self, frame: AdoptFrame, media_remap: &BTreeMap<String, String>) {
         let mut repl = frame.slots_new.into_iter();
         let mut blocks: Blocks = Vec::with_capacity(frame.blocks.len());
         for slot in frame.blocks {
@@ -2274,6 +2322,9 @@ impl Document {
                     each_para_mut(&mut b, 0, &mut |p| {
                         let mut changed = false;
                         for o in p.objects.iter_mut() {
+                            if !media_remap.is_empty() {
+                                remap_media_object(o, media_remap, 0);
+                            }
                             for story in o.text_box_slots() {
                                 if story.is_some() {
                                     *story = repl.next().flatten();
@@ -2343,7 +2394,7 @@ impl Document {
                 }
             } else if let Some(done) = stack.pop() {
                 budget.active.pop();
-                self.finish_adopt_frame(done);
+                self.finish_adopt_frame(done, &BTreeMap::new());
             }
         }
         Some(root_id)
@@ -2359,6 +2410,7 @@ impl Document {
         budget: &mut AdoptBudget,
         costs: &mut BTreeMap<u32, usize>,
         added_parts: &mut Vec<u32>,
+        media_remap: &BTreeMap<String, String>,
     ) -> std::result::Result<Option<AdoptFrame>, AdoptError> {
         let Some(src) = parts.get(&old).filter(|p| p.kind == PartKind::TextBox) else {
             return Ok(None);
@@ -2366,7 +2418,7 @@ impl Document {
         if budget.stories == 0 {
             return Err(AdoptError::StoryBudgetExceeded { limit: budget.max_stories });
         }
-        let cost = story_copy_cost(src, old, costs);
+        let cost = story_copy_cost(src, old, costs, media_remap);
         let Some(left) = budget.bytes.checked_sub(cost) else {
             return Err(AdoptError::ByteBudgetExceeded { limit: budget.max_bytes });
         };
@@ -2374,7 +2426,7 @@ impl Document {
         added_parts.push(new_id);
         budget.bytes = left;
         budget.stories -= 1;
-        Ok(Some(build_adopt_frame(new_id, src)))
+        Ok(Some(build_adopt_frame(new_id, src, media_remap)))
     }
 
     /// Strict fail-closed iterative text box adoption: rejects cycles and fails closed on budget
@@ -2386,8 +2438,9 @@ impl Document {
         budget: &mut AdoptBudget,
         costs: &mut BTreeMap<u32, usize>,
         added_parts: &mut Vec<u32>,
+        media_remap: &BTreeMap<String, String>,
     ) -> std::result::Result<Option<u32>, AdoptError> {
-        let Some(root) = self.start_adopt_frame_strict(old, parts, budget, costs, added_parts)? else {
+        let Some(root) = self.start_adopt_frame_strict(old, parts, budget, costs, added_parts, media_remap)? else {
             return Ok(None);
         };
         let root_id = root.new_id;
@@ -2407,7 +2460,7 @@ impl Document {
                 if active.contains(&child_old) {
                     return Err(AdoptError::CyclicStoryGraph(child_old));
                 }
-                if let Some(child_frame) = self.start_adopt_frame_strict(child_old, parts, budget, costs, added_parts)? {
+                if let Some(child_frame) = self.start_adopt_frame_strict(child_old, parts, budget, costs, added_parts, media_remap)? {
                     let child_new = child_frame.new_id;
                     if let Some(parent) = stack.last_mut() {
                         parent.slots_new.push(Some(child_new));
@@ -2421,7 +2474,7 @@ impl Document {
                 }
             } else if let Some(done) = stack.pop() {
                 active.pop();
-                self.finish_adopt_frame(done);
+                self.finish_adopt_frame(done, media_remap);
             }
         }
         Ok(Some(root_id))
@@ -2434,6 +2487,7 @@ impl Document {
         parts: &BTreeMap<u32, Part>,
         budget: &mut AdoptBudget,
         added_parts: &mut Vec<u32>,
+        media_remap: &BTreeMap<String, String>,
     ) -> std::result::Result<(), AdoptError> {
         let mut any = false;
         for b in blocks.iter() {
@@ -2453,7 +2507,7 @@ impl Document {
                 for o in p.objects.iter_mut() {
                     for story in o.text_box_slots() {
                         if let Some(old) = *story {
-                            match self.adopt_text_box_strict(old, parts, budget, &mut costs, added_parts) {
+                            match self.adopt_text_box_strict(old, parts, budget, &mut costs, added_parts, media_remap) {
                                 Ok(new_id) => {
                                     *story = new_id;
                                     changed = true;
@@ -2667,23 +2721,21 @@ impl Document {
         let mut added_parts = Vec::new();
         let media_remap = self.adopt_media_tracked(&frag.media, Some(&mut added_media));
         let mut blocks = frag.blocks.clone();
-        let mut remapped_parts;
-        let parts = if media_remap.is_empty() {
-            &frag.parts
-        } else {
-            remapped_parts = frag.parts.clone();
-            remap_media_in(&mut blocks, &mut remapped_parts, &media_remap);
-            &remapped_parts
-        };
-        if let Err(err) = self.adopt_text_boxes_strict(&mut blocks, parts, budget, &mut added_parts) {
+        if let Err(err) = self.adopt_text_boxes_strict(&mut blocks, &frag.parts, budget, &mut added_parts, &media_remap) {
             for id in added_parts {
                 self.parts.remove(&id);
             }
             for key in added_media {
                 self.media.remove(&key);
             }
+            self.media_index = Default::default();
             *budget = budget_before;
             return Err(err);
+        }
+        if !media_remap.is_empty() {
+            for b in &mut blocks {
+                remap_media_block(b, &media_remap);
+            }
         }
         Ok(blocks)
     }
