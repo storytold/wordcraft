@@ -17,7 +17,9 @@
 //!   the file becomes the document's file:
 //!   - Save: `false`. It writes the opened file under its own name and format, as the desktop
 //!     app does. A name the parent never sent (an untitled document, an imported .doc saved as
-//!     .docx) is a new file: `true`, as for Save As.
+//!     .docx) is a new file: `true`, as for Save As. So is Save of a file in a format that
+//!     doesn't keep everything (.md, .txt, .html): it goes to a new `.docx`, never over the
+//!     opened file.
 //!   - Save As, and File › Export to another document format (which runs Save As): `true` for a
 //!     format that keeps everything (.docx and the other Word packages, .odt, .rtf). The document
 //!     is now that file; the next Save sends its name with `false`.
@@ -110,7 +112,7 @@ impl Bridge {
     fn listen(&self, intake: IntakeSender) {
         self.host.listen(move |message| {
             if let Message::Open { name, data } = message {
-                deliver_open(&intake, &name, &data);
+                deliver_open(&intake, name.as_deref().unwrap_or("document"), &data);
             }
         });
     }
@@ -119,7 +121,7 @@ impl Bridge {
 /// The file an open message carries, queued for the next frame like a dropped file. A host's file
 /// is untrusted input: an oversized one is refused before it is copied into the app's memory (the
 /// data's own length, not the host's claim). The crate has cleaned the name (and cut it to 255
-/// characters); a blank one comes as `document` and becomes `Document.docx`.
+/// characters); a missing one comes as `None` and becomes `Document.docx`.
 fn deliver_open(intake: &IntakeSender, name: &str, data: &FileData) {
     let name = if name == "document" { DEFAULT_NAME } else { name }.to_string();
     let FileData::Bytes(array) = data else {
@@ -130,7 +132,7 @@ fn deliver_open(intake: &IntakeSender, name: &str, data: &FileData) {
         log::warn!("host file is {} bytes, over the {} MiB host open limit; not opened", data.size(), MAX_OPEN_BYTES >> 20);
         return;
     }
-    let file = DroppedFile { path: None, name, bytes: Some(Arc::from(array.to_vec())) };
+    let file = DroppedFile { path: None, name, bytes: Some(Arc::from(array.to_vec())), handle: None };
     intake.dropped(vec![file]);
 }
 

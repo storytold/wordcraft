@@ -15,6 +15,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// temporary file. If the destination's folder refuses the temporary file, a new file
 /// is created directly and removed on failure; an existing file is left untouched.
 pub(super) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_checked(path, bytes, || Ok(())).map(|_| ())
+}
+
+/// [`write`], calling `check` once the new bytes are ready, just before they replace (or create)
+/// the destination: an error from it leaves the destination as it was. Returns the new file's
+/// metadata as it was put in place (a rename keeps its size and modified time).
+pub(super) fn write_checked(path: &Path, bytes: &[u8], check: impl FnOnce() -> io::Result<()>) -> io::Result<fs::Metadata> {
     let permissions = match fs::metadata(path) {
         Ok(meta) if meta.is_file() => Some(meta.permissions()),
         Ok(_) => None,
@@ -24,16 +31,26 @@ pub(super) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // A new document gets the usual mode (0666 less the umask); a replaced one keeps its own,
     // and its temporary file stays private until that mode is applied.
     let private = permissions.is_some();
-    let written = replace_with(path, private, |file| {
+    let written = replace_with(path, private, check, |file| {
         file.write_all(bytes)?;
         if let Some(permissions) = permissions {
-            keep_permissions(file.set_permissions(permissions))?;
+            preserve_permissions(file, permissions)?;
         }
         // Synchronize the prepared file before replacing the destination. Directory durability
         // and network-filesystem/power-loss guarantees are outside this operation's contract.
         sync_file(file)
     });
     written.map_err(explain)
+}
+
+fn preserve_permissions(file: &File, permissions: fs::Permissions) -> io::Result<()> {
+    // macOS SMB can reject even a no-op chmod when the server lets the user write and
+    // rename files but bars ACL changes (#10086). Skip it if the modes already match.
+    #[cfg(unix)]
+    if file.metadata().is_ok_and(|meta| meta.permissions() == permissions) {
+        return Ok(());
+    }
+    keep_permissions(file.set_permissions(permissions))
 }
 
 /// Flushes `file` to stable storage (`sync_all`). On Apple platforms that is a full flush
@@ -94,16 +111,25 @@ fn not_supported(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::Unsupported || e.raw_os_error().is_some_and(|code| CODES.contains(&code))
 }
 
-fn replace_with(path: &Path, private: bool, prepare: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+fn replace_with(
+    path: &Path,
+    private: bool,
+    check: impl FnOnce() -> io::Result<()>,
+    prepare: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<fs::Metadata> {
     let mut temp = match Temporary::create(path, private) {
         Ok(temp) => temp,
         // macOS only lets an app write the file picked in the Save panel inside a protected
         // folder (Desktop, Documents, Downloads, iCloud Drive), not a sibling temporary file
         // (#2138); a read-only folder refuses it too.
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return create_directly(path, e, prepare),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            check()?;
+            return create_directly(path, e, prepare);
+        }
         Err(e) => return Err(e),
     };
     prepare(temp.file()?)?;
+    check()?;
     temp.commit(path)
 }
 
@@ -111,7 +137,7 @@ fn replace_with(path: &Path, private: bool, prepare: impl FnOnce(&mut File) -> i
 /// yet is created directly (there is no previous version to lose) and removed again if the save
 /// fails. Anything already at `path` is left untouched: overwriting it in place could destroy the
 /// only copy, so the error says how to save safely instead.
-fn create_directly(path: &Path, refused: io::Error, prepare: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+fn create_directly(path: &Path, refused: io::Error, prepare: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<fs::Metadata> {
     // `create_new` never opens an existing file or follows a link, so it can't touch one.
     let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(file) => file,
@@ -124,8 +150,13 @@ fn create_directly(path: &Path, refused: io::Error, prepare: impl FnOnce(&mut Fi
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(guided(e, "WordCraft can't create files in this folder.")),
         Err(e) => return Err(e),
     };
-    let Err(failed) = prepare(&mut file) else {
-        return Ok(());
+    // Closed before its metadata is read: Windows settles a file's last-write time only then.
+    let failed = match prepare(&mut file) {
+        Ok(()) => {
+            drop(file);
+            return fs::metadata(path);
+        }
+        Err(failed) => failed,
     };
     drop(file);
     match fs::remove_file(path) {
@@ -211,12 +242,15 @@ impl Temporary {
         self.file.as_mut().ok_or_else(|| io::Error::other("save temporary file is closed"))
     }
 
-    fn commit(mut self, destination: &Path) -> io::Result<()> {
-        // Close before replacement, including on Windows.
+    /// Put the file in place of `destination`; returns its metadata as it went in. It is closed
+    /// first, before replacement and before the metadata is read: Windows settles a file's
+    /// last-write time only once its writing handles close, and a rename keeps it.
+    fn commit(mut self, destination: &Path) -> io::Result<fs::Metadata> {
         drop(self.file.take());
+        let meta = fs::metadata(&self.path)?;
         fs::rename(&self.path, destination)?;
         self.committed = true;
-        Ok(())
+        Ok(meta)
     }
 }
 
@@ -260,10 +294,15 @@ mod tests {
             let d = Scratch::new();
             let path = d.target();
             fs::write(&path, b"Original bytes.").unwrap();
-            let err = replace_with(&path, true, |file| {
-                file.write_all(if partial { b"Partial" } else { b"Complete replacement bytes." })?;
-                Err(io::Error::other("injected preparation failure"))
-            })
+            let err = replace_with(
+                &path,
+                true,
+                || Ok(()),
+                |file| {
+                    file.write_all(if partial { b"Partial" } else { b"Complete replacement bytes." })?;
+                    Err(io::Error::other("injected preparation failure"))
+                },
+            )
             .unwrap_err();
             assert!(err.to_string().contains("injected"));
             assert_eq!(fs::read(&path).unwrap(), b"Original bytes.");
@@ -313,19 +352,29 @@ mod tests {
         let d = Scratch::new();
         let path = d.target();
         fs::write(&path, b"Original bytes.").unwrap();
-        replace_with(&path, true, |file| {
-            file.write_all(b"Saved on the share.")?;
-            keep_permissions(Err(io::Error::from(io::ErrorKind::Unsupported)))?;
-            file.sync_all()
-        })
+        replace_with(
+            &path,
+            true,
+            || Ok(()),
+            |file| {
+                file.write_all(b"Saved on the share.")?;
+                keep_permissions(Err(io::Error::from(io::ErrorKind::Unsupported)))?;
+                file.sync_all()
+            },
+        )
         .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"Saved on the share.");
         assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1);
 
-        let err = replace_with(&path, true, |file| {
-            file.write_all(b"Refused.")?;
-            keep_permissions(Err(io::Error::from(io::ErrorKind::PermissionDenied)))
-        })
+        let err = replace_with(
+            &path,
+            true,
+            || Ok(()),
+            |file| {
+                file.write_all(b"Refused.")?;
+                keep_permissions(Err(io::Error::from(io::ErrorKind::PermissionDenied)))
+            },
+        )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read(&path).unwrap(), b"Saved on the share.");
@@ -383,10 +432,15 @@ mod tests {
         let path = d.target();
         fs::write(&path, b"Original bytes.").unwrap();
         let Some(result) = in_read_only(&d.0, || {
-            replace_with(&path, true, |file| {
-                file.write_all(b"Partial")?;
-                Err(io::Error::other("injected partial write failure"))
-            })
+            replace_with(
+                &path,
+                true,
+                || Ok(()),
+                |file| {
+                    file.write_all(b"Partial")?;
+                    Err(io::Error::other("injected partial write failure"))
+                },
+            )
         }) else {
             return;
         };

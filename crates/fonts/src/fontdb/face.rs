@@ -13,6 +13,16 @@ pub fn bundled() -> &'static [&'static [u8]] {
     BUNDLED
 }
 
+/// The bundled Inter Regular and SemiBold, each with its style name: the same bytes as in [`bundled`], so a caller
+/// adds no second copy to the binary. The interface draws with them behind the suite's Inter, which is cut to Latin,
+/// Greek and Cyrillic.
+pub fn bundled_inter() -> [(&'static str, &'static [u8]); 2] {
+    [("Regular", INTER_REGULAR), ("SemiBold", INTER_SEMIBOLD)]
+}
+
+static INTER_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+static INTER_SEMIBOLD: &[u8] = include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf");
+
 pub(super) static BUNDLED: &[&[u8]] = &[
     include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf"),
     include_bytes!("../../../../assets/fonts/SourceSans3-Semibold.ttf"),
@@ -23,9 +33,12 @@ pub(super) static BUNDLED: &[&[u8]] = &[
     include_bytes!("../../../../assets/fonts/SourceSerif4-Semibold.ttf"),
     include_bytes!("../../../../assets/fonts/SourceSerif4-Bold.ttf"),
     include_bytes!("../../../../assets/fonts/SourceSerif4-BoldIt.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-Regular.ttf"),
+    INTER_REGULAR,
     include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf"),
+    INTER_SEMIBOLD,
+    include_bytes!("../../../../assets/fonts/Inter-Bold.ttf"),
+    include_bytes!("../../../../assets/fonts/Inter-Italic.ttf"),
+    include_bytes!("../../../../assets/fonts/Inter-BoldItalic.ttf"),
     include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
 ];
 
@@ -72,12 +85,12 @@ pub struct FontFace {
     /// than the full-width figure in the table. Word's automatic spacing between East Asian and
     /// Latin text is half of it (see `wordcraft_layout::para::grid::auto_space`).
     pub avg_char_width: f64,
-    pub shaper: harfrust::ShaperData,
-    /// Variable fonts: the named instance's axis settings (user units; empty = default instance),
-    /// the normalised location and the shaper's view of it.
+    /// The shaper's view of the face, at the named instance's location for variable fonts.
+    pub hb: harfrust::Font,
+    /// Variable fonts: the named instance's axis settings (user units; empty = default instance)
+    /// and the normalised location.
     pub coords: Vec<([u8; 4], f32)>,
     pub(super) location: Location,
-    pub instance: Option<harfrust::ShaperInstance>,
     /// Basic Multilingual Plane coverage bitset, built on first use.
     pub(super) bmp: std::sync::OnceLock<Box<[u64]>>,
     // Some legacy CJK fonts assemble their contours with TrueType instructions.
@@ -194,9 +207,6 @@ impl FontFace {
     }
     pub fn skrifa(&self) -> Option<skrifa::FontRef<'_>> {
         skrifa::FontRef::from_index(self.data(), self.index).ok()
-    }
-    pub fn hb(&self) -> Option<harfrust::FontRef<'_>> {
-        harfrust::FontRef::from_index(self.data(), self.index).ok()
     }
     /// Where in the design space glyphs, metrics and outlines come from.
     pub fn location(&self) -> LocationRef<'_> {
@@ -379,12 +389,13 @@ impl FontFace {
         v.dedup_by_key(|x| x.0);
         v
     }
+    /// Unscaled glyph metrics for repeated advance lookups on this face.
+    pub fn unscaled_metrics(&self) -> UnscaledMetrics<'_> {
+        UnscaledMetrics { metrics: self.skrifa().map(|f| f.glyph_metrics(Size::unscaled(), self.location())), fallback: self.upem * 0.5 }
+    }
     /// Advance width of glyph `gid` in font units.
     pub fn advance(&self, gid: u32) -> f64 {
-        self.skrifa()
-            .and_then(|f| f.glyph_metrics(Size::unscaled(), self.location()).advance_width(GlyphId::new(gid)))
-            .map(|a| a as f64)
-            .unwrap_or(self.upem * 0.5)
+        self.unscaled_metrics().advance(gid)
     }
     /// Glyph id for `c` (0 = .notdef).
     pub fn glyph_for(&self, c: char) -> u32 {
@@ -396,13 +407,171 @@ impl FontFace {
     pub fn is_east_asian(&self) -> bool {
         self.skrifa().is_some_and(|f| east_asian_font(&f))
     }
+    /// Is this a serif face? Checks family name conventions (e.g. Mincho, Song, Times vs Sans, Gothic, Arial),
+    /// falling back to the OS/2 family class and Panose serif style.
+    pub fn is_serif(&self) -> bool {
+        if is_explicit_sans(&self.family) {
+            return false;
+        }
+        if is_explicit_serif(&self.family) {
+            return true;
+        }
+        use skrifa::raw::TableProvider;
+        if let Some(sk) = self.skrifa()
+            && let Ok(os2) = sk.os2()
+        {
+            let class_id = (os2.s_family_class() >> 8) as u8;
+            if (1..=5).contains(&class_id) || class_id == 7 {
+                return true;
+            }
+            if class_id == 8 {
+                return false;
+            }
+            let panose = os2.panose_10();
+            if panose[0] == 2 {
+                let serif_style = panose[1];
+                if (2..=10).contains(&serif_style) {
+                    return true;
+                }
+                if (11..=15).contains(&serif_style) {
+                    return false;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Unscaled glyph metrics for a [`FontFace`], built once and reused across glyph lookups.
+pub struct UnscaledMetrics<'a> {
+    metrics: Option<skrifa::metrics::GlyphMetrics<'a>>,
+    fallback: f64,
+}
+
+impl UnscaledMetrics<'_> {
+    /// Advance width of glyph `gid` in font units.
+    pub fn advance(&self, gid: u32) -> f64 {
+        self.metrics.as_ref().and_then(|gm| gm.advance_width(GlyphId::new(gid))).map(|a| a as f64).unwrap_or(self.fallback)
+    }
+}
+
+/// Tokens identifying known sans-serif font families by naming convention (#5672).
+const SANS_TOKENS: &[&str] = &[
+    "sans",
+    "gothic",
+    "hei",
+    "yahei",
+    "simhei",
+    "zenhei",
+    "heiti",
+    "meiryo",
+    "pingfang",
+    "dotum",
+    "gulim",
+    "malgun",
+    "arial",
+    "calibri",
+    "aptos",
+    "carlito",
+    "inter",
+    "helvetica",
+    "segoe",
+    "tahoma",
+    "verdana",
+];
+
+/// Tokens identifying known serif font families by naming convention (#5672).
+const SERIF_TOKENS: &[&str] = &[
+    "serif",
+    "mincho",
+    "song",
+    "songti",
+    "simsun",
+    "nsimsun",
+    "fangsong",
+    "ming",
+    "mingti",
+    "batang",
+    "sun",
+    "times",
+    "cambria",
+    "georgia",
+    "garamond",
+    "palatino",
+    "century",
+    "bookman",
+    "baskerville",
+    "caladea",
+    "tinos",
+];
+
+/// Split a font family name into lowercased tokens along non-alphanumeric boundaries,
+/// camelCase / acronym transitions, and letter-to-digit/digit-to-letter boundaries (#5672).
+fn font_name_tokens(name: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut prev_char: Option<char> = None;
+    let mut chars = name.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if !c.is_alphanumeric() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current).to_ascii_lowercase());
+            }
+            prev_char = None;
+            continue;
+        }
+        let next_lower = chars.peek().is_some_and(|n| n.is_lowercase());
+        let is_split = if let Some(prev) = prev_char {
+            (prev.is_lowercase() && c.is_uppercase())
+                || (prev.is_uppercase() && c.is_uppercase() && next_lower)
+                || (prev.is_alphabetic() && c.is_numeric())
+                || (prev.is_numeric() && c.is_alphabetic())
+        } else {
+            false
+        };
+
+        if is_split && !current.is_empty() {
+            tokens.push(std::mem::take(&mut current).to_ascii_lowercase());
+        }
+
+        current.push(c);
+        prev_char = Some(c);
+    }
+
+    if !current.is_empty() {
+        tokens.push(current.to_ascii_lowercase());
+    }
+
+    let flattened: String = name.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_ascii_lowercase();
+    if !flattened.is_empty() && !tokens.iter().any(|t| t == &flattened) {
+        tokens.push(flattened);
+    }
+
+    tokens
+}
+
+/// Does a family name explicitly identify a sans-serif font by whole tokens?
+fn is_explicit_sans(name: &str) -> bool {
+    let tokens = font_name_tokens(name);
+    tokens.iter().any(|t| SANS_TOKENS.contains(&t.as_str()))
+}
+
+/// Does a family name explicitly identify a serif font by whole tokens?
+fn is_explicit_serif(name: &str) -> bool {
+    let tokens = font_name_tokens(name);
+    tokens.iter().any(|t| SERIF_TOKENS.contains(&t.as_str()))
 }
 
 pub(super) static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
-pub(super) const OUTLINE_CACHE_MAX: usize = 50_000;
+/// Unhinted glyph outlines kept per (face, glyph).
+pub(super) const OUTLINE_CACHE_MAX: usize = 16_384;
+/// Screen-hinted outlines kept per (face, glyph, ppem bits); narrower than [`OUTLINE_CACHE_MAX`]
+/// because zoom changes create entries per size.
+pub(super) const HINTED_CACHE_MAX: usize = 8_192;
 /// Hinting instances kept (one per face and text size on screen).
-pub(super) const HINTER_CACHE_MAX: usize = 256;
+pub(super) const HINTER_CACHE_MAX: usize = 128;
 /// Sizes hinted, in device pixels per em: below, text is too small to read anyway; above, the
 /// half-pixel hinting moves is invisible (and each size would cost a cache entry).
 pub(super) const HINT_PPEM: std::ops::RangeInclusive<f32> = 4.0..=96.0;
@@ -458,5 +627,35 @@ impl OutlinePen for FlipPen {
         if self.take() {
             self.path.close_path();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whole_token_serif_sans_matching() {
+        // #5672: Whole tokens match rather than bare substrings ("hei", "sun").
+        assert!(!is_explicit_sans("Heisei Mincho"), "Heisei Mincho must not match sans 'hei'");
+        assert!(is_explicit_serif("Heisei Mincho"), "Heisei Mincho is serif");
+
+        assert!(!is_explicit_serif("Sunflower"), "Sunflower must not match serif 'sun'");
+        assert!(!is_explicit_sans("Sunflower"));
+
+        assert!(is_explicit_sans("SimHei"));
+        assert!(is_explicit_sans("STHeiti"));
+        assert!(is_explicit_sans("BIZ UDPGothic"));
+        assert!(is_explicit_sans("MS PGothic"));
+        assert!(is_explicit_sans("Microsoft YaHei"));
+        assert!(is_explicit_sans("WenQuanYi Zen Hei"));
+        assert!(is_explicit_sans("Source Sans 3"));
+
+        assert!(is_explicit_serif("SimSun"));
+        assert!(is_explicit_serif("NSimSun"));
+        assert!(is_explicit_serif("BIZ UDPMincho"));
+        assert!(is_explicit_serif("MS PMincho"));
+        assert!(is_explicit_serif("Shippori Mincho"));
+        assert!(is_explicit_serif("Source Serif 4"));
     }
 }

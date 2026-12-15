@@ -1,5 +1,5 @@
 use super::autoformat::insert;
-use super::{CmdError, CmdResult, Pos, Selection, Session, Value, p, sel_result, type_text};
+use super::{CmdError, CmdResult, Pos, Selection, Session, Value, p, sel_result, type_page_break, type_text};
 
 /// Toggle Unicode Character (Alt+X): the hex code before the caret (up to six digits, `U+`
 /// optional) or the selected code becomes its character; otherwise the character before the
@@ -108,5 +108,39 @@ fn code_of(c: char) -> String {
 pub(super) fn ins_char(s: &mut Session, c: char) -> CmdResult {
     let mut b = [0u8; 4];
     type_text(s, c.encode_utf8(&mut b))?;
+    sel_result(s)
+}
+
+/// A line or column break. On a selected picture or shape, Word puts the break in front of it and
+/// keeps it selected, rather than replacing it (#4126).
+pub(super) fn insert_break(s: &mut Session, c: char) -> CmdResult {
+    let mut b = [0u8; 4];
+    break_before_object(s, |s| type_text(s, c.encode_utf8(&mut b)))
+}
+
+/// A page break, in a paragraph of its own ([`type_page_break`]). On a selected picture or shape
+/// it goes in front of it, which then starts the paragraph after the break, still selected.
+pub(super) fn page_break(s: &mut Session) -> CmdResult {
+    break_before_object(s, type_page_break)
+}
+
+/// Run `insert` at the caret, or in front of a selected picture or shape, which stays selected.
+fn break_before_object(s: &mut Session, insert: impl FnOnce(&mut Session) -> Result<(), CmdError>) -> CmdResult {
+    let Some((at, object)) = crate::cmd::objects::object_selection(s).map(|(p, o)| (p, o.clone())) else {
+        insert(s)?;
+        return sel_result(s);
+    };
+    s.sel = Selection::caret(at);
+    insert(s)?;
+    // The break goes in front of the object, or of the content control around it, so the object
+    // is the first one after the caret.
+    let caret = s.sel.focus.clone();
+    let found = s.doc.para_at(&caret).and_then(|p| {
+        let tail = p.text.get(caret.off..)?;
+        tail.match_indices(wordcraft_doc::para::OBJ).map(|(i, _)| caret.off + i).find(|off| p.object_at(*off) == Some(&object))
+    });
+    if let Some(off) = found {
+        crate::cmd::objects::select_object(s, &Pos { off, ..caret });
+    }
     sel_result(s)
 }
