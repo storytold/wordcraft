@@ -8,7 +8,7 @@ use super::{
 use wordcraft_doc::para::OBJ;
 
 /// Compare and Combine take the same settings.
-pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
+pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
 
 /// What Compare / Combine compares (the More >> settings of Word's dialog).
 struct CompareOptions {
@@ -20,6 +20,9 @@ struct CompareOptions {
     formatting: bool,
     /// Changed paragraphs are compared character by character (else word by word).
     characters: bool,
+    /// The caller asked for word level explicitly (`"level": "word"`), so the
+    /// mostly-CJK default in `word_diff` must not switch a paragraph to characters.
+    word_level_explicit: bool,
 }
 
 impl CompareOptions {
@@ -56,7 +59,9 @@ const MAX_CHAR_DIFF: usize = 2000;
 /// and paragraph formatting changes within note stories.
 /// When character-level comparison is requested (`"level": "character"`) but any paragraph exceeds
 /// [`MAX_CHAR_DIFF`] characters, it falls back to word-level diff for that paragraph, surfaces the
-/// fallback count in `"characterFallback"`, and includes `"level"` in `"notHonoured"`. When a
+/// fallback count in `"characterFallback"`, and includes `"level"` in `"notHonoured"`. Without an
+/// explicit level, a paired paragraph mostly made of CJK characters diffs character by character
+/// (CJK text has no word spaces to tokenise on), unless `"level": "word"` was given explicitly. When a
 /// same-text table has media changes but an incompatible layout or exceeds [`wordcraft_doc::table::MAX_TABLE_DEPTH`],
 /// structural table replacement is deferred and `"tables"` is listed in `"notHonoured"`.
 pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
@@ -80,12 +85,13 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         s.note_body_replaced();
         s.math = None;
     }
-    let level = p::str(v, "level").unwrap_or("word");
+    let level = p::str(v, "level");
     let opts = CompareOptions {
         case: p::bool(v, "caseChanges").unwrap_or(true),
         white_space: p::bool(v, "whiteSpace").unwrap_or(true),
         formatting: p::bool(v, "formatting").unwrap_or(true),
-        characters: matches!(level, "character" | "char"),
+        characters: matches!(level, Some("character") | Some("char")),
+        word_level_explicit: matches!(level, Some("word")),
     };
     let compare_notes = p::bool(v, "footnotes").unwrap_or(true);
     let mut not_honoured: Vec<&str> =
@@ -274,38 +280,42 @@ fn diff_notes(
     }
 }
 
+/// Clears tracked revision metadata from a paragraph so foreign revision indices from `revised`
+/// never leak into the comparison result document.
+fn strip_para_revisions(p: &mut Paragraph) {
+    let mut changed = false;
+    for r in &mut p.runs {
+        if r.props.ins.take().is_some() {
+            changed = true;
+        }
+        if r.props.del.take().is_some() {
+            changed = true;
+        }
+        if r.props.fmt_change.take().is_some() {
+            changed = true;
+        }
+    }
+    changed |= p.mark.ins.take().is_some();
+    changed |= p.mark.del.take().is_some();
+    changed |= p.mark.fmt_change.take().is_some();
+    changed |= p.props.fmt_change.take().is_some();
+    changed |= p.props.num_change.take().is_some();
+    if let Some(sect) = p.section.as_deref_mut() {
+        changed |= sect.fmt_change.take().is_some();
+    }
+    if changed {
+        p.normalize();
+        p.touch();
+    }
+}
+
 /// Clears tracked revision metadata from a block tree so foreign revision indices from `revised`
 /// never leak into the comparison result document.
 fn strip_block_revisions(b: &mut Block) {
     let mut stack = vec![b];
     while let Some(block) = stack.pop() {
         match block {
-            Block::Para(p) => {
-                let mut changed = false;
-                for r in &mut p.runs {
-                    if r.props.ins.take().is_some() {
-                        changed = true;
-                    }
-                    if r.props.del.take().is_some() {
-                        changed = true;
-                    }
-                    if r.props.fmt_change.take().is_some() {
-                        changed = true;
-                    }
-                }
-                changed |= p.mark.ins.take().is_some();
-                changed |= p.mark.del.take().is_some();
-                changed |= p.mark.fmt_change.take().is_some();
-                changed |= p.props.fmt_change.take().is_some();
-                changed |= p.props.num_change.take().is_some();
-                if let Some(sect) = p.section.as_deref_mut() {
-                    changed |= sect.fmt_change.take().is_some();
-                }
-                if changed {
-                    p.normalize();
-                    p.touch();
-                }
-            }
+            Block::Para(p) => strip_para_revisions(p),
             Block::Table(t) => {
                 t.props.fmt_change = None;
                 for row in &mut t.rows {
@@ -418,10 +428,14 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
                         let mut p = pb.clone();
+                        // `revised.revisions` is not imported into `doc.revisions`, so source
+                        // revision marks must be cleared before formatting comparison or output.
+                        strip_para_revisions(&mut p);
                         if ctx.opts.formatting && pa.text == pb.text {
                             let before = doc.revisions.len();
+                            let before_rev = p.rev;
                             crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date);
-                            if doc.revisions.len() > before || p != *pb {
+                            if doc.revisions.len() > before || p.rev != before_rev {
                                 ctx.changes = ctx.changes.saturating_add(1);
                             }
                         }
@@ -1979,6 +1993,15 @@ fn obj_key<'a>(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: 
     for story in o.text_box_slots() {
         *story = None;
     }
+    // A field with a visible result compares by what it shows: Word keeps an edited field code
+    // that shows the same result as the revised document's, unmarked (#6271). A field without a
+    // result (an XE index entry, a TC entry) shows nothing, so its code is all there is to
+    // compare: a changed entry stays a tracked change that Reject can undo.
+    if let InlineObject::Field { instr, result, .. } = &mut o
+        && !result.is_empty()
+    {
+        instr.clear();
+    }
     Key::Obj(Box::new((o, texts)))
 }
 
@@ -2103,16 +2126,34 @@ fn para_exceeds_char_limit(p: &Paragraph, limit: usize) -> bool {
     }
 }
 
-/// Returns `true` if paragraph `p` contains any CJK character.
-fn para_has_cjk(p: &Paragraph) -> bool {
-    if p.objects.is_empty() { p.text.chars().any(wordcraft_fonts::is_cjk) } else { p.plain_text().chars().any(wordcraft_fonts::is_cjk) }
+/// Returns `true` if more than half of paragraph `p`'s non-whitespace characters are CJK.
+///
+/// A single CJK or full-width character (a full-width colon, a short name) inside an otherwise
+/// Latin paragraph must not switch the whole paragraph to character diffing, which marks parts
+/// of words instead of whole words; only a paragraph that is mostly CJK gets the character
+/// treatment, because word tokenisation splits on spaces and CJK text has few to split on.
+fn para_mostly_cjk(p: &Paragraph) -> bool {
+    fn mostly(chars: impl Iterator<Item = char>) -> bool {
+        let (mut cjk, mut total) = (0usize, 0usize);
+        for c in chars {
+            if c.is_whitespace() {
+                continue;
+            }
+            total += 1;
+            if wordcraft_fonts::is_cjk(c) {
+                cjk += 1;
+            }
+        }
+        total > 0 && cjk > total - cjk
+    }
+    if p.objects.is_empty() { mostly(p.text.chars()) } else { mostly(p.plain_text().chars()) }
 }
 
 /// Diffs two matched paragraphs either at word granularity or at character granularity according
 /// to `ctx.opts.characters`. When character-level diff is requested but either paragraph exceeds
 /// [`MAX_CHAR_DIFF`] characters, falls back to word-level diff and increments `ctx.char_fallbacks`
-/// so callers can discover the fallback. Paired CJK paragraphs also use character-level diffing when
-/// within [`MAX_CHAR_DIFF`].
+/// so callers can discover the fallback. Paired paragraphs that are both mostly CJK also use
+/// character-level diffing when within [`MAX_CHAR_DIFF`], unless word level was asked for.
 fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>) -> Paragraph {
     let chars = if ctx.opts.characters {
         if para_exceeds_char_limit(a, MAX_CHAR_DIFF) || para_exceeds_char_limit(b, MAX_CHAR_DIFF) {
@@ -2121,10 +2162,12 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         } else {
             true
         }
-    } else if para_has_cjk(a) || para_has_cjk(b) {
-        !para_exceeds_char_limit(a, MAX_CHAR_DIFF) && !para_exceeds_char_limit(b, MAX_CHAR_DIFF)
     } else {
-        false
+        !ctx.opts.word_level_explicit
+            && !para_exceeds_char_limit(a, MAX_CHAR_DIFF)
+            && !para_exceeds_char_limit(b, MAX_CHAR_DIFF)
+            && para_mostly_cjk(a)
+            && para_mostly_cjk(b)
     };
     let plain_revised = ctx.plain_revised;
     let (ta, tb) = (tokens(a, chars), tokens(b, chars));

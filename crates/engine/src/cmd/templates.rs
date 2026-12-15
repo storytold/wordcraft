@@ -173,6 +173,9 @@ fn rename(s: &mut Session, v: &Value) -> CmdResult {
     if s.doc.styles.styles.iter().any(|o| o.id != st.id && o.name.eq_ignore_ascii_case(&name)) {
         return Err(CmdError::Failed(format!("a style named `{name}` already exists")));
     }
+    if st.kind == StyleKind::Table {
+        super::table_style::check_normal_table_name(s, &name, Some(&st.id))?;
+    }
     if let Some(x) = Arc::make_mut(&mut s.doc.styles).get_mut(&st.id) {
         x.name = name.clone();
     }
