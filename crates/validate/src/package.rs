@@ -2470,7 +2470,7 @@ fn is_media_token(s: &str) -> bool {
 fn valid_media_params(params: &str) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "type.Vec*1";
+        collections: "-";
         scope: "one [Content_Types].xml ContentType parameter suffix";
         loss: "malformed parameter grammar";
         fallback: "reject the declaration; valid sibling declarations remain observable";
