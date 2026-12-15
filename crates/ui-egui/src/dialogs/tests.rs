@@ -575,6 +575,49 @@ fn merge_records_dialog_checks_the_range_before_merging() {
     assert!(body_of(h.state()).contains("unsaved"), "the unsaved document is still open");
 }
 
+/// #10942: typing fractional record numbers into From or To in the Merge Records / Merge to
+/// Printer dialogs is refused instead of truncated to whole records.
+#[test]
+fn merge_records_dialog_refuses_fractional_record_numbers() {
+    use egui::accesskit::Role;
+    let decimal = crate::i18n::catalogs().format().separators().0;
+    let type_box = |h: &mut egui_kittest::Harness<'_, WordApp>, label: &str, text: &str| {
+        h.get_by_role_and_label(Role::SpinButton, label).click();
+        crate::test_harness::frames(h, 2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        crate::test_harness::frames(h, 1);
+        h.get_by_role_and_label(Role::SpinButton, label).type_text(text);
+        crate::test_harness::frames(h, 2);
+    };
+    for (dialog, button) in [("mergeRecords", "OK"), ("printRecords", "Print")] {
+        let mut app = app_with("Dear ");
+        let _ = app.run("mailings.recipients", json!({"csv": "Name\nAda\nAlan\nGrace"}));
+        let source = app.session.document_id();
+        let mut h = app_harness(app);
+        crate::test_harness::frames(&mut h, 3);
+        let id = open_named(&mut h, dialog, json!({}));
+        crate::test_harness::frames(&mut h, 2);
+        type_box(&mut h, "From:", &format!("1{decimal}9"));
+        type_box(&mut h, "To:", &format!("2{decimal}5"));
+        press(&mut h, button);
+        assert!(is_open(h.state(), dialog), "{dialog}: stays open on fractional bounds");
+        assert!(matches!(h.state().dialog_host.held_state(id), Some(HeldOk::Refused(_))), "{dialog}: refuses fractional from/to");
+        assert_eq!(h.state().session.document_id(), source, "{dialog}: does not merge on fractional bounds");
+        assert!(!h.state().ui.backstage && h.state().session.ui_requests.is_empty(), "{dialog}: does not print on fractional bounds");
+
+        type_box(&mut h, "From:", "1");
+        press(&mut h, button);
+        assert!(is_open(h.state(), dialog), "{dialog}: stays open when only To is fractional");
+        assert!(matches!(h.state().dialog_host.held_state(id), Some(HeldOk::Refused(_))), "{dialog}: refuses fractional to");
+        assert_eq!(h.state().session.document_id(), source, "{dialog}: does not merge when To is fractional");
+
+        type_box(&mut h, "To:", "2");
+        press(&mut h, button);
+        assert!(!is_open(h.state(), dialog), "{dialog}: closes once both bounds are whole numbers");
+        assert_ne!(h.state().session.document_id(), source, "{dialog}: merges once both bounds are whole numbers");
+    }
+}
+
 #[test]
 fn paragraph_dialog_sets_only_the_options_that_changed() {
     // #512: mirror indents, suppress line numbers, don't hyphenate.
@@ -3123,6 +3166,421 @@ fn manage_styles_opens_on_caret_style() {
 
     open_named(&mut h, "manageStyles", json!({"style": "Heading1"}));
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
+}
+
+/// #5833: Modify Style rejects a tab it does not draw and keeps the previous selection.
+#[test]
+fn modify_style_rejects_unsupported_tab() {
+    let mut h = app_harness(app_with("Body text."));
+    crate::test_harness::frames(&mut h, 2);
+    let try_tab = |h: &mut egui_kittest::Harness<'_, WordApp>, id: DialogId, tab: Json| {
+        let ctx = h.ctx.clone();
+        h.state_mut().dialog_host.set_json_field(&ctx, id, "tab", tab)
+    };
+
+    let id = open_named(&mut h, "modifyStyle", json!({"style": "FootnoteText"}));
+    assert!(try_tab(&mut h, id, json!(1)).is_ok());
+    assert_eq!(fields_of(h.state(), "modifyStyle")["tab"], json!(1));
+    for bad in [json!(2), json!(255), json!(-1), json!("1")] {
+        assert!(try_tab(&mut h, id, bad.clone()).is_err(), "{bad} is refused");
+        assert_eq!(fields_of(h.state(), "modifyStyle")["tab"], json!(1), "a refused tab keeps Paragraph selected");
+    }
+    let ctx = h.ctx.clone();
+    close_all(h.state_mut(), &ctx);
+    h.run_steps(2);
+
+    let id = open_named(&mut h, "modifyStyle", json!({"style": "FootnoteReference"}));
+    assert!(try_tab(&mut h, id, json!(1)).is_err(), "a character style has no Paragraph tab");
+    assert_eq!(fields_of(h.state(), "modifyStyle")["tab"], json!(0), "the Font tab stays selected");
+    assert!(try_tab(&mut h, id, json!(0)).is_ok());
+}
+
+/// #5833: a style aligned `distribute` shows the translated `Distributed` label rather than raw `"distribute"`.
+#[test]
+fn modify_style_displays_distributed_alignment_label() {
+    use craft::ui::contract::Entry;
+
+    let dist_entries = super::style_forms::alignment_entries("distribute");
+    let dist_entry = dist_entries.iter().find(|e| e.value().map(String::as_str) == Some("distribute")).expect("distribute entry present");
+    assert_eq!(dist_entry, &Entry::new("distribute".to_string(), super::styles::label(tl!("Distributed"))));
+
+    let left_entries = super::style_forms::alignment_entries("left");
+    assert!(left_entries.iter().all(|e| e.value().map(String::as_str) != Some("distribute")));
+}
+
+/// #5833: Modify Style offers paragraph formatting (alignment, indents, first line, line spacing)
+/// on its Paragraph tab, allowing footnotes and styles to have indents without manually formatting
+/// each footnote paragraph.
+#[test]
+fn modify_style_configures_paragraph_options_and_indents() {
+    use egui::accesskit::Role;
+
+    let mut app = app_with("Body text.");
+    let fn_res = app.run("references.footnote", json!({"text": "Footnote body."})).unwrap();
+    let fn_story = wordcraft_doc::StoryRef::Part(fn_res["id"].as_u64().unwrap() as u32);
+
+    // Initially, FootnoteText has no first-line or left indent.
+    let rp0 = app.session.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: Some("FootnoteText".into()), ..Default::default() });
+    assert_eq!(rp0.indent_first, 0.0);
+    assert_eq!(rp0.indent_left, 0.0);
+
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+
+    // Opening Modify Style for a character style has isChar true and hides the Paragraph tab.
+    open_named(&mut h, "modifyStyle", json!({"style": "FootnoteReference"}));
+    assert_eq!(fields_of(h.state(), "modifyStyle")["isChar"], json!(true), "FootnoteReference is a character style");
+    assert!(h.query_by_role_and_label(Role::Tab, "Paragraph").is_none());
+    let ctx = h.ctx.clone();
+    close_all(h.state_mut(), &ctx);
+    h.run_steps(2);
+
+    // Open Modify Style for FootnoteText and switch to the Paragraph tab.
+    open_named(&mut h, "modifyStyle", json!({"style": "FootnoteText"}));
+    assert_eq!(fields_of(h.state(), "modifyStyle")["isChar"], json!(false), "FootnoteText is a paragraph style");
+    assert_eq!(fields_of(h.state(), "modifyStyle")["tab"], json!(0));
+
+    h.get_by_role_and_label(Role::Tab, "Paragraph").click();
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(fields_of(h.state(), "modifyStyle")["tab"], json!(1));
+
+    set_field(&mut h, "modifyStyle", "first", json!(36.0));
+    set_field(&mut h, "modifyStyle", "left", json!(18.0));
+    set_field(&mut h, "modifyStyle", "align", json!("center"));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    // Style itself now resolves with updated first-line indent, left indent, and center alignment.
+    let rp1 = h.state().session.doc.styles.resolve_para(&wordcraft_doc::ParaProps { style: Some("FootnoteText".into()), ..Default::default() });
+    assert_eq!(rp1.indent_first, 36.0);
+    assert_eq!(rp1.indent_left, 18.0);
+    assert_eq!(rp1.align, wordcraft_doc::Align::Center);
+
+    // Footnote paragraph in footnote story automatically inherits these style properties.
+    let foot_para = h.state().session.doc.para(fn_story, &wordcraft_doc::Path::top(0)).unwrap();
+    let foot_rp = h.state().session.doc.styles.resolve_para(&foot_para.props);
+    assert_eq!(foot_rp.indent_first, 36.0);
+    assert_eq!(foot_rp.indent_left, 18.0);
+    assert_eq!(foot_rp.align, wordcraft_doc::Align::Center);
+}
+
+/// #5833: right-to-left styles round-trip unchanged on OK without swapping visual left/right coordinates,
+/// and visual edits convert back to logical values on save.
+#[test]
+fn modify_style_rtl_round_trips_unchanged() {
+    let mut app = app_with("نص عربي");
+    app.run("styles.create", json!({"name": "RtlStyle", "basedOn": "Normal"})).unwrap();
+    app.run(
+        "styles.modify",
+        json!({
+            "style": "RtlStyle",
+            "para": {
+                "bidi": true,
+                "indentLeft": 18.0,
+                "indentRight": 36.0,
+                "align": "left",
+            },
+        }),
+    )
+    .unwrap();
+
+    let st_orig = app.session.doc.styles.get("RtlStyle").unwrap();
+    assert_eq!(st_orig.para.bidi, Some(true));
+    assert_eq!(st_orig.para.indent_left, Some(18.0));
+    assert_eq!(st_orig.para.indent_right, Some(36.0));
+    assert_eq!(st_orig.para.align, Some(wordcraft_doc::Align::Left));
+
+    // Open Modify Style. In RTL, visual indents and alignment are displayed flipped:
+    // visual Left = logical indent_right (36.0), visual Right = logical indent_left (18.0).
+    // visual align = Align::Left.visual(true) = Align::Right ("right").
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+    open_named(&mut h, "modifyStyle", json!({"style": "RtlStyle"}));
+    let fields = fields_of(h.state(), "modifyStyle");
+    assert_eq!(fields["bidi"], json!(true));
+    assert!((fields["left"].as_f64().unwrap() - 36.0).abs() < 0.001);
+    assert!((fields["right"].as_f64().unwrap() - 18.0).abs() < 0.001);
+    assert_eq!(fields["align"], json!("right"));
+
+    // Press OK with no edits.
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    // Verify RTL style round-tripped unchanged: left and right indents and alignment did not swap.
+    let st_after = h.state().session.doc.styles.get("RtlStyle").unwrap();
+    assert_eq!(st_after.para.indent_left, Some(18.0));
+    assert_eq!(st_after.para.indent_right, Some(36.0));
+    assert_eq!(st_after.para.align, Some(wordcraft_doc::Align::Left));
+
+    // Edit visual alignment in RTL dialog to visual "left" (which is logical "right").
+    open_named(&mut h, "modifyStyle", json!({"style": "RtlStyle"}));
+    set_field(&mut h, "modifyStyle", "align", json!("left"));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let st_align_edit = h.state().session.doc.styles.get("RtlStyle").unwrap();
+    assert_eq!(st_align_edit.para.align, Some(wordcraft_doc::Align::Right));
+}
+
+/// #5833: if `bidi` changes while Modify Style is open, visual indents and alignment convert
+/// using the current direction rather than the stale opening direction.
+#[test]
+fn modify_style_uses_current_direction_when_bidi_changes_while_open() {
+    let mut app = app_with("Hello");
+    app.run("styles.create", json!({"name": "FlipDir", "basedOn": "Normal"})).unwrap();
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+
+    open_named(&mut h, "modifyStyle", json!({"style": "FlipDir"}));
+    assert_eq!(fields_of(h.state(), "modifyStyle")["bidi"], json!(false));
+
+    // Agent switches the style to RTL while Modify Style is open.
+    h.state_mut().run("styles.modify", json!({"style": "FlipDir", "para": {"bidi": true}})).unwrap();
+    set_field(&mut h, "modifyStyle", "left", json!(30.0));
+    set_field(&mut h, "modifyStyle", "align", json!("right"));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let st = h.state().session.doc.styles.get("FlipDir").unwrap();
+    assert_eq!(st.para.bidi, Some(true), "agent direction change is preserved");
+    assert_eq!(st.para.indent_right, Some(30.0), "visual Left in RTL maps to logical indentRight");
+    assert_eq!(st.para.indent_left, None, "logical indentLeft is untouched");
+    assert_eq!(st.para.align, Some(wordcraft_doc::Align::Left), "visual right in RTL maps to logical Left");
+}
+
+/// #5833: character-unit indents on a paragraph style survive a font-only edit without
+/// being cleared by cancel_char_indents.
+#[test]
+fn modify_style_character_indents_survive_font_only_edit() {
+    let mut app = app_with("Sample document.");
+    app.run("styles.create", json!({"name": "CharIndentStyle", "basedOn": "Normal"})).unwrap();
+    app.run(
+        "styles.modify",
+        json!({
+            "style": "CharIndentStyle",
+            "para": {
+                "indentFirstChars": 2.0,
+                "indentLeftChars": 1.5,
+            },
+        }),
+    )
+    .unwrap();
+
+    let st_orig = app.session.doc.styles.get("CharIndentStyle").unwrap();
+    assert_eq!(st_orig.para.indent_first_chars, Some(2.0));
+    assert_eq!(st_orig.para.indent_left_chars, Some(1.5));
+
+    // Open Modify Style and edit only font size on the Font tab.
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+    open_named(&mut h, "modifyStyle", json!({"style": "CharIndentStyle"}));
+    set_field(&mut h, "modifyStyle", "size", json!(16.0));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let st_after = h.state().session.doc.styles.get("CharIndentStyle").unwrap();
+    assert_eq!(st_after.chr.size, Some(16.0));
+    assert_eq!(st_after.para.indent_first_chars, Some(2.0), "indent_first_chars must survive font edit");
+    assert_eq!(st_after.para.indent_left_chars, Some(1.5), "indent_left_chars must survive font edit");
+
+    // Supplying both indentLeft and indentLeftChars preserves the explicit character-unit indent.
+    h.state_mut()
+        .run(
+            "styles.modify",
+            json!({
+                "style": "CharIndentStyle",
+                "para": {
+                    "indentLeft": 24.0,
+                    "indentLeftChars": 1.5,
+                },
+            }),
+        )
+        .unwrap();
+    let st_both = h.state().session.doc.styles.get("CharIndentStyle").unwrap();
+    assert_eq!(st_both.para.indent_left, Some(24.0));
+    assert_eq!(st_both.para.indent_left_chars, Some(1.5), "explicit indentLeftChars must not be zeroed");
+
+    // Editing only Left in Modify Style cancels indent_left_chars while leaving untouched indent_first_chars.
+    open_named(&mut h, "modifyStyle", json!({"style": "CharIndentStyle"}));
+    set_field(&mut h, "modifyStyle", "left", json!(30.0));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let st_left_edit = h.state().session.doc.styles.get("CharIndentStyle").unwrap();
+    assert_eq!(st_left_edit.para.indent_left, Some(30.0));
+    assert_eq!(st_left_edit.para.indent_left_chars, Some(0.0), "editing Left must cancel indent_left_chars");
+    assert_eq!(st_left_edit.para.indent_first_chars, Some(2.0), "untouched indent_first_chars must stay");
+}
+
+/// #10913: spacing in lines (`spaceBeforeLines` / `spaceAfterLines`) on a paragraph style survives
+/// Modify Style OK when Before/After are untouched (including under a line grid, after opening the
+/// Paragraph tab, and when inherited from a base style), while editing only Before cancels
+/// `space_before_lines` without disturbing untouched `space_after_lines`.
+#[test]
+fn modify_style_spacing_in_lines_survives_untouched_edits() {
+    use egui::accesskit::Role;
+    use wordcraft_doc::section::{DocGrid, DocGridType};
+    use wordcraft_doc::{Block, Path};
+
+    let mut app = app_with("First\nSecond\nThird");
+    app.session.doc.last_section.doc_grid = Some(DocGrid { kind: DocGridType::Lines, line_pitch: 18.0, char_space: 0 });
+    app.run("styles.create", json!({"name": "LineSpaceStyle", "basedOn": "Normal"})).unwrap();
+    app.run(
+        "styles.modify",
+        json!({
+            "style": "LineSpaceStyle",
+            "para": {
+                "spaceBeforeLines": 1.0,
+                "spaceAfterLines": 0.5,
+            },
+        }),
+    )
+    .unwrap();
+    app.run("styles.create", json!({"name": "DerivedLineSpace", "basedOn": "LineSpaceStyle"})).unwrap();
+
+    for block in app.session.doc.body.iter_mut() {
+        if let Block::Para(p) = std::sync::Arc::make_mut(block) {
+            p.props.style = Some("Normal".into());
+            p.props.space_before = Some(0.0);
+            p.props.space_after = Some(0.0);
+            p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Multiple(1.0));
+        }
+    }
+    if let Some(Block::Para(p)) = app.session.doc.body.get_mut(1).map(std::sync::Arc::make_mut) {
+        p.props.style = Some("LineSpaceStyle".into());
+        p.props.space_before = None;
+        p.props.space_after = None;
+    }
+
+    let st_init = app.session.doc.styles.get("LineSpaceStyle").unwrap();
+    assert_eq!((st_init.para.space_before, st_init.para.space_after), (None, None));
+    assert_eq!((st_init.para.space_before_lines, st_init.para.space_after_lines), (Some(1.0), Some(0.5)));
+
+    let para_gaps = |a: &mut WordApp| -> (f32, f32) {
+        let layout = a.session.layout();
+        let y = |block: usize| {
+            layout.pages[0]
+                .items
+                .iter()
+                .find_map(|it| match it {
+                    wordcraft_layout::Placed::Lines { path, y, .. } if *path == Path::top(block) => Some(*y),
+                    _ => None,
+                })
+                .expect("paragraph placed on page 0")
+        };
+        (y(1) - y(0), y(2) - y(1))
+    };
+
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+    let (initial_before_gap, initial_after_gap) = para_gaps(h.state_mut());
+
+    // Font-only edit on Modify Style must leave spacing in lines intact (1 line stays 18 pt on the grid, not 12 pt).
+    open_named(&mut h, "modifyStyle", json!({"style": "LineSpaceStyle"}));
+    set_field(&mut h, "modifyStyle", "bold", json!(true));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let st_bold = h.state().session.doc.styles.get("LineSpaceStyle").unwrap();
+    assert_eq!(st_bold.chr.bold, Some(true));
+    assert_eq!(st_bold.para.space_before_lines, Some(1.0), "space_before_lines must survive font edit");
+    assert_eq!(st_bold.para.space_after_lines, Some(0.5), "space_after_lines must survive font edit");
+    assert_eq!(st_bold.para.space_before, None, "untouched space_before must not be written");
+    assert_eq!(st_bold.para.space_after, None, "untouched space_after must not be written");
+    let (before_after_bold, after_after_bold) = para_gaps(h.state_mut());
+    assert!(
+        (before_after_bold - initial_before_gap).abs() < 0.01 && (after_after_bold - initial_after_gap).abs() < 0.01,
+        "line-grid spacing must stay unchanged after font-only edit"
+    );
+
+    // Visiting the Paragraph tab and editing alignment without touching Before/After keeps spacing in lines.
+    open_named(&mut h, "modifyStyle", json!({"style": "LineSpaceStyle"}));
+    h.get_by_role_and_label(Role::Tab, "Paragraph").click();
+    crate::test_harness::frames(&mut h, 2);
+    set_field(&mut h, "modifyStyle", "align", json!("center"));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let st_align = h.state().session.doc.styles.get("LineSpaceStyle").unwrap();
+    assert_eq!(st_align.para.align, Some(Align::Center));
+    assert_eq!(st_align.para.space_before_lines, Some(1.0), "space_before_lines must survive Paragraph tab align edit");
+    assert_eq!(st_align.para.space_after_lines, Some(0.5), "space_after_lines must survive Paragraph tab align edit");
+    let (before_after_align, after_after_align) = para_gaps(h.state_mut());
+    assert!(
+        (before_after_align - initial_before_gap).abs() < 0.01 && (after_after_align - initial_after_gap).abs() < 0.01,
+        "line-grid spacing must stay unchanged after align edit"
+    );
+
+    // Editing a derived style's font keeps inherited spacing in lines unset rather than writing 0 lines.
+    open_named(&mut h, "modifyStyle", json!({"style": "DerivedLineSpace"}));
+    set_field(&mut h, "modifyStyle", "italic", json!(true));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let st_derived = h.state().session.doc.styles.get("DerivedLineSpace").unwrap();
+    assert_eq!(st_derived.chr.italic, Some(true));
+    assert_eq!(st_derived.para.space_before_lines, None, "derived style must keep inheriting space_before_lines");
+    assert_eq!(st_derived.para.space_after_lines, None, "derived style must keep inheriting space_after_lines");
+
+    // Editing only Before cancels space_before_lines while leaving untouched space_after_lines intact.
+    open_named(&mut h, "modifyStyle", json!({"style": "LineSpaceStyle"}));
+    set_field(&mut h, "modifyStyle", "before", json!(6.0));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let st_before_edit = h.state().session.doc.styles.get("LineSpaceStyle").unwrap();
+    assert_eq!(st_before_edit.para.space_before, Some(6.0));
+    assert_eq!(st_before_edit.para.space_before_lines, Some(0.0), "editing Before must cancel space_before_lines");
+    assert_eq!(st_before_edit.para.space_after_lines, Some(0.5), "untouched space_after_lines must stay");
+    let (before_after_edit, after_after_edit) = para_gaps(h.state_mut());
+    assert!(
+        ((initial_before_gap - before_after_edit) - 12.0).abs() < 0.01,
+        "changing 1 line (18 pt on grid) to 6 pt must reduce before gap by 12 pt (was {initial_before_gap}, now {before_after_edit})"
+    );
+    assert!(
+        (after_after_edit - initial_after_gap).abs() < 0.01,
+        "untouched space_after_lines must keep its 9 pt grid spacing (was {initial_after_gap}, now {after_after_edit})"
+    );
+}
+
+/// #10913: fractional spacing in lines (e.g. 0.33 lines = 3.96 pt at 12 pt/line) does not drift when
+/// the Paragraph tab renders and focuses Before/After without editing them.
+#[test]
+fn modify_style_fractional_spacing_in_lines_survives_paragraph_tab_focus() {
+    use egui::accesskit::Role;
+
+    let mut app = app_with("Sample.");
+    app.run("styles.create", json!({"name": "FracLineSpace", "basedOn": "Normal"})).unwrap();
+    app.run(
+        "styles.modify",
+        json!({
+            "style": "FracLineSpace",
+            "para": {
+                "spaceBeforeLines": 0.33,
+                "spaceAfterLines": 0.17,
+            },
+        }),
+    )
+    .unwrap();
+
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+    open_named(&mut h, "modifyStyle", json!({"style": "FracLineSpace"}));
+    h.get_by_role_and_label(Role::Tab, "Paragraph").click();
+    crate::test_harness::frames(&mut h, 2);
+    // Focus Before and move focus away without typing.
+    h.get_by_role_and_label(Role::SpinButton, "Before:").click();
+    crate::test_harness::frames(&mut h, 2);
+    h.get_by_role_and_label(Role::SpinButton, "After:").click();
+    crate::test_harness::frames(&mut h, 2);
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let st = h.state().session.doc.styles.get("FracLineSpace").unwrap();
+    assert_eq!(st.para.space_before_lines, Some(0.33), "fractional space_before_lines must survive focus/blur");
+    assert_eq!(st.para.space_after_lines, Some(0.17), "fractional space_after_lines must survive focus/blur");
+    assert_eq!(st.para.space_before, None);
+    assert_eq!(st.para.space_after, None);
 }
 
 /// #5833: opening Modify Style and clicking OK with no edits preserves the style's own properties
