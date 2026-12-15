@@ -2368,6 +2368,26 @@ fn a_size_typed_in_the_font_size_box_formats_the_selection() {
     assert!(craft::ui::runtime::focus::has(&ctx, page), "the page has the keyboard after Enter");
 }
 
+/// #11066: Enter applies the size typed in the Home Font Size box even when the text filters the list.
+#[test]
+fn a_typed_size_that_matches_a_listed_size_applies_the_typed_size() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample\n\nafter")), crate::Services::default());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|v| v.trim().parse::<f64>().is_ok())).expect("the font size box").focus();
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    crate::test_harness::frames(&mut h, 2);
+    h.event(egui::Event::Text("4".into()));
+    crate::test_harness::frames(&mut h, 2);
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    let st = wordcraft_engine::cmd::format::cached_state(&h.state().session);
+    assert_eq!(st.get("size").and_then(Value::as_f64), Some(4.0), "Enter applies the typed 4 pt, not the filtered list's 48 pt");
+}
+
 /// #9233: Up and Down in the focused Font Size box step the size and leave the box focused, so a second press steps again.
 #[test]
 fn down_in_the_font_size_box_steps_the_size_again_and_keeps_focus() {

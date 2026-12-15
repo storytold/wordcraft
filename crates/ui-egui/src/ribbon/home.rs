@@ -129,19 +129,34 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
 /// The Home tab's Font Size box over `current`, the selection's formatted font size.
 fn font_size_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
     let key = egui::Id::unique("home.fontSize.wheelRun");
-    let (edit, _, wheel_commit) = wheel_run_box(
+    let (edit, picked, wheel_commit) = wheel_run_box(
         ui,
         key,
         current,
         |ui, size| {
-            let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size.clone()), font_size_entries())
-                .tooltip(tl!("Font Size").to_string())
-                .show(ui);
-            (out.edit, ())
+            let (out, editing) = craft::ui::runtime::edit::watch_gestures(&ui.ctx().clone(), || {
+                craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size.clone()), font_size_entries())
+                    .tooltip(tl!("Font Size").to_string())
+                    .show(ui)
+            });
+            // Enter can reach the filtered list first. Its Set carries the field text just before the pick,
+            // including a row explicitly put there with an arrow key.
+            let picked = out.edit.events.iter().rev().find_map(|event| match event {
+                EditEvent::Set { before, after, .. } => {
+                    let enter = editing
+                        && craft::ui::runtime::keys::pass_events(ui.ctx())
+                            .iter()
+                            .any(|(_, event)| matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }));
+                    Some(if enter { before.same().unwrap_or(after) } else { after }.clone())
+                }
+                EditEvent::Commit { after, .. } => Some(after.clone()),
+                _ => None,
+            });
+            (out.edit, picked)
         },
-        |_: &()| None,
+        |picked: &Option<String>| picked.clone(),
     );
-    if let Some(v) = edit.events.committed()
+    if let Some(v) = picked
         && let Ok(x) = v.trim().parse::<f64>()
     {
         let _ = app.run("format.size", json!({"size": x}));
