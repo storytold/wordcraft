@@ -59,6 +59,7 @@ pub mod options;
 pub mod os_window;
 pub mod panes;
 pub mod paste_picture;
+mod picture_layout;
 pub mod prefs;
 pub mod previews;
 pub mod print_page;
