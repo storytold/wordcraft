@@ -343,7 +343,7 @@ impl Session {
                 },
             )
         {
-            // Every edit moves the revision on, so an unmoved one means the document is as it was.
+            // Every edit moves the revision on, so an unmoved one means no position in the document moved.
             if mutates || self.rev == rev_before {
                 // A document the command opened behind this one closes again.
                 self.close_opened(home, mark, true);
@@ -354,9 +354,11 @@ impl Session {
                     self.math = math;
                 }
             } else {
-                // Undo, Redo, Repeat, a macro or a restored version changed the document without a
-                // snapshot to roll it back to: the positions from before may be gone from it, so
-                // what the command did stays whole, the documents it opened included.
+                // A command without a snapshot to roll back to (such as Undo, Redo, Repeat, a macro or
+                // a restored version) changed the document: the positions from before may be gone
+                // from it, so what the command did stays whole, the documents it opened included.
+                self.also_selected.clear();
+                self.member = None;
                 self.clamp_selection();
             }
             result = Err(e);
