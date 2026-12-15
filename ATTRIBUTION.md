@@ -269,6 +269,10 @@ The UI icons are SVG files in `crates/ui-egui/icons/`, one row each below. Gener
 | `crates/ui-egui/icons/pencil.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/phonetic.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/picture.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
+| `crates/ui-egui/icons/pictureColor.svg` | WordCraft contributors | original SVG drawn for WordCraft | MIT OR Apache-2.0 | UI icon |
+| `crates/ui-egui/icons/pictureCorrections.svg` | WordCraft contributors | original SVG drawn for WordCraft | MIT OR Apache-2.0 | UI icon |
+| `crates/ui-egui/icons/pictureStyles.svg` | WordCraft contributors | original SVG drawn for WordCraft | MIT OR Apache-2.0 | UI icon |
+| `crates/ui-egui/icons/pictureTransparency.svg` | WordCraft contributors | original SVG drawn for WordCraft | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/pilcrow.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/pin.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |
 | `crates/ui-egui/icons/plus.svg` | WordCraft contributors | original: exported from WordCraft's own code-drawn icons (`crates/ui-egui/src/icons.rs` before the craft port), text glyphs redrawn as paths | MIT OR Apache-2.0 | UI icon |

@@ -587,7 +587,7 @@ mod tests {
     }
 
     /// If a symlink is swapped in between `symlink_metadata` and `canonicalize`, `resolve_entry`
-    /// ignores any canonical path that leaves the entry's folder or changes its name (#9292, #9397).
+    /// ignores any canonical path that leaves the entry's folder or, off Unix, changes its name (#9292, #9397, #9368).
     #[test]
     fn canonicalize_leaving_the_folder_is_not_accepted_by_resolve_entry() {
         let (base, roots) = folders("canonicalize-race");
@@ -597,8 +597,10 @@ mod tests {
         let canon_out = std::fs::canonicalize(base.join("out")).unwrap();
 
         let outside_str = s(outside_file);
-        // Simulate canonicalize following a newly swapped symlink into `out/`: must still resolve to `outside/Doc.txt`.
+        // Simulate canonicalize following a newly swapped symlink into `out/`: create `out/Doc.txt` so
+        // `symlink_metadata(canon)` succeeds and only the folder/identity checks can reject it (#9726).
         let swapped_into_out = canon_out.join("Doc.txt");
+        std::fs::write(&swapped_into_out, "y").unwrap();
         let resolved = super::resolve_entry_with(&outside_str, |_| Ok(swapped_into_out.clone())).unwrap();
         assert_eq!(resolved, canon_outside.join("Doc.txt"));
         assert!(!super::inside(&resolved, &canon_out));
@@ -642,24 +644,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
-    /// On a case-sensitive filesystem, swapping a sibling `OUT` directory for a symlink `OUT -> out`
-    /// between `symlink_metadata` and `canonicalize` must not be accepted as the write root (#9396).
+    /// Swapping an entry for a symlink between `symlink_metadata` and `canonicalize` must
+    /// not be accepted as the write root, even when the names differ only in case (#9396).
     #[cfg(unix)]
     #[test]
     fn a_swapped_case_variant_symlink_is_not_accepted_as_canonical_entry() {
         let (base, _roots) = folders("case-swap");
         let sibling = base.join("OUT");
-        if std::fs::create_dir(&sibling).is_ok() {
-            let entry_meta = std::fs::symlink_metadata(&sibling).unwrap();
-            std::fs::remove_dir(&sibling).unwrap();
-            std::os::unix::fs::symlink(base.join("out"), &sibling).unwrap();
-            let resolved_folder = std::fs::canonicalize(&base).unwrap();
-            let canon = std::fs::canonicalize(&sibling).unwrap();
-            assert!(
-                !accept_canonical_entry(&resolved_folder, std::ffi::OsStr::new("OUT"), &entry_meta, &canon),
-                "swapped case-variant symlink should be rejected by file identity check"
-            );
-        }
+        let target = base.join("out");
+        let entry_meta = match std::fs::create_dir(&sibling) {
+            Ok(()) => {
+                let meta = std::fs::symlink_metadata(&sibling).unwrap();
+                std::fs::remove_dir(&sibling).unwrap();
+                std::os::unix::fs::symlink(&target, &sibling).unwrap();
+                meta
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // On case-insensitive volumes OUT already names out. Keep its old
+                // identity alive while replacing it, so the inode cannot be reused.
+                let meta = std::fs::symlink_metadata(&sibling).unwrap();
+                std::fs::rename(&target, base.join("parked")).unwrap();
+                std::fs::create_dir(&target).unwrap();
+                meta
+            }
+            Err(e) => panic!("cannot create the case-variant directory: {e}"),
+        };
+        let resolved_folder = std::fs::canonicalize(&base).unwrap();
+        let canon = std::fs::canonicalize(&sibling).unwrap();
+        assert!(
+            !accept_canonical_entry(&resolved_folder, std::ffi::OsStr::new("OUT"), &entry_meta, &canon),
+            "the canonical entry has a different identity"
+        );
         let _ = std::fs::remove_dir_all(base);
     }
 

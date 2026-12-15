@@ -68,6 +68,7 @@ pub struct DocState {
     pub(super) document_id: u64,
     pub(super) untitled: u32,
     pub(super) made_rev: u64,
+    pub(super) password_rev: u64,
     pub(super) ime_body_epoch: u64,
     pub(super) cache: LayoutCache,
     pub(super) layout: LayoutSlots,
@@ -129,6 +130,7 @@ impl DocState {
             document_id: next_document_id(),
             untitled,
             made_rev: 1,
+            password_rev: 0,
             ime_body_epoch: 0,
             cache: LayoutCache::new(),
             layout: Default::default(),
@@ -236,6 +238,7 @@ impl Session {
             document_id: _,
             untitled: _,
             made_rev: _,
+            password_rev: _,
             ime_body_epoch: _,
             cache: _,
             layout: _,
@@ -315,6 +318,7 @@ impl Session {
             // Set by modules for the whole app.
             export_check_commands: _,
             module_en: _,
+            edit_after: _,
             others: _,
             order: _,
             untitled_count: _,
@@ -351,6 +355,7 @@ impl Session {
             document_id,
             untitled,
             made_rev,
+            password_rev,
             ime_body_epoch,
             cache,
             layout,
@@ -404,6 +409,7 @@ impl Session {
         swap(&mut self.document_id, document_id);
         swap(&mut self.untitled, untitled);
         swap(&mut self.made_rev, made_rev);
+        swap(&mut self.password_rev, password_rev);
         swap(&mut self.ime_body_epoch, ime_body_epoch);
         swap(&mut self.cache, cache);
         swap(&mut self.layout, layout);
