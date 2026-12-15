@@ -94,6 +94,15 @@ pub(crate) fn table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: u
     start_need_from_layout(ctx.doc, t, &tl, headers, legacy_headers_only)
 }
 
+fn table_page_break_before(doc: &wordcraft_doc::Document, t: &wordcraft_doc::Table) -> bool {
+    t.rows
+        .first()
+        .and_then(|r| r.cells.first())
+        .and_then(|c| c.blocks.first())
+        .and_then(|b| b.as_para())
+        .is_some_and(|p| doc.styles.resolve_para(&p.props).page_break_before)
+}
+
 fn start_need_from_layout(
     doc: &wordcraft_doc::Document,
     t: &wordcraft_doc::Table,
@@ -101,8 +110,10 @@ fn start_need_from_layout(
     headers: usize,
     legacy_headers_only: bool,
 ) -> f32 {
-    // The kept paragraph precedes the table, so the table isn't at the top of the page (#8395).
-    let head = table_space(t.props.space_before) + tl.rows.iter().take(headers).map(|r| r.height).sum::<f32>();
+    // The kept paragraph precedes the table, so the table isn't at the top of the page (#8395),
+    // unless a page break before its first cell moves the table to a new page where the margin is dropped (#11068).
+    let space_before = if table_page_break_before(doc, t) { 0.0 } else { table_space(t.props.space_before) };
+    let head = space_before + tl.rows.iter().take(headers).map(|r| r.height).sum::<f32>();
     if legacy_headers_only {
         // With the border below the last of them, as `place_table` places them.
         return head + tl.rows.get(headers - 1).map_or(0.0, |r| r.edge);
@@ -219,8 +230,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     // A page break before the first row's paragraph moves the whole table to a new page, as
     // Word does (and as an ODT table starting a page opens). Before the table is laid out, so
     // its cells' fields (PAGE) are those of the page it lands on.
-    let first = t.rows.first().and_then(|r| r.cells.first()).and_then(|c| c.blocks.first()).and_then(|b| b.as_para());
-    if t.props.float.is_none() && !pb.at_top() && !pb.web && first.is_some_and(|p| ctx.doc.styles.resolve_para(&p.props).page_break_before) {
+    if t.props.float.is_none() && !pb.at_top() && !pb.web && table_page_break_before(ctx.doc, t) {
         pb.new_page(block, body_top);
         ctx.fields.page = pb.number;
     }
