@@ -575,6 +575,49 @@ fn merge_records_dialog_checks_the_range_before_merging() {
     assert!(body_of(h.state()).contains("unsaved"), "the unsaved document is still open");
 }
 
+/// #10942: typing fractional record numbers into From or To in the Merge Records / Merge to
+/// Printer dialogs is refused instead of truncated to whole records.
+#[test]
+fn merge_records_dialog_refuses_fractional_record_numbers() {
+    use egui::accesskit::Role;
+    let decimal = crate::i18n::catalogs().format().separators().0;
+    let type_box = |h: &mut egui_kittest::Harness<'_, WordApp>, label: &str, text: &str| {
+        h.get_by_role_and_label(Role::SpinButton, label).click();
+        crate::test_harness::frames(h, 2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        crate::test_harness::frames(h, 1);
+        h.get_by_role_and_label(Role::SpinButton, label).type_text(text);
+        crate::test_harness::frames(h, 2);
+    };
+    for (dialog, button) in [("mergeRecords", "OK"), ("printRecords", "Print")] {
+        let mut app = app_with("Dear ");
+        let _ = app.run("mailings.recipients", json!({"csv": "Name\nAda\nAlan\nGrace"}));
+        let source = app.session.document_id();
+        let mut h = app_harness(app);
+        crate::test_harness::frames(&mut h, 3);
+        let id = open_named(&mut h, dialog, json!({}));
+        crate::test_harness::frames(&mut h, 2);
+        type_box(&mut h, "From:", &format!("1{decimal}9"));
+        type_box(&mut h, "To:", &format!("2{decimal}5"));
+        press(&mut h, button);
+        assert!(is_open(h.state(), dialog), "{dialog}: stays open on fractional bounds");
+        assert!(matches!(h.state().dialog_host.held_state(id), Some(HeldOk::Refused(_))), "{dialog}: refuses fractional from/to");
+        assert_eq!(h.state().session.document_id(), source, "{dialog}: does not merge on fractional bounds");
+        assert!(!h.state().ui.backstage && h.state().session.ui_requests.is_empty(), "{dialog}: does not print on fractional bounds");
+
+        type_box(&mut h, "From:", "1");
+        press(&mut h, button);
+        assert!(is_open(h.state(), dialog), "{dialog}: stays open when only To is fractional");
+        assert!(matches!(h.state().dialog_host.held_state(id), Some(HeldOk::Refused(_))), "{dialog}: refuses fractional to");
+        assert_eq!(h.state().session.document_id(), source, "{dialog}: does not merge when To is fractional");
+
+        type_box(&mut h, "To:", "2");
+        press(&mut h, button);
+        assert!(!is_open(h.state(), dialog), "{dialog}: closes once both bounds are whole numbers");
+        assert_ne!(h.state().session.document_id(), source, "{dialog}: merges once both bounds are whole numbers");
+    }
+}
+
 #[test]
 fn paragraph_dialog_sets_only_the_options_that_changed() {
     // #512: mirror indents, suppress line numbers, don't hyphenate.
@@ -3367,6 +3410,177 @@ fn modify_style_character_indents_survive_font_only_edit() {
     assert_eq!(st_left_edit.para.indent_left, Some(30.0));
     assert_eq!(st_left_edit.para.indent_left_chars, Some(0.0), "editing Left must cancel indent_left_chars");
     assert_eq!(st_left_edit.para.indent_first_chars, Some(2.0), "untouched indent_first_chars must stay");
+}
+
+/// #10913: spacing in lines (`spaceBeforeLines` / `spaceAfterLines`) on a paragraph style survives
+/// Modify Style OK when Before/After are untouched (including under a line grid, after opening the
+/// Paragraph tab, and when inherited from a base style), while editing only Before cancels
+/// `space_before_lines` without disturbing untouched `space_after_lines`.
+#[test]
+fn modify_style_spacing_in_lines_survives_untouched_edits() {
+    use egui::accesskit::Role;
+    use wordcraft_doc::section::{DocGrid, DocGridType};
+    use wordcraft_doc::{Block, Path};
+
+    let mut app = app_with("First\nSecond\nThird");
+    app.session.doc.last_section.doc_grid = Some(DocGrid { kind: DocGridType::Lines, line_pitch: 18.0, char_space: 0 });
+    app.run("styles.create", json!({"name": "LineSpaceStyle", "basedOn": "Normal"})).unwrap();
+    app.run(
+        "styles.modify",
+        json!({
+            "style": "LineSpaceStyle",
+            "para": {
+                "spaceBeforeLines": 1.0,
+                "spaceAfterLines": 0.5,
+            },
+        }),
+    )
+    .unwrap();
+    app.run("styles.create", json!({"name": "DerivedLineSpace", "basedOn": "LineSpaceStyle"})).unwrap();
+
+    for block in app.session.doc.body.iter_mut() {
+        if let Block::Para(p) = std::sync::Arc::make_mut(block) {
+            p.props.style = Some("Normal".into());
+            p.props.space_before = Some(0.0);
+            p.props.space_after = Some(0.0);
+            p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Multiple(1.0));
+        }
+    }
+    if let Some(Block::Para(p)) = app.session.doc.body.get_mut(1).map(std::sync::Arc::make_mut) {
+        p.props.style = Some("LineSpaceStyle".into());
+        p.props.space_before = None;
+        p.props.space_after = None;
+    }
+
+    let st_init = app.session.doc.styles.get("LineSpaceStyle").unwrap();
+    assert_eq!((st_init.para.space_before, st_init.para.space_after), (None, None));
+    assert_eq!((st_init.para.space_before_lines, st_init.para.space_after_lines), (Some(1.0), Some(0.5)));
+
+    let para_gaps = |a: &mut WordApp| -> (f32, f32) {
+        let layout = a.session.layout();
+        let y = |block: usize| {
+            layout.pages[0]
+                .items
+                .iter()
+                .find_map(|it| match it {
+                    wordcraft_layout::Placed::Lines { path, y, .. } if *path == Path::top(block) => Some(*y),
+                    _ => None,
+                })
+                .expect("paragraph placed on page 0")
+        };
+        (y(1) - y(0), y(2) - y(1))
+    };
+
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+    let (initial_before_gap, initial_after_gap) = para_gaps(h.state_mut());
+
+    // Font-only edit on Modify Style must leave spacing in lines intact (1 line stays 18 pt on the grid, not 12 pt).
+    open_named(&mut h, "modifyStyle", json!({"style": "LineSpaceStyle"}));
+    set_field(&mut h, "modifyStyle", "bold", json!(true));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let st_bold = h.state().session.doc.styles.get("LineSpaceStyle").unwrap();
+    assert_eq!(st_bold.chr.bold, Some(true));
+    assert_eq!(st_bold.para.space_before_lines, Some(1.0), "space_before_lines must survive font edit");
+    assert_eq!(st_bold.para.space_after_lines, Some(0.5), "space_after_lines must survive font edit");
+    assert_eq!(st_bold.para.space_before, None, "untouched space_before must not be written");
+    assert_eq!(st_bold.para.space_after, None, "untouched space_after must not be written");
+    let (before_after_bold, after_after_bold) = para_gaps(h.state_mut());
+    assert!(
+        (before_after_bold - initial_before_gap).abs() < 0.01 && (after_after_bold - initial_after_gap).abs() < 0.01,
+        "line-grid spacing must stay unchanged after font-only edit"
+    );
+
+    // Visiting the Paragraph tab and editing alignment without touching Before/After keeps spacing in lines.
+    open_named(&mut h, "modifyStyle", json!({"style": "LineSpaceStyle"}));
+    h.get_by_role_and_label(Role::Tab, "Paragraph").click();
+    crate::test_harness::frames(&mut h, 2);
+    set_field(&mut h, "modifyStyle", "align", json!("center"));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let st_align = h.state().session.doc.styles.get("LineSpaceStyle").unwrap();
+    assert_eq!(st_align.para.align, Some(Align::Center));
+    assert_eq!(st_align.para.space_before_lines, Some(1.0), "space_before_lines must survive Paragraph tab align edit");
+    assert_eq!(st_align.para.space_after_lines, Some(0.5), "space_after_lines must survive Paragraph tab align edit");
+    let (before_after_align, after_after_align) = para_gaps(h.state_mut());
+    assert!(
+        (before_after_align - initial_before_gap).abs() < 0.01 && (after_after_align - initial_after_gap).abs() < 0.01,
+        "line-grid spacing must stay unchanged after align edit"
+    );
+
+    // Editing a derived style's font keeps inherited spacing in lines unset rather than writing 0 lines.
+    open_named(&mut h, "modifyStyle", json!({"style": "DerivedLineSpace"}));
+    set_field(&mut h, "modifyStyle", "italic", json!(true));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let st_derived = h.state().session.doc.styles.get("DerivedLineSpace").unwrap();
+    assert_eq!(st_derived.chr.italic, Some(true));
+    assert_eq!(st_derived.para.space_before_lines, None, "derived style must keep inheriting space_before_lines");
+    assert_eq!(st_derived.para.space_after_lines, None, "derived style must keep inheriting space_after_lines");
+
+    // Editing only Before cancels space_before_lines while leaving untouched space_after_lines intact.
+    open_named(&mut h, "modifyStyle", json!({"style": "LineSpaceStyle"}));
+    set_field(&mut h, "modifyStyle", "before", json!(6.0));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let st_before_edit = h.state().session.doc.styles.get("LineSpaceStyle").unwrap();
+    assert_eq!(st_before_edit.para.space_before, Some(6.0));
+    assert_eq!(st_before_edit.para.space_before_lines, Some(0.0), "editing Before must cancel space_before_lines");
+    assert_eq!(st_before_edit.para.space_after_lines, Some(0.5), "untouched space_after_lines must stay");
+    let (before_after_edit, after_after_edit) = para_gaps(h.state_mut());
+    assert!(
+        ((initial_before_gap - before_after_edit) - 12.0).abs() < 0.01,
+        "changing 1 line (18 pt on grid) to 6 pt must reduce before gap by 12 pt (was {initial_before_gap}, now {before_after_edit})"
+    );
+    assert!(
+        (after_after_edit - initial_after_gap).abs() < 0.01,
+        "untouched space_after_lines must keep its 9 pt grid spacing (was {initial_after_gap}, now {after_after_edit})"
+    );
+}
+
+/// #10913: fractional spacing in lines (e.g. 0.33 lines = 3.96 pt at 12 pt/line) does not drift when
+/// the Paragraph tab renders and focuses Before/After without editing them.
+#[test]
+fn modify_style_fractional_spacing_in_lines_survives_paragraph_tab_focus() {
+    use egui::accesskit::Role;
+
+    let mut app = app_with("Sample.");
+    app.run("styles.create", json!({"name": "FracLineSpace", "basedOn": "Normal"})).unwrap();
+    app.run(
+        "styles.modify",
+        json!({
+            "style": "FracLineSpace",
+            "para": {
+                "spaceBeforeLines": 0.33,
+                "spaceAfterLines": 0.17,
+            },
+        }),
+    )
+    .unwrap();
+
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+    open_named(&mut h, "modifyStyle", json!({"style": "FracLineSpace"}));
+    h.get_by_role_and_label(Role::Tab, "Paragraph").click();
+    crate::test_harness::frames(&mut h, 2);
+    // Focus Before and move focus away without typing.
+    h.get_by_role_and_label(Role::SpinButton, "Before:").click();
+    crate::test_harness::frames(&mut h, 2);
+    h.get_by_role_and_label(Role::SpinButton, "After:").click();
+    crate::test_harness::frames(&mut h, 2);
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "modifyStyle"));
+
+    let st = h.state().session.doc.styles.get("FracLineSpace").unwrap();
+    assert_eq!(st.para.space_before_lines, Some(0.33), "fractional space_before_lines must survive focus/blur");
+    assert_eq!(st.para.space_after_lines, Some(0.17), "fractional space_after_lines must survive focus/blur");
+    assert_eq!(st.para.space_before, None);
+    assert_eq!(st.para.space_after, None);
 }
 
 /// #5833: opening Modify Style and clicking OK with no edits preserves the style's own properties
