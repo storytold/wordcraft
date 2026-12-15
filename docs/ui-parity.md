@@ -151,6 +151,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-22 | trivial | On desktop, Ctrl/⌘+click on a hyperlink opens only http/https links with a host and mailto links that parse as URLs, and hands the parsed URL to the system with any `\|` percent-encoded, so the desktop opener can't read a malformed link as a local file path or pipe it into a command; the web build checks only the scheme and leaves the rest to the browser (#3732) |
 | 2026-11-23 | trivial | Selection: a double-click in a footnote or endnote selects the word and a triple-click the paragraph, as in the body; they were taken for leaving a header or footer, so nothing was selected and the caret went back to the body (#6290) |
 | 2026-11-17 | trivial | Review › Compare: the paragraphs taken from the revised document name the result's lists, the original's where the definitions match, instead of the ids they had in the revised document's own numbering, which named another list or none (#6900; `cmd::tools::tests::compare_stage0::a_revised_paragraph_keeps_its_list_in_the_result`) |
 | 2026-11-03 | trivial | Single replacement preserves selection-limited and cleared Navigation results (#4891); replacement movement and whole-story counts unchanged |

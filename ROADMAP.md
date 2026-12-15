@@ -167,6 +167,7 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 
 ## Progress log
 
+- 2026-11-22: On desktop, Ctrl/⌘+click on a hyperlink opens only web links with a host and email links that parse as URLs, and hands the parsed URL to the system, with any `|` percent-encoded. A link such as `https://example.com:99999/` used to pass the scheme check, and the desktop opener then read it as a local file path. The web build checks only the scheme; the browser's `window.open` never opens a local file. (#3732)
 - 2026-11-16: Tables: a repeated header row is no longer left alone at the foot of a page when every row has keep with next and can't split (#6870, follow-up to #1704). The first row fitted under the header there, then moved on with the rows kept to it, leaving the header behind; now the whole table starts on the next page. Readiness unchanged.
 
 - 2026-10-31: Layout: an empty numbered paragraph that closes a section before a continuous one still takes no room, but, as a list item, takes the automatic space after off the item above it (and a same-style one its contextual spacing), so the paragraph after it sits one line below the last item, as in Word; it sat 14 pt lower (#3976). Readiness unchanged.
@@ -1101,6 +1102,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-22 | trivial | Progress log: on desktop, Ctrl/⌘+click opens only links that parse as URLs (#3732) |
 | 2026-10-31 | trivial | Progress log: an empty list paragraph closing a continuous section takes Word's height (#3976) |
 | 2026-10-28 | trivial | headless MCP uses the system region for blank documents and text/Markdown/HTML imports, #4728; readiness estimates unchanged |
 | 2026-12-13 | trivial | Progress log: a page break gets a paragraph of its own (#3403) |
