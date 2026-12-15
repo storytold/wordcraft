@@ -4171,6 +4171,7 @@ fn text_cursor_by_shell_uses_painted_ibeam_only_on_native_windows() {
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Web)), Cursor::System(BehaviorCursorIcon::Text));
 }
 
+mod text_boundaries;
 /// #1455 (web): a browser can deliver a quick click, or a short drag, in one frame after a slow
 /// frame. With the Format Painter armed, the press and the release arriving together still paint
 /// the target and use the painter up. (Press and release in separate frames are covered by
