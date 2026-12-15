@@ -222,8 +222,20 @@ impl FontDb {
         }
         let n = found.len();
         log::debug!("cataloged {n} system font faces");
-        *self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner) = found;
-        self.catalog_gen.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut catalog = self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut sys = self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *catalog = found;
+            sys.tried.clear();
+            sys.misses.clear();
+            self.catalog_gen.fetch_add(1, Ordering::AcqRel);
+            // A lookup can finish after the caches are cleared. Its publication check
+            // must distinguish the old catalog even if no face has loaded since.
+            if self.cataloged.get().is_some() {
+                self.generation.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        self.clear_fallback_caches();
         n
     }
 

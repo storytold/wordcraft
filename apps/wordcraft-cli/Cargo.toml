@@ -26,6 +26,7 @@ sys-locale = "0.3"
 
 [dev-dependencies]
 zip = { workspace = true }
+craft-image-codecs = { workspace = true }
 wordcraft-fonts = { workspace = true }
 wordcraft-geom = { workspace = true, features = ["image"] }
 image = { workspace = true }

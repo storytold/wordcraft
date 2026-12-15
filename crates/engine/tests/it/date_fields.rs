@@ -129,6 +129,72 @@ fn a_date_field_in_a_header_is_refreshed_too() {
     assert_eq!(found, [today], "the header's field is refreshed as well as the body's");
 }
 
+/// A document whose `docDefaults` set `lang`, so a field run that names no language inherits it,
+/// as a German Word document does.
+fn open_body_in_lang(lang: &str, body: &str) -> wordcraft_doc::Document {
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let doc_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
+    let styles = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:lang w:val="{lang}"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#
+    );
+    let doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
+    );
+    wordcraft_engine::io::open_bytes(
+        "d.docx",
+        &zip(&[("_rels/.rels", rels), ("word/document.xml", &doc), ("word/_rels/document.xml.rels", doc_rels), ("word/styles.xml", &styles)]),
+    )
+    .expect("opens")
+}
+
+/// German documents carry their language in `docDefaults`, not on each field run. A `DATE` field
+/// without `\@` therefore uses `dd.MM.yyyy`, and `MMMM`/`dddd` name the day in German, on open
+/// and on an explicit refresh, for `de-DE`, `de-AT` and `de-CH` (#7146).
+#[test]
+fn german_date_fields_inherit_the_document_default_language() {
+    const PICTURE: &str = "dddd, d. MMMM yyyy";
+    for lang in ["de-DE", "de-AT", "de-CH"] {
+        let d = open_body_in_lang(
+            lang,
+            &format!(
+                "<w:p>{}</w:p><w:p>{}</w:p>",
+                field(&format!(r#"DATE \@ "{PICTURE}""#), "Wednesday, 1 January 2020", false),
+                field("DATE", "1/1/2020", false)
+            ),
+        );
+        let expected = wordcraft_engine::cmd::insert::format_date_in(PICTURE, Some(lang));
+        let got = fields(&d);
+        assert_eq!(got.len(), 2, "{lang}");
+        assert_eq!(got[0].1, expected, "{lang}: weekday and month names come from docDefaults");
+        assert_ne!(got[0].1, wordcraft_engine::cmd::insert::format_date_in(PICTURE, None), "{lang}: not the English names");
+        assert_eq!(
+            got[1].1,
+            wordcraft_engine::cmd::insert::format_date_in("dd.MM.yyyy", Some(lang)),
+            "{lang}: a DATE field without a picture uses the German default"
+        );
+        // Saving and reopening keeps the inherited language, and an explicit refresh does not
+        // fall back to English.
+        let written = wordcraft_docx::write(&d).unwrap();
+        let mut reopened = wordcraft_engine::io::open_bytes("reopened.docx", &written).unwrap();
+        wordcraft_engine::cmd::references::refresh_date_fields(&mut reopened);
+        let got = fields(&reopened);
+        assert_eq!(got[0].1, expected, "{lang}: after round-trip");
+        assert_eq!(got[1].1, wordcraft_engine::cmd::insert::format_date_in("dd.MM.yyyy", Some(lang)), "{lang}: after round-trip");
+    }
+}
+
+/// A `TIME` field whose picture carries German name tokens inherits the language too, so the
+/// English result cached in the fixture is replaced with German weekday and month names.
+#[test]
+fn a_german_time_field_uses_german_names() {
+    const PICTURE: &str = "dddd, d. MMMM yyyy 'um' HH:mm";
+    let d =
+        open_body_in_lang("de-DE", &format!("<w:p>{}</w:p>", field(&format!(r#"TIME \@ "{PICTURE}""#), "Wednesday, 1 January 2020 um 00:00", false)));
+    let got = fields(&d);
+    assert_eq!(got[0].0, format!(r#"TIME \@ "{PICTURE}""#));
+    assert_eq!(got[0].1, wordcraft_engine::cmd::insert::format_date_in(PICTURE, Some("de-DE")));
+}
+
 /// A minimal Word 97-2003 file whose only paragraph holds a `DATE` field cached as " 2001":
 /// FIB, one compressed text piece, and the Clx that points at it.
 fn binary_doc_with_stale_date() -> Vec<u8> {
