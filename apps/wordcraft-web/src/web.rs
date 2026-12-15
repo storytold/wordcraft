@@ -22,6 +22,8 @@ use wordcraft_engine::Session;
 use wordcraft_ui_egui::prefs::Prefs;
 use wordcraft_ui_egui::{Services, WordApp};
 
+use crate::page_params::FontStoreStatus;
+
 mod font_store;
 const CANVAS_ID: &str = "wordcraft_canvas";
 const LOADING_ID: &str = "wordcraft_loading";
@@ -60,8 +62,17 @@ pub fn start() {
                         log::info!("wordcraft-web: wgpu backend {:?}", rs.adapter.get_info().backend);
                     }
                     let ctx = cc.egui_ctx.clone();
-                    // Fonts the user added on an earlier visit (#582); the app notices them arrive.
-                    font_store::load_all(ctx.clone());
+                    // Stored fonts start loading independently of runner readiness. In host mode the
+                    // page API can read the outcome after the task has installed the available faces.
+                    let stored_fonts = app_bridge.as_ref().map(|_| Rc::new(Cell::new(FontStoreStatus::Pending)));
+                    let font_status = stored_fonts.clone();
+                    let font_ctx = ctx.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let result = font_store::load_all(font_ctx).await;
+                        if let Some(status) = font_status {
+                            status.set(if result.is_ok() { FontStoreStatus::Complete } else { FontStoreStatus::Failed });
+                        }
+                    });
 
                     // The clipboard: the browser's paste event feeds it; a late paste (a picture read
                     // asynchronously) arrives through `late_offers`. The pass clock counts frames, so a late
@@ -126,7 +137,7 @@ pub fn start() {
                     if let Some(bridge) = &app_bridge {
                         bridge.connect(&mut services, sender.clone());
                     }
-                    let requests = crate::api::install(ctx.clone());
+                    let requests = crate::api::install(ctx.clone(), stored_fonts);
                     let mut app =
                         WordApp::new(session, services).with_host(host).with_settings(settings.clone()).with_control(ControlChannel::new(requests));
                     app.autosave = false;
