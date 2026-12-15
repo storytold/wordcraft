@@ -43,6 +43,43 @@ pub(crate) enum ContextAsk {
     AtCaret,
 }
 
+/// Which input most recently drove the Paste Options live preview.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PreviewSource {
+    #[default]
+    Pointer,
+    Focus,
+}
+
+/// Tracks whether pointer movement or keyboard-focus movement happened most recently in the Paste
+/// Options row so neither input has a fixed precedence over the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PreviewTracker {
+    source: PreviewSource,
+    last_pointer: Option<Pos2>,
+    last_hovered: Option<PasteChoice>,
+    last_focused: Option<PasteChoice>,
+}
+
+impl PreviewTracker {
+    fn pick(&mut self, pointer: Option<Pos2>, hovered: Option<PasteChoice>, focused: Option<PasteChoice>) -> Option<PasteChoice> {
+        let pointer_moved = pointer != self.last_pointer || hovered != self.last_hovered;
+        let focus_moved = focused != self.last_focused;
+        if focus_moved && !pointer_moved {
+            self.source = PreviewSource::Focus;
+        } else if pointer_moved {
+            self.source = PreviewSource::Pointer;
+        }
+        self.last_pointer = pointer;
+        self.last_hovered = hovered;
+        self.last_focused = focused;
+        match self.source {
+            PreviewSource::Pointer => hovered,
+            PreviewSource::Focus => focused,
+        }
+    }
+}
+
 /// Clipboard snapshot captured when the right-click context menu opens so the menu can show
 /// dynamic Word 365 Paste Options icons and live hover previews without hitting the OS clipboard
 /// on every repaint frame.
@@ -54,19 +91,17 @@ pub(crate) struct ContextPasteState {
     /// Cached base64 PNG for the "Picture" paste option (either from clipboard bitmap or lazily
     /// rasterized from the copied rich fragment on first hover/click).
     pub(crate) picture_b64: Option<Option<String>>,
+    /// Most-recent-input state for hover vs. keyboard focus live preview.
+    preview: PreviewTracker,
 }
 
 impl ContextPasteState {
     fn capture(app: &WordApp) -> Self {
         let snapshot = crate::system_clipboard::snapshot_for_menu(app);
-        let has_table = if snapshot.owned {
-            app.session.clipboard.as_ref().is_some_and(|f| f.blocks.iter().any(|b| b.as_table().is_some()))
-        } else {
-            snapshot.html.as_deref().is_some_and(|h| h.to_ascii_lowercase().contains("<table"))
-                || snapshot.rtf.as_deref().is_some_and(|r| r.contains("\\trowd"))
-        };
         let picture_b64 = snapshot.picture_png.as_ref().map(|png| Some(wordcraft_engine::cmd::insert::base64_encode(png)));
-        Self { snapshot, has_table, picture_b64 }
+        let mut state = Self { snapshot, has_table: false, picture_b64, preview: PreviewTracker::default() };
+        state.has_table = wordcraft_engine::cmd::paste::clipboard_has_table(&app.session, &state.paste_preview_params("edit.pasteNestedTable"));
+        state
     }
 
     /// Whether the clipboard carries rich formatted content (WordCraft's own fragment, HTML or RTF).
@@ -74,9 +109,9 @@ impl ContextPasteState {
         self.snapshot.owned || self.snapshot.html.is_some() || self.snapshot.rtf.is_some()
     }
 
-    /// Whether the clipboard carries any text.
+    /// Whether the clipboard carries any plain text.
     pub(crate) fn has_text(&self) -> bool {
-        self.snapshot.text.is_some()
+        self.snapshot.text.as_deref().is_some_and(|t| !t.is_empty())
     }
 
     /// Whether the clipboard holds a native bitmap/image file.
@@ -108,6 +143,16 @@ impl ContextPasteState {
         Value::Object(obj)
     }
 
+    /// Explicit plain-text params for `edit.pasteText` so it cannot fall back to `session.clipboard`.
+    fn paste_text_preview_params(&self) -> Option<Value> {
+        self.snapshot.text.as_deref().filter(|t| !t.is_empty()).map(|t| json!({"text": t}))
+    }
+
+    /// Commit params for `edit.pasteText` using strictly the captured plain text.
+    fn paste_text_commit_params(&self) -> Option<Value> {
+        self.snapshot.text.as_deref().filter(|t| !t.is_empty()).map(|t| json!({"text": t, crate::system_clipboard::CAPTURED_CLIPBOARD: true}))
+    }
+
     /// Params for committing a paste command using strictly the captured clipboard payload.
     fn paste_commit_params(&self, id: &str) -> Value {
         let mut val = self.paste_preview_params(id);
@@ -115,6 +160,32 @@ impl ContextPasteState {
             obj.insert(crate::system_clipboard::CAPTURED_CLIPBOARD.into(), Value::Bool(true));
         }
         val
+    }
+
+    /// Params for opening Paste Special from the captured clipboard payload, including a captured picture.
+    fn paste_special_params(&self) -> Value {
+        let mut val = self.paste_commit_params("edit.pasteSpecial");
+        if let Some(obj) = val.as_object_mut()
+            && let Some(png) = &self.snapshot.picture_png
+        {
+            let data = wordcraft_engine::cmd::insert::base64_encode(png);
+            if data.len() <= wordcraft_engine::cmd::paste::MAX_PICTURE_BYTES {
+                obj.insert("picture".into(), Value::String(data));
+            }
+        }
+        val
+    }
+
+    fn choice_enabled(&self, ctx: &egui::Context, can_paste: bool, in_math: bool, choice: PasteChoice) -> bool {
+        match choice {
+            PasteChoice::KeepSource | PasteChoice::PlainPaste => can_paste,
+            PasteChoice::MergeFormatting => can_paste && craft::ui::runtime::commands::resolve(ctx, CommandRef::new("edit.pasteMerge")).enabled,
+            PasteChoice::NestedTable => can_paste && craft::ui::runtime::commands::resolve(ctx, CommandRef::new("edit.pasteNestedTable")).enabled,
+            PasteChoice::KeepTextOnly => {
+                can_paste && self.has_text() && craft::ui::runtime::commands::resolve(ctx, CommandRef::new("edit.pasteText")).enabled
+            }
+            PasteChoice::Picture => can_paste && !in_math,
+        }
     }
 
     /// Lazily resolves a base64 PNG for the "Picture" paste option: uses the native clipboard image
@@ -312,7 +383,8 @@ pub(crate) fn issue_heading(issue: &serde_json::Value) -> String {
 /// and its point `CanvasState::context_menu_at`: the framework keeps an anchor only for a context
 /// opening, and this menu opens by the app's one ask.
 pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Option<ContextAsk>) {
-    let mut open = app.canvas.context_menu_open;
+    let was_open = app.canvas.context_menu_open;
+    let mut open = was_open;
     match ask {
         Some(ContextAsk::AtCaret) => {
             context_suggestions(app);
@@ -339,14 +411,22 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         None => {}
     }
     if !open || app.modal_open() {
-        app.canvas.command_preview = None;
-        if app.canvas.command_previewed.is_some() {
+        if std::mem::take(&mut app.canvas.context_preview_owned) {
+            app.canvas.command_preview = None;
+            if app.canvas.command_previewed.is_some() {
+                ui.ctx().request_repaint();
+            }
+        } else if was_open && app.canvas.command_previewed.is_some() {
             ui.ctx().request_repaint();
         }
         app.canvas.context_menu_open = false;
         app.canvas.context_menu_at = None;
         app.canvas.context_paste = None;
         return;
+    }
+    if ask.is_some() && !was_open {
+        app.canvas.command_preview = None;
+        app.canvas.context_preview_owned = false;
     }
     if app.canvas.context_paste.is_none() {
         app.canvas.context_paste = Some(ContextPasteState::capture(app));
@@ -383,7 +463,7 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
         if close_menu {
             open = false;
         }
-        if !open {
+        if !open && std::mem::take(&mut app.canvas.context_preview_owned) {
             app.canvas.command_preview = None;
         }
         if app.canvas.command_preview != app.canvas.command_previewed {
@@ -394,7 +474,9 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, opener: &Response, ask: Optio
     if !open {
         app.canvas.context_menu_at = None;
         app.canvas.context_paste = None;
-        app.canvas.command_preview = None;
+        if std::mem::take(&mut app.canvas.context_preview_owned) {
+            app.canvas.command_preview = None;
+        }
         if app.canvas.command_previewed.is_some() {
             ui.ctx().request_repaint();
         }
@@ -566,20 +648,44 @@ enum PasteChoice {
     PlainPaste,
 }
 
+/// Menu row for `edit.pasteSpecial` that constructs its captured clipboard payload only when
+/// activated, avoiding per-frame snapshot cloning.
+fn paste_special_menu_item(app: &mut WordApp, ui: &mut Ui) {
+    let resolved = craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.pasteSpecial"));
+    let mut row = MenuItem::new(tl!("Paste Special…").to_string()).icon(crate::icons::spec("pasteSpecial")).enabled(resolved.enabled);
+    if let Some(chord) = &resolved.chord {
+        row = row.shortcut(chord.display(craft::ui::runtime::windows::os_of(ui.ctx())));
+    }
+    if !resolved.enabled
+        && let Some(hint) = &resolved.hint
+    {
+        row = row.tooltip(TooltipSpec::new(hint.clone()).disabled_text(hint.clone()));
+    }
+    if row.show(ui).ran {
+        if std::mem::take(&mut app.canvas.context_preview_owned) {
+            app.canvas.command_preview = None;
+        }
+        let params = app.canvas.context_paste.as_ref().map_or_else(|| json!({}), ContextPasteState::paste_special_params);
+        let _ = app.run("edit.pasteSpecial", params);
+        ui.ctx().request_repaint();
+    }
+}
+
 /// Word 365 "Paste Options:" section with clipboard header icon, dynamic clipboard-aware icon strip
 /// (1 icon for plain/image-only paste, 4 icons including Picture for rich formatted content, plus
 /// Paste as Nested Table when pasting a table into a cell), and live hover/focus preview on the
 /// document page. Returns `true` when a paste icon was clicked.
 fn paste_options_section(app: &mut WordApp, ui: &mut Ui, exiting: bool) -> bool {
     let resolved = craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.paste"));
-    let Some(paste_state) = app.canvas.context_paste.clone() else {
+    let Some(paste_state) = app.canvas.context_paste.as_ref() else {
         paste_menu_item(app, ui);
         return false;
     };
     let can_paste = resolved.enabled && paste_state.has_content();
     let has_rich = paste_state.has_rich();
     let has_picture_only = paste_state.has_picture() && !has_rich && !paste_state.has_text();
-    let in_table_cell = app.session.sel.focus.path.cell().is_some() && app.session.math.is_none();
+    let in_math = app.session.math.is_some();
+    let in_table_cell = app.session.sel.focus.path.cell().is_some() && !in_math;
 
     // Header: clipboard icon + bold "Paste Options:" label (matching Word 365), start-indented for LTR/RTL.
     let _ = Row::new().fill_width().indent(1).gap(Gap::Item).align(RowAlign::Center).show(ui, |ui, _| {
@@ -614,22 +720,12 @@ fn paste_options_section(app: &mut WordApp, ui: &mut Ui, exiting: bool) -> bool 
         vec![(PasteChoice::PlainPaste, "paste", tl!("Paste").to_string(), tl!("Paste").to_string())]
     };
 
+    let ctx = ui.ctx();
+    let enabled_flags: Vec<bool> = choices.iter().map(|(choice, _, _, _)| paste_state.choice_enabled(ctx, can_paste, in_math, *choice)).collect();
     let icons: Vec<MenuIcon<'_>> = choices
         .iter()
-        .map(|(choice, icon, label, _tip)| {
-            let enabled = match choice {
-                PasteChoice::KeepSource | PasteChoice::PlainPaste => can_paste,
-                PasteChoice::MergeFormatting => {
-                    can_paste && craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.pasteMerge")).enabled
-                }
-                PasteChoice::NestedTable => {
-                    can_paste && craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.pasteNestedTable")).enabled
-                }
-                PasteChoice::KeepTextOnly => can_paste && craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.pasteText")).enabled,
-                PasteChoice::Picture => can_paste && app.session.math.is_none(),
-            };
-            MenuIcon::new(crate::icons::spec(icon), label.clone()).enabled(enabled)
-        })
+        .zip(&enabled_flags)
+        .map(|((_, icon, label, _), &enabled)| MenuIcon::new(crate::icons::spec(icon), label.clone()).enabled(enabled))
         .collect();
 
     let row_out = MenuIconRow::new(tl!("Paste Options:").to_string(), &icons).show(ui);
@@ -645,18 +741,9 @@ fn paste_options_section(app: &mut WordApp, ui: &mut Ui, exiting: bool) -> bool 
     let mut flow = craft::behavior::Flow::new(content, rtl);
     let pointer = ui.ctx().pointer_hover_pos().filter(|p| rect.contains(*p));
     let mut hovered: Option<PasteChoice> = None;
-    for (_i, (choice, _, _, _)) in choices.iter().enumerate() {
+    for ((choice, _, _, _), &enabled) in choices.iter().zip(&enabled_flags) {
         let (slot, rest) = flow.take_start(cell);
         flow = rest.take_start(gap).1;
-        let enabled = match choice {
-            PasteChoice::KeepSource | PasteChoice::PlainPaste => can_paste,
-            PasteChoice::MergeFormatting => can_paste && craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.pasteMerge")).enabled,
-            PasteChoice::NestedTable => {
-                can_paste && craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.pasteNestedTable")).enabled
-            }
-            PasteChoice::KeepTextOnly => can_paste && craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new("edit.pasteText")).enabled,
-            PasteChoice::Picture => can_paste && app.session.math.is_none(),
-        };
         if enabled && pointer.is_some_and(|p| slot.contains(p)) {
             hovered = Some(*choice);
             break;
@@ -675,13 +762,21 @@ fn paste_options_section(app: &mut WordApp, ui: &mut Ui, exiting: bool) -> bool 
     // Live hover or keyboard-focus preview directly on the document page without mutating undo history.
     if !exiting
         && clicked.is_none()
-        && let Some(choice) = hovered.or(focused)
+        && let Some(choice) = app.canvas.context_paste.as_mut().and_then(|st| st.preview.pick(pointer, hovered, focused))
     {
         let preview = match choice {
-            PasteChoice::KeepSource | PasteChoice::PlainPaste => Some(("edit.paste".to_string(), paste_state.paste_preview_params("edit.paste"))),
-            PasteChoice::MergeFormatting => Some(("edit.pasteMerge".to_string(), paste_state.paste_preview_params("edit.pasteMerge"))),
-            PasteChoice::NestedTable => Some(("edit.pasteNestedTable".to_string(), paste_state.paste_preview_params("edit.pasteNestedTable"))),
-            PasteChoice::KeepTextOnly => Some(("edit.pasteText".to_string(), paste_state.paste_preview_params("edit.pasteText"))),
+            PasteChoice::KeepSource | PasteChoice::PlainPaste => {
+                app.canvas.context_paste.as_ref().map(|st| ("edit.paste".to_string(), st.paste_preview_params("edit.paste")))
+            }
+            PasteChoice::MergeFormatting => {
+                app.canvas.context_paste.as_ref().map(|st| ("edit.pasteMerge".to_string(), st.paste_preview_params("edit.pasteMerge")))
+            }
+            PasteChoice::NestedTable => {
+                app.canvas.context_paste.as_ref().map(|st| ("edit.pasteNestedTable".to_string(), st.paste_preview_params("edit.pasteNestedTable")))
+            }
+            PasteChoice::KeepTextOnly => {
+                app.canvas.context_paste.as_ref().and_then(|st| st.paste_text_preview_params()).map(|p| ("edit.pasteText".to_string(), p))
+            }
             PasteChoice::Picture => app
                 .canvas
                 .context_paste
@@ -691,23 +786,34 @@ fn paste_options_section(app: &mut WordApp, ui: &mut Ui, exiting: bool) -> bool 
         };
         if let Some(p) = preview {
             app.canvas.command_preview = Some(p);
+            app.canvas.context_preview_owned = true;
         }
     }
 
     if let Some(choice) = clicked {
-        app.canvas.command_preview = None;
+        if std::mem::take(&mut app.canvas.context_preview_owned) {
+            app.canvas.command_preview = None;
+        }
         match choice {
             PasteChoice::KeepSource | PasteChoice::PlainPaste => {
-                let _ = app.run("edit.paste", paste_state.paste_commit_params("edit.paste"));
+                if let Some(params) = app.canvas.context_paste.as_ref().map(|st| st.paste_commit_params("edit.paste")) {
+                    let _ = app.run("edit.paste", params);
+                }
             }
             PasteChoice::MergeFormatting => {
-                let _ = app.run("edit.pasteMerge", paste_state.paste_commit_params("edit.pasteMerge"));
+                if let Some(params) = app.canvas.context_paste.as_ref().map(|st| st.paste_commit_params("edit.pasteMerge")) {
+                    let _ = app.run("edit.pasteMerge", params);
+                }
             }
             PasteChoice::NestedTable => {
-                let _ = app.run("edit.pasteNestedTable", paste_state.paste_commit_params("edit.pasteNestedTable"));
+                if let Some(params) = app.canvas.context_paste.as_ref().map(|st| st.paste_commit_params("edit.pasteNestedTable")) {
+                    let _ = app.run("edit.pasteNestedTable", params);
+                }
             }
             PasteChoice::KeepTextOnly => {
-                let _ = app.run("edit.pasteText", paste_state.paste_commit_params("edit.pasteText"));
+                if let Some(params) = app.canvas.context_paste.as_ref().and_then(|st| st.paste_text_commit_params()) {
+                    let _ = app.run("edit.pasteText", params);
+                }
             }
             PasteChoice::Picture => {
                 if let Some(data) = app.canvas.context_paste.as_mut().and_then(|st| st.ensure_picture_b64(&app.session)) {
@@ -720,7 +826,7 @@ fn paste_options_section(app: &mut WordApp, ui: &mut Ui, exiting: bool) -> bool 
         return true;
     }
 
-    item(app, ui, "Paste Special…", "pasteSpecial", "edit.pasteSpecial", json!({}));
+    paste_special_menu_item(app, ui);
     false
 }
 

@@ -151,6 +151,18 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
     // Taken out first so the internal keys never reach the engine, whatever happens below.
     let event_text = o.remove(PASTE_EVENT_TEXT).and_then(|v| v.as_str().map(|t| t.replace("\r\n", "\n")));
     if o.remove(CAPTURED_CLIPBOARD).and_then(|v| v.as_bool()) == Some(true) {
+        let owned = app.session.clipboard.is_some() && o.get("privateClipboard").and_then(Value::as_bool) == Some(true);
+        let has_rich_or_pic = ["html", "rtf", "picture"].iter().any(|k| o.contains_key(*k));
+        if id == "edit.paste"
+            && !owned
+            && !has_rich_or_pic
+            && app.session.math.is_none()
+            && let Some(text) = o.get("text").and_then(Value::as_str)
+            && paste_picture::names_picture_files(text)
+            && let Some(r) = paste_picture::paste(app, true)
+        {
+            return PasteFill::Handled(r);
+        }
         return PasteFill::Continue;
     }
     let Some(clip) = handle(app) else {
@@ -1409,5 +1421,40 @@ mod tests {
         assert_eq!(ext_snap.html, None);
         assert_eq!(ext_snap.rtf, None);
         assert_eq!(ext_snap.picture_png, None);
+    }
+
+    #[test]
+    fn captured_clipboard_routes_picture_file_paths_and_skips_other_rereads() {
+        let dir = std::env::temp_dir().join(format!("wc-captured-pic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png_path = dir.join("shot.png");
+        let png_bytes = paste_picture::png_from_rgba(4, 4, vec![200; 64]).unwrap();
+        std::fs::write(&png_path, &png_bytes).unwrap();
+
+        let file_uri = format!("file://{}", png_path.display());
+        let uri = format!("{file_uri}\r\n");
+        let mut a = app_holding(&[Flavor::new(craft::platform::clipboard::URI_LIST, uri.as_bytes().to_vec()), Flavor::text(&file_uri)]);
+        let mut params = json!({
+            "privateClipboard": false,
+            "text": file_uri,
+            CAPTURED_CLIPBOARD: true,
+        });
+        let filled = fill(&mut a, "edit.paste", &mut params);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(filled, PasteFill::Handled(Ok(_))), "captured text naming picture files must paste the picture file");
+        assert_eq!(a.session.doc.media.len(), 1);
+
+        // Other captured content must not re-read live clipboard formats.
+        let mut b = app_holding(&[Flavor::text("LATER"), Flavor::new(HTML, b"<p><b>LATER_HTML</b></p>".to_vec())]);
+        let mut plain_params = json!({
+            "privateClipboard": false,
+            "text": "captured plain",
+            CAPTURED_CLIPBOARD: true,
+        });
+        let plain_filled = fill(&mut b, "edit.paste", &mut plain_params);
+        assert!(matches!(plain_filled, PasteFill::Continue));
+        assert_eq!(plain_params.get("text").and_then(Value::as_str), Some("captured plain"));
+        assert!(plain_params.get("html").is_none(), "captured plain paste must not re-read live HTML");
+        assert!(plain_params.get(CAPTURED_CLIPBOARD).is_none());
     }
 }

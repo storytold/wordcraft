@@ -1742,6 +1742,238 @@ fn context_menu_paste_options_preview_on_keyboard_focus_and_restore_on_cancel() 
     assert_eq!(h.state().session.undo_depth(), before_undo, "cancel leaves undo depth untouched");
 }
 
+/// #10925: Hovering Keep Source Formatting and then moving focus to Merge Formatting with ArrowRight
+/// without moving the pointer updates the live preview to `edit.pasteMerge` (most recent input wins),
+/// and moving the pointer afterward switches back to the hovered option.
+#[test]
+fn context_menu_paste_options_focus_after_hover_updates_preview() {
+    let (mut h, _at) = paste_target();
+    h.state_mut().run("caret.set", json!({"pos": {"block": 1, "off": 6}})).unwrap();
+    h.state_mut().run("ui.contextMenu", json!({})).unwrap();
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open);
+
+    let press_key = |h: &mut H, key: egui::Key| {
+        h.event(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+        h.app_frame();
+        h.event(egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() });
+        steps(h, 2);
+    };
+
+    // Focus Keep Source Formatting in the Paste Options strip via ArrowDown, then hover Keep Source Formatting.
+    let mut reached_strip = false;
+    for _ in 0..6 {
+        press_key(&mut h, egui::Key::ArrowDown);
+        if h.state().canvas.command_previewed.as_ref().map(|(id, _)| id.as_str()) == Some("edit.paste") {
+            reached_strip = true;
+            break;
+        }
+    }
+    assert!(reached_strip, "ArrowDown must focus Keep Source Formatting");
+    let keep_pos = menu_entry(&h, "Paste — Keep Source Formatting").expect("Keep Source Formatting icon");
+    h.event(egui::Event::PointerMoved(keep_pos));
+    steps(&mut h, 3);
+    assert_eq!(h.state().canvas.command_previewed.as_ref().map(|(id, _)| id.as_str()), Some("edit.paste"));
+
+    // Press ArrowRight without moving the pointer: focus moves to Merge Formatting and takes over preview.
+    press_key(&mut h, egui::Key::ArrowRight);
+    assert_eq!(
+        h.state().canvas.command_previewed.as_ref().map(|(id, _)| id.as_str()),
+        Some("edit.pasteMerge"),
+        "ArrowRight after hovering Keep Source Formatting must preview edit.pasteMerge"
+    );
+
+    // Moving the pointer to Keep Text Only switches the preview back to pointer hover.
+    let text_pos = menu_entry(&h, "Keep Text Only").expect("Keep Text Only icon");
+    h.event(egui::Event::PointerMoved(text_pos));
+    steps(&mut h, 3);
+    assert_eq!(
+        h.state().canvas.command_previewed.as_ref().map(|(id, _)| id.as_str()),
+        Some("edit.pasteText"),
+        "moving pointer after keyboard focus must preview Keep Text Only"
+    );
+}
+
+/// #10925: Regression checks for CodeRabbit review findings:
+/// - `Paste as Nested Table` inspects only the clipboard representation the paste engine selects.
+/// - `Keep Text Only` is disabled when no plain text was captured (never falls back to private fragment).
+/// - Closed context menu preserves a queued selection-toolbar preview.
+/// - `Paste Special…` uses and preserves the snapshot captured when the menu opened.
+#[test]
+fn context_menu_paste_snapshot_parity_and_toolbar_preview_regressions() {
+    use craft::platform::clipboard::{Clipboard, Flavor, MemoryClipboard, RGBA8};
+    use craft::ui::runtime::commands::ClipItem;
+
+    // 1. HTML has no table while RTF does: engine prefers HTML, so Paste as Nested Table is not offered.
+    let clipboard = Clipboard::new(MemoryClipboard::default());
+    let mut h = crate::test_harness::builder_with(move || crate::test_harness::install_spec().clipboard(clipboard))
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default()),
+        );
+    steps(&mut h, 6);
+    h.state_mut().run("insert.table", json!({"rows": 2, "cols": 2})).unwrap();
+    steps(&mut h, 4);
+    let clip = crate::system_clipboard::handle(h.state()).unwrap();
+    let rtf_table = r"{\rtf1\ansi\trowd\cellx1000\intbl cell\cell\row}";
+    clip.put(&[ClipItem::Text("plain".into()), ClipItem::Html("<p>no table</p>".into()), ClipItem::Rtf(rtf_table.into())]);
+    let b = cell(&mut h, 0, 0);
+    let cell_at = screen(&mut h, b.x + b.w / 2.0, b.y + b.h / 2.0);
+    right_click(&mut h, cell_at);
+    assert_menu(&h, &["Paste as Nested Table"], false);
+    h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+    h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() });
+    steps(&mut h, 3);
+
+    // When HTML is absent and RTF has a table, Paste as Nested Table IS offered.
+    let rtf_clip = Clipboard::new(MemoryClipboard::default());
+    let mut rtf_h = crate::test_harness::builder_with(move || crate::test_harness::install_spec().clipboard(rtf_clip))
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default()),
+        );
+    steps(&mut rtf_h, 6);
+    rtf_h.state_mut().run("insert.table", json!({"rows": 2, "cols": 2})).unwrap();
+    steps(&mut rtf_h, 4);
+    let raw_clip = craft::ui::runtime::commands::ClipboardHandle::of(&rtf_h.ctx);
+    raw_clip.put(&[ClipItem::Rtf(rtf_table.into())]);
+    let b = cell(&mut rtf_h, 0, 0);
+    let cell_at = screen(&mut rtf_h, b.x + b.w / 2.0, b.y + b.h / 2.0);
+    right_click(&mut rtf_h, cell_at);
+    assert_menu(&rtf_h, &["Paste as Nested Table"], true);
+
+    // 2. HTML-only external clipboard (no plain text) with stale private clipboard disables Keep Text Only.
+    let (mut h2, at2) = paste_target();
+    let clip2 = craft::ui::runtime::commands::ClipboardHandle::of(&h2.ctx);
+    clip2.put(&[ClipItem::Html("<p><b>ExternalOnly</b></p>".into())]);
+    h2.state_mut().clipboard_published = false;
+    right_click(&mut h2, at2);
+    let keep_text_pos = menu_entry(&h2, "Keep Text Only").expect("Keep Text Only icon present");
+    h2.event(egui::Event::PointerMoved(keep_text_pos));
+    steps(&mut h2, 3);
+    assert_eq!(h2.state().canvas.command_previewed, None, "disabled Keep Text Only must not preview");
+    click_at(&mut h2, keep_text_pos);
+    steps(&mut h2, 3);
+    assert!(h2.state().canvas.context_menu_open, "clicking disabled Keep Text Only leaves menu open");
+    assert_eq!(
+        h2.state().session.doc.body[1].as_para().unwrap().plain_text(),
+        "Target",
+        "disabled Keep Text Only must not fall back to stale private clipboard"
+    );
+
+    // 3. Selection toolbar hover preview reaches layout pass when context menu is closed (including after Escape).
+    let mut sel_h = crate::test_harness::builder_with(crate::test_harness::install_spec).with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("brown fox")), Default::default()),
+    );
+    steps(&mut sel_h, 6);
+    sel_h.state_mut().run("select.text", json!({"text": "brown"})).unwrap();
+    steps(&mut sel_h, 4);
+    let sel_at = caret_point(&mut sel_h, &Pos::body(0, 2));
+    right_click(&mut sel_h, sel_at);
+    assert!(sel_h.state().canvas.context_menu_open);
+    sel_h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+    sel_h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() });
+    steps(&mut sel_h, 4);
+    assert!(!sel_h.state().canvas.context_menu_open);
+    let bar_bold = sel_h
+        .query_all_by_role(egui::accesskit::Role::Group)
+        .find(|n| n.accesskit_node().label().as_deref() == Some("Formatting") && n.rect().is_positive())
+        .and_then(|g| {
+            fn find_btn(node: &egui_kittest::Node<'_>, label: &str) -> Option<Pos2> {
+                for c in node.children() {
+                    if c.accesskit_node().role() == egui::accesskit::Role::Button && c.accesskit_node().label().as_deref() == Some(label) {
+                        return Some(c.rect().center());
+                    }
+                    if let Some(p) = find_btn(&c, label) {
+                        return Some(p);
+                    }
+                }
+                None
+            }
+            find_btn(&g, "Bold")
+        })
+        .expect("selection toolbar Bold button");
+    sel_h.event(egui::Event::PointerMoved(bar_bold));
+    steps(&mut sel_h, 3);
+    assert_eq!(
+        sel_h.state().canvas.command_previewed.as_ref().map(|(id, _)| id.as_str()),
+        Some("format.bold"),
+        "hovering selection toolbar Bold after closing context menu must queue preview to layout pass"
+    );
+
+    // 4. Paste Special from context menu captures snapshot formats (including picture) and preserves them on OK.
+    let mut ps_clip = Clipboard::new(MemoryClipboard::default());
+    let _ = ps_clip.write(&[Flavor::text("captured special")]).unwrap();
+    let mut ps_h = crate::test_harness::builder_with(move || crate::test_harness::install_spec().clipboard(ps_clip))
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hi ")), Default::default()),
+        );
+    steps(&mut ps_h, 6);
+    let ps_at = caret_point(&mut ps_h, &Pos::body(0, 3));
+    right_click(&mut ps_h, ps_at);
+    // Change live clipboard before clicking Paste Special…
+    let mut rgba_bytes = Vec::new();
+    rgba_bytes.extend_from_slice(&4u32.to_le_bytes());
+    rgba_bytes.extend_from_slice(&4u32.to_le_bytes());
+    rgba_bytes.extend(std::iter::repeat_n(200u8, 64));
+    let ps_handle = craft::ui::runtime::commands::ClipboardHandle::of(&ps_h.ctx);
+    ps_handle.put(&[ClipItem::Text("LATER".into()), ClipItem::Html("<p><b>LATER_HTML</b></p>".into())]);
+    pick(&mut ps_h, &["Paste Special…"]);
+    steps(&mut ps_h, 3);
+    assert!(ps_h.query_all_by_label("HTML Format").next().is_none(), "Paste Special must not show HTML added after menu opened");
+    assert!(ps_h.query_all_by_label("Unformatted Text").next().is_some(), "Paste Special lists captured Unformatted Text");
+    ps_h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").click();
+    steps(&mut ps_h, 3);
+    assert_eq!(ps_h.state().session.doc.body[0].as_para().unwrap().plain_text(), "Hi captured special");
+
+    // And when a picture is on the clipboard at menu open, Paste Special preserves it through OK even if clipboard changes.
+    let mut pic_clip = Clipboard::new(MemoryClipboard::default());
+    let _ = pic_clip.write(&[Flavor::new(RGBA8, rgba_bytes)]).unwrap();
+    let mut pic_h = crate::test_harness::builder_with(move || crate::test_harness::install_spec().clipboard(pic_clip))
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Pic ")), Default::default()),
+        );
+    steps(&mut pic_h, 6);
+    let pic_at = caret_point(&mut pic_h, &Pos::body(0, 4));
+    right_click(&mut pic_h, pic_at);
+    let pic_handle = craft::ui::runtime::commands::ClipboardHandle::of(&pic_h.ctx);
+    pic_handle.put(&[ClipItem::Text("LATER_TEXT".into())]);
+    pick(&mut pic_h, &["Paste Special…"]);
+    steps(&mut pic_h, 3);
+    assert!(pic_h.query_all_by_label("Picture").next().is_some(), "Paste Special lists captured Picture");
+    pic_h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").click();
+    steps(&mut pic_h, 3);
+    assert_eq!(pic_h.state().session.doc.media.len(), 1, "confirming Paste Special inserts captured Picture");
+    assert!(!pic_h.state().session.doc.body[0].as_para().unwrap().plain_text().contains("LATER_TEXT"));
+}
+
 /// #10925: In a short viewport where neither above nor below the context menu fits the toolbar,
 /// the companion mini toolbar places beside the menu non-overlapping and inside the viewport; in
 /// RTL, both the mini toolbar and the Paste Options section align to the reading-start (right) edge.
@@ -1797,12 +2029,11 @@ fn context_menu_and_mini_toolbar_short_viewport_and_rtl_alignment() {
     let at = caret_point(&mut rtl_h, &Pos::body(1, 6));
     right_click(&mut rtl_h, at);
     let rtl_menu = rtl_h.query_all_by_role(egui::accesskit::Role::Menu).map(|n| n.rect()).find(|r| r.is_positive()).expect("RTL menu");
-    let rtl_bar = rtl_h
+    let rtl_bar_node = rtl_h
         .query_all_by_role(egui::accesskit::Role::Group)
-        .filter(|n| n.accesskit_node().label().as_deref() == Some("Formatting"))
-        .map(|n| n.rect())
-        .find(|r| r.is_positive())
+        .find(|n| n.accesskit_node().label().as_deref() == Some("Formatting") && n.rect().is_positive())
         .expect("RTL mini toolbar");
+    let rtl_bar = rtl_bar_node.rect();
     assert!(
         (rtl_bar.max.x - rtl_menu.max.x).abs() <= 2.0,
         "RTL Align::Start must align toolbar right edge ({}) with menu right edge ({})",
@@ -1812,8 +2043,23 @@ fn context_menu_and_mini_toolbar_short_viewport_and_rtl_alignment() {
     let keep_pos = menu_entry(&rtl_h, "Paste — Keep Source Formatting").expect("Keep Source Formatting");
     let text_pos = menu_entry(&rtl_h, "Keep Text Only").expect("Keep Text Only");
     assert!(keep_pos.x > text_pos.x, "RTL Paste Options strip runs right-to-left: keep={} > text={}", keep_pos.x, text_pos.x);
-    let bold_btn = menu_entry(&rtl_h, "Bold").expect("RTL Bold");
-    let comment_btn = menu_entry(&rtl_h, "New Comment").expect("RTL New Comment");
+    fn group_button_center(group: &egui_kittest::Node<'_>, expected: &str) -> Option<Pos2> {
+        for child in group.children() {
+            if child.accesskit_node().role() == egui::accesskit::Role::Button
+                && child.accesskit_node().label().is_some_and(|l| l.replace('\n', " ") == expected)
+                && child.rect().is_positive()
+            {
+                return Some(child.rect().center());
+            }
+            if let Some(found) = group_button_center(&child, expected) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let bold_btn = group_button_center(&rtl_bar_node, "Bold").expect("RTL Bold in Formatting group");
+    let comment_btn = group_button_center(&rtl_bar_node, "New Comment").expect("RTL New Comment in Formatting group");
+    assert!(rtl_bar.contains(bold_btn) && rtl_bar.contains(comment_btn), "controls belong to the Formatting group");
     assert!(bold_btn.x > comment_btn.x, "RTL mini toolbar mirrors controls: bold={} > comment={}", bold_btn.x, comment_btn.x);
 }
 

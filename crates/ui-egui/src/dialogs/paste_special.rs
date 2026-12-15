@@ -99,6 +99,7 @@ impl WordForm for PasteSpecialForm {
         };
         let mut params = self.payload.clone();
         params["as"] = json!(f);
+        params[crate::system_clipboard::CAPTURED_CLIPBOARD] = json!(true);
         vec![("edit.pasteSpecial".to_string(), params)]
     }
 }
