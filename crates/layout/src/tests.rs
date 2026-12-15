@@ -916,6 +916,56 @@ fn contextual_space_after_comes_off_at_a_continuous_section_top() {
     }
 }
 
+/// A section starting a new page has nothing above it there, also after a continuous section that
+/// started right under its paragraph above: the space after left on the page before doesn't raise
+/// its first text above the body, with a page-anchored frame beside the text or without one.
+#[test]
+fn a_new_page_after_a_continuous_section_starts_at_the_body_top() {
+    use wordcraft_doc::props::{LineSpacing, TextFrame};
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    for framed in [false, true] {
+        let mut d = Document::new();
+        Arc::make_mut(&mut d.styles).upsert(wordcraft_doc::Style { id: "SpacingA".into(), name: "SpacingA".into(), ..Default::default() });
+        let para = |text: &str, section: Option<SectionProps>| {
+            let mut p = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            p.props = ParaProps {
+                style: Some("SpacingA".into()),
+                space_before: Some(0.0),
+                space_after: Some(10.0),
+                contextual_spacing: Some(true),
+                line_spacing: Some(LineSpacing::Exactly(24.0)),
+                ..Default::default()
+            };
+            p.section = section.map(Box::new);
+            p
+        };
+        let continuous = SectionProps { start: SectionStart::Continuous, ..Default::default() };
+        let mut body = vec![para("One", Some(SectionProps::default())), para("Two", Some(continuous))];
+        if framed {
+            let mut frame = para("Frame", None);
+            frame.props.frame = Some(TextFrame {
+                w: Some(100.0),
+                x: 80.0,
+                y: 300.0,
+                h_anchor: "page".into(),
+                v_anchor: "page".into(),
+                wrap: "around".into(),
+                ..Default::default()
+            });
+            body.push(frame);
+        }
+        body.push(para("Three", None));
+        let last = body.len() - 1;
+        d.body = body.into_iter().map(wordcraft_doc::para_block).collect();
+        d.last_section.start = SectionStart::NextPage;
+        let l = lay(&d);
+        let boxes = para_boxes(&l);
+        let (page, _, top, _) = boxes[last];
+        assert_eq!(page, 1, "framed={framed}: {boxes:?}");
+        assert!((top - l.pages[1].body.y).abs() < 0.01, "framed={framed}: text at {top}, body at {}", l.pages[1].body.y);
+    }
+}
+
 /// Endnotes placed at the end of a section stand between its closing paragraph and the next
 /// continuous section's first: a same-style paragraph with contextual spacing there doesn't rise
 /// by the space after above into the endnotes.

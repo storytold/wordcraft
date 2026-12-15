@@ -425,6 +425,8 @@ impl PageBuilder<'_> {
         self.cols = s.column_boxes();
         self.top = body_top;
         self.page_top = body_top;
+        // The paragraph above stayed on the page before.
+        self.prev_at_top = false;
         self.bottom = if self.web { f32::MAX / 8.0 } else { bottom };
         self.orig_bottom = self.bottom;
         self.y = self.top;
