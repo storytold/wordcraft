@@ -48,6 +48,19 @@ pub fn names_picture_files(text: &str) -> bool {
         })
 }
 
+fn check_picture_file(path: &Path) -> Result<(), String> {
+    // A clipboard path can name a pipe or device that reports no length and never ends.
+    let md = std::fs::metadata(path).ok();
+    let size = md.as_ref().map_or(0, |m| m.len());
+    if md.as_ref().is_some_and(|m| !m.is_file()) {
+        Err(format!("{} is not a regular file", path.display()))
+    } else if size > MAX_FILE_BYTES {
+        Err(format!("{} is larger than 200 MB", path.display()))
+    } else {
+        Ok(())
+    }
+}
+
 /// Insert the picture files among `files`. `None` when none of them is a picture, so the usual
 /// paste applies.
 fn paste_files(app: &mut WordApp, files: Vec<PathBuf>) -> Option<Result<Value, String>> {
@@ -57,25 +70,27 @@ fn paste_files(app: &mut WordApp, files: Vec<PathBuf>) -> Option<Result<Value, S
     }
     let mut r = Err(String::new());
     for path in files {
-        // A clipboard path can name a pipe or device that reports no length and never ends.
-        let md = std::fs::metadata(&path).ok();
-        let size = md.as_ref().map_or(0, |m| m.len());
-        r = if md.as_ref().is_some_and(|m| !m.is_file()) {
-            let e = format!("{} is not a regular file", path.display());
-            app.status(e.clone());
-            Err(e)
-        } else if size > MAX_FILE_BYTES {
-            let e = format!("{} is larger than 200 MB", path.display());
-            app.status(e.clone());
-            Err(e)
-        } else {
-            app.execute("insert.picture", json!({"path": path.to_string_lossy()}))
+        r = match check_picture_file(&path) {
+            Ok(()) => app.execute("insert.picture", json!({"path": path.to_string_lossy()})),
+            Err(e) => {
+                app.status(e.clone());
+                Err(e)
+            }
         };
         if r.is_err() {
             break;
         }
     }
     Some(r)
+}
+
+/// Preview inserting the captured picture files on a cloned [`wordcraft_engine::Session`].
+pub(crate) fn preview_captured_files(session: &mut wordcraft_engine::Session, files: &[PathBuf]) -> bool {
+    let files: Vec<&PathBuf> = files.iter().filter(|p| is_picture_file(p)).take(MAX_FILES).collect();
+    if files.is_empty() {
+        return false;
+    }
+    files.into_iter().all(|path| check_picture_file(path).is_ok() && session.run("insert.picture", &json!({"path": path.to_string_lossy()})).is_ok())
 }
 
 /// Insert the picture files captured when a menu opened, without rereading the clipboard.

@@ -1974,6 +1974,52 @@ fn context_menu_paste_snapshot_parity_and_toolbar_preview_regressions() {
     assert!(!pic_h.state().session.doc.body[0].as_para().unwrap().plain_text().contains("LATER_TEXT"));
 }
 
+/// #10939: Context-menu Picture paste preview for copied picture files (without text) must match
+/// committing those same picture files, inserting every PNG rather than only the first.
+#[test]
+fn context_menu_picture_paste_preview_matches_two_png_files_commit() {
+    use craft::platform::clipboard::{Clipboard, Flavor, MemoryClipboard, URI_LIST};
+
+    let dir = std::env::temp_dir().join(format!("wc-ctx-pic-preview-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let files: Vec<std::path::PathBuf> = (0..2).map(|i| dir.join(format!("{i}.png"))).collect();
+    for (i, path) in files.iter().enumerate() {
+        let rgba = vec![if i == 0 { 180 } else { 90 }; 4 * 4 * 4];
+        std::fs::write(path, crate::paste_picture::png_from_rgba(4, 4, rgba).unwrap()).unwrap();
+    }
+    let uris: String = files.iter().map(|p| format!("file://{}\r\n", p.display())).collect();
+    let mut clipboard = Clipboard::new(MemoryClipboard::default());
+    let _ = clipboard.write(&[Flavor::new(URI_LIST, uris.into_bytes())]).unwrap();
+
+    let mut h = crate::test_harness::builder_with(move || crate::test_harness::install_spec().clipboard(clipboard))
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hi ")), Default::default()),
+        );
+    steps(&mut h, 6);
+    let at = caret_point(&mut h, &Pos::body(0, 3));
+    right_click(&mut h, at);
+
+    let pic_pos = menu_entry(&h, "Paste").expect("Picture paste icon button for picture-files-only clipboard");
+    h.event(egui::Event::PointerMoved(pic_pos));
+    steps(&mut h, 3);
+    assert_eq!(h.state().canvas.command_previewed.as_ref().map(|(id, _)| id.as_str()), Some("edit.paste"));
+    let preview_doc = crate::canvas::page_doc(h.state()).clone();
+    assert_eq!(preview_doc.media.len(), 2, "preview must show both PNG pictures");
+    assert!(h.state().session.doc.media.is_empty(), "preview must not mutate the document");
+
+    click_at(&mut h, pic_pos);
+    steps(&mut h, 3);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(h.state().session.doc.media.len(), 2, "commit must insert both PNG pictures");
+    assert_eq!(h.state().session.doc, preview_doc, "preview document must match committed two-PNG result");
+}
+
 /// #10925: In a short viewport where neither above nor below the context menu fits the toolbar,
 /// the companion mini toolbar places beside the menu non-overlapping and inside the viewport; in
 /// RTL, both the mini toolbar and the Paste Options section align to the reading-start (right) edge.

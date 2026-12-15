@@ -120,7 +120,7 @@ impl ContextPasteState {
 
     /// Whether the clipboard holds a native bitmap/image file.
     pub(crate) fn has_picture(&self) -> bool {
-        self.snapshot.picture_png.is_some()
+        self.snapshot.picture_png.is_some() || !self.snapshot.picture_files.is_empty()
     }
 
     /// Whether the clipboard has anything pasteable.
@@ -812,9 +812,16 @@ fn paste_options_section(app: &mut WordApp, ui: &mut Ui, exiting: bool) -> bool 
             PasteChoice::Picture => app
                 .canvas
                 .context_paste
-                .as_mut()
-                .and_then(|st| st.ensure_picture_b64(&app.session))
-                .map(|data| ("insert.picture".to_string(), json!({"data": data}))),
+                .as_ref()
+                .and_then(ContextPasteState::picture_files_commit_params)
+                .map(|params| ("edit.paste".to_string(), params))
+                .or_else(|| {
+                    app.canvas
+                        .context_paste
+                        .as_mut()
+                        .and_then(|st| st.ensure_picture_b64(&app.session))
+                        .map(|data| ("insert.picture".to_string(), json!({"data": data})))
+                }),
         };
         if let Some(p) = preview {
             app.canvas.command_preview = Some(p);
@@ -1110,5 +1117,23 @@ mod tests {
         // 120 lines span well beyond 480 pt (multiple pages); unclipped height at 2x exceeds 2000 px.
         assert!(img.height() > 1600, "expected full multi-page height > 1600 px (not clamped to 480 pt), got {}x{}", img.width(), img.height());
         assert!(img.width() <= wordcraft_render::MAX_SIDE && img.height() <= wordcraft_render::MAX_SIDE);
+    }
+
+    #[test]
+    fn context_paste_state_counts_picture_files_without_bitmap_as_pasteable_picture() {
+        let state = ContextPasteState {
+            snapshot: crate::system_clipboard::ClipboardMenuSnapshot {
+                picture_files: vec![std::path::PathBuf::from("/tmp/large.png")],
+                ..Default::default()
+            },
+            has_table: false,
+            picture_b64: None,
+            preview: PreviewTracker::default(),
+        };
+        assert!(state.has_picture());
+        assert!(state.has_content());
+        assert!(!state.has_rich());
+        assert!(!state.has_text());
+        assert!(state.picture_files_commit_params().is_some());
     }
 }

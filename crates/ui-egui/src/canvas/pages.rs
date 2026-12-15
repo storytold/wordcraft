@@ -150,7 +150,16 @@ pub(super) fn shown_layout(app: &mut WordApp) -> std::sync::Arc<DocLayout> {
     {
         return l.clone();
     }
-    match app.session.preview_layout(&id, &params) {
+    let preview = if id == "edit.paste"
+        && params.get(crate::system_clipboard::CAPTURED_CLIPBOARD).and_then(serde_json::Value::as_bool) == Some(true)
+        && let Some(files) = params.get(crate::system_clipboard::CAPTURED_FILES).and_then(serde_json::Value::as_array)
+    {
+        let paths: Vec<std::path::PathBuf> = files.iter().filter_map(serde_json::Value::as_str).map(std::path::PathBuf::from).collect();
+        app.session.preview_layout_with(|copy| crate::paste_picture::preview_captured_files(copy, &paths))
+    } else {
+        app.session.preview_layout(&id, &params)
+    };
+    match preview {
         Some((doc, sel, l)) => {
             app.canvas.table_preview_layout = Some((key, doc, sel, l.clone()));
             l
