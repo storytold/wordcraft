@@ -161,6 +161,7 @@ impl WordApp {
             self.follow_screen_mode(out.screen_mode);
         }
         self.ribbon_dropped = out.dropped;
+        self.canvas.page_has_keys = self.canvas.focused(ui.ctx());
         // Keytips run outside the ribbon slots so legacy sequences and their hint still work when
         // no ribbon shows (Focus, Full Screen View) and anchor under the slim screen bar.
         let ribbon_visible =
