@@ -4185,6 +4185,7 @@ fn insert_page_break_commands_keep_selected_pictures_and_shapes() {
             s.sel = crate::Selection::caret(Pos::body(1, 0));
             if kind == "picture" {
                 run(&mut s, "insert.picture", json!({"data": crate::cmd::insert::base64_encode(&crate::tests::tiny_png()), "width": 50}));
+                s.sel = crate::Selection { anchor: Pos::body(1, 0), focus: Pos::body(1, OBJ.len_utf8()) };
             } else {
                 run(&mut s, "insert.shape", json!({"kind": "rectangle"}));
             }
