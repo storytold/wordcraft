@@ -717,6 +717,8 @@ fn edits_in_the_repeated_hour_stay_separate_changes() {
     // 1 November 2026, 01:30 EDT (05:30 UTC) and then 01:30 EST (06:30 UTC).
     for (now, text) in [(1_793_511_000, " One"), (1_793_514_600, " Two")] {
         TEST_NOW.with(|c| c.set(Some(now)));
+        // Distinct editing transactions: the repeated wall-clock time must not merge them.
+        s.close_typing();
         s.run("text.insert", &json!({"text": text})).unwrap();
     }
     assert_eq!(change_spans(&mut s), [("insert".into(), 6, 10), ("insert".into(), 10, 14)]);

@@ -89,6 +89,7 @@ impl Session {
     /// The counter fails closed: if it were ever exhausted (unreachable in practice), the
     /// document owner id advances too, so a cached IME context still cannot be reused.
     pub fn note_body_replaced(&mut self) {
+        self.revision_group = None;
         self.ime_body_epoch = match self.ime_body_epoch.checked_add(1) {
             Some(epoch) => epoch,
             None => {
@@ -332,9 +333,10 @@ impl Session {
     /// caret is still where the character was deleted: once it has been anywhere else, coming
     /// back does not bring it back (#6518). Assigning [`Self::sel`] directly skips this.
     pub fn set_selection(&mut self, sel: Selection) {
-        // A click elsewhere ends the change Next / Previous Change selected, as a caret command
-        // does: coming back to it is not navigating to it.
+        // Moving the caret ends both continuous typing and the navigated review target:
+        // coming back to the same place must not resume either one.
         if sel != self.sel {
+            self.revision_group = None;
             self.review_target = None;
         }
         self.sel = sel;

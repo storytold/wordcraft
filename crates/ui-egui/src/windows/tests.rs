@@ -1628,3 +1628,93 @@ fn a_click_in_a_window_that_kept_focus_runs_its_command_there() {
     assert_eq!(a.window_count(), 3);
     assert_eq!(text(&a), "Typed", "the new window shows the clicked window's document");
 }
+
+#[test]
+fn window_frames_keep_continuous_revisions_until_document_focus_changes() {
+    let mut rig = Rig::new();
+    let mut a = app("Background");
+    rig.frames(&mut a, 2);
+    a.run("file.new", json!({})).unwrap();
+    rig.frames(&mut a, 2);
+    let child = a.active_viewport();
+    let b = a.session.document_id();
+    a.run("review.trackChanges", json!({"value": true})).unwrap();
+    a.run("text.insert", json!({"text": "one", "raw": true})).unwrap();
+    rig.frames(&mut a, 2);
+    assert_eq!(a.session.document_id(), b);
+    a.run("text.insert", json!({"text": "two", "raw": true})).unwrap();
+    let insertions = |a: &WordApp| a.session.doc.revisions.iter().filter(|r| r.kind == wordcraft_doc::RevisionKind::Insert).count();
+    assert_eq!(insertions(&a), 1, "drawing both windows keeps the active typing group");
+    rig.focus(ViewportId::ROOT);
+    rig.frames(&mut a, 2);
+    rig.focus(child);
+    rig.frames(&mut a, 2);
+    assert_eq!(a.session.document_id(), b);
+    a.run("text.insert", json!({"text": "three", "raw": true})).unwrap();
+    assert_eq!(insertions(&a), 2, "a real focus switch ends the previous group");
+}
+
+#[test]
+fn same_document_window_focus_ends_revision_group_when_caret_changes() {
+    use wordcraft_doc::{Pos, RevisionKind};
+    use wordcraft_engine::Selection;
+    let mut rig = Rig::new();
+    let mut a = app("abcdef");
+    rig.frames(&mut a, 2);
+    a.session.set_selection(Selection::caret(Pos::body(0, 0)));
+    a.new_window();
+    rig.frames(&mut a, 2);
+    let child = a.active_viewport();
+    a.session.set_selection(Selection::caret(Pos::body(0, 4)));
+    rig.focus(ViewportId::ROOT);
+    rig.frames(&mut a, 2);
+    a.run("review.trackChanges", json!({"value": true})).unwrap();
+    a.run("text.insert", json!({"text": "x", "raw": true})).unwrap();
+    rig.frames(&mut a, 2);
+    a.run("text.insert", json!({"text": "y", "raw": true})).unwrap();
+    let insertions = |s: &Session| s.doc.revisions.iter().filter(|r| r.kind == RevisionKind::Insert).count();
+    assert_eq!(insertions(&a.session), 1, "drawing a different caret is passive");
+    rig.focus(child);
+    rig.frames(&mut a, 2);
+    rig.focus(ViewportId::ROOT);
+    rig.frames(&mut a, 2);
+    a.run("text.insert", json!({"text": "z", "raw": true})).unwrap();
+    assert_eq!(insertions(&a.session), 2, "focusing a different caret and returning ends the group");
+    let expected = text(&a);
+    let author = a.session.author.clone();
+    let bytes = serde_json::to_vec(&a.session.doc).unwrap();
+    drop(a);
+    drop(rig);
+    let mut reopened = Session::new(serde_json::from_slice(&bytes).unwrap());
+    reopened.author = author;
+    assert_eq!(reopened.doc.plain_text(StoryRef::Body), expected);
+    assert_eq!(insertions(&reopened), 2);
+    reopened.run("text.insert", &json!({"text": "resume", "raw": true})).unwrap();
+    let expected = reopened.doc.plain_text(StoryRef::Body);
+    let bytes = serde_json::to_vec(&reopened.doc).unwrap();
+    drop(reopened);
+    let mut again = Session::new(serde_json::from_slice(&bytes).unwrap());
+    assert_eq!(again.doc.plain_text(StoryRef::Body), expected);
+    assert_eq!(insertions(&again), 3);
+    let start = "resume".len();
+    again.set_selection(Selection { anchor: Pos::body(0, start), focus: Pos::body(0, start + 2) });
+    again.run("review.accept", &json!({})).unwrap();
+    again.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(again.doc.plain_text(StoryRef::Body), "xyabcdef", "the first group can be accepted independently after reopening");
+}
+
+#[test]
+fn same_document_window_focus_keeps_revision_group_at_unchanged_caret() {
+    let mut rig = Rig::new();
+    let mut a = app("");
+    rig.frames(&mut a, 2);
+    a.run("review.trackChanges", json!({"value": true})).unwrap();
+    a.run("text.insert", json!({"text": "one", "raw": true})).unwrap();
+    a.new_window();
+    rig.frames(&mut a, 2);
+    rig.focus(ViewportId::ROOT);
+    rig.frames(&mut a, 2);
+    a.run("text.insert", json!({"text": "two", "raw": true})).unwrap();
+    assert_eq!(a.session.doc.revisions.len(), 1, "focusing an unchanged caret keeps the group");
+    assert_eq!(text(&a), "onetwo");
+}
