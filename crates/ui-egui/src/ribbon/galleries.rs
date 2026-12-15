@@ -17,7 +17,7 @@ use craft::ui::runtime::env::Env;
 use craft::ui::tile_grid::{CaptionPlace, GridZoom, Tile, TileGrid};
 use egui::{Color32, ColorImage, Pos2, Ui};
 use serde_json::json;
-use wordcraft_doc::props::{CharProps, DEFAULT_FONT_SIZE};
+use wordcraft_doc::props::CharProps;
 use wordcraft_doc::{Block, Document, Paragraph, Table, para_block};
 
 use super::common::{body_gallery, gallery_rows};
@@ -43,8 +43,11 @@ const SHAPE_COLUMNS: usize = 5;
 const WORDART_COLUMNS: usize = 4;
 /// Style sets shown in the Design tab's gallery, in order.
 const STYLE_SETS: [&str; 7] = ["default", "basic", "lines", "shaded", "casual", "centered", "minimalist"];
-/// Width of a large 17:12 gallery thumbnail, in points.
+/// Paper behind the letters, in points. The rest of the tile holds the style name.
 const STYLE_TILE_W: f32 = 68.0;
+const STYLE_TILE_H: f32 = 31.0;
+/// Match the built-in Heading 1 sample across the gallery.
+const STYLE_SAMPLE_PT: f32 = 20.0;
 
 /// The interface mode, read once per gallery.
 fn interface_mode(ui: &Ui) -> Mode {
@@ -59,38 +62,49 @@ fn blank_image() -> ColorImage {
     ColorImage::filled([1, 1], Color32::TRANSPARENT)
 }
 
-/// Trim only blank paper. The gallery fits a wider sample (for example a translated
-/// run in a wide font) into the same tile without losing the last letter.
+/// Centre on visible ink, keeping extra room for wide fonts and tall marks.
+/// The gallery scales the resulting image uniformly into the available space.
 fn fit_style_sample(img: ColorImage, ppp: f32) -> ColorImage {
     let [w, h] = img.size;
     let Some(&paper) = img.pixels.first() else { return img };
-    let (mut left, mut right) = (w, 0_usize);
-    for row in img.pixels.chunks_exact(w) {
+    let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
+    for (y, row) in img.pixels.chunks_exact(w).enumerate() {
         if let Some(first) = row.iter().position(|&px| px != paper) {
             left = left.min(first);
             right = right.max(row.iter().rposition(|&px| px != paper).unwrap_or(first) + 1);
+            top = top.min(y);
+            bottom = y + 1;
         }
     }
-    let margin = (ppp.ceil().max(1.0) as usize).min(w);
-    let tile = (STYLE_TILE_W * ppp).round().max(1.0) as usize;
-    let width = tile.max(right.saturating_sub(left) + 2 * margin).min(w);
-    let start = left.saturating_sub(margin).min(w - width);
-    img.region_by_pixels([start, 0], [width, h])
+    let centred = |start: usize, end: usize, points: f32, limit: usize| {
+        let padding = (2.0 * ppp).ceil() as usize;
+        let size = ((points * ppp).round() as usize).max(end.saturating_sub(start) + padding).min(limit);
+        let origin = ((start + end).saturating_sub(size) / 2).min(limit - size);
+        (origin, size)
+    };
+    let (x, width) = centred(left, right, STYLE_TILE_W, w);
+    let (y, height) = centred(top, bottom, STYLE_TILE_H, h);
+    img.region_by_pixels([x, y], [width, height])
 }
 
-/// A Styles gallery tile. Only the sample run gets a common size, including complex scripts.
+/// The gallery shows the style's character formatting on plain paper. Paragraph
+/// borders, shading and indents must not affect the size or position of the letters.
 pub(crate) fn style_tile_image(doc: &Document, id: &str, ppp: f32, dark_page: bool, dark: bool) -> ColorImage {
-    // Sample letters in the interface's script (`АаБбВвГг` in Russian).
-    let sample = CharProps { size: Some(DEFAULT_FONT_SIZE), size_cs: Some(DEFAULT_FONT_SIZE), ..Default::default() };
-    let mut p = Paragraph::with_text(tl!("AaBbCcDd"), sample).styled(id);
+    let mut sample = doc.styles.default_chr.clone();
+    for style in doc.styles.chain(id) {
+        sample.overlay(&style.chr);
+    }
+    sample.size = Some(STYLE_SAMPLE_PT);
+    sample.size_cs = Some(STYLE_SAMPLE_PT);
+
+    // Fit five letters (AaBbC) at heading size without splitting a translated cluster.
+    let text = tl!("AaBbCcDd");
+    let letters = wordcraft_doc::cluster::cluster_starts(text).get(5).and_then(|&end| text.get(..end)).unwrap_or(text);
+    let mut p = Paragraph::with_text(letters, sample);
+    p.props.align = Some(wordcraft_doc::Align::Center);
     p.props.space_before = Some(0.0);
-    p.props.align = Some(wordcraft_doc::Align::Left);
-    // Keep hanging indents (bullets) but start the first line at the tile's left edge.
-    let first = doc.styles.resolve_para(&p.props).indent_first;
-    p.props.indent_left = Some(if first.is_finite() { (-first).max(0.0) } else { 0.0 });
-    p.props.borders = None;
-    p.props.shading = None;
-    let Some(img) = style_snippet(doc, p, 220.0, 30.0, ppp, 1.0, dark_page) else { return blank_image() };
+    // Leave paper around the line so the crop can centre on the ink in either direction.
+    let Some(img) = style_snippet(&Document::new(), p, 220.0, 40.0, ppp, 12.0, dark_page) else { return blank_image() };
     let mut img = fit_style_sample(img, ppp);
     if dark && !dark_page {
         dim(&mut img);
@@ -421,6 +435,32 @@ mod tests {
     }
 
     #[test]
+    fn style_sample_letters_are_large_and_centred() {
+        let doc = Document::new();
+        for ppp in [1.0, 1.5] {
+            for id in ["Normal", "NoSpacing", "Heading1"] {
+                let img = style_tile_image(&doc, id, ppp, false, false);
+                let paper = paper_color(&img);
+                let mut rows = img.pixels.chunks_exact(img.width());
+                let top = rows.position(|row| row.iter().any(|&px| px != paper)).expect("sample");
+                let bottom = rows.rev().position(|row| row.iter().any(|&px| px != paper)).expect("sample");
+                assert!(top.abs_diff(bottom) <= 1, "{id} has {top}px above and {bottom}px below at {ppp}x");
+                assert!((img.height() - top - bottom) as f32 >= 13.0 * ppp, "{id} letters are too small at {ppp}x");
+            }
+        }
+    }
+
+    #[test]
+    fn paragraph_shading_does_not_shrink_style_letters() {
+        let mut doc = Document::new();
+        let plain = style_tile_image(&doc, "Normal", 1.0, false, false);
+        Arc::make_mut(&mut doc.styles).get_mut("Normal").expect("built-in style").para.shading = Some(wordcraft_doc::Rgb(240, 212, 120));
+        let shaded = style_tile_image(&doc, "Normal", 1.0, false, false);
+        assert_eq!(shaded.size, plain.size);
+        assert!(shaded.pixels == plain.pixels);
+    }
+
+    #[test]
     fn wide_style_sample_keeps_its_last_letter() {
         let plain = Document::new();
         let mut wide = plain.clone();
@@ -452,7 +492,7 @@ mod tests {
         let inked: Vec<bool> = (0..w).map(|x| (0..h).any(|y| preview.pixels.get(y * w + x).is_some_and(|p| p.a() > 0 && p.r() < 160))).collect();
         let first = inked.iter().position(|&i| i).expect("the preview has text");
         let last = inked.iter().rposition(|&i| i).unwrap_or(first);
-        // "AaBbCcDd" begins at the left margin (1 point) and is whole: it is about 60 points wide.
+        // A hanging indent must not shift the sample out of the tile.
         assert!(first < 6, "the first line starts off the tile's left edge (ink from column {first})");
         assert!(last - first > 40, "the first line is cut off by the tile's left edge (ink {first}..{last})");
     }
