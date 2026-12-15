@@ -10449,6 +10449,26 @@ fn zoom_after_one_page_keeps_single_column() {
     run(&mut s, "view.pageWidth", json!({}));
     run(&mut s, "view.sideToSide", json!({}));
     assert!(!s.view.single_column);
+    run(&mut s, "view.vertical", json!({}));
+    assert!(s.view.single_column);
+    run(&mut s, "view.zoom", json!({"value": 50}));
+    assert!(s.view.fit.is_empty() && s.view.single_column);
+}
+
+#[test]
+fn opening_text_resets_percentage_zoom_regardless_of_page_layout() {
+    for layout in [None, Some("view.onePage"), Some("view.pageWidth")] {
+        let mut s = s();
+        if let Some(command) = layout {
+            run(&mut s, command, json!({}));
+        }
+        run(&mut s, "view.zoom", json!({"value": 40}));
+        assert_eq!(s.view.single_column, layout.is_some());
+
+        run(&mut s, "file.open", json!({"path": "note.txt", "data": "aGk="}));
+        assert!((s.view.zoom - 1.0).abs() < 1e-6, "previous layout: {layout:?}");
+        assert!(s.view.fit.is_empty() && !s.view.single_column);
+    }
 }
 
 /// Issue #995: One Page is saved with the document (`w:zoom`, like Word) and restored when it is
@@ -10481,6 +10501,21 @@ fn one_page_is_restored_when_the_document_is_reopened() {
     run(&mut s, "file.open", json!({"path": path}));
     assert!(s.view.fit.is_empty() && !s.view.single_column);
     assert!((s.view.zoom - 0.8).abs() < 1e-6);
+
+    // At 100% the file has no zoom entry. Vertical still belongs only to the current view.
+    run(&mut s, "view.vertical", json!({}));
+    run(&mut s, "view.zoom100", json!({}));
+    assert!(s.view.single_column);
+    run(&mut s, "file.save", json!({}));
+    run(&mut s, "file.closeDocument", json!({}));
+    // The view we open from must not supply the missing zoom.
+    run(&mut s, "view.vertical", json!({}));
+    run(&mut s, "view.zoom", json!({"value": 40}));
+    assert!(s.view.single_column && (s.view.zoom - 0.4).abs() < 1e-6);
+    run(&mut s, "file.open", json!({"path": path}));
+    assert!(s.doc.settings.zoom.is_none());
+    assert!((s.view.zoom - 1.0).abs() < 1e-6);
+    assert!(!s.view.single_column);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

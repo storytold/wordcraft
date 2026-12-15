@@ -987,7 +987,7 @@ fn export_refusal_shows_on_the_export_page() {
     h.run_steps(4);
     assert!(h.state().ui.backstage, "still on the Export page");
     assert!(err.contains("letter.xml already exists"), "{err}");
-    h.get_by_label(err.as_str());
+    assert!(page_text_exists(&h, err.as_str()), "the page says it");
     assert_eq!(std::fs::read_to_string(dir.join("letter.xml")).unwrap(), "taken", "nothing replaced");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1008,9 +1008,60 @@ fn export_refusal_shows_on_the_print_page() {
     h.run_steps(4);
     assert!(h.state().ui.backstage, "still on the Print page");
     assert!(err.contains("letter.xml already exists"), "{err}");
-    h.get_by_label(err.as_str());
+    assert!(page_text_exists(&h, err.as_str()), "the page says it");
     assert_eq!(std::fs::read_to_string(dir.join("letter.xml")).unwrap(), "taken", "nothing replaced");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The page's own text with this label, apart from the live region that repeats it.
+fn page_text_exists(h: &egui_kittest::Harness<'_, WordApp>, label: &str) -> bool {
+    use egui_kittest::kittest::NodeT;
+    h.query_all_by_label(label).any(|n| n.accesskit_node().data().live().is_none())
+}
+
+/// Whether a polite live region in the tree says exactly this.
+fn is_announced(h: &egui_kittest::Harness<'_, WordApp>, text: &str) -> bool {
+    use egui_kittest::kittest::NodeT;
+    h.query_all_by(|n| n.data().live() == Some(egui::accesskit::Live::Polite)).any(|n| n.accesskit_node().value().as_deref() == Some(text))
+}
+
+/// #10291: the exported format can be selected by keyboard and a browser write failure is
+/// exposed in the File page's tree while that page hides the status bar, and announced to
+/// screen readers since focus stays on the format button.
+#[test]
+fn web_export_reports_delivery_failure_on_the_file_page() {
+    for page in ["export", "print"] {
+        let files = Arc::new(ScriptedFiles::held().in_browser());
+        let mut h = file_page(app_with_files(&files), page);
+        let activate = |h: &mut egui_kittest::Harness<'_, WordApp>| {
+            h.get_by_label("PDF document (*.pdf)").focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(4);
+        };
+        activate(&mut h);
+        assert_eq!(files.requests().len(), 1, "a save was requested on {page}");
+        assert!(h.state().export_error.is_empty());
+        assert!(h.state().status.as_ref().is_none_or(|status| !status.text.starts_with("Exported")), "the save is still pending");
+        activate(&mut h);
+        assert_eq!(files.requests().len(), 1, "a second click does not overwrite the pending request");
+        let busy = h.state().export_error.clone();
+        assert!(!busy.is_empty());
+        assert!(page_text_exists(&h, &busy), "{page}: the page says it");
+        assert!(is_announced(&h, &busy), "{page}: the refusal is announced to screen readers");
+        files.answer(Picked::Failed("host refused".into()));
+        h.run_steps(4);
+        let error = h.state().export_error.clone();
+        assert!(error.contains("host refused"), "{page}: {error}");
+        assert!(page_text_exists(&h, &error), "{page}: the page says it");
+        assert!(is_announced(&h, &error), "{page}: the delivery failure is announced to screen readers");
+
+        activate(&mut h);
+        assert_eq!(files.requests().len(), 2, "retry on {page}");
+        files.answer(Picked::Cancelled);
+        h.run_steps(4);
+        assert!(!page_text_exists(&h, &error), "cancellation clears the previous export error");
+    }
 }
 
 /// A cancelled export dialog drops an earlier refusal: it is not news any more.

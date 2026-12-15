@@ -2,7 +2,7 @@
 
 > **Last reviewed:** 2026-10-12 · **Last updated:** 2026-12-04 · **Change:** trivial (Windows: a document window maximizes and goes full screen again, #8838); previously trivial (touchpad and mouse-wheel scroll speed preferences, Slow / Normal / Fast, #6146); previously trivial (newly opened window dimensions are constrained to fit available screen dimensions, #5871); previously trivial (print helpers erase loaded plaintext inputs before driver work, #5710); previously trivial (Windows print submissions use isolated helpers so a cancelled driver cannot block a retry, #5710); previously trivial (print cancellation remains available without a document; sending-boundary limitation clarified, #5710); previously trivial (a print job waiting on its driver can be cancelled, and quitting doesn't wait for it, #5710); previously trivial (the printer list no longer waits on printer drivers, #5710); previously trivial (Linux Read Aloud: a sentence a screen reader cuts off is said again); previously trivial (ink page lookup work, #3614); previously trivial (only the PDF sent to the printer has no link annotations; Save these pages as PDF keeps them, #4734); previously trivial (a document with links prints: the print job's PDF has no link annotations, #4734; previously trivial: Pen / stylus row: two-stroke and closed-head arrows; previously trivial: Pen / stylus row: ink, eraser and Ink to Shape incl. arrows landed; previously trivial: a window too big for its screen shrinks to fit when it opens, #1215; previously trivial: 32-bit Windows starts on OpenGL; previously major: first version) · **Target:** Microsoft Word (Microsoft 365) for Mac 16.113.4 and Word for Windows
 
-> **Printing update:** 2026-10-12 · direct desktop printing through craft-print; details below.
+> **Printing update:** 2026-12-11 · Desktop jobs request paper using the pagination of the printed text (#8443).
 
 Word is not a hardware-heavy app, but a few devices matter to its users: printers above all, then
 pens, microphones (Dictate) and speakers (Read Aloud), and displays.
@@ -28,6 +28,7 @@ File > Print offers 2, 4, 6, 9 or 16 logical pages per physical sheet side and l
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-11 | trivial | With Print Markup off, the first selected page determines the paper after tracked deletions have been hidden (#8443). |
 | 2026-12-04 | trivial | Windows: a document window maximizes (button, Win+Up, snap to the top) and goes full screen again (#8838, #8861); since v0.20.0 the window was sent back to its normal place after the system maximized it. Fixed in craft-libs#5339, repinned. |
 | 2026-11-09 | trivial | Touchpad and mouse-wheel scroll speed preferences (Slow, Normal, Fast): scales Wayland touchpad point input by default (4×) so swiping matches desktop speed, and scales mouse wheel line distance; File › Options › Advanced › Scrolling (#6146) |
 | 2026-11-07 | trivial | Newly opened secondary windows constrain their initial viewport dimensions to the monitor's usable area, preventing windows from exceeding screen width on scaled displays (#5871) |

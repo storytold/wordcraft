@@ -152,6 +152,9 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 
 ## Progress log
 
+- 2026-11-16: Tables: a repeated header row is no longer left alone at the foot of a page when every row has keep with next and can't split (#6870, follow-up to #1704). The first row fitted under the header there, then moved on with the rows kept to it, leaving the header behind; now the whole table starts on the next page. Readiness unchanged.
+
+- 2026-10-31: Layout: an empty numbered paragraph that closes a section before a continuous one still takes no room, but, as a list item, takes the automatic space after off the item above it (and a same-style one its contextual spacing), so the paragraph after it sits one line below the last item, as in Word; it sat 14 pt lower (#3976). Readiness unchanged.
 - 2026-11-17: Tables: a file with no default table style (no styles part, or none marked `w:default`) gives its tables no cell margins unless they or their style set some, as in Word (checked in Word 2013 mode) and its PDFs of the docxide-pdf fixtures; a cell that sets only its right margin no longer gets 5.4 pt on its left (a regression from #2434, docxide-pdf `case212`–`case219`; the reader change is craft-libs#1278).
 - 2026-11-17: Tables: a floating picture in front of the text counts in its cell's vertical alignment, as one behind it does, so a picture alone in a centred cell (merged down two rows in the report) stays inside the cell as in Word instead of running 9.6 pt over the next row (#6939). Readiness unchanged.
 
@@ -213,9 +216,11 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 - 2026-11-15: Native, built-in and web Insert/Change Picture choosers offer both TIFF extensions (`.tif`, `.tiff`) alongside other supported pictures; native drops, picked-file inbox dispatch and pasted picture paths recognize the same suffixes (#6704). TIFF decoding remains limited to supported compression.
 
 
+- 2026-11-18: Justified text: whether one more word fits on a line by shrinking its spaces now depends on how many spaces the line has, as in Word (measured in Word for Mac across three fonts, three sizes and 23 sweeps). A line of many short words no longer keeps a word that Word moves to the next line, which shifted every line after it. Readiness estimates unchanged.
 - 2026-11-18: At-least line spacing, off the document grid: a line of only pictures without a list label is as tall as the largest of the pictures, the font's height and the spacing, as in Word, instead of adding the paragraph mark's descent below them, which pushed everything after each such picture 2.4 pt lower in an 11 pt Georgia document. Readiness estimates unchanged.
 - 2026-11-27: Replace with curls a quote typed there when smart quotes are on, as typing does: finding `^034` and replacing with a typed `"` curls stray straight quotes in bulk; `^034` and `^039` stay straight, and a curly quote a typed `'` also finds is left and not counted (#7307).
 - 2026-11-15: Get the Missing Fonts. A document opened from a file that is missing fonts their publisher gives away (Microsoft's Aptos family, the default in recent Word documents; Cascadia Code and Mono) brings up a box naming each font, the font drawn instead, the publisher's download page and how to install the download, with Don't show this again. `font.missing` reports the same page, so agents get it without the box. WordCraft links to the page only; it downloads and bundles nothing.
+- 2026-11-08: Layout: a table cell's empty closing paragraph that has to go below the floating table it anchors (the table leaves no room beside or above it) adds no line below the table, as in Word; one that shows a number or bullet, paragraph shading or a visible border keeps its line; a float raised above text before it in the cell keeps the line; a float first in its cell counts as not raised (Word keeps it at the cell top; WordCraft still draws it slightly high). Readiness unchanged.
 - 2026-11-03: Tables: in a document from before Word 2013 (compatibility mode below 15), a start-aligned, non-floating table nested in a cell places its edge at its cell's text as in mode 15: offset by its indent plus half its left border's width, whatever its own cell margins, so its own cell margin insets its text. Measured in Word for Windows in modes 14 and 15: a 1.5 pt left line sits 0.75 pt in from the cell's text, 12.75 pt with a 12 pt indent. A left-to-right floating nested table placed without horizontal alignment still moves out by its margin (unverified in Word); a right-to-left nested table is also moved in by half its first row's last cell's left border, as in mode 15; an indent set only in a table style isn't applied yet, and centre- or end-aligned tables follow their alignment; a table outside cells (on the page, in a text box, header or footer) still moves out by its first cell's margin. Nested tables with cell padding (docxide-pdf `nested-autofit-padding-*`) had their text one margin too far left per level. Readiness unchanged.
 - 2026-10-31: DOCX: a Word 2007 locked canvas (`lc:lockedCanvas`, shapes, pictures and WordArt in a drawing in compatibility mode) is read as a group, so its circles and WordArt text show; before, only its first picture did (#5060). A WordArt warp on a text box inside a group is now drawn bent, as one on its own is. Readiness unchanged.
 - 2026-10-30: Track Changes: a list item deleted whole, text and paragraph mark, shows its number as deleted text, in the deletion's colour and with its mark (struck through by default, or caret, #, bold, italic, underline), and hides it with No Markup or when Track Changes Options hide deletions (#4828). Readiness unchanged.
@@ -1042,6 +1047,8 @@ MATH glyphs that reference the same construction now share its immutable variant
 
 ## Revision history
 
+> 2026-11-16 · Progress log: a repeated header row moves on with table rows kept with the next (#6870).
+>
 > 2026-11-17 · Progress log: a picture in front of the text counts in a cell's vertical alignment (#6939).
 >
 > 2026-11-17 · Progress log: Compare keeps the revised paragraphs' lists (#6900).
@@ -1057,6 +1064,8 @@ MATH glyphs that reference the same construction now share its immutable variant
 > 2026-11-08 · Progress log: turned inline pictures without a recorded effect extent keep their line to the frame, as in Word.
 >
 > 2026-12-06 · Progress log: Pasting tables keeps the author of a tracked cell merge held in earlier formatting (#9867).
+>
+> 2026-11-08 · A cell's empty end-of-cell paragraph below the floating table it anchors adds no line unless it shows a number or bullet, shading or a border, or its float was raised above text before it in the cell (docxide-pdf `nested-final-mark-*`); readiness unchanged.
 >
 > 2026-11-07 · Progress log: VML text boxes keep their text direction (#5193).
 > 2026-11-05 · Linux self-update ignores another program's AppImage variables (#5653); recorded in the progress log, readiness unchanged.
@@ -1078,6 +1087,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 | Date | Change | Summary |
 |---|---|---|
 | 2026-12-14 | minor | Deduplicated status lines, removed stray branch line, and synced Headline, By dimension, Features, Languages and Upcoming sections with `docs/target-app-parity.md`, `docs/roadmap.md` and main `5be69a2532` (v0.21.0); readiness estimates unchanged |
+| 2026-10-31 | trivial | Progress log: an empty list paragraph closing a continuous section takes Word's height (#3976) |
 | 2026-10-28 | trivial | headless MCP uses the system region for blank documents and text/Markdown/HTML imports, #4728; readiness estimates unchanged |
 | 2026-12-13 | trivial | Progress log: a page break gets a paragraph of its own (#3403) |
 | 2026-11-23 | trivial | Progress log: a double-click in a footnote or endnote selects the word (#6290) |
@@ -1094,11 +1104,13 @@ MATH glyphs that reference the same construction now share its immutable variant
 | 2026-10-30 | trivial | the Paste button is named "Paste" for screen readers, without macOS's key on other platforms; the status bar's Go To hint shows the platform's key |
 | 2026-11-23 | trivial | Progress log: the `\#` picture's sign items, quoted text and `x` placeholder (#6332) |
 | 2026-11-23 | trivial | Progress log: symbols that Unicode stands upright (▲ ※ ①) stand upright in vertical text (#6059) |
+| 2026-11-18 | trivial | Progress log: justified lines take one more word as Word does on lines of many spaces |
 | 2026-11-18 | trivial | Progress log: at-least spacing, a line of only pictures takes no descent below them |
 | 2026-10-28 | trivial | Equation editing refuses excessive nesting with atomic command failure; empty slots, native matrix/list arrays and table context count (#3618). |
 | 2026-11-04 | trivial | Explicit list IDs must be non-negative 32-bit JSON integers; malformed IDs no longer select, create or change another list (#5517). Omitted defaults, valid IDs and readiness estimates unchanged |
 | 2026-11-27 | trivial | Progress log: a quote typed in Replace with goes in curly when smart quotes are on (#7307) |
 | 2026-11-27 | trivial | Progress log: in older documents, tabs behind a float keep their text on the row |
+| 2026-11-20 | trivial | Progress log: tracked text in revision colours keeps its legacy font effects under WordArt (#2534) |
 | 2026-11-18 | trivial | DOCX validation reports undeclared binary tombstones in coverage notes when relationship discovery establishes that no relationship targets the part. |
 | 2026-11-18 | trivial | DOCX validation excludes the content-type manifest from main-part cardinality and reports untargeted ordinary document parts in coverage when one ordinary main is established. |
 | 2026-11-18 | trivial | DOCX validation warns on an image signature mismatch when the image is unused or can be decoded in another raster format. Used, unusable images retain their error. |
