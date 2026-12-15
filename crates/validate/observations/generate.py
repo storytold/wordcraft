@@ -1376,6 +1376,18 @@ def span_manifest_self_test(lib, span_sources, root):
         assert f'#[path = "{target}"]' in source, f'G2 leading-.. control moved: {path}'
         assert read_fn_spans(['fn_spans', source, None, path, span_sources])[2] is False, f'G2 leading .. in {path}'
 
+    # m-1: a request directed at a companion is admitted only when the
+    # snapshot's src/lib.rs is the root pinned for the tree it claims.
+    child = 'src/zip_name_tests.rs'
+    text = span_sources['src/lib.rs']
+    index = next(i for i in range(len(text) // 2, len(text)) if text[i].isascii() and text[i].isalpha())
+    for label, parent in (('one-byte drift', text[:index] + text[index].swapcase() + text[index + 1:]),
+                          ('appended item', text + '\nmacro_rules! go { () => {}; }\n'), ('absent', None)):
+        snapshot = dict(span_sources, **{'src/lib.rs': parent})
+        if parent is None:
+            del snapshot['src/lib.rs']
+        assert read_fn_spans(['fn_spans', span_sources[child], None, child, snapshot])[2] is True, f'm-1 root {label}'
+
     # M-1: the snapshot hashes the bytes rustc compiles. A CR or CRLF where a
     # pinned file has LF changes the hash and refuses; restoring LF admits.
     with tempfile.TemporaryDirectory() as scratch:

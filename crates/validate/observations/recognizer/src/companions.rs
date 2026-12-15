@@ -17,6 +17,9 @@ const MANIFEST: &str = include_str!("../span-companions.manifest");
 
 #[derive(Default)]
 pub(crate) struct Tree {
+    // The library root this tree was measured from. A request directed at a
+    // companion is admitted only when the snapshot's root matches it too.
+    root: Option<(String, SourceHash)>,
     files: HashMap<String, SourceHash>,
     // (parent, included) -> children, as measured from the traversal.
     edges: HashMap<(String, bool), Vec<String>>,
@@ -62,6 +65,12 @@ impl Manifest {
                         return Err(bad());
                     }
                 }
+                ["root", hash, path] => {
+                    let hash = parse_hash(hash).ok_or_else(bad)?;
+                    if tree.root.replace(((*path).to_owned(), hash)).is_some() {
+                        return Err(bad());
+                    }
+                }
                 ["edge", parent, kind @ ("mod" | "include"), child] => {
                     tree.edges.entry(((*parent).to_owned(), *kind == "include")).or_default().push((*child).to_owned());
                 }
@@ -78,7 +87,9 @@ impl Manifest {
 
     // `root` is the requested file. `root_text` is Some for a request directed
     // at a file other than the library root: that file is itself a companion
-    // and must be pinned too. `reached` lists the edges the root followed.
+    // and must be pinned too, and the snapshot's library root must match the
+    // tree's pinned root, so a child cannot claim a tree whose parent it
+    // does not have. `reached` lists the edges the root followed.
     pub(crate) fn admits(&self, root: &Path, root_text: Option<&str>, reached: &[(PathBuf, bool)], sources: &Map<String, Value>) -> bool {
         let Some(root) = root.to_str() else { return false };
         let Some(reached) = reached.iter().map(|(path, included)| Some((path.to_str()?, *included))).collect::<Option<Vec<_>>>() else {
@@ -92,8 +103,14 @@ impl Manifest {
         };
         let root_hash = root_text.map(|text| sha256(text.as_bytes()));
         self.trees.iter().any(|tree| {
-            if root_hash.is_some_and(|hash| tree.files.get(root) != Some(&hash)) {
-                return false;
+            if let Some(hash) = root_hash {
+                if tree.files.get(root) != Some(&hash) {
+                    return false;
+                }
+                let Some((parent, pinned)) = &tree.root else { return false };
+                if hash_of(parent).as_ref() != Some(pinned) {
+                    return false;
+                }
             }
             let mut pending = Vec::new();
             for (child, included) in &reached {
@@ -144,10 +161,12 @@ mod tests {
     #[test]
     fn trees_do_not_mix_and_closure_drift_refuses() {
         let manifest = Manifest::parse(&format!(
-            "tree a\nfile {} src/x.rs\nfile {} src/y.rs\nedge src/lib.rs mod src/x.rs\nedge src/x.rs mod src/y.rs\n\
-             tree b\nfile {} src/x.rs\nfile {} src/y.rs\nedge src/lib.rs mod src/x.rs\nedge src/x.rs mod src/y.rs\n",
+            "tree a\nroot {} src/lib.rs\nfile {} src/x.rs\nfile {} src/y.rs\nedge src/lib.rs mod src/x.rs\nedge src/x.rs mod src/y.rs\n\
+             tree b\nroot {} src/lib.rs\nfile {} src/x.rs\nfile {} src/y.rs\nedge src/lib.rs mod src/x.rs\nedge src/x.rs mod src/y.rs\n",
+            hex("la"),
             hex("xa"),
             hex("ya"),
+            hex("lb"),
             hex("xb"),
             hex("yb"),
         ))
@@ -162,9 +181,21 @@ mod tests {
         assert!(!manifest.admits(lib, None, &[(PathBuf::from("src/x.rs"), true)], &sources(&[("src/x.rs", "xa"), ("src/y.rs", "ya")])));
         let child = Path::new("src/x.rs");
         let to_y = [(PathBuf::from("src/y.rs"), false)];
-        assert!(manifest.admits(child, Some("xa"), &to_y, &sources(&[("src/y.rs", "ya")])));
-        assert!(!manifest.admits(child, Some("xA"), &to_y, &sources(&[("src/y.rs", "ya")])));
-        assert!(!manifest.admits(child, Some("xa"), &to_y, &sources(&[("src/y.rs", "yb")])));
+        assert!(manifest.admits(child, Some("xa"), &to_y, &sources(&[("src/lib.rs", "la"), ("src/y.rs", "ya")])));
+        assert!(!manifest.admits(child, Some("xA"), &to_y, &sources(&[("src/lib.rs", "la"), ("src/y.rs", "ya")])));
+        assert!(!manifest.admits(child, Some("xa"), &to_y, &sources(&[("src/lib.rs", "la"), ("src/y.rs", "yb")])));
+        // #10829 m-1: the child's tree must also match the snapshot's root.
+        for root in [None, Some("lb"), Some("lA")] {
+            let mut snapshot = sources(&[("src/y.rs", "ya")]);
+            if let Some(root) = root {
+                snapshot.insert("src/lib.rs".into(), json!(root));
+            }
+            assert!(!manifest.admits(child, Some("xa"), &to_y, &snapshot), "{root:?}");
+        }
+        // A tree without a pinned root admits no child-directed request.
+        let rootless = Manifest::parse(&format!("tree a\nfile {} src/x.rs\n", hex("xa"))).unwrap();
+        assert!(!rootless.admits(child, Some("xa"), &[], &sources(&[("src/lib.rs", "la")])));
+        assert!(rootless.admits(lib, None, &[], &sources(&[])));
     }
 
     #[test]
@@ -176,6 +207,8 @@ mod tests {
             "tree a\nedge src/lib.rs mod src/x.rs\n",
             "tree a\nedge src/lib.rs use src/x.rs\n",
             "tree a\ntree a\n",
+            "root 00 src/lib.rs\n",
+            &format!("tree a\nroot {} src/lib.rs\nroot {} src/lib.rs\n", hex("la"), hex("la")),
         ] {
             assert!(Manifest::parse(text).is_err(), "{text}");
         }
