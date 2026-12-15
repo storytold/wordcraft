@@ -8,7 +8,7 @@ use super::{
 use wordcraft_doc::para::OBJ;
 
 /// Compare and Combine take the same settings.
-pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
+pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character, and each Han or kana character, which is a word of its own, unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
 
 /// What Compare / Combine compares (the More >> settings of Word's dialog).
 struct CompareOptions {
@@ -21,7 +21,8 @@ struct CompareOptions {
     /// Changed paragraphs are compared character by character (else word by word).
     characters: bool,
     /// The caller asked for word level explicitly (`"level": "word"`), so the
-    /// mostly-CJK default in `word_diff` must not switch a paragraph to characters.
+    /// mostly-CJK default in `word_diff` must not switch a paragraph to characters, nor split
+    /// Han and kana into words of their own.
     word_level_explicit: bool,
 }
 
@@ -61,7 +62,8 @@ const MAX_CHAR_DIFF: usize = 2000;
 /// [`MAX_CHAR_DIFF`] characters, it falls back to word-level diff for that paragraph, surfaces the
 /// fallback count in `"characterFallback"`, and includes `"level"` in `"notHonoured"`. Without an
 /// explicit level, a paired paragraph mostly made of CJK characters diffs character by character
-/// (CJK text has no word spaces to tokenise on), unless `"level": "word"` was given explicitly. When a
+/// (CJK text has no word spaces to tokenise on), and in any other paragraph within [`MAX_CHAR_DIFF`]
+/// each Han or kana character is a word of its own, unless `"level": "word"` was given explicitly. When a
 /// same-text table has media changes but an incompatible layout or exceeds [`wordcraft_doc::table::MAX_TABLE_DEPTH`],
 /// structural table replacement is deferred and `"tables"` is listed in `"notHonoured"`.
 pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
@@ -1888,11 +1890,30 @@ struct WordBuilder<'a> {
     cur_run_len: usize,
     cur_run_props: Option<&'a CharProps>,
     characters: bool,
+    /// Each Han or kana character is a word of its own ([`cjk_letter`]).
+    split_cjk: bool,
 }
 
 impl<'a> WordBuilder<'a> {
-    fn new(source: &'a str, characters: bool) -> Self {
-        Self { source, tokens: Vec::new(), span: None, owned: String::new(), runs: Vec::new(), cur_run_len: 0, cur_run_props: None, characters }
+    fn new(source: &'a str, characters: bool, split_cjk: bool) -> Self {
+        Self {
+            source,
+            tokens: Vec::new(),
+            span: None,
+            owned: String::new(),
+            runs: Vec::new(),
+            cur_run_len: 0,
+            cur_run_props: None,
+            characters,
+            split_cjk,
+        }
+    }
+
+    /// Whether `c` is a word of its own: a Han or kana character, or CJK punctuation that no word
+    /// is open for (after Han or kana, or a space). Punctuation right after a Latin word stays with
+    /// it, as ASCII punctuation does ("budget：", #10471).
+    fn alone(&self, c: char) -> bool {
+        self.split_cjk && (cjk_letter(c) || (cjk_mark(c) && self.span.is_none() && self.owned.is_empty()))
     }
 
     fn record_run_char(&mut self, byte_len: usize, props: &'a CharProps) {
@@ -1909,6 +1930,10 @@ impl<'a> WordBuilder<'a> {
     }
 
     fn push_source_char(&mut self, off: usize, c: char, props: &'a CharProps) {
+        let alone = self.alone(c);
+        if alone {
+            self.finish_word();
+        }
         self.record_run_char(c.len_utf8(), props);
         let end = off + c.len_utf8();
         if self.owned.is_empty() {
@@ -1926,12 +1951,16 @@ impl<'a> WordBuilder<'a> {
         } else {
             self.owned.push(c);
         }
-        if self.characters || c == ' ' {
+        if self.characters || c == ' ' || alone {
             self.finish_word();
         }
     }
 
     fn push_synthetic_char(&mut self, c: char, props: &'a CharProps) {
+        let alone = self.alone(c);
+        if alone {
+            self.finish_word();
+        }
         self.record_run_char(c.len_utf8(), props);
         if self.owned.is_empty()
             && let Some((span_start, span_end)) = self.span.take()
@@ -1940,7 +1969,7 @@ impl<'a> WordBuilder<'a> {
             self.owned.push_str(s);
         }
         self.owned.push(c);
-        if self.characters || c == ' ' {
+        if self.characters || c == ' ' || alone {
             self.finish_word();
         }
     }
@@ -2039,9 +2068,11 @@ fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, op
 }
 
 /// Words with the spaces after them ("The ", "cat "), or single characters, and the objects
-/// between them. Objects with text (fields, equations…) count as their text.
-fn tokens<'a>(p: &'a Paragraph, characters: bool) -> Vec<Tok<'a>> {
-    let mut builder = WordBuilder::new(&p.text, characters);
+/// between them. Objects with text (fields, equations…) count as their text. With `split_cjk`,
+/// each Han or kana character is a word of its own, as Chinese and Japanese put no spaces between
+/// words (#10915).
+fn tokens<'a>(p: &'a Paragraph, characters: bool, split_cjk: bool) -> Vec<Tok<'a>> {
+    let mut builder = WordBuilder::new(&p.text, characters, split_cjk);
     let mut objects = p.objects.iter();
     let mut runs = p.run_ranges();
     let mut run = runs.next();
@@ -2076,10 +2107,22 @@ fn tokens<'a>(p: &'a Paragraph, characters: bool) -> Vec<Tok<'a>> {
 
 #[cfg(test)]
 pub(super) fn token_borrowing_stats(p: &Paragraph, characters: bool) -> (usize, usize, usize, usize) {
-    let toks = tokens(p, characters);
+    let toks = tokens(p, characters, false);
     let borrowed = toks.iter().filter(|t| matches!(t, Tok::Text { text: Cow::Borrowed(_), .. })).count();
     let single_run = toks.iter().filter(|t| matches!(t, Tok::Text { runs: TokRuns::Single(_), .. })).count();
     (toks.len(), borrowed, single_run, std::mem::size_of::<Tok<'_>>())
+}
+
+/// The text of each word-level token of `p`, an object without text as U+FFFC.
+#[cfg(test)]
+pub(super) fn token_texts(p: &Paragraph, split_cjk: bool) -> Vec<String> {
+    tokens(p, false, split_cjk)
+        .iter()
+        .map(|t| match t {
+            Tok::Text { text, .. } => text.to_string(),
+            Tok::Obj(..) => OBJ.to_string(),
+        })
+        .collect()
 }
 
 fn tok_props(t: Option<&Tok<'_>>, fallback: &CharProps) -> CharProps {
@@ -2112,6 +2155,32 @@ fn tok_key<'a>(t: &'a Tok<'_>, parts: &BTreeMap<u32, wordcraft_doc::Part>, opts:
         Tok::Text { text, .. } => Key::Text(if opts.case && opts.white_space { Cow::Borrowed(text.as_ref()) } else { Cow::Owned(opts.key(text)) }),
         Tok::Obj(o, _) => obj_key(parts, o),
     }
+}
+
+/// Whether `c` is a Han or kana character (bopomofo too), which Chinese and Japanese write with
+/// no spaces between words. Hangul is not: Korean puts spaces between words.
+fn cjk_letter(c: char) -> bool {
+    matches!(c,
+        '\u{2E80}'..='\u{2FDF}' // radicals
+        | '\u{3005}'..='\u{3007}' // iteration mark, closing mark, ideographic zero
+        | '\u{3021}'..='\u{3029}' // Hangzhou numerals
+        | '\u{3038}'..='\u{303B}' // Hangzhou numerals, vertical iteration mark
+        | '\u{3040}'..='\u{30FF}' // hiragana, katakana
+        | '\u{3100}'..='\u{312F}' // bopomofo
+        | '\u{31A0}'..='\u{31BF}' // bopomofo extended
+        | '\u{31F0}'..='\u{31FF}' // katakana phonetic extensions
+        | '\u{3400}'..='\u{4DBF}' // extension A
+        | '\u{4E00}'..='\u{9FFF}' // unified ideographs
+        | '\u{F900}'..='\u{FAFF}' // compatibility ideographs
+        | '\u{FF66}'..='\u{FF9F}' // half-width katakana
+        | '\u{20000}'..='\u{3FFFF}' // extensions B and later
+    )
+}
+
+/// Whether `c` is CJK punctuation or a full-width symbol: a CJK character that is neither Han, kana
+/// nor a letter or digit (Hangul, full-width Latin letters and digits stay in words).
+fn cjk_mark(c: char) -> bool {
+    wordcraft_fonts::is_cjk(c) && !cjk_letter(c) && !c.is_alphanumeric()
 }
 
 /// Returns `true` if paragraph `p` contains more characters than `limit`.
@@ -2153,7 +2222,8 @@ fn para_mostly_cjk(p: &Paragraph) -> bool {
 /// to `ctx.opts.characters`. When character-level diff is requested but either paragraph exceeds
 /// [`MAX_CHAR_DIFF`] characters, falls back to word-level diff and increments `ctx.char_fallbacks`
 /// so callers can discover the fallback. Paired paragraphs that are both mostly CJK also use
-/// character-level diffing when within [`MAX_CHAR_DIFF`], unless word level was asked for.
+/// character-level diffing when within [`MAX_CHAR_DIFF`], unless word level was asked for, and
+/// other paired paragraphs within it split their Han and kana into words of their own.
 fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>) -> Paragraph {
     let chars = if ctx.opts.characters {
         if para_exceeds_char_limit(a, MAX_CHAR_DIFF) || para_exceeds_char_limit(b, MAX_CHAR_DIFF) {
@@ -2170,7 +2240,13 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             && para_mostly_cjk(b)
     };
     let plain_revised = ctx.plain_revised;
-    let (ta, tb) = (tokens(a, chars), tokens(b, chars));
+    // At the default word level, a paragraph not mostly CJK still splits its Han and kana into
+    // characters: a run of them has no spaces, so as one word a one-character edit marked the whole
+    // run and the Latin text attached to it (#10915). Past [`MAX_CHAR_DIFF`] it stays whole, so the
+    // comparison table stays as small as the character fallback keeps it.
+    let split_cjk =
+        !chars && !ctx.opts.word_level_explicit && !para_exceeds_char_limit(a, MAX_CHAR_DIFF) && !para_exceeds_char_limit(b, MAX_CHAR_DIFF);
+    let (ta, tb) = (tokens(a, chars, split_cjk), tokens(b, chars, split_cjk));
     let (ka, kb): (Vec<_>, Vec<_>) =
         { (ta.iter().map(|t| tok_key(t, &doc.parts, ctx.opts)).collect(), tb.iter().map(|t| tok_key(t, &doc.parts, ctx.opts)).collect()) };
     let ops = lcs_ops(&ka, &kb, ctx.budget);

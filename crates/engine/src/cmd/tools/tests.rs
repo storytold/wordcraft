@@ -3717,6 +3717,21 @@ fn compare_tokens_borrow_source_text_and_char_props_without_cloning() {
     assert!(compared.run_ranges().any(|(r, c)| c.ins.is_some() && compared.text[r].contains("other")));
 }
 
+/// A field's text splits into Han characters as the paragraph's own text does (#10915).
+#[test]
+fn compare_splits_the_cjk_text_of_a_field_into_characters() {
+    let mut p = Paragraph::with_text("see 見る", CharProps::default());
+    let field =
+        InlineObject::Field { instr: "REF x".into(), result: "第3章".into(), locked: false, dirty: false, code: false, form: String::new() };
+    let _ = p.insert_object(4, field, &CharProps::default());
+    assert_eq!(super::token_texts(&p, true), ["see ", "第", "3", "章", "見", "る"]);
+    assert_eq!(super::token_texts(&p, false), ["see ", "第3章見る"]);
+    // CJK punctuation is a word of its own after Han or kana and after a space, and stays with a
+    // Latin word before it. Full-width digits and Hangul stay words.
+    let p = Paragraph::with_text("下午。 「Wordcraft」：２０２６年 회의는", CharProps::default());
+    assert_eq!(super::token_texts(&p, true), ["下", "午", "。", " ", "「", "Wordcraft」：２０２６", "年", " ", "회의는"]);
+}
+
 /// A Latin paragraph that merely contains a full-width colon and a short CJK name must still
 /// diff by word: the changed word is marked whole, not split into sub-word fragments (#10471).
 #[test]
@@ -3761,4 +3776,48 @@ fn compare_explicit_word_level_is_honoured_for_cjk_paragraphs() {
     assert!(deleted.contains("三"), "the original paragraph is deleted as one word, got {deleted:?}");
     assert!(inserted.contains("四"), "the revised paragraph is inserted as one word, got {inserted:?}");
     assert!(!unmarked.contains("会议"), "word level leaves no character-matched fragment unmarked, got {unmarked:?}");
+}
+
+/// At the default level, a paragraph that mixes CJK with Latin text but is not mostly CJK is
+/// still diffed by word, and each Han or kana character is a word of its own: a one-character
+/// edit no longer marks the whole CJK run and the Latin text attached to it (#10915). Latin words,
+/// numbers and the punctuation attached to them stay whole. Hangul in a paragraph not mostly CJK
+/// stays word by word, as Korean puts spaces between words. A paragraph past the character diff
+/// limit keeps its CJK runs whole.
+#[test]
+fn compare_mixed_cjk_and_latin_paragraphs_mark_only_the_changed_characters() {
+    let compare = |original: &str, revised: &str| {
+        let mut s = Session::new(Document::from_text(original));
+        s.run("review.compare", &json!({"text": revised})).unwrap();
+        let p = s.doc.body[0].as_para().unwrap().clone();
+        let marked = |pick: fn(&wordcraft_doc::CharProps) -> bool| -> String {
+            p.run_ranges().filter(|(_, c)| pick(c)).map(|(r, _)| p.text[r].to_string()).collect()
+        };
+        (marked(|c| c.del.is_some()), marked(|c| c.ins.is_some()), marked(|c| c.ins.is_none() && c.del.is_none()))
+    };
+
+    // A date: the number is a word, the CJK unit after it a character.
+    let (deleted, inserted, unmarked) = compare("2026年12月14日", "2026年12月15日");
+    assert_eq!((deleted.as_str(), inserted.as_str()), ("14", "15"), "unmarked {unmarked:?}");
+    assert_eq!(unmarked, "2026年12月日");
+
+    // Product names in Japanese text: only the changed ending is marked.
+    let (deleted, inserted, unmarked) =
+        compare("WordcraftのCompare機能でDOCXファイルを比較します。", "WordcraftのCompare機能でDOCXファイルを比較しました。");
+    assert_eq!((deleted.as_str(), inserted.as_str()), ("す", "した"), "unmarked {unmarked:?}");
+    assert_eq!(unmarked, "WordcraftのCompare機能でDOCXファイルを比較しま。");
+
+    // An English sentence added after a Chinese one leaves the Chinese one unmarked.
+    let (deleted, inserted, unmarked) = compare("会议改到周三下午。", "会议改到周三下午。 Please confirm by email tomorrow.");
+    assert_eq!((deleted.as_str(), inserted.as_str(), unmarked.as_str()), ("", " Please confirm by email tomorrow.", "会议改到周三下午。"));
+
+    // A Korean word changed in a mostly Latin paragraph is marked whole.
+    let (deleted, inserted, _) =
+        compare("The meeting 회의는 수요일 moved to next week as planned.", "The meeting 회의는 목요일 moved to next week as planned.");
+    assert_eq!((deleted.as_str(), inserted.as_str()), ("수요일 ", "목요일 "));
+
+    // Past the limit of 2000 characters, the run stays one word, as before.
+    let tail = "word ".repeat(450);
+    let (deleted, inserted, _) = compare(&format!("2026年12月14日 {tail}"), &format!("2026年12月15日 {tail}"));
+    assert_eq!((deleted.as_str(), inserted.as_str()), ("2026年12月14日 ", "2026年12月15日 "));
 }
