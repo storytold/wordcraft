@@ -1987,7 +1987,13 @@ fn context_menu_picture_paste_preview_matches_two_png_files_commit() {
         let rgba = vec![if i == 0 { 180 } else { 90 }; 4 * 4 * 4];
         std::fs::write(path, crate::paste_picture::png_from_rgba(4, 4, rgba).unwrap()).unwrap();
     }
-    let uris: String = files.iter().map(|p| format!("file://{}\r\n", p.display())).collect();
+    let uris: String = files
+        .iter()
+        .map(|p| {
+            let raw = p.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+            if raw.starts_with('/') { format!("file://{raw}\r\n") } else { format!("file:///{raw}\r\n") }
+        })
+        .collect();
     let mut clipboard = Clipboard::new(MemoryClipboard::default());
     let _ = clipboard.write(&[Flavor::new(URI_LIST, uris.into_bytes())]).unwrap();
 

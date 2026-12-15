@@ -116,7 +116,12 @@ fn double_click_on_format_painter_makes_it_sticky() {
         app,
     );
     frames(&mut h, 4);
-    let button = h.get_by_role_and_label(egui::accesskit::Role::Button, "Format").rect().center();
+    let button = h
+        .query_all(By::new().role(egui::accesskit::Role::Button).label("Format"))
+        .min_by_key(|node| node.rect().top().round() as i32)
+        .expect("ribbon Format Painter button")
+        .rect()
+        .center();
     let offset = |word| text.find(word).unwrap() + 1;
     let paint = |h: &mut Harness, word| {
         let caret = h.state_mut().session.layout().caret(&Pos::body(0, offset(word))).expect("target caret");
