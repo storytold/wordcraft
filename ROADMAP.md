@@ -80,8 +80,8 @@ before the craft-ui port (not re-run since).
 | Features (depth) | 71% | 200–325 | [target-app-parity.md](docs/target-app-parity.md#feature-areas) |
 | File formats | 65% | 185–300 | [file-format-parity.md](docs/file-format-parity.md) |
 | Layout and pagination fidelity | 60% | 90–145 | [layout-parity.md](docs/layout-parity.md) |
-| UI/UX fidelity | 62% | 65–100 + #8994 | [ui-parity.md](docs/ui-parity.md) · [typing-parity.md](docs/typing-parity.md) |
-| Stability | 45% | 25–45 + #8994 P0s | [gaps.md](docs/gaps.md) (#3) |
+| UI/UX fidelity | 62% | 65–100 + #8994/#10029 | [ui-parity.md](docs/ui-parity.md) · [typing-parity.md](docs/typing-parity.md) |
+| Stability | 45% | 25–45 + #8994/#10029 P0s | [gaps.md](docs/gaps.md) (#3) |
 | Performance | 70% | 10–20 | [layout-parity.md](docs/layout-parity.md#performance) |
 | Localization | 45% | 75–120 + native review | [localization-parity.md](docs/localization-parity.md) |
 | Platforms | 95% (beyond Word on Linux, BSD, web) | 5–10 | this page |

@@ -51,7 +51,7 @@ every day, checked end to end on the main platform (macOS desktop), including sa
 reopened; the partial rows were fidelity gaps (beta work), not broken workflows. WordCraft stays **alpha**.
 
 **Not re-verified.** This table was checked before the craft-ui port (#7101). It has not been
-re-run on main. It needs re-checking after the P0s in #8994 (carrying over open items from closed #7671 and #8993) are fixed. Multi-window risk (#7822):
+re-run on main. It needs re-checking after the P0s in #8994 and #10029 (carrying over open items from closed #7671 and #8993) are fixed. Multi-window risk (#7822):
 closing a window can close the wrong document, so the "Write and format" and "Share or print"
 rows (save, close, reopen) are at risk until #7822 is confirmed closed (v0.20.0 merged #8277 and #8624).
 
