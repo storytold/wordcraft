@@ -77,6 +77,15 @@ fn caption_pagination_filler_leaving(room: f32) -> wordcraft_doc::Document {
     doc
 }
 
+fn body_para_layout<'a>(layout: &'a wordcraft_layout::DocLayout, path: &Path) -> Option<(usize, f32, &'a wordcraft_layout::ParaLayout)> {
+    layout.pages.iter().enumerate().find_map(|(page, pg)| {
+        pg.items.iter().find_map(|item| match item {
+            wordcraft_layout::Placed::Lines { story: StoryRef::Body, path: placed, para, y, .. } if placed == path => Some((page, *y, para.as_ref())),
+            _ => None,
+        })
+    })
+}
+
 #[test]
 fn inline_picture_caption_below_splits_before_following_text_and_round_trips() {
     let mut s = session_with_inline_picture_at_paragraph_start("Text after the picture.");
@@ -153,7 +162,8 @@ fn inline_picture_caption_in_a_table_cell_keeps_existing_cell_placement() {
 #[test]
 fn inline_picture_caption_below_keeps_picture_and_caption_together_near_page_bottom() {
     let filler = 22;
-    let mut doc = caption_pagination_filler_leaving(40.0);
+    let room = 44.0;
+    let mut doc = caption_pagination_filler_leaving(room);
     let mut following = wordcraft_doc::Paragraph::with_text("Text after the picture.", Default::default());
     following.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(14.0));
     following.props.space_before = Some(0.0);
@@ -163,6 +173,9 @@ fn inline_picture_caption_below_keeps_picture_and_caption_together_near_page_bot
     let mut s = Session::new(doc);
     s.sel = Selection::caret(Pos::body(filler, 0));
     s.run("insert.picture", &json!({"data": caption_test_picture(), "width": 30.0})).unwrap();
+    let picture = s.doc.para_mut(StoryRef::Body, &Path::top(filler)).unwrap();
+    picture.props.line_spacing = None;
+    picture.touch();
     let start = Pos::body(filler, 0);
     let end = Pos { off: wordcraft_doc::para::OBJ.len_utf8(), ..start.clone() };
     s.sel = Selection { anchor: start, focus: end };
@@ -181,11 +194,28 @@ fn inline_picture_caption_below_keeps_picture_and_caption_together_near_page_bot
     assert_eq!(page_of(&layout, &caption_path), Some(1), "the picture and caption are physically on the same page");
 
     let mut control_doc = s.doc.clone();
-    control_doc.para_mut(StoryRef::Body, &picture_path).unwrap().props.keep_next = Some(false);
+    let picture = control_doc.para_mut(StoryRef::Body, &picture_path).unwrap();
+    picture.props.keep_next = Some(false);
+    picture.touch();
     let mut control = Session::new(control_doc);
     let control_layout = control.layout();
     assert_eq!(page_of(&control_layout, &picture_path), Some(0), "the picture alone fits in the measured room");
     assert_eq!(page_of(&control_layout, &caption_path), Some(1), "without keep-next, the caption follows on page two");
+
+    let (_, last_y, last_filler) = body_para_layout(&control_layout, &Path::top(filler - 1)).unwrap();
+    let available = control_layout.pages[0].body.bottom() - last_y - last_filler.height - last_filler.rp.space_after;
+    let (_, _, picture) = body_para_layout(&control_layout, &picture_path).unwrap();
+    let (_, _, caption) = body_para_layout(&control_layout, &caption_path).unwrap();
+    assert!(picture.height >= 29.9, "the 30pt inline image contributes its natural line height: {}pt", picture.height);
+    let picture_cost = picture.rp.space_before + picture.height + picture.rp.space_after;
+    let caption_cost = caption.rp.space_before + caption.height + caption.rp.space_after;
+    // Paragraph spacing collapses to the larger adjacent gap, as it does in the document layout.
+    let kept_pair_cost =
+        picture.rp.space_before + picture.height + picture.rp.space_after.max(caption.rp.space_before) + caption.height + caption.rp.space_after;
+    assert!((available - room).abs() < 0.02, "measured {available}pt of room, expected {room}pt");
+    assert!(picture_cost + 4.0 <= available, "picture alone fits with margin: {picture_cost}pt in {available}pt");
+    assert!(caption_cost + 4.0 <= available, "caption alone fits with margin: {caption_cost}pt in {available}pt");
+    assert!(kept_pair_cost >= available + 4.0, "kept pair cannot fit with margin: {kept_pair_cost}pt in {available}pt");
 }
 
 #[test]
@@ -213,11 +243,17 @@ fn below_caption_split_keeps_page_break_before_only_on_the_picture() {
                 para: wordcraft_doc::props::ParaProps { page_break_before: Some(true), ..Default::default() },
                 ..Default::default()
             });
-            s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.style = Some("PageBreakBefore".into());
+            let picture = s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+            picture.props.style = Some("PageBreakBefore".into());
+            picture.touch();
         } else {
-            s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.page_break_before = Some(true);
+            let picture = s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+            picture.props.page_break_before = Some(true);
+            picture.touch();
         }
-        s.doc.para_mut(StoryRef::Body, &Path::top(2)).unwrap().props.page_break_before = Some(true);
+        let following = s.doc.para_mut(StoryRef::Body, &Path::top(2)).unwrap();
+        following.props.page_break_before = Some(true);
+        following.touch();
         s.run("references.caption", &json!({"label": "Figure", "text": "Below", "position": "below"})).unwrap();
 
         let layout = s.layout();
