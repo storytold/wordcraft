@@ -1,5 +1,6 @@
 use super::autoformat::{
-    EnterAutoFormat, apply_border_line, apply_heading_line, apply_table_line, border_line, heading_line, table_line, typing_options,
+    EnterAutoFormat, apply_border_line, apply_heading_line, apply_table_line, border_line, heading_line, table_line, type_with_overtype_caret,
+    typing_options,
 };
 use super::unicode::ins_char;
 use super::{CmdError, CmdResult, NumRef, Pos, Selection, Session, Value, delete_selection, sel_result, split_para, type_text};
@@ -93,7 +94,7 @@ pub(super) fn insert_paragraphs(s: &mut Session, text: &str) -> CmdResult {
     if lines > MAX_TYPED_PARAGRAPHS {
         return Err(CmdError::Params(format!("text.insert: `text` has {lines} lines; type at most {MAX_TYPED_PARAGRAPHS} paragraphs per call")));
     }
-    typing_options(s, &text);
+    let overtyped = typing_options(s, &text);
     for (i, line) in text.split(['\n', '\r', '\u{2029}']).enumerate() {
         if i > 0 {
             if crate::cmd::controls::refuses_paragraph(s) {
@@ -102,7 +103,7 @@ pub(super) fn insert_paragraphs(s: &mut Session, text: &str) -> CmdResult {
             enter(s, false)?;
         }
         if !line.is_empty() {
-            type_text(s, line)?;
+            type_with_overtype_caret(s, line, overtyped)?;
         }
     }
     sel_result(s)

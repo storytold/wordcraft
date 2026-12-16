@@ -112,6 +112,9 @@ pub struct CanvasState {
     /// `want_focus` started on). Kept until a real run takes it, because a measuring run moves no focus
     /// (`focus::request` is `false` there).
     pub(crate) focus_pending: bool,
+    /// Whether the page had the keyboard when the window's last pass ended: another window's menu reads it, since egui's
+    /// focus is per viewport ([`WordApp::page_has_keys`]).
+    pub(crate) page_has_keys: bool,
     /// The page asks for the keyboard between this pass and the next ([`CanvasState::focus_page_after_pass`]): always
     /// (no ids), or only while focus is still on one of the ids.
     focus_after_pass: Option<Vec<egui::Id>>,
@@ -270,11 +273,9 @@ pub struct CanvasState {
     /// The scroll offset held while a command preview is shown, so the page does not move as
     /// the previewed text reflows.
     pub(crate) preview_scroll: Option<(f64, f64)>,
-    /// The last previewed table's layout, the copy of the document it was laid out from and the
-    /// copy's selection, with what it was laid out for (command, params, document id, revision,
-    /// selection, and the document's own layout, which a view change replaces), so a still pointer
-    /// doesn't lay the document out every frame. Set only while the page shows the preview.
-    table_preview_layout: Option<(TablePreviewKey, wordcraft_doc::Document, wordcraft_engine::Selection, Arc<DocLayout>)>,
+    /// The table grid or formatting toolbar hover evaluated for this document, selection and view.
+    /// Keep a deferred preview too, so a stationary pointer only asks for one trial layout.
+    layout_preview: Option<LayoutPreview>,
     /// Snapshot of `session.doc` for `(document_id, rev)`, shared via `Arc::clone` across
     /// unchanged frames instead of cloning the full `Document` every pass.
     doc_snapshot: Option<((u64, u64), Arc<wordcraft_doc::Document>)>,
@@ -293,9 +294,19 @@ pub struct CanvasState {
     pub(crate) mod_shift_v_pressed: bool,
 }
 
-type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
+type PreviewPage = (wordcraft_doc::Document, wordcraft_engine::Selection, Arc<DocLayout>);
+
+struct LayoutPreview {
+    request: (String, serde_json::Value, u64, u64, wordcraft_engine::Selection),
+    live: Arc<DocLayout>,
+    shown: Option<PreviewPage>,
+}
 
 impl CanvasState {
+    fn shown_preview(&self) -> Option<&PreviewPage> {
+        self.layout_preview.as_ref()?.shown.as_ref()
+    }
+
     /// Returns cached `(body.y, body.bottom)` pairs for `layout`, rebuilding only when the layout changes.
     pub(crate) fn cached_page_bodies(&mut self, layout: &Arc<DocLayout>) -> std::rc::Rc<Vec<(f64, f64)>> {
         if let Some((weak, bodies)) = &self.page_bodies
@@ -446,6 +457,7 @@ impl Default for CanvasState {
             reading: ReadingState::default(),
             shown: ShownPages::default(),
             focus_pending: true,
+            page_has_keys: false,
             focus_after_pass: None,
             settled_pages: Vec::new(),
             resident_pictures: 0,
@@ -513,7 +525,7 @@ impl Default for CanvasState {
             command_previewed: None,
             list_preview: None,
             preview_scroll: None,
-            table_preview_layout: None,
+            layout_preview: None,
             doc_snapshot: None,
             ignore_next_paste: false,
             paste_wait_since: None,
@@ -705,8 +717,10 @@ fn navigation_options(animations: bool) -> NavigationOptions {
     // Browsers report three lines per notch where native platforms report one.
     options.wheel_line = if cfg!(target_arch = "wasm32") { crate::scroll::NOTCH_PX / 3.0 } else { crate::scroll::NOTCH_PX };
     options.eased_wheel = animations;
-    // macOS, Windows and the web send their own touchpad momentum; elsewhere (Wayland, X11) the lift ends the scroll
-    // and the app glides on (#8855).
+    // macOS, Windows and the web supply momentum. Wayland supplies point deltas and a gesture
+    // end, so the canvas can glide after lift (#8855).
+    // On X11 winit reports both touchpads and wheels as line deltas with phase Moved. Enabling
+    // glide there has no effect until the backend can distinguish the gestures (#9115).
     options.touchpad_glide = !cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32"));
     options
 }
