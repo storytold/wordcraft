@@ -109,8 +109,13 @@ fn start_need_from_layout(
     }
     let (Some(row), Some(laid)) = (t.rows.get(headers), tl.rows.get(headers)) else { return head };
     // ponytail: bisection assumes starting a row gets no harder with more room.
+    // Narrowed to well inside the placement checks' 0.01 pt slack, so the need never runs past
+    // what placing the row takes (#8449); the cap stops it where f32 can't halve the range further.
     let (mut lo, mut hi) = (0.0f32, laid.height + laid.edge);
-    for _ in 0..12 {
+    for _ in 0..40 {
+        if hi - lo <= 0.004 {
+            break;
+        }
         let mid = (lo + hi) / 2.0;
         if row_can_start(doc, row, laid, mid, f32::MAX) {
             hi = mid;
@@ -712,6 +717,31 @@ mod tests {
             let mut want = 0.0;
             crate::pass::with_flow_page(&doc, |ctx, _| want = full_table_start_need(ctx, t, 1, 468.0));
             assert!((got - want).abs() < 0.001, "case {i}: got={got}, want={want}");
+        }
+    }
+
+    /// The room a first row that splits needs is the least it can start in, within the placement
+    /// checks' slack: with a little less it can't start, so a paragraph kept with the table goes
+    /// over only when the table couldn't have started under it (#8449).
+    #[test]
+    fn table_start_need_of_split_row_is_the_least_room_it_starts_in() {
+        crate::test_fonts();
+        for words in (300..=900).step_by(60) {
+            let mut t = make_long_table(2, 0, true);
+            t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text(&"word ".repeat(words), Default::default()))];
+            let mut doc = Document::new();
+            doc.body = vec![wordcraft_doc::para_block(Paragraph::with_text("Caption", Default::default())), Arc::new(wordcraft_doc::Block::Table(t))];
+            let Some(wordcraft_doc::Block::Table(t)) = doc.body.get(1).map(|b| &**b) else { panic!("no table") };
+
+            let (mut need, mut starts_below) = (0.0, true);
+            crate::pass::with_flow_page(&doc, |ctx, _| {
+                need = table_start_need(ctx, t, 1, 468.0);
+                let tl = table::layout_table(ctx, StoryRef::Body, t, &[1], 468.0, 1, false);
+                let laid = tl.rows.first().expect("a first row");
+                assert!(need < laid.height, "{words} words: the row should split, need {need} of {}", laid.height);
+                starts_below = row_can_start(ctx.doc, &t.rows[0], laid, need - 0.01, f32::MAX);
+            });
+            assert!(!starts_below, "{words} words: the row starts in less room than its need, {need}");
         }
     }
 }
