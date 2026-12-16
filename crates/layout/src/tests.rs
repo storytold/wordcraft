@@ -22226,6 +22226,62 @@ fn a_taller_member_on_a_shared_line_stretches_its_border_group() {
     }
 }
 
+/// Two members of a border group sharing a line, the second one triple-spaced and `text` long, on a
+/// page `page_h` high.
+fn lay_shared_box(text: &str, space: f32, page_h: f32) -> DocLayout {
+    use wordcraft_doc::props::{LineSpacing, Rgb};
+    let para = |text: &str, spacing: f32| {
+        let mut p = ruled_para(text, boxed(space));
+        p.props.line_spacing = Some(LineSpacing::Multiple(spacing));
+        p.props.shading = Some(Rgb(0xd9, 0xd9, 0xd9));
+        p
+    };
+    let mut first = para("Alpha", 1.0);
+    first.mark.hidden = Some(true);
+    let mut d = Document::from_text("");
+    let lead = (0..3).map(|_| ruled_para("Above", None));
+    d.body = lead.chain([first, para(text, 3.0)]).map(wordcraft_doc::para_block).collect();
+    d.last_section.page_h = page_h;
+    lay(&d)
+}
+
+/// The closing rule of a border group that ends on a taller shared line stays in the page body: the
+/// line moves on when there is no room for the rule below it.
+#[test]
+fn a_taller_shared_lines_closing_rule_stays_above_the_bottom_margin() {
+    let margin = Document::from_text("").last_section.margin_bottom;
+    let (mut together, mut moved) = (0, 0);
+    for space in [1.0, 20.0] {
+        for h in 0..80 {
+            let page_h = 230.0 + h as f32;
+            let l = lay_shared_box("Beta", space, page_h);
+            for (page, y) in horizontal_rules(&l) {
+                assert!(y <= page_h - margin + 0.01, "{space}pt, page of {page_h}pt: a rule at {y} on page {page}");
+            }
+            *(if l.pages.len() == 1 { &mut together } else { &mut moved }) += 1;
+        }
+    }
+    assert!(together > 0 && moved > 0, "{together} on one page, {moved} on two");
+}
+
+/// The sides and shading of a border group run on without a gap past a taller shared line when the
+/// second paragraph goes on below it.
+#[test]
+fn a_taller_wrapped_member_on_a_shared_line_leaves_no_gap_in_its_box() {
+    let l = lay_shared_box(&"Beta wraps ".repeat(30), 1.0, 792.0);
+    let rules: Vec<f32> = horizontal_rules(&l).into_iter().map(|r| r.1).collect();
+    assert_eq!((l.pages.len(), rules.len()), (1, 2), "{rules:?}");
+    let covered = |mut spans: Vec<(f32, f32)>| {
+        spans.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        spans.iter().fold(rules[0].min(rules[1]) + 0.01, |to, (a, b)| if *a <= to + 0.02 { to.max(*b) } else { to }) >= rules[0].max(rules[1]) - 0.01
+    };
+    let items = &l.pages[0].items;
+    let sides = items.iter().filter_map(|i| if let Placed::Rule { y0, y1, .. } = i { (y0 < y1).then_some((*y0, *y1)) } else { None });
+    assert!(covered(sides.collect()), "the sides have a gap");
+    let fills = items.iter().filter_map(|i| if let Placed::Fill { rect, .. } = i { Some((rect.y, rect.bottom())) } else { None });
+    assert!(covered(fills.collect()), "the shading has a gap");
+}
+
 /// The closing rule of a border group takes its room above the space after, also when the group
 /// ends in a paragraph that draws no box: one of hidden text, or one going on from a line it
 /// shares. What goes on from that line too, outside the box, leaves the room below it.

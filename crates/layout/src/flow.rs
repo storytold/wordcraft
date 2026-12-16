@@ -925,6 +925,11 @@ impl<'a> Flow<'a> {
         }
     }
 
+    /// Whether the lines from `l0` on start on the last line of the paragraph before, in its border group.
+    fn shares_group_line(&self, l0: usize, rooms: Rooms) -> bool {
+        l0 == 0 && rooms.above && self.pl.shares_line()
+    }
+
     /// Put the lines `l0..fit.l1` on the page, with their notes, objects and line numbers.
     fn emit(&mut self, ctx: &mut Ctx, pb: &mut PageBuilder, rooms: Rooms, (lead, fit, notes): (f32, Fit, &[(usize, u32)])) {
         let (l0, l1, n) = (self.l0, fit.l1, self.n());
@@ -963,9 +968,14 @@ impl<'a> Flow<'a> {
         // hidden and its text empty or hidden, #3982). Of that one's group, it goes on in its box,
         // keeping its end and its pending close (and ends it below, ending the group); else the next
         // member draws its own top border.
-        // (A shared line taller than that paragraph's stretches the box, its shading under the text.)
         let shared = l0 == 0 && l1 <= 1 && self.pl.shares_line();
         let boxed = self.pl.rp.borders.is_some() && !shared;
+        // A shared line taller than that paragraph's stretches the box, its shading under the text.
+        if self.shares_group_line(l0, rooms)
+            && let Some(first) = self.pl.lines.first()
+        {
+            items.splice(0..0, pb.stretch_group(y + first.height));
+        }
         if boxed {
             pb.para_end = Some((pb.pages.len(), pb.col, end));
             pb.group_close = if l1 >= n && rooms.below { group_end(&self.pl, x, self.width, end) } else { (Vec::new(), end) };
@@ -974,9 +984,6 @@ impl<'a> Flow<'a> {
         } else {
             // What closes the box comes after this: no gap between the two for justified alignment.
             pb.unmark_block();
-            if shared {
-                items.splice(0..0, pb.stretch_group(end));
-            }
         }
         // Late floats whose anchor line came here after all are placed with these lines.
         self.late.piece = (pb.pages.len(), pb.col);
@@ -1327,7 +1334,9 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
         let Some(first) = f.pl.lines.get(f.l0) else { break };
         let lead = if f.l0 == 0 { first.top.max(0.0) + rooms.head.top } else { 0.0 };
         let notes = para_notes(ctx.doc, p, &f.pl);
-        let mut fit = f.fit_lines(ctx, pb, &notes, (lead, end_room(&f.pl)));
+        // A line shared with its group's box can end that box, lower down: the closing rule needs its room below.
+        let rule = if f.shares_group_line(f.l0, rooms) { pb.rule_room() } else { 0.0 };
+        let mut fit = f.fit_lines(ctx, pb, &notes, (lead, end_room(&f.pl).max(rule)));
         let (end, widowed) = f.settled_end(ctx, pb, &fit);
         let settled = end;
         fit.l1 = end;
