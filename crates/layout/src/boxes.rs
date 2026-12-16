@@ -722,7 +722,10 @@ fn border_group(ctx: &Ctx, (a, b): (&Paragraph, &Paragraph), table: Option<&para
         return false;
     }
     let (a, b) = (para::effective_para(ctx, a, table), para::effective_para(ctx, b, table));
-    a.indent_left == b.indent_left && a.indent_right == b.indent_right && side_indents(&a) == side_indents(&b)
+    // Mirrored indents of different widths swap sides on even pages, one paragraph's only if just
+    // one mirrors. Compared on every page, so a group doesn't depend on the page it lands on.
+    let mirrored = a.mirror_indents == b.mirror_indents || a.indent_left == a.indent_right;
+    mirrored && a.indent_left == b.indent_left && a.indent_right == b.indent_right && side_indents(&a) == side_indents(&b)
 }
 
 /// Whether paragraph `i` of `blocks` and the one at `j` are of one border group. A section

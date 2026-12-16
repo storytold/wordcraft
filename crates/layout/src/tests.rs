@@ -19339,6 +19339,25 @@ fn a_hanging_indent_of_its_own_ends_a_border_group() {
     }
 }
 
+/// Nor are one with mirrored indents and one without, unless their left and right indents are the same:
+/// on an even page their side borders stand apart.
+#[test]
+fn mirrored_indents_end_a_border_group_where_the_sides_differ() {
+    use wordcraft_doc::para_block;
+    for (right, mirrored, rules) in [(0.0, false, 4), (0.0, true, 2), (36.0, false, 2)] {
+        let para = |text: &str, mirror: bool| {
+            let mut p = ruled_para(text, boxed(1.0));
+            (p.props.indent_left, p.props.indent_right) = (Some(36.0), Some(right));
+            p.props.mirror_indents = Some(mirror);
+            para_block(p)
+        };
+        let mut d = Document::from_text("");
+        d.body = vec![para("one", true), para("two", mirrored)];
+        d.last_section.page_num_start = Some(2);
+        assert_eq!(horizontal_rules(&lay(&d)).len(), rules, "right {right}, both mirrored {mirrored}");
+    }
+}
+
 /// A border group's between border (ISO 29500 §17.3.1.5) goes above each member after the
 /// first, taking room like a top border.
 #[test]
