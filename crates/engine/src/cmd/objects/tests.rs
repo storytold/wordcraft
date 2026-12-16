@@ -1237,6 +1237,81 @@ fn select_both(s: &mut Session) {
     s.run("select.addObject", &json!({"index": 1})).unwrap();
 }
 
+/// #7138: measure both inline pictures before removing either one from the line.
+#[test]
+fn group_inline_pictures_in_front_at_their_drawn_positions() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Caption"));
+    for (width, alt) in [(48, "Wide"), (24, "Narrow")] {
+        let data = super::super::insert::base64_encode(&png(width, 20));
+        s.run("insert.picture", &json!({"data": data, "width": width, "alt": alt})).unwrap();
+    }
+    select_both(&mut s);
+    let before = s.doc.clone();
+    let depth = s.undo_depth();
+    let mut boxes = Vec::new();
+    for (pos, obj) in all_objects(&s) {
+        assert!(!obj.is_floating());
+        boxes.push(rect_of(&mut s, &pos));
+    }
+    s.run("arrange.group", &json!({})).unwrap();
+    assert_eq!(s.undo_depth(), depth + 1);
+    let (pos, group) = selected(&s).unwrap();
+    assert_eq!(group.frame().unwrap().2.wrap, Wrap::InFrontOfText);
+    let [x, y, w, h] = rect_of(&mut s, &pos);
+    let members = group.group_rects(x, y, w, h);
+    assert_eq!(members.iter().map(|(_, obj)| obj.alt_text()).collect::<Vec<_>>(), ["Wide", "Narrow"]);
+    for ((rect, _), original) in members.into_iter().zip(boxes) {
+        assert!(near(rect, original), "{rect:?} moved from {original:?}");
+    }
+    let reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+    let objects = all_objects(&reopened);
+    assert!(matches!(objects.as_slice(), [(_, InlineObject::Group { children, float, .. })]
+        if children.len() == 2 && float.wrap == Wrap::InFrontOfText));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn group_inline_and_floating_shapes_only_promotes_the_mixed_selection() {
+    for mixed in [true, false] {
+        let mut s = rectangle_and_arrow(0.0);
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("arrange.wrap", &json!({"wrap": "square"})).unwrap();
+        if mixed {
+            s.run("select.objects", &json!({"index": 1})).unwrap();
+            s.run("arrange.wrap", &json!({"wrap": "inline"})).unwrap();
+        }
+        select_both(&mut s);
+        s.run("arrange.group", &json!({})).unwrap();
+        let (_, group) = selected(&s).unwrap();
+        assert_eq!(group.frame().unwrap().2.wrap, if mixed { Wrap::InFrontOfText } else { Wrap::Square });
+    }
+}
+
+/// A group member has no character run to hold its own hyperlink or pending revision.
+#[test]
+fn group_inline_does_not_discard_a_pictures_link_or_revision() {
+    for linked in [true, false] {
+        let mut s = inline_picture_session();
+        let (a, b) = s.sel.ordered();
+        if linked {
+            s.doc.format_range(&a, &b, &|c| c.link = Some("https://example.org".into())).unwrap();
+        } else {
+            s.doc.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Insert, "Editor", ""));
+            s.doc.format_range(&a, &b, &|c| c.ins = Some(0)).unwrap();
+        }
+        s.run("caret.docEnd", &json!({})).unwrap();
+        let data = super::super::insert::base64_encode(&png(20, 10));
+        s.run("insert.picture", &json!({"data": data})).unwrap();
+        select_both(&mut s);
+        let before = s.doc.clone();
+        let depth = s.undo_depth();
+        assert!(s.run("arrange.group", &json!({})).is_err());
+        assert_eq!(s.doc, before);
+        assert_eq!(s.undo_depth(), depth);
+    }
+}
+
 /// #441: grouping keeps a turned member's orientation, through save and reopen too.
 #[test]
 fn group_keeps_a_rotated_members_orientation() {

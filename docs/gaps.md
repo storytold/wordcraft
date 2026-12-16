@@ -2,6 +2,8 @@
 
 > **Selection toolbar update** · 2026-12-12 · A hover that would add or remove a page waits for a click before reflowing the document (#10591).
 
+> **Grouping update** · 2026-12-17 · Group now accepts inline pictures and shapes. A selection containing inline drawings still needs separate handling if a selected object carries a hyperlink or tracked change on its text run (#7138).
+
 > **View windows update** · 2026-12-11 · Gap 27 now distinguishes monitor-edge wrapping from fitting above the taskbar (#8943).
 
 > **Equation preservation update:** 2026-10-28 · The equation editor refuses newly excessive nesting before save (#3618), including typed build-up and build-up on caret movement. Empty and hidden arguments count toward a reader-safe budget, with room for native matrix/list containers and enclosing table cells. Existing deeper trees can be reduced. This does not change table/content-control import limits or readiness estimates.
@@ -268,6 +270,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-17 | minor | Gap 10 narrowed. Group creates a floating group directly from inline drawings on the same page (#7138). |
 | 2026-12-11 | trivial | #29 narrowed: a sentence holding an equation, copied from WordCraft and pasted into Word 365, keeps the equation as an equation in place (checked by hand, #1297); MathML on the clipboard is enough, no OMML needed. In LibreOffice 26.8 a Writer paste gives linear text (Writer makes no formula from MathML on the clipboard, whatever program put it there), and Import MathML from Clipboard in a formula gives the equation. Ink equations remain |
 | 2026-12-11 | trivial | Window placement checks the full frame at the right and bottom monitor edges (#8943). |
 | 2026-12-11 | trivial | Gap 19 narrowed. A kept caption moves with its ODT table when the top margin would push the first row onto the next page (#8395). |
