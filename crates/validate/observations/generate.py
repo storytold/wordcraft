@@ -452,6 +452,14 @@ def outputs(rows):
     return md,rust
 
 
+def replace_once(source, old, new=''):
+    """Apply one mutation target, refusing a target that is absent or not unique."""
+    count = source.count(old)
+    if count != 1:
+        raise ValueError(f'expected exactly one mutation target, found {count}: {old!r}')
+    return source.replace(old, new, 1)
+
+
 def mutation_cases():
     # Mutate in memory only. Neither repository source nor generated output is rewritten.
     mutations = {
@@ -553,7 +561,7 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
       'R18 fabricated absence': ('package.rs', lambda s: s+'\nfn invented() -> Resolution<()> { Resolution::Absent }'),
       'R18 fabricated completeness': ('package.rs', lambda s: s.replace('Resolution::discovered(canonical_indexed(pkg, name), !pkg.entries_truncated && !pkg.identity_incomplete)', 'Resolution::discovered(canonical_indexed(pkg, name), true)', 1)),
       'R18 Unknown-or-Absent': ('lib.rs', lambda s: s.replace('Resolution::Absent => true,\n                Resolution::Unknown(_) => false,', 'Resolution::Absent | Resolution::Unknown(_) => true,', 1)),
-      'R18 missing Unknown': ('lib.rs', lambda s: s.replace('                Resolution::Unknown(_) => false,\n', '', 1)),
+      'R18 missing Unknown': ('lib.rs', lambda s: replace_once(s, 'if match package::canonical_entry(pkg, target) {\n                Resolution::One(_) => false,\n                Resolution::Absent => true,\n                Resolution::Unknown(_) => false,\n', 'if match package::canonical_entry(pkg, target) {\n                Resolution::One(_) => false,\n                Resolution::Absent => true,\n')),
       'R18 direct state deletion': ('lib.rs', lambda s: s.replace('pkg.entries_truncated || pkg.identity_incomplete', 'pkg.identity_incomplete', 1)),
       'R18 direct state negation': ('lib.rs', lambda s: s.replace('pkg.entries_truncated || pkg.identity_incomplete', '!pkg.entries_truncated || pkg.identity_incomplete', 1)),
       'R18 discovery complete deletion': ('lib.rs', lambda s: s.replace('!pkg.entries_truncated\n        && !pkg.identity_incomplete', '!pkg.identity_incomplete', 1)),
