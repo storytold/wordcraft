@@ -8,7 +8,7 @@
 //! their wording are our own; the contrast rule uses the WCAG 2 contrast ratio.
 
 use serde_json::{Value, json};
-use wordcraft_doc::para::{InlineObject, OBJ};
+use wordcraft_doc::para::{COLUMN_BREAK, InlineObject, OBJ, PAGE_BREAK};
 use wordcraft_doc::props::{Rgb, TextColor, VMerge};
 use wordcraft_doc::table::Table;
 use wordcraft_doc::{Block, Document, Paragraph, Path, Pos, StoryRef};
@@ -20,22 +20,18 @@ const BLANK_RUN: usize = 3;
 
 /// The checker's findings for `doc`, errors first, then warnings, then tips.
 pub fn check(doc: &Document) -> Vec<Value> {
-    let mut c = Checker { doc, issues: Vec::new() };
+    let mut c = Checker { doc, issues: [Vec::new(), Vec::new(), Vec::new()] };
     c.run();
-    let rank = |v: &Value| match v["kind"].as_str() {
-        Some("error") => 0,
-        Some("warning") => 1,
-        _ => 2,
-    };
     c.visual_headings();
-    c.issues.sort_by_key(rank);
-    c.issues.truncate(MAX_ISSUES);
-    c.issues
+    let mut issues: Vec<Value> = c.issues.into_iter().flatten().collect();
+    issues.truncate(MAX_ISSUES);
+    issues
 }
 
 struct Checker<'a> {
     doc: &'a Document,
-    issues: Vec<Value>,
+    /// Findings by severity: errors, warnings, tips.
+    issues: [Vec<Value>; 3],
 }
 
 fn at(path: &Path, off: usize) -> Pos {
@@ -43,10 +39,19 @@ fn at(path: &Path, off: usize) -> Pos {
 }
 
 impl Checker<'_> {
+    /// Keep `v` unless the buffer is full of findings at least as severe: a more severe finding
+    /// displaces the latest of the least severe ones.
     fn push(&mut self, v: Value) {
-        if self.issues.len() < MAX_ISSUES * 2 {
-            self.issues.push(v);
+        let rank = match v["kind"].as_str() {
+            Some("error") => 0,
+            Some("warning") => 1,
+            _ => 2,
+        };
+        if self.issues.iter().map(Vec::len).sum::<usize>() >= MAX_ISSUES * 2 {
+            let Some(worst) = self.issues.iter().rposition(|bucket| !bucket.is_empty()).filter(|&w| w > rank) else { return };
+            self.issues[worst].pop();
         }
+        self.issues[rank].push(v);
     }
 
     fn run(&mut self) {
@@ -256,14 +261,20 @@ pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-/// Require a short standalone label and a substantially longer paragraph underneath it.
+/// The longest label, and the length (in visible characters) a paragraph must pass to count as
+/// prose; the warning itself needs a repeated label/prose pattern whose labels are bold and at
+/// least 1.25 times as large as the prose that follows.
 const VISUAL_HEADING_LENGTH: usize = 80;
+/// Characters that end a sentence, in the scripts the checker knows.
+const SENTENCE_END: [char; 10] = ['.', '!', '?', '\u{3002}', '\u{FF01}', '\u{FF1F}', '\u{FF0E}', '\u{061F}', '\u{06D4}', '\u{0964}'];
+/// Characters that end a clause and so a label that is a sentence part, not a heading.
+const CLAUSE_END: [char; 4] = [':', ';', '\u{FF1A}', '\u{FF1B}'];
 
 fn is_visual_heading_label(text: &str) -> bool {
     text.chars().next().is_some_and(char::is_alphabetic)
         && text.chars().take(VISUAL_HEADING_LENGTH + 1).count() <= VISUAL_HEADING_LENGTH
-        && !text.contains(['\n', '\r', '\t'])
-        && !text.ends_with(['.', '!', '?', ':', ';'])
+        && !text.contains(['\n', '\r', '\t', PAGE_BREAK, COLUMN_BREAK])
+        && !text.ends_with(|c| SENTENCE_END.contains(&c) || CLAUSE_END.contains(&c))
 }
 
 enum VisualParagraph {
@@ -273,15 +284,17 @@ enum VisualParagraph {
 
 fn visual_heading_paragraph(doc: &Document, paragraph: &Paragraph) -> Option<VisualParagraph> {
     let para = doc.styles.resolve_para(&paragraph.props);
-    let title_style = paragraph.props.style.as_deref().is_some_and(|id| {
-        matches!(id, "Title" | "Subtitle") || doc.styles.chain(id).iter().any(|style| matches!(style.id.as_str(), "Title" | "Subtitle"))
-    });
+    // A localized file keeps its own style ids, so the name identifies Title and Subtitle too.
+    let is_title = |style: &wordcraft_doc::styles::Style| {
+        matches!(style.id.as_str(), "Title" | "Subtitle") || ["Title", "Subtitle"].iter().any(|name| style.name.trim().eq_ignore_ascii_case(name))
+    };
+    let title_style =
+        paragraph.props.style.as_deref().is_some_and(|id| matches!(id, "Title" | "Subtitle") || doc.styles.chain(id).into_iter().any(is_title));
     if title_style
         || para.outline_level.is_some()
         || para.numbering.is_some_and(|list| list.num != 0)
         || paragraph.props.list_item.is_some()
-        || paragraph.section.is_some()
-        || paragraph.objects.iter().any(|object| !object.is_marker())
+        || paragraph.objects.iter().any(|object| !object.is_marker() && !matches!(object, InlineObject::NoteRef { .. }))
     {
         return None;
     }
@@ -298,7 +311,7 @@ fn visual_heading_paragraph(doc: &Document, paragraph: &Paragraph) -> Option<Vis
             continue;
         }
         let text = paragraph.text.get(range)?;
-        let mut has_text = false;
+        let complex = style.complex();
         // Only a possible short label needs its text retained.
         for ch in text.chars() {
             if ch == OBJ || (chars == 0 && ch.is_whitespace()) {
@@ -309,19 +322,20 @@ fn visual_heading_paragraph(doc: &Document, paragraph: &Paragraph) -> Option<Vis
                 label.push(ch);
             }
             if !ch.is_whitespace() {
-                has_text = true;
                 visible_chars = chars;
+                // Measure what layout draws: complex-script text has its own size and weight, and
+                // superscript and subscript text is smaller than its nominal size.
+                let drawn = if style.uses_complex(ch) { &complex } else { &style };
+                let size = drawn.draw_size();
+                smallest = smallest.min(size);
+                largest = largest.max(size);
+                bold &= drawn.bold;
             }
-        }
-        if has_text {
-            smallest = smallest.min(style.size);
-            largest = largest.max(style.size);
-            bold &= style.bold;
         }
     }
     let substantial = visible_chars > VISUAL_HEADING_LENGTH;
     let label = label.trim();
-    let short_prose = label.ends_with(['.', '!', '?']) && label.split_whitespace().nth(1).is_some();
+    let short_prose = label.ends_with(SENTENCE_END) && label.split_whitespace().nth(1).is_some();
     if largest > 0.0 && (substantial || short_prose) {
         Some(VisualParagraph::Prose { size: largest, substantial })
     } else if bold && smallest.is_finite() && is_visual_heading_label(label) {
@@ -373,7 +387,7 @@ impl Checker<'_> {
             "kind": "warning", "rule": "visualHeading",
             "issue": "This line looks like a heading but is not in the document outline",
             "where": pos.path.0, "pos": pos,
-            "fix": "Choose the appropriate heading level in Home > Styles",
+            "fix": "Choose the appropriate heading level in Home › Styles",
         }));
     }
 }
@@ -525,6 +539,123 @@ mod tests {
         let num = Arc::make_mut(&mut numbered.numbering).add_list(ListKind::Numbered);
         numbered.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.numbering = Some(NumRef { num, level: 0 });
         assert!(visual_heading_paths(numbered).is_empty(), "a bookmarked numbered list item is still excluded");
+    }
+
+    #[test]
+    fn accessibility_keeps_warnings_when_tips_fill_the_report() {
+        use wordcraft_doc::{Path, StoryRef};
+
+        let mut doc = heading_fixture(&["Week one overview", "Reading list"]);
+        style_heading_labels(&mut doc, &[0, 2], 20.0);
+        let mut text = vec!["click here"; 1100].join("\n");
+        text.push('\n');
+        let tips = Document::from_text(&text);
+        let offset = tips.body.len();
+        doc.body.splice(0..0, tips.body.iter().cloned());
+        for index in 0..offset {
+            let p = doc.para_mut(StoryRef::Body, &Path::top(index)).unwrap();
+            let len = p.text.len();
+            p.format(0, len, &|props| props.link = Some("https://example.com".into())).unwrap();
+        }
+        let report = Session::new(doc).run("file.accessibility", &json!({})).unwrap();
+        let issues = report["issues"].as_array().unwrap();
+        assert!(issues.iter().filter(|i| i["rule"] == "visualHeading").count() >= 2);
+        assert!(issues.iter().any(|i| i["rule"] == "linkText"));
+        assert!(issues.len() <= super::MAX_ISSUES);
+    }
+
+    #[test]
+    fn accessibility_visual_headings_follow_drawn_formatting_and_text() {
+        use wordcraft_doc::props::VertAlign;
+        use wordcraft_doc::{Path, StoryRef};
+
+        let base = {
+            let mut doc = heading_fixture(&["Week one overview", "Reading list"]);
+            style_heading_labels(&mut doc, &[0, 2], 20.0);
+            doc
+        };
+        let each = |doc: &Document, f: &dyn Fn(&mut wordcraft_doc::Paragraph)| {
+            let mut doc = doc.clone();
+            for index in [0, 2] {
+                f(doc.para_mut(StoryRef::Body, &Path::top(index)).unwrap());
+            }
+            doc
+        };
+        let expected = vec![json!([0]), json!([2])];
+
+        // A section break on prose, a footnote reference or a bookmark does not hide the labels.
+        let mut sectioned = base.clone();
+        sectioned.para_mut(StoryRef::Body, &Path::top(1)).unwrap().section = Some(Default::default());
+        assert_eq!(visual_heading_paths(sectioned), expected);
+        let mut noted = base.clone();
+        let p = noted.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        let end = p.len();
+        let note = wordcraft_doc::InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id: 1, custom: String::new() };
+        p.insert_object(end, note, &Default::default()).unwrap();
+        assert_eq!(visual_heading_paths(noted), expected);
+
+        // Page and column breaks, and sentence punctuation of other scripts, are not a label.
+        for ch in ['\u{000C}', '\u{000E}'] {
+            let mut doc = heading_fixture(&[&format!("Alpha{ch}Beta"), &format!("Gamma{ch}Delta")]);
+            style_heading_labels(&mut doc, &[0, 2], 20.0);
+            assert!(visual_heading_paths(doc).is_empty(), "{ch:?}");
+        }
+        let mut cjk = heading_fixture(&[
+            "\u{4eca}\u{65e5}\u{306f}\u{6674}\u{308c}\u{3067}\u{3059}\u{3002}",
+            "\u{660e}\u{65e5}\u{3082}\u{6674}\u{308c}\u{3067}\u{3059}\u{3002}",
+        ]);
+        style_heading_labels(&mut cjk, &[0, 2], 20.0);
+        assert!(visual_heading_paths(cjk).is_empty());
+
+        // Superscript labels are drawn at 0.65 of their size, too small to stand out.
+        let small = each(&base, &|p| {
+            let len = p.text.len();
+            p.format(0, len, &|props| props.vert_align = Some(VertAlign::Superscript)).unwrap();
+        });
+        assert!(visual_heading_paths(small).is_empty());
+
+        // Right-to-left labels are measured with their complex-script size and weight.
+        let hebrew = |bold_cs: bool, size_cs: f32| {
+            let mut doc = heading_fixture(&[
+                "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd}",
+                "\u{5e4}\u{5e8}\u{5e7} \u{5e8}\u{5d0}\u{5e9}\u{5d5}\u{5df}",
+            ]);
+            for index in [0, 2] {
+                let p = doc.para_mut(StoryRef::Body, &Path::top(index)).unwrap();
+                let len = p.text.len();
+                p.format(0, len, &|props| {
+                    props.rtl = Some(true);
+                    props.bold = Some(!bold_cs);
+                    props.size = Some(if bold_cs { 11.0 } else { 20.0 });
+                    props.bold_cs = Some(bold_cs);
+                    props.size_cs = Some(size_cs);
+                })
+                .unwrap();
+            }
+            doc
+        };
+        assert_eq!(visual_heading_paths(hebrew(true, 20.0)), expected);
+        assert!(visual_heading_paths(hebrew(false, 11.0)).is_empty());
+    }
+
+    #[test]
+    fn accessibility_excludes_titles_by_style_name() {
+        use std::sync::Arc;
+        use wordcraft_doc::styles::Style;
+        use wordcraft_doc::{Path, StoryRef};
+
+        let mut doc = heading_fixture(&["Week one overview", "Reading list"]);
+        style_heading_labels(&mut doc, &[0, 2], 20.0);
+        Arc::make_mut(&mut doc.styles).styles.push(Style {
+            id: "Titel".into(),
+            name: "Title".into(),
+            based_on: Some("Normal".into()),
+            ..Default::default()
+        });
+        for index in [0, 2] {
+            doc.para_mut(StoryRef::Body, &Path::top(index)).unwrap().props.style = Some("Titel".into());
+        }
+        assert!(visual_heading_paths(doc).is_empty());
     }
 
     #[test]
