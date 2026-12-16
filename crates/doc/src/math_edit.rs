@@ -1104,8 +1104,9 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
     let upright = upright_at(root, &pos.path);
     let a = arg_at_mut(root, &pos.path)?;
     let at = split_at(a, pos.off);
-    // Rewrite from after the last formatted run (its formatting would be lost) to the caret.
-    let start = a.get(..at)?.iter().rposition(|n| !plain(n)).map(|k| k + 1).unwrap_or(0);
+    // Rewrite from after the last formatted run (its formatting would be lost) to the caret. LaTeX
+    // reads only text, so there the rewrite also starts after the last structure.
+    let start = a.get(..at)?.iter().rposition(|n| !plain(n) || (latex && !matches!(n, MNode::Run(_)))).map(|k| k + 1).unwrap_or(0);
     // A manual break stays on the run that starts its line: rewrite from the last such run on,
     // and give its break to the run built first there (#11090).
     let broken = a.get(..at)?.iter().rposition(|n| matches!(n, MNode::Run(r) if r.brk.is_some())).filter(|&k| k >= start);
@@ -1745,6 +1746,26 @@ mod tests {
             let end = MathPos::new(vec![], units(&eq));
             build_up(&mut eq, &end, latex);
             assert_eq!(lin(&eq), typed, "brk {brk:?}, latex {latex}");
+        }
+    }
+
+    /// LaTeX reads only what was typed as text: a fraction already built before the caret stays a
+    /// fraction, after a manual break or not, and what is typed after it still builds.
+    #[test]
+    fn latex_build_up_keeps_the_structures_before_it() {
+        let fracs = |a: &Arg| a.iter().filter(|n| matches!(n, MNode::Frac { .. })).count();
+        for brk in [None, Some(1)] {
+            let mut eq = vec![MNode::Run(MRun { brk, ..MRun::new("=") })];
+            eq.extend(parse_linear("a/b"));
+            eq.push(MNode::Run(MRun::new("+z")));
+            let end = MathPos::new(vec![], units(&eq));
+            build_up(&mut eq, &end, true);
+            assert_eq!((fracs(&eq), lin(&eq)), (1, "=a/b+z".to_string()), "brk {brk:?}: {eq:#?}");
+            let end = MathPos::new(vec![], units(&eq));
+            let p = insert_text(&mut eq, &end, "+\\frac{x}{y}", TypeStyle::default());
+            build_up(&mut eq, &p, true).expect("builds after the fraction");
+            assert_eq!(fracs(&eq), 2, "brk {brk:?}: {eq:#?}");
+            assert_eq!(eq.first(), Some(&MNode::Run(MRun { brk, ..MRun::new("=") })), "brk {brk:?}: {eq:#?}");
         }
     }
 
