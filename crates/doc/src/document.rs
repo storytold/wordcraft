@@ -576,9 +576,9 @@ impl Document {
         gone
     }
 
-    /// The header and footer part ids some section refers to: the body's section breaks (in
-    /// tables too), the last section, and the earlier properties a pending section change keeps.
-    /// One pass over the body's paragraphs.
+    /// The header and footer part ids referenced by the last section and by section breaks in
+    /// the body or saved building blocks (including in tables). Includes the earlier properties
+    /// kept by pending section changes.
     pub fn header_footer_refs(&self) -> std::collections::HashSet<u32> {
         let mut out = std::collections::HashSet::new();
         let mut add = |mut sec: &SectionProps| {
@@ -593,7 +593,8 @@ impl Document {
             }
         };
         add(&self.last_section);
-        let mut stack: Vec<&Block> = self.body.iter().map(|b| &**b).collect();
+        let glossary_blocks = self.glossary.iter().flat_map(|entry| &entry.blocks);
+        let mut stack: Vec<&Block> = self.body.iter().chain(glossary_blocks).map(Arc::as_ref).collect();
         while let Some(b) = stack.pop() {
             match b {
                 Block::Para(p) => {

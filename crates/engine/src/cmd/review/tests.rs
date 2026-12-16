@@ -2864,3 +2864,33 @@ fn resolve_all_reclaims_only_header_footer_parts_whose_last_section_went() {
         }
     }
 }
+
+#[test]
+fn resolve_all_keeps_a_header_referenced_by_a_document_quick_part() {
+    use std::sync::Arc;
+    use wordcraft_doc::{Block, Paragraph, PartKind, Pos};
+
+    let (mut doc, [_, surviving_footer, saved_header, _], _) = deleted_final_break_doc();
+    doc.last_section.footers.default = Some(surviving_footer);
+    let mut s = Session::new(doc);
+    s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(2, "three".len()) };
+    s.run("insert.quickParts", &json!({"save": "Saved section", "in": "document"})).unwrap();
+
+    // Add a footer to the same section after saving, so only the body refers to it.
+    let body_only_footer = s.doc.add_part(PartKind::Footer, vec![Arc::new(Block::Para(Paragraph::with_text("Body only", Default::default())))]);
+    let break_pos = Pos::body(1, 0);
+    let section = s.doc.para_mut(break_pos.story, &break_pos.path).unwrap().section.as_mut().unwrap();
+    section.footers.default = Some(body_only_footer);
+
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert!(!s.doc.sections().iter().any(|(_, section)| section.headers.default == Some(saved_header)));
+    assert!(!s.doc.parts.contains_key(&body_only_footer), "the footer referenced only by the removed section is reclaimed");
+    assert!(s.doc.parts.contains_key(&saved_header), "the document Quick Part still references the header");
+
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    s.run("insert.quickParts", &json!({"insert": "Saved section"})).unwrap();
+    let (_, section) =
+        s.doc.sections().into_iter().find(|(_, section)| section.headers.default == Some(saved_header)).expect("the reinserted section");
+    let header = &s.doc.parts[&section.headers.default.unwrap()];
+    assert_eq!(header.blocks[0].as_para().unwrap().plain_text(), "H1");
+}
