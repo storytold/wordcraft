@@ -480,6 +480,24 @@ fn skipif_drops_matching_records() {
     assert_eq!(merged_text(skip("yes"), all), "");
 }
 
+/// #10877: a SKIPIF or NEXTIF with no merge field (its nested field flattened to the cached
+/// result, `SKIPIF 21 = 21`) never fires; the intact rule still skips only the matching record.
+#[test]
+fn skipif_and_nextif_without_a_merge_field_do_not_fire() {
+    let merge = |instr: &str| {
+        let mut s = Session::new(Document::new());
+        s.run("mailings.recipients", &json!({"rows": [{"Name": "Alpha", "Age": "21"}, {"Name": "Beta", "Age": "30"}]})).unwrap();
+        s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+        s.run("insert.field", &json!({"instr": instr})).unwrap();
+        s.run("mailings.insertField", &json!({"field": "Name"})).unwrap();
+        s.run("mailings.finish", &json!({})).unwrap();
+        s.doc.plain_text(StoryRef::Body)
+    };
+    assert_eq!(merge("SKIPIF 21 = 21"), "Alpha\nBeta");
+    assert_eq!(merge("NEXTIF 21 = 21"), "Alpha\nBeta");
+    assert_eq!(merge("SKIPIF { MERGEFIELD Age } = 21"), "Beta");
+}
+
 /// #428: NEXT moves the following merge fields to the next recipient, and the next merged
 /// copy starts after it.
 #[test]
