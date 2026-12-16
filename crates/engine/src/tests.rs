@@ -2834,14 +2834,18 @@ fn copy_exports_style_inherited_paragraph_shading_to_clipboard_html() {
     assert_eq!(p.props.shading, Some(wordcraft_doc::Rgb(0x1e, 0x1e, 0x1e)));
 }
 
-/// Pasting a single inline-highlighted word into the middle of an unshaded paragraph keeps run
-/// shading on that word alone and leaves the destination paragraph unshaded (#6157).
+/// Pasting a single inline-highlighted word into the middle of an unshaded paragraph keeps its
+/// colour on that word alone and leaves the destination paragraph unshaded (#6157). A CSS
+/// background stays run shading; a `<mark>` is a highlighter mark, so it comes in as a yellow
+/// highlight, as Word pastes it.
 #[test]
 fn pasting_inline_highlighted_word_mid_paragraph_keeps_run_shading_only() {
-    for (html, want) in [
-        (r#"<span style="background-color:yellow">word</span>"#, wordcraft_doc::Rgb(0xff, 0xff, 0x00)),
-        (r"<mark>word</mark>", wordcraft_doc::Rgb(0xff, 0xff, 0x00)),
-        (r#"<code style="background-color:#eeeeee">word</code>"#, wordcraft_doc::Rgb(0xee, 0xee, 0xee)),
+    use wordcraft_doc::props::Highlight;
+    let yellow = wordcraft_doc::Rgb(0xff, 0xff, 0x00);
+    for (html, want, want_highlight) in [
+        (r#"<span style="background-color:yellow">word</span>"#, Some(yellow), None),
+        (r"<mark>word</mark>", None, Some(Highlight::Yellow)),
+        (r#"<code style="background-color:#eeeeee">word</code>"#, Some(wordcraft_doc::Rgb(0xee, 0xee, 0xee)), None),
     ] {
         let mut s = self::s();
         run(&mut s, "document.setText", json!({"text": "before  after"}));
@@ -2851,8 +2855,11 @@ fn pasting_inline_highlighted_word_mid_paragraph_keeps_run_shading_only() {
         let p = s.doc.body.first().and_then(|b| b.as_para()).unwrap();
         assert_eq!(p.props.shading, None, "destination paragraph stays unshaded: {html}");
         assert_eq!(p.props_of_char(0).shading, None, "{html}");
-        assert_eq!(p.props_of_char(7).shading, Some(want), "pasted word keeps run shading: {html}");
+        assert_eq!(p.props_of_char(7).shading, want, "pasted word keeps run shading: {html}");
+        assert_eq!(p.props_of_char(7).highlight, want_highlight, "pasted word keeps its highlight: {html}");
+        assert_eq!(p.props_of_char(0).highlight, None, "{html}");
         assert_eq!(p.props_of_char(12).shading, None, "{html}");
+        assert_eq!(p.props_of_char(12).highlight, None, "{html}");
     }
 }
 
