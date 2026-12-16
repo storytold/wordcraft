@@ -639,6 +639,26 @@ fn cut_box_does_not_relink_to_a_box_with_a_picture() {
     assert!(d.story(StoryRef::Part(b)).unwrap().iter().any(|bl| bl.as_para().is_some_and(|p| !p.objects.is_empty())));
 }
 
+/// #10995: a manual line or page break put into B after the cut has no visible characters, but B
+/// is no longer empty, so the pasted box stands alone and B's break stays shown.
+#[test]
+fn cut_box_does_not_relink_to_a_box_with_a_manual_break() {
+    for br in [crate::para::LINE_BREAK, crate::para::PAGE_BREAK, crate::para::COLUMN_BREAK] {
+        let mut d = doc(&["one", "two", "end"]);
+        let a = text_box(&mut d, &Pos::body(0, 3), "Flows on");
+        let b = text_box(&mut d, &Pos::body(1, 3), "");
+        d.parts.get_mut(&a).unwrap().body.next = Some(b);
+        let f = d.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+        d.delete_range(&Pos::body(0, 0), &Pos::body(1, 0)).unwrap();
+        d.prune_text_boxes();
+        let br_str = br.to_string();
+        d.insert_text(&d.start_of(StoryRef::Part(b)), &br_str, &CharProps::default()).unwrap();
+        d.insert_fragment_linked(&Pos::body(1, 3), &f).unwrap();
+        assert!(d.text_box_chains().is_empty(), "break {br:?} should prevent relink");
+        assert_eq!(d.plain_text(StoryRef::Part(b)), br_str);
+    }
+}
+
 /// #10051 review: after the cut, B is deleted and a new empty box takes B's freed id. The pasted
 /// box doesn't link to that other box; with B itself back (as undo brings it), it links to B.
 #[test]

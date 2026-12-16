@@ -471,6 +471,10 @@ And [**ArtCraft**](https://getartcraft.com/) itself, our AI image and video stud
   <a href="https://getartcraft.com/apps/wordcraft">WordCraft</a>
 </p>
 
+## Privacy
+
+See the [WordCraft desktop privacy policy](PRIVACY.md) for what the app keeps locally and how it checks for updates.
+
 ## License and credits
 
 WordCraft is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

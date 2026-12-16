@@ -185,7 +185,11 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"text": s.doc.final_text(story)}))
         })
         .pure(),
-        CommandSpec::new("document.paragraph", "Paragraph Details", "Agents", paragraph).params(r#"{"path": [n], "story"?: Story}"#).pure(),
+        CommandSpec::new("document.paragraph", "Paragraph Details", "Agents", paragraph)
+            .params(
+                r#"{"path": [n], "story"?: Story} → {"paragraph": Paragraph, "resolved": ResolvedPara, "revisionSpans"?: [{"start": byte, "end": byte, "ins"?: revision ID, "del"?: revision ID}]} — offsets are zero-based, half-open UTF-8 byte ranges in stored paragraph.text, including three bytes per inline object placeholder"#,
+            )
+            .pure(),
         CommandSpec::new("document.selection", "Selection", "Agents", |s, _| {
             let mut r = sel_result(s)?;
             if let Some(o) = r.as_object_mut() {
@@ -929,7 +933,25 @@ fn paragraph(s: &mut Session, v: &Value) -> CmdResult {
     let story = super::story_param(s, v);
     let p = s.doc.para(story, &wordcraft_doc::Path(path)).ok_or_else(|| CmdError::Params("no paragraph there".into()))?;
     let resolved = s.doc.styles.resolve_para(&p.props);
-    Ok(json!({"paragraph": p, "resolved": resolved}))
+    let mut result = json!({"paragraph": p, "resolved": resolved});
+    let spans: Vec<_> = p
+        .run_ranges()
+        .filter(|(range, props)| !range.is_empty() && (props.ins.is_some() || props.del.is_some()))
+        .map(|(range, props)| {
+            let mut span = json!({"start": range.start, "end": range.end});
+            if let Some(id) = props.ins {
+                span["ins"] = json!(id);
+            }
+            if let Some(id) = props.del {
+                span["del"] = json!(id);
+            }
+            span
+        })
+        .collect();
+    if !spans.is_empty() {
+        result["revisionSpans"] = json!(spans);
+    }
+    Ok(result)
 }
 
 fn layout_summary(s: &mut Session, _: &Value) -> CmdResult {
