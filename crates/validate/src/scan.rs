@@ -4592,7 +4592,15 @@ pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSe
         i += 1;
     }
     let header = open_bracket.and_then(|idx| text.get(..idx)).unwrap_or(text.as_ref());
-    if quote.is_some() || has_unquoted_keyword(header, "SYSTEM") || has_unquoted_keyword(header, "PUBLIC") {
+    // A keyword-shaped root name is not an external identifier. Preserve the existing
+    // conservative scan for all remaining header tokens, including malformed headers.
+    let header_tail = header.trim_start_matches(xml_space);
+    let header_tail = match header_tail.find(|ch: char| ch.is_ascii_whitespace()) {
+        Some(end) if matches!(&header_tail[..end], "SYSTEM" | "PUBLIC") => &header_tail[end..],
+        None if matches!(header_tail, "SYSTEM" | "PUBLIC") => "",
+        _ => header,
+    };
+    if quote.is_some() || has_unquoted_keyword(header_tail, "SYSTEM") || has_unquoted_keyword(header_tail, "PUBLIC") {
         let mut obs = Observed::complete(HashSet::new());
         obs.invalidate("external DOCTYPE subset");
         return (obs, BTreeMap::new());
@@ -6080,6 +6088,38 @@ fn attrs_of<'a>(e: &'a BytesStart<'_>) -> Option<Vec<Attribute<'a>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctype_entities_collect_keyword_named_roots() {
+        for root in ["SYSTEM", "PUBLIC"] {
+            for spacing in ["", " ", "\t\r\n"] {
+                let xml = format!(r#"<!DOCTYPE {root}{spacing}[<!ENTITY example "value">]><{root}/>"#);
+                let mut reader = quick_xml::Reader::from_str(&xml);
+                let Event::DocType(decl) = reader.read_event().expect("DOCTYPE event") else { panic!("missing DOCTYPE") };
+                let (declared, replacements) = parse_doctype_entities(decl.as_ref(), 10);
+                assert!(declared.is_complete(), "root {root:?} with spacing {spacing:?} must be complete");
+                assert!(declared.prefix().contains("example"), "root {root:?} must collect its entity");
+                assert_eq!(replacements.get("example").map(String::as_str), Some("value"));
+            }
+        }
+    }
+
+    #[test]
+    fn doctype_entities_preserve_external_identifiers() {
+        for root in ["root", "SYSTEM", "PUBLIC"] {
+            for external in [r#"SYSTEM "urn:x""#, r#"PUBLIC "public-id" "urn:x""#] {
+                for subset in ["", r#" [<!ENTITY example "value">]"#] {
+                    let xml = format!("<!DOCTYPE {root} {external}{subset}><{root}/>");
+                    let mut reader = quick_xml::Reader::from_str(&xml);
+                    let Event::DocType(decl) = reader.read_event().expect("DOCTYPE event") else { panic!("missing DOCTYPE") };
+                    let (declared, replacements) = parse_doctype_entities(decl.as_ref(), 10);
+                    assert!(!declared.is_complete(), "{root:?} with {external:?} must remain incomplete");
+                    assert!(declared.prefix().is_empty());
+                    assert!(replacements.is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn paths_conflict_deep_paths_compare_linearly_and_branch_zero_conflicts() {
