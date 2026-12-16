@@ -3,7 +3,7 @@
 
 use crate::{Arc, Block, Document, LayoutCache, LayoutOptions, Placed, StoryRef, layout};
 use wordcraft_doc::para::Anchor;
-use wordcraft_doc::props::{BreakClear, HeightRule, TableFloat};
+use wordcraft_doc::props::{BreakClear, HeightRule, LineSpacing, TableFloat};
 use wordcraft_doc::{Paragraph, Table};
 
 const TABLE_TOP: f32 = 72.0;
@@ -65,4 +65,81 @@ fn a_clearing_break_at_the_paragraph_end_moves_the_mark_line_below_the_float() {
     let [(bx, _), (mx, my)] = got.as_slice() else { panic!("{got:?}") };
     assert!(*bx >= 272.0, "{got:?}");
     assert!(*my >= TABLE_TOP + TABLE_H && *my < TABLE_TOP + TABLE_H + 1.0 && (mx - 72.0).abs() < 0.01, "{got:?}");
+}
+
+/// The tops of the lines of `text`, whose break at `at` clears `clear`, in a 468 pt column around
+/// the areas `around`: (left, right, top, bottom).
+fn tops_around(text: &str, (at, clear): (usize, BreakClear), around: &[(f32, f32, f32, f32)], change: fn(&mut Paragraph)) -> Vec<f32> {
+    use crate::NumeralMode;
+    use crate::para::{Exclusion, Grid, ParaEnv, layout_para};
+    let areas: Vec<Exclusion> = around
+        .iter()
+        .map(|&(left, right, top, bottom)| Exclusion {
+            top,
+            bottom,
+            left,
+            right,
+            top_bottom: false,
+            contour: None,
+            side: Default::default(),
+            table: false,
+            tight: false,
+            joint: false,
+        })
+        .collect();
+    let mut p = Paragraph::with_text(text, Default::default());
+    p.format(at, at + 1, &|c| c.break_clear = Some(clear)).unwrap();
+    change(&mut p);
+    let env = ParaEnv {
+        doc: &Document::new(),
+        width: 468.0,
+        label: None,
+        fields: &Default::default(),
+        show_hidden: false,
+        field_codes: false,
+        hide_deleted: Default::default(),
+        table: None,
+        proofing: None,
+        typing_word: None,
+        numeral: NumeralMode::default(),
+        exclusions: &areas,
+        space_before: 0.0,
+        eq_number: 0,
+        read_line_spacing: None,
+        grid: Grid::default(),
+        fit_objects: false,
+        fitted: &[],
+        joined: false,
+    };
+    layout_para(&p, &env).lines.iter().map(|l| l.top).collect()
+}
+
+/// A float is left or right by its centre in the text column, not between the paragraph's indents.
+#[test]
+fn the_cleared_side_is_judged_in_the_column() {
+    let indented: fn(&mut Paragraph) = |p| p.props.indent_right = Some(288.0);
+    let float = [(60.0, 160.0, 0.0, 100.0)];
+    let left = tops_around("A\nB", (1, BreakClear::Left), &float, indented);
+    assert!(left.len() == 2 && left[1] >= 100.0, "{left:?}");
+    let right = tops_around("A\nB", (1, BreakClear::Right), &float, indented);
+    assert!(right.len() == 2 && right[1] < 100.0, "{right:?}");
+}
+
+/// Every float the next line would meet is cleared, however many follow one another.
+#[test]
+fn a_long_run_of_floats_is_cleared() {
+    let floats: Vec<_> = (0..80).map(|i| (0.0, 100.0, 20.0 * i as f32, 20.0 * (i + 1) as f32)).collect();
+    let tops = tops_around("A\nB", (1, BreakClear::All), &floats, |_| {});
+    assert!(tops.len() == 2 && tops[1] >= 1600.0, "{tops:?}");
+}
+
+/// The paragraph mark's line after a clearing break clears the floats its whole height meets.
+#[test]
+fn a_tall_mark_line_clears_the_float_below_its_text() {
+    let spaced: [fn(&mut Paragraph); 2] =
+        [|p| p.props.line_spacing = Some(LineSpacing::Exactly(40.0)), |p| p.props.line_spacing = Some(LineSpacing::AtLeast(40.0))];
+    for change in spaced {
+        // Without the clear the mark's line would take 40 to 80.
+        assert_eq!(tops_around("A\n", (1, BreakClear::All), &[(0.0, 100.0, 60.0, 160.0)], change), [0.0, 160.0]);
+    }
 }

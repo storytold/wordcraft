@@ -781,8 +781,9 @@ impl<'e> Breaker<'e> {
         // `clears` is in cluster order.
         let Some(&(_, clear)) = pl.clears.binary_search_by_key(&k, |c| c.0).ok().and_then(|i| pl.clears.get(i)) else { return };
         let (lo, hi) = (self.rp.indent_left, self.base_right);
-        // A float's side is where its centre falls, an approximation for one text wraps on both sides.
-        let mid = (lo + hi) / 2.0;
+        // A float's side is where its centre falls in the text column, whatever the indents: an
+        // approximation for one text wraps on both sides.
+        let mid = self.width / 2.0;
         // Right-to-left exclusions are mirrored: the page's left is the line's right.
         let left_of = |e: &Exclusion| ((e.left + e.right) / 2.0 < mid) != self.rtl_para;
         let cleared = |e: &Exclusion| match clear {
@@ -791,13 +792,17 @@ impl<'e> Breaker<'e> {
             BreakClear::Right => !left_of(e),
             BreakClear::None => false,
         };
-        for _ in 0..50 {
-            let below = self
-                .exclusions
-                .iter()
-                .filter(|e| cleared(e) && e.intersects_row(self.top, self.est_h, self.table_h, lo, hi))
-                .map(|e| e.bottom)
-                .reduce(f32::max);
+        // The paragraph mark's line takes its whole height, with no text to judge it by.
+        let (h, table_h) = if self.i >= self.n {
+            let (.., h) = self.empty_line(pl);
+            (h, h)
+        } else {
+            (self.est_h, self.table_h)
+        };
+        // Each step passes the bottom of one at least.
+        for _ in self.exclusions {
+            let below =
+                self.exclusions.iter().filter(|e| cleared(e) && e.intersects_row(self.top, h, table_h, lo, hi)).map(|e| e.bottom).reduce(f32::max);
             match below {
                 Some(b) if b > self.top => self.top = b,
                 _ => return,
@@ -805,7 +810,8 @@ impl<'e> Breaker<'e> {
         }
     }
 
-    fn empty_last_line(&mut self, pl: &ParaLayout) {
+    /// The ascent, descent and height of the line a paragraph mark takes on its own.
+    fn empty_line(&self, pl: &ParaLayout) -> (f32, f32, f32) {
         let rp = &self.rp;
         let grid = self.grid.as_ref();
         let (asc, desc) = pl.styles.get(self.mark_style as usize).map(|s| s.shifted(s.ascent, s.descent)).unwrap_or((10.0, 3.0));
@@ -817,6 +823,12 @@ impl<'e> Breaker<'e> {
             (LineSpacing::AtLeast(v), None) => natural.max(v),
             (LineSpacing::Exactly(v), _) => v,
         };
+        (asc, desc, h)
+    }
+
+    fn empty_last_line(&mut self, pl: &ParaLayout) {
+        let (rp, grid) = (&self.rp, self.grid.as_ref());
+        let (asc, desc, h) = self.empty_line(pl);
         // The empty line's caret follows the alignment, as an empty paragraph's does.
         let slack = (self.base_right - rp.indent_left).max(0.0);
         let shift = match rp.align {

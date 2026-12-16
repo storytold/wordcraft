@@ -180,11 +180,13 @@ pub(crate) struct ReviewTarget {
 }
 
 /// Which of the changes at the start of a table cell a change is: the table's formatting, its
-/// row's, the cell's, or the cell's tracked merge or split.
+/// row's, that of the table properties the row overrides, the cell's, or the cell's tracked merge
+/// or split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
     Table,
     Row,
+    RowTable,
     Cell,
     Merge,
 }
@@ -232,7 +234,8 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
     let cell = t.rows.get(r).and_then(|x| x.cells.get(c));
     let there = match scope {
         Scope::Table => t.props.fmt_change.is_some(),
-        Scope::Row => t.rows.get(r).is_some_and(|x| fmt_revisions::row_changed(&x.props)),
+        Scope::Row => t.rows.get(r).is_some_and(|x| x.props.fmt_change.is_some()),
+        Scope::RowTable => t.rows.get(r).and_then(|x| x.props.exceptions.as_ref()).is_some_and(|x| x.fmt_change.is_some()),
         Scope::Cell => cell.is_some_and(|x| x.props.fmt_change.is_some()),
         Scope::Merge => cell.is_some_and(|x| x.props.merge_change.is_some()),
     };
@@ -244,7 +247,12 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
         Scope::Table => fmt_revisions::resolve_table(t, accept),
         Scope::Row => {
             if let Some(row) = t.rows.get_mut(r) {
-                fmt_revisions::resolve_row(row, accept);
+                fmt_revisions::resolve_row_own(row, accept);
+            }
+        }
+        Scope::RowTable => {
+            if let Some(row) = t.rows.get_mut(r) {
+                fmt_revisions::resolve_row_table(row, accept);
             }
         }
         // The cell's formatting alone: a tracked merge it also has is a change of its own.
@@ -1172,12 +1180,12 @@ fn changes(s: &Session) -> Vec<Change> {
                     .then(|| t.props.fmt_change.as_ref().map(|ch| (Scope::Table, ch.rev, fmt_revisions::table_diff(&t.props))))
                     .flatten(),
                 (c == 0)
+                    .then(|| row.and_then(|x| x.props.fmt_change.as_ref().map(|ch| (Scope::Row, ch.rev, fmt_revisions::row_diff(&x.props)))))
+                    .flatten(),
+                (c == 0)
                     .then(|| {
-                        let own = row.and_then(|x| x.props.fmt_change.as_ref().map(|ch| (Scope::Row, ch.rev, fmt_revisions::row_diff(&x.props))));
-                        own.or_else(|| {
-                            let ex = row?.props.exceptions.as_deref()?;
-                            Some((Scope::Row, ex.fmt_change.as_ref()?.rev, fmt_revisions::table_diff(ex)))
-                        })
+                        let ex = row?.props.exceptions.as_deref()?;
+                        Some((Scope::RowTable, ex.fmt_change.as_ref()?.rev, fmt_revisions::table_diff(ex)))
                     })
                     .flatten(),
                 cell.and_then(|x| x.props.fmt_change.as_ref().map(|ch| (Scope::Cell, ch.rev, fmt_revisions::cell_diff(&x.props)))),

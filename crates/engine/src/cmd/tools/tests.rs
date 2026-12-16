@@ -1666,6 +1666,50 @@ fn compare_unchanged_text_table_tracks_table_row_cell_props_and_grid_widths() {
     assert_eq!(s_grid_img_rej.doc.media.get(m_grid_rej).map(|b| &**b), Some(&base_png));
 }
 
+/// Compare records a change to the table properties a row overrides as one of its own, so Reject puts
+/// the old ones back (or takes them away), also after a save.
+#[test]
+fn compare_tracks_the_table_properties_a_row_overrides() {
+    let tmp = TempTestDir::new("wc-compare-row-table");
+    let (base_png, rev_png) = ([0x89, b'P', b'N', b'G', 1], [0x89, b'P', b'N', b'G', 2]);
+    let indented = |bytes: &[u8], indent: Option<f32>| {
+        let mut d = Document::new();
+        let image = InlineObject::Image {
+            media: d.add_media(bytes.to_vec(), "png"),
+            w: 100.0,
+            h: 60.0,
+            alt: "logo".into(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        };
+        let mut p = Paragraph::with_text("Logo", CharProps::default());
+        p.insert_object(4, image, &CharProps::default()).unwrap();
+        let mut t = wordcraft_doc::table::Table::new(1, 1, 200.0);
+        t.rows[0].props.exceptions = indent.map(|v| Box::new(wordcraft_doc::props::TableProps { indent: Some(v), ..Default::default() }));
+        t.rows[0].cells[0].blocks = vec![Arc::new(Block::Para(p))];
+        d.body = vec![Arc::new(Block::Table(t)), Arc::new(Block::Para(Paragraph::new()))];
+        d
+    };
+    let indent_of = |d: &Document| d.body[0].as_table().unwrap().rows[0].props.exceptions.as_ref().map(|e| (e.indent, e.fmt_change.is_some()));
+    for (old, new) in [(Some(10.0), Some(20.0)), (None, Some(20.0)), (Some(10.0), None)] {
+        let (path, saved) = (tmp.path("rev-row-table.docx"), tmp.path("cmp-row-table.docx"));
+        crate::io::save_path(&path, &indented(&rev_png, new)).unwrap();
+        let mut s = Session::new(indented(&base_png, old));
+        let r = s.run("review.compare", &json!({"path": path.to_string_lossy(), "showIn": "new"})).unwrap();
+        assert_eq!(r["changes"], 2, "{old:?} to {new:?}: the row's table properties and the image");
+        crate::io::save_path(&saved, &s.doc).unwrap();
+        for doc in [s.doc.clone(), crate::io::open_path(&saved).unwrap()] {
+            for (id, want) in [("review.acceptAll", new), ("review.rejectAll", old)] {
+                let mut s = Session::new(doc.clone());
+                s.run(id, &json!({})).unwrap();
+                assert_eq!(indent_of(&s.doc), want.map(|v| (Some(v), false)), "{old:?} to {new:?}, {id}");
+            }
+        }
+    }
+}
+
 #[test]
 fn compare_with_a_revised_file_keeps_its_text_boxes_backed() {
     // Text boxes in both documents, the revised one from a file: every anchor in the result

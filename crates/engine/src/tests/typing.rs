@@ -1549,6 +1549,33 @@ fn typing_after_a_clearing_break_does_not_copy_its_clear() {
     assert_eq!(clears, [None, None, None, Some(BreakClear::All), None, None]);
 }
 
+/// Nor does a break typed in place of the placeholder of a content control put before a clearing
+/// break, or the formatting Backspace carries over from a clearing break it deleted.
+#[test]
+fn a_clearing_breaks_clear_stays_off_a_placeholder_and_backspace() {
+    let doc = || {
+        let mut s = typed("X");
+        let path = Pos::body(0, 0).path;
+        let p = s.doc.para_mut(StoryRef::Body, &path).unwrap();
+        p.insert_text(1, "\n", &CharProps { break_clear: Some(BreakClear::All), ..Default::default() }).unwrap();
+        p.insert_text(2, "Y", &CharProps::default()).unwrap();
+        s
+    };
+    let mut s = doc();
+    s.sel = crate::Selection::caret(Pos::body(0, 1));
+    run(&mut s, "developer.richText", json!({}));
+    run(&mut s, "text.lineBreak", json!({}));
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    let clears: Vec<_> = p.text.char_indices().filter(|(_, c)| *c == '\n').map(|(i, _)| p.props_of_char(i).break_clear).collect();
+    assert_eq!(clears, [None, Some(BreakClear::All)], "{:?}", p.text);
+
+    let mut s = doc();
+    s.sel = crate::Selection::caret(Pos::body(0, 2));
+    run(&mut s, "text.backspace", json!({}));
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().plain_text(), "XY");
+    assert_eq!(s.caret_props().break_clear, None);
+}
+
 /// Body paragraph texts, lower-cased (AutoCorrect may capitalise a sentence start).
 fn texts(s: &Session) -> Vec<String> {
     paras(s).into_iter().map(|p| p.0.to_lowercase()).collect()
