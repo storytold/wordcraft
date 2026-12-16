@@ -295,6 +295,7 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
     }
     if chooses {
         if let Some(discover) = app.services.print.as_ref().map(|spool| spool.discoverer()) {
+            app.printing.color_choice = true;
             app.printing.run(ui, &discover);
         }
         if let Some(message) = app.printing.message.as_ref().filter(|_| !hide_message) {
