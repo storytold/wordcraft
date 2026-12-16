@@ -664,7 +664,7 @@ impl<'a> Flow<'a> {
         // The space after it comes between the two, merged with the next one's space before (or
         // above a table); the document's last paragraph keeps with nothing, its last line hanging
         // as any other's.
-        let with_next = keep_next && !closes_page && ctx.doc.body.get(self.block + 1).is_some();
+        let with_next = keep_next && !closes_page && ctx.doc.body.get(self.block + 1).is_some() && !next_starts_page(ctx, self.block);
         let need = |ctx: &mut Ctx, room: f32| {
             if !with_next {
                 return alone(room);
@@ -1039,7 +1039,6 @@ impl<'a> Flow<'a> {
             pb.content_bottom = pb.content_bottom.max(pb.y);
         }
         if !boxed && rooms.above && !rooms.below {
-            pb.y += pb.rule_room();
             pb.close_group();
         }
         self.l0 = l1;
@@ -1516,6 +1515,12 @@ fn holds_break(pl: &ParaLayout) -> bool {
     pl.lines.iter().any(|l| matches!(l.end, LineEnd::PageBreak | LineEnd::ColumnBreak))
 }
 
+/// Whether the paragraph after `block` has a page break before: keep with next can't hold the two
+/// together either.
+fn next_starts_page(ctx: &Ctx, block: usize) -> bool {
+    matches!(ctx.doc.body.get(block + 1).map(|b| &**b), Some(Block::Para(p)) if ctx.doc.styles.resolve_para(&p.props).page_break_before)
+}
+
 /// Whether `pl` ends with a page break and then only its mark, which stays with the break and
 /// draws no bottom border there.
 fn ends_in_break_mark(p: &Paragraph, pl: &ParaLayout) -> bool {
@@ -1624,8 +1629,14 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, hang_room: f32, dept
             // The paragraph closing the section, when the next section starts a new page, keeps
             // with nothing on this page (Word ignores its Keep with next), nor does the document's
             // last paragraph. One holding a break ends the chain: what follows starts after the
-            // break (#6919).
-            if pl.rp.keep_next && !holds_break(&pl) && depth < 8 && !(new_page && p.section.is_some()) && ctx.doc.body.get(block + 2).is_some() {
+            // break (#6919). So does one before a paragraph with a page break before.
+            if pl.rp.keep_next
+                && !holds_break(&pl)
+                && depth < 8
+                && !(new_page && p.section.is_some())
+                && ctx.doc.body.get(block + 2).is_some()
+                && !next_starts_page(ctx, block + 1)
+            {
                 // Its footnotes go on the page with it: nothing after them hangs there.
                 let room = if footnote_before(ctx.doc, &notes, usize::MAX) { 0.0 } else { hang_room };
                 let after = gap_after(ctx, block + 1, &pl.rp, listed);

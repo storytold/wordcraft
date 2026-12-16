@@ -630,16 +630,22 @@ impl PageBuilder<'_> {
     }
     /// Ends a border group left open on the page or column being left (see `group_close`).
     pub(crate) fn close_group(&mut self) {
+        let room = self.rule_room();
         let (close, reach) = std::mem::take(&mut self.group_close);
-        if !close.is_empty() {
-            // The column ends below the closing band: vertical alignment and the next section's
-            // start count it.
-            self.y = self.y.max(reach);
+        if close.is_empty() {
+            return;
         }
+        // The column ends below the closing band, and the last member's space after below that:
+        // vertical alignment and the next section's start count both.
+        self.y = (self.y + room).max(reach);
         let behind = self.behind.last().copied().unwrap_or(0);
         let Some(pg) = self.pages.last_mut() else { return };
         let (end, n) = (pg.items.len().saturating_sub(behind), close.len());
         pg.items.extend(close);
+        // Web view's one page is never justified (and has every block's mark).
+        if self.web {
+            return;
+        }
         // A block that moved on whole left its mark at the end: it stays there, not a gap for
         // justified vertical alignment.
         self.block_marks.iter_mut().filter(|m| **m == end).for_each(|m| *m = m.saturating_add(n));

@@ -702,7 +702,8 @@ pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
 /// Word joins neighbouring paragraphs with the same borders and indents into one box: the top
 /// border goes above the first of them only, the bottom one below the last, and the shading and
 /// side borders run on through the space between them (`table`: the cell's text properties).
-/// Indents are compared as laid out, list indents included. Paragraphs in the same text frame
+/// Indents are compared as laid out, list indents included, and so is where a hanging indent puts the
+/// side borders. Paragraphs in the same text frame
 /// (equal `w:framePr`, ECMA-376 §17.3.1.11) may share a box; one in a frame stands apart from one
 /// in another frame or in none. `framed`: whether a frame counts here (a text box has none).
 fn border_group(ctx: &Ctx, (a, b): (&Paragraph, &Paragraph), table: Option<&para::CellText>, framed: &dyn Fn(&TextFrame) -> bool) -> bool {
@@ -721,7 +722,7 @@ fn border_group(ctx: &Ctx, (a, b): (&Paragraph, &Paragraph), table: Option<&para
         return false;
     }
     let (a, b) = (para::effective_para(ctx, a, table), para::effective_para(ctx, b, table));
-    a.indent_left == b.indent_left && a.indent_right == b.indent_right
+    a.indent_left == b.indent_left && a.indent_right == b.indent_right && side_indents(&a) == side_indents(&b)
 }
 
 /// Whether paragraph `i` of `blocks` and the one at `j` are of one border group. A section
@@ -817,12 +818,17 @@ impl Edges {
     }
 }
 
+/// How far in from the column's left and right edges a paragraph's side borders stand.
+fn side_indents(rp: &wordcraft_doc::resolve::ResolvedPara) -> (f32, f32) {
+    // Indents are logical: a right-to-left paragraph's start indent (and hanging indent) is on the right.
+    let start = rp.indent_left.min(rp.indent_left + rp.indent_first);
+    if rp.bidi { (rp.indent_right, start) } else { (start, rp.indent_right) }
+}
+
 /// The outer edges of a paragraph's side borders, beyond their distance and width from the text
 /// (with no borders, the text's edges).
 fn side_x(pl: &ParaLayout, b: &Borders, x: f32, width: f32) -> (f32, f32) {
-    // Indents are logical: a right-to-left paragraph's start indent (and hanging indent) is on the right.
-    let start = pl.rp.indent_left.min(pl.rp.indent_left + pl.rp.indent_first);
-    let (li, ri) = if pl.rp.bidi { (pl.rp.indent_right, start) } else { (start, pl.rp.indent_right) };
+    let (li, ri) = side_indents(&pl.rp);
     (x + li - border_room(b.left), x + width - ri + border_room(b.right))
 }
 

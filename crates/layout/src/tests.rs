@@ -16571,6 +16571,32 @@ fn keep_with_next_never_moves_a_paragraph_holding_a_break() {
     }
 }
 
+/// Nor does keep with next move a paragraph, or a chain of them, before one with a page break before:
+/// that one starts the next page wherever they go.
+#[test]
+fn keep_with_next_ends_before_a_page_break_before() {
+    let pages = |fillers: usize, keep: bool| {
+        let para = |text: &str, keep: bool| {
+            let mut p = ruled_para(text, if text == "Last" { None } else { boxed(6.0) });
+            p.props.keep_next = Some(keep);
+            p.props.page_break_before = Some(text == "Last");
+            wordcraft_doc::para_block(p)
+        };
+        let mut d = Document::from_text("");
+        d.body = (0..fillers).map(|_| wordcraft_doc::para_block(ruled_para("Text", None))).collect();
+        d.body.extend([para("One", keep), para("Two", keep), para("Last", false)]);
+        let l = lay(&d);
+        [0, 1, 2].map(|k| pieces_of(&l, fillers + k)[0].0)
+    };
+    let mut full = 0;
+    for n in 25..45 {
+        let plain = pages(n, false);
+        assert_eq!(pages(n, true)[1..], plain[1..], "{n} lines above");
+        full += usize::from(plain == [0, 0, 1]);
+    }
+    assert!(full > 0, "both fit on the first page at some place");
+}
+
 /// #6937 review: a kept heading before a kept paragraph that holds a break and is kept together
 /// counts that paragraph's bottom border, as the paragraph does when it moves whole: the heading
 /// goes over with it rather than staying alone at the foot of the page, at every place on the
@@ -19218,7 +19244,8 @@ fn a_bordered_paragraph_taller_than_the_page_overflows_instead_of_looping() {
     for (name, make) in cases {
         let mut p = ruled_para("", boxed(4.0));
         make(&mut p);
-        let pictures = p.objects.len();
+        let pictures: Vec<usize> = p.text.match_indices('\u{FFFC}').map(|m| m.0).collect();
+        assert_eq!(pictures.len(), p.objects.len());
         let mut d = Document::from_text("");
         d.body = vec![para_block(ruled_para("Text before.", None)), para_block(p)];
         let l = lay(&d);
@@ -19227,8 +19254,8 @@ fn a_bordered_paragraph_taller_than_the_page_overflows_instead_of_looping() {
         let (pieces, lines) = para_pieces(&l, 1);
         assert!(lines > 0, "{name}");
         assert_eq!(pieces.iter().fold(0, |at, p| if p.1 == at { p.2 } else { usize::MAX }), lines, "{name}: {pieces:?}");
-        let drawn = l.pages.iter().flat_map(|p| &p.items).filter(|i| matches!(i, Placed::Object { .. })).count();
-        assert_eq!(drawn, pictures, "{name}");
+        let drawn = l.pages.iter().flat_map(|p| &p.items).filter_map(|i| if let Placed::Object { off, .. } = i { Some(*off) } else { None });
+        assert_eq!(drawn.collect::<Vec<_>>(), pictures, "{name}");
     }
 }
 
@@ -19282,6 +19309,34 @@ fn bordered_list_items_share_one_box() {
         })
         .collect();
     assert_eq!(horizontal_rules(&lay(&d)).len(), 2, "one top and one bottom rule around the list");
+}
+
+/// Paragraphs whose side borders stand apart, one with a hanging indent and one without, are no group:
+/// joined, their box would have a step in its side and no rule across it. A list item's indents
+/// count like a paragraph's own.
+#[test]
+fn a_hanging_indent_of_its_own_ends_a_border_group() {
+    use wordcraft_doc::para_block;
+    for list in [false, true] {
+        for (hanging, rules) in [(0.0, 2), (18.0, 4)] {
+            let mut d = Document::from_text("");
+            let numbering = std::sync::Arc::make_mut(&mut d.numbering);
+            let num = numbering.add_list(wordcraft_doc::numbering::ListKind::Bullet);
+            let (mut one, mut two) = (ruled_para("one", boxed(1.0)), ruled_para("two", boxed(1.0)));
+            if list {
+                one.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+                one.props.indent_first = Some(0.0);
+                // The list's own left indent.
+                two.props.indent_left = numbering.level(num, 0).map(|l| l.indent);
+                assert!(two.props.indent_left > Some(0.0));
+            } else {
+                (one.props.indent_left, two.props.indent_left) = (Some(36.0), Some(36.0));
+            }
+            two.props.indent_first = Some(-hanging);
+            d.body = vec![para_block(one), para_block(two)];
+            assert_eq!(horizontal_rules(&lay(&d)).len(), rules, "list {list}, hanging {hanging}");
+        }
+    }
 }
 
 /// A border group's between border (ISO 29500 §17.3.1.5) goes above each member after the
@@ -22266,6 +22321,31 @@ fn a_hidden_empty_paragraph_keeps_its_groups_closing_rule_under_justified_text()
         let without = build(&[("Text", false), ("One", true), ("Last", last)], breaks);
         assert_eq!(horizontal_rules(&with), horizontal_rules(&without), "Last in the box: {last}");
         assert_eq!(pieces_of(&with, 3)[0].2, pieces_of(&without, 2)[0].2, "Last in the box: {last}");
+    }
+}
+
+/// The space after a border group's member goes below the rule that closes the box at the end of its
+/// page, as below a box of its own: vertical alignment places both pages alike.
+#[test]
+fn the_space_after_goes_below_a_closing_rule_at_the_end_of_its_page() {
+    use wordcraft_doc::para_block;
+    use wordcraft_doc::section::PageVAlign;
+    for valign in [PageVAlign::Justify, PageVAlign::Center, PageVAlign::Bottom] {
+        let build = |last: bool| {
+            let para = |text: &str, ruled: bool| {
+                let mut p = ruled_para(text, if ruled { boxed(6.0) } else { None });
+                p.props.space_after = Some(10.0);
+                p.props.page_break_before = Some(text == "Last");
+                para_block(p)
+            };
+            let mut d = Document::from_text("");
+            d.body = vec![para("Text", false), para("One", true), para("Last", last)];
+            d.last_section.valign = valign;
+            let l = lay(&d);
+            let rules: Vec<_> = horizontal_rules(&l).into_iter().filter(|r| r.0 == 0).collect();
+            (line_tops(&l), rules)
+        };
+        assert_eq!(build(true), build(false), "{valign:?}");
     }
 }
 
