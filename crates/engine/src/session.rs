@@ -159,6 +159,10 @@ pub struct Session {
     protect_facts: std::sync::Mutex<Option<((u64, u64, String), crate::cmd::protect::Facts)>>,
     /// Cached result of [`crate::cmd::format::cached_state`] and the state key it was made for.
     pub(crate) format_state: std::sync::Mutex<Option<crate::cmd::format::StateCache>>,
+    /// The text box anchor last read while a scope from [`Session::reuse_text_box_anchors`] is
+    /// open (one ribbon pass), keyed by document, revision, part and [`Self::text_box_anchor_epoch`].
+    /// `None` outside a scope, so nothing is reused between passes. Shared with the scope guard,
+    /// which restores the enclosing scope's reads when it drops.
     text_box_anchor_reads: Arc<std::sync::Mutex<Option<query::TextBoxAnchorReads>>>,
     /// A revision can be reused after rollback. Exhaustion disables scoped anchor reuse.
     text_box_anchor_epoch: Option<u64>,

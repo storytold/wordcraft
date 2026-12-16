@@ -4,11 +4,16 @@
 //! about 8x the steps, which a busy machine can't skew the way it skews a timing. Counted only in
 //! tests (this crate's, and other crates' through the `test-support` feature, which they turn on
 //! as a dev-dependency); in the app the count is nothing.
+//!
+//! It also counts the paragraphs [`crate::Document::text_box_anchor`] inspects
+//! (`count_text_box_anchor_visits`). That is not a linear-time measure: a test of anchor reuse
+//! (the ribbon's) uses it to see whether a lookup searched the document again.
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// The steps counted on this thread.
     static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The paragraphs inspected by text box anchor lookups on this thread.
     static TEXT_BOX_ANCHOR_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
