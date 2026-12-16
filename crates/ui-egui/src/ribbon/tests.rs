@@ -75,8 +75,21 @@ fn checked(h: &Harness) -> Vec<String> {
     h.query_all(By::new().predicate(|n| n.toggled() == Some(egui::accesskit::Toggled::True))).filter_map(|n| n.accesskit_node().label()).collect()
 }
 
+/// Find the Home ribbon's Font combo box inside its semantic Font group. A selected text range
+/// also exposes a mini-toolbar Font combo box, so a role-and-label query over the whole tree is ambiguous.
+fn home_font_box(h: &Harness) -> egui_kittest::Node<'_> {
+    let group = h.get_by_role_and_label(egui::accesskit::Role::Group, "Font");
+    let mut boxes = group.children_recursive().filter(|node| {
+        let node = node.accesskit_node();
+        node.role() == egui::accesskit::Role::ComboBox && node.label().as_deref() == Some("Font")
+    });
+    let font_box = boxes.next().expect("Home Font group contains its Font combo box");
+    assert!(boxes.next().is_none(), "Home Font group has one Font combo box");
+    font_box
+}
+
 fn open_home_font_list(h: &mut Harness) {
-    h.get(By::new().role(egui::accesskit::Role::ComboBox).label("Font")).click();
+    home_font_box(h).click();
     h.run_steps(1);
     h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::ArrowDown);
     h.run_steps(3);
