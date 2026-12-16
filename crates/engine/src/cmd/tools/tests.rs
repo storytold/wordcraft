@@ -3967,6 +3967,24 @@ fn compare_refuses_bytes_without_a_name_or_not_base64() {
     }
 }
 
+/// #10969: base64 that holds no whole byte ("A", "=") is refused, not taken as empty bytes, and so
+/// is base64 with a character left over past its last byte.
+#[test]
+fn compare_refuses_base64_without_a_whole_byte() {
+    for params in [
+        json!({"path": "revised.docx", "data": "A"}),
+        json!({"path": "revised.docx", "data": "=="}),
+        json!({"path": "revised.docx", "data": "AAAAA"}),
+        json!({"path": "revised.docx", "data": "AA==A"}),
+        json!({"path": "revised.docx", "data": format!("{}A", docx_base64(&Document::from_text("Revised.")))}),
+        json!({"text": "Revised.", "original": "original.docx", "originalData": "A"}),
+    ] {
+        let mut s = Session::new(Document::from_text("Open document."));
+        assert!(matches!(s.run("review.compare", &params), Err(CmdError::Params(_))), "{params}");
+        assert!(s.doc.revisions.is_empty(), "{params}");
+    }
+}
+
 /// #10969: empty bytes are an empty file, which `file.open` opens as a new blank document (#1384):
 /// compared with it, the open document's text is deleted.
 #[test]
@@ -3976,4 +3994,7 @@ fn compare_takes_empty_bytes_as_a_blank_document() {
     assert!(r["changes"].as_u64().unwrap() >= 1);
     let p = s.doc.body[0].as_para().unwrap();
     assert!(p.run_ranges().any(|(r, c)| c.del.is_some() && p.text[r].contains("Same words.")), "{:?}", p.text);
+    // White space alone is no bytes either.
+    let mut s = Session::new(Document::from_text("Same words."));
+    assert!(s.run("review.compare", &json!({"path": "revised.docx", "data": " \n"})).is_ok());
 }

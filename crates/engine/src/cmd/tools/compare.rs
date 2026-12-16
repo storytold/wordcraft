@@ -20,11 +20,33 @@ fn given_document(s: &mut Session, v: &Value, path_key: &str, data_key: &str) ->
         return path.map(|path| crate::io::open_path(std::path::Path::new(path))).transpose().map_err(CmdError::Failed);
     };
     let name = path.ok_or_else(|| CmdError::Params(format!("`{path_key}` is required with `{data_key}`: it names the document, for its format")))?;
-    let bytes = crate::cmd::insert::base64_decode(data).ok_or_else(|| CmdError::Params(format!("`{data_key}` is not base64")))?;
-    if bytes.is_empty() {
+    if data.trim().is_empty() {
         return Ok(Some(s.normal_document()));
     }
+    // Not empty, so it must hold whole bytes: "A" or "=" decode to none and are refused.
+    let bytes = Some(data)
+        .filter(|data| whole_base64(data))
+        .and_then(crate::cmd::insert::base64_decode)
+        .filter(|bytes| !bytes.is_empty())
+        .ok_or_else(|| CmdError::Params(format!("`{data_key}` is not base64")))?;
     crate::io::open_bytes(name, &bytes).map(Some).map_err(CmdError::Failed)
+}
+
+/// Whether base64 `data` ends on whole bytes: no character after the padding, and no single
+/// character left over (6 bits are no byte). The decoder ignores both, so they are checked here.
+fn whole_base64(data: &str) -> bool {
+    let mut chars = 0usize;
+    let mut padded = false;
+    for c in data.bytes().filter(|c| !c.is_ascii_whitespace()) {
+        if c == b'=' {
+            padded = true;
+        } else if padded {
+            return false;
+        } else {
+            chars += 1;
+        }
+    }
+    chars % 4 != 1
 }
 
 /// What Compare / Combine compares (the More >> settings of Word's dialog).
