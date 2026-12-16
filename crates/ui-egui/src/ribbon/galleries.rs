@@ -98,6 +98,10 @@ pub(crate) fn style_tile_image(doc: &Document, id: &str, ppp: f32, dark_page: bo
     sample.font.get_or_insert_with(|| wordcraft_doc::styles::UNNAMED_FONT.into());
     sample.size = Some(STYLE_SAMPLE_PT);
     sample.size_cs = Some(STYLE_SAMPLE_PT);
+    // Keep ordinary tracking and scaling. Five double-width ems with 0.1 em of tracking
+    // each still fit on the 220 pt line. Extreme spacing can wrap or overlap the letters.
+    sample.scale = sample.scale.map(|scale| scale.min(200.0));
+    sample.spacing = sample.spacing.filter(|spacing| spacing.abs() <= 0.1 * STYLE_SAMPLE_PT);
 
     // Fit five letters (AaBbC) at heading size without splitting a translated cluster.
     let text = tl!("AaBbCcDd");
@@ -494,6 +498,27 @@ mod tests {
         let shaded = style_tile_image(&doc, "Normal", 1.0, false, false);
         assert_eq!(shaded.size, plain.size);
         assert!(shaded.pixels == plain.pixels);
+    }
+
+    #[test]
+    fn extreme_character_spacing_keeps_the_full_style_sample() {
+        let plain = Document::new();
+        for ppp in [1.0, 1.5] {
+            let tile = |scale, spacing| {
+                let mut doc = plain.clone();
+                let chr = &mut Arc::make_mut(&mut doc.styles).get_mut("Normal").expect("built-in style").chr;
+                chr.scale = Some(scale);
+                chr.spacing = Some(spacing);
+                style_tile_image(&doc, "Normal", ppp, false, false)
+            };
+            let normal = tile(100.0, 0.0);
+            assert!(tile(100.0, 0.75).pixels != normal.pixels, "ordinary tracking should remain visible");
+            let wide = tile(200.0, 0.0);
+            for spacing in [100.0, -100.0] {
+                assert!(tile(100.0, spacing).pixels == normal.pixels, "the sample changed with {spacing} pt spacing at {ppp}x");
+                assert!(tile(600.0, spacing).pixels == wide.pixels, "the wide sample changed with {spacing} pt spacing at {ppp}x");
+            }
+        }
     }
 
     #[test]
