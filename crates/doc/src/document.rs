@@ -580,6 +580,10 @@ impl Document {
     /// the body or saved building blocks (including in tables). Includes the earlier properties
     /// kept by pending section changes.
     pub fn header_footer_refs(&self) -> std::collections::HashSet<u32> {
+        self.header_footer_refs_with_history(|_| true)
+    }
+
+    fn header_footer_refs_with_history(&self, mut keep_change: impl FnMut(u32) -> bool) -> std::collections::HashSet<u32> {
         let mut out = std::collections::HashSet::new();
         let mut add = |mut sec: &SectionProps| {
             loop {
@@ -587,8 +591,8 @@ impl Document {
                     out.extend([set.default, set.first, set.even].into_iter().flatten());
                 }
                 match sec.fmt_change.as_deref() {
-                    Some(ch) => sec = &ch.old,
-                    None => break,
+                    Some(ch) if keep_change(ch.rev) => sec = &ch.old,
+                    _ => break,
                 }
             }
         };
@@ -609,13 +613,14 @@ impl Document {
     }
 
     /// Drop the header and footer parts among `was_referenced` (an earlier
-    /// [`Self::header_footer_refs`]) that no section refers to any more. Parts nothing referred to
-    /// before, and every part still referred to, stay. Returns how many went.
+    /// [`Self::header_footer_refs`]) that no surviving section version refers to. Parts nothing
+    /// referred to before stay. Returns how many went.
     pub fn reclaim_header_footer_parts(&mut self, was_referenced: &std::collections::HashSet<u32>) -> usize {
         if was_referenced.is_empty() {
             return 0;
         }
-        let live = self.header_footer_refs();
+        // Revision cleanup discards an out-of-bounds change and all history beneath it.
+        let live = self.header_footer_refs_with_history(|rev| (rev as usize) < self.revisions.len());
         let before = self.parts.len();
         self.parts.retain(|id, p| !(matches!(p.kind, PartKind::Header | PartKind::Footer) && was_referenced.contains(id) && !live.contains(id)));
         before - self.parts.len()

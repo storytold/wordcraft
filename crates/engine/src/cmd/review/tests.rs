@@ -2894,3 +2894,25 @@ fn resolve_all_keeps_a_header_referenced_by_a_document_quick_part() {
     let header = &s.doc.parts[&section.headers.default.unwrap()];
     assert_eq!(header.blocks[0].as_para().unwrap().plain_text(), "H1");
 }
+
+#[test]
+fn accept_all_reclaims_a_header_referenced_only_by_discarded_glossary_history() {
+    use std::sync::Arc;
+    use wordcraft_doc::props::PropChange;
+    use wordcraft_doc::section::SectionProps;
+    use wordcraft_doc::{Block, BuildingBlock, Paragraph};
+
+    let (mut doc, [_, _, header, _], _) = deleted_final_break_doc();
+    let mut old = SectionProps::default();
+    old.headers.default = Some(header);
+    let mut saved = Paragraph::with_text("Saved section", Default::default());
+    saved.section = Some(Box::new(SectionProps { fmt_change: PropChange::boxed(99, old), ..Default::default() }));
+    doc.glossary.push(BuildingBlock { blocks: vec![Arc::new(Block::Para(saved))], ..Default::default() });
+
+    let mut s = Session::new(doc);
+    s.run("review.acceptAll", &json!({})).unwrap();
+
+    let section = s.doc.glossary[0].blocks[0].as_para().unwrap().section.as_deref().unwrap();
+    assert!(section.fmt_change.is_none(), "cleanup discards the invalid section history");
+    assert!(!s.doc.parts.contains_key(&header), "the removed section and discarded history were the only references to the header");
+}

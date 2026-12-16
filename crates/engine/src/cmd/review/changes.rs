@@ -491,8 +491,8 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
             resolve_loose_blocks(blocks, resolution)?;
         }
     }
-    // Headers and footers whose last section went with a resolved section break go too; shared
-    // ones and those still in use stay.
+    // Reclaim newly unreferenced headers and footers before collecting revision IDs, so discarded
+    // parts cannot keep revisions alive.
     s.doc.reclaim_header_footer_parts(&hf_before);
     // Keep revision entries still referenced by surviving stories or metadata (e.g., Ruby or
     // content-control run properties) and compact/remap the table; clear it directly when none
