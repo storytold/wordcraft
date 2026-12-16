@@ -146,6 +146,10 @@ impl Session {
         let forced_tracking = spec.mutates && self.doc.settings.protection.as_deref() == Some("trackedChanges") && !self.doc.settings.track_changes;
         self.doc.settings.track_changes |= forced_tracking;
         self.note_for_macro_and_repeat(id, spec.mutates, params);
+        // Capture the math state and caret before `leave_math_for_command` runs, so a failed
+        // command that leaves an equation puts both (and `math_left`) back as they were.
+        let math_before = self.math.clone().map(|math| (math, self.sel.clone()));
+        let math_left_before = self.math_left;
         // Typing, caret movement and selection outside the equation commands leave the equation.
         self.leave_math_for_command(id);
         // The undo stacks are snapshotted whole, not as a length: commands run nested commands,
@@ -190,6 +194,8 @@ impl Session {
             mutates: spec.mutates,
             forced_tracking,
             review_target: review_target_before,
+            math: math_before,
+            math_left: math_left_before,
             blocks: (guard || matches!(id, "edit.spike" | "edit.insertSpike" | "insert.quickParts" | "insert.autoText"))
                 .then(|| self.building_blocks.clone()),
             md: self.md_snapshot(id),
@@ -331,16 +337,25 @@ impl Session {
                 self.md_file = file;
             }
         }
+        self.math_left = before.math_left;
+        // A command that left an equation and failed goes back into it, even one that is no edit.
+        let in_equation = before.math.is_some();
+        if let Some((math, sel)) = before.math {
+            self.math = Some(math);
+            self.sel = sel;
+        }
         // A macro whose step fails leaves the caret where its steps put it: only a command that is
         // an edit, or that did its work, takes the rest back.
         if !before.mutates && !succeeded {
             return;
         }
-        self.sel = before.sel;
+        if !in_equation {
+            self.math = None;
+            self.sel = before.sel;
+        }
         self.column = before.column;
         self.column_mode = before.column_mode;
         self.widened = before.widened;
-        self.math = before.math;
         self.goal_x = before.goal_x;
         self.page_hint = before.page_hint;
         self.also_selected = before.also_selected;
@@ -727,7 +742,9 @@ struct Before {
     column: Option<ColumnBlock>,
     column_mode: bool,
     widened: Option<Widened>,
-    math: Option<MathEdit>,
+    /// The open equation and the selection in it, before the command left it, and `math_left`.
+    math: Option<(MathEdit, Selection)>,
+    math_left: bool,
     goal_x: Option<f32>,
     page_hint: usize,
     also_selected: Vec<Pos>,
@@ -789,7 +806,8 @@ impl Before {
             column: s.column.clone(),
             column_mode: s.column_mode,
             widened: s.widened.clone(),
-            math: s.math.clone(),
+            math: None,
+            math_left: false,
             goal_x: s.goal_x,
             page_hint: s.page_hint,
             also_selected: s.also_selected.clone(),
