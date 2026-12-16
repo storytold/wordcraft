@@ -9,7 +9,7 @@ use wordcraft_doc::para::InlineObject;
 use wordcraft_doc::props::{CharProps, TabAlign, TabLeader, TabStop};
 use wordcraft_doc::section::SectionStart;
 use wordcraft_doc::{Block, Paragraph, Path, Pos, StoryRef};
-use wordcraft_layout::para::ClKind;
+use wordcraft_layout::para::{ClKind, Grid, Line as LayoutLine, ParaEnv, layout_para};
 use wordcraft_layout::{DocLayout, Placed, ViewMode};
 
 use super::references::{FieldCode, field_arg, leader, page_at, page_formats, page_text};
@@ -141,11 +141,59 @@ fn index_field(s: &Session) -> Option<(usize, String)> {
 fn laid_out_leader(layout: &DocLayout, path: Path, offset: usize) -> Option<TabLeader> {
     layout.index.get(&(StoryRef::Body, path))?.iter().find_map(|&(page, item)| {
         let Placed::Lines { para, l0, l1, .. } = layout.pages.get(page)?.items.get(item)? else { return None };
-        para.lines.get(*l0..*l1)?.iter().find_map(|line| {
-            let tab = (line.c0..line.c1).find(|&i| para.clusters.get(i).is_some_and(|c| c.start == offset && c.kind == ClKind::Tab))?;
-            Some(line.leaders.iter().find(|&&(i, _)| i == tab).map_or(TabLeader::None, |&(_, leader)| leader))
-        })
+        line_leader(para, para.lines.get(*l0..*l1)?, offset)
     })
+}
+
+fn line_leader(para: &wordcraft_layout::ParaLayout, lines: &[LayoutLine], offset: usize) -> Option<TabLeader> {
+    lines.iter().find_map(|line| {
+        let tab = (line.c0..line.c1).find(|&i| para.clusters.get(i).is_some_and(|c| c.start == offset && c.kind == ClKind::Tab))?;
+        Some(line.leaders.iter().find(|&&(i, _)| i == tab).map_or(TabLeader::None, |&(_, leader)| leader))
+    })
+}
+
+/// An ordinary generated entry has a single right stop. Measure only that paragraph to check
+/// that the tab reaches it: a short entry can hit its hanging indent first, and a long one can
+/// pass the stop. Leave ambiguous stops, hidden tabs and page-dependent content to layout.
+fn simple_entry_leader(s: &Session, block: usize, offset: usize) -> Option<TabLeader> {
+    let p = s.doc.body.get(block)?.as_para()?;
+    let rp = s.doc.styles.resolve_para(&p.props);
+    let [stop] = rp.tabs.as_slice() else { return None };
+    if stop.align != TabAlign::Right
+        || p.objects.iter().any(|o| !matches!(o, InlineObject::FieldEnd))
+        || rp.numbering.is_some()
+        || rp.frame.is_some()
+        || rp.drop_cap != 0
+    {
+        return None;
+    }
+    let section = s.doc.body.get(block..)?.iter().find_map(|b| b.as_para()?.section.as_deref()).unwrap_or(&s.doc.last_section);
+    if !section.columns.widths.is_empty() {
+        return None;
+    }
+    let env = ParaEnv {
+        doc: &s.doc,
+        width: section.column_boxes().first()?.1,
+        label: None,
+        fields: &Default::default(),
+        show_hidden: false,
+        field_codes: false,
+        hide_deleted: s.prefs.markup.hidden_deletions(),
+        table: None,
+        proofing: None,
+        typing_word: None,
+        numeral: s.view.numeral.resolve(crate::system_locale()),
+        exclusions: &[],
+        space_before: 0.0,
+        eq_number: 0,
+        read_line_spacing: None,
+        grid: Grid::of(&s.doc, section),
+        fit_objects: false,
+        fitted: &[],
+        joined: false,
+    };
+    let para = layout_para(p, &env);
+    line_leader(&para, &para.lines, offset).filter(|leader| *leader == stop.leader)
 }
 
 /// Read the leader of the first page-number tab that is laid out. Layout chooses the next
@@ -156,10 +204,12 @@ fn entry_leader(s: &mut Session, tabs: &[(usize, usize)]) -> Option<TabLeader> {
     }
     let from_layout = |layout: &DocLayout| tabs.iter().find_map(|&(block, offset)| laid_out_leader(layout, Path::top(block), offset));
     // A screen view can reflow the index to a different width or hide its result.
-    if !s.view.read_mode
-        && s.view.mode == ViewMode::Print
-        && !s.view.field_codes
-        && let Some(leader) = from_layout(&s.layout())
+    if !s.view.read_mode && s.view.mode == ViewMode::Print && !s.view.field_codes {
+        if let Some(leader) = from_layout(&s.layout()) {
+            return Some(leader);
+        }
+    } else if let Some(&(block, offset)) = tabs.first()
+        && let Some(leader) = simple_entry_leader(s, block, offset)
     {
         return Some(leader);
     }
@@ -640,6 +690,36 @@ mod tests {
         s.run("references.updateIndex", &json!({})).unwrap();
         let (i, _) = index_field(&s).unwrap();
         assert_eq!(s.doc.body[i + 2].as_para().unwrap().props.tabs.as_ref().unwrap()[0].leader, TabLeader::Hyphen);
+    }
+
+    #[test]
+    fn index_leader_lookup_does_not_paginate_unrelated_text() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns are hot."));
+        s.run("references.markEntry", &json!({"entry": "Kilns"})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("references.index", &json!({"rightAlign": true, "headings": false, "tabLeader": "hyphen"})).unwrap();
+        let work = |s: &mut Session| {
+            wordcraft_doc::work::count(|| {
+                for mode in [ViewMode::Draft, ViewMode::Web, ViewMode::Outline] {
+                    s.view.mode = mode;
+                    assert_eq!(index_settings(s).unwrap().1, Some(TabLeader::Hyphen));
+                }
+            })
+        };
+        let short = work(&mut s);
+        let extra = wordcraft_doc::Document::from_text(&"Unrelated body text.\n".repeat(200));
+        s.doc.body.extend(extra.body);
+        s.touch();
+        let long = work(&mut s);
+        assert_eq!(short, long, "reading one index entry should cost the same in a longer document");
+
+        // Even a single explicit stop is not authoritative when the entry extends past it.
+        let (i, _) = index_field(&s).unwrap();
+        let entry = s.doc.para_mut(StoryRef::Body, &Path::top(i + 1)).unwrap();
+        entry.props.tabs.as_mut().unwrap()[0].pos = 1.0;
+        entry.touch();
+        s.touch();
+        assert_eq!(index_settings(&mut s).unwrap().1, Some(TabLeader::None));
     }
 
     #[test]
