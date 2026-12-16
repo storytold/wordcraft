@@ -1200,6 +1200,26 @@ fn deleting_from_recent_after_moving_down_removes_the_focused_row() {
     assert!(h.state().ui.backstage, "moving the lead must not open a file");
 }
 
+/// #10815: Home and Open show the same empty Recent list. Both should use the
+/// document message already translated in the Swedish WordCraft catalog.
+#[test]
+fn swedish_recent_message_on_home_and_open() {
+    use crate::i18n;
+    let Some(lang) = i18n::Lang::from_code("sv") else {
+        return; // A build without the Swedish catalog.
+    };
+    let source = "Documents you open will show up here.";
+    let translated = i18n::tr(lang, source);
+    assert_ne!(translated, source);
+    for page in ["home", "open"] {
+        let mut a = new_app();
+        a.ui.language = "sv".into();
+        let h = file_page(a, page);
+        assert!(page_text_exists(&h, translated), "{page} should show {translated:?}");
+        assert!(h.query_by_label("Files you open show here.").is_none());
+    }
+}
+
 /// File › Open presents the recent list without thumbnail letterboxing (#7372).
 #[test]
 fn file_open_recent_list_has_no_thumbnail_letterboxing() {
