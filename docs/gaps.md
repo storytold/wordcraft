@@ -33,6 +33,8 @@
 >
 > **Recipient CSV update:** 2026-10-27 · Complete quoted header records choose the delimiter (#4249); detection and regressions follow the current mailings module split. Recipient limits and readiness estimates are unchanged.
 >
+> **DOCX validation** · 2026-12-16 · The [ownership queue probe](../crates/validate/queue-memory.md) reached the bound of 199,981 pending entries. Whole-process memory is outside this measurement (#10801).
+
 > **Highlight update:** 2026-10-25 · Highlight shortcut toggles the last chosen colour off when the whole selection has it; explicit colour commands remain setters (#4085). Readiness estimates unchanged.
 
 Select Similar selects only the first matching run and returns every matching range, preventing formatting or deletion of intervening text (#4834). Full noncontiguous selection remains separate; readiness estimates are unchanged. The CLI/MCP result keeps `runs` and adds ordered `ranges` with `anchor` and `focus` positions. Ranges refer to the original document. Apply destructive edits in reverse document order so edits do not move the remaining ranges. Matching still compares direct character properties in the current story; it does not resolve inherited style equivalence. Original regressions and command/save/reopen checks cover this bounded behavior. Native Word and desktop interaction are untested.
@@ -304,6 +306,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-15 | trivial | #4: a missing font its publisher gives away (Microsoft's Aptos family, Cascadia Code and Mono) names the publisher's download page: `font.missing` reports it as `download`, and the app tells about it when such a document is opened (Get the Missing Fonts), so text set in Aptos can be shown in Aptos rather than a substitute that wraps differently |
 | 2026-11-14 | trivial | Pagination gap #4: Word 2003's indent rules beside floating objects (`w:doNotSuppressIndentation`, a `.doc`'s `Copts.fWW11IndentRules`) followed below compatibility mode 15 for unnumbered paragraphs (#5939); files turn them on only once craft-libs reads the setting |
 | 2026-11-12 | minor | #5875 round 18: package entry and availability lookups carry explicit absence/unknown states; the observation gate resolves bounded helper/accessor aliases and pins completeness predicates and reader derives. Qualified standard macros and four inert attributes are supported; named-field bindings and trait bodies remain closed grammar. Synthetic controls only; independent endpoint review remains required and readiness estimates are unchanged. |
+| 2026-12-16 | trivial | Measured the traversal queue on wide, deep and repeated-target graphs (#10801). |
 | 2026-11-12 | minor | #5875 round 15: gate every owner root, report unresolved custom-property checks, suppress unused-comment absence on incomplete memberships, count unowned exclusions as out of scope, and harden the lexical contract gate; synthetic controls only, readiness estimates unchanged |
 | 2026-11-12 | minor | #5875 W6: generated observation contracts and access gate, per-part auxiliary completeness, explicit package-registry exception; independent endpoint review required, estimates unchanged |
 | 2026-11-12 | minor | #5875 W5: symmetric extension activation and one duplicate-ID binding policy; estimates unchanged |
