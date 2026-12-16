@@ -980,7 +980,11 @@ fn call(name: &str, args: &[Expr], here: &Here) -> Result<f64, CmdError> {
         },
         // DEFINED is 1 when the operand evaluates and 0 when it fails.
         "DEFINED" => match args {
-            [a] => Ok(truth(eval(a, here).is_ok())),
+            [a] => Ok(truth(match eval(a, here) {
+                Ok(Val::Num(value)) => value.is_finite(),
+                Ok(Val::List(_)) => true,
+                Err(_) => false,
+            })),
             _ => Err(CmdError::Failed("DEFINED takes one argument".into())),
         },
         "SUM" => Ok(gather(args, here)?.iter().sum()),
@@ -1027,7 +1031,16 @@ fn call(name: &str, args: &[Expr], here: &Here) -> Result<f64, CmdError> {
                 if y == 0.0 {
                     return Err(CmdError::Failed("division by zero".into()));
                 }
-                Ok(x - y * (x / y).floor())
+                // Computing the quotient first can round away the entire remainder.
+                // The % operator follows the dividend's sign, MOD follows the divisor's.
+                let remainder = x % y;
+                Ok(if remainder == 0.0 {
+                    0.0
+                } else if remainder.is_sign_negative() != y.is_sign_negative() {
+                    remainder + y
+                } else {
+                    remainder
+                })
             }
             _ => Err(CmdError::Failed("MOD takes two arguments".into())),
         },
@@ -1123,6 +1136,17 @@ mod tests {
         assert_eq!(ev(&t, 2, 0, "=MAX(A1:B2)"), Ok(4.0));
         assert_eq!(ev(&t, 2, 0, "=ROUND(2.5, 0)"), Ok(3.0));
         assert_eq!(ev(&t, 2, 0, "=MOD(7, 3)"), Ok(1.0));
+    }
+
+    #[test]
+    fn mod_keeps_the_remainder_when_the_quotient_loses_precision() {
+        let t = table(&[&[""]]);
+        // 2^60 is exactly representable and is one more than a multiple of three.
+        assert_eq!(ev(&t, 0, 0, "=MOD(2^60,3)"), Ok(1.0));
+        assert_eq!(ev(&t, 0, 0, "=MOD(-(2^60),3)"), Ok(2.0));
+        assert_eq!(ev(&t, 0, 0, "=MOD(2^60,-3)"), Ok(-2.0));
+        assert_eq!(ev(&t, 0, 0, "=MOD(-6,3)"), Ok(0.0));
+        assert!(ev(&t, 0, 0, "=MOD(2,0)").is_err());
     }
 
     #[test]
@@ -1232,6 +1256,14 @@ mod tests {
         assert!(ev(&t, 1, 0, "=TRUE(1)").is_err());
         assert!(ev(&t, 1, 0, "=IF(A1>A2, 1)").is_err(), "IF takes its three arguments");
         assert!(ev(&t, 1, 0, "=AND()").is_err());
+    }
+
+    #[test]
+    fn defined_rejects_overflow_before_choosing_an_if_branch() {
+        let t = table(&[&[""]]);
+        assert_eq!(ev(&t, 0, 0, "=DEFINED(10^200 * 10^200)"), Ok(0.0));
+        assert_eq!(ev(&t, 0, 0, "=IF(DEFINED(PRODUCT(10^200,10^200)),1,7)"), Ok(7.0));
+        assert_eq!(ev(&t, 0, 0, "=DEFINED(10^100 * 10^100)"), Ok(1.0));
     }
 
     #[test]

@@ -146,6 +146,8 @@ struct SaveInFlight {
     document: u64,
     /// Whether it marked the document saved (a Save in a format that keeps everything).
     marked_saved: bool,
+    /// Whether delivery belongs to the File page's export feedback.
+    export_copy: bool,
     /// What the save writes ([`save_state`]): a later edit or password change isn't in it.
     rev: SaveState,
     /// Whether the document had unsaved changes before this save, or before an earlier save of

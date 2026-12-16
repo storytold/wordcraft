@@ -1,5 +1,6 @@
 use super::autoformat::{
-    EnterAutoFormat, apply_border_line, apply_heading_line, apply_table_line, border_line, heading_line, table_line, typing_options,
+    EnterAutoFormat, apply_border_line, apply_heading_line, apply_table_line, border_line, heading_line, table_line, type_with_overtype_caret,
+    typing_options,
 };
 use super::unicode::ins_char;
 use super::{CmdError, CmdResult, NumRef, Pos, Selection, Session, Value, delete_selection, sel_result, split_para, type_text};
@@ -128,11 +129,11 @@ pub(super) fn insert_paragraphs(s: &mut Session, text: &str) -> CmdResult {
             "text.insert: `text` would make {paragraphs} paragraphs; type at most {MAX_TYPED_PARAGRAPHS} paragraphs per call"
         )));
     }
-    typing_options(s, &text);
     // The paragraphs the call really makes are counted as it goes: before each Enter, what
     // that Enter will make is known — a plain break, the paragraphs a sample-text formula
     // expands into, or the cells of the table a table line becomes. A request over the limit
     // is refused before the paragraphs are made.
+    let overtyped = typing_options(s, &text);
     let mut made = 0usize;
     for (i, line) in lines.iter().enumerate() {
         if i > 0 {
@@ -150,7 +151,7 @@ pub(super) fn insert_paragraphs(s: &mut Session, text: &str) -> CmdResult {
             enter(s, false)?;
         }
         if !line.is_empty() {
-            type_text(s, line)?;
+            type_with_overtype_caret(s, line, overtyped)?;
         }
     }
     sel_result(s)

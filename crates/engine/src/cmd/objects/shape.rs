@@ -99,14 +99,7 @@ pub(super) fn link_text_box(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Failed("another text box already links to that one".into()));
     }
     // Linking hides the destination's own blocks while it shows overflow from the chain.
-    let empty = s.doc.story(StoryRef::Part(to)).is_some_and(|blocks| {
-        blocks.iter().all(|block| {
-            block.as_para().is_some_and(|para| {
-                para.objects.iter().all(InlineObject::is_marker) && para.text.chars().all(|ch| ch.is_whitespace() || ch == wordcraft_doc::para::OBJ)
-            })
-        })
-    });
-    if !empty {
+    if !s.doc.story_is_empty(StoryRef::Part(to)) {
         return Err(CmdError::Failed("the text box to link to must be empty".into()));
     }
     if let Some(p) = s.doc.parts.get_mut(&from) {
