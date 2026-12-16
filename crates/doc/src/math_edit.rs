@@ -1100,7 +1100,8 @@ fn unbalanced(nodes: &[MNode], depth: usize) -> bool {
 fn closes_unopened(s: &str) -> bool {
     let mut depth = 0usize;
     for c in s.chars() {
-        if crate::math_linear::closer(c).is_some() {
+        // `├` opens an explicit delimiter that `┤` closes.
+        if c == '├' || crate::math_linear::closer(c).is_some() {
             depth += 1;
         } else if crate::math_linear::is_closer(c) {
             let Some(d) = depth.checked_sub(1) else {
@@ -1783,6 +1784,15 @@ mod tests {
         let end = MathPos::new(vec![], units(&eq));
         build_up(&mut eq, &end, false).expect("builds after the break");
         assert!(matches!(eq.last(), Some(MNode::Frac { .. })), "{eq:#?}");
+        // So do typed brackets after a delimiter built there (`├|a|┤` in linear text).
+        let mut eq = vec![MNode::Run(MRun { brk: Some(1), ..MRun::new("=") })];
+        eq.extend(parse_linear("├|a|┤"));
+        assert!(matches!(eq.last(), Some(MNode::Delim { .. })), "{eq:#?}");
+        let end = MathPos::new(vec![], units(&eq));
+        let p = insert_text(&mut eq, &end, "+x/y", TypeStyle::default());
+        build_up(&mut eq, &p, false).expect("builds after the delimiter");
+        assert!(matches!(eq.last(), Some(MNode::Frac { .. })), "{eq:#?}");
+        assert!(eq.iter().any(|n| matches!(n, MNode::Delim { .. })), "{eq:#?}");
     }
 
     /// Text longer than the parsers read is not built up over: none of it is lost, after a manual
