@@ -2549,6 +2549,20 @@ impl JoinCompletion {
     fn merge(self, other: Self) -> Self {
         Self { active: self.active || other.active, skipped: self.skipped || other.skipped }
     }
+    /// Visit every selected source, even after an earlier owner completed the check.
+    fn examine<T>(&mut self, source: Resolution<T>, check: impl FnOnce(T) -> bool) {
+        match source {
+            Resolution::One(entry) => {
+                if check(entry) {
+                    self.active = true;
+                } else {
+                    self.skipped = true;
+                }
+            }
+            Resolution::Absent => {}
+            Resolution::Ambiguous(_) | Resolution::Unknown(_) => self.skipped = true,
+        }
+    }
     fn ran(self) -> bool {
         self.active || !self.skipped
     }
@@ -3085,14 +3099,13 @@ fn check_vocabulary(pkg: &Package, acc: &mut Acc) {
     }
 
     let cap = acc.limits.facts;
-    let owners = owner_scopes(pkg);
-    for owner in &owners {
-        if let Resolution::One(entry) = supporting_part(pkg, owner.root(), "styles", package::STYLES_CONTENT_TYPE, acc) {
-            check_styles_vocabulary(entry, cap, acc);
-        }
-        if let Resolution::One(entry) = supporting_part(pkg, owner.root(), "fontTable", package::FONT_TABLE_CONTENT_TYPE, acc) {
-            check_name_dups(entry, cap, acc, true);
-        }
+    let mut styles = JoinCompletion::vacuous();
+    let mut fonts = JoinCompletion::vacuous();
+    for owner in owner_scopes(pkg) {
+        let source = supporting_part(pkg, owner.root(), "styles", package::STYLES_CONTENT_TYPE, acc);
+        styles.examine(source, |entry| check_styles_vocabulary(entry, cap, acc));
+        let source = supporting_part(pkg, owner.root(), "fontTable", package::FONT_TABLE_CONTENT_TYPE, acc);
+        fonts.examine(source, |entry| check_name_dups(entry, cap, acc, true));
     }
     let custom_properties_checked = match find_by_type(pkg, package::CUSTOM_PROPERTIES_CONTENT_TYPE) {
         Resolution::One(entry) => {
@@ -3111,20 +3124,24 @@ fn check_vocabulary(pkg: &Package, acc: &mut Acc) {
             false
         }
     };
-    acc.ran("STYLE-DUP-ID");
-    acc.ran("STYLE-DUP-NAME");
-    acc.ran("STYLE-RESERVED-NAME");
-    acc.ran("STYLE-RESERVED-ID");
-    acc.ran("STYLE-COUNT");
-    acc.ran("STYLE-ID-LENGTH");
-    acc.ran("FONT-DUP-NAME");
+    if styles.ran() {
+        acc.ran("STYLE-DUP-ID");
+        acc.ran("STYLE-DUP-NAME");
+        acc.ran("STYLE-RESERVED-NAME");
+        acc.ran("STYLE-RESERVED-ID");
+        acc.ran("STYLE-COUNT");
+        acc.ran("STYLE-ID-LENGTH");
+    }
+    if fonts.ran() {
+        acc.ran("FONT-DUP-NAME");
+    }
     if custom_properties_checked {
         acc.ran("PROP-DUP-NAME");
     }
 }
 
-/// Evaluate the six styles-part vocabulary rules for one styles part.
-fn check_styles_vocabulary(entry: &package::Entry, cap: usize, acc: &mut Acc) {
+/// Whether the six style rules ran. A capped definition list still supplies a checked prefix.
+fn check_styles_vocabulary(entry: &package::Entry, cap: usize, acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "STYLE-COUNT,STYLE-DUP-ID,STYLE-DUP-NAME,STYLE-ID-LENGTH,STYLE-RESERVED-ID,STYLE-RESERVED-NAME";
         collections: "parser.parse_style_defs*1,type.HashMap*4,type.HashSet*2";
@@ -3140,12 +3157,12 @@ fn check_styles_vocabulary(entry: &package::Entry, cap: usize, acc: &mut Acc) {
     if guard.exhausted() {
         acc.note(format!("{part} exceeded the XML {} budget; style vocabulary was not checked", guard.budget()));
         acc.set_incomplete();
-        return;
+        return false;
     }
     let Some(Some((defs, capped, total))) = parsed else {
         acc.note(format!("{part} is present but does not parse; style vocabulary was not checked"));
         acc.set_incomplete();
-        return;
+        return false;
     };
     if capped {
         acc.note(format!("{part} exceeded the {cap}-entry budget; later style definitions were not recorded"));
@@ -3226,11 +3243,12 @@ fn check_styles_vocabulary(entry: &package::Entry, cap: usize, acc: &mut Acc) {
             }
         }
     }
+    true
 }
 
-/// FONT-DUP-NAME / PROP-DUP-NAME: one folded-name collision report
-/// per duplicated name in a fontTable or custom-properties part.
-fn check_name_dups(entry: &package::Entry, cap: usize, acc: &mut Acc, fonts: bool) {
+/// Report each folded-name collision once. Return whether the names were examined,
+/// including a retained prefix when the name budget was reached.
+fn check_name_dups(entry: &package::Entry, cap: usize, acc: &mut Acc, fonts: bool) -> bool {
     observation_contract! {
         rules: "FONT-DUP-NAME,PROP-DUP-NAME";
         collections: "parser.parse_custom_prop_names*1,parser.parse_font_names*1,type.HashMap*1,type.Vec*1";
@@ -3250,12 +3268,12 @@ fn check_name_dups(entry: &package::Entry, cap: usize, acc: &mut Acc, fonts: boo
     if guard.exhausted() {
         acc.note(format!("{part} exceeded the XML {} budget; {} was not checked", guard.budget(), rule.id()));
         acc.set_incomplete();
-        return;
+        return false;
     }
     let Some(Some((names, capped))) = parsed else {
         acc.note(format!("{part} is present but does not parse; {} was not checked", rule.id()));
         acc.set_incomplete();
-        return;
+        return false;
     };
     if capped {
         acc.note(format!("{part} exceeded the {cap}-entry budget; later names were not recorded"));
@@ -3281,6 +3299,7 @@ fn check_name_dups(entry: &package::Entry, cap: usize, acc: &mut Acc, fonts: boo
         };
         acc.add(rule, Some(part.clone()), message);
     }
+    true
 }
 
 /// The part whose effective content type is `ct`, if any. Supporting parts are found by type, not
