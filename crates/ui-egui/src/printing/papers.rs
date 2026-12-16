@@ -27,6 +27,10 @@ impl QueuePapers {
 
     /// Use the same physical sheet dimensions in the preview, export and spool PDF.
     pub(crate) fn resolve(&self, params: &mut Value, queue: &str) -> Result<Option<&PrintPaper>, String> {
+        // Only a form from this queue's catalog sets a physical size; a raw [width, height] would bypass it.
+        if params.get("paper").is_some_and(Value::is_array) {
+            return Err(tl!("Choose a paper size from the selected printer.").to_owned());
+        }
         let Some(key) = params.get("paper").and_then(Value::as_str).filter(|key| is_key(key)) else { return Ok(None) };
         let form = self.form(queue, key).ok_or_else(|| tl!("Choose a paper size from the selected printer.").to_owned())?;
         params["paper"] = json!([form.size.0, form.size.1]);

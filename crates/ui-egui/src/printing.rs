@@ -394,6 +394,7 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
     let mut settings = app.printing.settings.clone();
     let queue_form = app.print.papers.resolve(&mut pdf_params, printer_name(&settings))?;
     let exact = queue_form.is_some_and(|form| form.media.is_none());
+    let from_queue = queue_form.is_some();
     let queue_media = queue_form.and_then(|form| form.media.clone());
     let collate =
         params.get("collate").map(|value| value.as_bool().ok_or("collate must be a boolean")).transpose()?.unwrap_or(app.print.settings.collate);
@@ -428,13 +429,21 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
         let mut print_options = Vec::new();
         let orientation = params.get("orientation").and_then(|v| v.as_str()).unwrap_or(&app.print.settings.orientation);
         let mode = wordcraft_engine::print::imposition(params).map_err(|e| e.to_string())?;
-        let is_landscape = if mode != wordcraft_engine::print::Imposition::Single {
-            let markup = wordcraft_engine::cmd::file::export_options(&app.session, &pdf_params).markup;
-            let lay = app.session.export_layout_with(markup);
+        let markup = wordcraft_engine::cmd::file::export_options(&app.session, &pdf_params).markup;
+        // The plan indexes the printed text. With No Markup, hidden deletions can move a section break (#8443).
+        let lay = app.session.print_layout(markup);
+        // The job's first physical sheet, in points: the paper the printer must load. A queue form
+        // was resolved into `pdf_params` as its physical size, so the sheet is planned from that.
+        let sheet = if mode != wordcraft_engine::print::Imposition::Single {
             wordcraft_engine::print::sheets(&pdf_params, &lay, app.session.current_pages(&lay))
                 .map_err(|e| e.to_string())?
                 .first()
-                .is_some_and(|s| s.width > s.height)
+                .map(|s| (s.width, s.height))
+        } else {
+            plan.pages.first().and_then(|&page| lay.pages.get(page)).map(|p| (p.w, p.h))
+        };
+        let is_landscape = if mode != wordcraft_engine::print::Imposition::Single {
+            sheet.is_some_and(|(w, h)| w > h)
         } else if orientation == "landscape" {
             true
         } else if orientation == "portrait" {
@@ -443,9 +452,16 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
             let lay = app.session.export_layout();
             lay.pages.first().is_some_and(|p| p.w > p.h)
         };
-        // Scale to paper size: ask the printer for that paper too, so it takes it from the right tray.
-        let standard_media = || wordcraft_engine::print::paper(params).ok().flatten().and_then(|(name, _, _)| pwg_media(name)).map(str::to_owned);
-        if let Some(media) = queue_media.or_else(standard_media) {
+        // Ask the printer for the job's paper so it takes it from the right tray: the queue form's
+        // own media key, else the Scale to paper size choice, else the printed pages' own size.
+        // Without it the spooler falls back to its default paper and an A5 document prints on A4 (#6837).
+        let named = match wordcraft_engine::print::paper(params).ok().flatten() {
+            Some((name, _, _)) => Some(name),
+            // A queue form names its own paper: its media key, or the exact geometry for a Windows form.
+            None if from_queue => None,
+            None => sheet.and_then(|(w, h)| wordcraft_geom::paper_name(w, h)),
+        };
+        if let Some(media) = queue_media.or_else(|| named.and_then(pwg_media).map(str::to_owned)) {
             print_options.push(("media".into(), media));
         }
         if is_landscape {

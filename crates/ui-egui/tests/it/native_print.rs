@@ -319,21 +319,35 @@ fn native_print_passes_orientation_options_to_spooler() {
     app.run("text.insert", json!({"text": "Test orientation"})).unwrap();
     choose_queue(&mut app, json!({}));
 
+    // The document's own paper (#6837) comes first.
+    let letter = ("media".to_owned(), "na_letter_8.5x11in".to_owned());
+
     // 1. Default (auto for portrait document) sends orientation-requested=3
     app.run("ui.printSubmit", json!({})).unwrap();
-    assert_eq!(fake.last_options(), vec![("orientation-requested".to_owned(), "3".to_owned())]);
+    assert_eq!(fake.last_options(), vec![letter.clone(), ("orientation-requested".to_owned(), "3".to_owned())]);
     app.printing.poll(&egui::Context::default());
     app.poll_printing(&egui::Context::default());
 
     // 2. Explicit landscape sends orientation-requested=4 and landscape=true
     app.run("ui.printSubmit", json!({"orientation": "landscape"})).unwrap();
-    assert_eq!(fake.last_options(), vec![("orientation-requested".to_owned(), "4".to_owned()), ("landscape".to_owned(), "true".to_owned())]);
+    assert_eq!(
+        fake.last_options(),
+        vec![letter.clone(), ("orientation-requested".to_owned(), "4".to_owned()), ("landscape".to_owned(), "true".to_owned())]
+    );
     app.printing.poll(&egui::Context::default());
     app.poll_printing(&egui::Context::default());
 
     // 3. Explicit portrait sends orientation-requested=3
     app.run("ui.printSubmit", json!({"orientation": "portrait"})).unwrap();
-    assert_eq!(fake.last_options(), vec![("orientation-requested".to_owned(), "3".to_owned())]);
+    assert_eq!(fake.last_options(), vec![letter, ("orientation-requested".to_owned(), "3".to_owned())]);
+}
+
+/// The first physical sheet of a submitted PDF, in whole points.
+fn media_box(bytes: &[u8]) -> (f32, f32) {
+    let raw = String::from_utf8_lossy(bytes);
+    let n: Vec<f32> =
+        raw.split("/MediaBox[").nth(1).and_then(|r| r.split(']').next()).unwrap().split_whitespace().map(|n| n.parse().unwrap()).collect();
+    (n[2].round(), n[3].round())
 }
 
 /// Scale to paper size (#2108): the job's PDF goes on the chosen paper, the spooler is asked
@@ -345,12 +359,6 @@ fn native_print_scales_to_the_chosen_paper() {
     app.run("text.insert", json!({"text": "Scale me"})).unwrap();
     choose_queue(&mut app, json!({}));
     let page = (app.session.doc.last_section.page_w, app.session.doc.last_section.page_h);
-    let media_box = |bytes: &[u8]| {
-        let raw = String::from_utf8_lossy(bytes).into_owned();
-        let n: Vec<f32> =
-            raw.split("/MediaBox[").nth(1).and_then(|r| r.split(']').next()).unwrap().split_whitespace().map(|n| n.parse().unwrap()).collect();
-        (n[2].round(), n[3].round())
-    };
 
     // The Print page's choice reaches the job.
     assert_eq!(page_of(&mut app)["paper"], "none", "No Scaling by default");
@@ -426,6 +434,8 @@ fn queue_form_keeps_its_media_with_the_job_and_clears_on_queue_change() {
     assert_ne!(first, second);
     assert!(app.run("ui.printSubmit", json!({"paper": first})).is_err());
     assert_eq!(fake.jobs(), 2, "a form from the previous queue cannot submit");
+    assert!(app.run("ui.printSubmit", json!({"paper": [425.0, 650.0]})).is_err());
+    assert_eq!(fake.jobs(), 2, "a raw size is not a form from the selected printer");
     app.run("ui.printSubmit", json!({"paper": second})).unwrap();
     let sent = fake.sent.lock().unwrap();
     let (bytes, job) = sent.last().unwrap();
@@ -433,6 +443,65 @@ fn queue_form_keeps_its_media_with_the_job_and_clears_on_queue_change() {
     assert!(matches!(job.scaling, print::Scaling::Exact));
     assert!(job.options.iter().all(|(name, _)| name != "media"), "geometry selects the Windows form");
     assert_eq!((app.session.doc.last_section.page_w, app.session.doc.last_section.page_h), paper);
+}
+
+/// Without markup, the second printed page can belong to a different section (#8443).
+#[test]
+fn native_print_takes_paper_from_the_final_text_page() {
+    use wordcraft_doc::{Document, Path, StoryRef};
+
+    let old = "Old text ".repeat(800);
+    let mut doc = Document::from_text(&format!("{old}\nA5 form"));
+    doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::default());
+    let (_, w, h) = wordcraft_geom::paper_by_name("A5").unwrap();
+    doc.last_section.page_w = w;
+    doc.last_section.page_h = h;
+
+    let fake = Fake::accepting();
+    let mut app = app_with(Session::new(doc), &fake);
+    choose_queue(&mut app, json!({}));
+    app.run("review.trackChanges", json!({"value": true})).unwrap();
+    app.run("select.text", json!({"text": old})).unwrap();
+    app.run("text.insert", json!({"text": "Cover"})).unwrap();
+    // With the deletion visible, page two is still part of the Letter cover.
+    assert_eq!(app.session.print_layout(true).pages[1].section, 0);
+    assert_eq!(app.session.print_layout(false).pages[1].section, 1);
+
+    for count in [1, 4] {
+        app.run("ui.printSubmit", json!({"pages": "2", "markup": false, "pagesPerSheet": count})).unwrap();
+        assert_eq!(media_box(&fake.last_pdf()), (w.round(), h.round()));
+        let options = fake.last_options();
+        assert!(options.contains(&("media".to_owned(), "iso_a5_148x210mm".to_owned())), "{count} per sheet: {options:?}");
+        app.printing.poll(&egui::Context::default());
+        app.poll_printing(&egui::Context::default());
+    }
+}
+
+/// With No Scaling, the spooler is asked for the document's own paper (#6837): an A5 document
+/// must not fall back to the printer's default A4. A user-chosen paper still wins.
+#[test]
+fn native_print_requests_the_documents_own_paper() {
+    let fake = Fake::accepting();
+    let mut app = app_over(&fake);
+    app.run("text.insert", json!({"text": "A5 form"})).unwrap();
+    app.run("layout.size", json!({"name": "A5"})).unwrap();
+    choose_queue(&mut app, json!({}));
+    let media = |options: Vec<(String, String)>| options.into_iter().filter(|(k, _)| k == "media").map(|(_, v)| v).collect::<Vec<_>>();
+
+    let page = page_of(&mut app);
+    assert_eq!(page["paper"], "none");
+    app.run("ui.printSubmit", json!({"paper": page["paper"]})).unwrap();
+    assert_eq!(media(fake.last_options()), ["iso_a5_148x210mm"]);
+    app.printing.poll(&egui::Context::default());
+    app.poll_printing(&egui::Context::default());
+
+    app.run("ui.printSubmit", json!({"orientation": "landscape"})).unwrap();
+    assert_eq!(media(fake.last_options()), ["iso_a5_148x210mm"]);
+    app.printing.poll(&egui::Context::default());
+    app.poll_printing(&egui::Context::default());
+
+    app.run("ui.printSubmit", json!({"paper": "A4"})).unwrap();
+    assert_eq!(media(fake.last_options()), ["iso_a4_210x297mm"]);
 }
 
 /// Native copies stay in the spooler; booklet pairing and padding happen once in its PDF.
