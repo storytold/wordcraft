@@ -129,40 +129,49 @@ fn move_before(shown: &[usize], items: &[(Path, u8, String)], moved: &ReorderMov
     remaining.get(moved.to).map(|i| json!(items[*i].0.0)).unwrap_or(Value::Null)
 }
 
-/// The collapsed headings' old paths paired with their containing top-level block, captured
-/// before a path-shifting command. A move/cut/delete reorders, removes, or inserts `Arc<Block>`s
-/// but leaves the surviving ones identical, so the pointer is a stable identity for the heading
-/// the reader collapsed. Unlike `(level, text, occurrence)` it survives level changes, generated
-/// numbering and equal-heading reordering (#10132 re-review). A heading inside a table contributes
-/// its full path; the containing block's new index is used and the nested suffix is preserved.
+/// The collapsed headings' old paths paired with their own paragraph block, captured before a
+/// path-shifting command. A move/cut/delete reorders, removes, or inserts `Arc<Block>`s but leaves
+/// the surviving ones identical, so the pointer is a stable identity for the heading the reader
+/// collapsed. Unlike `(level, text, occurrence)` it survives level changes, generated numbering
+/// and equal-heading reordering (#10132 re-review). Using the paragraph's own block -- not its
+/// containing table -- also survives the `Arc::make_mut` clone of a cell's shared table.
 fn collapsed_block_ptrs(app: &WordApp) -> Vec<(Path, *const wordcraft_doc::Block)> {
     app.ui.nav_collapsed
         .iter()
         .filter_map(|p| {
-            let top = usize::try_from(*p.0.first()?).ok()?;
-            app.session.doc.body.get(top).map(|b| (p.clone(), std::sync::Arc::as_ptr(b) as *const wordcraft_doc::Block))
+            let b = app.session.doc.container(StoryRef::Body, p)?.get(p.last())?;
+            Some((p.clone(), std::sync::Arc::as_ptr(b) as *const wordcraft_doc::Block))
         })
         .collect()
 }
 
-/// Re-key the captured heading paths to their blocks' new positions. Surviving blocks follow
-/// their identity; a cut or deleted block has no pointer in the new body and drops its state.
-/// Removals and insertions are separate passes so a swap cannot have one heading's new path
-/// erased as another's old path, and nested suffixes are kept (#10132 re-review).
+/// Every body paragraph's full path keyed by its block pointer, including paragraphs inside
+/// tables, so a nested heading can be re-resolved after an in-cell reorder or a table clone.
+fn block_paths(doc: &wordcraft_doc::Document) -> std::collections::HashMap<*const wordcraft_doc::Block, Path> {
+    use std::collections::HashMap;
+    let mut by_ptr = HashMap::new();
+    for path in doc.para_paths(StoryRef::Body) {
+        if let Some(b) = doc.container(StoryRef::Body, &path).and_then(|blocks| blocks.get(path.last())) {
+            by_ptr.insert(std::sync::Arc::as_ptr(b) as *const wordcraft_doc::Block, path);
+        }
+    }
+    by_ptr
+}
+
+/// Re-key the captured heading paths to their blocks' new full paths. Surviving blocks follow
+/// their identity; a cut or deleted block has no pointer in the new document and drops its state.
+/// Removals and insertions are separate passes so a swap cannot erase one heading's new path as
+/// another's old path (#10132 re-review).
 fn remap_collapsed_after_edit(app: &mut WordApp, before: &[(Path, *const wordcraft_doc::Block)]) {
-    let remapped: Vec<(Path, Path)> = before
+    let by_ptr = block_paths(&app.session.doc);
+    let remapped: Vec<Path> = before
         .iter()
-        .filter_map(|(old, ptr)| {
-            let top = app.session.doc.body.iter().position(|b| std::sync::Arc::as_ptr(b) as *const wordcraft_doc::Block == *ptr)?;
-            let mut new = Path::top(top);
-            new.0.extend_from_slice(&old.0[1..]);
-            Some((old.clone(), new))
-        })
+        .filter_map(|(_, ptr)| by_ptr.get(ptr).cloned())
         .collect();
     for (old, _) in before {
         app.ui.nav_collapsed.remove(old);
     }
-    for (_, new) in remapped {
+    for new in remapped {
         app.ui.nav_collapsed.insert(new);
     }
 }
@@ -1051,6 +1060,91 @@ mod tests {
         assert_eq!(app.ui.nav_collapsed.len(), 2, "both collapse records survive the swap");
         assert!(app.ui.nav_collapsed.contains(&Path::top(0)), "the block that was at [2] keeps its collapse at [0]");
         assert!(app.ui.nav_collapsed.contains(&Path::top(2)), "the block that was at [0] keeps its collapse at [2]");
+    }
+
+    /// EtSy9 (#10132 re-review): nested headings A/Achild/B/Bchild share one table cell. A
+    /// mutating dispatch keeps the old document alive, so `container_mut` clones that table
+    /// through `Arc::make_mut`. The containing table block changes identity even though A
+    /// survives; a container-pointer key then loses A's collapse when an unrelated B is
+    /// deleted. Keying A's own paragraph block resolves its full path after the clone.
+    #[test]
+    fn collapse_survives_a_nested_table_clone_after_deleting_another_section() {
+        let para = |text: &str, style: &str| para_block(Paragraph::with_text(text, CharProps::default()).styled(style));
+        let mut doc = Document::new();
+        let mut table = wordcraft_doc::table::Table::new(1, 1, 200.0);
+        table.rows[0].cells[0].blocks = vec![
+            para("A", "Heading1"),
+            para("A child", "Heading2"),
+            para("B", "Heading1"),
+            para("B child", "Heading2"),
+        ];
+        doc.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(table))];
+        let mut app = WordApp::new(wordcraft_engine::Session::new(doc), crate::Services::default());
+
+        let items = nav_headings(&app.session.doc);
+        let a = items.iter().find(|(_, _, t)| t == "A").map(|(p, _, _)| p.clone()).expect("A is a heading");
+        let b = items.iter().find(|(_, _, t)| t == "B").map(|(p, _, _)| p.clone()).expect("B is a heading");
+        assert_eq!(a.depth(), 1, "A is nested inside the table cell");
+        app.ui.nav_collapsed.insert(a.clone());
+        let captured = collapsed_block_ptrs(&app);
+        let a_ptr = captured.iter().find(|(p, _)| p == &a).map(|(_, ptr)| *ptr).expect("A's own block was captured");
+
+        // The pre-edit document still holds the table Arc, so container_mut must clone it.
+        let old_table = app.session.doc.body[0].clone();
+        {
+            let table = app.session.doc.table_mut(StoryRef::Body, &Path::top(0)).expect("the table");
+            table.rows[0].cells[0].blocks.remove(3); // B child
+            table.rows[0].cells[0].blocks.remove(2); // B
+        }
+        assert_ne!(
+            std::sync::Arc::as_ptr(&old_table),
+            std::sync::Arc::as_ptr(&app.session.doc.body[0]),
+            "the shared table was cloned by the mutating dispatch",
+        );
+        assert_eq!(block_paths(&app.session.doc).get(&a_ptr), Some(&a), "A's paragraph block survives the table clone");
+
+        remap_collapsed_after_edit(&mut app, &captured);
+        assert!(app.ui.nav_collapsed.contains(&a), "A stays collapsed after an unrelated B is deleted");
+        assert!(!app.ui.nav_collapsed.contains(&b), "the deleted B does not keep a stale collapse");
+    }
+
+    /// The old nested suffix cannot follow an in-cell reorder (#10132 re-review, EtSy9):
+    /// resolving the heading's own block against the new full path keeps A's collapse on A
+    /// even after paragraphs inside its cell change position.
+    #[test]
+    fn collapse_follows_a_nested_heading_after_an_in_cell_reorder() {
+        let para = |text: &str, style: &str| para_block(Paragraph::with_text(text, CharProps::default()).styled(style));
+        let mut doc = Document::new();
+        let mut table = wordcraft_doc::table::Table::new(1, 1, 200.0);
+        table.rows[0].cells[0].blocks = vec![
+            para("A", "Heading1"),
+            para("A child", "Heading2"),
+            para("B", "Heading1"),
+            para("B child", "Heading2"),
+        ];
+        doc.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(table))];
+        let mut app = WordApp::new(wordcraft_engine::Session::new(doc), crate::Services::default());
+
+        let a_before = nav_headings(&app.session.doc).into_iter().find(|(_, _, t)| t == "A").map(|(p, _, _)| p).expect("A");
+        app.ui.nav_collapsed.insert(a_before.clone());
+        let captured = collapsed_block_ptrs(&app);
+
+        let old_table = app.session.doc.body[0].clone();
+        {
+            let table = app.session.doc.table_mut(StoryRef::Body, &Path::top(0)).expect("the table");
+            table.rows[0].cells[0].blocks.rotate_left(2);
+        }
+        assert_ne!(
+            std::sync::Arc::as_ptr(&old_table),
+            std::sync::Arc::as_ptr(&app.session.doc.body[0]),
+            "the in-cell reorder cloned the shared table",
+        );
+        let a_after = nav_headings(&app.session.doc).into_iter().find(|(_, _, t)| t == "A").map(|(p, _, _)| p).expect("A survived");
+        assert_ne!(a_after, a_before, "A has a new full path after the in-cell reorder");
+
+        remap_collapsed_after_edit(&mut app, &captured);
+        assert!(app.ui.nav_collapsed.contains(&a_after), "collapse follows A to its new nested path");
+        assert!(!app.ui.nav_collapsed.contains(&a_before), "the old nested suffix no longer points at A");
     }
 
     /// Equal headings keep the same outline tuple when a command swaps them. The document
