@@ -431,13 +431,11 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         // `revised.revisions` is not imported into `doc.revisions`, so source
                         // revision marks must be cleared before formatting comparison or output.
                         strip_para_revisions(&mut p);
-                        if ctx.opts.formatting && pa.text == pb.text {
-                            let before = doc.revisions.len();
-                            let before_rev = p.rev;
-                            crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date);
-                            if doc.revisions.len() > before || p.rev != before_rev {
-                                ctx.changes = ctx.changes.saturating_add(1);
-                            }
+                        if ctx.opts.formatting
+                            && pa.text == pb.text
+                            && crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date)
+                        {
+                            ctx.changes = ctx.changes.saturating_add(1);
                         }
                         out.push(para_block(p));
                     }
