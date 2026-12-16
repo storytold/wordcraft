@@ -893,3 +893,69 @@ fn not_scanned_is_sorted_regardless_of_archive_order() {
     assert!(report.not_scanned.contains(&"word/numbering.xml".to_string()));
     assert!(report.not_scanned.contains(&"word/theme/theme1.xml".to_string()));
 }
+
+/// `docProps/core.xml` whose `dc:creator` sits inside `levels` nested
+/// wrapper elements (or, with `inside`, whose creator contains them).
+fn core_properties_nested(levels: usize, inside: bool) -> Vec<u8> {
+    let open = "<x>".repeat(levels);
+    let close = "</x>".repeat(levels);
+    let creator = if inside {
+        format!("<dc:creator>{open}Quill Ramsey{close}</dc:creator>")
+    } else {
+        format!("{open}<dc:creator>Quill Ramsey</dc:creator>{close}")
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">{creator}</cp:coreProperties>"#
+    )
+    .into_bytes()
+}
+
+fn package_with_core(core: &[u8]) -> Vec<u8> {
+    let rels = root_rels_with(
+        r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>"#,
+    );
+    package(&[
+        ("[Content_Types].xml", &content_types()),
+        ("_rels/.rels", &rels),
+        ("word/document.xml", &plain_paragraph()),
+        ("word/_rels/document.xml.rels", &doc_rels("")),
+        ("docProps/core.xml", core),
+    ])
+}
+
+#[test]
+fn nesting_deeper_than_cap_outside_target_element_is_rejected() {
+    // The depth cap bounds total nesting, not just nesting inside the
+    // element being extracted: wrappers around `dc:creator` count too,
+    // so the namespace resolver's stack stays bounded.
+    let bytes = package_with_core(&core_properties_nested(300, false));
+    assert!(matches!(audit_bytes(&bytes), Err(AuditError::Limit(_))));
+}
+
+#[test]
+fn nesting_deeper_than_cap_inside_target_element_is_rejected() {
+    let bytes = package_with_core(&core_properties_nested(300, true));
+    assert!(matches!(audit_bytes(&bytes), Err(AuditError::Limit(_))));
+}
+
+#[test]
+fn nesting_deeper_than_cap_in_document_is_rejected() {
+    // The main story-part walk enforces the same cap.
+    let body = format!("{}<w:p/>{}", "<w:sdt><w:sdtContent>".repeat(150), "</w:sdtContent></w:sdt>".repeat(150));
+    let bytes = package(&[
+        ("[Content_Types].xml", &content_types()),
+        ("_rels/.rels", &root_rels()),
+        ("word/document.xml", &document(&body)),
+        ("word/_rels/document.xml.rels", &doc_rels("")),
+    ]);
+    assert!(matches!(audit_bytes(&bytes), Err(AuditError::Limit(_))));
+}
+
+#[test]
+fn moderate_nesting_still_extracts() {
+    // Well under the cap, extraction is unchanged.
+    let bytes = package_with_core(&core_properties_nested(100, false));
+    let findings = findings_of(&bytes);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].detail, "Quill Ramsey");
+}

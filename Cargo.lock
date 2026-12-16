@@ -8715,7 +8715,7 @@ dependencies = [
 
 [[package]]
 name = "wordcraft-audit"
-version = "0.18.1"
+version = "0.21.0"
 dependencies = [
  "quick-xml 0.41.0",
  "serde",

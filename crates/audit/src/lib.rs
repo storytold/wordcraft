@@ -74,6 +74,10 @@ const MAX_PART_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 /// Cap on XML elements walked in a single part.
 const MAX_XML_ELEMENTS: u64 = 2_000_000;
+/// Cap on XML element nesting depth in a single part. The namespace
+/// resolver's stack grows with nesting, so depth is bounded separately
+/// from the element count; real parts nest a few dozen levels at most.
+const MAX_XML_DEPTH: u32 = 256;
 
 /// What the audit found, as a stable machine-readable vocabulary.
 ///
@@ -540,6 +544,9 @@ fn for_each_element(xml: &[u8], part: &str, f: &mut impl FnMut(&Element) -> Resu
             Event::Start(ref e) => {
                 check_root(depth, part)?;
                 depth = depth.saturating_add(1);
+                if depth > MAX_XML_DEPTH {
+                    return Err(AuditError::Limit(format!("{part}: XML nesting deeper than {MAX_XML_DEPTH}")));
+                }
                 count += 1;
                 if count > MAX_XML_ELEMENTS {
                     return Err(AuditError::Limit(format!("{part}: too many XML elements")));
@@ -639,6 +646,9 @@ fn texts_of(xml: &[u8], part: &str, ns: &[u8], local: &str) -> Result<Vec<String
         match event {
             Event::Start(ref e) => {
                 open = open.saturating_add(1);
+                if open > MAX_XML_DEPTH {
+                    return Err(AuditError::Limit(format!("{part}: XML nesting deeper than {MAX_XML_DEPTH}")));
+                }
                 count += 1;
                 if count > MAX_XML_ELEMENTS {
                     return Err(AuditError::Limit(format!("{part}: too many XML elements")));
@@ -892,6 +902,9 @@ fn scan_styles(xml: &[u8], part: &str, findings: &mut Vec<AuditFinding>) -> Resu
                     root_seen = true;
                 }
                 open = open.saturating_add(1);
+                if open > MAX_XML_DEPTH {
+                    return Err(AuditError::Limit(format!("{part}: XML nesting deeper than {MAX_XML_DEPTH}")));
+                }
                 count += 1;
                 if count > MAX_XML_ELEMENTS {
                     return Err(AuditError::Limit(format!("{part}: too many XML elements")));
@@ -1040,6 +1053,9 @@ fn scan_custom_properties(xml: &[u8], part: &str, findings: &mut Vec<AuditFindin
         match event {
             Event::Start(ref e) => {
                 open = open.saturating_add(1);
+                if open > MAX_XML_DEPTH {
+                    return Err(AuditError::Limit(format!("{part}: XML nesting deeper than {MAX_XML_DEPTH}")));
+                }
                 count += 1;
                 if count > MAX_XML_ELEMENTS {
                     return Err(AuditError::Limit(format!("{part}: too many XML elements")));
