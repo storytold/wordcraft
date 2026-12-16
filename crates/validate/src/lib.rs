@@ -9371,9 +9371,11 @@ mod budget_tests {
             ("word/_rels/document.xml.rels", doc_rels()),
         ];
         // A fifth raw record duplicates `_rels/.rels`: its name is the same 11 bytes, so the reader
-        // deduplicates it away while the central directory still lists five records.
+        // deduplicates it away while the central directory still lists five records. It differs by
+        // one byte: a byte-identical twin past the cap is found and read whole instead (see
+        // `exact_twin_past_the_entry_cap_is_found_and_collapses`).
         let mut all: Vec<(&str, Vec<u8>)> = parts.to_vec();
-        all.push(("_rels/.xels", package_rels()));
+        all.push(("_rels/.xels", [package_rels(), b" ".to_vec()].concat()));
         let zip = replace_same_len(&tiny_zip(&all), b"_rels/.xels", b"_rels/.rels");
 
         let capped = validate_bytes_limited(&zip, Limits { entries: 4, ..Limits::default() });
@@ -9392,6 +9394,29 @@ mod budget_tests {
             "the duplicate must still be reported under a generous budget: {:?}",
             full.findings
         );
+    }
+
+    /// The byte-identical twin of the capped-duplicate canary: the fifth record repeats `_rels/.rels`
+    /// exactly, so the name is one source. It is found past the cap, named, and the run is not left
+    /// incomplete for it; a twin that differs by a byte is `duplicate_checking_knows_when_it_was_truncated`.
+    #[test]
+    fn exact_twin_past_the_entry_cap_is_found_and_collapses() {
+        let parts = [
+            ("[Content_Types].xml", content_types()),
+            ("_rels/.rels", package_rels()),
+            ("word/document.xml", document()),
+            ("word/_rels/document.xml.rels", doc_rels()),
+        ];
+        let mut all: Vec<(&str, Vec<u8>)> = parts.to_vec();
+        all.push(("_rels/.xels", package_rels()));
+        let zip = replace_same_len(&tiny_zip(&all), b"_rels/.xels", b"_rels/.rels");
+
+        let capped = validate_bytes_limited(&zip, Limits { entries: 4, ..Limits::default() });
+        assert!(capped.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{:?}", capped.findings);
+        assert!(capped.coverage_notes.iter().any(|n| n.contains("byte-identical")), "{:?}", capped.coverage_notes);
+        assert!(capped.coverage_notes.iter().all(|n| !n.contains("duplicate entry checking")), "{:?}", capped.coverage_notes);
+        let full = validate_bytes_limited(&zip, Limits::default());
+        assert_eq!(serde_json::to_value(&capped).unwrap(), serde_json::to_value(&full).unwrap());
     }
 
     /// Incomplete archive entry or central-directory duplicate discovery must not supply unique-owner
@@ -9443,7 +9468,8 @@ mod budget_tests {
 
         // Case 2: raw central-directory record cap (`directory_truncated = true`) while `zip.len()`
         // stays within the entry budget (`entries_truncated = false`). An unrelated duplicate
-        // pushes raw directory records from 6 to 7.
+        // pushes raw directory records from 6 to 7; it differs by one byte, because a byte-identical
+        // twin past the cap is read whole.
         let truncated_dir_zip = replace_same_len(
             &tiny_zip(&[
                 ("[Content_Types].xml", ct.clone()),
@@ -9452,7 +9478,7 @@ mod budget_tests {
                 ("word/header1.xml", header.clone()),
                 ("word/_rels/header1.xml.rels", header_rels.clone()),
                 ("word/pad.xml", b"<pad/>".to_vec()),
-                ("word/xad.xml", b"<pad/>".to_vec()),
+                ("word/xad.xml", b"<pad />".to_vec()),
             ]),
             b"word/xad.xml",
             b"word/pad.xml",
@@ -9482,7 +9508,8 @@ mod budget_tests {
                 ("word/document.xml", document()),
                 ("word/header1.xml", header.clone()),
                 ("word/_rels/header1.xml.rels", header_rels),
-                ("word/xeader1.xml", header),
+                // One byte more than the visible record: a byte-identical twin past the cap is read whole.
+                ("word/xeader1.xml", [header, b" ".to_vec()].concat()),
             ]),
             b"word/xeader1.xml",
             b"word/header1.xml",
@@ -9945,7 +9972,7 @@ mod budget_tests {
                 ("_rels/.rels", package_rels()),
                 ("word/document.xml", document()),
                 ("word/pad.xml", b"<pad/>".to_vec()),
-                ("word/xad.xml", b"<pad/>".to_vec()),
+                ("word/xad.xml", b"<pad />".to_vec()),
             ]),
             b"word/xad.xml",
             b"word/pad.xml",

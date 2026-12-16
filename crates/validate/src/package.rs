@@ -1,7 +1,7 @@
 //! Package model: bounded zip loading, content-type resolution, relationship parsing and the
 //! reachability graph shared by the checks.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Cursor, Read};
 
 use crate::xml::XmlReader;
@@ -424,8 +424,9 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
         return None;
     }
+    let (cd, twin_counts) = resolve_twins(bytes, &zip, cd, &limits);
     let directory_truncated = cd.as_ref().is_none_or(|dir| dir.truncated);
-    let (collapsed_names, unexplained) = check_duplicate_entries(cd.as_ref(), zip.len(), acc);
+    let (collapsed_names, unexplained) = check_duplicate_entries(cd.as_ref(), zip.len(), &twin_counts, acc);
     unknown_unreadable |= unexplained;
     if unknown_unreadable {
         acc.set_unknown_unreadable();
@@ -860,10 +861,10 @@ fn trim_leading_slash(mut b: &[u8]) -> &[u8] {
 }
 
 /// Inspect the raw zip central directory for duplicate entry names and report `PKG-DUP-ENTRY` findings.
-fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, acc: &mut Acc) -> (HashSet<String>, bool) {
+fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, twins: &TwinCounts, acc: &mut Acc) -> (HashSet<String>, bool) {
     observation_contract! {
         rules: "PKG-DUP-ENTRY";
-        collections: "field.decoded_names*1,field.entries*1,type.HashMap*2,type.HashSet*3,type.Vec*1";
+        collections: "field.decoded_names*1,field.entries*1,type.BTreeSet*1,type.HashMap*2,type.HashSet*3";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -885,13 +886,21 @@ fn check_duplicate_entries(dir: Option<&CentralDirectory>, unique_count: usize, 
         *counts.entry(n.trim_start_matches('/')).or_default() += 1;
     }
     let excess = counts.values().map(|c| c.saturating_sub(1) as u64).sum();
-    let mut dups: Vec<&str> = counts.into_iter().filter(|(_, c)| *c > 1).map(|(n, _)| n).collect();
-    dups.sort_unstable();
+    let mut dups: BTreeSet<&str> = counts.into_iter().filter(|(_, c)| *c > 1).map(|(n, _)| n).collect();
+    // An exact twin group may repeat its name only past the examined records.
+    dups.extend(twins.keys().map(String::as_str));
     let mut collapsed_names = HashSet::new();
     for n in dups {
         acc.add(&crate::PKG_DUP_ENTRY, None, format!("the entry {n} appears more than once in the archive"));
-        acc.note(format!("duplicate records for {n}: the other record's content was not examined; dependent absence checks were skipped"));
-        collapsed_names.insert(n.to_string());
+        match twins.get(n) {
+            // Every record is the same bytes: the name is one source, examined once.
+            Some(2) => acc.note(format!("duplicate records for {n}: both records were examined and are byte-identical")),
+            Some(count) => acc.note(format!("duplicate records for {n}: all {count} records were examined and are byte-identical")),
+            None => {
+                acc.note(format!("duplicate records for {n}: the other record's content was not examined; dependent absence checks were skipped"));
+                collapsed_names.insert(n.to_string());
+            }
+        }
     }
     let unexplained = directory_residual(dir.total, unique_count, excess, dir.truncated).is_some_and(|n| n != 0);
     if unexplained {
@@ -2378,6 +2387,168 @@ fn attr_plain(e: &BytesStart, name: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+// ---- Exact twins (#10967, slice 1) ------------------------------------------------------------
+//
+// The reader keeps one record per decoded name, so a record whose name another record repeats is
+// invisible to it. A group of records that repeat one name is an *exact twin* group only when every
+// record in it is the same bytes: the central metadata (the local-offset field apart), the local
+// header and the compressed payload. Byte equality is the whole test; decoded content, CRC and
+// length equality are never consulted, so a twin whose payload cannot be read still compares.
+//
+// A package where every repeated name is an exact twin group is validated as the package that
+// holds each such record once. A package with any other repeated name, or whose comparison cannot
+// be completed within its budget, takes the path it took before.
+//
+// The walk is header-only and covers the whole raw directory, so records past the entry cap, and
+// names that occur only past it, are found. It keeps one reference record per visible reader key
+// and a count, so its state is bounded by the entry cap; and "exact" is a property of the record
+// multiset, so no record order changes the answer.
+
+/// How many records each exact twin group holds, by slash-trimmed name.
+type TwinCounts = BTreeMap<String, u64>;
+
+/// One raw record, borrowed from the archive.
+struct TwinRecord<'a> {
+    /// The central record: fixed header, name, extra field and comment.
+    central: &'a [u8],
+    /// The local header, name and extra field.
+    local: &'a [u8],
+    /// The compressed payload.
+    payload: &'a [u8],
+}
+
+impl TwinRecord<'_> {
+    /// Whether two records are the same bytes, the central local-offset field apart.
+    fn same_bytes(&self, other: &TwinRecord<'_>) -> bool {
+        const OFFSET: std::ops::Range<usize> = 42..46;
+        let (a, b) = (self.central, other.central);
+        a.len() == b.len()
+            && a.get(..OFFSET.start) == b.get(..OFFSET.start)
+            && a.get(OFFSET.end..) == b.get(OFFSET.end..)
+            && self.local == other.local
+            && self.payload == other.payload
+    }
+
+    /// Bytes a comparison of this record reads.
+    fn cost(&self) -> u64 {
+        (self.central.len() + self.local.len() + self.payload.len()) as u64
+    }
+}
+
+/// The group of records sharing one slash-trimmed name, as a count and the first record met.
+struct TwinGroup<'a> {
+    first: TwinRecord<'a>,
+    count: u64,
+}
+
+/// Locate the record at central offset `at`, returning it with the offset of the next record.
+fn twin_record_at<'a>(bytes: &'a [u8], at: usize, dir: &CentralDirectory) -> Option<(String, TwinRecord<'a>, usize)> {
+    let name_len = usize::from(u16_at(bytes, at.checked_add(28)?)?);
+    let extra_len = usize::from(u16_at(bytes, at.checked_add(30)?)?);
+    let comment_len = usize::from(u16_at(bytes, at.checked_add(32)?)?);
+    let header = bytes.get(at..at.checked_add(46)?)?;
+    let name_at = at.checked_add(46)?;
+    let extra_at = name_at.checked_add(name_len)?;
+    let comment_at = extra_at.checked_add(extra_len)?;
+    let next = comment_at.checked_add(comment_len)?;
+    let name = bytes.get(name_at..extra_at)?;
+    let extra = bytes.get(extra_at..comment_at)?;
+    let comment = bytes.get(comment_at..next)?;
+    let (local_offset, compressed) = reader_accepts_central_record(header, extra, comment, dir.start)?;
+    let key = decode_zip_name(name, u16_at(header, 8)? & 0x800 != 0, extra)?;
+    let (data_start, data_end) = entry_payload_span(bytes, local_offset, compressed, header, name, dir.start)?;
+    let local_start = usize::try_from(local_offset).ok()?;
+    let record = TwinRecord { central: bytes.get(at..next)?, local: bytes.get(local_start..data_start)?, payload: bytes.get(data_start..data_end)? };
+    Some((key.trim_start_matches('/').to_string(), record, next))
+}
+
+/// Find the exact twin groups of the archive whose central directory is `dir`.
+///
+/// `visible` holds the slash-trimmed names the loader can see, and `budget` bounds the bytes the
+/// comparison may read. Returns `None` when the package is not an exact-twin package: some
+/// repeated name has records that differ, a record cannot be read or compared, or the budget is
+/// spent. An empty map means no name repeats.
+fn discover_twins(bytes: &[u8], dir: &CentralDirectory, visible: &HashSet<&str>, budget: u64) -> Option<TwinCounts> {
+    observation_contract! {
+        rules: "PKG-DUP-ENTRY";
+        collections: "field.first*1,type.HashMap*2,type.HashSet*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; reader-rejected central record; comparison budget";
+        fallback: "not an exact-twin package: the directory is read as before; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let mut groups: HashMap<String, TwinGroup<'_>> = HashMap::new();
+    let mut spent = 0u64;
+    let mut at = usize::try_from(dir.start).ok()?;
+    for _ in 0..dir.total {
+        if u32_at(bytes, at)? != 0x0201_4B50 {
+            return None;
+        }
+        let (key, record, next) = twin_record_at(bytes, at, dir)?;
+        at = next;
+        let Some(_) = visible.get(key.as_str()) else { continue };
+        match groups.get_mut(&key) {
+            None => {
+                groups.insert(key, TwinGroup { first: record, count: 1 });
+            }
+            Some(group) => {
+                spent = spent.saturating_add(record.cost());
+                if spent > budget || !group.first.same_bytes(&record) {
+                    return None;
+                }
+                group.count += 1;
+            }
+        }
+    }
+    Some(groups.into_iter().filter(|(_, g)| g.count > 1).map(|(k, g)| (k, g.count)).collect())
+}
+
+/// Resolve the exact twin groups of a package, and give the directory the checks should read.
+///
+/// A directory the entry cap cut short is read whole when every repeated name is an exact twin
+/// group and no reader entry lies past the cap, so the package is checked as the package that
+/// holds each record once. Any other package keeps its directory and no twin counts.
+fn resolve_twins<'a>(
+    bytes: &'a [u8],
+    zip: &zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    cd: Option<CentralDirectory<'a>>,
+    limits: &crate::Limits,
+) -> (Option<CentralDirectory<'a>>, TwinCounts) {
+    observation_contract! {
+        rules: "PKG-DUP-ENTRY";
+        collections: "field.decoded_names*1,type.HashSet*3";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; reader-rejected central record; comparison budget";
+        fallback: "not an exact-twin package: the directory is read as before; no negative membership from an incomplete set";
+        package_loss: "independent";
+    }
+
+    let Some(dir) = cd.as_ref() else { return (cd, TwinCounts::new()) };
+    let mut seen: HashSet<&str> = HashSet::new();
+    let repeats = dir.decoded_names.iter().any(|n| !seen.insert(n.trim_start_matches('/')));
+    if !dir.truncated && !repeats {
+        return (cd, TwinCounts::new());
+    }
+    let visible_len = zip.len().min(limits.entries);
+    let visible: HashSet<&str> = (0..visible_len).filter_map(|i| zip.name_for_index(i)).map(|n| n.trim_start_matches('/')).collect();
+    let counts = match discover_twins(bytes, dir, &visible, limits.total_bytes) {
+        Some(counts) if !counts.is_empty() => counts,
+        _ => return (cd, TwinCounts::new()),
+    };
+    if !dir.truncated || zip.len() > limits.entries {
+        return (cd, counts);
+    }
+    let whole = usize::try_from(dir.total)
+        .ok()
+        .and_then(|total| find_eocd(bytes).and_then(|selected| central_directory(bytes, total, &selected)))
+        .filter(|whole| whole.consistent && !whole.truncated && directory_matches_reader(whole, zip));
+    match whole {
+        Some(whole) => (Some(whole), counts),
+        None => (cd, TwinCounts::new()),
+    }
 }
 
 #[cfg(test)]

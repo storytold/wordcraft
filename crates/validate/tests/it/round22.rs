@@ -735,6 +735,10 @@ fn capped_extent_retains_prefix_duplicate_policy() {
     let mut indices = all(recs.len());
     indices.resize(20_001, 4);
     write_cd(&mut z, &recs, &offsets, &indices, 0);
+    // The last record differs from the rest of its group in its DOS time, so the group is not an
+    // exact twin group and the cap keeps its prefix policy (an exact group is read whole).
+    let last = z.len() - (46 + recs[4].name.len());
+    z[last + 12] = 1;
     let size = z.len() as u32 - start;
     write_eocd(&mut z, indices.len() as u16, size + 1, start);
     let r = run("extent entry cap prefix", &z);

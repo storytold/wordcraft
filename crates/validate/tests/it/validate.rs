@@ -903,7 +903,9 @@ fn xml_doctype_ambiguous_rels_owner_grades_warning_by_construction() {
     for declaration in [attlist, external] {
         let mut doc = Doc::minimal();
         doc.add_with_override("word/header1.xml", CT_HEADER, header_xml.clone());
-        doc.set("word/header2.xml", header_xml.clone());
+        // One byte more than the first record: byte-identical twins are one source and are not
+        // ambiguous (`exact_twin_owner_is_uniquely_resolved`).
+        doc.set("word/header2.xml", format!("{header_xml} "));
         doc.set("word/_rels/header1.xml.rels", with_doctype(rels_xml(""), declaration));
         let zip = replace_all(&doc.build(), b"word/header2.xml", b"word/header1.xml");
         let report = validate_bytes(&zip);
@@ -4215,7 +4217,7 @@ fn unreadable_entry_after_a_duplicate_keeps_its_own_identity() {
         r#"<?xml version="1.0"?><w:styles xmlns:w="{W_NS}"><w:style w:type="paragraph" w:styleId="List"><w:pPr><w:numPr><w:numId w:val="99"/></w:numPr></w:pPr></w:style></w:styles>"#
     );
     d.set("word/styles.xml", styles.clone());
-    d.set("word/style0.xml", styles); // same 15-byte name length as word/styles.xml
+    d.set("word/style0.xml", format!("{styles} ")); // same 15-byte name length; one byte more, so not an exact twin
     d.set("word/comments.xml", comments(r#"<w:comment w:id="1"><w:p/></w:comment>"#));
     d.set_doc_rels(concat!(
         r#"<Relationship Id="rC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>"#,
