@@ -294,49 +294,35 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
     }
     let colour = if app.ui.print_backgrounds { None } else { app.session.doc.settings.page_color.take() };
     let picture = if app.ui.print_backgrounds { None } else { app.session.doc.settings.page_picture.take() };
-    let pdf = app.session.print_job_pdf(&pdf_params).map_err(|error| error.to_string());
+    let pdf = app.session.print_job_with_sheet(&pdf_params).map_err(|error| error.to_string());
     if colour.is_some() {
         app.session.doc.settings.page_color = colour;
     }
     if picture.is_some() {
         app.session.doc.settings.page_picture = picture;
     }
-    let result = pdf.and_then(|(bytes, plan)| {
+    let result = pdf.and_then(|(output, plan)| {
         if chooses && plan.chosen.checked_mul(settings.copies as usize).is_none_or(|pages| pages > wordcraft_engine::print::MAX_PRINT_PAGES) {
             return Err("the selected pages and copies exceed the print-job page limit".into());
         }
-        let len = bytes.len();
+        let len = output.bytes.len();
         let mut print_options = Vec::new();
         let orientation = params.get("orientation").and_then(|v| v.as_str()).unwrap_or(&app.print.settings.orientation);
         let mode = wordcraft_engine::print::imposition(params).map_err(|e| e.to_string())?;
-        let markup = wordcraft_engine::cmd::file::export_options(&app.session, &pdf_params).markup;
-        // The plan indexes the printed text. With No Markup, hidden deletions can move a section break (#8443).
-        let lay = app.session.print_layout(markup);
-        // The job's first physical sheet, in points: the paper the printer must load.
-        let sheet = if mode != wordcraft_engine::print::Imposition::Single {
-            wordcraft_engine::print::sheets(params, &lay, app.session.current_pages(&lay))
-                .map_err(|e| e.to_string())?
-                .first()
-                .map(|s| (s.width, s.height))
-        } else {
-            plan.pages.first().and_then(|&page| lay.pages.get(page)).map(|p| (p.w, p.h))
-        };
-        let is_landscape = if mode != wordcraft_engine::print::Imposition::Single {
-            sheet.is_some_and(|(w, h)| w > h)
-        } else if orientation == "landscape" {
-            true
-        } else if orientation == "portrait" {
-            false
-        } else {
-            let lay = app.session.export_layout();
-            lay.pages.first().is_some_and(|p| p.w > p.h)
+        // The first printed sheet may be in a later section. Hiding deletions can also
+        // change which section lands on a selected page (#8443).
+        let (width, height) = output.first_sheet;
+        let is_landscape = match (mode, orientation) {
+            (wordcraft_engine::print::Imposition::Single, "landscape") => true,
+            (wordcraft_engine::print::Imposition::Single, "portrait") => false,
+            _ => width > height,
         };
         // Ask the printer for the job's paper so it takes it from the right tray: the Scale to
         // paper size choice, else the printed pages' own size. Without it the spooler falls
         // back to its default paper and an A5 document prints on A4 (#6837).
         let named = match wordcraft_engine::print::paper(params).ok().flatten() {
             Some((name, _, _)) => Some(name),
-            None => sheet.and_then(|(w, h)| wordcraft_geom::paper_name(w, h)),
+            None => wordcraft_geom::paper_name(width, height),
         };
         if let Some(media) = named.and_then(pwg_media) {
             print_options.push(("media".into(), media.into()));
@@ -347,7 +333,7 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
         } else {
             print_options.push(("orientation-requested".into(), "3".into()));
         }
-        let receiver = spool.submit(bytes, job_of(&settings, collate, print_options));
+        let receiver = spool.submit(output.bytes, job_of(&settings, collate, print_options));
         app.printing.begin(receiver).map_err(|_| "A print job is already being submitted.".to_owned())?;
         app.print_feedback_seen = None;
         app.print_gen = app.print_gen.wrapping_add(1);

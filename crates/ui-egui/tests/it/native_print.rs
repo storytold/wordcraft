@@ -384,6 +384,7 @@ fn native_print_scales_to_the_chosen_paper() {
 }
 
 /// Without markup, the second printed page can belong to a different section (#8443).
+/// Its orientation and paper should come from the single layout the job draws (#8509).
 #[test]
 fn native_print_takes_paper_from_the_final_text_page() {
     use wordcraft_doc::{Document, Path, StoryRef};
@@ -391,7 +392,7 @@ fn native_print_takes_paper_from_the_final_text_page() {
     let old = "Old text ".repeat(800);
     let mut doc = Document::from_text(&format!("{old}\nA5 form"));
     doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::default());
-    let (_, w, h) = wordcraft_geom::paper_by_name("A5").unwrap();
+    let (_, h, w) = wordcraft_geom::paper_by_name("A5").unwrap(); // landscape, unlike the cover
     doc.last_section.page_w = w;
     doc.last_section.page_h = h;
 
@@ -406,10 +407,13 @@ fn native_print_takes_paper_from_the_final_text_page() {
     assert_eq!(app.session.print_layout(false).pages[1].section, 1);
 
     for count in [1, 4] {
+        let before = Session::output_layout_count();
         app.run("ui.printSubmit", json!({"pages": "2", "markup": false, "pagesPerSheet": count})).unwrap();
+        assert_eq!(Session::output_layout_count() - before, 1, "{count} per sheet");
         assert_eq!(media_box(&fake.last_pdf()), (w.round(), h.round()));
         let options = fake.last_options();
         assert!(options.contains(&("media".to_owned(), "iso_a5_148x210mm".to_owned())), "{count} per sheet: {options:?}");
+        assert!(options.contains(&("orientation-requested".to_owned(), "4".to_owned())), "{count} per sheet: {options:?}");
         app.printing.poll(&egui::Context::default());
         app.poll_printing(&egui::Context::default());
     }
