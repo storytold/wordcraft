@@ -131,6 +131,21 @@ The honest picture, area by area, is in [ROADMAP.md](ROADMAP.md), the
 [parity assessment](docs/target-app-parity.md) and the generated
 [feature checklist](docs/parity-checklist.md).
 
+### Counting words and characters in Chinese text
+
+Open **Review → Word Count** to check the document, or select a passage first to count just
+that text. Under **Words**, each Han character counts as one word. An English word such as
+`Rust` counts once. Full-width punctuation such as `，`, `。` and `！` adds to both character
+counts but adds no words.
+
+| Text | Words | Characters (no spaces) | Characters (with spaces) |
+|---|---:|---:|---:|
+| `你好。` | 2 | 3 | 3 |
+| `你好，Rust 语言！` | 5 | 10 | 11 |
+
+If your limit includes punctuation and excludes spaces, right-click the count on the status
+bar and choose **Characters (no spaces)** to follow it while you type.
+
 ## Quick start
 
 ```sh
