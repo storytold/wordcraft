@@ -17231,6 +17231,36 @@ fn an_odt_scatter_chart_reopens_without_lines() {
     assert!(content.contains(r#"draw:name="Chart1""#) && !content.contains("wcChart"), "{content}");
 }
 
+/// #8315: a flat ODT whose header and footer bands are both as tall as the page still lays its
+/// text out inside the body's room, below the header and above the bottom margin, on one page.
+#[test]
+fn odt_header_and_footer_bands_as_tall_as_the_page_leave_the_body_room() {
+    let fodt = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" office:version="1.3" office:mimetype="application/vnd.oasis.opendocument.text">
+ <office:automatic-styles><style:page-layout style:name="pm1"><style:page-layout-properties fo:page-width="21cm" fo:page-height="29.7cm" fo:margin-top="2cm" fo:margin-bottom="1.5cm" fo:margin-left="2cm" fo:margin-right="2cm"/><style:header-style><style:header-footer-properties fo:min-height="29.7cm" fo:margin-bottom="0.25cm"/></style:header-style><style:footer-style><style:header-footer-properties fo:min-height="29.7cm" fo:margin-top="0.5cm"/></style:footer-style></style:page-layout></office:automatic-styles>
+ <office:master-styles><style:master-page style:name="Standard" style:page-layout-name="pm1"><style:header><text:p>H</text:p></style:header><style:footer><text:p>F</text:p></style:footer></style:master-page></office:master-styles>
+ <office:body><office:text><text:p>a</text:p></office:text></office:body>
+</office:document>"#;
+    let doc = crate::io::open_bytes("t.fodt", fodt.as_bytes()).unwrap();
+    let sec = doc.last_section.clone();
+    let mut s = Session::new(doc);
+    let layout = s.layout();
+    let mut body = 0;
+    for (n, page) in layout.pages.iter().enumerate() {
+        for item in &page.items {
+            if let wordcraft_layout::Placed::Lines { story: StoryRef::Body, para, y, .. } = item {
+                body += 1;
+                assert!(
+                    *y >= sec.margin_top - 0.5 && y + para.height <= sec.page_h - sec.margin_bottom + 0.5,
+                    "page {n}: body line at {y}..{} is outside the body's room: {sec:?}",
+                    y + para.height
+                );
+            }
+        }
+    }
+    assert!(body > 0, "the body text is laid out");
+}
+
 /// An undrawn scatter series with its markers turned off is not left with neither a line nor
 /// markers when an opened ODF file's scatter charts are set to markers only; other formats keep
 /// their series as read.
