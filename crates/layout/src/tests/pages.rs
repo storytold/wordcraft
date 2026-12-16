@@ -33,6 +33,60 @@ fn body_left(l: &DocLayout) -> Vec<f32> {
         .collect()
 }
 
+/// #11183: reading order continues at the top of the next text column before the next page.
+/// Equal text on each line makes the expected horizontal position independent of the font.
+#[test]
+fn vertical_arrows_follow_text_columns_across_pages() {
+    let mut doc = Document::from_text(&["same text"; 180].join("\n"));
+    doc.last_section.columns.count = 2;
+    for rtl in [false, true] {
+        doc.last_section.rtl = rtl;
+        let l = lay(&doc);
+        let start = Pos::body(0, 3);
+        let first = l.caret(&start).unwrap();
+        let mut crossed_column = false;
+        let mut crossed_page = false;
+        let mut goal = None;
+        for i in 1..doc.body.len() {
+            let from = Pos::body(i - 1, 3);
+            let to = Pos::body(i, 3);
+            let before = l.caret(&from).unwrap();
+            let after = l.caret(&to).unwrap();
+            if after.page == first.page && after.top < before.top {
+                assert!(if rtl { after.x < before.x } else { after.x > before.x });
+                crossed_column = true;
+            }
+            crossed_page |= after.page != before.page;
+            let (down, x) = l.vertical(&from, goal, 1, before.page).unwrap();
+            assert_eq!(down, to, "down from {before:?} toward {after:?}");
+            let (up, _) = l.vertical(&down, Some(x), -1, after.page).unwrap();
+            assert_eq!(up, from, "up from {after:?} toward {before:?}");
+            goal = Some(x);
+        }
+        assert!(crossed_column && crossed_page);
+        assert!(l.vertical(&start, None, -1, 0).is_none());
+        assert!(l.vertical(&Pos::body(doc.body.len() - 1, 3), goal, 1, 0).is_none());
+    }
+}
+
+/// An explicit break can put adjacent lines of one paragraph level with each other.
+/// A short line in the new column must not reset the goal for the next Down.
+#[test]
+fn vertical_arrows_keep_the_goal_across_a_column_break() {
+    let mut doc = Document::new();
+    doc.last_section.columns.count = 2;
+    doc.last_section.columns.widths = vec![(150.0, 36.0), (282.0, 0.0)];
+    let before = format!("same text{}", wordcraft_doc::para::COLUMN_BREAK);
+    doc.body = vec![para_block(Paragraph::with_text(&format!("{before}x\nsame text"), Default::default()))];
+    let l = lay(&doc);
+    let start = Pos::body(0, 5);
+    let (short, x) = l.vertical(&start, None, 1, 0).unwrap();
+    assert_eq!(short, Pos::body(0, before.len() + 1));
+    assert_eq!(l.vertical(&short, Some(x), -1, 0).unwrap().0, start);
+    let (next, _) = l.vertical(&short, Some(x), 1, 0).unwrap();
+    assert_eq!(next, Pos::body(0, before.len() + "x\n".len() + start.off));
+}
+
 #[test]
 fn mirrored_margins_put_the_inside_margin_toward_the_binding() {
     crate::test_fonts();
