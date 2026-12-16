@@ -470,7 +470,7 @@ impl WordApp {
                     return Ok(json!({"cancelled": true}));
                 };
                 let r = if ext == "png" {
-                    self.run("file.exportPng", json!({"path": path}))
+                    self.run("file.exportPng", json!({"path": path, "copy": true}))
                 } else if ext == "xml" || ext == crate::print_page::EXPORT_WORD_2003 {
                     // The engine takes an explicit format only for an .xml path, and a system Save
                     // dialog lets the user type any name: give it the extension
@@ -493,10 +493,8 @@ impl WordApp {
                     self.run("file.saveAs", json!({"path": path, "copy": true}))
                 };
                 match &r {
-                    Ok(_) => {
-                        self.clear_export_error();
-                        self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &interface_path(&path))]));
-                    }
+                    Ok(result) if result.get("pendingSave").is_some() => self.clear_export_error(),
+                    Ok(_) => self.export_finished(&path),
                     Err(e) => {
                         self.fail_export(e.clone());
                     }
@@ -586,14 +584,31 @@ impl WordApp {
 
     /// An export failed or was refused: say so on the status bar and, for the Export page,
     /// there too, since Backstage's render loop skips the status bar (callers drop the result).
+    /// Screen readers hear it through the polite live region: focus stays on the format button.
     fn fail_export(&mut self, error: String) -> String {
         self.status(error.clone());
         self.export_error = error.clone();
+        crate::announce::say(self, error.clone());
         error
     }
 
     fn clear_export_error(&mut self) {
         self.export_error.clear();
+    }
+
+    fn export_finished(&mut self, path: &str) {
+        self.clear_export_error();
+        self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &interface_path(path))]));
+    }
+
+    pub(crate) fn settle_browser_export(&mut self, name: &str, picked: Picked) {
+        match picked {
+            Picked::Saved { .. } | Picked::Downloaded(_) => self.export_finished(name),
+            Picked::Failed(error) | Picked::Unavailable(error) => {
+                self.fail_export(crate::i18n::fmt(tl!("Couldn't download {name}: {error}"), &[("name", name), ("error", &error)]));
+            }
+            _ => self.clear_export_error(),
+        }
     }
 
     /// Drop a Save As page error once a later attempt has actually saved.
@@ -606,14 +621,18 @@ impl WordApp {
         let name = self.default_save_name();
         let mut req = PickRequest::save("document").file_name(name.clone()).save_as(true);
         req.filters = crate::save_types::save_filters(&name);
-        // Start in the open file's folder (#4143); a document never saved starts in the
-        // remembered one. A path opened as `one.docx` has an empty parent, so it's made absolute
-        // first.
-        let opened = self.session.path.as_deref().and_then(|p| std::path::absolute(p).ok());
-        if let Some(dir) = opened.as_deref().and_then(std::path::Path::parent) {
-            req = req.directory(dir);
-        }
+        let req = self.in_document_folder(req);
         self.ask_file(req, AfterPick::SaveAs { after, document: self.session.document_id() })
+    }
+
+    /// Save a document or an export next to the open file. Absolute paths also give a
+    /// document opened as `one.docx` a usable parent (#4143, #7855).
+    fn in_document_folder(&self, req: PickRequest) -> PickRequest {
+        let opened = self.session.path.as_deref().and_then(|path| std::path::absolute(path).ok());
+        match opened.as_deref().and_then(std::path::Path::parent) {
+            Some(dir) if wordcraft_engine::file_access::check_read(&dir.to_string_lossy()).is_ok() => req.directory(dir),
+            _ => req,
+        }
     }
 
     /// The user templates folder (#2852): the one File › Options names, else the app's own.
@@ -658,11 +677,27 @@ impl WordApp {
         dir.map(|d| d.to_string_lossy().into_owned())
     }
 
-    /// File › Export: ask where to save a copy in this format, then write it.
+    /// File › Export: save a copy in this format through the host's file service.
     pub(crate) fn export_dialog(&mut self, ext: &str) {
-        let req = self.export_request(ext);
-        // A refusal or failure is reported by `finish_pick` itself (Export page and status bar).
-        let _ = self.ask_file(req, AfterPick::Export { ext: ext.to_string() });
+        let after = AfterPick::Export { ext: ext.to_string() };
+        if self.browser_saves() {
+            if self.saves_in_flight.iter().any(|save| save.export_copy) {
+                self.fail_export(tl!("An export is still in progress. Try again when it finishes.").to_owned());
+                return;
+            }
+            let file_ext = crate::print_page::export_file_ext(ext);
+            let stem = self.title_stem();
+            let mut name = format!("{stem}.{file_ext}");
+            // A hosted save sends only a name and a Save As flag. Use a distinct name so an
+            // export in the open document's format cannot overwrite that document on its host.
+            let opened_name = self.session.path.as_deref().and_then(std::path::Path::file_name).and_then(std::ffi::OsStr::to_str);
+            if opened_name.is_some_and(|opened| opened.eq_ignore_ascii_case(&name)) {
+                name = format!("{stem} (1).{file_ext}");
+            }
+            let _ = self.finish_pick(after, Some(name));
+        } else {
+            let _ = self.ask_file(self.export_request(ext), after);
+        }
     }
 
     /// The request that asks where to save a copy in export format `ext`: the format's name and type,
@@ -674,7 +709,7 @@ impl WordApp {
         if let Some(&(label, _)) = crate::print_page::EXPORT_FORMATS.iter().find(|&&(_, e)| e == ext) {
             req = req.filter(tl!(label), &[file_ext.as_str()]);
         }
-        req
+        self.in_document_folder(req)
     }
 
     /// File › Print › Save these pages as PDF: ask where, then write the pages the print
@@ -714,8 +749,12 @@ impl WordApp {
 
     /// Request loading local system installed fonts (web: queryLocalFonts).
     pub(crate) fn load_system_fonts(&mut self) {
-        if let Some(f) = &self.services.load_system_fonts {
-            f();
+        if let Some(load) = &self.services.load_system_fonts {
+            use wordcraft_engine::cmd::font::{font_key, missing_fonts};
+
+            let layout = self.session.layout();
+            let preferred = missing_fonts(&self.session.doc, &layout).into_iter().map(|missing| font_key(&missing.font)).collect();
+            load(preferred);
         } else {
             self.status(tl!("All system fonts are already available."));
         }

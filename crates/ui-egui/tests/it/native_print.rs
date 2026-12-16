@@ -342,6 +342,14 @@ fn native_print_passes_orientation_options_to_spooler() {
     assert_eq!(fake.last_options(), vec![letter, ("orientation-requested".to_owned(), "3".to_owned())]);
 }
 
+/// The first physical sheet of a submitted PDF, in whole points.
+fn media_box(bytes: &[u8]) -> (f32, f32) {
+    let raw = String::from_utf8_lossy(bytes);
+    let n: Vec<f32> =
+        raw.split("/MediaBox[").nth(1).and_then(|r| r.split(']').next()).unwrap().split_whitespace().map(|n| n.parse().unwrap()).collect();
+    (n[2].round(), n[3].round())
+}
+
 /// Scale to paper size (#2108): the job's PDF goes on the chosen paper, the spooler is asked
 /// for that media, and the document keeps its own page size.
 #[test]
@@ -351,12 +359,6 @@ fn native_print_scales_to_the_chosen_paper() {
     app.run("text.insert", json!({"text": "Scale me"})).unwrap();
     choose_queue(&mut app, json!({}));
     let page = (app.session.doc.last_section.page_w, app.session.doc.last_section.page_h);
-    let media_box = |bytes: &[u8]| {
-        let raw = String::from_utf8_lossy(bytes).into_owned();
-        let n: Vec<f32> =
-            raw.split("/MediaBox[").nth(1).and_then(|r| r.split(']').next()).unwrap().split_whitespace().map(|n| n.parse().unwrap()).collect();
-        (n[2].round(), n[3].round())
-    };
 
     // The Print page's choice reaches the job.
     assert_eq!(page_of(&mut app)["paper"], "none", "No Scaling by default");
@@ -379,6 +381,38 @@ fn native_print_scales_to_the_chosen_paper() {
     assert!(app.run("ui.printSubmit", json!({"paper": "Quarto"})).is_err());
     assert_eq!(fake.jobs(), before);
     assert_eq!((app.session.doc.last_section.page_w, app.session.doc.last_section.page_h), page, "the document is unchanged");
+}
+
+/// Without markup, the second printed page can belong to a different section (#8443).
+#[test]
+fn native_print_takes_paper_from_the_final_text_page() {
+    use wordcraft_doc::{Document, Path, StoryRef};
+
+    let old = "Old text ".repeat(800);
+    let mut doc = Document::from_text(&format!("{old}\nA5 form"));
+    doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::default());
+    let (_, w, h) = wordcraft_geom::paper_by_name("A5").unwrap();
+    doc.last_section.page_w = w;
+    doc.last_section.page_h = h;
+
+    let fake = Fake::accepting();
+    let mut app = app_with(Session::new(doc), &fake);
+    choose_queue(&mut app, json!({}));
+    app.run("review.trackChanges", json!({"value": true})).unwrap();
+    app.run("select.text", json!({"text": old})).unwrap();
+    app.run("text.insert", json!({"text": "Cover"})).unwrap();
+    // With the deletion visible, page two is still part of the Letter cover.
+    assert_eq!(app.session.print_layout(true).pages[1].section, 0);
+    assert_eq!(app.session.print_layout(false).pages[1].section, 1);
+
+    for count in [1, 4] {
+        app.run("ui.printSubmit", json!({"pages": "2", "markup": false, "pagesPerSheet": count})).unwrap();
+        assert_eq!(media_box(&fake.last_pdf()), (w.round(), h.round()));
+        let options = fake.last_options();
+        assert!(options.contains(&("media".to_owned(), "iso_a5_148x210mm".to_owned())), "{count} per sheet: {options:?}");
+        app.printing.poll(&egui::Context::default());
+        app.poll_printing(&egui::Context::default());
+    }
 }
 
 /// With No Scaling, the spooler is asked for the document's own paper (#6837): an A5 document

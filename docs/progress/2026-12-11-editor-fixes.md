@@ -1,0 +1,1 @@
+- 2026-12-11 · Picture Format has distinct icons (#9595). Cell Size applies wheel edits immediately and preserves unchanged measurements (#9394, #9593). Accept keeps a doubly marked insertion unless it is the source of a move (#10076). Font downloads show a browser prompt (#10175). Readiness estimates unchanged.
