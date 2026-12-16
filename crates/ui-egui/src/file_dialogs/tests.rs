@@ -2074,6 +2074,56 @@ fn text_from_file_keeps_the_canvas_member_it_opened_with() {
     assert_eq!(a.session.member.as_ref().map(|m| m.index), Some(1), "cancel restores the member it opened with");
 }
 
+/// Removing an earlier canvas member while the picker waits shifts the
+/// captured member's index onto another member, so the captured pick is
+/// dropped rather than restored onto the wrong shape (#8843 review).
+#[test]
+fn text_from_file_drops_a_canvas_member_whose_index_shifted_while_it_was_open() {
+    let dir = scratch("text-from-file-member-shifted");
+    let src = dir.join("inserted.docx");
+    std::fs::write(&src, wordcraft_engine::io::save_bytes("inserted.docx", &wordcraft_doc::Document::from_text("INSERTED")).unwrap()).unwrap();
+    for pick in [false, true] {
+        let (mut a, shown) = async_app();
+        a.run("insert.canvas", json!({"width": 400, "height": 300})).unwrap();
+        a.run("insert.shape", json!({"kind": "rectangle", "width": 100, "height": 40})).unwrap();
+        a.run("insert.shape", json!({"kind": "ellipse", "width": 50, "height": 50})).unwrap();
+        a.run("insert.shape", json!({"kind": "rectangle", "width": 30, "height": 30})).unwrap();
+        a.run("select.member", json!({"index": 1})).unwrap();
+        a.pick_text_from_file();
+        // The first member goes while the picker waits: the ellipse the pick
+        // opened with is now index 0, and index 1 names the small rectangle.
+        a.run("canvas.member", json!({"index": 0, "delete": true})).unwrap();
+        assert!(a.session.member.is_none(), "removing a member clears the live pick");
+        answer(&shown, pick.then_some(src.to_string_lossy()).as_deref());
+        a.poll_file_dialog().unwrap().unwrap();
+        assert!(a.session.member.is_none(), "the shifted captured index is not restored (pick: {pick})");
+        if pick {
+            assert_eq!(body_text(&a), "INSERTED", "the insert replaces the captured canvas");
+        } else {
+            a.run("text.delete", json!({})).unwrap();
+            assert!(a.run("canvas.member", json!({})).is_err(), "Delete took the whole canvas, not the member the index slid onto");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Removing a later canvas member while the picker waits leaves the captured
+/// member where it was, so cancelling still restores it (#8843 review).
+#[test]
+fn text_from_file_keeps_a_canvas_member_when_a_later_member_is_removed() {
+    let (mut a, shown) = async_app();
+    a.run("insert.canvas", json!({"width": 400, "height": 300})).unwrap();
+    a.run("insert.shape", json!({"kind": "rectangle", "width": 100, "height": 40})).unwrap();
+    a.run("insert.shape", json!({"kind": "ellipse", "width": 50, "height": 50})).unwrap();
+    a.run("insert.shape", json!({"kind": "rectangle", "width": 30, "height": 30})).unwrap();
+    a.run("select.member", json!({"index": 1})).unwrap();
+    a.pick_text_from_file();
+    a.run("canvas.member", json!({"index": 2, "delete": true})).unwrap();
+    answer(&shown, None);
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap(), json!({"cancelled": true}));
+    assert_eq!(a.session.member.as_ref().map(|m| m.index), Some(1), "cancel restores the member it opened with");
+}
+
 /// Browse in WordCraft… continues a pending Text from File insertion in the
 /// built-in chooser, keeping its captured selection and Word-document filter,
 /// as it does for Insert Object (#8843 review).

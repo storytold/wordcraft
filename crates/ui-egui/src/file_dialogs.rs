@@ -116,6 +116,18 @@ fn embedded_download_name(name: &str, document: Option<&std::path::Path>) -> Str
     }
 }
 
+/// A Drawing Canvas member picked on its own when the Text from File picker
+/// opened, with the member object as it then was. The pick itself is only an
+/// index (`CanvasMember`): if an earlier member is removed while the picker
+/// waits, that index slides onto another member, and restoring it would aim
+/// Delete at that member instead. The object is the identity check — the
+/// captured pick comes back only while the member at its index is still that
+/// object (#8843 review).
+pub(crate) struct CapturedMember {
+    member: wordcraft_engine::cmd::canvas::CanvasMember,
+    obj: wordcraft_doc::para::InlineObject,
+}
+
 /// What to do with the path picked in a dialog.
 pub(crate) enum AfterPick {
     /// Open the picked document from the window showing `document` ([`WordApp::open_file`]).
@@ -139,12 +151,14 @@ pub(crate) enum AfterPick {
     /// opened, if there was one: picking a member does not move `sel`, so
     /// without capturing it an interim pick would survive the restore and the
     /// insert would fail on a member the user never had selected (#8843 review).
+    /// It carries the member object too, so a pick whose index slid onto
+    /// another member while the picker waited is dropped, not restored.
     TextFromFile {
         document: u64,
         sel: wordcraft_engine::Selection,
         column: Option<Box<wordcraft_engine::ColumnBlock>>,
         column_mode: bool,
-        member: Option<Box<wordcraft_engine::cmd::canvas::CanvasMember>>,
+        member: Option<Box<CapturedMember>>,
     },
     /// Save the document there, then carry on.
     SaveAs { after: AfterSave, document: u64 },
@@ -936,14 +950,15 @@ impl WordApp {
     /// block: picking a member does not move the selection, so an interim pick
     /// would otherwise survive and aim Delete (or block the insert) at one
     /// member of a canvas captured whole. A captured member is kept only while
-    /// it still names a pickable member of the restored selection, so a canvas
-    /// that changed under the picker does not resurrect a stale target.
+    /// its index still names the object it was captured with, so a canvas that
+    /// changed under the picker — an earlier member removed, sliding the index
+    /// onto another member — does not resurrect a stale target.
     pub(crate) fn restore_captured_selection(
         &mut self,
         sel: &wordcraft_engine::Selection,
         column: &Option<Box<wordcraft_engine::ColumnBlock>>,
         column_mode: bool,
-        member: &Option<Box<wordcraft_engine::cmd::canvas::CanvasMember>>,
+        member: &Option<Box<CapturedMember>>,
     ) {
         self.session.sel = wordcraft_engine::Selection { anchor: self.session.doc.clamp(&sel.anchor), focus: self.session.doc.clamp(&sel.focus) };
         self.session.column = column.as_deref().filter(|c| c.sel == self.session.sel).cloned();
@@ -957,8 +972,10 @@ impl WordApp {
         if self.session.math.as_ref().is_some_and(|m| !self.session.sel.is_collapsed() || m.at != self.session.sel.focus) {
             self.session.math = None;
         }
-        self.session.member = member.as_deref().cloned();
-        if self.session.member.is_some() && wordcraft_engine::cmd::canvas::selected_member(&self.session).is_none() {
+        self.session.member = member.as_deref().map(|c| c.member.clone());
+        if let Some(c) = member.as_deref()
+            && wordcraft_engine::cmd::canvas::selected_member(&self.session).is_none_or(|(_, _, obj)| obj != &c.obj)
+        {
             self.session.member = None;
         }
     }
@@ -972,7 +989,10 @@ impl WordApp {
         let sel = self.session.sel.clone();
         let column = self.session.column.clone().map(Box::new);
         let column_mode = self.session.column_mode;
-        let member = self.session.member.clone().map(Box::new);
+        let member = match (&self.session.member, wordcraft_engine::cmd::canvas::selected_member(&self.session)) {
+            (Some(m), Some((_, _, obj))) => Some(Box::new(CapturedMember { member: m.clone(), obj: obj.clone() })),
+            _ => None,
+        };
         let req = with_open_filters(PickRequest::open("textFromFile"), "textFromFile");
         self.ask_file(req, AfterPick::TextFromFile { document, sel, column, column_mode, member })
     }
