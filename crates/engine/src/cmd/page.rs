@@ -14,7 +14,7 @@ use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("layout.margins", "Margins", "Layout › Page Setup", margins).params(
-            r#"{"preset"?: "normal|narrow|moderate|wide|mirrored|office2003", "top"?: pt, "bottom"?: pt, "left"?: pt, "right"?: pt, "gutter"?: pt, "mirror"?: bool}"#,
+            r#"{"preset"?: "normal|narrow|moderate|wide|mirrored|office2003", "top"?: pt, "bottom"?: pt, "left"?: pt, "right"?: pt, "gutter"?: pt, "mirror"?: bool, "header"?: pt, "footer"?: pt (header and footer distance from the page edge), "headerGap"?: pt, "footerGap"?: pt (ODF spacing between header or footer and body)} (every section the selection reaches; a value left out keeps each section's own, margins too when no side or preset is given; distances 0 to the page height)"#,
         ),
         CommandSpec::new("layout.orientation", "Orientation", "Layout › Page Setup", |s, v| {
             let land = match p::str(v, "value") {
@@ -587,6 +587,9 @@ fn margins(s: &mut Session, v: &Value) -> CmdResult {
         }
     };
     let gutter = p::f32(v, "gutter").map(|g| g.max(0.0));
+    // Without a side or a preset (only distances, gutter or `mirror`), the sections keep their
+    // own margins instead of taking the caret section's.
+    let sides = preset.is_some() || ["top", "bottom", "left", "right"].iter().any(|k| v.get(*k).is_some());
     let cur = sect(s);
     if !margins_fit((cur.page_w, cur.page_h), (t.abs(), b.abs(), l, r), gutter.unwrap_or(cur.gutter)) {
         return Err(CmdError::Params("margins leave no room for text".into()));
@@ -597,14 +600,30 @@ fn margins(s: &mut Session, v: &Value) -> CmdResult {
         s.doc.settings.mirror_margins = on;
     }
     with_sect(s, |x| {
-        x.margin_top = t;
-        x.margin_bottom = b;
-        x.margin_left = l;
-        x.margin_right = r;
+        if sides {
+            x.margin_top = t;
+            x.margin_bottom = b;
+            x.margin_left = l;
+            x.margin_right = r;
+        }
         if let Some(g) = gutter {
             x.gutter = g;
         }
+        set_hf_distances(x, v);
     })
+}
+
+/// Sets the header and footer distances (`header`, `footer`) and the ODF spacing between them
+/// and the body (`headerGap`, `footerGap`) that `v` gives, each clamped from 0 to the section's
+/// page height as [`validate_section`] clamps the distances. One left out keeps its value. Margins
+/// and Header & Footer's Position both set them here, so they share one range.
+pub(crate) fn set_hf_distances(x: &mut SectionProps, v: &Value) {
+    let page_h = x.page_h;
+    for (k, field) in [("header", &mut x.header), ("footer", &mut x.footer), ("headerGap", &mut x.header_gap), ("footerGap", &mut x.footer_gap)] {
+        if let Some(d) = p::f32(v, k) {
+            *field = d.clamp(0.0, page_h);
+        }
+    }
 }
 
 /// Why `layout.size` refuses a page its margins don't fit.

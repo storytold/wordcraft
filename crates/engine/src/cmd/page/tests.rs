@@ -908,3 +908,41 @@ fn exact_margins_survive_margins_and_orientation() {
     sides.sort_by(f32::total_cmp);
     assert_eq!(sides, [40.0, 60.0], "the exact margins' sizes go to the sides");
 }
+
+/// Two sections with different margins and header and footer distances, the whole body selected.
+fn two_sections_selected() -> Session {
+    let mut s = doc();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    assert_eq!(s.doc.sections().len(), 2);
+    let first = s.doc.sections()[0].0;
+    let x = s.doc.section_mut(first);
+    (x.margin_left, x.header, x.footer) = (100.0, 20.0, 25.0);
+    let x = &mut s.doc.last_section;
+    (x.margin_left, x.header, x.footer, x.page_h) = (50.0, 30.0, 35.0, 600.0);
+    let last = s.doc.body.len() - 1;
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(last, 0) };
+    s
+}
+
+/// #11080: Margins takes the header and footer distances (and their ODF spacing) for every
+/// section the selection reaches, keeps what is left out, and clamps to each section's page.
+#[test]
+fn margins_set_header_and_footer_distances_in_every_selected_section() {
+    let mut s = two_sections_selected();
+    s.run("layout.margins", &json!({"header": 400.0, "headerGap": 12.0})).unwrap();
+    let got: Vec<(f32, f32, f32, f32)> = s.doc.sections().iter().map(|(_, x)| (x.header, x.footer, x.header_gap, x.margin_left)).collect();
+    assert_eq!(got, vec![(400.0, 25.0, 12.0, 100.0), (400.0, 35.0, 12.0, 50.0)], "both sections, footers and margins kept");
+    s.run("layout.margins", &json!({"footer": 5000.0, "footerGap": 9999.0, "headerGap": -3.0})).unwrap();
+    let got: Vec<(f32, f32, f32, f32)> = s.doc.sections().iter().map(|(_, x)| (x.footer, x.footer_gap, x.header_gap, x.page_h)).collect();
+    assert!(got.iter().all(|(f, gap, hgap, h)| f == h && gap == h && *hgap == 0.0), "clamped to each page and to 0: {got:?}");
+}
+
+/// #11080: Header & Footer's Position takes the same range as Margins: up to the page height.
+#[test]
+fn header_position_reaches_past_300_points_up_to_the_page() {
+    let mut s = doc();
+    s.run("hf.position", &json!({"header": 400.0, "footer": 5000.0})).unwrap();
+    let x = &s.doc.last_section;
+    assert_eq!((x.header, x.footer), (400.0, x.page_h));
+}
