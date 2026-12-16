@@ -32,7 +32,8 @@ pub(crate) use errln;
 /// The Launcher's Nightly bootstrap belongs to the desktop app: a CLI must not accept it, in the
 /// separate-token or `=` form, so a mis-routed launch fails loudly instead of editing stable data.
 fn launcher_profile_flag(args: &[OsString]) -> bool {
-    args.iter().any(|arg| {
+    // After `--` every argument is a file name or text, so `text -- --profile-root` is a file, not this flag.
+    args.iter().take_while(|arg| arg.to_string_lossy() != "--").any(|arg| {
         let arg = arg.to_string_lossy();
         arg == "--launch-profile" || arg == "--profile-root" || arg.starts_with("--launch-profile=") || arg.starts_with("--profile-root=")
     })
@@ -56,7 +57,13 @@ where
         Ok(cli) => cli,
         Err(e) => {
             let to: &mut dyn Write = if e.use_stderr() { err } else { out };
-            let _ = write!(to, "{}", e.render());
+            if let Err(write_error) = write!(to, "{}", e.render()) {
+                // Help and the version are the output itself: when they can't be written, that is a failure.
+                // A usage error keeps its status 2 whatever happens to stderr.
+                if e.exit_code() == 0 && write_error.kind() != std::io::ErrorKind::BrokenPipe {
+                    return 1;
+                }
+            }
             return e.exit_code();
         }
     };

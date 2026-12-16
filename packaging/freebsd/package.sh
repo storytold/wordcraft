@@ -72,8 +72,9 @@ fi
 if [[ "$SKIP_BUILD" = 0 ]]; then
   (cd "$ROOT" && cargo build --release --locked ${CARGO_BUILD_TARGET:+--target "$CARGO_BUILD_TARGET"} -p wordcraft -p wordcraft-cli)
   # The man-and-completions example writes wordcraft-cli's man pages and shell completions below. It is built in its own
-  # cargo run: built with the binaries, its dev-dependencies' features would be unified into them.
-  (cd "$ROOT" && cargo build --release --locked ${CARGO_BUILD_TARGET:+--target "$CARGO_BUILD_TARGET"} -p wordcraft-cli --example man-and-completions)
+  # cargo run: built with the binaries, its dev-dependencies' features would be unified into them. It runs on the build
+  # host, so a cross build still builds it for the host (as the Linux script does).
+  (cd "$ROOT" && cargo build --release --locked -p wordcraft-cli --example man-and-completions)
 fi
 # Cargo puts a cross build under target/<triple>/release.
 BIN="$CARGO_TARGET_DIR/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release"
@@ -89,7 +90,7 @@ strip "$STAGE/bin/wordcraft" "$STAGE/bin/wordcraft-cli" 2>/dev/null || true
 # wordcraft-cli's man pages and shell completions, from its clap definition, written by the example built above (a
 # --skip-build run needs it built too). Under /usr/local, man pages go in man/ and the completions in the directories
 # bash, zsh and fish read there.
-CLI_DOCS="$BIN/examples/man-and-completions"
+CLI_DOCS="$CARGO_TARGET_DIR/release/examples/man-and-completions"
 if [[ ! -x "$CLI_DOCS" ]]; then
   echo "error: $CLI_DOCS is not built (cargo build --release -p wordcraft-cli --example man-and-completions)" >&2
   exit 1

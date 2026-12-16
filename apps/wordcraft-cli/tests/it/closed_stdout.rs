@@ -87,6 +87,34 @@ fn validate_closed_stdout_preserves_verdict() {
     }
 }
 
+/// A reader that hangs up while `run --print` prints still gets every save the run asked for; the run ends quietly with 0.
+#[test]
+fn run_print_into_a_closed_pipe_still_saves() {
+    let dir = std::env::temp_dir().join(format!("wordcraft-closed-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (input, out) = (dir.join("in.docx"), dir.join("out.docx"));
+    let bytes = wordcraft_engine::io::save_bytes("in.docx", &wordcraft_doc::Document::from_text("Control")).unwrap();
+    std::fs::write(&input, bytes).unwrap();
+    // Close the only reader before spawning, so the first printed result reliably gets BrokenPipe.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let run = cli()
+        .arg("run")
+        .arg("--file")
+        .arg(&input)
+        .args(["--cmd", "caret.docEnd", "--print", "--save"])
+        .arg(&out)
+        .stdout(writer)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "status {:?}, stderr: {stderr}", run.status);
+    assert!(out.is_file(), "{} was not saved: {stderr}", out.display());
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Other report-write failures are status 1 (RFC-0018: there is no 3); a child-only file-size limit forces EFBIG on stdout.
 #[test]
 fn validate_stdout_write_error_is_io_status() {

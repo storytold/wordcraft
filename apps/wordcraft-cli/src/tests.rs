@@ -128,12 +128,13 @@ fn the_password_comes_from_an_option_or_a_file_and_never_shows_in_an_error() {
     assert!(err.contains("--password-file"), "{err}");
 }
 
-/// A password file on the command line beats the variable, a blank variable is unset, and `--help` shows neither value.
+/// `--help` documents `WORDCRAFT_PASSWORD`. Precedence (a password file beats the variable, a blank one is unset) and the
+/// hidden value need the environment, so `tests/it/password_env.rs` checks them through the binary.
 #[test]
-fn the_password_variable_is_read_by_the_flag_and_hidden() {
+fn the_password_variable_is_documented_in_help() {
     let parse = |argv: &[&str]| crate::args::parse(&argv.iter().map(OsString::from).collect::<Vec<_>>());
     let help = parse(&["info", "--help"]).unwrap_err().render().to_string();
-    assert!(help.contains("WORDCRAFT_PASSWORD") || help.contains("--password"), "{help}");
+    assert!(help.contains("WORDCRAFT_PASSWORD"), "{help}");
     let Err(e) = parse(&["info", "--password"]) else { panic!("a missing value must not parse") };
     assert_eq!(e.exit_code(), 2);
     let top = parse(&["--help"]).unwrap_err().render().to_string();
@@ -269,6 +270,11 @@ fn a_closed_stdout_ends_quietly_and_other_write_errors_fail() {
     assert!(err.is_empty());
     assert_eq!(crate::run(["commands"], &mut Closed(std::io::ErrorKind::PermissionDenied), &mut err), 1);
     assert!(String::from_utf8_lossy(&err).starts_with("error: "));
+    // Help and the version are the output: when they can't be written, that is a failure. A usage error keeps 2.
+    let mut err = Vec::new();
+    assert_eq!(crate::run(["--version"], &mut Closed(std::io::ErrorKind::PermissionDenied), &mut err), 1);
+    assert_eq!(crate::run(["--version"], &mut Closed(std::io::ErrorKind::BrokenPipe), &mut err), 0);
+    assert_eq!(crate::run(["frobnicate"], &mut Vec::new(), &mut Closed(std::io::ErrorKind::PermissionDenied)), 2);
 }
 
 #[test]
@@ -292,7 +298,8 @@ fn the_launcher_profile_bootstrap_is_refused_in_both_forms() {
         let argv: Vec<std::ffi::OsString> = argv.iter().map(std::ffi::OsString::from).collect();
         assert!(launcher_profile_flag(&argv), "{argv:?}");
     }
-    for argv in [&["--version"][..], &["proof.check", "--launch-profiles"][..], &["--profile-roots"][..]] {
+    // After the `--` terminator the flag names a file, which the run then fails to open rather than refusing.
+    for argv in [&["--version"][..], &["proof.check", "--launch-profiles"][..], &["--profile-roots"][..], &["text", "--", "--profile-root"][..]] {
         let argv: Vec<std::ffi::OsString> = argv.iter().map(std::ffi::OsString::from).collect();
         assert!(!launcher_profile_flag(&argv), "{argv:?}");
     }

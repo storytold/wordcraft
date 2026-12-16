@@ -387,7 +387,7 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
     if let Err(e) = r {
         return Err(if a.strict { refusal(&mut s, e, a.markup, to_png.then_some(1)) } else { engine_error(e) });
     }
-    errln!(io, "wrote {o}");
+    errln!(io, "wrote {}", escape_text(&o, !cfg!(windows)));
     Ok(())
 }
 
@@ -435,7 +435,19 @@ fn load_run_script(path: Option<&Path>) -> Result<Option<script::Script>> {
     path.map(|p| script::load(p).map_err(engine_error)).transpose()
 }
 
+/// Prints one command's result under `--print`. `Ok(false)` when stdout has closed: the run goes on, so its saves
+/// still happen, and nothing more is printed.
+fn print_result(io: &mut Io, id: &str, result: &Value) -> Result<bool> {
+    match write_stdout(io, |o| writeln!(o, "{id}: {result}")) {
+        Ok(()) => Ok(true),
+        Err(CliError::StdoutClosed) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
+    // A non-Unicode --save is refused before any command runs, as convert refuses its output.
+    let cli_save = a.save.as_deref().map(unicode).transpose()?;
     let password = password_from(&a.open)?;
     let script = load_run_script(a.script.as_deref())?;
     // A source named on the command line wins over both of the script's.
@@ -461,30 +473,31 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     if let Some(name) = &a.author {
         set_author(&mut s, name).map_err(CliError::Failed)?;
     }
+    // Results are printed while stdout is open; once it closes, the commands and saves still run.
+    let mut printing = a.print;
     for (n, (id, params)) in script.iter().flat_map(|c| c.commands.iter()).enumerate() {
         let r = s.run(id, params).map_err(|e| engine_error(format!("command {} ({id}): {e}", n + 1)))?;
-        if a.print {
-            write_stdout(io, |o| writeln!(o, "{id}: {r}"))?;
+        if printing {
+            printing = print_result(io, id, &r)?;
         }
     }
     for args::Cmd { id, params } in &a.cmds {
         let r = s.run(id, params).map_err(|e| engine_error(format!("{id}: {e}")))?;
-        if a.print {
-            write_stdout(io, |o| writeln!(o, "{id}: {r}"))?;
+        if printing {
+            printing = print_result(io, id, &r)?;
         }
     }
     let mut outputs: Vec<String> = script.iter().flat_map(|c| c.save.iter().cloned()).collect();
-    if let Some(save) = &a.save {
-        outputs.push(unicode(save)?.to_owned());
-    }
-    // Check every output can be made before writing any, so a bad one leaves no half-done job.
+    outputs.extend(cli_save.map(str::to_owned));
+    // Each output's folder and type are checked before any save runs. A write can still fail after an earlier one
+    // has saved, so the outputs are not all-or-nothing: the error names the output, and earlier saves stay.
     for out in &outputs {
         let parent = Path::new(out).parent().filter(|p| !p.as_os_str().is_empty());
         if let Some(p) = parent.filter(|p| !p.is_dir()) {
-            return Err(format!("{out}: folder {} does not exist", p.display()).into());
+            return Err(CliError::Failed(escape_text(&format!("{out}: folder {} does not exist", p.display()), false)));
         }
         if Path::new(out).is_dir() {
-            return Err(format!("{out}: is a folder, not a file").into());
+            return Err(CliError::Failed(escape_text(&format!("{out}: is a folder, not a file"), false)));
         }
         if !out.to_ascii_lowercase().ends_with(".png") {
             wordcraft_engine::io::save_bytes(out, &s.doc).map_err(engine_error)?;
@@ -504,7 +517,11 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
             s.run("file.save", &json!({"path": out}))
         };
         r.map_err(engine_error)?;
-        errln!(io, "wrote {out}");
+        errln!(io, "wrote {}", escape_text(&out, !cfg!(windows)));
+    }
+    // Every save has run; a closed stdout now ends the run quietly, as it does for the listing commands.
+    if a.print && !printing {
+        return Err(CliError::StdoutClosed);
     }
     Ok(())
 }
@@ -568,19 +585,16 @@ fn zotero(a: ZoteroArgs, io: &mut Io) -> Result<()> {
     }
     let mut bridge = wordcraft_zotero::Bridge::new();
     let mut host = wordcraft_zotero::Headless::default();
-    let mut trace = Vec::new();
     let out = wordcraft_zotero::client::run_command(&opts, command, &mut |call| {
         let r = bridge.handle(&mut s, &mut host, call);
+        // Each call's trace is printed as it happens, so a command that then fails still shows the calls that led to it.
         if a.trace {
-            trace.push(format!("← {} {}", escape_peer(&call.method), escape_peer(&clip(&Value::Array(call.args.clone()).to_string()))));
-            trace.push(format!("→ {}", escape_peer(&clip(&String::from_utf8_lossy(&wordcraft_zotero::wire::encode_reply(&r))))));
+            errln!(io, "← {} {}", escape_peer(&call.method), escape_peer(&clip(&Value::Array(call.args.clone()).to_string())));
+            errln!(io, "→ {}", escape_peer(&clip(&String::from_utf8_lossy(&wordcraft_zotero::wire::encode_reply(&r)))));
         }
         r
     })
     .map_err(engine_error)?;
-    for line in &trace {
-        errln!(io, "{line}");
-    }
     for alert in &host.alerts {
         errln!(io, "Zotero: {}", escape_peer(alert));
     }
@@ -588,7 +602,7 @@ fn zotero(a: ZoteroArgs, io: &mut Io) -> Result<()> {
     if let Some(o) = &a.save {
         let o = unicode(o)?;
         s.run("file.save", &json!({"path": o})).map_err(engine_error)?;
-        errln!(io, "wrote {o}");
+        errln!(io, "wrote {}", escape_text(o, !cfg!(windows)));
     }
     Ok(())
 }
