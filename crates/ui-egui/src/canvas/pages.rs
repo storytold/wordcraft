@@ -143,7 +143,8 @@ pub(super) fn shown_layout(app: &mut WordApp) -> std::sync::Arc<DocLayout> {
     // The caret can move, or the view change, with the grid still hovered: the table then goes
     // somewhere else, or the page is laid out to another width.
     let live = app.session.layout();
-    let request = (id.clone(), params.clone(), app.session.document_id(), app.session.rev(), app.session.sel.clone());
+    let request =
+        (id.clone(), params.clone(), app.session.document_id(), app.session.rev(), app.session.sel.clone(), app.canvas.command_preview_from_toolbar);
     if !app.canvas.layout_preview.as_ref().is_some_and(|cached| cached.request == request && std::sync::Arc::ptr_eq(&cached.live, &live)) {
         // A formatting preview that adds or removes a sheet can rearrange the columns under its
         // own button. The pointer then leaves and re-enters it every other frame (#10591).
@@ -165,11 +166,17 @@ fn preview_page_count_allowed(from_toolbar: bool, live: usize, trial: usize) -> 
 #[cfg(test)]
 mod preview_tests {
     use super::preview_page_count_allowed;
+    use serde_json::json;
+    use wordcraft_engine::Selection;
 
     #[test]
-    fn only_floating_toolbar_previews_are_limited_to_the_live_page_count() {
-        assert!(preview_page_count_allowed(false, 1, 2), "a Home font preview may reflow onto another page");
-        assert!(preview_page_count_allowed(false, 2, 1), "a Home font preview may reflow back");
+    fn preview_origin_is_part_of_the_cached_layout_request() {
+        let selection = Selection::caret(wordcraft_doc::Pos::body(0, 0));
+        let home = ("format.font", json!({"name": "Inter"}), 1, 2, selection.clone(), false);
+        let toolbar = ("format.font", json!({"name": "Inter"}), 1, 2, selection, true);
+        assert_ne!(home, toolbar, "same command, selection and document have different repagination policy by origin");
+        assert!(preview_page_count_allowed(home.5, 1, 2), "a Home font preview may reflow onto another page");
+        assert!(preview_page_count_allowed(home.5, 2, 1), "a Home font preview may reflow back");
         assert!(preview_page_count_allowed(true, 1, 1), "a toolbar preview with the current page count remains visible");
         assert!(!preview_page_count_allowed(true, 1, 2), "a toolbar preview cannot strand its floating anchor on another page");
     }

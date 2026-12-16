@@ -300,7 +300,7 @@ pub struct CanvasState {
 type PreviewPage = (wordcraft_doc::Document, wordcraft_engine::Selection, Arc<DocLayout>);
 
 struct LayoutPreview {
-    request: (String, serde_json::Value, u64, u64, wordcraft_engine::Selection),
+    request: (String, serde_json::Value, u64, u64, wordcraft_engine::Selection, bool),
     live: Arc<DocLayout>,
     shown: Option<PreviewPage>,
 }
