@@ -236,6 +236,9 @@ pub(crate) fn copy_result(s: &mut Session, mut f: Fragment, text: String) -> Cmd
     if d.media.is_empty() {
         d.media = s.doc.media.clone();
     }
+    // The HTML and RTF writers cannot draw a shape, text box or group: they get its picture, in
+    // the export document only (the fragment keeps the editable shape; #3146).
+    super::copy_picture::pictures_for_drawings(&mut d, &s.doc);
     let html = wordcraft_formats::html::export_fragment(&d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as HTML: {e}")))?;
     let rtf = wordcraft_formats::rtf::export(&d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as RTF: {e}")))?;
     let mut r = json!({"text": text});

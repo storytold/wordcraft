@@ -207,7 +207,7 @@ The same gaps grouped the way the parity documents are, for agents working in on
   Writer pastes linear text, its formula editor imports the MathML); RTF is written on Windows, macOS and Wayland,
   while an X11 copy still carries text and HTML only (arboard owns the selection there); a
   copy of only pictures puts its PNG (and HTML where the host writes it) on the clipboard, while
-  a copy of only shapes carries neither, so WordCraft pastes its own copy. Paste reads RTF on
+  a copy of only shapes puts its PNG in HTML and RTF and WordCraft pastes its own copy. Paste reads RTF on
   all four.
   Options › Animation effects › Use system setting reads macOS (Reduce motion) and the Linux/BSD
   desktops (`apps/wordcraft/src/animations.rs`) but hasn't been tried on a Mac or in a real

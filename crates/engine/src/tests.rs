@@ -7947,6 +7947,102 @@ fn copy_and_paste_selected_custom_text_box_duplicates_dimensions_styling_and_tex
     assert!(fill.is_some());
 }
 
+/// The PNG inside a copy's HTML `<img src="data:image/png;base64,...">`, decoded.
+fn first_png_of_html(html: &str) -> image::RgbaImage {
+    let at = html.find("data:image/png;base64,").expect("a PNG data URL in the HTML") + "data:image/png;base64,".len();
+    let b64: String = html[at..].chars().take_while(|c| *c != '"').collect();
+    let bytes = crate::cmd::insert::base64_decode(&b64).expect("base64");
+    image::load_from_memory(&bytes).expect("a PNG").to_rgba8()
+}
+
+/// A copied shape reaches the HTML and RTF as a picture of it, its own size, while the session's
+/// copy keeps the editable shape (#3146).
+#[test]
+fn copied_shape_is_a_picture_in_html_and_rtf_and_a_shape_when_pasted_back() {
+    let mut s = s();
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 100.0, "height": 40.0, "fill": "FF0000"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    assert!(crate::cmd::objects::object_selection(&s).is_some());
+    let r = run(&mut s, "edit.copy", json!({}));
+
+    let html = r["html"].as_str().unwrap();
+    assert!(html.contains("<img"), "{html}");
+    let img = first_png_of_html(html);
+    assert!(img.width() > 0 && img.height() > 0);
+    // The picture has the shape's proportions (100 x 40) and its fill.
+    assert_eq!(img.width() * 40, img.height() * 100);
+    assert!(img.pixels().any(|p| p.0[..3] == [0xFF, 0, 0]));
+    // Shown at the shape's size: 100 x 40 points, CSS pixels in the attributes.
+    let attr = |name: &str| -> f32 {
+        let at = html.find(&format!("{name}=\"")).unwrap() + name.len() + 2;
+        html[at..].split('"').next().unwrap().parse().unwrap()
+    };
+    assert!((attr("width") * 40.0 - attr("height") * 100.0).abs() < 100.0, "{html}");
+    let rtf = r["rtf"].as_str().unwrap();
+    assert!(rtf.contains("\\pict") && rtf.contains("\\pngblip"), "{rtf}");
+
+    // The session's own copy is still the shape, not the picture.
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+    run(&mut s, "edit.paste", json!({}));
+    let para = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(para.objects.len(), 2);
+    assert!(para.objects.iter().all(|o| matches!(o, wordcraft_doc::InlineObject::Shape { .. })));
+}
+
+/// A shape beside text in a copied paragraph: the text stays in the HTML and the shape is a picture.
+#[test]
+fn copied_paragraph_with_a_shape_keeps_its_text_in_html() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Before after"}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 7)}));
+    run(&mut s, "insert.shape", json!({"kind": "ellipse", "width": 30.0, "height": 30.0, "fill": "0000FF"}));
+    run(&mut s, "select.all", json!({}));
+    let r = run(&mut s, "edit.copy", json!({}));
+    let html = r["html"].as_str().unwrap();
+    assert!(html.contains("Before") && html.contains("after"), "{html}");
+    assert!(html.contains("<img"), "{html}");
+    assert!(first_png_of_html(html).pixels().any(|p| p.0[..3] == [0, 0, 0xFF]));
+}
+
+/// A text box and a shape in a table cell are pictures in the copy's HTML too (#3146).
+#[test]
+fn copied_text_box_and_shape_in_a_table_cell_are_pictures_in_html() {
+    let mut s = s();
+    run(&mut s, "insert.textBox", json!({"text": "Boxed", "width": 120.0, "height": 60.0}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    let html = run(&mut s, "edit.copy", json!({}))["html"].as_str().unwrap().to_string();
+    assert!(first_png_of_html(&html).pixels().any(|p| p.0[..3] != [0xFF, 0xFF, 0xFF]), "the text box is drawn");
+
+    let mut s = self::s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 2}));
+    run(&mut s, "caret.set", json!({"pos": Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![0, 0, 1, 0]), off: 0 }}));
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 20.0, "height": 20.0, "fill": "00FF00"}));
+    run(&mut s, "select.all", json!({}));
+    let html = run(&mut s, "edit.copy", json!({}))["html"].as_str().unwrap().to_string();
+    assert!(first_png_of_html(&html).pixels().any(|p| p.0[..3] == [0, 0xFF, 0]), "{html}");
+}
+
+/// A rotated shape and a zero-height connector line render into the copy's HTML (#3146).
+#[test]
+fn copied_rotated_shape_and_zero_height_connector_render_into_html() {
+    let mut s = s();
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 100.0, "height": 40.0, "fill": "FF0000"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    run(&mut s, "arrange.rotation", json!({"degrees": 90.0}));
+    let html = run(&mut s, "edit.copy", json!({}))["html"].as_str().unwrap().to_string();
+    let img = first_png_of_html(&html);
+    assert!(img.height() > img.width(), "90-degree rotated 100x40 becomes 40x100: {}x{}", img.width(), img.height());
+    assert!(((img.width() as f32 / img.height() as f32) - 0.4).abs() < 0.02, "{}x{}", img.width(), img.height());
+    assert!(img.pixels().any(|p| p.0[..3] == [0xFF, 0, 0]));
+
+    let mut s = self::s();
+    run(&mut s, "insert.shape", json!({"kind": "straightConnector", "width": 100.0, "height": 0.0, "stroke": "0000FF"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    let html = run(&mut s, "edit.copy", json!({}))["html"].as_str().unwrap().to_string();
+    let img = first_png_of_html(&html);
+    assert!(img.width() > img.height() && img.pixels().any(|p| p.0[..3] == [0, 0, 0xFF]));
+}
+
 /// Cut and Copy with a bare caret beside an object (collapsed selection) change nothing (#5859).
 #[test]
 fn cut_and_copy_with_bare_caret_beside_object_change_nothing() {
