@@ -198,7 +198,8 @@ fn drop_fragment(s: &mut Session, frag: Fragment, a: Pos, b: Pos, to: Pos, copy:
     }
     s.sel = Selection::caret(to);
     // As it is: a table dropped in a cell nests there rather than laying its cells over the table.
-    let start = super::paste::insert_at(s, frag)?;
+    // A failure rolls the command back, the removal above included.
+    let start = super::paste::insert_at(s, frag).map_err(|e| CmdError::Failed(format!("{e}; the text stays where it was")))?;
     let end = s.sel.focus.clone();
     s.sel = Selection { anchor: start, focus: end };
     s.goal_x = None;
@@ -471,6 +472,40 @@ mod tests {
         assert_eq!(s.doc.body.iter().filter(|b| b.as_table().is_some()).count(), 2);
         select(&mut s, (0, 0), (0, 2));
         drop_at(&mut s, 0, 5, false).unwrap();
+    }
+
+    #[test]
+    fn a_move_that_would_leave_text_boxes_empty_is_refused() {
+        // Each dropped box gets a story of its own, and one paste copies at most 4096: with one box
+        // more, an untracked move must fail and leave the document as it was, not drop that box's text.
+        use wordcraft_doc::para::{InlineObject, ShapeKind};
+        use wordcraft_doc::{CharProps, Paragraph, PartKind, para_block};
+        let mut d = Document::from_text("ab");
+        let story = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("box", CharProps::default()))]);
+        let shape = InlineObject::Shape {
+            kind: ShapeKind::TextBox,
+            w: 50.0,
+            h: 50.0,
+            fill: None,
+            stroke: None,
+            stroke_width: 1.0,
+            float: Default::default(),
+            story: Some(story),
+            freeform: None,
+            effects: Default::default(),
+            extra: Default::default(),
+        };
+        let Some(Block::Para(p)) = d.body.first_mut().map(std::sync::Arc::make_mut) else { panic!("a paragraph") };
+        for _ in 0..4097 {
+            p.insert_object(p.len(), shape.clone(), &CharProps::default()).unwrap();
+        }
+        let end = p.len();
+        let mut s = Session::new(d);
+        s.sel = Selection { anchor: Pos::body(0, 1), focus: Pos::body(0, end) };
+        let before = s.doc.clone();
+        let e = drop_at(&mut s, 0, 0, false).unwrap_err();
+        assert!(e.to_string().contains("left empty"), "{e}");
+        assert_eq!(s.doc, before, "nothing moved");
     }
 
     #[test]

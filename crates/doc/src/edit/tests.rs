@@ -1028,6 +1028,20 @@ fn box_has_story(blocks: &[Block]) -> Vec<bool> {
 }
 
 #[test]
+fn a_whole_insert_fails_before_inserting_where_a_text_box_would_be_left_empty() {
+    let mut d = doc(&["x"]);
+    let frag = d.adopt_with(source_with_boxed_note(0, 1), false);
+    let mut no_id = |_: &mut Document, _: Blocks| -> Result<u32> { Err(DocError::Invalid("no free part id".into())) };
+    let before = d.body.clone();
+    let e = d.insert_fragment_whole_with(&Pos::body(0, 1), &frag, &mut no_id).unwrap_err();
+    assert!(e.to_string().contains("left empty"), "{e}");
+    assert_eq!(d.body, before, "nothing inserted");
+    // An ordinary paste goes on, the box left empty.
+    crate::test_log::warnings(|| d.insert_fragment_with(&Pos::body(0, 1), &frag, &mut no_id).unwrap());
+    assert_ne!(d.body, before);
+}
+
+#[test]
 fn notes_that_use_up_the_copy_limit_leave_body_text_boxes_their_stories() {
     // Notes and body each get their own copy limit, on both adoption paths (#9937).
     let mut d = doc(&["x"]);

@@ -2243,7 +2243,16 @@ impl Document {
     /// is still here, unshown and unchanged (what a one-step move leaves before the end-of-command
     /// prune): it keeps its link, as with [`Document::insert_fragment_linked`].
     pub fn insert_fragment(&mut self, pos: &Pos, frag: &Fragment) -> Result<Pos> {
-        self.insert_fragment_inner(pos, frag, false, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+        self.insert_fragment_inner(pos, frag, false, false, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    /// [`Document::insert_fragment`] that brings every text box of `frag` with its story or
+    /// nothing: where one box would be left empty (past what one paste copies, or no part id
+    /// left), it fails before inserting the blocks. `linked`: as [`Document::insert_fragment_linked`]. A command that took the text away first (a
+    /// move) can then fail and roll back instead of reporting success for a partial result.
+    /// Stories already copied stay in the document unshown until the caller rolls back.
+    pub fn insert_fragment_whole(&mut self, pos: &Pos, frag: &Fragment, linked: bool) -> Result<Pos> {
+        self.insert_fragment_inner(pos, frag, linked, true, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
     }
 
     /// [`Document::insert_fragment`] for a fragment cut or copied from this document: a text box
@@ -2251,7 +2260,7 @@ impl Document {
     /// dropped yet) keeps its link (Create Link) to a box still here, as Word keeps the chain
     /// (#10051). A copied box still stands alone.
     pub fn insert_fragment_linked(&mut self, pos: &Pos, frag: &Fragment) -> Result<Pos> {
-        self.insert_fragment_inner(pos, frag, true, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+        self.insert_fragment_inner(pos, frag, true, false, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
     }
 
     #[cfg(test)]
@@ -2259,10 +2268,19 @@ impl Document {
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
-        self.insert_fragment_inner(pos, frag, false, add_part)
+        self.insert_fragment_inner(pos, frag, false, false, add_part)
     }
 
-    fn insert_fragment_inner<F>(&mut self, pos: &Pos, frag: &Fragment, same_doc: bool, add_part: &mut F) -> Result<Pos>
+    #[cfg(test)]
+    fn insert_fragment_whole_with<F>(&mut self, pos: &Pos, frag: &Fragment, add_part: &mut F) -> Result<Pos>
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
+        self.insert_fragment_inner(pos, frag, false, true, add_part)
+    }
+
+    /// `whole`: see [`Document::insert_fragment_whole`].
+    fn insert_fragment_inner<F>(&mut self, pos: &Pos, frag: &Fragment, same_doc: bool, whole: bool, add_part: &mut F) -> Result<Pos>
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
@@ -2295,6 +2313,11 @@ impl Document {
         self.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, add_part);
         if let Some(links) = budget.links.take() {
             links.finish(self);
+        }
+        let empty = budget.skipped.saturating_add(budget.alloc.failed);
+        if whole && empty > 0 {
+            let noun = if empty == 1 { "text box" } else { "text boxes" };
+            return Err(DocError::Invalid(format!("{empty} {noun} would be left empty: more than one paste can copy")));
         }
         if budget.skipped > 0 {
             // Once per paste, not once per box (review of #3874).
