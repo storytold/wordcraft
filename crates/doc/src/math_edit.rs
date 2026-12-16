@@ -1105,8 +1105,12 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
     let a = arg_at_mut(root, &pos.path)?;
     let at = split_at(a, pos.off);
     // Rewrite from after the last formatted run (its formatting would be lost) to the caret. LaTeX
-    // reads only text, so there the rewrite also starts after the last structure.
-    let start = a.get(..at)?.iter().rposition(|n| !plain(n) || (latex && !matches!(n, MNode::Run(_)))).map(|k| k + 1).unwrap_or(0);
+    // reads the region's linear text, so there a structure it would not build back the same (a
+    // fraction, read as `a/b`) ends the rewrite as well, and one it would (`x_1`) can take a script.
+    let lost_in_latex = |n: &MNode| {
+        !matches!(n, MNode::Run(_)) && crate::math_latex::parse_latex(&to_linear(std::slice::from_ref(n))).as_slice() != std::slice::from_ref(n)
+    };
+    let start = a.get(..at)?.iter().rposition(|n| !plain(n) || (latex && lost_in_latex(n))).map(|k| k + 1).unwrap_or(0);
     // A manual break stays on the run that starts its line: rewrite from the last such run on,
     // and give its break to the run built first there (#11090).
     let broken = a.get(..at)?.iter().rposition(|n| matches!(n, MNode::Run(r) if r.brk.is_some())).filter(|&k| k >= start);
@@ -1749,10 +1753,20 @@ mod tests {
         }
     }
 
-    /// LaTeX reads only what was typed as text: a fraction already built before the caret stays a
-    /// fraction, after a manual break or not, and what is typed after it still builds.
+    /// LaTeX build-up keeps the structures before the caret: a fraction already built stays a
+    /// fraction, after a manual break or not, and what is typed after it still builds. A script
+    /// typed after a script still joins it.
     #[test]
     fn latex_build_up_keeps_the_structures_before_it() {
+        for brk in [None, Some(1)] {
+            let mut eq = vec![MNode::Run(MRun { brk, ..MRun::new("=") })];
+            eq.extend(crate::math_latex::parse_latex("x_1"));
+            let end = MathPos::new(vec![], units(&eq));
+            let p = insert_text(&mut eq, &end, "^2", TypeStyle::default());
+            build_up(&mut eq, &p, true).expect("joins the scripts");
+            assert!(matches!(eq.as_slice(), [_, MNode::Script { kind: ScriptKind::SubSup, .. }]), "brk {brk:?}: {eq:#?}");
+            assert_eq!(eq.first(), Some(&MNode::Run(MRun { brk, ..MRun::new("=") })), "brk {brk:?}: {eq:#?}");
+        }
         let fracs = |a: &Arg| a.iter().filter(|n| matches!(n, MNode::Frac { .. })).count();
         for brk in [None, Some(1)] {
             let mut eq = vec![MNode::Run(MRun { brk, ..MRun::new("=") })];
