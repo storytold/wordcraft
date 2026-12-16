@@ -534,7 +534,8 @@ pub fn resolve_row(r: &mut Row, accept: bool) {
         *ex = TableProps { fmt_change: None, ..ch.old };
     }
     if let Some(ch) = r.props.fmt_change.take().filter(|_| !accept) {
-        r.props = RowProps { fmt_change: None, ..ch.old };
+        // Its own table properties are not part of the row's change.
+        r.props = RowProps { fmt_change: None, exceptions: r.props.exceptions.take(), ..ch.old };
     }
 }
 
@@ -627,6 +628,29 @@ mod tests {
             let ex = s.doc.table(StoryRef::Body, &path).unwrap().rows[0].props.exceptions.clone().unwrap();
             assert_eq!((ex.indent, ex.fmt_change.is_none()), (Some(indent), true), "{id}");
             assert_eq!(s.run("review.changes", &json!({})).unwrap(), json!([]), "{id}");
+        }
+    }
+
+    /// Rejecting a row's change leaves the table properties the row overrides, their own change rejected.
+    #[test]
+    fn rejecting_a_rows_change_keeps_its_table_properties() {
+        let with = |indent| TableProps { indent: Some(indent), ..Default::default() };
+        for change in [None, PropChange::boxed(0, with(10.0))] {
+            let indent = if change.is_some() { 10.0 } else { 20.0 };
+            let mut s = Session::new(Document::new());
+            s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+            s.doc.revisions.push(Revision::new(RevisionKind::Format, "Reviewer", ""));
+            let path = s.doc.para_paths(StoryRef::Body).into_iter().find_map(|p| p.cell().map(|(t, ..)| t)).unwrap();
+            let t = s.doc.table_mut(StoryRef::Body, &path).unwrap();
+            // As read from a file, the old row properties don't hold them.
+            t.rows[0].props.fmt_change = PropChange::boxed(0, RowProps::default());
+            t.rows[0].props.height = Some(40.0);
+            t.rows[0].props.exceptions = Some(Box::new(TableProps { fmt_change: change, ..with(20.0) }));
+            s.touch();
+            s.run("review.rejectAll", &json!({})).unwrap();
+            let row = &s.doc.table(StoryRef::Body, &path).unwrap().rows[0].props;
+            let ex = row.exceptions.as_ref().unwrap();
+            assert_eq!((ex.indent, ex.fmt_change.is_none(), row.height), (Some(indent), true, None));
         }
     }
 

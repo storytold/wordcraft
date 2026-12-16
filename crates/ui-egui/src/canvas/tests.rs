@@ -79,6 +79,23 @@ fn the_page_shows_the_table_the_grid_previews() {
     assert_eq!(cells(&shown_layout(&mut app)), 0, "no request: the document's own page");
 }
 
+/// A pass that egui runs again may not draw the mini toolbar: the page still shows its open list's preview.
+#[test]
+fn an_open_lists_preview_outlasts_a_pass_without_the_bar() {
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Lanterns")), crate::Services::default());
+    app.session.sel = wordcraft_engine::Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 8) };
+    let held = Some(("format.highlight".to_string(), json!({"color": "yellow"})));
+    app.canvas.list_preview = held.clone();
+    app.canvas.command_preview = held.clone();
+    for _ in 0..2 {
+        shown_layout(&mut app);
+        assert_eq!(app.canvas.command_previewed, held);
+    }
+    app.canvas.list_preview = None;
+    shown_layout(&mut app);
+    assert_eq!(app.canvas.command_previewed, None, "the list ended its preview");
+}
+
 #[test]
 fn cached_page_bodies_reuses_buffer_for_same_layout_and_rebuilds_on_change() {
     let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Lanterns")), crate::Services::default());
