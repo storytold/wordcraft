@@ -128,6 +128,6 @@ modules:
       # the two equal).
       - type: git
         url: https://github.com/storytold/craft-i18n
-        commit: 8e50f7b1176db2b9dfd047c28147c90452c318f7
+        commit: caf4158a1f577e5172bda18aba7527bd855bca58
         dest: craft-i18n
       - cargo-sources.json
