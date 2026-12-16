@@ -183,6 +183,8 @@ Normal Find and Replace now match a keyboard apostrophe against straight and typ
 
 ## By kind
 
+> **Review formatting** · 2026-12-16 · Gap 5 narrowed. Accept All keeps current guide, control and list-label formatting. Reject All restores the recorded formatting (#10736).
+
 > **Editing update:** 2026-12-11 · In gap 5, Accept keeps text or a paragraph mark listed as an insertion when it also carries a deletion mark, except at the source of a tracked move (#10076). In gap 7, Cell Size uses the field’s number format for no-op edits and updates while the wheel turns (#9394, #9593). Picture Format has icons for its own adjustments (#9595), and missing-font downloads show a browser prompt (#10175).
 
 List definition commands now refuse malformed explicit IDs before changing numbering (#5517). This prevents an invalid automation request from creating and applying another list or changing a clamped maximum-ID list. Existing list behavior, broader gaps and readiness estimates are unchanged.
@@ -277,6 +279,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-03 | trivial | Rejected protected replacements refresh Navigation matches against the restored document (#4891); existing search scope and protection retained |
 | 2026-11-03 | trivial | Navigation result refresh integrated with current engine tests and language packs (#4891); original search behavior retained |
 | 2026-10-29 | trivial | Navigation search results follow document edits without moving the caret or adding an undo step (#4891); readiness estimates unchanged |
+| 2026-12-16 | trivial | Bulk review resolves formatting inside phonetic guides, controls and list labels before removing unused revision entries (#10736). |
 | 2026-10-27 | trivial | Tracked multi-paragraph replacements keep inserted paragraph breaks on Accept All and original marks on Reject All (#4530) |
 | 2026-12-11 | trivial | Updated Picture Format, Cell Size, revision acceptance and font download feedback. Accept removes tracked move sources (#10076). |
 | 2026-11-23 | trivial | #17: in top-to-bottom text the symbols whose Unicode vertical orientation is upright (UAX #50 `U`/`Tu`: ▲ ★ ※ ① Ⅳ ℃, emoji) stand upright instead of lying with the line (#6059); no ranked gap changed |
