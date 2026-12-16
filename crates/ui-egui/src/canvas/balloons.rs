@@ -255,8 +255,9 @@ fn collect_items(app: &WordApp, layout: &DocLayout, only_shown: bool, shown: Opt
         }
     };
     if markup.formatting {
-        for (pos, author, props) in wordcraft_engine::cmd::review::format_changes(&app.session).into_iter().take(MAX_REVISIONS) {
-            let what = crate::panes::describe_props(&props).join(", ");
+        for (pos, author, props, style_id) in wordcraft_engine::cmd::review::format_changes(&app.session).into_iter().take(MAX_REVISIONS) {
+            let style = style_id.as_deref().and_then(|id| app.session.doc.styles.get(id)).map(crate::i18n::style_name);
+            let what = crate::panes::describe_format_change(&props, style.as_deref()).join(", ");
             let text = if what.is_empty() { tl!("Formatted").to_string() } else { format!("{}: {what}", tl!("Formatted")) };
             revision(&mut cards, pos, RevisionKind::Changed, author, text);
         }
@@ -372,5 +373,24 @@ mod tests {
                 assert!(labels.contains(label), "missing {label} in {details}");
             }
         }
+    }
+
+    #[test]
+    fn tracked_style_formatting_balloon_names_style_and_expands_both_property_groups() {
+        let session = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A sentence."));
+        let mut app = WordApp::new(session, Default::default());
+        app.run("review.trackingOptions", json!({"formatting": true, "trackFormatting": true})).unwrap();
+        app.run("review.trackChanges", json!({"value": true})).unwrap();
+        app.run("styles.modify", json!({"style": "Normal", "chr": {"font": "Georgia"}, "para": {"align": "center"}})).unwrap();
+
+        let changes = wordcraft_engine::cmd::review::format_changes(&app.session);
+        assert_eq!(changes.len(), 1, "both property groups share the style revision");
+        assert_eq!(changes[0].3.as_deref(), Some("Normal"));
+
+        let layout = app.session.layout();
+        let items = collect_items(&app, &layout, false, None, &[]);
+        assert_eq!(items.cards.len(), 1, "one style formatting revision produces one balloon");
+        let What::Revision(revision) = &items.cards[0].what else { panic!("expected a revision card") };
+        assert_eq!(revision.details, ["Formatted: Normal — Paragraph: Alignment: Centered, Normal — Character: Font: Georgia"]);
     }
 }

@@ -94,6 +94,30 @@ pub(crate) fn describe_props(list: &[Value]) -> Vec<String> {
     list.iter().take(64).map(|d| describe(d["prop"].as_str().unwrap_or(""), &d["value"])).collect()
 }
 
+/// Describes tracked formatting, expanding the nested paragraph and character properties of a style change.
+pub(crate) fn describe_format_change(list: &[Value], style_name: Option<&str>) -> Vec<String> {
+    let mut descriptions = Vec::new();
+    for change in list.iter().take(64) {
+        if descriptions.len() == 64 {
+            break;
+        }
+        let section = match change["prop"].as_str() {
+            Some("chr") => Some(tl!("Character")),
+            Some("para") => Some(tl!("Paragraph")),
+            _ => None,
+        };
+        if let (Some(section), Some(properties)) = (section, change["value"].as_array()) {
+            let prefix = style_name.map(|name| format!("{name} — ")).unwrap_or_default();
+            let remaining = 64 - descriptions.len();
+            descriptions.extend(describe_props(properties).into_iter().take(remaining).map(|property| format!("{prefix}{section}: {property}")));
+        } else {
+            let remaining = 64 - descriptions.len();
+            descriptions.extend(describe_props(std::slice::from_ref(change)).into_iter().take(remaining));
+        }
+    }
+    descriptions
+}
+
 /// "Bold", "Not Italic", "Font: Arial", "Size: 14 pt"…
 fn describe(prop: &str, v: &Value) -> String {
     let label = match prop {
@@ -230,5 +254,31 @@ mod tests {
             {"prop": "fontEa", "value": "Noto Sans CJK JP"}
         ]));
         assert_eq!(labels, ["Font: Georgia", "Complex-script font: Noto Sans Arabic", "East Asian font: Noto Sans CJK JP"]);
+    }
+
+    #[test]
+    fn tracked_style_formatting_balloon_expands_character_and_paragraph_properties() {
+        let labels = describe_format_change(
+            &[
+                json!({"prop": "chr", "value": [{"prop": "bold", "value": true}, {"prop": "font", "value": "Georgia"}]}),
+                json!({"prop": "para", "value": [{"prop": "align", "value": "center"}]}),
+            ],
+            Some("Heading 1"),
+        );
+        assert_eq!(labels, ["Heading 1 — Character: Bold", "Heading 1 — Character: Font: Georgia", "Heading 1 — Paragraph: Alignment: Centered",]);
+    }
+
+    #[test]
+    fn tracked_style_formatting_expands_without_a_resolved_style_name_and_keeps_the_cap() {
+        let properties: Vec<_> = (0..65).map(|_| json!({"prop": "bold", "value": true})).collect();
+        let labels = describe_format_change(&[json!({"prop": "chr", "value": properties})], None);
+        assert_eq!(labels.len(), 64);
+        assert!(labels.iter().all(|label| label == "Character: Bold"));
+    }
+
+    #[test]
+    fn ordinary_formatting_balloon_keeps_direct_colour_and_tabs_descriptions() {
+        let props = [json!({"prop": "color", "value": [255, 0, 128]}), json!({"prop": "tabs", "value": [{"pos": 36.0, "kind": "left"}]})];
+        assert_eq!(describe_format_change(&props, None), ["Color: #FF0080", "Tabs"]);
     }
 }
