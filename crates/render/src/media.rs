@@ -102,7 +102,7 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// A decoded picture, or why it isn't drawn.
-pub(crate) type Decoded = Result<Arc<Pixmap>, Refusal>;
+pub(crate) type Decoded = Result<RasterLevel, Refusal>;
 
 fn vectors() -> &'static Mutex<MediaCache<Option<Arc<Vector>>>> {
     static C: std::sync::OnceLock<Mutex<MediaCache<Option<Arc<Vector>>>>> = std::sync::OnceLock::new();
@@ -626,14 +626,14 @@ pub(crate) fn draw_page_picture(ctx: &mut RenderContext, doc: &Document, page: &
     let (ax, ay) = (c[0].hypot(c[1]), c[2].hypot(c[3]));
     let need = if tile || center { (0.75 * nw * ax, 0.75 * nh * ay) } else { (w * ax, h * ay) };
     let Ok(pm) = pixmap_for(doc, &pic.media, wordcraft_doc::picfx::PicFx::default(), need) else { return };
-    let (pw, ph) = (pm.width().max(1) as f64, pm.height().max(1) as f64);
+    let (pw, ph) = pm.extent();
     // Centred once at its natural size (an ODT page background that doesn't repeat).
     if center {
         let (iw, ih) = (0.75 * nw, 0.75 * nh);
         let (x0, y0) = ((w - iw) / 2.0, (h - ih) / 2.0);
         ctx.set_transform(view);
         ctx.set_paint(vello_cpu::Image {
-            image: vello_cpu::ImageSource::Pixmap(pm),
+            image: vello_cpu::ImageSource::Pixmap(Arc::clone(&pm.pixmap)),
             sampler: peniko::ImageSampler::default().with_quality(peniko::ImageQuality::Medium).with_extend(peniko::Extend::Pad),
         });
         ctx.set_paint_transform(Affine::translate((x0, y0)) * Affine::scale_non_uniform(iw / pw, ih / ph));
@@ -646,7 +646,7 @@ pub(crate) fn draw_page_picture(ctx: &mut RenderContext, doc: &Document, page: &
     let extend = if tile { peniko::Extend::Repeat } else { peniko::Extend::Pad };
     ctx.set_transform(view);
     ctx.set_paint(vello_cpu::Image {
-        image: vello_cpu::ImageSource::Pixmap(pm),
+        image: vello_cpu::ImageSource::Pixmap(Arc::clone(&pm.pixmap)),
         sampler: peniko::ImageSampler::default().with_quality(peniko::ImageQuality::Medium).with_extend(extend),
     });
     ctx.set_paint_transform(Affine::scale_non_uniform(sx, sy));
@@ -657,7 +657,9 @@ pub(crate) fn draw_page_picture(ctx: &mut RenderContext, doc: &Document, page: &
 /// The decoded picture for a media key, kept at the size it is drawn at: `need` is the device
 /// pixels its whole picture covers ([`picture_need`]). The cache holds it at a power-of-two step
 /// of its full size ([`level_for`]), the step in the key, so a page of phone photos fits and
-/// redraws without decoding again. A picture drawn at its full size or larger is kept whole.
+/// redraws without decoding again. A picture drawn at its full size or larger is kept whole,
+/// unless it is too large for the cache, when it is reduced by whatever whole factor fits it
+/// ([`RasterLevel::cacheable`]). The result also says how much of the picture each sample covers.
 pub(crate) fn pixmap_for(doc: &Document, key: &str, fx: wordcraft_doc::picfx::PicFx, need: (f64, f64)) -> Decoded {
     let Some(bytes) = doc.media.get(key) else { return Err(Refusal::NotAPicture) };
     let fx = fx.clamped();
@@ -685,7 +687,8 @@ fn src_id(src: &Arc<Vec<u8>>) -> usize {
     Arc::as_ptr(src) as usize
 }
 
-/// Smallest step a picture is kept at: a side of a `Pixmap` is a `u16`.
+/// Largest exponent of the step a picture is kept at (a step of `1 << level` source pixels): past
+/// 2^15 a side of a `Pixmap`, a `u16`, cannot shrink further.
 const MAX_LEVEL: u32 = 15;
 
 /// The step a picture `natural` pixels large is kept at to be drawn `need` device pixels large:
@@ -719,16 +722,32 @@ fn wanted_level(src: &[u8], need: (f64, f64)) -> u32 {
 
 /// A pixmap whose samples represent `step` by `step` source blocks, with partial edge blocks.
 #[derive(Clone)]
-struct RasterLevel {
-    pixmap: Arc<Pixmap>,
+pub(crate) struct RasterLevel {
+    pub(crate) pixmap: Arc<Pixmap>,
     source: (usize, usize),
     step: usize,
+}
+
+impl std::ops::Deref for RasterLevel {
+    type Target = Pixmap;
+
+    fn deref(&self) -> &Pixmap {
+        &self.pixmap
+    }
 }
 
 impl RasterLevel {
     fn full(pixmap: Arc<Pixmap>) -> Self {
         let source = (usize::from(pixmap.width()), usize::from(pixmap.height()));
         Self { pixmap, source, step: 1 }
+    }
+
+    /// The picture's sides in samples of this level: the source's sides over the step. The last
+    /// sample of a side that is not a multiple of the step covers only part of one, so this is
+    /// not the pixmap's size then; paint scales use it so every source pixel keeps its place.
+    pub(crate) fn extent(&self) -> (f64, f64) {
+        let step = self.step.max(1) as f64;
+        ((self.source.0 as f64 / step).max(1.0), (self.source.1 as f64 / step).max(1.0))
     }
 
     fn reduce(self, factor: usize) -> Self {
@@ -787,18 +806,17 @@ fn resolve_hit(src: &Arc<Vec<u8>>, base: &str, level: u32, hit: (u32, CachedRast
     let (cached_level, result) = hit;
     let raster = result?;
     if cached_level == level {
-        return Ok(raster.pixmap);
+        return Ok(raster);
     }
     let finer_step = raster.step;
     let raster = raster.at_level(level);
-    Ok(if raster.step == finer_step { raster.pixmap } else { store(src, base, level, raster) })
+    Ok(if raster.step == finer_step { raster } else { store(src, base, level, raster) })
 }
 
-fn store(src: &Arc<Vec<u8>>, base: &str, level: u32, raster: RasterLevel) -> Arc<Pixmap> {
+fn store(src: &Arc<Vec<u8>>, base: &str, level: u32, raster: RasterLevel) -> RasterLevel {
     let raster = raster.cacheable();
-    let pm = Arc::clone(&raster.pixmap);
-    lock(images()).levels.insert(&level_key(base, level), src, Ok(raster), bitmap_bytes(&pm));
-    pm
+    lock(images()).levels.insert(&level_key(base, level), src, Ok(raster.clone()), bitmap_bytes(&raster.pixmap));
+    raster
 }
 
 /// The picture `src` with `fx` at `level`: from the cache, from a decode another render has in
@@ -829,7 +847,7 @@ fn pixmap_at(src: &Arc<Vec<u8>>, base: &str, fx: wordcraft_doc::picfx::PicFx, le
             None => {
                 let decoded = full.get_or_insert_with(|| decode_full(src, fx)).clone();
                 match decoded {
-                    Ok(pm) => Ok(store(src, base, level, RasterLevel::full(pm).at_level(level))),
+                    Ok(full) => Ok(store(src, base, level, full.at_level(level))),
                     Err(refusal) => {
                         lock(images()).levels.insert(base, src, Err(refusal.clone()), 0);
                         Err(refusal)
@@ -849,10 +867,10 @@ fn pixmap_at(src: &Arc<Vec<u8>>, base: &str, fx: wordcraft_doc::picfx::PicFx, le
 }
 
 /// Decodes a picture at its full size.
-fn decode_full(src: &Arc<Vec<u8>>, fx: wordcraft_doc::picfx::PicFx) -> Result<Arc<Pixmap>, Refusal> {
+fn decode_full(src: &Arc<Vec<u8>>, fx: wordcraft_doc::picfx::PicFx) -> Decoded {
     #[cfg(test)]
     lock(&DECODED).push((src_id(src), std::thread::current().id()));
-    decode_pixmap_checked(src, fx).map(Arc::new)
+    decode_pixmap_checked(src, fx).map(|pm| RasterLevel::full(Arc::new(pm)))
 }
 
 /// Every full decode in tests, by source allocation and the thread it ran on ([`decodes`]).
@@ -1140,7 +1158,7 @@ fn average_blocks(pm: &Pixmap, k: usize, source: (usize, usize), step: usize) ->
                 columns
             };
             let n = weight_x as u64 * weight_y as u64;
-            let [r, g, b, a] = sum.map(|s| (s / n) as u8);
+            let [r, g, b, a] = sum.map(|s| ((s + n / 2) / n) as u8);
             out.push(vello_cpu::color::PremulRgba8 { r, g, b, a });
         }
     }
@@ -1172,7 +1190,6 @@ mod tests {
                     alt: String::new(),
                     fx: Default::default(),
                     decorative: false,
-                    link: None,
                 }
             })
             .collect();
@@ -1277,16 +1294,8 @@ mod tests {
         let before = decodes(src);
         pixmap_for(&doc, key, Default::default(), (16.0, 16.0)).unwrap();
         let rect = wordcraft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
-        let draw = Draw::Image {
-            rect,
-            media: key.to_string(),
-            crop: [0.0; 4],
-            alpha: 1.0,
-            alt: String::new(),
-            fx: Default::default(),
-            decorative: false,
-            link: None,
-        };
+        let draw =
+            Draw::Image { rect, media: key.to_string(), crop: [0.0; 4], alpha: 1.0, alt: String::new(), fx: Default::default(), decorative: false };
         let _held = prefetch_with_threads(&doc, &[(1.0, vec![draw])], Affine::IDENTITY, &kurbo_rect(&rect), 2, wordcraft_geom::MAX_DECODED_BYTES);
         {
             // Evict only this picture's entries to avoid disturbing independent render tests.

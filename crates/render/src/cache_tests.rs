@@ -174,7 +174,7 @@ fn photo_pages_redraw_without_decoding_again() {
 }
 
 /// The same picture drawn by several renders at once (a header photo on pages rendered side by
-/// side, and the whole page beside a zoomed-in part of it) is decoded once; the others wait for it.
+/// side, and the whole page beside a part of it at the same zoom) is decoded once; the others wait for it.
 #[test]
 fn a_picture_drawn_by_concurrent_renders_is_decoded_once() {
     let mut d = Document::from_text(&"line\n".repeat(300));
@@ -222,8 +222,8 @@ fn pictures_decoded_ahead_are_the_ones_drawn() {
     }
 }
 
-/// A picture drawn at its full size or larger is kept whole, the same pixels as decoding it; one
-/// drawn smaller is kept at the power-of-two step that still covers it.
+/// A picture drawn at its full size or larger is kept whole (when it fits the cache), the same
+/// pixels as decoding it; one drawn smaller is kept at the power-of-two step that still covers it.
 #[test]
 fn pictures_are_kept_whole_unless_drawn_smaller() {
     let img = image::RgbaImage::from_fn(64, 48, |x, y| image::Rgba([(x * 7 + y) as u8, (y * 5) as u8, (x * y) as u8, (x * 3 + 40) as u8]));
@@ -255,7 +255,7 @@ fn a_picture_drawn_smaller_matches_its_box_average() {
     let media = add_named(&mut d, "box-average.png".into(), png.clone());
     let full = decode_pixmap(&png).unwrap();
     let rect = wordcraft_geom::Rect::new(0.0, 0.0, 128.0, 32.0);
-    let item = Draw::Image { rect, media, crop: [0.0; 4], alpha: 1.0, alt: String::new(), fx: Default::default(), decorative: false, link: None };
+    let item = Draw::Image { rect, media, crop: [0.0; 4], alpha: 1.0, alt: String::new(), fx: Default::default(), decorative: false };
     let r = render_items(&d, &[item], rect, 1.0, &RenderOptions::default());
     for y in 1..31u32 {
         for x in 1..127u32 {

@@ -897,7 +897,8 @@ fn draw_image(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
             return;
         }
     };
-    let (pw, ph) = (pm.width().max(1) as f64, pm.height().max(1) as f64);
+    // Samples of the picture's own extent: a partial last sample covers less than a full one.
+    let (pw, ph) = pm.extent();
     let [cl, ct, vis_w, vis_h] = wordcraft_layout::crop_window(*crop);
     let sx = r.width() / (pw * vis_w);
     let sy = r.height() / (ph * vis_h);
@@ -909,7 +910,7 @@ fn draw_image(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
         ctx.push_opacity_layer(alpha);
     }
     ctx.set_paint(vello_cpu::Image {
-        image: vello_cpu::ImageSource::Pixmap(pm),
+        image: vello_cpu::ImageSource::Pixmap(Arc::clone(&pm.pixmap)),
         sampler: peniko::ImageSampler::default().with_quality(peniko::ImageQuality::Medium),
     });
     ctx.set_paint_transform(Affine::translate((r.x0 - cl * pw * sx, r.y0 - ct * ph * sy)) * Affine::scale_non_uniform(sx, sy));
