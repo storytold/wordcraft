@@ -123,7 +123,10 @@ fn start_need_from_layout(
             lo = mid;
         }
     }
-    head + hi
+    // `row_can_start` already takes the fit checks' 0.01 pt of slack, and the kept paragraph's
+    // check takes it again against this need: added back, so the paragraph stays only where the
+    // row starts under it.
+    head + hi + 0.01
 }
 
 fn row_keeps_next(row: &table::RowLayout) -> bool {
@@ -721,8 +724,9 @@ mod tests {
     }
 
     /// The room a first row that splits needs is the least it can start in, within the placement
-    /// checks' slack: with a little less it can't start, so a paragraph kept with the table goes
-    /// over only when the table couldn't have started under it (#8449).
+    /// checks' slack: the row starts in the room the kept paragraph's check leaves it (the need
+    /// less that check's 0.01 pt of slack), and not in a little less, so a paragraph kept with the
+    /// table goes over only when the table couldn't have started under it (#8449).
     #[test]
     fn table_start_need_of_split_row_is_the_least_room_it_starts_in() {
         crate::test_fonts();
@@ -733,14 +737,16 @@ mod tests {
             doc.body = vec![wordcraft_doc::para_block(Paragraph::with_text("Caption", Default::default())), Arc::new(wordcraft_doc::Block::Table(t))];
             let Some(wordcraft_doc::Block::Table(t)) = doc.body.get(1).map(|b| &**b) else { panic!("no table") };
 
-            let (mut need, mut starts_below) = (0.0, true);
+            let (mut need, mut starts_at, mut starts_below) = (0.0, false, true);
             crate::pass::with_flow_page(&doc, |ctx, _| {
                 need = table_start_need(ctx, t, 1, 468.0);
                 let tl = table::layout_table(ctx, StoryRef::Body, t, &[1], 468.0, 1, false);
                 let laid = tl.rows.first().expect("a first row");
                 assert!(need < laid.height, "{words} words: the row should split, need {need} of {}", laid.height);
-                starts_below = row_can_start(ctx.doc, &t.rows[0], laid, need - 0.01, f32::MAX);
+                starts_at = row_can_start(ctx.doc, &t.rows[0], laid, need - 0.01, f32::MAX);
+                starts_below = row_can_start(ctx.doc, &t.rows[0], laid, need - 0.015, f32::MAX);
             });
+            assert!(starts_at, "{words} words: the row can't start in the room a kept paragraph leaves it, {need}");
             assert!(!starts_below, "{words} words: the row starts in less room than its need, {need}");
         }
     }
