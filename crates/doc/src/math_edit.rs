@@ -1104,12 +1104,16 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
     let at = split_at(a, pos.off);
     // Rewrite from after the last formatted run (its formatting would be lost) to the caret.
     let start = a.get(..at)?.iter().rposition(|n| !plain(n)).map(|k| k + 1).unwrap_or(0);
+    // A manual break stays on the run that starts its line: rewrite from the last such run on,
+    // and give its break to the run built first there (#11090).
+    let broken = a.get(..at)?.iter().rposition(|n| matches!(n, MNode::Run(r) if r.brk.is_some())).filter(|&k| k >= start);
+    let start = broken.unwrap_or(start);
+    let brk = broken.and_then(|k| match a.get(k) {
+        Some(MNode::Run(r)) => r.brk,
+        _ => None,
+    });
     let region: Arg = a.get(start..at)?.to_vec();
     if region.is_empty() {
-        tidy(root);
-        return None;
-    }
-    if region.iter().any(|n| matches!(n, MNode::Run(r) if r.brk.is_some())) {
         tidy(root);
         return None;
     }
@@ -1136,7 +1140,15 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
         tidy(root);
         return None;
     }
-    let built = merge_runs(built);
+    let mut built = merge_runs(built);
+    if let Some(brk) = brk {
+        // Only a run carries a break: a line that would now start with a structure is left as typed.
+        let Some(MNode::Run(first)) = built.first_mut() else {
+            tidy(root);
+            return None;
+        };
+        first.brk = Some(brk);
+    }
     let unchanged = merge_runs(region.clone()) == built;
     if unchanged || (!latex && unbalanced(&built, 0)) || (latex && text.matches('{').count() != text.matches('}').count()) {
         tidy(root);
@@ -1680,6 +1692,43 @@ mod tests {
         let original = eq.clone();
         assert_eq!(build_up(&mut eq, &MathPos::new(vec![], 3), false), None);
         assert_eq!(eq, original);
+    }
+
+    /// #11090: typing after a manual break still builds up, and the break stays where it was: on
+    /// the run that starts the line, with the text before it untouched. Also past a structure that
+    /// follows the break, and only the last of two breaks is rewritten.
+    #[test]
+    fn build_up_after_a_manual_break_builds_and_keeps_the_break() {
+        let breaks = |a: &Arg| -> Vec<(String, u8)> {
+            a.iter().filter_map(|n| if let MNode::Run(r) = n { r.brk.map(|b| (r.text.clone(), b)) } else { None }).collect()
+        };
+        // Typed into the run that carries the break.
+        let mut eq = vec![MNode::Run(MRun::new("a+b")), MNode::Run(MRun { brk: Some(1), ..MRun::new("=c") })];
+        let end = MathPos::new(vec![], units(&eq));
+        let p = insert_text(&mut eq, &end, "+x/y", TypeStyle::default());
+        let p = build_up(&mut eq, &p, false).expect("builds after the break");
+        assert!(matches!(eq.last(), Some(MNode::Frac { .. })), "{eq:#?}");
+        assert_eq!(eq.first(), Some(&MNode::Run(MRun::new("a+b"))), "before the break untouched");
+        assert_eq!(breaks(&eq), [("=c+".to_string(), 1)], "{eq:#?}");
+        assert_eq!(lin(&eq), "a+b=c+x/y");
+        assert_eq!(p.off, units(&eq));
+        // Past a structure after the break, with an earlier break left alone.
+        let mut eq = vec![MNode::Run(MRun { brk: Some(0), ..MRun::new("=a") }), MNode::Run(MRun { brk: Some(2), ..MRun::new("+b+") })];
+        eq.extend(parse_linear("c/d"));
+        let end = MathPos::new(vec![], units(&eq));
+        let p = insert_text(&mut eq, &end, "+x/y", TypeStyle::default());
+        build_up(&mut eq, &p, false).expect("builds after the break");
+        assert!(matches!(eq.last(), Some(MNode::Frac { .. })), "{eq:#?}");
+        assert_eq!(breaks(&eq), [("=a".to_string(), 0), ("+b+".to_string(), 2)], "{eq:#?}");
+        assert_eq!(lin(&eq), "=a+b+c/d+x/y");
+        // A formatted run after the break still ends what is rewritten: it keeps its colour, and
+        // the break before it is left as it is.
+        let red = MRun { color: Some(crate::props::Rgb(200, 0, 0)), ..MRun::new("q") };
+        let mut eq = vec![MNode::Run(MRun { brk: Some(1), ..MRun::new("=a") }), MNode::Run(red.clone()), MNode::Run(MRun::new("+x/y"))];
+        let end = MathPos::new(vec![], units(&eq));
+        build_up(&mut eq, &end, false).expect("builds after the formatted run");
+        assert_eq!(eq.get(..2), Some(&[MNode::Run(MRun { brk: Some(1), ..MRun::new("=a") }), MNode::Run(red)][..]), "{eq:#?}");
+        assert!(matches!(eq.last(), Some(MNode::Frac { .. })), "{eq:#?}");
     }
 
     #[test]
