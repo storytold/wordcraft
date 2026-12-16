@@ -205,6 +205,22 @@ impl Document {
             StoryRef::Part(id) => self.parts.get(&id).map(|p| &p.blocks),
         }
     }
+
+    /// Whether `s` exists and contains nothing visible that linking a text box into it would hide:
+    /// every block is a paragraph with only zero-width markers and whitespace (no manual breaks).
+    pub fn story_is_empty(&self, s: StoryRef) -> bool {
+        self.story(s).is_some_and(|blocks| {
+            blocks.iter().all(|block| {
+                block.as_para().is_some_and(|para| {
+                    para.objects.iter().all(InlineObject::is_marker)
+                        && para.text.chars().all(|ch| {
+                            !matches!(ch, crate::para::LINE_BREAK | crate::para::PAGE_BREAK | crate::para::COLUMN_BREAK)
+                                && (ch.is_whitespace() || ch == crate::para::OBJ)
+                        })
+                })
+            })
+        })
+    }
     pub fn story_mut(&mut self, s: StoryRef) -> Result<&mut Blocks> {
         match s {
             StoryRef::Body => Ok(&mut self.body),

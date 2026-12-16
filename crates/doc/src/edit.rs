@@ -468,10 +468,8 @@ impl KeptLinks {
                 at = doc.parts.get(&id).and_then(|p| p.body.next);
             }
         }
-        // Empty: nothing but blank paragraphs. A picture or other object reads as no text, and a
-        // table holds content too; either would be hidden behind the pasted box's story.
-        let blank = |b: &Arc<Block>| matches!(&**b, Block::Para(p) if p.objects.is_empty() && p.text.trim().is_empty());
-        if !doc.story(crate::StoryRef::Part(n)).is_some_and(|bl| bl.iter().all(blank)) {
+        // Empty: nothing visible that linking would hide behind the pasted box's story.
+        if !doc.story_is_empty(crate::StoryRef::Part(n)) {
             return kept;
         }
         self.taken.insert(n);
