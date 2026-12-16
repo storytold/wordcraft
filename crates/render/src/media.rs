@@ -68,6 +68,14 @@ impl<T: Clone> MediaCache<T> {
     /// Stores `val` (about `size` bytes) for `src`, reclaiming dropped sources and evicting
     /// least-recently-used entries incrementally within the entry and byte caps.
     pub(crate) fn insert(&mut self, key: &str, src: &Arc<Vec<u8>>, val: T, size: usize) {
+        self.insert_shedding(key, src, val, size, |_| None);
+    }
+
+    /// [`MediaCache::insert`] that, when the byte budget needs room, first asks the other entries to
+    /// give up what they only keep for speed: `shed` clears such a part of a value and returns the
+    /// entry's new, smaller size, or None when it has nothing to give. The oldest entries are asked
+    /// first, and only until the new entry fits; entries are evicted only if that is not enough.
+    pub(crate) fn insert_shedding(&mut self, key: &str, src: &Arc<Vec<u8>>, val: T, size: usize, shed: impl Fn(&T) -> Option<usize>) {
         if size > CACHE_BYTES {
             return;
         }
@@ -76,6 +84,21 @@ impl<T: Clone> MediaCache<T> {
         }
         if self.map.len() >= CACHE_ENTRIES || self.bytes.saturating_add(size) > CACHE_BYTES {
             self.prune_dead();
+        }
+        if self.bytes.saturating_add(size) > CACHE_BYTES {
+            let mut order: Vec<(u64, String)> = self.map.iter().map(|(k, e)| (e.stamp, k.clone())).collect();
+            order.sort_unstable();
+            for (_, k) in order {
+                if self.bytes.saturating_add(size) <= CACHE_BYTES {
+                    break;
+                }
+                if let Some(e) = self.map.get_mut(&k)
+                    && let Some(smaller) = shed(&e.val).filter(|s| *s < e.size)
+                {
+                    self.bytes = self.bytes.saturating_sub(e.size - smaller);
+                    e.size = smaller;
+                }
+            }
         }
         while self.map.len() >= CACHE_ENTRIES || self.bytes.saturating_add(size) > CACHE_BYTES {
             let Some(oldest) = self.map.iter().min_by_key(|(_, e)| e.stamp).map(|(k, _)| k.clone()) else {
@@ -223,6 +246,18 @@ impl Vector {
         self.bytes
     }
 
+    /// Forgets the kept placement and returns the entry size without it, or None when there is none
+    /// to forget. Called with the cache locked while `placed` holds the placement lock when it
+    /// charges a placement, so the lock is only tried: a placement being stored is left alone.
+    fn drop_placement(&self) -> Option<usize> {
+        let mut kept = match self.placed.try_lock() {
+            Ok(kept) => kept,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        kept.take().map(|_| self.bytes)
+    }
+
     /// The items placed into `r` (page points) with `crop`. A picture keeps its last placement, so a
     /// page drawn again with the picture in the same frame (an edit elsewhere on the page, another
     /// zoom, the next tile of a zoomed-in page) reuses it instead of rebuilding every path.
@@ -338,7 +373,9 @@ pub(crate) fn vector_for(cache: &VectorCache, doc: &Document, key: &str) -> Opti
         log::warn!("picture `{key}` is a metafile that could not be read");
     }
     let size = v.as_ref().map_or(0, |v| v.bytes());
-    lock(cache).insert(key, bytes, v.clone(), size);
+    // Room for this parse comes first from the placements other drawings keep, then from their
+    // parsed geometry, so drawings that are redrawn in turn stay parsed.
+    lock(cache).insert_shedding(key, bytes, v.clone(), size, |other| other.as_ref().and_then(|other| other.drop_placement()));
     v
 }
 

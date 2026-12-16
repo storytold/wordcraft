@@ -1292,6 +1292,46 @@ fn retaining_a_metafile_placement_does_not_evict_another_parsed_drawing() {
     assert!(lock(&cache).bytes < CACHE_BYTES);
 }
 
+/// Parsing another drawing into a cache that kept placements have filled drops those placements and
+/// keeps every parsed drawing, so drawings redrawn in turn are not parsed again.
+#[test]
+fn parsing_a_drawing_drops_kept_placements_before_evicting_parsed_drawings() {
+    let mut doc = Document::new();
+    let keys: Vec<String> = [20, 21, 22].iter().map(|n| format!("drawing{n}.emf")).collect();
+    for (key, n) in keys.iter().zip([20, 21, 22]) {
+        doc.media.insert(key.clone(), Arc::new(emf_with_shapes(n)));
+    }
+    let filler_key = "filler.emf";
+    doc.media.insert(filler_key.into(), Arc::new(vec![0]));
+    let cache = media::VectorCache::default();
+    let frame = kurbo::Rect::new(0.0, 0.0, 100.0, 100.0);
+    let draw = |key: &str| {
+        let v = vector_for(&cache, &doc, key).expect("a drawing");
+        let items = placed_for(&cache, &doc, key, &v, &frame, &[0.0; 4]);
+        (v, items)
+    };
+    let (first, first_items) = draw(&keys[0]);
+    let (second, second_items) = draw(&keys[1]);
+    let third_bytes = media::build_vector(&doc.media[&keys[2]]).expect("a drawing").bytes();
+    // Leave room for the third drawing's parse only after the first drawing's placement is dropped.
+    let used = lock(&cache).bytes;
+    let filler = CACHE_BYTES - third_bytes + 1 - used;
+    lock(&cache).insert(filler_key, &doc.media[filler_key], None, filler);
+    assert!(lock(&cache).bytes + third_bytes > CACHE_BYTES);
+
+    let (third, _) = draw(&keys[2]);
+    assert!(lock(&cache).bytes <= CACHE_BYTES);
+    let cached = |key: &str| vector_for(&cache, &doc, key).expect("a drawing");
+    assert!(Arc::ptr_eq(&first, &cached(&keys[0])), "the first drawing is still parsed");
+    assert!(Arc::ptr_eq(&second, &cached(&keys[1])), "the second drawing is still parsed");
+    assert!(Arc::ptr_eq(&third, &cached(&keys[2])), "the third drawing is cached");
+    let (again, again_items) = draw(&keys[0]);
+    assert!(Arc::ptr_eq(&first, &again));
+    assert_eq!(placed_paths(&first_items), placed_paths(&again_items), "the dropped placement is made again alike");
+    let (_, second_again) = draw(&keys[1]);
+    assert!(Arc::ptr_eq(&second_items, &second_again), "only the oldest placement was dropped");
+}
+
 #[test]
 fn a_detailed_metafile_is_charged_for_the_paths_that_are_placed() {
     let mut emf = red_right_half_emf()[..88].to_vec();
