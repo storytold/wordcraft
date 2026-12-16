@@ -265,8 +265,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let frames = !matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox));
     // Nor in a table cell for a frame placed on the page: Word keeps its text in the cell.
     let cell_frame = |fr: &wordcraft_doc::props::TextFrame| !in_cell || fr.v_anchor == "text";
-    // The bottom of the last paragraph's lines.
-    let mut prev_end = 0.0f32;
+    let mut open = OpenGroup::default();
     // Where the last paragraph, whose mark is hidden, ended: the next one goes on from there.
     let mut joint: Option<Joint> = None;
     let outer_joined = ctx.joined;
@@ -377,16 +376,21 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 TakenUp::clear(taken.as_ref(), &mut excl);
                 // Bordered paragraphs: room for their borders, those of a group joined in one box.
                 let group = |j: Option<usize>| joined(ctx, blocks, i, j, table, &|fr| frames && cell_frame(fr));
-                let (above, below) = (group(i.checked_sub(1)), group(Some(i + 1)));
-                let mut edges = Edges::grouped(&pl, above, below).sharing(&pl);
+                let above = open.end.filter(|_| group(i.checked_sub(1)));
+                let at = (above.is_some(), group(Some(i + 1)));
+                let mut edges = Edges::grouped(&pl, at.0, at.1).sharing(&pl);
                 let lead = pl.lines.first().map_or(0.0, |l| l.top.max(0.0)) + edges.top;
-                if above {
-                    edges.up = (y + lead - edges.top - prev_end).max(0.0);
+                if let Some(end) = above {
+                    edges.up = (y + lead - edges.top - end).max(0.0);
                 }
                 let pushed = items.len();
-                prev_end = push_para(&mut items, (story, &path), &pl, (0, pl.lines.len()), (0.0, y + lead), width, edges);
+                let end = push_para(&mut items, (story, &path), &pl, (0, pl.lines.len()), (0.0, y + lead), width, edges);
                 shade_to_cell_edges(items.get_mut(pushed..).unwrap_or_default(), &pl, width, cell_edges);
-                joint = Joint::after(&pl, (0, pl.lines.len()), i, (0.0, y + lead), edges.bottom).filter(|_| mark_hidden && !shows_nothing).or(joint);
+                let closed = open.place((&mut items, pushed), &pl, (y + lead, end), at, (width, cell_edges));
+                joint = Joint::after(&pl, (0, pl.lines.len()), i, (0.0, y + lead), edges.bottom)
+                    .filter(|_| mark_hidden && !shows_nothing)
+                    .map(|j| j.below(taken.as_ref().map(|t| &t.joint), closed))
+                    .or(joint.map(|j| j.below(None, closed)));
                 // Pictures, shapes and text boxes: drawn, their areas and text boxes' text.
                 if !p.objects.is_empty() {
                     let at = ObjFrame {
@@ -431,7 +435,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 let after = if last && (pl.rp.after_auto || (in_cell && ctxl && normal())) { 0.0 } else { pl.rp.space_after };
                 y += edges.top + pl.height + edges.bottom;
                 // One going on from the line of the paragraph before ends below that line (#3986).
-                y = TakenUp::end(taken.as_ref(), ctx, (y, after), outer_joined);
+                y = TakenUp::end(taken.as_ref(), ctx, (y, closed + after), outer_joined);
                 prev_after = after;
                 prev_after_auto = pl.rp.after_auto;
                 prev_listed = listed;
@@ -860,6 +864,75 @@ pub(crate) fn group_end(pl: &ParaLayout, x: f32, width: f32, end: f32) -> (Vec<P
     (close, end + space + w)
 }
 
+/// Moves the pending end `close` of a border group ([`group_end`]) down by `by`; returns the sides
+/// and the shading between.
+pub(crate) fn stretch_end(close: &mut [Placed], by: f32) -> Vec<Placed> {
+    let mut between = Vec::new();
+    for it in close {
+        let mut part = it.clone();
+        match &mut part {
+            Placed::Fill { rect, .. } => rect.h = by,
+            Placed::Rule { y0, y1, .. } if *y0 < *y1 => *y1 = *y0 + by,
+            _ => {
+                it.translate(0.0, by);
+                continue;
+            }
+        }
+        between.push(part);
+        it.translate(0.0, by);
+    }
+    between
+}
+
+/// The border group the paragraphs of a box are in (the body's: `PageBuilder::group_close`).
+#[derive(Default)]
+struct OpenGroup {
+    /// Where the text of its last member that drew a box ends.
+    end: Option<f32>,
+    /// What closes the box below that one ([`group_end`]) and the room it takes, should the group
+    /// end in a paragraph that draws no box.
+    close: (Vec<Placed>, f32),
+}
+
+impl OpenGroup {
+    /// Paragraph `pl` is placed, its lines from `y` to `end` and its items from `from` on, in one
+    /// group with the paragraph above and the one below it or not. One all on the line it shares, or
+    /// laid out as nothing, draws no box: it goes on in the box above it, which a taller shared line
+    /// stretches, and closes it when it ends the group. Returns the room the closing rule takes.
+    fn place(
+        &mut self,
+        (items, from): (&mut Vec<Placed>, usize),
+        pl: &ParaLayout,
+        (y, end): (f32, f32),
+        (above, below): (bool, bool),
+        (width, cell_edges): (f32, Option<(f32, f32)>),
+    ) -> f32 {
+        if above
+            && pl.shares_line()
+            && !self.close.0.is_empty()
+            && let (Some(old), Some(first)) = (self.end.as_mut(), pl.lines.first())
+            && y + first.height > *old
+        {
+            items.splice(from..from, stretch_end(&mut self.close.0, y + first.height - *old));
+            *old = y + first.height;
+        }
+        let boxed = pl.rp.borders.is_some() && !(pl.shares_line() && pl.lines.len() <= 1);
+        if boxed || !above {
+            self.end = boxed.then_some(end);
+            let (mut close, reach) = if boxed && below { group_end(pl, 0.0, width, end) } else { (Vec::new(), end) };
+            shade_to_cell_edges(&mut close, pl, width, cell_edges);
+            self.close = (close, reach - end);
+            return 0.0;
+        }
+        if below {
+            return 0.0;
+        }
+        let (close, room) = std::mem::take(&mut self.close);
+        items.extend(close);
+        room
+    }
+}
+
 /// Where a paragraph whose mark is hidden ends (#3986). Word shows it on one line with the next
 /// paragraph: that one's text goes on from where this one's ends, beside it on its last line.
 /// Paragraphs that show nothing (an empty one with a hidden mark, say) pass the place on.
@@ -914,6 +987,14 @@ impl Joint {
         *joint = came.filter(|_| shows_nothing).map(|j| Joint { next: i + 1, ..j });
         let taken = came.filter(|_| !shows_nothing).and_then(|j| j.take_up(ctx, p, (width, frames), table, cell_frame));
         (mark_hidden, shows_nothing, taken)
+    }
+
+    /// With what comes after it below the line `taken` its paragraph went on from too (a taller one),
+    /// and below the closing rule of the border group it ended, `closed` high.
+    pub(crate) fn below(mut self, taken: Option<&Joint>, closed: f32) -> Joint {
+        let deeper = taken.map_or(0.0, |t| t.bottom() - self.top - self.height);
+        self.room = self.room.max(deeper) + closed;
+        self
     }
 
     /// The bottom of the shared line, with the room for the first paragraph's bottom border.

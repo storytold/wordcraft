@@ -15426,9 +15426,14 @@ fn balanced_columns_of_multiple_spaced_lines_are_level() {
     for k in 3..=12 {
         let m = k as f32 * 0.5;
         let mut d = two_column_section(SectionStart::Continuous, vec![]);
-        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(9, 0), &|p| p.line_spacing = Some(LineSpacing::Multiple(m))).unwrap();
-        let (nl, _, nr, _, _) = column_bottoms(&lay(&d));
+        d.format_paragraphs(&Pos::body(0, 0), &Pos::body(10, 0), &|p| p.line_spacing = Some(LineSpacing::Multiple(m))).unwrap();
+        let l = lay(&d);
+        let (nl, bl, nr, br, _) = column_bottoms(&l);
         assert!(nl == 5 || nl == 6, "spacing {m}: {nl} left, {nr} right");
+        // Level within a paragraph's height.
+        let b = para_boxes(&l);
+        let pitch = b[1].2 - b[0].2;
+        assert!(bl >= br - 0.5 && bl - br < pitch - 0.5, "spacing {m}: columns end at {bl} and {br}, paragraphs {pitch} apart");
     }
 }
 
@@ -17912,7 +17917,7 @@ fn space_after_may_overflow_the_bottom_margin_without_notes() {
             })
             .unwrap();
         assert!(bottom - hang <= bottom_margin + 0.01, "before {before}: {bottom} (hang {hang})");
-        if bottom > bottom_margin - 6.0 {
+        if bottom - hang > bottom_margin - 6.0 {
             tight += 1;
         }
     }
@@ -19213,10 +19218,17 @@ fn a_bordered_paragraph_taller_than_the_page_overflows_instead_of_looping() {
     for (name, make) in cases {
         let mut p = ruled_para("", boxed(4.0));
         make(&mut p);
+        let pictures = p.objects.len();
         let mut d = Document::from_text("");
         d.body = vec![para_block(ruled_para("Text before.", None)), para_block(p)];
         let l = lay(&d);
         assert!(l.pages.len() <= 3, "{name}: {} pages", l.pages.len());
+        // All of it is placed, each line and picture once.
+        let (pieces, lines) = para_pieces(&l, 1);
+        assert!(lines > 0, "{name}");
+        assert_eq!(pieces.iter().fold(0, |at, p| if p.1 == at { p.2 } else { usize::MAX }), lines, "{name}: {pieces:?}");
+        let drawn = l.pages.iter().flat_map(|p| &p.items).filter(|i| matches!(i, Placed::Object { .. })).count();
+        assert_eq!(drawn, pictures, "{name}");
     }
 }
 
@@ -22409,6 +22421,79 @@ fn a_taller_wrapped_member_on_a_shared_line_leaves_no_gap_in_its_box() {
     assert!(covered(fills.collect()), "the shading has a gap");
 }
 
+/// A box (a header and a cell here; notes and text boxes are laid out alike) draws a border group as the
+/// body does when members share a line or are hidden: the rules, the sides and shading down a taller
+/// shared line, and the room the closing rule takes below the last member that drew a box.
+#[test]
+fn a_border_group_in_a_box_is_drawn_as_in_the_body() {
+    use wordcraft_doc::para_block;
+    use wordcraft_doc::props::{LineSpacing, Rgb};
+    // Each paragraph's text, whether it is bordered, its mark hidden, and its line spacing.
+    type Para = (&'static str, bool, bool, f32);
+    let blocks = |paras: &[Para]| -> Vec<_> {
+        let para = |&(text, ruled, hidden, spacing): &Para| {
+            let mut p = ruled_para(text, if ruled { boxed(1.0) } else { None });
+            p.mark.hidden = hidden.then_some(true);
+            p.props.space_after = Some(10.0);
+            p.props.line_spacing = Some(LineSpacing::Multiple(spacing));
+            p.props.shading = ruled.then_some(Rgb(0xd9, 0xd9, 0xd9));
+            para_block(p)
+        };
+        paras.iter().map(para).collect()
+    };
+    // The lines, rules and shading of a story, from its first line's top down.
+    let drawn = |items: &[Placed], of: StoryRef| {
+        let tops: Vec<f32> =
+            items.iter().filter_map(|i| if let Placed::Lines { story, y, .. } = i { (*story == of).then_some(*y) } else { None }).collect();
+        let at = |y: f32| ((y - tops[0]) * 100.0).round() as i32;
+        let mut v: Vec<(char, i32, i32)> = tops.iter().map(|y| ('l', at(*y), 0)).collect();
+        v.extend(items.iter().filter_map(|i| match i {
+            Placed::Rule { y0, y1, .. } => Some((if y0 == y1 { 'h' } else { 'v' }, at(*y0), at(*y1))),
+            Placed::Fill { rect, .. } => Some(('f', at(rect.y), at(rect.bottom()))),
+            _ => None,
+        }));
+        v.sort();
+        v
+    };
+    let long = "Beta goes on from the line it shares and wraps to lines of its own, which draw the box's sides and its bottom rule themselves.";
+    let after = ("After", false, false, 1.0);
+    for (paras, rules) in [
+        // The last member all on the shared line, as tall and taller.
+        (vec![("Alpha", true, true, 1.0), ("Beta", true, false, 1.0), after], 2),
+        (vec![("Alpha", true, true, 1.0), ("Beta", true, false, 3.0), after], 2),
+        (vec![("Alpha", true, true, 1.0), (long, true, false, 3.0), after], 2),
+        (vec![("Alpha", true, true, 1.0), ("Beta", true, true, 3.0), ("gamma", false, false, 1.0), after], 2),
+        // Three on the first one's tall line, the last in the group or after it.
+        (vec![("Alpha", true, true, 3.0), ("Beta", true, true, 1.0), ("Gamma", true, false, 1.0), after], 2),
+        (vec![("Alpha", true, true, 3.0), ("Beta", true, true, 1.0), ("gamma", false, false, 1.0), after], 2),
+        (vec![("Alpha", true, true, 3.0), ("Beta", true, true, 1.0), ("", true, true, 1.0), ("gamma", false, false, 1.0), after], 2),
+        // A hidden empty paragraph at the end of the group, between two members and before one.
+        (vec![("Alpha", true, false, 1.0), ("", true, true, 1.0), after], 2),
+        (vec![("Alpha", true, true, 1.0), ("Beta", true, false, 3.0), ("", true, true, 1.0), after], 2),
+        (vec![("Alpha", true, false, 1.0), ("", true, true, 1.0), ("Beta", true, false, 1.0), after], 2),
+        (vec![("Text", false, false, 1.0), ("", true, true, 1.0), ("Beta", true, false, 1.0), after], 2),
+    ] {
+        let mut d = Document::from_text("");
+        d.body = blocks(&paras);
+        let body = drawn(&lay(&d).pages[0].items, StoryRef::Body);
+        let ruled: Vec<i32> = body.iter().filter(|i| i.0 == 'h').map(|i| i.1).collect();
+        assert_eq!(ruled.len(), rules, "{paras:?}: {body:?}");
+        let last = body.iter().filter(|i| i.0 == 'l').map(|i| i.1).max();
+        assert!(last > ruled.iter().max().copied(), "{paras:?}: the text after the box starts in it: {body:?}");
+        let mut d = Document::from_text("");
+        let id = d.add_part(wordcraft_doc::PartKind::Header, blocks(&paras));
+        d.last_section.headers.default = Some(id);
+        assert_eq!(drawn(&lay(&d).pages[0].header, StoryRef::Part(id)), body, "{paras:?}");
+        let mut table = Table::new(1, 1, 468.0);
+        table.props.style = None;
+        table.props.borders = Some(Borders::default());
+        table.rows[0].cells[0].blocks = blocks(&paras);
+        let mut d = Document::from_text("");
+        d.body = vec![wordcraft_doc::Block::Table(table).into()];
+        assert_eq!(drawn(&lay(&d).pages[0].items, StoryRef::Body), body, "in a cell: {paras:?}");
+    }
+}
+
 /// The closing rule of a border group takes its room above the space after, also when the group
 /// ends in a paragraph that draws no box: one of hidden text, or one going on from a line it
 /// shares. What goes on from that line too, outside the box, leaves the room below it.
@@ -22511,6 +22596,126 @@ fn a_kept_paragraph_fits_the_next_page_with_that_pages_leading() {
         let (pieces, ..) = starts(keep_next, 0.0, 792.0 + height - leading / 2.0 - body);
         assert_eq!(pieces[0].0, 1, "keep with next {keep_next}, no space above the footer: {pieces:?}");
     }
+}
+
+/// Nor does its leading hang on the next page when a footnote of this one is going to continue there:
+/// the kept paragraph stays and splits. A note that ends here changes nothing on the next page.
+#[test]
+fn a_kept_paragraph_counts_the_note_that_will_continue_on_the_next_page() {
+    use wordcraft_doc::para_block;
+    use wordcraft_doc::props::LineSpacing;
+    // Two columns: 400pt of text in the first, the note's reference on top of the second, then
+    // double-spaced lines kept together.
+    let start = |note: usize, page_h: f32| {
+        let mut filler = ruled_para("Text", None);
+        filler.props.line_spacing = Some(LineSpacing::Exactly(400.0));
+        let mut kept = ruled_para(&vec!["x"; 20].join(&wordcraft_doc::para::LINE_BREAK.to_string()), None);
+        kept.props.line_spacing = Some(LineSpacing::Multiple(2.0));
+        kept.props.keep_lines = Some(true);
+        let mut d = Document::from_text("");
+        d.body = vec![para_block(filler), para_block(ruled_para(&format!("{}ref", wordcraft_doc::para::COLUMN_BREAK), None)), para_block(kept)];
+        d.last_section.columns.count = 2;
+        d.last_section.page_h = page_h;
+        let id = footnote(&mut d, &Pos::body(1, 4), &"word ".repeat(note));
+        let l = lay(&d);
+        (pieces_of(&l, 2)[0].0, note_pieces(&l, id).last().unwrap().0, l)
+    };
+    let (.., l) = start(1, 792.0);
+    let (height, leading) = l
+        .pages
+        .iter()
+        .flat_map(|p| &p.items)
+        .find_map(|i| match i {
+            Placed::Lines { story: StoryRef::Body, path, para, .. } if *path == Path::top(2) => Some((para.height, para.lines.last()?.leading)),
+            _ => None,
+        })
+        .unwrap();
+    // A page whose body is half that leading too short for the kept lines.
+    let page_h = 792.0 - l.pages[0].body.h + height - leading / 2.0;
+    let (kept, note, _) = start(1, page_h);
+    assert_eq!((kept, note), (1, 0), "the note ends on the first page: the kept lines hang on the second");
+    let (kept, note, _) = start(900, page_h);
+    assert_eq!(kept, 0, "the note goes on to page {note}");
+    assert!(note > 0);
+}
+
+/// A text box is no picture: on an exactly spaced line it keeps the text's baseline, staying inside
+/// a line that is tall enough; a picture beside it puts the line on the picture's baseline.
+#[test]
+fn a_text_box_keeps_the_text_baseline_under_exact_spacing() {
+    use wordcraft_doc::props::LineSpacing;
+    for (tall, with_picture) in [(140.0, false), (140.0, true)] {
+        let mut d = Document::from_text(" text");
+        text_box(&mut d, 0, "Box", 90.0, tall, Default::default());
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.line_spacing = Some(LineSpacing::Exactly(160.0));
+        if with_picture {
+            p.insert_object(p.len(), picture(90.0, 100.0, Default::default()), &Default::default()).unwrap();
+        }
+        let l = lay(&d);
+        let para = l.pages[0].items.iter().find_map(|i| if let Placed::Lines { story: StoryRef::Body, para, .. } = i { Some(para) } else { None });
+        let line = &para.unwrap().lines[0];
+        let baseline = line.baseline - line.top;
+        if with_picture {
+            assert!((baseline - 128.0).abs() < 0.01, "{line:?}");
+        } else {
+            assert!(baseline >= tall && baseline < 160.0, "{line:?}");
+        }
+    }
+}
+
+/// The row a paragraph is cut off in at the line limit has one baseline too.
+#[test]
+fn an_exact_row_cut_off_at_the_line_limit_has_one_baseline() {
+    use wordcraft_doc::props::LineSpacing;
+    let breaks = 199_999;
+    let mut p = wordcraft_doc::Paragraph::with_text(&wordcraft_doc::para::LINE_BREAK.to_string().repeat(breaks), Default::default());
+    p.props.line_spacing = Some(LineSpacing::Exactly(40.0));
+    p.insert_text(p.len(), "words ", &Default::default()).unwrap();
+    p.insert_object(p.len(), picture(90.0, 60.0, Default::default()), &Default::default()).unwrap();
+    p.insert_text(p.len(), " more words", &Default::default()).unwrap();
+    // Two areas in the last row leave three spans: the text, the picture and what is cut off.
+    let top = breaks as f32 * 40.0;
+    let area = |left: f32| para::Exclusion {
+        top: top + 1.0,
+        bottom: top + 30.0,
+        left,
+        right: left + 50.0,
+        top_bottom: false,
+        contour: None,
+        side: Default::default(),
+        table: false,
+        tight: false,
+        joint: false,
+    };
+    let d = Document::from_text("");
+    let pl = para::layout_para(
+        &p,
+        &para::ParaEnv {
+            doc: &d,
+            width: 468.0,
+            label: None,
+            fields: &Default::default(),
+            show_hidden: false,
+            field_codes: false,
+            hide_deleted: Default::default(),
+            table: None,
+            proofing: None,
+            typing_word: None,
+            numeral: Default::default(),
+            exclusions: &[area(100.0), area(250.0)],
+            space_before: 0.0,
+            eq_number: 0,
+            read_line_spacing: None,
+            grid: Default::default(),
+            fit_objects: false,
+            fitted: &[],
+            joined: false,
+        },
+    );
+    let [.., text, pictured] = &pl.lines[..] else { panic!("no lines") };
+    assert_eq!((pl.lines.len(), text.top, pictured.top), (breaks + 2, top, top));
+    assert_eq!((text.baseline - top, pictured.baseline - top), (32.0, 32.0));
 }
 
 /// Text beside a float in a row with a tall picture on the float's other side stands on the
@@ -22699,7 +22904,10 @@ fn bordered_or_shaded_lines_keep_their_leading_on_the_page() {
             hung += 1;
         }
         for look in [1, 2, 3] {
-            assert!(lowest(&doc(shift, look)) <= 720.01, "shift {shift}, look {look}: a box hangs into the margin");
+            let low = lowest(&doc(shift, look));
+            assert!(low <= 720.01, "shift {shift}, look {look}: a box hangs into the margin");
+            // Up to here "one" fits with its box.
+            assert!(shift > 590 || low > 0.0, "shift {shift}, look {look}: no line on the first page");
         }
     }
     assert!(hung > 0, "plain lines never hung");

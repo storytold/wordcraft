@@ -545,7 +545,7 @@ impl<'e> Breaker<'e> {
     /// tallest picture on it (which sits on the baseline).
     fn extents(&self, pl: &ParaLayout, (c0, c1): (usize, usize)) -> Extents {
         let rp = &self.rp;
-        let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, obj_desc: 0.0, text: false, single: 0.0 };
+        let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, pic_asc: 0.0, obj_desc: 0.0, text: false, single: 0.0 };
         let mut any = false;
         let dropped = pl.drop_cap.map_or(0, |d| d.0);
         for (k, c) in pl.clusters.get(c0..c1).into_iter().flatten().enumerate() {
@@ -582,6 +582,9 @@ impl<'e> Breaker<'e> {
                     (a, d, a + d)
                 } else {
                     ex.obj_asc = ex.obj_asc.max(c.obj_h);
+                    if !holds_text {
+                        ex.pic_asc = ex.pic_asc.max(c.obj_h);
+                    }
                     // A lowered picture reaches below the baseline, with exact spacing no further
                     // than its height (the line's box is fixed; its baseline stays where it was).
                     let reach = if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { c.obj_d.min(c.obj_h + c.obj_d) } else { c.obj_d };
@@ -620,7 +623,7 @@ impl<'e> Breaker<'e> {
     /// The line's height, baseline and text extent.
     fn measure(&self, pl: &ParaLayout, range: (usize, usize)) -> Measure {
         let rp = &self.rp;
-        let Extents { mut asc, mut desc, obj_asc, obj_desc, text, single } = self.extents(pl, range);
+        let Extents { mut asc, mut desc, obj_asc, pic_asc, obj_desc, text, single } = self.extents(pl, range);
         let mut text_natural = asc + desc;
         let font_desc = desc;
         desc = desc.max(obj_desc);
@@ -704,7 +707,7 @@ impl<'e> Breaker<'e> {
             (LineSpacing::AtLeast(v), None) => ((if pictures_alone { text_natural } else { natural }).max(text_pictures).max(v), false),
             (LineSpacing::Exactly(v), _) => (v, false),
         };
-        let pictured = !centred && obj_asc > asc && matches!(rp.line_spacing, LineSpacing::Exactly(_));
+        let pictured = !centred && pic_asc > asc && matches!(rp.line_spacing, LineSpacing::Exactly(_));
         let baseline = if centred {
             let up = asc.max(obj_asc);
             self.top + ((height - up - desc) / 2.0).max(0.0) + up
@@ -773,8 +776,10 @@ impl<'e> Breaker<'e> {
     /// After a line: whether the paragraph is done. Else the next line starts, below the row
     /// when the line ends it.
     fn next_line(&mut self, pl: &ParaLayout, end: LineEnd) -> bool {
-        // Text that wrapped continues on the row's far side; anything else ends the row.
-        if end != LineEnd::Wrap || self.i >= self.n {
+        // Text that wrapped continues on the row's far side; anything else ends the row, the line
+        // limit too.
+        let full = self.lines.len() > 200_000;
+        if end != LineEnd::Wrap || self.i >= self.n || full {
             self.row_rest.clear();
         }
         if self.row_rest.is_empty() {
@@ -787,7 +792,7 @@ impl<'e> Breaker<'e> {
             }
             return true;
         }
-        self.lines.len() > 200_000
+        full
     }
 
     fn empty_last_line(&mut self, pl: &ParaLayout) {
@@ -884,6 +889,8 @@ struct Extents {
     asc: f32,
     desc: f32,
     obj_asc: f32,
+    /// The same without text boxes (see `pictured` in `Breaker::measure`).
+    pic_asc: f32,
     /// How far its lowest picture reaches below the baseline.
     obj_desc: f32,
     /// Whether the line holds text besides its pictures (spaces and tabs don't count).

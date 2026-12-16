@@ -34,8 +34,8 @@ pub(crate) fn place_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     if mark_hidden && ctx.text_hidden(p, None) {
         place_para_alone(ctx, pb, p, block, body_top);
         pb.joint = joint.map(|mut j| {
-            (j.next, j.room) = (block + 1, j.room.max(closed(pb)));
-            j
+            j.next = block + 1;
+            j.below(None, closed(pb))
         });
         return;
     }
@@ -55,8 +55,9 @@ pub(crate) fn place_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         pb.joint = pb.pages.last().and_then(|page| {
             page.items.iter().rev().find_map(|it| match it {
                 Placed::Lines { story: StoryRef::Body, path: at, para, l0, l1, x, y, turn: TextDirection::Horizontal, .. } if *at == path => {
-                    let room = if *l1 >= para.lines.len() { Rooms::of(ctx, pb, block, para).bottom().max(closed(pb)) } else { 0.0 };
-                    Joint::after(para, (*l0, *l1), block, (*x, *y), room)
+                    let room = if *l1 >= para.lines.len() { Rooms::of(ctx, pb, block, para).bottom() } else { 0.0 };
+                    let taken = goes_on.as_ref().filter(|j| (j.page, j.col) == (pb.pages.len(), pb.col));
+                    Joint::after(para, (*l0, *l1), block, (*x, *y), room).map(|j| j.below(taken, closed(pb)))
                 }
                 _ => None,
             })

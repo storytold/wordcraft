@@ -1,4 +1,4 @@
-use super::boxes::{BoxInput, Joint, box_rules, layout_box};
+use super::boxes::{BoxInput, Joint, box_rules, layout_box, stretch_end};
 use super::ctx::{Ctx, with_pin};
 use super::floats::{EarlyFloats, WrapArea};
 use super::notes::{NOTE_SEP, NOTE_SEP_W, NoteBox, NoteSeps, v_span};
@@ -170,6 +170,12 @@ impl PageBuilder<'_> {
             .map(|it| v_span(it).1)
             .fold(self.top, f32::max)
     }
+    /// Where the note area starts at the highest, below the text (a page of continued notes alone:
+    /// at its top), and whether the notes fit from there: else they continue on the next page.
+    fn note_area(&self) -> (f32, bool) {
+        let area = self.bottom.max(self.body_floor());
+        (area, self.notes_h() <= self.orig_bottom - area + 0.01)
+    }
     /// Place the collected footnotes at the bottom of the current page. When they don't all fit
     /// below the body (`bottom`), the note that doesn't is split at a line and its rest, with
     /// the notes after it, continues on the next page.
@@ -179,9 +185,7 @@ impl PageBuilder<'_> {
         }
         let total = self.notes_h();
         let x = self.sect.margin_left + self.sect.gutter;
-        // The note area starts below the text (a page of continued notes alone: at its top).
-        let area = self.bottom.max(self.body_floor());
-        let fits = total <= self.orig_bottom - area + 0.01;
+        let (area, fits) = self.note_area();
         let mut top = match (fits, self.beneath) {
             (false, _) => area,
             // Below the page's last line of text.
@@ -533,13 +537,13 @@ impl PageBuilder<'_> {
         (self.sect.page_h - self.bottom).max(0.0)
     }
     /// [`Self::hang_room`] where [`Self::next_room`] measures: none with notes carried onto the
-    /// page, nor above a footer kept clear of the text (ODF).
+    /// page (or about to be, when this one is left), nor above a footer kept clear of the text (ODF).
     pub(crate) fn next_hang_room(&self, body_top: f32) -> f32 {
         if self.web || self.col + 1 < self.cols.len() {
             return if self.notes.is_empty() { self.hang_room() } else { 0.0 };
         }
         let bottom = self.body_bottom(body_top);
-        if !self.carry.is_empty() || bottom < self.leading_floor() - 0.01 {
+        if !self.carry.is_empty() || bottom < self.leading_floor() - 0.01 || !(self.notes.is_empty() || self.note_area().1) {
             return 0.0;
         }
         (self.sect.page_h - bottom).max(0.0)
@@ -622,21 +626,7 @@ impl PageBuilder<'_> {
         let Some((_, _, old)) = self.para_end.as_mut().filter(|e| !close.is_empty() && end > e.2) else { return Vec::new() };
         let by = end - *old;
         (*old, *reach) = (end, *reach + by);
-        let mut between = Vec::new();
-        for it in close {
-            let mut part = it.clone();
-            match &mut part {
-                Placed::Fill { rect, .. } => rect.h = by,
-                Placed::Rule { y0, y1, .. } if *y0 < *y1 => *y1 = *y0 + by,
-                _ => {
-                    it.translate(0.0, by);
-                    continue;
-                }
-            }
-            between.push(part);
-            it.translate(0.0, by);
-        }
-        between
+        stretch_end(close, by)
     }
     /// Ends a border group left open on the page or column being left (see `group_close`).
     pub(crate) fn close_group(&mut self) {
