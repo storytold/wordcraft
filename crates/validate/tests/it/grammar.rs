@@ -958,6 +958,25 @@ fn grammar_numfmt_delivers_internal_entities_and_distinguishes_missing_vs_unread
 }
 
 #[test]
+fn grammar_numfmt_rejects_xml_illegal_chars_in_delivered_value() {
+    // U+0000 is not a legal XML 1.0 character, so a delivered value containing it is unreadable
+    // rather than a format-value problem (no GRAMMAR-NUMFMT-VALUE warning).
+    let report = validate(&numfmt_doc("&#0;"));
+    assert!(rule_findings(&report, "GRAMMAR-NUMFMT-VALUE").is_empty(), "{:?}", report.findings);
+    assert!(
+        report.coverage_notes.iter().any(|n| n.contains("w:numFmt/@w:val") && n.contains("could not be delivered")),
+        "{:?}",
+        report.coverage_notes
+    );
+
+    // A reference to a legal XML character is still delivered and judged as a value.
+    let report = validate(&numfmt_doc("&#100;"));
+    let hits = rule_findings(&report, "GRAMMAR-NUMFMT-VALUE");
+    assert_eq!(hits.len(), 1, "{:?}", hits);
+    assert!(hits[0].message.contains("\"d\""), "{:?}", hits[0]);
+}
+
+#[test]
 fn grammar_required_child_shortfall_reports_observed_counts_truthfully() {
     // Finding 6 (exact probe): a:fillStyleLst requires 3 fill choices; 2 a:noFill must report
     // 2 observed and short by 1 (never "has none of"). Similarly a:lnStyleLst with 2 a:ln (named child).
@@ -1837,11 +1856,26 @@ fn grammar_classifies_standard_customxml_bibliography_parts_and_keeps_other_cust
     assert!(grammar_findings(&r_unrelated).is_empty(), "{:?}", r_unrelated.findings);
 
     // 4. Conflicting scope (CT_CHART content type + customXml bibliography root) merges to Conflicting and skips grammar.
+    // The chart subtree carries a known chart violation too, so a misclassification that lets Chart stay in
+    // control would surface a warning instead of passing the empty-findings assertion below.
+    let chart_violation = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:layout/></c:plotArea></c:chart></c:chartSpace>"#;
+
+    // 4a. Chart scope alone on the same part reports the chart violation.
+    let mut chart_only = Doc::minimal();
+    chart_only.add_with_override("customXml/item1.xml", CT_CHART, format!(r#"<?xml version="1.0"?>{chart_violation}"#));
+    chart_only.set_doc_rels(custom_xml_rel);
+    let r_chart = validate(&chart_only);
+    let chart_hits = rule_findings(&r_chart, "GRAMMAR-REQUIRED-CHILD");
+    assert_eq!(chart_hits.len(), 1, "{:?}", r_chart.findings);
+    assert_eq!(chart_hits[0].part.as_deref(), Some("customXml/item1.xml"));
+    assert!(chart_hits[0].message.contains("c:barChart"), "{:?}", chart_hits[0]);
+
+    // 4b. Conflicting scope keeps both violations silent because grammar is skipped entirely.
     let mut conflict = Doc::minimal();
     conflict.add_with_override(
         "customXml/item1.xml",
         CT_CHART,
-        format!(r#"<?xml version="1.0"?><b:Sources xmlns:b="{B_NS}"><b:Tag>bad</b:Tag></b:Sources>"#),
+        format!(r#"<?xml version="1.0"?><b:Sources xmlns:b="{B_NS}"><b:Tag>bad</b:Tag>{chart_violation}</b:Sources>"#),
     );
     conflict.set_doc_rels(custom_xml_rel);
     let r_conflict = validate(&conflict);

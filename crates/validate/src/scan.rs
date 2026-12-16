@@ -4694,9 +4694,10 @@ fn namespace_unresolved(id: &ElemId, declared: &[Vec<String>], extra: &[String])
 /// between a missing attribute, a present target attribute whose XML-delivered value
 /// was resolved within [`GRAMMAR_ATTR_MAX_LEN`] UTF-8 bytes (across ordinary
 /// normalization, character references, and plain-text internal entities of a resolved
-/// DOCTYPE subset), a present target attribute whose value exceeded the bound or could
-/// not be delivered (`ValueUnreadable`), and an attribute with the same local name
-/// whose namespace prefix is unresolved (`IdentityUnresolved`).
+/// DOCTYPE subset), a present target attribute whose value exceeded the bound,
+/// contained a character illegal in XML 1.0, or could not be delivered (`ValueUnreadable`),
+/// and an attribute with the same local name whose namespace prefix is unresolved
+/// (`IdentityUnresolved`).
 fn attr_ns_grammar(
     attrs: &[Attribute],
     res: &NamespaceResolver,
@@ -4708,8 +4709,8 @@ fn attr_ns_grammar(
         rules: "-";
         collections: "type.BTreeMap*1,type.Vec*1";
         scope: "namespaced grammar attribute read over one XML element's attributes and resolved internal entities";
-        loss: "delivered value longer than 8192 UTF-8 bytes across every spelling (literal, character reference, or entity fallback), unresolvable DOCTYPE subset, or nested/markup entity reference (ValueUnreadable); unresolved attribute namespace prefix on matching local name (IdentityUnresolved)";
-        fallback: "distinguishes Missing, Present(delivered value <= 8192 bytes), ValueUnreadable, and IdentityUnresolved without altering pre-existing consumers or setting Incomplete";
+        loss: "delivered value longer than 8192 UTF-8 bytes across every spelling (literal, character reference, or entity fallback), a character illegal in XML 1.0, unresolvable DOCTYPE subset, or nested/markup entity reference (ValueUnreadable); unresolved attribute namespace prefix on matching local name (IdentityUnresolved)";
+        fallback: "distinguishes Missing, Present(delivered value <= 8192 bytes and legal in XML 1.0), ValueUnreadable, and IdentityUnresolved without altering pre-existing consumers or setting Incomplete";
         package_loss: "independent";
     }
 
@@ -4719,8 +4720,8 @@ fn attr_ns_grammar(
             Err(_) => entities.and_then(|decls| delivered_grammar_attribute_value(&a.value, decls)),
         };
         return match delivered {
-            Some(v) => GrammarAttrValue::Present(v),
-            None => GrammarAttrValue::ValueUnreadable,
+            Some(v) if v.chars().all(|c| xml_char_ok(c as u32)) => GrammarAttrValue::Present(v),
+            _ => GrammarAttrValue::ValueUnreadable,
         };
     }
     if attrs.iter().any(|a| {

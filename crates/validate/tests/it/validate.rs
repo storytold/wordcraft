@@ -7079,10 +7079,12 @@ fn doctype_overlapping_header_at_diagram_layout_path_preserves_form_precedence()
         let report = validate(&d);
         assert_eq!(report.verdict, want_verdict, "{doctype}: {report:?}");
         assert_eq!(report.findings.len(), 1, "{doctype}: {report:?}");
-        assert!(
-            report.coverage_notes.iter().all(|n| n == "DTD present in word/diagrams/layout1.xml; grammar checks are incomplete here"),
-            "{doctype}: {report:?}"
-        );
+        let disclosure = "DTD present in word/diagrams/layout1.xml; grammar checks are incomplete here";
+        if doctype.contains("SYSTEM") || doctype.contains("PUBLIC") {
+            assert!(report.coverage_notes.is_empty(), "{doctype}: {:?}", report.coverage_notes);
+        } else {
+            assert_eq!(report.coverage_notes, [disclosure], "{doctype}: {:?}", report.coverage_notes);
+        }
         let f = assert_finding(&report, "XML-DOCTYPE", Some("word/diagrams/layout1.xml"));
         assert_eq!((f.severity, f.evidence), (want_sev, want_ev), "{doctype}: {f:?}");
         assert_eq!(f.message.ends_with("; see corpus/EVIDENCE.md for measured outcomes"), want_suffix, "{doctype}: {}", f.message);

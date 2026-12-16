@@ -448,6 +448,14 @@ def outputs(rows):
     return md,rust
 
 
+def replace_once(source, old, new=''):
+    """Apply one mutation target, refusing a target that is absent or not unique."""
+    count = source.count(old)
+    if count != 1:
+        raise ValueError(f'expected exactly one mutation target, found {count}: {old!r}')
+    return source.replace(old, new, 1)
+
+
 def mutation_cases():
     # Mutate in memory only. Neither repository source nor generated output is rewritten.
     mutations = {
@@ -549,7 +557,7 @@ fn unregistered_registry(graph: &PartGraph) -> bool {
       'R18 fabricated absence': ('package.rs', lambda s: s+'\nfn invented() -> Resolution<()> { Resolution::Absent }'),
       'R18 fabricated completeness': ('package.rs', lambda s: s.replace('Resolution::discovered(canonical(&pkg.entries, name), !pkg.entries_truncated && !pkg.identity_incomplete)', 'Resolution::discovered(canonical(&pkg.entries, name), true)', 1)),
       'R18 Unknown-or-Absent': ('lib.rs', lambda s: s.replace('Resolution::Absent => true,\n                Resolution::Unknown(_) => false,', 'Resolution::Absent | Resolution::Unknown(_) => true,', 1)),
-      'R18 missing Unknown': ('lib.rs', lambda s: s.replace('                Resolution::Unknown(_) => false,\n', '', 1)),
+      'R18 missing Unknown': ('lib.rs', lambda s: replace_once(s, 'if match package::canonical_entry(pkg, target) {\n                Resolution::One(_) => false,\n                Resolution::Absent => true,\n                Resolution::Unknown(_) => false,\n', 'if match package::canonical_entry(pkg, target) {\n                Resolution::One(_) => false,\n                Resolution::Absent => true,\n')),
       'R18 direct state deletion': ('lib.rs', lambda s: s.replace('pkg.entries_truncated || pkg.identity_incomplete', 'pkg.identity_incomplete', 1)),
       'R18 direct state negation': ('lib.rs', lambda s: s.replace('pkg.entries_truncated || pkg.identity_incomplete', '!pkg.entries_truncated || pkg.identity_incomplete', 1)),
       'R18 discovery complete deletion': ('lib.rs', lambda s: s.replace('!pkg.entries_truncated\n        && !pkg.identity_incomplete', '!pkg.identity_incomplete', 1)),
@@ -940,7 +948,7 @@ EXPECTED_REJECTIONS = {
     'R18 fabricated absence': 'package.rs::invented: unauthorized literal Resolution::Absent construction; use discovered with package loss evidence',
     'R18 fabricated completeness': 'package.rs::canonical_entry: literal true is not package completeness evidence',
     'R18 Unknown-or-Absent': 'lib.rs::check_rels: absence polarity: package lookup Unknown must have an explicit separate unguarded arm; catch-all/Absent collapse is forbidden',
-    'R18 missing Unknown': 'lib.rs::grammar_scopes: package Resolution match must explicitly cover One, Absent, Unknown and Ambiguous',
+    'R18 missing Unknown': 'lib.rs::check_rels: package Resolution match must explicitly cover One, Absent, Unknown and Ambiguous',
     'R18 direct state deletion': 'lib.rs::has_unique_rels_owner: entry-loss predicate differs from its named conservative/lookup contract',
     'R18 direct state negation': 'lib.rs::has_unique_rels_owner: entry-loss predicate differs from its named conservative/lookup contract',
     'R18 discovery complete deletion': 'lib.rs::ownership_discovery_complete: entry-loss predicate differs from its named conservative/lookup contract',
