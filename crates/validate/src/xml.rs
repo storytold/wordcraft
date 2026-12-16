@@ -280,6 +280,11 @@ impl<'a> XmlReader<'a> {
         &self.resolver
     }
 
+    /// Byte position where the next event starts in the decoded input.
+    pub(crate) fn buffer_position(&self) -> usize {
+        self.reader.buffer_position() as usize
+    }
+
     pub(crate) fn read_event_into<'b>(&mut self, buf: &'b mut Vec<u8>) -> quick_xml::Result<Event<'b>> {
         observation_contract! {
             rules: "-";

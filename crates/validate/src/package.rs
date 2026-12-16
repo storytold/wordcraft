@@ -10,7 +10,7 @@ use quick_xml::name::{NamespaceResolver, PrefixDeclaration, ResolveResult};
 
 use crate::Acc;
 use crate::resolution::Resolution;
-use crate::scan::ParseGuard;
+use crate::scan::{ParseGuard, has_doctype_opener, parse_doctype_entities};
 
 /// The main document part's content type (ECMA-376 Part 1 §11.3.10).
 pub(crate) const MAIN_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
@@ -2059,6 +2059,7 @@ fn parse_opc_children(
         if !guard.tick() {
             return (false, false);
         }
+        let offset = reader.buffer_position();
         let Ok(event) = reader.read_event_into(&mut buf) else { return (false, false) };
         let opens = matches!(event, Event::Start(_));
         match event {
@@ -2118,7 +2119,7 @@ fn parse_opc_children(
             // that this walk does not traverse.
             Event::DocType(e) => {
                 inventory_complete = false;
-                unknown_namespace |= !crate::scan::parse_doctype_entities(e.as_ref(), 4096).0.is_complete();
+                unknown_namespace |= !parse_doctype_entities(e.as_ref(), 4096, has_doctype_opener(text, offset)).0.is_complete();
             }
             Event::Eof => return (depth == 0 && !unknown_namespace, depth == 0 && roots == 1 && valid_root && inventory_complete),
         }
@@ -2383,6 +2384,14 @@ fn attr_plain(e: &BytesStart, name: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     include!("zip_name_tests.rs");
+
+    #[test]
+    fn doctype_entities_with_malformed_opener_leave_opc_traversal_incomplete() {
+        let xml = r#"<!--prolog--><!doctype SYSTEM [<!ENTITY e 'v'>]><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#;
+        let mut guard = ParseGuard::new(10, 10);
+        let (complete, _) = parse_opc_children(xml, b"Types", b"http://schemas.openxmlformats.org/package/2006/content-types", &mut guard, |_| true);
+        assert!(!complete);
+    }
 
     fn aligned(names: &[&str], target: &str, entries_complete: bool) -> String {
         let entries: Vec<Entry> = names.iter().map(|n| blank_entry((*n).to_string(), false)).collect();

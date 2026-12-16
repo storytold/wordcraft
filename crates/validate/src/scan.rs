@@ -918,9 +918,7 @@ pub(crate) fn doctype_in_prolog(text: &str) -> Option<DoctypeForm> {
         match reader.read_event() {
             Ok(Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::Text(_)) => {}
             Ok(Event::DocType(decl)) => {
-                // The reader accepts a case-insensitive keyword. XML requires the exact keyword
-                // followed by XML whitespace.
-                if !matches!(text.as_bytes()[offset..].strip_prefix(b"<!DOCTYPE"), Some([b' ' | b'\t' | b'\r' | b'\n', ..])) {
+                if !has_doctype_opener(text, offset) {
                     return None;
                 }
                 let form = std::str::from_utf8(&decl).map_or(DoctypeForm::Other, doctype_form);
@@ -929,6 +927,13 @@ pub(crate) fn doctype_in_prolog(text: &str) -> Option<DoctypeForm> {
             _ => return None,
         }
     }
+}
+
+/// Check the source at the reader's event start. The event omits the opener, which the
+/// reader can accept with different casing or without the required XML whitespace.
+pub(crate) fn has_doctype_opener(text: &str, offset: usize) -> bool {
+    let tail = text.as_bytes().get(offset..).and_then(|source| source.strip_prefix(b"<!DOCTYPE"));
+    matches!(tail, Some([b' ' | b'\t' | b'\r' | b'\n', ..]))
 }
 
 fn xml_space(ch: char) -> bool {
@@ -1144,6 +1149,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
             break;
         }
         events += 1;
+        let offset = reader.buffer_position();
         match reader.read_event_into(&mut buf) {
             // The per-element declaration cap is our reader's limit, not a property of the document.
             Err(quick_xml::Error::Namespace(NamespaceError::TooManyDeclarations(cap))) => {
@@ -1309,7 +1315,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 }
                 doctype_seen = true;
-                let (declared, decl_texts) = parse_doctype_entities(e.as_ref(), acc.limits.facts);
+                let (declared, decl_texts) = parse_doctype_entities(e.as_ref(), acc.limits.facts, has_doctype_opener(text, offset));
                 complete_entities = declared.into_complete_set();
                 entity_decls = decl_texts;
             }
@@ -4563,7 +4569,7 @@ fn find_decl_end(bytes: &[u8], start: usize) -> Option<usize> {
 /// Extract declared general entities and their replacement text from a part's DOCTYPE internal subset.
 /// Returns an incomplete `Observed` when an external subset, parameter entity,
 /// external general entity, or declaration budget prevents full resolution.
-pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSet<String>>, BTreeMap<String, String>) {
+pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize, exact_opener: bool) -> (Observed<HashSet<String>>, BTreeMap<String, String>) {
     observation_contract! {
         rules: "-";
         collections: "access.invalidate*2,parser.parse_doctype_entities*1,type.BTreeMap*5,type.HashSet*5,type.Observed*6";
@@ -4592,15 +4598,9 @@ pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSe
         i += 1;
     }
     let header = open_bracket.and_then(|idx| text.get(..idx)).unwrap_or(text.as_ref());
-    // A keyword-shaped root name is not an external identifier. Preserve the existing
-    // conservative scan for all remaining header tokens, including malformed headers.
-    let header_tail = header.trim_start_matches(xml_space);
-    let header_tail = match header_tail.find(|ch: char| ch.is_ascii_whitespace()) {
-        Some(end) if matches!(&header_tail[..end], "SYSTEM" | "PUBLIC") => &header_tail[end..],
-        None if matches!(header_tail, "SYSTEM" | "PUBLIC") => "",
-        _ => header,
-    };
-    if quote.is_some() || has_unquoted_keyword(header_tail, "SYSTEM") || has_unquoted_keyword(header_tail, "PUBLIC") {
+    // A keyword can stand alone as the root name before a subset in a correctly spelled declaration.
+    let keyword_root = exact_opener && open_bracket.is_some() && matches!(header.trim_matches(xml_space), "SYSTEM" | "PUBLIC");
+    if quote.is_some() || (!keyword_root && (has_unquoted_keyword(header, "SYSTEM") || has_unquoted_keyword(header, "PUBLIC"))) {
         let mut obs = Observed::complete(HashSet::new());
         obs.invalidate("external DOCTYPE subset");
         return (obs, BTreeMap::new());
@@ -4703,7 +4703,7 @@ pub(crate) fn expand_content_entities(text: &str) -> Option<String> {
         let at = usize::try_from(reader.buffer_position()).ok()?;
         match reader.read_event_into(&mut buf).ok()? {
             Event::DocType(e) => {
-                let (declared, entities) = parse_doctype_entities(e.as_ref(), 4096);
+                let (declared, entities) = parse_doctype_entities(e.as_ref(), 4096, has_doctype_opener(text, at));
                 if !declared.is_complete() {
                     return None;
                 }
@@ -6089,14 +6089,91 @@ fn attrs_of<'a>(e: &'a BytesStart<'_>) -> Option<Vec<Attribute<'a>>> {
 mod tests {
     use super::*;
 
+    fn read_doctype_entities(xml: &str) -> (Observed<HashSet<String>>, BTreeMap<String, String>) {
+        let mut reader = quick_xml::Reader::from_str(xml);
+        let Event::DocType(decl) = reader.read_event().expect("DOCTYPE event") else { panic!("missing DOCTYPE") };
+        parse_doctype_entities(decl.as_ref(), 10, has_doctype_opener(xml, 0))
+    }
+
+    fn assert_doctype_entities_discarded(xml: &str) {
+        let (declared, replacements) = read_doctype_entities(xml);
+        assert!(!declared.is_complete(), "unexpected complete entity set for {xml:?}");
+        assert!(declared.prefix().is_empty(), "unexpected entity names for {xml:?}");
+        assert!(replacements.is_empty(), "unexpected replacements for {xml:?}");
+    }
+
+    fn assert_unresolved_doctype_reference(xml: &str) {
+        let mut acc = Acc::with_limits(crate::Limits::default());
+        let scanned = scan_part("word/document.xml", xml, PartRole::Main, &mut acc);
+        assert!(scanned.malformed.is_none(), "unexpected XML error for {xml:?}: {:?}", scanned.malformed);
+        assert!(acc.finish().coverage_notes.iter().any(|note| note.contains("unresolvable DOCTYPE subset")), "missing coverage note for {xml:?}");
+    }
+
+    #[test]
+    fn doctype_entities_reject_rootless_system_literal() {
+        let xml = "<!DOCTYPE SYSTEM 'urn:x' [<!ENTITY e 'v'>]><r>&e;</r>";
+        assert_doctype_entities_discarded(xml);
+        assert!(expand_content_entities(xml).is_none());
+        assert_unresolved_doctype_reference("<!DOCTYPE SYSTEM 'urn:x' [<!ENTITY e 'v'>]><r>&missing;</r>");
+    }
+
+    #[test]
+    fn doctype_entities_reject_rootless_public_literals() {
+        assert_doctype_entities_discarded("<!DOCTYPE PUBLIC 'id' 'u'><r/>");
+    }
+
+    #[test]
+    fn doctype_entities_reject_parameter_reference_in_header() {
+        assert_doctype_entities_discarded("<!DOCTYPE PUBLIC %p; [<!ENTITY e 'v'>]><r/>");
+    }
+
+    #[test]
+    fn doctype_entities_reject_extra_name_in_header() {
+        assert_doctype_entities_discarded("<!DOCTYPE SYSTEM junk [<!ENTITY e 'v'>]><r/>");
+    }
+
+    #[test]
+    fn doctype_entities_reject_comment_in_header() {
+        assert_doctype_entities_discarded("<!DOCTYPE SYSTEM <!--comment--> [<!ENTITY e 'v'>]><r/>");
+    }
+
+    #[test]
+    fn doctype_entities_reject_form_feed_in_header() {
+        assert_doctype_entities_discarded("<!DOCTYPE SYSTEM\x0c[<!ENTITY e 'v'>]><r/>");
+        assert_doctype_entities_discarded("<!DOCTYPE SYSTEM\x0c'urn:x' [<!ENTITY e 'v'>]><r/>");
+    }
+
+    #[test]
+    fn doctype_entities_discard_names_and_replacements_from_invalid_header() {
+        assert_doctype_entities_discarded("<!DOCTYPE SYSTEM junk [<!ENTITY e 'v'>%p;]><r/>");
+    }
+
+    #[test]
+    fn doctype_entities_require_an_internal_subset_for_keyword_roots() {
+        assert_doctype_entities_discarded("<!DOCTYPE SYSTEM><SYSTEM/>");
+        assert_doctype_entities_discarded("<!DOCTYPE PUBLIC><PUBLIC/>");
+    }
+
+    #[test]
+    fn doctype_entities_reject_missing_opener_space() {
+        let xml = "<!DOCTYPESYSTEM [<!ENTITY e 'v'>]><SYSTEM>&e;</SYSTEM>";
+        assert_unresolved_doctype_reference(xml);
+        assert!(expand_content_entities(xml).is_none());
+    }
+
+    #[test]
+    fn doctype_entities_reject_lowercase_opener() {
+        let xml = "<!doctype SYSTEM [<!ENTITY e 'v'>]><SYSTEM>&e;</SYSTEM>";
+        assert_unresolved_doctype_reference(xml);
+        assert!(expand_content_entities(xml).is_none());
+    }
+
     #[test]
     fn doctype_entities_collect_keyword_named_roots() {
         for root in ["SYSTEM", "PUBLIC"] {
             for spacing in ["", " ", "\t\r\n"] {
                 let xml = format!(r#"<!DOCTYPE {root}{spacing}[<!ENTITY example "value">]><{root}/>"#);
-                let mut reader = quick_xml::Reader::from_str(&xml);
-                let Event::DocType(decl) = reader.read_event().expect("DOCTYPE event") else { panic!("missing DOCTYPE") };
-                let (declared, replacements) = parse_doctype_entities(decl.as_ref(), 10);
+                let (declared, replacements) = read_doctype_entities(&xml);
                 assert!(declared.is_complete(), "root {root:?} with spacing {spacing:?} must be complete");
                 assert!(declared.prefix().contains("example"), "root {root:?} must collect its entity");
                 assert_eq!(replacements.get("example").map(String::as_str), Some("value"));
@@ -6110,9 +6187,7 @@ mod tests {
             for external in [r#"SYSTEM "urn:x""#, r#"PUBLIC "public-id" "urn:x""#] {
                 for subset in ["", r#" [<!ENTITY example "value">]"#] {
                     let xml = format!("<!DOCTYPE {root} {external}{subset}><{root}/>");
-                    let mut reader = quick_xml::Reader::from_str(&xml);
-                    let Event::DocType(decl) = reader.read_event().expect("DOCTYPE event") else { panic!("missing DOCTYPE") };
-                    let (declared, replacements) = parse_doctype_entities(decl.as_ref(), 10);
+                    let (declared, replacements) = read_doctype_entities(&xml);
                     assert!(!declared.is_complete(), "{root:?} with {external:?} must remain incomplete");
                     assert!(declared.prefix().is_empty());
                     assert!(replacements.is_empty());
