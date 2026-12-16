@@ -252,6 +252,8 @@ impl WordApp {
         }
         if id == "review.resolveComment" {
             self.save_comment_drafts_before_resolve(&params)?;
+        } else if id == "review.resolveAllComments" && self.session.why_disabled(id).is_none() {
+            panes::flush_comment_drafts(self)?;
         }
         if id == "file.close" {
             return self.close_document(&params);

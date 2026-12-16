@@ -37,6 +37,8 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         CommandSpec::new("review.resolveComment", "Resolve", "Review › Comments", resolve_comment)
             .params(r#"{"id"?: non-negative 32-bit JSON integer (a comment or reply; omit to use the caret), "value"?: bool (omit to toggle the whole thread)}"#),
+        CommandSpec::new("review.resolveAllComments", "Resolve All Comments", "Review › Comments", comments::resolve_all_comments)
+            .when(|s| comments_change(s).or_else(|| s.doc.comments.values().all(|c| c.resolved).then_some("no open comments"))),
         CommandSpec::new("review.nextComment", "Next", "Review › Comments", |s, _| nav_comment(s, 1)).pure(),
         CommandSpec::new("review.previousComment", "Previous", "Review › Comments", |s, _| nav_comment(s, -1)).pure(),
         CommandSpec::new("review.comments", "Show Comments", "Review › Comments", list_comments).pure(),

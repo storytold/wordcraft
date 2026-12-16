@@ -258,7 +258,9 @@ fn run_parked_command(session: &mut Session, parked: Option<&mut Parked>, comman
     if command == "review.resolveComment"
         && let Ok(target) = wordcraft_engine::cmd::review::resolve_comment_target(session, params)
     {
-        crate::panes::flush_parked_comment_drafts(session, parked, target);
+        let _ = crate::panes::flush_parked_comment_drafts(session, parked, Some(target));
+    } else if command == "review.resolveAllComments" && session.why_disabled(command).is_none() {
+        crate::panes::flush_parked_comment_drafts(session, parked, None).map_err(wordcraft_engine::CmdError::Failed)?;
     }
     let result = session.run(command, params);
     crate::panes::reconcile_comment_draft(&session.doc, &mut parked.comments, &mut parked.comment_draft_id);
