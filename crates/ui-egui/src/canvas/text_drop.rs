@@ -34,6 +34,9 @@ pub(crate) struct TextDrop {
     carried: BTreeSet<u32>,
     /// The selection that was picked up: a release moves it only while it is still the selection.
     held: (Pos, Pos),
+    /// What it held then: an edit during the drag (an agent's, say) that replaced it, even within
+    /// the same ends, leaves nothing to move, so the release moves nothing.
+    picked: wordcraft_doc::edit::Fragment,
 }
 
 impl CanvasState {
@@ -79,6 +82,7 @@ pub(super) fn on_selected_text(app: &WordApp, layout: &DocLayout, page: usize, x
 pub(super) fn hold(app: &mut WordApp, at: Pos, page: usize, mods: egui::Modifiers) {
     app.canvas.column_drag = None;
     let mac = mac(app);
+    let (a, b) = app.session.sel.ordered();
     app.canvas.text_drop = Some(TextDrop {
         at,
         page,
@@ -87,7 +91,8 @@ pub(super) fn hold(app: &mut WordApp, at: Pos, page: usize, mods: egui::Modifier
         to: None,
         copy: copy_key(mods, mac),
         carried: BTreeSet::new(),
-        held: app.session.sel.ordered(),
+        held: (a.clone(), b.clone()),
+        picked: app.session.doc.copy_range(&a, &b),
     });
     app.session.set_page_hint(page);
 }
@@ -154,8 +159,9 @@ pub(super) fn release(app: &mut WordApp, p: Pos2, mods: egui::Modifiers, view: e
         return true;
     }
     // Let go over the ruler, the ribbon, a pane or outside the window: nothing moves. Nor does it
-    // when the selection changed during the drag (Shift+arrow): the text picked up is not selected.
-    if !view.contains(p) || app.session.sel.ordered() != d.held {
+    // when the selection changed during the drag (Shift+arrow), or what it holds did: the text
+    // picked up is not selected any more.
+    if !view.contains(p) || app.session.sel.ordered() != d.held || app.session.doc.copy_range(&d.held.0, &d.held.1) != d.picked {
         return true;
     }
     match d.to {

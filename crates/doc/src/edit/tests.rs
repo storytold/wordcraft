@@ -1041,6 +1041,37 @@ fn a_whole_insert_fails_before_inserting_where_a_text_box_would_be_left_empty() 
     assert_ne!(d.body, before);
 }
 
+/// A document whose first paragraph holds a text box with `depth` boxes nested in one another.
+fn nested_boxes(depth: usize) -> Document {
+    let mut d = doc(&["x"]);
+    let mut inner = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("deepest", CharProps::default()))]);
+    for _ in 1..depth {
+        let mut p = Paragraph::with_text("box", CharProps::default());
+        p.insert_object(p.len(), box_shape(Some(inner)), &CharProps::default()).unwrap();
+        inner = d.add_part(PartKind::TextBox, vec![para_block(p)]);
+    }
+    let Some(Block::Para(p)) = d.body.first_mut().map(Arc::make_mut) else { panic!("a paragraph") };
+    p.insert_object(p.len(), box_shape(Some(inner)), &CharProps::default()).unwrap();
+    d
+}
+
+#[test]
+fn a_whole_insert_fails_where_a_text_box_is_nested_past_the_copy_depth() {
+    let fits = MAX_BOX_DEPTH;
+    for (depth, ok) in [(fits, true), (fits + 1, false)] {
+        let mut d = nested_boxes(depth);
+        let end = d.body[0].as_para().unwrap().len();
+        let frag = d.copy_range(&Pos::body(0, 0), &Pos::body(0, end));
+        let before = d.body.clone();
+        let r = d.insert_fragment_whole(&Pos::body(0, 0), &frag, false);
+        assert_eq!(r.is_ok(), ok, "{depth} boxes deep: {r:?}");
+        if !ok {
+            assert!(r.unwrap_err().to_string().contains("left empty"));
+            assert_eq!(d.body, before, "nothing inserted");
+        }
+    }
+}
+
 #[test]
 fn notes_that_use_up_the_copy_limit_leave_body_text_boxes_their_stories() {
     // Notes and body each get their own copy limit, on both adoption paths (#9937).

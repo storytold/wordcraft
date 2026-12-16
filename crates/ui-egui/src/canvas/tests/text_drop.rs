@@ -187,6 +187,21 @@ fn a_selection_changed_during_the_drag_is_not_moved() {
     assert_eq!(body(&h), "The quick brown fox jumps");
 }
 
+/// The selected text was replaced during the drag (by an agent, say) and the same ends selected
+/// again: the release moves nothing, since what was picked up is gone.
+#[test]
+fn selected_text_replaced_during_the_drag_is_not_moved() {
+    let mut h = window();
+    let (from, to) = (at_off(&mut h, 6), at_off(&mut h, 16));
+    press_drag(&mut h, from, to, egui::Modifiers::NONE, |h| {
+        let s = &mut h.state_mut().session;
+        s.run("text.insert", &json!({"text": "slow! "})).unwrap();
+        s.run("select.range", &json!({"anchor": Pos::body(0, 4), "focus": Pos::body(0, 10)})).unwrap();
+        h.app_frame();
+    });
+    assert_eq!(body(&h), "The slow! brown fox jumps");
+}
+
 /// The window on a line whose word "picture" is selected over a Behind Text picture, the
 /// picture's position and the offset of the line's text.
 fn over_a_behind_text_picture() -> (H, Pos, usize) {

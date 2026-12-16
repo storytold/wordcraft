@@ -335,6 +335,8 @@ struct BoxBudget {
     costs: BTreeMap<u32, usize>,
     /// Boxes left without a story because the paste's budget couldn't hold theirs.
     skipped: usize,
+    /// Boxes left without a story because they sit more than [`MAX_BOX_DEPTH`] boxes deep.
+    too_deep: usize,
     alloc: BoxAllocFailures,
     /// A box the fragment has no story for may show this document's story of that id (a
     /// fragment copied from this document without its parts). Off for another document's
@@ -562,6 +564,7 @@ impl BoxBudget {
             active: Vec::new(),
             costs: BTreeMap::new(),
             skipped: 0,
+            too_deep: 0,
             alloc: BoxAllocFailures::default(),
             local: true,
             links: None,
@@ -2014,7 +2017,12 @@ impl Document {
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
-        if depth >= MAX_BOX_DEPTH || budget.active.contains(&old) {
+        if depth >= MAX_BOX_DEPTH {
+            budget.too_deep = budget.too_deep.saturating_add(1);
+            return None;
+        }
+        // A box inside the story it shows: the source shows nothing there either.
+        if budget.active.contains(&old) {
             return None;
         }
         if budget.stories == 0 {
@@ -2314,10 +2322,12 @@ impl Document {
         if let Some(links) = budget.links.take() {
             links.finish(self);
         }
-        let empty = budget.skipped.saturating_add(budget.alloc.failed);
+        let empty = budget.skipped.saturating_add(budget.alloc.failed).saturating_add(budget.too_deep);
         if whole && empty > 0 {
             let noun = if empty == 1 { "text box" } else { "text boxes" };
-            return Err(DocError::Invalid(format!("{empty} {noun} would be left empty: more than one paste can copy")));
+            return Err(DocError::Invalid(format!(
+                "{empty} {noun} would be left empty: more than one paste can copy, or nested more than {MAX_BOX_DEPTH} deep"
+            )));
         }
         if budget.skipped > 0 {
             // Once per paste, not once per box (review of #3874).
