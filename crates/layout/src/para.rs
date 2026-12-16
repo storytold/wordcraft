@@ -28,6 +28,8 @@ mod proof;
 mod tabs;
 
 pub use bidi::{bidi_levels, visual_order};
+#[cfg(test)]
+pub(crate) use builder::is_times_twin;
 pub(crate) use builder::{cluster_face, draws_all, left_out};
 #[cfg(test)]
 use chars::{MISSING_ROMAN_FONT, lookup_family};
@@ -42,6 +44,8 @@ pub use grid::{Exclusion, Grid, is_east_asian};
 use lines::break_lines;
 pub(crate) use lines::takes_room;
 pub use model::{CellText, ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, Line, LineEnd, PARA_MARK_WIDTH, ParaEnv, RubyLayout, StyleRun, VisCl};
+#[cfg(test)]
+pub(crate) use paragraph::glue_objects;
 pub use paragraph::layout_para;
 #[cfg(test)]
 pub(crate) use paragraph::word_widths;
@@ -60,7 +64,7 @@ pub struct ParaLayout {
     /// Fonts the shown text (and list label) asks for that aren't installed, each with a face
     /// it was drawn in instead: a substitute or a fallback face covering its characters.
     pub substituted: Vec<(String, FaceRef)>,
-    pub(crate) metric_notices: Vec<crate::substituted::MetricNotices>,
+    pub(crate) font_notices: Vec<crate::substituted::FontNotices>,
     pub styles: Vec<StyleRun>,
     pub glyphs: Vec<Glyph>,
     pub clusters: Vec<Cluster>,
@@ -582,7 +586,7 @@ mod tests {
         crate::test_fonts();
         let chr = CharProps { font: Some("Source Sans 3".into()), size: Some(12.0), ..Default::default() };
         let mut d = Document::new();
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let fields = FieldCtx::default();
         let env = ParaEnv {
             doc: &d,

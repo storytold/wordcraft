@@ -27,6 +27,8 @@ mod prefs;
 
 #[cfg(test)]
 pub(crate) use commands::works_without_document;
+#[cfg(test)]
+pub(crate) use control::bind_agent_roots;
 
 /// WordCraft's own sizes over the size set. The display role is the File pages' titles (Info, Open, Print,
 /// Options…), production's 26 pt semibold over its 15 pt section headings; the suite's display size (38 pt) is a
@@ -90,6 +92,7 @@ impl WordApp {
             equation_symbol_set,
             md_source_visit,
             more_colors,
+            shared_selection,
             tab,
             backstage,
             backstage_page,
@@ -102,6 +105,7 @@ impl WordApp {
             host: std::sync::Arc::new(craft::host::Host::builder(super::APP).i18n(i18n::catalogs()).lang(craft::i18n::Lang::EN).build()),
             settings: None,
             settings_notices: Default::default(),
+            recent_details: Default::default(),
             command_catalog: None,
             command_catalog_mac: cfg!(target_os = "macos"),
             command_catalog_lang: "",
@@ -112,6 +116,7 @@ impl WordApp {
             search_cache: None,
             fonts_frames: 0,
             clipboard_published: false,
+            primary_published: 0,
             printing: Default::default(),
             print_feedback_seen: None,
             print_gen: 0,
@@ -191,6 +196,7 @@ impl WordApp {
             equation_symbol_set,
             md_source_visit,
             more_colors,
+            shared_selection,
         }
     }
 
@@ -425,6 +431,9 @@ impl WordApp {
     /// Read Aloud, its file dialog, AutoSave of its document. Runs in [`WordApp::logic`] for the
     /// active window and, with native windows, as each window draws.
     pub(crate) fn window_work(&mut self, ctx: &egui::Context) {
+        if crate::keys::mod_shift_v_key_pressed(ctx) {
+            self.canvas.mod_shift_v_pressed = true;
+        }
         crate::windows::arrange::poll(self, ctx);
         if self.windows.native() {
             let doc = self.session.document_id();
@@ -460,6 +469,14 @@ impl WordApp {
         }
     }
 
+    /// Whether a popup or modal takes keys over the drawn window. A document window's own layer
+    /// takes keys as a focus scope, so it alone must not count: Escape would never leave Focus in
+    /// any window but the root's.
+    fn overlay_over_window(&self, ctx: &egui::Context) -> bool {
+        use craft::ui::runtime::overlay::{OpenFilter, any_open, top};
+        any_open(ctx, OpenFilter::Keys) && top(ctx) != Some(self.windows.shown_layer())
+    }
+
     /// Lay out the drawn window. A command that brings another window's state in (New, Open,
     /// Switch Windows) ends this window's drawing for the frame: the rest would be the other
     /// window's.
@@ -471,7 +488,7 @@ impl WordApp {
         self.escape_free = self.dialog_host.is_empty()
             && !self.ui.backstage
             && !self.keytips_active
-            && !craft::ui::runtime::overlay::any_open(&ctx, craft::ui::runtime::overlay::OpenFilter::Keys)
+            && !self.overlay_over_window(&ctx)
             && !crate::chrome::search::is_open(self);
         // A failed Recent open, or a failed Save As, is news only until File closes (#2938).
         if !self.ui.backstage {
@@ -487,6 +504,8 @@ impl WordApp {
             crate::keys::window_cancel(self, &ctx);
         }
         if !moved(self) {
+            // Publish settled non-empty selections to the primary selection (#6473).
+            crate::system_clipboard::share_selection(self, &ctx);
             self.frame_ms = monotonic_ms() - t0;
             // Typing and formatting land here, after `logic` has reported.
             self.report_dirty();
