@@ -1120,7 +1120,8 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
         return None;
     }
     let text = to_linear(&region);
-    if !latex && !builds(&text) {
+    // Text the parser would not read all of is left as typed rather than cut short.
+    if (!latex && !builds(&text)) || text.chars().nth(crate::math_linear::MAX_PARSE_CHARS).is_some() {
         tidy(root);
         return None;
     }
@@ -1731,6 +1732,20 @@ mod tests {
         build_up(&mut eq, &end, false).expect("builds after the formatted run");
         assert_eq!(eq.get(..2), Some(&[MNode::Run(MRun { brk: Some(1), ..MRun::new("=a") }), MNode::Run(red)][..]), "{eq:#?}");
         assert!(matches!(eq.last(), Some(MNode::Frac { .. })), "{eq:#?}");
+    }
+
+    /// Text longer than the parsers read is not built up over: none of it is lost, after a manual
+    /// break or not, in linear format or LaTeX.
+    #[test]
+    fn build_up_keeps_text_longer_than_the_parser_reads() {
+        let long = "a".repeat(20_000);
+        for (brk, latex, tail) in [(Some(1), false, "+x/y"), (None, false, "+x/y"), (Some(1), true, "+\\frac{x}{y}")] {
+            let mut eq = vec![MNode::Run(MRun { brk, ..MRun::new("=") }), MNode::Run(MRun::new(format!("{long}{tail}")))];
+            let typed = lin(&eq);
+            let end = MathPos::new(vec![], units(&eq));
+            build_up(&mut eq, &end, latex);
+            assert_eq!(lin(&eq), typed, "brk {brk:?}, latex {latex}");
+        }
     }
 
     #[test]
