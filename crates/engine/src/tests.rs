@@ -14,6 +14,7 @@ use crate::{Session, cmd};
 mod bidi;
 mod documents;
 mod find_apostrophes;
+mod find_paragraphs;
 mod find_refresh;
 mod fit_one_page;
 mod font_sizes;
@@ -1641,6 +1642,51 @@ fn find_replace() {
     assert_eq!(text(&s), "fox dog fox\nCat bird");
     let r = run(&mut s, "edit.find", json!({"text": "\\b\\w{3}\\b", "regex": true, "matchCase": false}));
     assert_eq!(r["count"], 4);
+}
+
+#[test]
+fn replace_all_refuses_unknown_parameters_before_editing() {
+    let original = "cedar Cedar maple";
+    let mut fresh = Session::new(wordcraft_doc::Document::from_text(original));
+    let selection = fresh.sel.clone();
+    let undo = fresh.undo_mark();
+    let err = fresh.run("edit.replaceAll", &json!({"text": "cedar", "with": "birch", "matchcase": true})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(msg) if msg == "unknown parameter `matchcase`"));
+    assert_eq!(text(&fresh), original);
+    assert_eq!(fresh.sel, selection);
+    assert_eq!(fresh.undo_mark(), undo);
+    assert!(!fresh.dirty);
+    assert!(fresh.find.query.is_empty() && fresh.find.replace.is_empty());
+
+    let default = run(&mut fresh, "edit.replaceAll", json!({"text": "cedar", "with": "birch"}));
+    assert_eq!(default["replaced"], 2);
+    assert_eq!(text(&fresh), "birch birch maple");
+
+    let mut exact = Session::new(wordcraft_doc::Document::from_text(original));
+    let case_sensitive = run(&mut exact, "edit.replaceAll", json!({"text": "cedar", "with": "birch", "matchCase": true}));
+    assert_eq!(case_sensitive["replaced"], 1);
+    assert_eq!(text(&exact), "birch Cedar maple");
+}
+
+#[test]
+fn replace_all_keeps_the_retained_search_after_refusing_a_typo() {
+    let original = "cedar Cedar maple";
+    let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "cedar", "matchCase": true}))["count"], 1);
+    let selection = s.sel.clone();
+    let undo = s.undo_mark();
+    let err = s.run("edit.replaceAll", &json!({"text": "maple", "with": "oak", "matchCase": false, "matchcase": true})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(msg) if msg == "unknown parameter `matchcase`"));
+    assert_eq!(text(&s), original);
+    assert_eq!(s.sel, selection);
+    assert_eq!(s.undo_mark(), undo);
+    assert!(!s.dirty);
+    assert_eq!(s.find.query, "cedar");
+    assert!(s.find.match_case && s.find.replace.is_empty());
+
+    let retained = run(&mut s, "edit.replaceAll", json!({"with": "birch"}));
+    assert_eq!(retained["replaced"], 1);
+    assert_eq!(text(&s), "birch Cedar maple");
 }
 
 #[test]

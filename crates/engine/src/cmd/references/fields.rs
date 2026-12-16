@@ -29,10 +29,10 @@ pub const CHAPTER_SEPARATORS: [&str; 5] = ["-", ".", ":", "\u{2014}", "\u{2013}"
 /// a chapter number (`STYLEREF n \s` and a separator) and a `SEQ label \* format \s n` number
 /// (ECMA-376 §17.16.5.56, §17.16.5.59).
 pub(super) fn caption(s: &mut Session, v: &Value) -> CmdResult {
-    let (story, at) = caption_site(s, v);
+    let placement = caption_placement(s, v);
     let text = p::str(v, "text").unwrap_or("");
     crate::cmd::para::ensure_builtin_style(s, "Caption");
-    s.doc.insert_block(story, &at, Block::Para(caption_paragraph(v, text)?))?;
+    let (story, at) = insert_caption(&mut s.doc, &placement, caption_paragraph(v, text)?)?;
     update_seq(s)?;
     let off = s.doc.para(story, &at).map_or(0, |p| p.len());
     s.sel = Selection::caret(Pos { story, path: at, off });
@@ -41,9 +41,9 @@ pub(super) fn caption(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Number a prospective caption at its insertion site without changing the document or selection.
 pub fn caption_preview(s: &Session, v: &Value) -> Result<String, CmdError> {
-    let (story, at) = caption_site(s, v);
+    let placement = caption_placement(s, v);
     let mut doc = s.doc.clone();
-    doc.insert_block(story, &at, Block::Para(caption_paragraph(v, "")?))?;
+    let (story, at) = insert_caption(&mut doc, &placement, caption_paragraph(v, "")?)?;
     update_seq_in(&mut doc)?;
     Ok(doc.para(story, &at).map_or_else(String::new, Paragraph::plain_text))
 }
@@ -91,6 +91,80 @@ fn caption_site(s: &Session, v: &Value) -> (StoryRef, Path) {
         }
     };
     (f.story, at)
+}
+
+#[derive(Clone)]
+enum CaptionPlacement {
+    Block { story: StoryRef, at: Path },
+    InlinePictureAtStart { story: StoryRef, paragraph: Path, split_after: usize, above: bool },
+}
+
+fn caption_placement(s: &Session, v: &Value) -> CaptionPlacement {
+    let above = p::str(v, "position") == Some("above");
+    // The verified inline case is a selected picture at the start of a body paragraph. Keep the
+    // existing placement for other objects and leave mid-paragraph semantics to a separate check.
+    if let Some((pos, InlineObject::Image { float, .. })) = crate::cmd::objects::object_selection(s)
+        && pos.story == StoryRef::Body
+        && pos.path.depth() == 0
+        && pos.off == 0
+        && float.wrap == wordcraft_doc::para::Wrap::Inline
+    {
+        return CaptionPlacement::InlinePictureAtStart {
+            story: pos.story,
+            paragraph: pos.path,
+            split_after: wordcraft_doc::para::OBJ.len_utf8(),
+            above,
+        };
+    }
+    let (story, at) = caption_site(s, v);
+    CaptionPlacement::Block { story, at }
+}
+
+fn insert_caption(doc: &mut wordcraft_doc::Document, placement: &CaptionPlacement, mut caption: Paragraph) -> Result<(StoryRef, Path), CmdError> {
+    match placement {
+        CaptionPlacement::Block { story, at } => {
+            doc.insert_block(*story, at, Block::Para(caption))?;
+            Ok((*story, at.clone()))
+        }
+        CaptionPlacement::InlinePictureAtStart { story, paragraph, above: true, .. } => {
+            caption.props.keep_next = Some(true);
+            doc.insert_block(*story, paragraph, Block::Para(caption))?;
+            Ok((*story, paragraph.clone()))
+        }
+        CaptionPlacement::InlinePictureAtStart { story, paragraph, split_after, above: false } => {
+            let has_tail = doc.para(*story, paragraph).is_some_and(|p| p.len() > *split_after);
+            // The tail continues this paragraph, so do not repeat its break before the picture.
+            // Resolve first to cover a break inherited from the paragraph's style too.
+            let tail_needs_page_break_override =
+                has_tail && doc.para(*story, paragraph).is_some_and(|p| doc.styles.resolve_para(&p.props).page_break_before);
+            // Likewise the tail is not a new list item: the split copies the numbering, which
+            // would renumber every later item of the list.
+            let tail_needs_numbering_override = has_tail
+                && doc
+                    .para(*story, paragraph)
+                    .is_some_and(|p| p.props.numbering.or_else(|| doc.styles.resolve_para(&p.props).numbering).is_some_and(|n| n.num != 0));
+            let at = if has_tail {
+                doc.split_paragraph(&Pos { story: *story, path: paragraph.clone(), off: *split_after })?.path
+            } else {
+                paragraph.with_last(paragraph.last().saturating_add(1))
+            };
+            if tail_needs_page_break_override || tail_needs_numbering_override {
+                let tail = doc.para_mut(*story, &at)?;
+                if tail_needs_page_break_override {
+                    tail.props.page_break_before = Some(false);
+                }
+                if tail_needs_numbering_override {
+                    tail.props.numbering = Some(wordcraft_doc::props::NumRef { num: 0, level: 0 });
+                }
+                tail.touch();
+            }
+            let picture = doc.para_mut(*story, paragraph)?;
+            picture.props.keep_next = Some(true);
+            picture.touch();
+            doc.insert_block(*story, &at, Block::Para(caption))?;
+            Ok((*story, at))
+        }
+    }
 }
 
 /// Renumber the body's SEQ fields in document order, honouring `\* format`, `\s level` (restart
