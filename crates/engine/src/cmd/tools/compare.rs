@@ -12,14 +12,18 @@ pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), 
 
 /// The document `v` names at `path_key`: the file there, or its bytes (base64 in `data_key`) with
 /// `path_key` only naming them for their format, as `file.open` takes a file from a page with no
-/// file system (#10969). None when neither is given.
-fn given_document(v: &Value, path_key: &str, data_key: &str) -> Result<Option<Document>, CmdError> {
+/// file system (#10969). Empty bytes are an empty file, a new blank document as `file.open` makes
+/// one (#1384). None when neither is given.
+fn given_document(s: &mut Session, v: &Value, path_key: &str, data_key: &str) -> Result<Option<Document>, CmdError> {
     let path = p::str(v, path_key);
     let Some(data) = p::str(v, data_key) else {
         return path.map(|path| crate::io::open_path(std::path::Path::new(path))).transpose().map_err(CmdError::Failed);
     };
     let name = path.ok_or_else(|| CmdError::Params(format!("`{path_key}` is required with `{data_key}`: it names the document, for its format")))?;
     let bytes = crate::cmd::insert::base64_decode(data).ok_or_else(|| CmdError::Params(format!("`{data_key}` is not base64")))?;
+    if bytes.is_empty() {
+        return Ok(Some(s.normal_document()));
+    }
     crate::io::open_bytes(name, &bytes).map(Some).map_err(CmdError::Failed)
 }
 
@@ -64,7 +68,7 @@ struct DiffCtx<'a> {
 /// character level, so the comparison table stays small.
 const MAX_CHAR_DIFF: usize = 2000;
 
-/// Compare the current document (original, or `original` from a file) with a revised one: the
+/// Compare the current document (original, or `original` from a file or its bytes) with a revised one: the
 /// result shows the differences as tracked insertions, deletions and formatting changes, labelled
 /// with `author`. Options Word offers that the comparison can't honour yet (moves, comments,
 /// headers and footers, text boxes, fields) are accepted and listed in the result. Footnotes and
@@ -79,10 +83,14 @@ const MAX_CHAR_DIFF: usize = 2000;
 /// structural table replacement is deferred and `"tables"` is listed in `"notHonoured"`.
 pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     // A revised side given as plain text carries no real runs or properties; one opened from a
-    // path does. The diff takes the revised formatting only in the latter case.
+    // path or its bytes does. The diff takes the revised formatting only in the latter case.
+    // `text` would win over bytes and drop them, so the two don't go together.
+    if p::str(v, "text").is_some() && p::str(v, "data").is_some() {
+        return Err(CmdError::Params("`text` and `data` both give the revised document: give one".into()));
+    }
     let (revised, plain_revised) = if let Some(t) = p::str(v, "text") {
         (Document::from_text(t), true)
-    } else if let Some(doc) = given_document(v, "path", "data")? {
+    } else if let Some(doc) = given_document(s, v, "path", "data")? {
         (doc, false)
     } else {
         return Err(CmdError::Params("`path` (with `data` for its bytes) or `text` of the revised document is required".into()));
@@ -91,7 +99,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     if !matches!(show_in, "original" | "revised" | "new") {
         return Err(CmdError::Params("`showIn` is \"original\", \"revised\" or \"new\"".into()));
     }
-    if let Some(doc) = given_document(v, "original", "originalData")? {
+    if let Some(doc) = given_document(s, v, "original", "originalData")? {
         s.doc = doc;
         s.doc.ensure_nonempty();
         s.note_body_replaced();

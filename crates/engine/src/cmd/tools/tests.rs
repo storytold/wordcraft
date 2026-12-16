@@ -3948,14 +3948,15 @@ fn compare_takes_the_original_document_as_bytes() {
     assert!(s.doc.revisions.iter().any(|x| x.kind == RevisionKind::Format));
 }
 
-/// #10969: bytes need a name that gives their format, and must be base64. Refused, the open
-/// document stays as it is.
+/// #10969: bytes need a name that gives their format, must be base64, and don't go with `text`
+/// (which would win and drop them). Refused, the open document stays as it is.
 #[test]
 fn compare_refuses_bytes_without_a_name_or_not_base64() {
     let data = docx_base64(&Document::from_text("Revised."));
     for params in [
         json!({"data": data}),
         json!({"path": "revised.docx", "data": "not base64!"}),
+        json!({"text": "Revised.", "path": "revised.docx", "data": data}),
         json!({"text": "Revised.", "originalData": data}),
         json!({"text": "Revised.", "original": "original.docx", "originalData": "not base64!"}),
     ] {
@@ -3964,4 +3965,15 @@ fn compare_refuses_bytes_without_a_name_or_not_base64() {
         assert_eq!(s.doc.plain_text(StoryRef::Body), "Open document.", "{params}");
         assert!(s.doc.revisions.is_empty(), "{params}");
     }
+}
+
+/// #10969: empty bytes are an empty file, which `file.open` opens as a new blank document (#1384):
+/// compared with it, the open document's text is deleted.
+#[test]
+fn compare_takes_empty_bytes_as_a_blank_document() {
+    let mut s = Session::new(Document::from_text("Same words."));
+    let r = s.run("review.compare", &json!({"path": "revised.docx", "data": ""})).unwrap();
+    assert!(r["changes"].as_u64().unwrap() >= 1);
+    let p = s.doc.body[0].as_para().unwrap();
+    assert!(p.run_ranges().any(|(r, c)| c.del.is_some() && p.text[r].contains("Same words.")), "{:?}", p.text);
 }
