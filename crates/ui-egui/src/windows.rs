@@ -29,6 +29,7 @@
 
 use craft::ui::contract::{BodyCx, Props as _, ShowContainer as _, SizeLimits};
 // PLAN: assumed `craft::ui::runtime::env::WindowKey` is the facade path of ui-contract's `runtime/env/shell.rs` `WindowKey`.
+use craft::host::target::WindowState;
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::runtime::memory::SaveKey;
 use craft::ui::runtime::windows::{WindowAction, WindowHost, windowless_root};
@@ -40,7 +41,8 @@ use serde_json::{Value, json};
 use wordcraft_engine::WindowView;
 use wordcraft_engine::cmd::view::OtherWindow;
 
-use crate::{WordApp, documents, window_geometry::MIN_SIZE, window_ui::WindowUi};
+use crate::window_geometry::{MIN_SIZE, fit_on_screen};
+use crate::{WordApp, documents, window_ui::WindowUi};
 
 pub(crate) mod arrange;
 
@@ -118,6 +120,8 @@ pub struct Windows {
     /// root entry must not jump to the saved place.
     // lean: once it closes no window saves its place; hand the key over (save-only) if users miss it.
     main_window: Option<WindowId>,
+    /// The main window has been fitted onto its monitor's work area, once, at start (#11062).
+    main_fitted: bool,
     /// Documents whose window could not open: they get no new window, or every frame would retry.
     failed_open: Vec<u64>,
 }
@@ -135,6 +139,7 @@ impl Windows {
             arranged: arrange::State::default(),
             root_focused: false,
             main_window: None,
+            main_fitted: false,
             failed_open: Vec::new(),
         }
     }
@@ -666,6 +671,9 @@ impl WordApp {
                     self.draw_window(ui, cx, id)
                 })
                 .output;
+            if main {
+                self.fit_main_window(&ctx, id);
+            }
             if out.focus_gained {
                 self.windows.list.focus(id);
             }
@@ -679,6 +687,27 @@ impl WordApp {
         }
         self.window_events(&closes);
         self.after_windows();
+    }
+
+    /// Once, when the main window first reports where it is: a normal window that reaches past its
+    /// monitor's work area, at the default place or a saved one, is moved and shrunk onto it, so its
+    /// whole frame shows at start (#11062). macOS keeps new windows on screen itself.
+    fn fit_main_window(&mut self, ctx: &egui::Context, id: WindowId) {
+        if self.windows.main_fitted || cfg!(target_os = "macos") {
+            return;
+        }
+        let Some(viewport) = self.windows.viewport_of(ctx, id) else { return };
+        let host = WindowHost::of(ctx);
+        let Some(facts) = host.facts(viewport) else { return };
+        let monitor = ctx.input_for(viewport, |i| arrange::monitor_area(i.viewport()));
+        let (Some(outer), Some(monitor)) = (facts.outer, monitor) else { return };
+        self.windows.main_fitted = true;
+        if facts.state != WindowState::Normal {
+            return;
+        }
+        if let Some(fitted) = fit_on_screen(outer, monitor) {
+            host.set_outer(viewport, fitted);
+        }
     }
 
     /// After the frame's drawing: windows opened or closed meanwhile settle, and the active

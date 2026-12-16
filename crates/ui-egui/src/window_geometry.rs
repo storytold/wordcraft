@@ -1,5 +1,5 @@
 //! The window size limits: the smallest window the desktop app allows and the largest size a
-//! caller may ask a window for.
+//! caller may ask a window for; and fitting a window onto its monitor's work area.
 //!
 //! Sizes are in egui points.
 
@@ -27,9 +27,60 @@ pub fn requested_size(size: egui::Vec2, max_side: f32) -> Option<egui::Vec2> {
     Some(size.max(MIN_SIZE).min(max))
 }
 
+/// Where a window whose outer rect is `outer` goes so it fits the work area of a monitor whose
+/// rect is `monitor`: shrunk to the work area where it is larger, then moved the least that puts
+/// it wholly inside. `None` when it already fits, or when either rect is not a finite area.
+///
+/// egui reports the monitor's size but not its work area, so the work area is the monitor less
+/// [`TASKBAR`](craft::window::desktop::TASKBAR) at its bottom edge, as the framework's own
+/// fit check assumes (#11062).
+pub fn fit_on_screen(outer: egui::Rect, monitor: egui::Rect) -> Option<egui::Rect> {
+    let finite = |r: egui::Rect| r.is_finite() && r.width() > 0.0 && r.height() > 0.0;
+    if !finite(outer) || !finite(monitor) {
+        return None;
+    }
+    let mut work = monitor;
+    work.max.y -= craft::window::desktop::TASKBAR.min(monitor.height() / 2.0);
+    if work.contains_rect(outer) {
+        return None;
+    }
+    let size = outer.size().min(work.size());
+    let min = outer.min.clamp(work.min, work.max - size);
+    Some(egui::Rect::from_min_size(min, size))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #11062: a window reaching below a smaller screen comes wholly onto its work area; one that
+    /// already fits a larger screen stays where it is.
+    #[test]
+    fn a_window_fits_a_smaller_work_area_and_stays_on_a_larger_one() {
+        let window = egui::Rect::from_min_size(egui::pos2(80.0, 60.0), egui::vec2(1440.0, 920.0));
+        // 1920 x 1080 px at 125 %: 1536 x 864 pt, less the taskbar.
+        let small = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1536.0, 864.0));
+        let fitted = fit_on_screen(window, small).expect("the window reaches below the screen");
+        let work = egui::Rect::from_min_max(small.min, egui::pos2(small.max.x, small.max.y - craft::window::desktop::TASKBAR));
+        assert!(work.contains_rect(fitted), "{fitted:?} is not inside {work:?}");
+        assert!(fitted.width() <= window.width() && fitted.height() < window.height(), "{fitted:?}");
+        // On a monitor left of the primary one too.
+        let left = small.translate(egui::vec2(-1536.0, 0.0));
+        let fitted = fit_on_screen(window.translate(egui::vec2(-1536.0, 0.0)), left).expect("off the bottom");
+        assert!(left.contains_rect(fitted), "{fitted:?}");
+
+        let large = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2560.0, 1440.0));
+        assert_eq!(fit_on_screen(window, large), None);
+        // A window wholly off its monitor's right edge comes back onto it at its own size.
+        let off = window.translate(egui::vec2(3000.0, 0.0));
+        let back = fit_on_screen(off, large).expect("off screen");
+        assert!(large.contains_rect(back) && back.size() == off.size(), "{back:?}");
+
+        for bad in [egui::Rect::NOTHING, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(f32::NAN, 1.0))] {
+            assert_eq!(fit_on_screen(window, bad), None);
+            assert_eq!(fit_on_screen(bad, large), None);
+        }
+    }
 
     #[test]
     fn requested_sizes_are_positive_and_fit_the_gpu() {
