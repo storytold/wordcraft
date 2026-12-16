@@ -17,6 +17,8 @@
 
 > **Tagged PDF update:** 2026-12-11 · Margin line numbers are artifacts in tagged PDFs. Footnote continuation notices stay in the reading order (#7439).
 
+> **Compare Documents** · 2026-12-16 · Gap 5 narrowed. A formatting change pending in both copies stays reviewable without increasing the difference count (#11010).
+
 > **2026-12-06 tracked changes update:** Pasting keeps tracked cell merge authors in earlier formatting (#9867).
 > **Printing update:** 2026-12-11 · Native printing looks up paper in the layout for the chosen Print Markup setting (#8443).
 
@@ -626,6 +628,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-10-11 | trivial | #13 narrowed: Insert › SmartArt with eight layouts, Text Pane and SmartArt Design landed (#497); 25–40 h left for charts |
 | 2026-10-11 | trivial | File › Options panes landed (#485); removed from the dialog-depth list |
 | 2026-10-11 | trivial | #18: the document canvas describes its text, structure and caret to screen readers through AccessKit (#488); real screen-reader testing remains |
+| 2026-12-16 | trivial | Compare counts genuine formatting differences even when paragraphs share a single revision ID (#11010). |
 | 2026-10-11 | trivial | Compare / Combine Documents and AutoCorrect Options dialogs and the Restrict Editing pane landed (#412); removed from the dialog-depth list; duplicate #7 rows merged |
 | 2026-10-11 | trivial | #10: WordArt text effects and Transform warps, connectors glued to shapes (#416) |
 | 2026-10-11 | trivial | #5 narrowed: content controls kept, shown and edited (#381); move tracking remains |
