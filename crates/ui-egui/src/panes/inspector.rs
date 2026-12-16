@@ -279,6 +279,6 @@ mod tests {
     #[test]
     fn ordinary_formatting_balloon_keeps_direct_colour_and_tabs_descriptions() {
         let props = [json!({"prop": "color", "value": [255, 0, 128]}), json!({"prop": "tabs", "value": [{"pos": 36.0, "kind": "left"}]})];
-        assert_eq!(describe_format_change(&props, None), ["Color: #FF0080", "Tabs"]);
+        assert_eq!(describe_format_change(&props, None), ["Font color: #FF0080", "Tabs"]);
     }
 }
