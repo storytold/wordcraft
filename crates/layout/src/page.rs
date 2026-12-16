@@ -5,6 +5,9 @@ use super::notes::{NOTE_SEP, NOTE_SEP_W, NoteBox, NoteSeps, v_span};
 use super::placed::Placed;
 use super::{Block, Border, FloatAlign, Page, ParaLayout, Rect, SectionProps, StoryRef};
 
+/// Minimum room that expanding headers and footers leave for text, as in Page Setup.
+const MIN_TEXT_ROOM: f32 = 36.0;
+
 /// Where the body paragraph being placed goes across when its text frame keeps it in the flow:
 /// its left edge on an odd and on an even page, and its width (`None`: the column's).
 #[derive(Clone, Copy)]
@@ -397,7 +400,7 @@ impl PageBuilder<'_> {
         let (w, h) = if self.web { (s.page_w, f32::MAX / 4.0) } else { (s.page_w, s.page_h) };
         let bottom = self.body_bottom(body_top);
         self.leading_floor = (s.page_h - s.margin_bottom.abs()).min(self.foot_top);
-        let body = Rect::new(s.margin_left + s.gutter, body_top, s.text_width(), (bottom - body_top).max(36.0));
+        let body = Rect::new(s.margin_left + s.gutter, body_top, s.text_width(), (bottom - body_top).max(MIN_TEXT_ROOM));
         let mut decor = Vec::new();
         if !self.web {
             decor = page_border_rules(s);
@@ -501,7 +504,7 @@ impl PageBuilder<'_> {
         }
         // ODF keeps the footer's spacing above a footer too tall for the bottom margin.
         let gap = if self.sect.footer_gap.is_finite() { self.sect.footer_gap.clamp(0.0, 1584.0) } else { 0.0 };
-        (self.sect.page_h - self.sect.margin_bottom).min((self.foot_top - gap).max(body_top + 36.0))
+        (self.sect.page_h - self.sect.margin_bottom).min((self.foot_top - gap).max(body_top + MIN_TEXT_ROOM))
     }
     /// The room for text in the next column, or on the page [`Self::advance`] starts after the
     /// last: there, below its body top (`body_top`) and above its footer and the notes carried
@@ -628,7 +631,10 @@ pub(crate) fn body_top_for(ctx: &mut Ctx, sect: &SectionProps, header: Option<u3
     // Word starts the body right below a header that reaches past the top margin, no gap;
     // ODF keeps the header's spacing.
     let gap = if sect.header_gap.is_finite() { sect.header_gap.clamp(0.0, 1584.0) } else { 0.0 };
-    sect.margin_top.max(sect.header + h + gap)
+    // Limit only the header's displacement. Otherwise even the first line forced onto
+    // an empty page can start below the paper (#11165).
+    let latest = sect.page_h - sect.margin_bottom.abs() - MIN_TEXT_ROOM;
+    sect.margin_top.max((sect.header + h + gap).min(latest))
 }
 
 /// Where the footer starts (as `headers_footers` places it), `f32::MAX` without one.
