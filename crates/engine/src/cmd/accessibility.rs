@@ -23,22 +23,17 @@ const BLANK_RUN: usize = 3;
 
 /// The checker's findings for `doc`, errors first, then warnings, then tips (each in document order).
 pub fn check(doc: &Document) -> Vec<Value> {
-    let mut c = Checker { doc, issues: Vec::new() };
+    let mut c = Checker { doc, errors: Vec::new(), warnings: Vec::new(), tips: Vec::new() };
     c.document_language();
     c.run();
-    let rank = |v: &Value| match v["kind"].as_str() {
-        Some("error") => 0,
-        Some("warning") => 1,
-        _ => 2,
-    };
-    c.issues.sort_by_key(rank);
-    c.issues.truncate(MAX_ISSUES);
-    c.issues
+    c.errors.into_iter().chain(c.warnings).chain(c.tips).collect()
 }
 
 struct Checker<'a> {
     doc: &'a Document,
-    issues: Vec<Value>,
+    errors: Vec<Value>,
+    warnings: Vec<Value>,
+    tips: Vec<Value>,
 }
 
 fn at(story: StoryRef, path: &Path, off: usize) -> Pos {
@@ -93,9 +88,17 @@ impl Checker<'_> {
     }
 
     fn push(&mut self, v: Value) {
-        if self.issues.len() < MAX_ISSUES * 2 {
-            self.issues.push(v);
+        // Keep the first findings of each severity. A later error can displace the last
+        // tip or warning, even when thousands of earlier pictures raised warnings.
+        match v["kind"].as_str() {
+            Some("error") => self.errors.push(v),
+            Some("warning") => self.warnings.push(v),
+            _ => self.tips.push(v),
         }
+        self.errors.truncate(MAX_ISSUES);
+        let remaining = MAX_ISSUES.saturating_sub(self.errors.len());
+        self.warnings.truncate(remaining);
+        self.tips.truncate(remaining.saturating_sub(self.warnings.len()));
     }
 
     fn run(&mut self) {
@@ -202,19 +205,25 @@ impl Checker<'_> {
             }
             let titled = o.frame().is_some_and(|(_, _, f)| !f.alt.title.trim().is_empty());
             let description = o.alt_text().trim();
-            let issue = if matches!(o, InlineObject::Image { ole: None, .. }) && looks_like_image_filename(description) {
-                Some("Alternative text is a file name")
+            let picture = matches!(o, InlineObject::Image { ole: None, .. });
+            let issue = if picture && looks_like_image_filename(description) {
+                Some(("error", "Alternative text is a file name"))
+            } else if picture && is_picture_placeholder(description) {
+                Some(("warning", "Alternative text may not describe the picture"))
             } else if description.is_empty() && !titled && !self.speaks_for_itself(o) {
-                Some(match o {
-                    InlineObject::Graphic { .. } => "Chart or diagram has no alternative text",
-                    _ => "Missing alternative text",
-                })
+                Some((
+                    "error",
+                    match o {
+                        InlineObject::Graphic { .. } => "Chart or diagram has no alternative text",
+                        _ => "Missing alternative text",
+                    },
+                ))
             } else {
                 None
             };
-            if let Some(issue) = issue {
+            if let Some((kind, issue)) = issue {
                 self.push(json!({
-                    "kind": "error", "rule": "altText", "issue": issue, "what": kind_of(o), "where": path.0, "pos": pos, "select": select,
+                    "kind": kind, "rule": "altText", "issue": issue, "what": kind_of(o), "where": path.0, "pos": pos, "select": select,
                     "fix": "Describe it in the Alt Text pane (object.altText), or mark it decorative",
                     "action": {"label": "Mark as decorative", "command": "object.altText", "params": {"decorative": true}},
                 }));
@@ -313,6 +322,18 @@ impl Checker<'_> {
     }
 }
 
+/// Generic picture labels sometimes include an automatically assigned number.
+fn is_picture_placeholder(description: &str) -> bool {
+    if description.chars().count() == 1 {
+        return true;
+    }
+    let mut words = description.split_whitespace();
+    let Some(label) = words.next() else { return false };
+    ["picture", "image", "graphic"].iter().any(|name| label.eq_ignore_ascii_case(name))
+        && words.next().is_none_or(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        && words.next().is_none()
+}
+
 /// Flag a bare image file name, while allowing descriptions that mention one.
 fn looks_like_image_filename(description: &str) -> bool {
     let Some((stem, extension)) = description.rsplit_once('.') else { return false };
@@ -395,7 +416,40 @@ mod tests {
     }
 
     #[test]
-    fn picture_alt_text_reports_standalone_filenames_only() {
+    fn later_missing_alt_text_displaces_the_last_placeholder_warning() {
+        use wordcraft_doc::para::InlineObject;
+
+        let picture = |alt: &str| {
+            let mut p = Paragraph::default();
+            let image = InlineObject::Image {
+                media: "fixture.png".into(),
+                w: 20.0,
+                h: 20.0,
+                alt: alt.into(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            };
+            p.insert_object(0, image, &Default::default()).unwrap();
+            para_block(p)
+        };
+        let mut doc = Document::new();
+        let count = super::MAX_ISSUES * 2;
+        doc.body = vec![picture("picture"); count];
+        doc.body.push(picture(""));
+        doc.body.push(picture("scan.png"));
+        let report = super::check(&doc);
+        assert_eq!(report.len(), super::MAX_ISSUES);
+        assert_eq!(report[0]["where"], json!([count]));
+        assert_eq!(report[1]["where"], json!([count + 1]));
+        let mut warnings = report.iter().filter(|i| i["kind"] == "warning" && i["rule"] == "altText");
+        assert_eq!(warnings.next().unwrap()["where"], json!([0]));
+        assert_eq!(warnings.next().unwrap()["where"], json!([1]));
+    }
+
+    #[test]
+    fn picture_alt_text_reports_filenames_and_placeholders() {
         use wordcraft_doc::para::{AltText, Float, InlineObject};
         use wordcraft_doc::{Path, StoryRef};
 
@@ -413,6 +467,12 @@ mod tests {
             ("HIDDEN.png", "", false, true),
             ("_DSC2041.JPG", "", false, false),
             ("__--.JPG", "", false, false),
+            (" Picture 12 ", "", false, false),
+            ("image", "", false, false),
+            ("Graphic", "", false, false),
+            ("Picture 1 of the harbour", "", false, false),
+            ("λ", "", false, true),
+            ("Image 5", "", true, false),
         ];
         let body = cases.map(|_| "Drawing").join("\n");
         let mut doc = Document::from_text(&body);
@@ -446,6 +506,11 @@ mod tests {
                 (&json!([1]), &json!("error"), &json!("Alternative text is a file name")),
                 (&json!([2]), &json!("error"), &json!("Alternative text is a file name")),
                 (&json!([11]), &json!("error"), &json!("Alternative text is a file name")),
+                (&json!([5]), &json!("warning"), &json!("Alternative text may not describe the picture")),
+                (&json!([6]), &json!("warning"), &json!("Alternative text may not describe the picture")),
+                (&json!([13]), &json!("warning"), &json!("Alternative text may not describe the picture")),
+                (&json!([14]), &json!("warning"), &json!("Alternative text may not describe the picture")),
+                (&json!([15]), &json!("warning"), &json!("Alternative text may not describe the picture")),
             ]
         );
     }

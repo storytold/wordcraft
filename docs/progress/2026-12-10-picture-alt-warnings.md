@@ -1,0 +1,1 @@
+- 2026-12-10 · The accessibility report flags generic picture labels and one-character descriptions for review (#10037). Readiness estimates unchanged.
