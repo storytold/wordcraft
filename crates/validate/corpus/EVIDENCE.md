@@ -500,3 +500,184 @@ checker verifies the pairing (CT-MISMATCH, Error, observed — this row).
 The corpus was regenerated; MANIFEST.md carries the fixed hashes.
 
 The remaining nine stress files have not yet been shown to this consumer.
+
+## Corpus probes — DrawingML geometry coordinate typing (#8231)
+
+A real-world corpus document (`d60c276dc845`) containing a `wps` custom-geometry
+shape (`a:custGeom`) inside `mc:AlternateContent` whose four `a:arcTo` elements
+carried decimal `wR`/`hR` values was refused by Word for Windows (census) and
+fell into the open-failure class on Word for Mac. Rounding only those eight
+values to integers caused the full original document to open cleanly.
+
+Follow-up probes derived from `d60c276dc845` (whose only decimals are the eight
+`a:arcTo` radii) were measured in fresh instances of **Word for Mac 16.114.4
+(2026-12-02)** (modal open-error alert / 0 documents opened on refusal):
+
+| Form | Example | Word for Mac 16.114.4 |
+|---|---|---|
+| Plain decimal fraction | `407.666666666667` | REFUSES (original finding) |
+| Integer | `407` | OPENS |
+| Sign-prefixed fraction | `-407.666666666667` | REFUSES |
+| Space-padded fraction | `" 407.666666666667 "` | REFUSES |
+| Zero fraction | `407.0` | REFUSES |
+| Strict-namespace `arcTo` (`http://purl.oclc.org/ooxml/drawingml/main`) in a Transitional package | — | REFUSES |
+
+Context probes derived from `d60c276dc845` (one variable per probe; controls: original refuses, integer opens) were measured in **Word for Mac 16.114.4**:
+
+| Context | Fractional radii in `custGeom` |
+|---|---|
+| Selected `mc:Choice` (first Supported, `Requires="wps"`; corpus document context) | REFUSES |
+| Selected `mc:Choice` with no `Requires` attribute (`r1`) | REFUSES |
+| Selected `mc:Choice` (first Supported, `Requires="wps"`) followed by a foreign-`Requires` `mc:Choice` and integer `mc:Fallback` (`s1`) | REFUSES (over-determined: matched integer control `s1-int` also refuses independently for the trailing foreign-`Requires` `Choice`, same confound as `q2`/`q2b`; the first `Choice`'s `Error` rests on its branch state — a definitively selected Supported `Choice` — being a measured refusal cause in isolation, and the package verdict coincides with Word's refusal either way) |
+| Matched integer control for `s1` (all radii integer; `s1-int`) | REFUSES (trailing foreign-`Requires` `Choice` refuses independently) |
+| Second, unselected `mc:Choice` (after a definitively selected Supported `mc:Choice` with no pending uncertainty) | OPENS |
+| `mc:Fallback` after a definitively selected Supported `mc:Choice` (with no pending uncertainty) | OPENS |
+| `mc:Fallback` placed before an integer Supported `mc:Choice` (`Requires="wps"`) (`s2`) | REFUSES (confounded: matched integer control `s2-int` also refuses, so refusal is not attributable to the geometry; graded `Warning` because selection is unestablished, not because Word tolerates the radii) |
+| Matched integer control for `s2` (Fallback-first construction, all radii integer; `s2-int`) | REFUSES (Fallback-first construction refuses regardless of radii) |
+| `mc:Fallback` placed before an integer foreign-`Requires` `mc:Choice` (`s2b`) | REFUSES (confounded by both the Fallback-first construction per `s2-int` and the trailing foreign `Choice`; graded `Warning` because selection is unestablished) |
+| `mc:Fallback` behind a foreign-namespace `mc:Choice` (`q1b`) | CONFOUNDED (Word refuses the MCE construction; geometry attribution unmeasurable) |
+| Strict package (`http://purl.oclc.org/ooxml/...` namespaces, `conformance="strict"`) | OPENS |
+| Outside any `mc:AlternateContent` (bare `w:drawing`, Transitional; `r2`) | REFUSES |
+
+`DML-COORDINATE` is graded `Error` with `Observed` evidence only when ALL three
+conditions hold:
+
+1. **Transitional part profile**: the part's root element namespace resolves to
+   a non-Strict URI (not under `http://purl.oclc.org/ooxml/`). Strict parts and
+   parts whose root namespace cannot be resolved by the scanner (for example,
+   entity-obscured `xmlns`, undeclared prefix, or no namespace binding) never
+   emit `Error`.
+2. **Definitively selected branch**: outside every `mc:AlternateContent`, or
+   inside a definitively selected branch of every enclosing
+   `mc:AlternateContent`. Within one `mc:AlternateContent`, direct child
+   branches are evaluated locally in document order (a later branch's
+   capability is not its selection state):
+   - **Supported `Choice`**: `Requires` is absent (measured `r1`), or every
+     whitespace-delimited prefix resolves by exact URI equality to the closed
+     allowlist of Word MCE capability URIs (`w`, anchored on `wps`, plus Word's
+     shipped 2010/2012 WordprocessingML and DrawingML capability URIs).
+     Encountered while no selection is established, no uncertainty is pending,
+     and no leading `Fallback` preceded it, it establishes selection: its
+     geometry grades as selected, and every later branch in that block is
+     definitively unselected.
+   - **Unresolved `Choice`**: any `Requires` prefix resolves to an unlisted URI,
+     is malformed (not a valid XML 1.0 `NCName`, e.g. beginning with a digit,
+     even if a lenient resolver binds it), fails to resolve (undeclared or
+     entity-obscured), or `Requires` is empty or entity-obscured. Encountered
+     while no selection is established, uncertainty persists forward through its
+     own geometry and every later branch in that block (even when a later
+     `Choice` names a supported capability, and including a trailing
+     `mc:Fallback`): those branches grade `Warning` / `MsDocumented` in a
+     non-Strict part with no definitively unselected enclosing branch (Strict
+     parts and definitively unselected enclosing branches grade `Warning` /
+     `Observed`). Uncertainty is forward-only — it never reaches back to an
+     earlier definitively selected Supported `Choice` (in `s1`, where `s1-int`
+     shows the trailing foreign `Choice` also refuses independently, the first
+     `Choice`'s `Error` rests on its own definitively selected branch state
+     being a measured refusal cause in isolation, and the package verdict
+     coincides with Word's refusal either way). Encountered after selection is
+     established, an Unresolved `Choice` is definitively unselected.
+   - **Direct-child entity reference with unexamined replacement markup**: a
+     named entity reference directly inside an open `mc:AlternateContent` block
+     whose replacement markup was not examined (either an internal entity with
+     unexpanded markup/references or an entity under an unresolvable DOCTYPE
+     subset) could hold an `mc:Choice` or `mc:Fallback` branch. Encountered
+     while no selection is established, it poisons only that immediately
+     enclosing `mc:AlternateContent` block forward in the same way as an
+     Unresolved `Choice` (never reaching back to an earlier definitively
+     selected Supported `Choice`, and never affecting blocks for which the
+     entity is not a direct child; entities whose replacement was fully
+     examined and entities elsewhere in the part do not affect selection).
+   - **Unsupported `Choice`**: reserved for capabilities a Word measurement
+     proves Word rejects without confounding MCE rejection; currently
+     unpopulated (no capability is populated by inference).
+   - **`mc:Fallback`**:
+     - Encountered before any `Choice` (and before any earlier `Fallback`) when
+       no selection is established and no uncertainty is pending, **no
+       selection is established and selection is not yet determinable at that
+       position**: grading of its measured fractional radii (in a non-Strict
+       part with no definitively unselected enclosing branch) is deferred until
+       the `mc:AlternateContent` closes.
+     - **Leading-Fallback verdict boundary**: because of this deferral rule, a
+       leading `mc:Fallback`'s measured fractional geometry reaches `Error`
+       **only** when its `mc:AlternateContent` block closes containing
+       **exactly one resolved `mc:Fallback`, no `Choice`, no unresolved branch,
+       no second resolved `mc:Fallback`, and no direct-child entity reference
+       with unexamined replacement markup** — and, when nested inside another
+       pending leading `mc:Fallback`, only when every enclosing pending block
+       also closes satisfying that same condition (on close, an
+       otherwise-selected inner block hands its deferred findings to the
+       nearest pending outer block, which determines the final grade). `Error`
+       requires selection proven at block close, which has three deliberate
+       consequences (by design of the deferral rule, not incidents):
+       1. **A leading `mc:Fallback` followed by any `Choice`** → `Warning`
+          (selection unestablished; measured `s2`/`s2b`; `s2-int` proves the
+          Fallback-first construction refuses with integer radii too, so the
+          geometry grading is `Warning` because selection is unestablished, not
+          because Word tolerates the radii). Both the leading `Fallback` and
+          any trailing branch in that block grade `Warning` / `MsDocumented` in
+          a non-Strict part with no definitively unselected enclosing branch
+          (`Warning` / `Observed` in a Strict part or definitively unselected
+          enclosing branch) and never emit `Error`.
+       2. **A block with a second resolved `mc:Fallback`**, an unresolved
+          branch, or a direct-child entity reference with unexamined replacement
+          markup following the leading `Fallback` → the first `mc:Fallback` is
+          not established as selected → `Warning` (`Warning` / `MsDocumented`
+          in a non-Strict part with no definitively unselected enclosing branch;
+          `Warning` / `Observed` in a Strict part or definitively unselected
+          enclosing branch) and never `Error` (with package verdict
+          `Incomplete` from the unexamined entity when no `Error` is emitted).
+       3. **An unclosed `mc:AlternateContent` block, or a scan budget stop
+          before the block closes** → selection is unproven → no `Error` from
+          the deferred findings (they flush as `Warning` / `MsDocumented` in a
+          non-Strict part with no definitively unselected enclosing branch;
+          Strict parts and definitively unselected enclosing branches already
+          graded `Warning` / `Observed` at encounter; the package verdict may
+          be `Incomplete` from the budget stop itself).
+     - A `Fallback` is **definitively unselected** (`Warning` / `Observed`)
+       only when a Supported `Choice` precedes it with no pending uncertainty.
+     - A `Fallback` after `Choice`s when no selection is established (such as
+       after an Unresolved `Choice`, e.g. `q1b`) has unresolved selection and
+       grades `Warning` / `MsDocumented` in a non-Strict part with no
+       definitively unselected enclosing branch (Strict parts and definitively
+       unselected enclosing branches grade `Warning` / `Observed`).
+3. **Measured fractional geometry**: raw (undecoded, unnormalized) XML attribute
+   values matching `[ ]*-?[0-9]+\.[0-9]+[ ]*` with an `i64`-representable signed
+   whole part in `wR`/`hR` on `a:arcTo` in either the Transitional
+   (`http://schemas.openxmlformats.org/drawingml/2006/main`) or Strict
+   (`http://purl.oclc.org/ooxml/drawingml/main`) DrawingML namespace.
+
+Every other invalid geometry finding is graded `Warning` and does not fail a
+package. **Warning grade precedence** for measured fractional radii:
+
+1. **Strict parts, definitively unselected enclosing `mc:AlternateContent`
+   branches** (for example, a later `mc:Choice` or `mc:Fallback` after a
+   Supported `mc:Choice` with no pending uncertainty), **and unresolved part
+   profiles alone** (where selection is established or content is bare) report
+   `Warning` with `Observed` evidence.
+2. **Unresolved `AlternateContent` selection** (including an Unresolved
+   `Choice` or direct-child entity reference with unexamined replacement markup
+   before selection, any later branch in that block even when a later `Choice`
+   names a supported capability, a `Fallback` after `Choice`s when no selection
+   is established, a leading `Fallback` followed by any `Choice`, a second
+   resolved `Fallback`, an unresolved branch, or a direct-child entity
+   reference with unexamined replacement markup, an unclosed or
+   scan-budget-stopped leading-`Fallback` block, or an entity-obscured
+   `AlternateContent` / `xmlns` / `Requires`) is the only measured-radii case
+   that reports `Warning` with `MsDocumented` evidence — and only in a
+   non-Strict part with no definitively unselected enclosing branch (Strict
+   parts and definitively unselected enclosing branches always take precedence
+   and report `Warning` with `Observed` evidence).
+
+Unmeasured schema-typed sibling attributes
+(`ST_AdjCoordinate`, `ST_AdjAngle`, `ST_PositiveCoordinate`) and all unmeasured
+invalid numeric lexical classes (`+`-prefixed fractions, non-space whitespace
+padding such as `\t`/`\r`/`\n`, character-reference or entity-encoded
+spellings, empty or whitespace-only values, lone signs, lone dots,
+leading/trailing dots, scientific/exponent notation, integers outside their
+schema type's bounds (`ST_PositiveCoordinate`: `0..=27273042316900`,
+`ST_CoordinateUnqualified`: `-27273042329600..=27273042316900`, `ST_Angle`:
+`-2147483648..=2147483647`), out-of-`i64`-range whole parts, and non-integer
+path dimensions) are graded `Warning`
+with `MsDocumented` evidence and do not fail a package. In-range integers, guide names,
+and unit-qualified coordinate measures are preserved.

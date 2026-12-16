@@ -184,9 +184,12 @@ if has deb || has rpm; then
     # The man pages and completions name the command they document: rename them for the nightly's command.
     for f in "$NFPM_STAGE"/usr/share/man/man1/wordcraft-cli*.1 "$NFPM_STAGE/usr/share/bash-completion/completions/wordcraft-cli" \
       "$NFPM_STAGE/usr/share/zsh/site-functions/_wordcraft-cli" "$NFPM_STAGE/usr/share/fish/vendor_completions.d/wordcraft-cli.fish"; do
-      sed -e "s/wordcraft-cli/$NFPM_CLI/g" -e "s/wordcraft\\\\-cli/${NFPM_CLI//-/\\\\-}/g" "$f" >"${f//wordcraft-cli/$NFPM_CLI}.tmp"
+      # Only the file name is renamed: a folder on the path that contains `wordcraft-cli` keeps its name.
+      base="${f##*/}"
+      dest="${f%/*}/${base//wordcraft-cli/$NFPM_CLI}"
+      sed -e "s/wordcraft-cli/$NFPM_CLI/g" -e "s/wordcraft\\\\-cli/${NFPM_CLI//-/\\\\-}/g" "$f" >"$dest.tmp"
       rm -f "$f"
-      mv "${f//wordcraft-cli/$NFPM_CLI}.tmp" "${f//wordcraft-cli/$NFPM_CLI}"
+      mv "$dest.tmp" "$dest"
     done
     mv "$NFPM_STAGE/usr/share/doc/wordcraft" "$NFPM_STAGE/usr/share/doc/$NFPM_NAME"
     sed -e "s#^Exec=wordcraft\([[:space:]]\|$\)#Exec=$NFPM_BIN\1#" \
@@ -337,7 +340,9 @@ fi
 if [[ -z "${CROSS_TARGET:-}" ]]; then
   "$STAGE/usr/bin/wordcraft-cli" --version
 elif [[ -n "${EMULATOR:-}" ]]; then
-  "$EMULATOR" "$STAGE/usr/bin/wordcraft-cli" --version
+  # Set, so the CLI doesn't restart itself to apply it (malloc_tuning, #7914): under user-mode
+  # QEMU without binfmt the kernel can't run the restarted foreign binary, and glibc hands it to /bin/sh.
+  MALLOC_TRIM_THRESHOLD_=131072 "$EMULATOR" "$STAGE/usr/bin/wordcraft-cli" --version
 fi
 echo "==> done"
 ls -lh "$DIST"

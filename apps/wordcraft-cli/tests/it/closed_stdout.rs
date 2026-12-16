@@ -99,15 +99,8 @@ fn run_print_into_a_closed_pipe_still_saves() {
     // Close the only reader before spawning, so the first printed result reliably gets BrokenPipe.
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
-    let run = cli()
-        .arg("run")
-        .arg("--file")
-        .arg(&input)
-        .args(["--cmd", "caret.docEnd", "--print", "--save"])
-        .arg(&out)
-        .stdout(writer)
-        .output()
-        .unwrap();
+    let run =
+        cli().arg("run").arg("--file").arg(&input).args(["--cmd", "caret.docEnd", "--print", "--save"]).arg(&out).stdout(writer).output().unwrap();
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(run.status.success(), "status {:?}, stderr: {stderr}", run.status);
     assert!(out.is_file(), "{} was not saved: {stderr}", out.display());
@@ -118,7 +111,10 @@ fn run_print_into_a_closed_pipe_still_saves() {
 /// Other report-write failures are status 1 (RFC-0018: there is no 3); a child-only file-size limit forces EFBIG on stdout.
 #[test]
 fn validate_stdout_write_error_is_io_status() {
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/validate/corpus/calibration/14-comment-dup.docx");
+    // A PASS document: the verdict alone exits 0, so an ignored write error would show as 0 and fail the check below.
+    let fixture = std::env::temp_dir().join(format!("wordcraft-validate-stdout-error-{}.docx", std::process::id()));
+    let bytes = wordcraft_engine::io::save_bytes("pass.docx", &wordcraft_doc::Document::from_text("Control")).unwrap();
+    std::fs::write(&fixture, bytes).unwrap();
     let stdout = std::env::temp_dir().join(format!("wordcraft-validate-stdout-error-{}", std::process::id()));
     let mut results = Vec::new();
     for json in [false, true] {
@@ -132,6 +128,7 @@ fn validate_stdout_write_error_is_io_status() {
         results.push((json, command.output().unwrap()));
     }
     std::fs::remove_file(stdout).unwrap();
+    std::fs::remove_file(fixture).unwrap();
     for (json, output) in results {
         assert_eq!(output.status.code(), Some(1), "json={json}: {output:?}");
         assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"), "{output:?}");

@@ -39,7 +39,9 @@ fn open(path: &Path, password: Option<&str>) -> Result<Session> {
 /// Never logged, and never named in an error.
 pub(crate) fn password_from(open: &Password) -> Result<Option<String>> {
     if let Some(password) = &open.password {
-        return Ok(Some(password.clone()));
+        // Refused only here, where it is used; the error never names the value.
+        let text = password.to_str().ok_or_else(|| CliError::Failed("the password is not valid Unicode".into()))?;
+        return Ok(Some(text.to_owned()));
     }
     if let Some(path) = &open.password_file {
         let raw =
@@ -68,9 +70,13 @@ fn system_region() -> wordcraft_engine::Region {
 }
 
 /// The body text for `text`: the plain-text export, so list items keep their bullet or number label.
+/// A page or column break prints as a line end, not as the control character a saved file holds.
 fn listed_text(doc: &wordcraft_doc::Document) -> std::result::Result<String, String> {
     let bytes = wordcraft_engine::io::save_bytes("out.txt", doc)?;
-    Ok(String::from_utf8_lossy(&bytes).replace("\r\n", "\n"))
+    let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+    // A form feed that starts a line follows a line end already (or starts the text), so it adds none.
+    let text = text.strip_prefix('\u{000C}').unwrap_or(&text).replace("\n\u{000C}", "\n");
+    Ok(text.replace(['\u{000C}', '\u{000E}'], "\n"))
 }
 
 /// `--author NAME`: the author recorded on tracked changes and comments (`file.setAuthor`).
@@ -87,6 +93,9 @@ fn headless_mcp(
     author: Option<&str>,
 ) -> std::result::Result<wordcraft_mcp::Headless, String> {
     let mut headless = wordcraft_mcp::Headless::default().with_automation_roots(Some(roots));
+    // The CLI's region, as every other headless session has it, so the first document and `file.new` share its paper (#4728).
+    headless.session.system_region = system_region();
+    headless.session.doc = headless.session.normal_document();
     if let Some(name) = author {
         set_author(&mut headless.session, name)?;
     }
@@ -166,18 +175,7 @@ fn escape_peer(s: &str) -> String {
 /// separator, a bidi control, or one that shows nothing (soft hyphen, zero-width characters, word
 /// joiners, the byte order mark, tag characters), which can hide or reorder what a line says.
 fn is_unsafe_char(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}'
-                | '\u{061c}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{feff}'
-                | '\u{e0000}'..='\u{e007f}'
-        )
+    c.is_control() || is_invisible_format(c) || matches!(c, '\u{e0000}'..='\u{e007f}')
 }
 
 /// [`escape_peer`], with backslashes escaped only when `backslash` (error messages quote Windows
@@ -333,11 +331,126 @@ fn severity_label(s: wordcraft_validate::Severity) -> &'static str {
     }
 }
 
-/// Why `mcp --connect` is refused: the running app would not confine the agent's file access.
-// lean: refused outright; allow it once the app confines its control channel and reports both roots.
-const MCP_CONNECT_REFUSED: &str = "mcp: --connect is refused for now: the desktop app does not confine its control \
-     channel to automation roots yet (storytold/wordcraft#3695, #5819). Use the headless server: wordcraft-cli mcp \
-     --automation-read-root DIR --automation-write-root DIR";
+const MCP_NEEDS_ROOTS: &str = "mcp: give both --automation-read-root DIR and --automation-write-root DIR: an agent's \
+     commands may read only inside the read root and write only inside the write root (the same folder may be both)";
+
+/// Why `mcp` won't start while the suite's AI-MCP flag is on but the launcher's switch keeps agents
+/// out of the window: without roots it would have no folders to work in.
+const MCP_NEEDS_ROOTS_OR_AGENTS: &str = "mcp: give both --automation-read-root DIR and --automation-write-root DIR, or \
+     turn on AI agents in ArtCraft Launcher › Settings › AI agents to work in WordCraft's open window and its agent folder";
+
+/// Why `mcp` won't start without the suite's AI-MCP flag and both roots (shared rule 18), whether or
+/// not the person lets agents use the window: the window takes the calls only from a CLI whose roots
+/// are its agent folders (RFC-0015 §6).
+const MCP_NEEDS_ROOTS_OR_CONSENT: &str = "mcp: give both --automation-read-root DIR and --automation-write-root DIR: an agent's \
+     commands may read only inside the read root and write only inside the write root (the same folder may be both). To work in \
+     WordCraft's open window, turn on File › Options › Agents › Let AI agents use this window and give its agent folders \
+     (Documents/ArtCraft/Agents/WordCraft by default) as both roots";
+
+/// `--connect HOST:PORT`, from before `mcp` found the window by itself: kept for one release,
+/// ignored with this note on stderr, then removed.
+const MCP_CONNECT_DEPRECATED: &str = "wordcraft-cli: --connect is deprecated and will be removed in the next release: \
+     `wordcraft-cli mcp` finds the open WordCraft window by itself while File › Options › Agents › Let AI agents \
+     use this window is on and its roots are the window's agent folders (with the suite's AI-MCP flag: while AI agents \
+     are on in ArtCraft Launcher › Settings › AI agents). The address given is not used.";
+
+/// The suite's AI-MCP flag and whether the person lets agents use WordCraft's window: with the flag
+/// the ArtCraft Launcher's switch, without it File › Options › Agents › Let AI agents use this
+/// window, saved in the app's settings folder.
+#[cfg(not(test))]
+fn agents_state() -> (bool, bool) {
+    let flag = wordcraft_mcp::live::mcp_flag();
+    let consent = wordcraft_mcp::LiveConfig::installed().is_some_and(|c| wordcraft_mcp::live::read_integrations(&c.config_dir).connect_agents);
+    (flag, wordcraft_mcp::live::agents_allowed_now(consent))
+}
+
+/// The agent folders the open window confines agents to: its saved folders, the default agent folder
+/// for an empty one; `None` without a settings folder.
+#[cfg(not(test))]
+fn window_agent_folders() -> Option<wordcraft_mcp::live::AgentFolders> {
+    let config = wordcraft_mcp::LiveConfig::installed()?;
+    Some(wordcraft_mcp::live::read_agent_settings(&config.config_dir).folders_with(config.default_folder.as_deref()))
+}
+
+#[cfg(test)]
+fn window_agent_folders() -> Option<wordcraft_mcp::live::AgentFolders> {
+    None
+}
+
+/// Unit tests run `mcp` as without the suite's flag, whatever this machine's flags say; the plan
+/// itself is tested for every combination (`mcp_plan`), and the binary's tests set the flag.
+#[cfg(test)]
+fn agents_state() -> (bool, bool) {
+    (false, false)
+}
+
+/// How `mcp` runs.
+#[derive(Debug)]
+enum McpPlan {
+    /// A headless session confined to both roots.
+    Headless(std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>),
+    /// The open window while agents may use it, otherwise a headless session in the given roots
+    /// or the app's agent folder ([`wordcraft_mcp::Live`]).
+    Live(Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>),
+}
+
+/// `mcp`'s plan. With `--headless`, a headless session that needs both roots (shared rule 18). Without the suite's
+/// AI-MCP flag (`flag`), both roots too: the live client while the person lets agents use the window (`switch`: File ›
+/// Options › Agents) and the roots are the window's agent folders (`same_folders`), so the window enforces the same roots
+/// as the CLI (RFC-0015 §6); otherwise a headless session in them. With the flag, the launcher's switch (`switch`) sends
+/// calls to the window, which confines them to its agent folders; without the switch, the live client when both roots are
+/// given, so nothing it does is unconfined; otherwise a refusal.
+fn mcp_plan(
+    roots: Option<std::sync::Arc<wordcraft_engine::file_access::AutomationRoots>>,
+    headless: bool,
+    flag: bool,
+    switch: bool,
+    same_folders: bool,
+) -> std::result::Result<McpPlan, &'static str> {
+    let both = roots.clone().filter(|r| r.read_root().is_some() && r.write_root().is_some());
+    if headless {
+        return both.map(McpPlan::Headless).ok_or(MCP_NEEDS_ROOTS);
+    }
+    if !flag {
+        let both = both.ok_or(MCP_NEEDS_ROOTS_OR_CONSENT)?;
+        return Ok(if switch && same_folders { McpPlan::Live(Some(both)) } else { McpPlan::Headless(both) });
+    }
+    if switch || both.is_some() {
+        return Ok(McpPlan::Live(roots));
+    }
+    Err(MCP_NEEDS_ROOTS_OR_AGENTS)
+}
+
+/// Whether the output at `path` is written as a copy (`file.save`'s `copy`): one that can't carry
+/// the document's password stays plain, as the usage text says, where a save is refused (#7593).
+fn plain_copy(path: &str) -> bool {
+    !wordcraft_engine::io::can_encrypt(path)
+}
+
+/// Escape an output path for a `wrote <path>` confirmation line: backslashes are escaped on non-Windows
+/// platforms (where `\` is a filename character and could otherwise collide with `\n`, `\r`, `\t`, or
+/// `\u{...}`), while Windows keeps `\` as the path separator.
+fn escape_output_path(path: &str) -> String {
+    escape_text(path, !cfg!(windows))
+}
+
+/// A metric-font note for a PDF or PNG (stderr): `word` is drawn in `used`, which measures differently.
+fn report_missing_metric_font(io: &mut Io, word: &str, used: &str) {
+    errln!(
+        io,
+        "note: {word} is drawn in {}, which measures differently, so lines and pages may not match Word's; uncovered characters may use glyph fallback",
+        escape_peer(used)
+    );
+}
+
+/// The metric-font notes a saved PDF reports (its `metricFontNotices` pairs).
+fn report_pdf_metric_font_notices(io: &mut Io, saved: &Value) {
+    for pair in saved["metricFontNotices"].as_array().into_iter().flatten() {
+        if let (Some(word), Some(used)) = (pair[0].as_str(), pair[1].as_str()) {
+            report_missing_metric_font(io, word, used);
+        }
+    }
+}
 
 /// Run one parsed subcommand; the result is the exit status.
 pub(crate) fn dispatch(command: Command, io: &mut Io) -> Result<u8> {
@@ -366,8 +479,10 @@ fn write_stdout(io: &mut Io, write: impl FnOnce(&mut dyn Write) -> std::io::Resu
 fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
     let o = unicode(&a.output)?.to_owned();
     // Before the input is opened: a wrong output type is a usage error, not a file error.
-    let to_png = o.to_ascii_lowercase().ends_with(".png");
-    if a.strict && !(to_png || o.to_ascii_lowercase().ends_with(".pdf")) {
+    let lower_output = o.to_ascii_lowercase();
+    let to_png = lower_output.ends_with(".png");
+    let to_pdf = lower_output.ends_with(".pdf");
+    if a.strict && !to_png && !to_pdf {
         return Err(CliError::Usage("convert: --strict needs a .pdf or .png output".into()));
     }
     let password = password_from(&a.open)?;
@@ -382,13 +497,29 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
         if let Some(f) = a.format {
             params["format"] = json!(f.name());
         }
+        if to_pdf {
+            params["metricFontNotices"] = json!(true);
+        }
+        // `convert` writes a separate file and never re-saves the input, so an output that can't carry the password
+        // (pdf, html, txt) is a copy and stays plain, as the help says; one that can is still written with it.
+        if s.password.is_some() && !wordcraft_engine::io::can_encrypt(&o) {
+            params["copy"] = json!(true);
+        }
         s.run("file.save", &params)
     };
-    if let Err(e) = r {
-        return Err(if a.strict { refusal(&mut s, e, a.markup, to_png.then_some(1)) } else { engine_error(e) });
+    let saved = match r {
+        Ok(saved) => saved,
+        Err(e) => return Err(if a.strict { refusal(&mut s, e, a.markup, to_png.then_some(1)) } else { engine_error(e) }),
+    };
+    if to_png {
+        for (word, used) in wordcraft_engine::cmd::font::first_page_metric_font_notices(&s, a.markup) {
+            report_missing_metric_font(io, word, &used);
+        }
+    } else if to_pdf {
+        report_pdf_metric_font_notices(io, &saved);
     }
-    errln!(io, "wrote {}", escape_text(&o, !cfg!(windows)));
-    Ok(())
+    // The confirmation is a result, so it goes to stdout with the others (#7070).
+    write_stdout(io, |w| writeln!(w, "wrote {}", escape_output_path(&o)))
 }
 
 fn open_file(a: &FileArgs) -> Result<Session> {
@@ -445,9 +576,26 @@ fn print_result(io: &mut Io, id: &str, result: &Value) -> Result<bool> {
     }
 }
 
+/// A result under `--print` is printed while stdout is open (`printing` turns false once it closes; the commands and
+/// saves still run). Without `--print`, a command's `warning` goes to stderr.
+fn report_run_result(io: &mut Io, printing: &mut bool, id: &str, result: &Value, print: bool) -> Result<()> {
+    if !print {
+        if let Some(warning) = result.get("warning").and_then(Value::as_str) {
+            errln!(io, "wordcraft-cli: warning: {}", escape_text(warning, false));
+        }
+    } else if *printing {
+        *printing = print_result(io, id, result)?;
+    }
+    Ok(())
+}
+
 fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
-    // A non-Unicode --save is refused before any command runs, as convert refuses its output.
-    let cli_save = a.save.as_deref().map(unicode).transpose()?;
+    // Each --save is checked before any command runs, as convert checks its output: it must name a file, and its name
+    // must be valid Unicode (only the opened file may not be, #1440).
+    if a.save.iter().any(|p| p.as_os_str().is_empty()) {
+        return Err(CliError::Usage("run: --save requires a path".into()));
+    }
+    let cli_saves = a.save.iter().map(|p| unicode(p).map(str::to_owned)).collect::<Result<Vec<String>>>()?;
     let password = password_from(&a.open)?;
     let script = load_run_script(a.script.as_deref())?;
     // A source named on the command line wins over both of the script's.
@@ -477,18 +625,15 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     let mut printing = a.print;
     for (n, (id, params)) in script.iter().flat_map(|c| c.commands.iter()).enumerate() {
         let r = s.run(id, params).map_err(|e| engine_error(format!("command {} ({id}): {e}", n + 1)))?;
-        if printing {
-            printing = print_result(io, id, &r)?;
-        }
+        report_run_result(io, &mut printing, id, &r, a.print)?;
     }
     for args::Cmd { id, params } in &a.cmds {
         let r = s.run(id, params).map_err(|e| engine_error(format!("{id}: {e}")))?;
-        if printing {
-            printing = print_result(io, id, &r)?;
-        }
+        report_run_result(io, &mut printing, id, &r, a.print)?;
     }
+    // The script's saves come first, then the command line's, in the order given.
     let mut outputs: Vec<String> = script.iter().flat_map(|c| c.save.iter().cloned()).collect();
-    outputs.extend(cli_save.map(str::to_owned));
+    outputs.extend(cli_saves);
     // Each output's folder and type are checked before any save runs. A write can still fail after an earlier one
     // has saved, so the outputs are not all-or-nothing: the error names the output, and earlier saves stay.
     for out in &outputs {
@@ -514,14 +659,14 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
             }
             s.run("file.exportPng", &v)
         } else {
-            s.run("file.save", &json!({"path": out}))
+            s.run("file.save", &json!({"path": out, "copy": plain_copy(&out)}))
         };
         r.map_err(engine_error)?;
-        errln!(io, "wrote {}", escape_text(&out, !cfg!(windows)));
-    }
-    // Every save has run; a closed stdout now ends the run quietly, as it does for the listing commands.
-    if a.print && !printing {
-        return Err(CliError::StdoutClosed);
+        // The confirmation is a result, so it goes to stdout. A reader that hung up only loses it; the remaining saves run.
+        match write_stdout(io, |w| writeln!(w, "wrote {}", escape_output_path(&out))) {
+            Ok(()) | Err(CliError::StdoutClosed) => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }
@@ -551,21 +696,67 @@ fn parity(a: ParityArgs, io: &mut Io) -> Result<()> {
     }
 }
 
+/// `mcp`: MCP on stdin and stdout, through the open WordCraft window or a headless session in the roots (see [`McpPlan`]).
 fn mcp(a: McpArgs, io: &mut Io) -> Result<()> {
     if a.connect.is_some() {
-        return Err(MCP_CONNECT_REFUSED.into());
+        errln!(io, "{MCP_CONNECT_DEPRECATED}");
     }
-    // Shared rule 18 (#7124): an agent entry point never runs unconfined. clap requires both roots.
     let roots = wordcraft_engine::file_access::AutomationRoots::new(a.read_root.as_deref(), a.write_root.as_deref())
         .map_err(|e| CliError::Failed(format!("mcp: {e}")))?;
-    let Some(roots) = roots.filter(|r| r.read_root().is_some() && r.write_root().is_some()) else {
-        return Err(CliError::Usage("mcp: give both --automation-read-root DIR and --automation-write-root DIR".into()));
+    // The roots are shown escaped: a folder name can hold a newline or a terminal escape.
+    let show = |root: Option<&Path>| root.map_or_else(|| "none".to_string(), |r| escape_output_path(&r.display().to_string()));
+    let (flag, switch) = agents_state();
+    // Without the flag the window takes the calls only when the roots are its agent folders (RFC-0015 §6).
+    let window_folders = (!flag && switch && !a.headless).then(window_agent_folders).flatten();
+    let same_folders = window_folders
+        .as_ref()
+        .is_some_and(|f| roots.as_deref().is_some_and(|r| wordcraft_mcp::live::same_folders(f, r.read_root(), r.write_root())));
+    if let Some(folders) = window_folders.as_ref().filter(|_| !same_folders && roots.is_some()) {
+        errln!(
+            io,
+            "wordcraft-cli: the roots aren't WordCraft's agent folders (read {}, write {}), so tool calls go to a headless session in the roots; give those folders as the roots to work in the window",
+            show(folders.read.as_deref()),
+            show(folders.write.as_deref())
+        );
+    }
+    let plan = mcp_plan(roots, a.headless, flag, switch, same_folders).map_err(|e| CliError::Usage(e.to_string()))?;
+    let backend: Box<dyn wordcraft_mcp::Backend> = match plan {
+        McpPlan::Headless(roots) => {
+            // Shared rule 18 (#7124): an agent entry point never runs unconfined. Every thread of this process, not only
+            // the server's: nothing reaches past the roots.
+            wordcraft_engine::file_access::confine_process(roots.clone());
+            errln!(io, "wordcraft-cli: files confined: read root {}, write root {}", show(roots.read_root()), show(roots.write_root()));
+            Box::new(headless_mcp(roots, a.author.as_deref()).map_err(CliError::Failed)?)
+        }
+        McpPlan::Live(roots) => {
+            let mut config = wordcraft_mcp::LiveConfig::installed()
+                .ok_or("mcp: can't find WordCraft's settings folder (no home folder; set WORDCRAFT_PROFILE_DIR)")?;
+            if let Some(roots) = &roots {
+                config.read_root = roots.read_root().map(Path::to_path_buf);
+                config.write_root = roots.write_root().map(Path::to_path_buf);
+                // Both roots given: every headless session works in them, so the whole process is confined to them.
+                // Calls to the window run in the app, inside its agent folders.
+                if config.read_root.is_some() && config.write_root.is_some() {
+                    wordcraft_engine::file_access::confine_process(roots.clone());
+                }
+            }
+            // Without the flag the window checks each call against the roots (RFC-0015 §6); with it the roots are for
+            // headless work only and the window confines calls to its agent folders.
+            config.bind_roots = !flag;
+            config.when_closed = a.when_closed.as_deref().and_then(wordcraft_mcp::live::WhenAppClosed::parse);
+            config.author = a.author;
+            config.system_region = Some(system_region());
+            config.launch = std::env::current_exe().ok().and_then(|exe| wordcraft_mcp::live::launcher(&exe));
+            let while_on = if flag { "AI agents are on in ArtCraft Launcher" } else { "File › Options › Agents lets AI agents use it" };
+            errln!(
+                io,
+                "wordcraft-cli: tool calls go to the open WordCraft window while {while_on}, otherwise to a headless session (read root {}, write root {}; none: WordCraft's agent folder)",
+                show(config.read_root.as_deref()),
+                show(config.write_root.as_deref())
+            );
+            Box::new(wordcraft_mcp::Live::new(config))
+        }
     };
-    // Every thread of this process, not only the server's: nothing reaches past the roots.
-    wordcraft_engine::file_access::confine_process(roots.clone());
-    let show = |root: Option<&Path>| root.map_or_else(|| "none".to_string(), |r| r.display().to_string());
-    errln!(io, "files confined: read root {}, write root {}", show(roots.read_root()), show(roots.write_root()));
-    let backend: Box<dyn wordcraft_mcp::Backend> = Box::new(headless_mcp(roots, a.author.as_deref()).map_err(CliError::Failed)?);
     let mut server = wordcraft_mcp::Server::new(backend);
     let stdin = std::io::stdin();
     // A client that closes our stdout has hung up: `serve` returns BrokenPipe and we end cleanly.
@@ -575,6 +766,8 @@ fn mcp(a: McpArgs, io: &mut Io) -> Result<()> {
 fn zotero(a: ZoteroArgs, io: &mut Io) -> Result<()> {
     let command =
         wordcraft_zotero::Command::from_name(&a.command).ok_or_else(|| CliError::Usage(format!("unknown Zotero command `{}`", a.command)))?;
+    // A non-Unicode --save is refused before Zotero is called, as convert refuses its output.
+    let save = a.save.as_deref().map(unicode).transpose()?;
     let mut s = open(&a.file, None)?;
     for args::Cmd { id, params } in &a.cmds {
         s.run(id, params).map_err(|e| engine_error(format!("{id}: {e}")))?;
@@ -599,10 +792,12 @@ fn zotero(a: ZoteroArgs, io: &mut Io) -> Result<()> {
         errln!(io, "Zotero: {}", escape_peer(alert));
     }
     errln!(io, "{} calls, {}", out.calls, if out.completed { "completed" } else { "ended without completing (cancelled?)" });
-    if let Some(o) = &a.save {
-        let o = unicode(o)?;
-        s.run("file.save", &json!({"path": o})).map_err(engine_error)?;
-        errln!(io, "wrote {}", escape_text(o, !cfg!(windows)));
+    if let Some(o) = save {
+        s.run("file.save", &json!({"path": o, "copy": plain_copy(o)})).map_err(engine_error)?;
+        match write_stdout(io, |w| writeln!(w, "wrote {}", escape_output_path(o))) {
+            Ok(()) | Err(CliError::StdoutClosed) => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use super::{
@@ -7,7 +8,7 @@ use super::{
 use wordcraft_doc::para::OBJ;
 
 /// Compare and Combine take the same settings.
-pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
+pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
 
 /// What Compare / Combine compares (the More >> settings of Word's dialog).
 struct CompareOptions {
@@ -19,6 +20,9 @@ struct CompareOptions {
     formatting: bool,
     /// Changed paragraphs are compared character by character (else word by word).
     characters: bool,
+    /// The caller asked for word level explicitly (`"level": "word"`), so the
+    /// mostly-CJK default in `word_diff` must not switch a paragraph to characters.
+    word_level_explicit: bool,
 }
 
 impl CompareOptions {
@@ -55,7 +59,9 @@ const MAX_CHAR_DIFF: usize = 2000;
 /// and paragraph formatting changes within note stories.
 /// When character-level comparison is requested (`"level": "character"`) but any paragraph exceeds
 /// [`MAX_CHAR_DIFF`] characters, it falls back to word-level diff for that paragraph, surfaces the
-/// fallback count in `"characterFallback"`, and includes `"level"` in `"notHonoured"`. When a
+/// fallback count in `"characterFallback"`, and includes `"level"` in `"notHonoured"`. Without an
+/// explicit level, a paired paragraph mostly made of CJK characters diffs character by character
+/// (CJK text has no word spaces to tokenise on), unless `"level": "word"` was given explicitly. When a
 /// same-text table has media changes but an incompatible layout or exceeds [`wordcraft_doc::table::MAX_TABLE_DEPTH`],
 /// structural table replacement is deferred and `"tables"` is listed in `"notHonoured"`.
 pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
@@ -79,12 +85,13 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         s.note_body_replaced();
         s.math = None;
     }
-    let level = p::str(v, "level").unwrap_or("word");
+    let level = p::str(v, "level");
     let opts = CompareOptions {
         case: p::bool(v, "caseChanges").unwrap_or(true),
         white_space: p::bool(v, "whiteSpace").unwrap_or(true),
         formatting: p::bool(v, "formatting").unwrap_or(true),
-        characters: matches!(level, "character" | "char"),
+        characters: matches!(level, Some("character") | Some("char")),
+        word_level_explicit: matches!(level, Some("word")),
     };
     let compare_notes = p::bool(v, "footnotes").unwrap_or(true);
     let mut not_honoured: Vec<&str> =
@@ -97,7 +104,7 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
     let mut media_map = BTreeMap::new();
     let notes = prepare_notes(&mut s.doc, &mut revised, &mut raw_media, &mut media_map, &opts, compare_notes);
     let old: Vec<Arc<Block>> = s.doc.body.clone();
-    let new: Vec<Arc<Block>> = if revised.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
+    let mut new: Vec<Arc<Block>> = if revised.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
         let mut frag = revised.body_fragment();
         for b in &mut frag.blocks {
             remap_block_media(b, &mut |k| adopt_media_key(&mut s.doc, &mut raw_media, &mut media_map, k));
@@ -116,6 +123,9 @@ pub(super) fn compare(s: &mut Session, v: &Value) -> CmdResult {
         }
         std::mem::take(&mut revised.body)
     };
+    // Its paragraphs name the revised document's lists: they name the result's (the original's
+    // where the definitions match), so a copied paragraph keeps its list and its number (#6900).
+    s.doc.adopt_lists(&revised.numbering, &mut new);
     s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Insert, author.clone(), date.clone()));
     let ins = (s.doc.revisions.len() - 1) as u32;
     s.doc.revisions.push(crate::cmd::made_revision(RevisionKind::Delete, author.clone(), date.clone()));
@@ -260,13 +270,42 @@ fn diff_notes(
     }
     for &new_id in &notes.inserted {
         if let Some(part) = doc.parts.get_mut(&new_id) {
-            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.ins = Some(ctx.ins)))).collect();
+            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.ins = Some(ctx.ins), &|_| {}))).collect();
         }
     }
     for &orig_id in &notes.deleted {
         if let Some(part) = doc.parts.get_mut(&orig_id) {
-            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(ctx.del)))).collect();
+            part.blocks = part.blocks.iter().map(|b| Arc::new(mark_block(b, &|c| c.del = Some(ctx.del), &|_| {}))).collect();
         }
+    }
+}
+
+/// Clears tracked revision metadata from a paragraph so foreign revision indices from `revised`
+/// never leak into the comparison result document.
+fn strip_para_revisions(p: &mut Paragraph) {
+    let mut changed = false;
+    for r in &mut p.runs {
+        if r.props.ins.take().is_some() {
+            changed = true;
+        }
+        if r.props.del.take().is_some() {
+            changed = true;
+        }
+        if r.props.fmt_change.take().is_some() {
+            changed = true;
+        }
+    }
+    changed |= p.mark.ins.take().is_some();
+    changed |= p.mark.del.take().is_some();
+    changed |= p.mark.fmt_change.take().is_some();
+    changed |= p.props.fmt_change.take().is_some();
+    changed |= p.props.num_change.take().is_some();
+    if let Some(sect) = p.section.as_deref_mut() {
+        changed |= sect.fmt_change.take().is_some();
+    }
+    if changed {
+        p.normalize();
+        p.touch();
     }
 }
 
@@ -276,32 +315,7 @@ fn strip_block_revisions(b: &mut Block) {
     let mut stack = vec![b];
     while let Some(block) = stack.pop() {
         match block {
-            Block::Para(p) => {
-                let mut changed = false;
-                for r in &mut p.runs {
-                    if r.props.ins.take().is_some() {
-                        changed = true;
-                    }
-                    if r.props.del.take().is_some() {
-                        changed = true;
-                    }
-                    if r.props.fmt_change.take().is_some() {
-                        changed = true;
-                    }
-                }
-                changed |= p.mark.ins.take().is_some();
-                changed |= p.mark.del.take().is_some();
-                changed |= p.mark.fmt_change.take().is_some();
-                changed |= p.props.fmt_change.take().is_some();
-                changed |= p.props.num_change.take().is_some();
-                if let Some(sect) = p.section.as_deref_mut() {
-                    changed |= sect.fmt_change.take().is_some();
-                }
-                if changed {
-                    p.normalize();
-                    p.touch();
-                }
-            }
+            Block::Para(p) => strip_para_revisions(p),
             Block::Table(t) => {
                 t.props.fmt_change = None;
                 for row in &mut t.rows {
@@ -311,6 +325,7 @@ fn strip_block_revisions(b: &mut Block) {
                     }
                     for cell in &mut row.cells {
                         cell.props.fmt_change = None;
+                        cell.props.merge_change = None;
                         stack.extend(cell.blocks.iter_mut().map(Arc::make_mut));
                     }
                 }
@@ -386,7 +401,7 @@ fn adopt_revised_blocks(
     if parts.is_empty() {
         return frag_blocks.into_iter().map(Arc::new).collect();
     }
-    let frag = wordcraft_doc::edit::Fragment { parts, media: BTreeMap::new(), blocks: frag_blocks };
+    let frag = wordcraft_doc::edit::Fragment::new(frag_blocks, parts, BTreeMap::new());
     doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
 }
 
@@ -413,10 +428,14 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
                         let mut p = pb.clone();
+                        // `revised.revisions` is not imported into `doc.revisions`, so source
+                        // revision marks must be cleared before formatting comparison or output.
+                        strip_para_revisions(&mut p);
                         if ctx.opts.formatting && pa.text == pb.text {
                             let before = doc.revisions.len();
+                            let before_rev = p.rev;
                             crate::cmd::fmt_revisions::compare_formatting(pa, &mut p, &mut doc.revisions, ctx.author, ctx.date);
-                            if doc.revisions.len() > before || p != *pb {
+                            if doc.revisions.len() > before || p.rev != before_rev {
                                 ctx.changes = ctx.changes.saturating_add(1);
                             }
                         }
@@ -443,10 +462,18 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx))),
                         _ => {
                             if let Some(x) = a {
-                                out.push(Arc::new(mark_block(x, &|c| c.del = Some(ctx.del))));
+                                out.push(Arc::new(mark_block(
+                                    x,
+                                    &|c| {
+                                        // An existing deletion is another author's: keep their revision
+                                        // stamp instead of re-attributing the paragraph to this compare.
+                                        c.del.get_or_insert(ctx.del);
+                                    },
+                                    &|_| {},
+                                )));
                             }
                             if let Some(x) = b {
-                                out.push(Arc::new(mark_block(x, &|c| c.ins = Some(ctx.ins))));
+                                out.push(Arc::new(mark_block(x, &|c| c.ins = Some(ctx.ins), &|c| c.del = None)));
                             }
                         }
                     }
@@ -1613,9 +1640,23 @@ fn block_text(b: &Block, depth: usize) -> String {
     }
 }
 
-/// Returns a copy of `b` with all text runs and paragraph marks across all nested table cells
-/// updated by `f` iteratively, without recursion or depth truncation.
-fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
+/// A copy of the block with every run (in tables, every cell's) changed by `f`, and a paragraph's
+/// mark along with them, so a whole inserted or deleted paragraph carries the revision even when
+/// the paragraph is empty (`format` returns early for a length-0 range). Walks nested tables
+/// iteratively, without recursion or depth truncation.
+///
+/// A whole-paragraph revision on the last paragraph of a story or cell is removed together with
+/// the paragraph on Accept/Reject All (see `remove_trailing_para` in `review::changes`), except
+/// where the paragraph carries a section break or is the container's only paragraph. A
+/// non-terminal section-carrying paragraph is removed whole too: `resolve_para` removes the
+/// section break first (#5734, issue #5667), so the following paragraph keeps its own properties.
+///
+/// `mark` additionally updates each paragraph mark. A whole inserted block keeps only the
+/// compare's insertion on its mark: a `del` the revised document's mark already carried (a pending
+/// deletion by another author) must not survive next to the compare's `ins` — on accept the
+/// deletion branch would resolve the inserted paragraph away (#6899). Run-level revisions of the
+/// source block are left alone.
+fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps), mark: &dyn Fn(&mut CharProps)) -> Block {
     let mut out = b.clone();
     let mut todo = vec![&mut out];
     while let Some(blk) = todo.pop() {
@@ -1624,6 +1665,7 @@ fn mark_block(b: &Block, f: &dyn Fn(&mut CharProps)) -> Block {
                 let len = p.len();
                 let _ = p.format(0, len, f);
                 f(&mut p.mark);
+                mark(&mut p.mark);
                 p.touch();
             }
             Block::Table(t) => {
@@ -1803,31 +1845,164 @@ fn flatten_region(out: &mut Vec<Op>, region: &[(Op, usize, Kind)]) {
     out.extend(std::iter::repeat_n(Op::Ins, inss));
 }
 
+/// Run formatting spans covering a [`Tok::Text`] token, borrowing `&'a CharProps` from the
+/// source paragraph so tokens never clone full [`CharProps`] structs.
+enum TokRuns<'a> {
+    Single(&'a CharProps),
+    Multi(Box<[(usize, &'a CharProps)]>),
+}
+
+impl<'a> TokRuns<'a> {
+    fn first_props(&self) -> Option<&'a CharProps> {
+        match self {
+            Self::Single(p) => Some(p),
+            Self::Multi(v) => v.first().map(|&(_, p)| p),
+        }
+    }
+}
+
+fn emit_tok_runs(p: &mut Paragraph, text: &str, runs: &TokRuns<'_>, map_props: impl Fn(&CharProps) -> CharProps) {
+    match runs {
+        TokRuns::Single(props) => {
+            p.append_text_runs(text, std::iter::once((text.len(), map_props(props))));
+        }
+        TokRuns::Multi(v) => {
+            p.append_text_runs(text, v.iter().map(|&(len, props)| (len, map_props(props))));
+        }
+    }
+}
+
 /// A token of a changed paragraph: a word (or character), or an inline object without text
 /// of its own (a text box anchor, a picture, a bookmark…), which is compared and kept whole.
-/// Each token also carries the byte range it came from in its source paragraph, so the output
-/// segment can take the formatting of the run it came from instead of the paragraph's first run.
 enum Tok<'a> {
-    Text(String, std::ops::Range<usize>),
-    Obj(&'a InlineObject, std::ops::Range<usize>),
+    Text { text: Cow<'a, str>, runs: TokRuns<'a> },
+    Obj(&'a InlineObject, &'a CharProps),
+}
+
+struct WordBuilder<'a> {
+    source: &'a str,
+    tokens: Vec<Tok<'a>>,
+    span: Option<(usize, usize)>,
+    owned: String,
+    runs: Vec<(usize, &'a CharProps)>,
+    cur_run_len: usize,
+    cur_run_props: Option<&'a CharProps>,
+    characters: bool,
+}
+
+impl<'a> WordBuilder<'a> {
+    fn new(source: &'a str, characters: bool) -> Self {
+        Self { source, tokens: Vec::new(), span: None, owned: String::new(), runs: Vec::new(), cur_run_len: 0, cur_run_props: None, characters }
+    }
+
+    fn record_run_char(&mut self, byte_len: usize, props: &'a CharProps) {
+        match self.cur_run_props {
+            None => self.cur_run_props = Some(props),
+            Some(prev) if std::ptr::eq(prev, props) || prev == props => {}
+            Some(prev) => {
+                self.runs.push((self.cur_run_len, prev));
+                self.cur_run_len = 0;
+                self.cur_run_props = Some(props);
+            }
+        }
+        self.cur_run_len += byte_len;
+    }
+
+    fn push_source_char(&mut self, off: usize, c: char, props: &'a CharProps) {
+        self.record_run_char(c.len_utf8(), props);
+        let end = off + c.len_utf8();
+        if self.owned.is_empty() {
+            match &mut self.span {
+                None => self.span = Some((off, end)),
+                Some((_, span_end)) if *span_end == off => *span_end = end,
+                Some((span_start, span_end)) => {
+                    if let Some(s) = self.source.get(*span_start..*span_end) {
+                        self.owned.push_str(s);
+                    }
+                    self.span = None;
+                    self.owned.push(c);
+                }
+            }
+        } else {
+            self.owned.push(c);
+        }
+        if self.characters || c == ' ' {
+            self.finish_word();
+        }
+    }
+
+    fn push_synthetic_char(&mut self, c: char, props: &'a CharProps) {
+        self.record_run_char(c.len_utf8(), props);
+        if self.owned.is_empty()
+            && let Some((span_start, span_end)) = self.span.take()
+            && let Some(s) = self.source.get(span_start..span_end)
+        {
+            self.owned.push_str(s);
+        }
+        self.owned.push(c);
+        if self.characters || c == ' ' {
+            self.finish_word();
+        }
+    }
+
+    fn finish_word(&mut self) {
+        let text = if !self.owned.is_empty() {
+            self.span = None;
+            Cow::Owned(std::mem::take(&mut self.owned))
+        } else if let Some((start, end)) = self.span.take() {
+            Cow::Borrowed(self.source.get(start..end).unwrap_or_default())
+        } else {
+            self.cur_run_len = 0;
+            self.cur_run_props = None;
+            self.runs.clear();
+            return;
+        };
+        let runs = if let Some(props) = self.cur_run_props.take() {
+            if self.runs.is_empty() {
+                self.cur_run_len = 0;
+                TokRuns::Single(props)
+            } else {
+                self.runs.push((std::mem::take(&mut self.cur_run_len), props));
+                TokRuns::Multi(std::mem::take(&mut self.runs).into_boxed_slice())
+            }
+        } else {
+            self.cur_run_len = 0;
+            TokRuns::Multi(std::mem::take(&mut self.runs).into_boxed_slice())
+        };
+        self.tokens.push(Tok::Text { text, runs });
+    }
+
+    fn push_obj(&mut self, o: &'a InlineObject, props: &'a CharProps) {
+        self.finish_word();
+        self.tokens.push(Tok::Obj(o, props));
+    }
 }
 
 /// What a comparison sees of a token: the text as the options say, an object with the text of
 /// the text boxes it shows instead of their story ids (each document numbers its own stories).
 #[derive(PartialEq)]
-enum Key {
-    Text(String),
-    Obj(Box<InlineObject>, Vec<String>),
+enum Key<'a> {
+    Text(Cow<'a, str>),
+    Obj(Box<(InlineObject, Vec<String>)>),
 }
 
 /// Computes a comparison key for an inline object, taking text box content from `parts` into account.
-fn obj_key(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject) -> Key {
+fn obj_key<'a>(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, o: &InlineObject) -> Key<'a> {
     let texts = o.text_boxes().into_iter().map(|id| parts.get(&id).map(part_text).unwrap_or_default()).collect();
     let mut o = o.clone();
     for story in o.text_box_slots() {
         *story = None;
     }
-    Key::Obj(Box::new(o), texts)
+    // A field with a visible result compares by what it shows: Word keeps an edited field code
+    // that shows the same result as the revised document's, unmarked (#6271). A field without a
+    // result (an XE index entry, a TC entry) shows nothing, so its code is all there is to
+    // compare: a changed entry stays a tracked change that Reject can undo.
+    if let InlineObject::Field { instr, result, .. } = &mut o
+        && !result.is_empty()
+    {
+        instr.clear();
+    }
+    Key::Obj(Box::new((o, texts)))
 }
 
 /// Normalized plain-text prefixes immediately preceding each `NoteRef` in `p`.
@@ -1864,134 +2039,288 @@ fn same_objects(parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>, op
 }
 
 /// Words with the spaces after them ("The ", "cat "), or single characters, and the objects
-/// between them. Objects with text (fields, equations…) count as their text. Each token records
-/// the byte range it came from in `p`, so its output segment can take that source run's
-/// formatting. An object's flattened text (or a broken marker's placeholder) maps to the marker's
-/// own range, which is the nearest formatting the object has.
-fn tokens(p: &Paragraph, characters: bool) -> Vec<Tok<'_>> {
-    fn push(v: &mut Vec<Tok<'_>>, cur: &mut String, start: usize, end: usize, c: char, characters: bool) {
-        cur.push(c);
-        if characters || c == ' ' {
-            v.push(Tok::Text(std::mem::take(cur), start..end));
-        }
-    }
-    let mut v = Vec::new();
-    let mut cur = String::new();
-    let mut cur_start = 0usize;
+/// between them. Objects with text (fields, equations…) count as their text.
+fn tokens<'a>(p: &'a Paragraph, characters: bool) -> Vec<Tok<'a>> {
+    let mut builder = WordBuilder::new(&p.text, characters);
     let mut objects = p.objects.iter();
-    for (i, c) in p.text.char_indices() {
-        let marker = i..i + OBJ.len_utf8();
+    let mut runs = p.run_ranges();
+    let mut run = runs.next();
+    for (off, c) in p.text.char_indices() {
+        while matches!(&run, Some((r, _)) if off >= r.end) {
+            run = runs.next();
+        }
+        let props = match &run {
+            Some((r, props)) if off >= r.start => *props,
+            _ => &p.mark,
+        };
         if c != OBJ {
-            if cur.is_empty() {
-                cur_start = i;
-            }
-            push(&mut v, &mut cur, cur_start, i + c.len_utf8(), c, characters);
+            builder.push_source_char(off, c, props);
             continue;
         }
         match objects.next() {
-            Some(o) if o.plain_text().is_empty() => {
-                if !cur.is_empty() {
-                    v.push(Tok::Text(std::mem::take(&mut cur), cur_start..i));
-                }
-                v.push(Tok::Obj(o, marker));
-            }
+            Some(o) if o.plain_text().is_empty() => builder.push_obj(o, props),
             Some(o) => {
                 for c in o.plain_text().chars() {
-                    if cur.is_empty() {
-                        cur_start = i;
-                    }
-                    push(&mut v, &mut cur, cur_start, marker.end, c, characters);
+                    builder.push_synthetic_char(c, props);
                 }
             }
             None => {
-                // A marker without its object (a broken paragraph): kept as a visible
-                // placeholder, so the loss shows in the result instead of vanishing.
                 log::warn!("compare: an object marker without its object");
-                if cur.is_empty() {
-                    cur_start = i;
-                }
-                push(&mut v, &mut cur, cur_start, marker.end, char::REPLACEMENT_CHARACTER, characters);
+                builder.push_synthetic_char(char::REPLACEMENT_CHARACTER, props);
             }
         }
     }
-    if !cur.is_empty() {
-        v.push(Tok::Text(cur, cur_start..p.text.len()));
-    }
-    v
+    builder.finish_word();
+    builder.tokens
 }
 
-/// One side's run formatting for `word_diff`: the paragraph's run ranges (from
-/// [`Paragraph::run_ranges`]), walked with a forward cursor. `word_diff` consumes each side's
-/// tokens in increasing offset order, so the cursor makes a token's lookup amortised O(1)
-/// instead of rescanning the runs from the start for every token; an out-of-order offset falls
-/// back to a binary search, so the lookup stays correct for any offset.
-struct SideProps<'a> {
-    ranges: Vec<(std::ops::Range<usize>, &'a CharProps)>,
-    mark: &'a CharProps,
-    cursor: usize,
+#[cfg(test)]
+pub(super) fn token_borrowing_stats(p: &Paragraph, characters: bool) -> (usize, usize, usize, usize) {
+    let toks = tokens(p, characters);
+    let borrowed = toks.iter().filter(|t| matches!(t, Tok::Text { text: Cow::Borrowed(_), .. })).count();
+    let single_run = toks.iter().filter(|t| matches!(t, Tok::Text { runs: TokRuns::Single(_), .. })).count();
+    (toks.len(), borrowed, single_run, std::mem::size_of::<Tok<'_>>())
 }
 
-impl<'a> SideProps<'a> {
-    fn new(p: &'a Paragraph) -> Self {
-        SideProps { ranges: p.run_ranges().collect(), mark: &p.mark, cursor: 0 }
-    }
-
-    /// The props of the run holding byte `off`: that run's props, or the paragraph mark when
-    /// `off` is past the last run — the same answer `Paragraph::props_of_char` gives.
-    fn run_props(&mut self, off: usize) -> &'a CharProps {
-        while self.cursor < self.ranges.len() && self.ranges[self.cursor].0.end <= off {
-            self.cursor += 1;
+fn tok_props(t: Option<&Tok<'_>>, fallback: &CharProps) -> CharProps {
+    let c = match t {
+        Some(Tok::Text { runs, .. }) => runs.first_props().unwrap_or(fallback),
+        Some(Tok::Obj(_, props)) => props,
+        None => {
+            log::warn!("compare: a token range lookup missed; `tokens` and `lcs_ops` are out of step");
+            fallback
         }
-        if let Some((range, props)) = self.ranges.get(self.cursor)
-            && range.contains(&off)
+    };
+    CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
+}
+
+/// Returns the normalized key string and a mapping from each character in the key
+/// to its corresponding source byte offset in `s`.
+fn key_with_offsets(s: &str, opts: &CompareOptions) -> (String, Vec<usize>) {
+    let mut key = String::new();
+    let mut offsets = Vec::new();
+    let push_word = |key: &mut String, offsets: &mut Vec<usize>, word: &str, base: usize| {
+        if opts.case {
+            for (b_off, c) in word.char_indices() {
+                key.push(c);
+                offsets.push(base.saturating_add(b_off));
+            }
+        } else {
+            let w_lc = word.to_lowercase();
+            let mut lc_chars = w_lc.chars();
+            for (b_off, c) in word.char_indices() {
+                for _ in 0..c.to_lowercase().count() {
+                    if let Some(lc) = lc_chars.next() {
+                        key.push(lc);
+                        offsets.push(base.saturating_add(b_off));
+                    }
+                }
+            }
+        }
+    };
+
+    if opts.white_space {
+        push_word(&mut key, &mut offsets, s, 0);
+    } else {
+        let (mut in_ws, mut word_start, mut ws_start, mut words) = (true, 0, 0, Vec::new());
+        for (b_idx, c) in s.char_indices() {
+            if c.is_whitespace() {
+                if !in_ws {
+                    words.push((word_start, b_idx, ws_start));
+                    in_ws = true;
+                    ws_start = b_idx;
+                }
+            } else if in_ws {
+                word_start = b_idx;
+                in_ws = false;
+            }
+        }
+        if !in_ws {
+            words.push((word_start, s.len(), ws_start));
+        }
+        for (i, &(wb_start, wb_end, prev_ws)) in words.iter().enumerate() {
+            if i > 0 {
+                key.push(' ');
+                offsets.push(prev_ws);
+            }
+            push_word(&mut key, &mut offsets, s.get(wb_start..wb_end).unwrap_or_default(), wb_start);
+        }
+    }
+    offsets.push(s.len());
+    (key, offsets)
+}
+
+/// Maps each character in whitespace span `a_span` onto the corresponding character offset in
+/// `b_span` (clamped to `b_end`), filling every byte of each `a_span` character in one linear pass.
+fn map_ws_span(out: &mut [usize], a_span: &str, b_span: &str, b_base: usize, b_end: usize) {
+    let mut b_chars = b_span.char_indices().map(|(i, _)| b_base + i);
+    for (i, ch) in a_span.char_indices() {
+        let mapped = b_chars.next().unwrap_or(b_end);
+        let end = (i + ch.len_utf8()).min(out.len());
+        out[i..end].fill(mapped);
+    }
+}
+
+/// Maps byte offsets from `a` to `b` when their plain text matches under `opts.key`.
+fn map_byte_offsets(a: &str, b: &str, opts: &CompareOptions) -> Vec<usize> {
+    if a == b {
+        return (0..=a.len()).collect();
+    }
+    let (key_a, offsets_a) = key_with_offsets(a, opts);
+    let (key_b, offsets_b) = key_with_offsets(b, opts);
+    if key_a != key_b || offsets_a.is_empty() || offsets_b.is_empty() {
+        return (0..=a.len()).map(|off| if a.is_empty() { 0 } else { ((off as u64 * b.len() as u64) / a.len() as u64) as usize }).collect();
+    }
+    let mut out = vec![0; a.len() + 1];
+    let mut k = 0;
+    for (byte_a, slot) in out.iter_mut().enumerate() {
+        while k < offsets_a.len() && offsets_a[k] < byte_a {
+            k += 1;
+        }
+        *slot = offsets_b.get(k).copied().unwrap_or(b.len()).min(b.len());
+    }
+    if !opts.white_space {
+        // Leading whitespace that `whiteSpace: false` drops from the key has no key offsets of its
+        // own, so it maps character by character onto the other side's leading whitespace.
+        let lead_a = a.len() - a.trim_start().len();
+        let lead_b = b.len() - b.trim_start().len();
+        if let (Some(a_lead), Some(b_lead)) = (a.get(..lead_a), b.get(..lead_b)) {
+            map_ws_span(&mut out[..lead_a], a_lead, b_lead, 0, lead_b);
+        }
+        // Trailing whitespace that `whiteSpace: false` drops from the key maps character by
+        // character onto the other side's trailing whitespace instead of clamping to `b.len()`.
+        let trail_a = a.trim_end().len();
+        let trail_b = b.trim_end().len();
+        if trail_a >= lead_a
+            && let (Some(a_trail), Some(b_trail)) = (a.get(trail_a..), b.get(trail_b..))
         {
-            return props;
+            map_ws_span(&mut out[trail_a..a.len()], a_trail, b_trail, trail_b, b.len());
         }
-        let idx = self.ranges.partition_point(|(r, _)| r.start <= off);
-        match idx.checked_sub(1).and_then(|i| self.ranges.get(i)) {
-            Some((range, props)) if range.contains(&off) => props,
-            _ => self.mark,
+        // A run of interior white space that the key collapsed to one space maps character by
+        // character into the other side's run, not onto the following letter.
+        for (idx, ch) in key_a.chars().enumerate() {
+            if ch != ' ' {
+                continue;
+            }
+            if let (Some(&ws_a), Some(&next_a), Some(&ws_b), Some(&next_b)) =
+                (offsets_a.get(idx), offsets_a.get(idx + 1), offsets_b.get(idx), offsets_b.get(idx + 1))
+            {
+                let next_a = next_a.min(a.len());
+                let next_b = next_b.min(b.len());
+                if let (Some(a_ws), Some(b_ws)) = (a.get(ws_a..next_a), b.get(ws_b..next_b)) {
+                    map_ws_span(&mut out[ws_a..next_a], a_ws, b_ws, ws_b, next_b);
+                }
+            }
         }
     }
+    out
+}
 
-    /// The formatting of the source run a token came from: the run holding the token's first
-    /// byte, with the revision metadata stripped. `ins`, `del` and `fmt_change` are indices into
-    /// the *source* document's own revision table, and the rebuilt paragraph lives in the result
-    /// document, whose table is a different one, so a source mark can never be carried across;
-    /// `word_diff` stamps the compare's own `ins`/`del` on the segments it marks. The consequence
-    /// is plain: a pre-existing pending revision inside a changed paragraph (say another author's
-    /// deletion) is superseded by the compare result rather than preserved. The hyperlink is
-    /// kept, because Reject restores it on a deleted run (at token granularity: the link is taken
-    /// from the token's first byte, so a token that starts unlinked can lose a mid-token link).
-    fn props_of(&mut self, t: &Tok<'_>) -> CharProps {
-        let off = match t {
-            Tok::Text(_, range) | Tok::Obj(_, range) => range.start,
+/// The `(byte_len, props)` runs of a token as a slice-friendly list.
+fn tok_run_list<'a>(text: &str, runs: &TokRuns<'a>) -> Vec<(usize, &'a CharProps)> {
+    match runs {
+        TokRuns::Single(p) => vec![(text.len(), *p)],
+        TokRuns::Multi(v) => v.to_vec(),
+    }
+}
+
+fn advance_run<'a>(runs: &[(usize, &'a CharProps)], idx: &mut usize, acc: &mut usize, byte_idx: usize, base: &'a CharProps) -> &'a CharProps {
+    while let Some(&(len, _)) = runs.get(*idx) {
+        let next = *acc + len;
+        if byte_idx < next {
+            break;
+        }
+        *acc = next;
+        *idx += 1;
+    }
+    runs.get(*idx).or_else(|| runs.last()).map(|&(_, p)| p).unwrap_or(base)
+}
+
+fn strip_char_props(c: &CharProps) -> CharProps {
+    CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
+}
+
+/// Emits an equal token (as compared) whose runs differ on either side: the revised text split at
+/// every run boundary of either side (original boundaries mapped through case folding and
+/// whitespace normalization), each slice with the revised run's formatting.
+#[allow(clippy::too_many_arguments)]
+fn emit_same_multi(
+    doc: &mut Document,
+    ctx: &mut DiffCtx<'_>,
+    p: &mut Paragraph,
+    (text_a, runs_a): (&str, &[(usize, &CharProps)]),
+    (text_b, runs_b): (&str, &[(usize, &CharProps)]),
+    (fallback, fallback_b): (&CharProps, &CharProps),
+) {
+    let plain_revised = ctx.plain_revised;
+    let map_a_to_b = map_byte_offsets(text_a, text_b, ctx.opts);
+    let map_b_to_a = map_byte_offsets(text_b, text_a, ctx.opts);
+    let mut splits = Vec::with_capacity(runs_a.len() + runs_b.len() + 2);
+    splits.extend([0, text_b.len()]);
+    let mut off_b = 0;
+    for &(len, _) in runs_b {
+        off_b += len;
+        if off_b < text_b.len() && text_b.is_char_boundary(off_b) {
+            splits.push(off_b);
+        }
+    }
+    let mut off_a = 0;
+    for &(len, _) in runs_a {
+        off_a += len;
+        if off_a < text_a.len() {
+            let b_split = map_a_to_b.get(off_a).copied().unwrap_or(text_b.len());
+            if b_split < text_b.len() && text_b.is_char_boundary(b_split) {
+                splits.push(b_split);
+            }
+        }
+    }
+    splits.sort_unstable();
+    splits.dedup();
+    let (mut idx_a, mut acc_a, mut idx_b, mut acc_b) = (0, 0, 0, 0);
+    let mut slices = Vec::with_capacity(splits.len());
+    for w in splits.windows(2) {
+        let (b0, b1) = (w[0], w[1]);
+        let slice = text_b.get(b0..b1).unwrap_or("");
+        if slice.is_empty() {
+            continue;
+        }
+        let a0 = map_b_to_a.get(b0).copied().unwrap_or(0);
+        let old_props = strip_char_props(advance_run(runs_a, &mut idx_a, &mut acc_a, a0, fallback));
+        let props = if plain_revised {
+            old_props
+        } else {
+            let mut p_b = strip_char_props(advance_run(runs_b, &mut idx_b, &mut acc_b, b0, fallback_b));
+            p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
+            p_b
         };
-        let c = self.run_props(off);
-        CharProps { ins: None, del: None, fmt_change: None, ..c.clone() }
+        slices.push((slice, props));
     }
+    let mut text = String::with_capacity(text_b.len());
+    let mut runs = Vec::with_capacity(slices.len());
+    for (s, props) in slices {
+        text.push_str(s);
+        runs.push((s.len(), props));
+    }
+    p.append_text_runs(&text, runs);
 }
 
-/// The props of an output token: those of the source run it came from, or — never expected, since
-/// [`tokens`] and [`lcs_ops`] consume both sides in step — the given fallback. A miss is loud.
-fn output_props(side: &mut SideProps<'_>, t: Option<&Tok<'_>>, fallback: &CharProps) -> CharProps {
-    if t.is_none() {
-        log::warn!("compare: a token range lookup missed; `tokens` and `lcs_ops` are out of step");
-    }
-    t.map(|t| side.props_of(t)).unwrap_or_else(|| fallback.clone())
-}
-
-/// Add a token at the end of `p` with `props`.
 fn put(p: &mut Paragraph, t: Option<&Tok<'_>>, props: &CharProps) {
     let at = p.len();
     match t {
-        Some(Tok::Text(t, _)) => {
-            let _ = p.insert_text(at, t, props);
+        Some(Tok::Text { text, .. }) => {
+            let _ = p.insert_text(at, text, props);
         }
         Some(Tok::Obj(o, _)) => {
             let _ = p.insert_object(at, (*o).clone(), props);
         }
         None => {}
+    }
+}
+
+fn tok_key<'a>(t: &'a Tok<'_>, parts: &BTreeMap<u32, wordcraft_doc::Part>, opts: &CompareOptions) -> Key<'a> {
+    match t {
+        Tok::Text { text, .. } => Key::Text(if opts.case && opts.white_space { Cow::Borrowed(text.as_ref()) } else { Cow::Owned(opts.key(text)) }),
+        Tok::Obj(o, _) => obj_key(parts, o),
     }
 }
 
@@ -2007,10 +2336,34 @@ fn para_exceeds_char_limit(p: &Paragraph, limit: usize) -> bool {
     }
 }
 
+/// Returns `true` if more than half of paragraph `p`'s non-whitespace characters are CJK.
+///
+/// A single CJK or full-width character (a full-width colon, a short name) inside an otherwise
+/// Latin paragraph must not switch the whole paragraph to character diffing, which marks parts
+/// of words instead of whole words; only a paragraph that is mostly CJK gets the character
+/// treatment, because word tokenisation splits on spaces and CJK text has few to split on.
+fn para_mostly_cjk(p: &Paragraph) -> bool {
+    fn mostly(chars: impl Iterator<Item = char>) -> bool {
+        let (mut cjk, mut total) = (0usize, 0usize);
+        for c in chars {
+            if c.is_whitespace() {
+                continue;
+            }
+            total += 1;
+            if wordcraft_fonts::is_cjk(c) {
+                cjk += 1;
+            }
+        }
+        total > 0 && cjk > total - cjk
+    }
+    if p.objects.is_empty() { mostly(p.text.chars()) } else { mostly(p.plain_text().chars()) }
+}
+
 /// Diffs two matched paragraphs either at word granularity or at character granularity according
 /// to `ctx.opts.characters`. When character-level diff is requested but either paragraph exceeds
 /// [`MAX_CHAR_DIFF`] characters, falls back to word-level diff and increments `ctx.char_fallbacks`
-/// so callers can discover the fallback.
+/// so callers can discover the fallback. Paired paragraphs that are both mostly CJK also use
+/// character-level diffing when within [`MAX_CHAR_DIFF`], unless word level was asked for.
 fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>) -> Paragraph {
     let chars = if ctx.opts.characters {
         if para_exceeds_char_limit(a, MAX_CHAR_DIFF) || para_exceeds_char_limit(b, MAX_CHAR_DIFF) {
@@ -2020,18 +2373,16 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             true
         }
     } else {
-        false
+        !ctx.opts.word_level_explicit
+            && !para_exceeds_char_limit(a, MAX_CHAR_DIFF)
+            && !para_exceeds_char_limit(b, MAX_CHAR_DIFF)
+            && para_mostly_cjk(a)
+            && para_mostly_cjk(b)
     };
     let plain_revised = ctx.plain_revised;
     let (ta, tb) = (tokens(a, chars), tokens(b, chars));
-    let (mut a_props, mut b_props) = (SideProps::new(a), SideProps::new(b));
-    let (ka, kb): (Vec<_>, Vec<_>) = {
-        let key = |t: &Tok<'_>| match t {
-            Tok::Text(t, _) => Key::Text(ctx.opts.key(t)),
-            Tok::Obj(o, _) => obj_key(&doc.parts, o),
-        };
-        (ta.iter().map(&key).collect(), tb.iter().map(&key).collect())
-    };
+    let (ka, kb): (Vec<_>, Vec<_>) =
+        { (ta.iter().map(|t| tok_key(t, &doc.parts, ctx.opts)).collect(), tb.iter().map(|t| tok_key(t, &doc.parts, ctx.opts)).collect()) };
     let ops = lcs_ops(&ka, &kb, ctx.budget);
     // Only at character granularity: a matched whole word almost never happens by coincidence,
     // but a matched single character very often does (digits, punctuation), so only there does
@@ -2061,6 +2412,15 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     for op in ops {
         match op {
             Op::Same => {
+                if let (Some(Tok::Text { text: text_a, runs: runs_a }), Some(Tok::Text { text: text_b, runs: runs_b })) = (ta.get(i), tb.get(j))
+                    && (matches!(runs_a, TokRuns::Multi(_)) || matches!(runs_b, TokRuns::Multi(_)))
+                {
+                    let (list_a, list_b) = (tok_run_list(text_a, runs_a), tok_run_list(text_b, runs_b));
+                    emit_same_multi(doc, ctx, &mut p, (text_a, &list_a), (text_b, &list_b), (&fallback, &fallback_b));
+                    i += 1;
+                    j += 1;
+                    continue;
+                }
                 // Equal as compared (perhaps up to case or spacing): the revised text, but the
                 // formatting of the run it stands for. For a document revised side that is the
                 // revised run, as issue #3749 prescribes ("Copy unchanged tokens from the revised
@@ -2068,11 +2428,11 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 // `ctx.opts.formatting` is enabled so Reject All restores the original formatting;
                 // a plain-text revised side has no runs to speak of, so the original run's
                 // formatting is kept instead.
-                let old_props = output_props(&mut a_props, ta.get(i), &fallback);
+                let old_props = tok_props(ta.get(i), &fallback);
                 let props = if plain_revised {
                     old_props
                 } else {
-                    let mut p_b = output_props(&mut b_props, tb.get(j), &fallback_b);
+                    let mut p_b = tok_props(tb.get(j), &fallback_b);
                     p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());
                     p_b
                 };
@@ -2081,16 +2441,87 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 j += 1;
             }
             Op::Del => {
-                let props = output_props(&mut a_props, ta.get(i), &fallback);
-                put(&mut p, ta.get(i), &CharProps { del: Some(ctx.del), ..props });
+                if let Some(Tok::Text { text, runs }) = ta.get(i) {
+                    emit_tok_runs(&mut p, text, runs, |props_a| CharProps { ins: None, del: Some(ctx.del), fmt_change: None, ..props_a.clone() });
+                } else {
+                    let props = tok_props(ta.get(i), &fallback);
+                    put(&mut p, ta.get(i), &CharProps { del: Some(ctx.del), ..props });
+                }
                 i += 1;
             }
             Op::Ins => {
-                let props = tb.get(j).map(|t| b_props.props_of(t)).unwrap_or_else(|| fallback.clone());
-                put(&mut p, tb.get(j), &CharProps { ins: Some(ctx.ins), ..props });
+                if let Some(Tok::Text { text, runs }) = tb.get(j) {
+                    emit_tok_runs(&mut p, text, runs, |props_b| CharProps { ins: Some(ctx.ins), del: None, fmt_change: None, ..props_b.clone() });
+                } else {
+                    let props = tok_props(tb.get(j), &fallback);
+                    put(&mut p, tb.get(j), &CharProps { ins: Some(ctx.ins), ..props });
+                }
                 j += 1;
             }
         }
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropped_leading_whitespace_maps_onto_the_other_sides_whitespace() {
+        let opts = CompareOptions { case: true, white_space: false, formatting: true, characters: false, word_level_explicit: false };
+        // An interior byte of the original's leading white space lands inside the revised side's
+        // leading white space, not on its first retained character.
+        let m = map_byte_offsets("   foo", "  foo", &opts);
+        assert!(m[1] < 2, "interior leading space mapped past the revised white space: {m:?}");
+        assert_eq!(m[3], 2, "first retained character still maps to the first retained character");
+        // Text without leading white space keeps the normalized mapping at offset zero.
+        assert_eq!(map_byte_offsets("foo", "  foo", &opts)[0], 2);
+    }
+
+    #[test]
+    fn dropped_trailing_whitespace_maps_onto_the_other_sides_whitespace() {
+        let opts = CompareOptions { case: false, white_space: false, formatting: true, characters: false, word_level_explicit: false };
+        // Trailing whitespace dropped by `whiteSpace: false` maps character by character onto the
+        // other side's trailing whitespace instead of clamping to `b.len()`.
+        let m = map_byte_offsets("FOO\t ", "foo\t ", &opts);
+        assert_eq!(m[3], 3, "trailing tab maps to original tab");
+        assert_eq!(m[4], 4, "trailing space maps to original space");
+        assert_eq!(m[5], 5, "end sentinel remains at b.len()");
+
+        // Extra trailing whitespace clamps to `b.len()`, while multi-byte trailing whitespace maps
+        // character by character.
+        let m = map_byte_offsets("FOO\u{2003}\u{2003}", "foo\u{2003}", &opts);
+        assert_eq!(m[3], 3);
+        assert_eq!(m[6], 6);
+        assert_eq!(m[9], 6);
+    }
+
+    #[test]
+    fn collapsed_interior_whitespace_maps_inside_the_other_sides_whitespace() {
+        let opts = CompareOptions { case: false, white_space: false, formatting: true, characters: false, word_level_explicit: false };
+        // The second tab of the original lands on the revised side's second tab, not on "b",
+        // so Reject restores that tab's own formatting.
+        let m = map_byte_offsets("a\t\tb", "A\t\tB", &opts);
+        assert!(m[2] > m[1] && m[2] < m[3], "second tab mapped outside the revised white space: {m:?}");
+        assert_eq!(m[3], 3, "the following letter still maps to its own start");
+
+        // Extra interior whitespace on the original clamps to the start of the following letter,
+        // while multi-byte whitespace maps character by character.
+        let m = map_byte_offsets("a\u{2003}\u{2003}\u{2003}b", "A\u{2003}B", &opts);
+        assert_eq!(m[1], 1);
+        assert_eq!(m[4], 4);
+        assert_eq!(m[7], 4);
+        assert_eq!(m[10], 4);
+
+        // Long whitespace spans map linearly without quadratic prefix rescanning.
+        let n = 10_000;
+        let tabs = "\t".repeat(n);
+        let a = format!("a{tabs}b");
+        let b = format!("A{tabs}B");
+        let m = map_byte_offsets(&a, &b, &opts);
+        assert_eq!(m[1], 1);
+        assert_eq!(m[1 + n / 2], 1 + n / 2);
+        assert_eq!(m[1 + n], 1 + n);
+    }
 }

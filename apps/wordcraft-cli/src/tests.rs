@@ -161,16 +161,58 @@ fn mcp_needs_both_roots_and_refuses_connect() {
     let (code, _, err) = exec(&["mcp", "--automation-read-root", "/definitely/not/a/folder", "--automation-write-root", "/definitely/not/a/folder"]);
     assert_eq!(code, 1);
     assert!(err.starts_with("error: mcp: cannot open the automation read root"), "{err}");
-    // `--connect` is refused whether or not it has roots, before anything connects (#3695, #5819).
-    let dir = base.to_string_lossy().into_owned();
+    // `--connect` is deprecated and ignored: it says so, then the roots are still required. The roots-and-connect case
+    // would serve stdin here, so the integration tests (`tests/it/mcp_roots.rs`) start it with both roots.
     for line in [
         args(&["mcp", "--connect", "127.0.0.1:9"]),
-        args(&["mcp", "--connect=127.0.0.1:9", "--author", "Claude"]),
-        args(&["mcp", "--connect", "127.0.0.1:9", "--automation-read-root", &dir, "--automation-write-root", &dir]),
+        args(&["mcp", "--connect=", "--author", "Claude"]),
+        args(&["mcp", "--connect", "--author", "Claude"]),
     ] {
         let (code, _, err) = exec(&line);
-        assert_eq!(code, 1, "{line:?}");
-        assert!(err.contains("--connect") && err.contains("#3695") && err.contains("#5819"), "{line:?}: {err}");
+        assert_eq!(code, 2, "{line:?}: {err}");
+        assert!(err.contains("--connect is deprecated") && err.contains("--automation-read-root"), "{line:?}: {err}");
+    }
+}
+
+/// `mcp`'s plan never runs anything unconfined (shared rule 18): without the suite's AI-MCP flag it needs both roots, and
+/// goes to the window only while the person lets agents in (File › Options › Agents) and the roots are its agent folders
+/// (RFC-0015 §6). With the flag the live client runs without roots only while the launcher's switch lets agents into the
+/// window, which confines them to its agent folders.
+#[test]
+fn mcp_never_plans_an_unconfined_session() {
+    let scratch = Scratch::new("mcp-plan");
+    let root = |read: bool, write: bool| {
+        let (r, w) = (read.then_some(scratch.0.as_path()), write.then_some(scratch.0.as_path()));
+        wordcraft_engine::file_access::AutomationRoots::new(r, w).unwrap()
+    };
+    let both = || root(true, true);
+    // --headless: both roots or nothing, whatever lets agents in.
+    for (flag, switch, same) in [(true, true, true), (true, false, false), (false, true, true), (false, false, false)] {
+        assert!(matches!(mcp_plan(both(), true, flag, switch, same), Ok(McpPlan::Headless(_))));
+        for partial in [None, root(true, false), root(false, true)] {
+            assert_eq!(mcp_plan(partial, true, flag, switch, same).unwrap_err(), MCP_NEEDS_ROOTS);
+        }
+    }
+    // No flag: both roots always (shared rule 18), also with agents let in, or a refusal that says how to work in the window.
+    for (switch, same) in [(false, false), (false, true), (true, false), (true, true)] {
+        for partial in [None, root(true, false), root(false, true)] {
+            assert_eq!(mcp_plan(partial, false, false, switch, same).unwrap_err(), MCP_NEEDS_ROOTS_OR_CONSENT);
+        }
+    }
+    // No flag: the window only while agents are let in and the roots are its agent folders (RFC-0015 §6); otherwise
+    // headless in the roots, as before.
+    assert!(matches!(mcp_plan(both(), false, false, true, true), Ok(McpPlan::Live(Some(_)))));
+    for (switch, same) in [(false, false), (false, true), (true, false)] {
+        assert!(matches!(mcp_plan(both(), false, false, switch, same), Ok(McpPlan::Headless(_))), "switch {switch}, same {same}");
+    }
+    // The flag with the launcher's switch: the window, with or without roots.
+    for roots in [None, root(true, false), both()] {
+        assert!(matches!(mcp_plan(roots, false, true, true, false), Ok(McpPlan::Live(_))));
+    }
+    // The flag without the switch: only with both roots, which confine its headless sessions.
+    assert!(matches!(mcp_plan(both(), false, true, false, false), Ok(McpPlan::Live(Some(_)))));
+    for partial in [None, root(true, false), root(false, true)] {
+        assert_eq!(mcp_plan(partial, false, true, false, false).unwrap_err(), MCP_NEEDS_ROOTS_OR_AGENTS);
     }
 }
 
@@ -373,6 +415,90 @@ fn mcp_headless_session_takes_the_author_flag() {
     assert!(headless_mcp(roots.clone(), Some("   ")).is_err_and(|e| e.starts_with("--author:")));
     let unnamed = headless_mcp(roots, None).unwrap();
     assert_eq!(unnamed.session.author, wordcraft_mcp::Headless::default().session.author, "no flag keeps the default author");
+}
+
+/// `mcp --author` without a name is a usage error, also when another option follows it.
+#[test]
+fn mcp_author_needs_a_name() {
+    for argv in [&["mcp", "--author"][..], &["mcp", "--author", "--headless"][..], &["mcp", "--headless", "--author"][..]] {
+        usage(argv);
+    }
+}
+
+/// `run --save` takes each path in turn: one save still works, and several are written in order after the script's.
+#[test]
+fn run_saves_each_cli_output_and_still_accepts_a_single_save() {
+    let dir = script_dir("cli-saves");
+    let input = dir.join("in.docx");
+    let docx = dir.join("out.docx");
+    let pdf = dir.join("out.pdf");
+    run(&args(&["run", "--template", "sample", "--save", &input.to_string_lossy()])).unwrap();
+    run(&args(&["run", "--file", &input.to_string_lossy(), "--save", &docx.to_string_lossy(), "--save", &pdf.to_string_lossy()])).unwrap();
+    assert_eq!(listed_text(&open(&docx, None).unwrap().doc).unwrap(), listed_text(&open(&input, None).unwrap().doc).unwrap());
+    assert!(std::fs::read(pdf).unwrap().starts_with(b"%PDF"));
+}
+
+#[test]
+fn run_saves_script_and_cli_outputs() {
+    let dir = script_dir("mixed-saves");
+    let script = write_script(&dir, r#"{"commands":["caret.docEnd"],"save":["script.txt","script.docx"]}"#);
+    let first = dir.join("cli.txt");
+    let second = dir.join("cli.docx");
+    run(&args(&["run", "--save", &first.to_string_lossy(), "--script", &script, "--save", &second.to_string_lossy()])).unwrap();
+    for path in [dir.join("script.txt"), dir.join("script.docx"), first, second] {
+        assert!(path.is_file(), "{} was not written", path.display());
+    }
+}
+
+/// A `--save` with no path, or one that is empty, is a usage error before any output is written.
+#[test]
+fn run_rejects_a_missing_or_empty_save_path_before_writing() {
+    let dir = script_dir("missing-save");
+    let first = dir.join("first.docx");
+    let first_path = first.to_string_lossy();
+    for tail in [vec!["--save"], vec!["--save", "--print"], vec!["--save", ""]] {
+        let mut argv: Vec<&str> = vec!["run", "--save", &first_path];
+        argv.extend(tail);
+        usage(&argv);
+        assert!(!first.exists());
+    }
+}
+
+#[test]
+fn run_preflights_script_and_cli_outputs_in_order_before_writing() {
+    let dir = script_dir("preflight-saves");
+    let first = dir.join("first.docx");
+    let invalid = dir.join("missing/later.docx");
+    let last = dir.join("missing-too/last.docx");
+    let mut script = write_script(&dir, r#"{"commands":["caret.docEnd"],"save":["missing-script/script.docx"]}"#);
+    let first_path = first.to_string_lossy();
+    let invalid_path = invalid.to_string_lossy();
+    let last_path = last.to_string_lossy();
+    let argv = |script: &str| args(&["run", "--save", &first_path, "--save", &invalid_path, "--script", script, "--save", &last_path]);
+    let err = run(&argv(&script)).unwrap_err().to_string();
+    assert!(err.contains("script.docx"), "{err}");
+    assert!(!first.exists());
+
+    script = write_script(&dir, r#"{"commands":["caret.docEnd"],"save":["script.docx"]}"#);
+    let err = run(&argv(&script)).unwrap_err().to_string();
+    assert!(err.contains("later.docx"), "{err}");
+    assert!(!first.exists() && !dir.join("script.docx").exists());
+}
+
+/// #9695: a saved .txt holds page and column breaks as control characters; `text` prints them as line ends.
+#[test]
+fn text_prints_page_and_column_breaks_as_line_ends() {
+    let doc = wordcraft_engine::io::open_bytes("breaks.txt", b"A\x0CB\nC\x0ED").unwrap();
+    assert_eq!(listed_text(&doc).unwrap(), "A\nB\nC\nD");
+}
+
+/// A page break that starts a line follows a line end already, so it prints no extra blank line.
+#[test]
+fn text_prints_a_page_break_at_a_line_start_without_a_blank_line() {
+    let doc = wordcraft_engine::io::open_bytes("breaks.txt", b"A\n\x0CB").unwrap();
+    assert_eq!(listed_text(&doc).unwrap(), "A\nB");
+    let doc = wordcraft_engine::io::open_bytes("breaks.txt", b"A\n\x0C\nB").unwrap();
+    assert_eq!(listed_text(&doc).unwrap(), "A\n\nB");
 }
 
 #[test]
@@ -668,12 +794,17 @@ fn human_report_escapes_document_controlled_text() {
 
 #[test]
 fn invisible_characters_are_escaped_and_json_lines_still_parse_back() {
-    let hidden = "a\u{ad}b\u{200b}c\u{200d}d\u{2060}e\u{2064}f\u{feff}g\u{e0041}h\u{e007f}i\u{85}j\u{202e}k";
+    let hidden = "a\u{ad}b\u{180e}c\u{200b}d\u{200d}e\u{2060}f\u{2064}g\u{206a}h\u{feff}i\u{e0041}j\u{e007f}k\u{85}l\u{202e}m";
     let shown = escape_peer(hidden);
     assert!(!shown.chars().any(is_unsafe_char), "{shown}");
-    assert!(shown.contains("\\u{e0041}") && shown.contains("\\u{ad}"), "{shown}");
+    assert!(shown.contains("\\u{e0041}") && shown.contains("\\u{ad}") && shown.contains("\\u{180e}") && shown.contains("\\u{206a}"), "{shown}");
     // Errors keep a Windows path readable.
     assert_eq!(escape_text("C:\\dir\\a.docx", false), "C:\\dir\\a.docx");
+    // Output confirmations keep a literal `\n` apart from a newline on Unix, and keep Windows separators.
+    #[cfg(not(windows))]
+    assert_eq!(escape_output_path("evil\\nline.docx"), "evil\\\\nline.docx");
+    #[cfg(windows)]
+    assert_eq!(escape_output_path("C:\\dir\\a.docx"), "C:\\dir\\a.docx");
 
     let value = json!({"part": hidden, "plain": "ünïcode ok"});
     let line = json_line_safe(&value.to_string());

@@ -68,12 +68,15 @@ pub(crate) enum Command {
     /// and `verdict` in `--json`).
     #[command(after_help = EXIT_STATUS)]
     Validate(ValidateArgs),
-    /// MCP server on stdio, with a headless session
+    /// MCP server on stdio, through the open WordCraft window or a headless session
     ///
-    /// Both roots are required: the agent's commands read files (open, insert text or picture, mail-merge data,
-    /// templates…) only inside the read root and write them (save, export, merge output…) only inside the write root,
-    /// links followed; the same folder may be both. `--connect` (bridge to the running app) is refused until the app
-    /// confines its control channel (#3695, #5819).
+    /// While File › Options › Agents › Let AI agents use this window is on and the roots are the window's agent folders,
+    /// each tool call goes to the open window. While WordCraft is closed, `--when-closed` (or the Agents page's choice)
+    /// decides: open it, work without a window, or ask to open it. Otherwise, and with `--headless`, a headless session
+    /// runs in the roots, which are both required: the agent's commands read files only inside the read root and write
+    /// them only inside the write root, links followed; the same folder may be both. With the suite's AI-MCP flag, AI
+    /// agents on in ArtCraft Launcher send calls to the window instead, with or without roots. `--connect` is deprecated
+    /// and ignored.
     #[command(after_help = EXIT_STATUS)]
     Mcp(McpArgs),
     /// Run a Zotero command on a document (Zotero must be running)
@@ -88,8 +91,9 @@ pub(crate) enum Command {
 #[derive(Args, Debug, Default)]
 pub(crate) struct Password {
     /// The password (readable by every other process on the machine; prefer --password-file)
+    // An OsString, so a variable that is not Unicode is parsed without failing: it is refused only when it is used.
     #[arg(long, value_name = "PASS", env = "WORDCRAFT_PASSWORD", hide_env_values = true)]
-    pub(crate) password: Option<String>,
+    pub(crate) password: Option<OsString>,
     /// Read the password from this file (a trailing newline is dropped)
     #[arg(long = "password-file", value_name = "PATH")]
     pub(crate) password_file: Option<PathBuf>,
@@ -205,9 +209,9 @@ pub(crate) struct RunArgs {
     /// Run one command, `ID` or `ID={json}`; repeatable
     #[arg(long = "cmd", value_name = "ID={JSON}", value_parser = cmd)]
     pub(crate) cmds: Vec<Cmd>,
-    /// Save the result here (the extension names the format)
+    /// Save the result here (the extension names the format); repeatable, after the script's saves, in order
     #[arg(long, value_name = "OUT")]
-    pub(crate) save: Option<PathBuf>,
+    pub(crate) save: Vec<PathBuf>,
     /// The page of a PNG save, from 1 (default 1)
     #[arg(long, value_name = "N", value_parser = page)]
     pub(crate) page: Option<u64>,
@@ -250,21 +254,32 @@ pub(crate) struct ValidateArgs {
 #[derive(Args, Debug)]
 pub(crate) struct McpArgs {
     /// The folder the agent may read in (links followed); the same folder may be the write root
-    #[arg(long = "automation-read-root", value_name = "DIR", required_unless_present = "connect", value_parser = folder)]
+    #[arg(long = "automation-read-root", value_name = "DIR", value_parser = folder)]
     pub(crate) read_root: Option<PathBuf>,
     /// The folder the agent may write in (links followed)
-    #[arg(long = "automation-write-root", value_name = "DIR", required_unless_present = "connect", value_parser = folder)]
+    #[arg(long = "automation-write-root", value_name = "DIR", value_parser = folder)]
     pub(crate) write_root: Option<PathBuf>,
-    /// Who tracked changes and comments are by
+    /// Work in a headless session in the roots, even while WordCraft's open window could take the calls
+    #[arg(long)]
+    pub(crate) headless: bool,
+    /// While WordCraft is closed: `launch` it, work `headless`, or `error` (the default asks)
+    #[arg(long = "when-closed", value_name = "launch|headless|error", value_parser = when_closed)]
+    pub(crate) when_closed: Option<String>,
+    /// The author of a headless session's tracked changes and comments
     #[arg(long, value_name = "NAME")]
     pub(crate) author: Option<String>,
-    /// Refused for now: the desktop app does not confine its control channel to automation roots yet
-    #[arg(long, value_name = "HOST:PORT")]
+    /// Deprecated and ignored: `mcp` finds the open window by itself
+    #[arg(long, value_name = "HOST:PORT", num_args = 0..=1, default_missing_value = "")]
     pub(crate) connect: Option<String>,
 }
 
 fn folder(text: &str) -> Result<PathBuf, UsageError> {
     if text.is_empty() { Err(UsageError::EmptyFolder) } else { Ok(PathBuf::from(text)) }
+}
+
+/// `--when-closed`: the choice is kept as written, and read where it is used.
+fn when_closed(text: &str) -> Result<String, UsageError> {
+    if wordcraft_mcp::live::WhenAppClosed::parse(text).is_some() { Ok(text.to_owned()) } else { Err(UsageError::WhenClosed) }
 }
 
 #[derive(Args, Debug)]
@@ -305,6 +320,8 @@ pub(crate) enum UsageError {
     EmptyFolder,
     #[error("unknown Zotero command `{0}` (addEditCitation, addEditBibliography, addNote, refresh, removeCodes or setDocPrefs)")]
     Zotero(String),
+    #[error("mcp: --when-closed takes launch, headless or error")]
+    WhenClosed,
 }
 
 /// The clap definition of the whole command line (completions and man pages are generated from it).
@@ -337,7 +354,7 @@ fn password_precedence(command: &mut Command, sub: &ArgMatches, _name: &str) {
         open.password = None;
     }
     // A blank variable counts as unset.
-    if from_env && open.password.as_deref() == Some("") {
+    if from_env && open.password.as_deref().is_some_and(|p| p.is_empty()) {
         open.password = None;
     }
 }
