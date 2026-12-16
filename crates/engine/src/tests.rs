@@ -14,6 +14,7 @@ use crate::{Session, cmd};
 mod bidi;
 mod documents;
 mod find_apostrophes;
+mod find_paragraphs;
 mod find_refresh;
 mod fit_one_page;
 mod font_sizes;
@@ -1523,6 +1524,51 @@ fn find_replace() {
     assert_eq!(text(&s), "fox dog fox\nCat bird");
     let r = run(&mut s, "edit.find", json!({"text": "\\b\\w{3}\\b", "regex": true, "matchCase": false}));
     assert_eq!(r["count"], 4);
+}
+
+#[test]
+fn replace_all_refuses_unknown_parameters_before_editing() {
+    let original = "cedar Cedar maple";
+    let mut fresh = Session::new(wordcraft_doc::Document::from_text(original));
+    let selection = fresh.sel.clone();
+    let undo = fresh.undo_mark();
+    let err = fresh.run("edit.replaceAll", &json!({"text": "cedar", "with": "birch", "matchcase": true})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(msg) if msg == "unknown parameter `matchcase`"));
+    assert_eq!(text(&fresh), original);
+    assert_eq!(fresh.sel, selection);
+    assert_eq!(fresh.undo_mark(), undo);
+    assert!(!fresh.dirty);
+    assert!(fresh.find.query.is_empty() && fresh.find.replace.is_empty());
+
+    let default = run(&mut fresh, "edit.replaceAll", json!({"text": "cedar", "with": "birch"}));
+    assert_eq!(default["replaced"], 2);
+    assert_eq!(text(&fresh), "birch birch maple");
+
+    let mut exact = Session::new(wordcraft_doc::Document::from_text(original));
+    let case_sensitive = run(&mut exact, "edit.replaceAll", json!({"text": "cedar", "with": "birch", "matchCase": true}));
+    assert_eq!(case_sensitive["replaced"], 1);
+    assert_eq!(text(&exact), "birch Cedar maple");
+}
+
+#[test]
+fn replace_all_keeps_the_retained_search_after_refusing_a_typo() {
+    let original = "cedar Cedar maple";
+    let mut s = Session::new(wordcraft_doc::Document::from_text(original));
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "cedar", "matchCase": true}))["count"], 1);
+    let selection = s.sel.clone();
+    let undo = s.undo_mark();
+    let err = s.run("edit.replaceAll", &json!({"text": "maple", "with": "oak", "matchCase": false, "matchcase": true})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(msg) if msg == "unknown parameter `matchcase`"));
+    assert_eq!(text(&s), original);
+    assert_eq!(s.sel, selection);
+    assert_eq!(s.undo_mark(), undo);
+    assert!(!s.dirty);
+    assert_eq!(s.find.query, "cedar");
+    assert!(s.find.match_case && s.find.replace.is_empty());
+
+    let retained = run(&mut s, "edit.replaceAll", json!({"with": "birch"}));
+    assert_eq!(retained["replaced"], 1);
+    assert_eq!(text(&s), "birch Cedar maple");
 }
 
 #[test]
@@ -10449,6 +10495,26 @@ fn zoom_after_one_page_keeps_single_column() {
     run(&mut s, "view.pageWidth", json!({}));
     run(&mut s, "view.sideToSide", json!({}));
     assert!(!s.view.single_column);
+    run(&mut s, "view.vertical", json!({}));
+    assert!(s.view.single_column);
+    run(&mut s, "view.zoom", json!({"value": 50}));
+    assert!(s.view.fit.is_empty() && s.view.single_column);
+}
+
+#[test]
+fn opening_text_resets_percentage_zoom_regardless_of_page_layout() {
+    for layout in [None, Some("view.onePage"), Some("view.pageWidth")] {
+        let mut s = s();
+        if let Some(command) = layout {
+            run(&mut s, command, json!({}));
+        }
+        run(&mut s, "view.zoom", json!({"value": 40}));
+        assert_eq!(s.view.single_column, layout.is_some());
+
+        run(&mut s, "file.open", json!({"path": "note.txt", "data": "aGk="}));
+        assert!((s.view.zoom - 1.0).abs() < 1e-6, "previous layout: {layout:?}");
+        assert!(s.view.fit.is_empty() && !s.view.single_column);
+    }
 }
 
 /// Issue #995: One Page is saved with the document (`w:zoom`, like Word) and restored when it is
@@ -10481,6 +10547,21 @@ fn one_page_is_restored_when_the_document_is_reopened() {
     run(&mut s, "file.open", json!({"path": path}));
     assert!(s.view.fit.is_empty() && !s.view.single_column);
     assert!((s.view.zoom - 0.8).abs() < 1e-6);
+
+    // At 100% the file has no zoom entry. Vertical still belongs only to the current view.
+    run(&mut s, "view.vertical", json!({}));
+    run(&mut s, "view.zoom100", json!({}));
+    assert!(s.view.single_column);
+    run(&mut s, "file.save", json!({}));
+    run(&mut s, "file.closeDocument", json!({}));
+    // The view we open from must not supply the missing zoom.
+    run(&mut s, "view.vertical", json!({}));
+    run(&mut s, "view.zoom", json!({"value": 40}));
+    assert!(s.view.single_column && (s.view.zoom - 0.4).abs() < 1e-6);
+    run(&mut s, "file.open", json!({"path": path}));
+    assert!(s.doc.settings.zoom.is_none());
+    assert!((s.view.zoom - 1.0).abs() < 1e-6);
+    assert!(!s.view.single_column);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

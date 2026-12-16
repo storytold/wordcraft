@@ -433,6 +433,10 @@ impl WordApp {
             let Some(picked) = self.host.files().take_answer(ticket) else { continue };
             let Some(i) = self.saves_in_flight.iter().position(|s| s.ticket == ticket) else { continue };
             let mut save = self.saves_in_flight.swap_remove(i);
+            if save.export_copy {
+                self.settle_browser_export(&save.name, picked);
+                continue;
+            }
             let current = self.session.document_id();
             // What a later save of this document has, when one of it wrote the file or is still
             // unanswered: a failure of this one leaves that save's marks alone (#8349 review).
