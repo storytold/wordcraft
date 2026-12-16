@@ -335,6 +335,8 @@ For field results, the engine parser treats a backslash in quoted arguments as e
 
 ## PDF figure lookup work
 
+> **Tagged PDF update** · 2026-12-16 · Each text box groups its paragraphs, figures and tables in a standard `Sect` element. The box frame stays decorative. (#7440)
+
 > **Tagged PDF update:** 2026-12-11 · Margin line numbers are artifacts in tagged PDFs. Footnote continuation notices stay in the reading order (#7439).
 
 Floating picture and graphic tags reuse each requested paragraph prefix within one PDF export.
@@ -552,6 +554,7 @@ Headless MCP initializes the session region through the CLI's existing locale re
 | 2026-10-28 | trivial | Note conversion preserves content with an ordered reference/run walk, #4750; readiness estimates unchanged. |
 | 2026-10-29 | trivial | DOCX comment IDs use ordered paragraph lookup and one durable-ID reservation set; threading and ID rules unchanged |
 | 2026-10-29 | trivial | PDF figure tagging reuses requested paragraph prefixes within each export (#3614); alternative text, decorative roles and drawing/page order stay unchanged; synthetic controls, readiness estimates unchanged. |
+| 2026-12-16 | trivial | Text boxes use the standard PDF section role directly. (#7440) |
 | 2026-12-11 | trivial | Margin line numbers are artifacts in tagged PDFs. Footnote continuation notices stay in the reading order (#7439). |
 | 2026-10-28 | trivial | Built-in heading styles (`heading 1`…`heading 9`) have their outline level when `styles.xml` leaves out `w:outlineLvl`, as in Word: their headings show in the Navigation pane (#4696) |
 | 2026-10-29 | trivial | DOCX: comments.xml is read before footnotes and endnotes, so a comment range inside a note keeps its comment (it was dropped) (#4548) |
