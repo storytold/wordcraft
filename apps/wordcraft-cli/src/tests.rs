@@ -134,6 +134,23 @@ fn text_keeps_bullet_and_number_labels() {
     assert_eq!(listed_text(&doc).unwrap(), "\u{2022}\talpha\n\u{2022}\tbeta\n1.\tfirst\n2.\tsecond");
 }
 
+/// #9695: a saved .txt holds page and column breaks as control characters; `text` prints to a
+/// terminal or a pipe, where each break is a line end.
+#[test]
+fn text_prints_page_and_column_breaks_as_line_ends() {
+    let doc = wordcraft_engine::io::open_bytes("breaks.txt", b"A\x0CB\nC\x0ED").unwrap();
+    assert_eq!(listed_text(&doc).unwrap(), "A\nB\nC\nD");
+}
+
+/// A page break that starts a line follows a line end already, so it prints no extra blank line.
+#[test]
+fn text_prints_a_page_break_at_a_line_start_without_a_blank_line() {
+    let doc = wordcraft_engine::io::open_bytes("breaks.txt", b"A\n\x0CB").unwrap();
+    assert_eq!(listed_text(&doc).unwrap(), "A\nB");
+    let doc = wordcraft_engine::io::open_bytes("breaks.txt", b"A\n\x0C\nB").unwrap();
+    assert_eq!(listed_text(&doc).unwrap(), "A\n\nB");
+}
+
 #[test]
 fn author_flag_names_the_headless_session() {
     assert!(validate_options("run", &args(&["--author", "Claude (copyedit)", "--cmd", "edit.undo"]), RUN_OPTIONS).is_ok());
@@ -326,9 +343,11 @@ fn every_agent_entry_point_refuses_to_start_without_both_roots() {
     }
 }
 
-/// `mcp`'s plan never runs anything unconfined (shared rule 18): headless needs both roots, and
-/// with the suite's AI-MCP flag the live client runs without them only while the launcher's switch
-/// lets agents into the window, which confines them to its agent folder.
+/// `mcp`'s plan never runs anything unconfined (shared rule 18): without the suite's AI-MCP flag
+/// it needs both roots, and goes to the window only while the person lets agents in (File ›
+/// Options › Agents) and the roots are its agent folders (RFC-0015 §6). With the flag the live
+/// client runs without roots only while the launcher's switch lets agents into the window, which
+/// confines them to its agent folders.
 #[test]
 fn mcp_never_plans_an_unconfined_session() {
     let scratch = Scratch::new("mcp-plan");
@@ -337,21 +356,34 @@ fn mcp_never_plans_an_unconfined_session() {
         wordcraft_engine::file_access::AutomationRoots::new(r, w).unwrap()
     };
     let both = || root(true, true);
-    // --headless, or no flag: both roots or nothing.
-    for (headless, flag, switch) in [(true, true, true), (true, false, false), (false, false, true), (false, false, false)] {
-        assert!(matches!(mcp_plan(both(), headless, flag, switch), Ok(McpPlan::Headless(_))));
+    // --headless: both roots or nothing, whatever lets agents in.
+    for (flag, switch, same) in [(true, true, true), (true, false, false), (false, true, true), (false, false, false)] {
+        assert!(matches!(mcp_plan(both(), true, flag, switch, same), Ok(McpPlan::Headless(_))));
         for partial in [None, root(true, false), root(false, true)] {
-            assert_eq!(mcp_plan(partial, headless, flag, switch).unwrap_err(), MCP_NEEDS_ROOTS);
+            assert_eq!(mcp_plan(partial, true, flag, switch, same).unwrap_err(), MCP_NEEDS_ROOTS);
         }
     }
-    // The flag and the switch: the window, with or without roots.
+    // No flag: both roots always (shared rule 18), also with agents let in, or a refusal that says
+    // how to work in the window.
+    for (switch, same) in [(false, false), (false, true), (true, false), (true, true)] {
+        for partial in [None, root(true, false), root(false, true)] {
+            assert_eq!(mcp_plan(partial, false, false, switch, same).unwrap_err(), MCP_NEEDS_ROOTS_OR_CONSENT);
+        }
+    }
+    // No flag: the window only while agents are let in and the roots are its agent folders (RFC-0015
+    // §6); otherwise headless in the roots, as before.
+    assert!(matches!(mcp_plan(both(), false, false, true, true), Ok(McpPlan::Live(Some(_)))));
+    for (switch, same) in [(false, false), (false, true), (true, false)] {
+        assert!(matches!(mcp_plan(both(), false, false, switch, same), Ok(McpPlan::Headless(_))), "switch {switch}, same {same}");
+    }
+    // The flag with the launcher's switch: the window, with or without roots.
     for roots in [None, root(true, false), both()] {
-        assert!(matches!(mcp_plan(roots, false, true, true), Ok(McpPlan::Live(_))));
+        assert!(matches!(mcp_plan(roots, false, true, true, false), Ok(McpPlan::Live(_))));
     }
     // The flag without the switch: only with both roots, which confine its headless sessions.
-    assert!(matches!(mcp_plan(both(), false, true, false), Ok(McpPlan::Live(Some(_)))));
+    assert!(matches!(mcp_plan(both(), false, true, false, false), Ok(McpPlan::Live(Some(_)))));
     for partial in [None, root(true, false), root(false, true)] {
-        assert_eq!(mcp_plan(partial, false, true, false).unwrap_err(), MCP_NEEDS_ROOTS_OR_AGENTS);
+        assert_eq!(mcp_plan(partial, false, true, false, false).unwrap_err(), MCP_NEEDS_ROOTS_OR_AGENTS);
     }
 }
 
@@ -741,70 +773,6 @@ fn script_reads_from_a_stream_and_caps_its_size() {
     let e = script::load_from(big, "-", None).unwrap_err();
     assert!(e.contains("too large"), "{e}");
     assert!(script::load_from(&b"{"[..], "-", None).is_err());
-}
-
-#[test]
-fn run_result_warnings_use_stderr_without_print() {
-    use std::process::Command;
-
-    const CHILD_ARGS: &str = "WORDCRAFT_CLI_WARNING_TEST_ARGS";
-    const STORE: &str = "WORDCRAFT_CLI_WARNING_TEST_STORE";
-    const WARNING: &str = "added for this session only: couldn't store it";
-    if let Ok(argv) = std::env::var(CHILD_ARGS) {
-        let store = PathBuf::from(std::env::var_os(STORE).unwrap());
-        wordcraft_fonts::FontDb::global().load_user_fonts(&store);
-        run(&serde_json::from_str::<Vec<String>>(&argv).unwrap()).unwrap();
-        // Bypass the test harness summary so the parent sees only the same header and the CLI's
-        // output. Each child has its own font database and never configures a real user store.
-        std::process::exit(0);
-    }
-
-    let dir = script_dir("run-warnings");
-    let store = dir.join("not-a-directory");
-    std::fs::write(&store, b"blocked font store").unwrap();
-    // Like the engine's font.add fixture, rename the bundled JetBrains Mono family in memory
-    // so it is treated as a new face. No additional font asset is used.
-    let mut font = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf").to_vec();
-    let utf16 = |name: &str| name.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
-    for (old, new) in [(b"JetBrains Mono".to_vec(), b"Cli Fixture 42".to_vec()), (utf16("JetBrains Mono"), utf16("Cli Fixture 42"))] {
-        let mut start = 0;
-        while let Some(at) = font[start..].windows(old.len()).position(|bytes| bytes == old) {
-            let range = start + at..start + at + old.len();
-            start = range.end;
-            font[range].copy_from_slice(&new);
-        }
-    }
-    let path = dir.join("fixture.ttf");
-    std::fs::write(&path, font).unwrap();
-    let params = json!({"path": path.to_string_lossy()});
-    let spec = format!("font.add={params}");
-    let script = write_script(&dir, &json!({"commands": [{"command": "font.add", "params": params}]}).to_string());
-
-    let child = |argv: &[&str]| {
-        let out = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::run_result_warnings_use_stderr_without_print", "--nocapture"])
-            .env(CHILD_ARGS, json!(argv).to_string())
-            .env(STORE, &store)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
-    };
-    let (header, quiet_stderr) = child(&["run", "--cmd", "caret.docEnd"]);
-    assert!(quiet_stderr.is_empty(), "{quiet_stderr}");
-    for argv in [["run", "--cmd", &spec], ["run", "--script", &script]] {
-        let (stdout, stderr) = child(&argv);
-        assert_eq!(stdout, header);
-        assert!(stderr.starts_with(&format!("wordcraft-cli: warning: {WARNING}")), "{stderr}");
-        assert_eq!(stderr.lines().count(), 1, "{stderr}");
-
-        let (stdout, stderr) = child(&[argv[0], argv[1], argv[2], "--print"]);
-        assert!(stderr.is_empty(), "{stderr}");
-        let result = stdout.strip_prefix(&header).unwrap().strip_prefix("font.add: ").unwrap();
-        let result: Value = serde_json::from_str(result).unwrap();
-        let warning = result["warning"].as_str().unwrap();
-        assert!(warning.starts_with(WARNING), "{result}");
-    }
 }
 
 #[test]

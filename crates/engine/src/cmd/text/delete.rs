@@ -211,10 +211,21 @@ fn delete_inner(s: &mut Session, _: &Value) -> CmdResult {
     }
     let f = s.sel.focus.clone();
     let Some(para) = s.doc.para_at(&f) else { return sel_result(s) };
-    if f.off < para.len() {
+    let len = para.len();
+    if f.off < len {
         let b = Pos { off: para.next_boundary(f.off), ..f.clone() };
+        let selected_bytes = b.off.saturating_sub(f.off);
         s.sel = Selection { anchor: f, focus: b };
         let effect = delete_selection_effect(s)?;
+        if s.doc.settings.track_changes
+            && let Some(para) = s.doc.para_at(&effect.at)
+        {
+            // Step over the bytes kept as tracked deletions. Bytes removed from the
+            // current author's insertions no longer count toward the caret position.
+            let removed_bytes = len.saturating_sub(para.len());
+            let retained_bytes = selected_bytes.saturating_sub(removed_bytes);
+            s.sel = Selection::caret(Pos { off: effect.at.off + retained_bytes, ..effect.at.clone() });
+        }
         s.set_ime_edit_outcome(crate::ImeEditOutcome {
             classified: true,
             content_changed: effect.content_changed,

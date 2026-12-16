@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use super::draw::TextFrame;
 use super::{
     ContentTag, Exporter, FaceRef, Fill, FillRule, KrillaGlyph, Node, Point, Rect, Rgb, Role, SpanTag, Stroke, Surface, Transform, baseline,
     cluster_ends, fill, glyph_id, glyph_outlines, left_to_right, norm, ok, paint_of, rect_path, rgb, split_clusters_with_actual, visual_order,
@@ -227,32 +228,75 @@ impl Exporter<'_> {
         }
     }
 
-    pub(super) fn link_rect(&mut self, face: &FaceRef, size: f32, glyphs: &[(u32, f32, f32)], link: &str) {
-        let (Some(first), Some(last)) = (glyphs.first(), glyphs.last()) else { return };
-        let adv = face.advance(last.0) as f32 * size / face.upem.max(1.0) as f32;
-        let (x0, x1) = (first.1.min(last.1), first.1.max(last.1) + adv);
+    pub(super) fn link_rect(&mut self, face: &FaceRef, size: f32, glyphs: &[(u32, f32, f32)], link: &str, turn: Option<TextFrame<'_>>, scale: f32) {
+        let Some(first) = glyphs.first() else { return };
+        let metrics = face.unscaled_metrics();
+        let advance = |gid| metrics.advance(gid) as f32 * size / face.upem.max(1.0) as f32;
+        let (mut x0, mut x1) = (f32::INFINITY, f32::NEG_INFINITY);
+        // Positions already include character scaling. A visual edge can be anywhere in the run.
+        for &(gid, x, _) in glyphs {
+            let edge = x + advance(gid) * scale;
+            if !ok(x) || !ok(edge) {
+                return;
+            }
+            x0 = x0.min(x);
+            x1 = x1.max(edge);
+        }
         let (y0, y1) = (first.2 - size * 0.85, first.2 + size * 0.25);
         if ![x0, x1, y0, y1].iter().all(|v| ok(*v)) || x0 >= x1 || y0 >= y1 {
             return;
         }
+        let (x0, y0, x1, y1, quad) = if let Some(frame) = turn {
+            let Some((rect, quad)) = frame.project_link(kurbo::Rect::new(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1))) else { return };
+            let [x0, y0, x1, y1] = [rect.x0, rect.y0, rect.x1, rect.y1].map(|v| v as f32);
+            if ![x0, y0, x1, y1].into_iter().all(ok) || x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            (x0, y0, x1, y1, quad)
+        } else {
+            (x0, y0, x1, y1, None)
+        };
         if self.link_target(link).is_none() {
             return;
         }
         let continues = self.links.last().is_some_and(|prev| prev.at == self.at && self.link_run_continues(prev.tag));
         if let Some(prev) = self.links.last_mut()
-            && !prev.picture
             && prev.target == link
-            && (prev.y0 - y0).abs() < 0.5
-            && x0 - prev.x1 < size
             && continues
+            && if turn.is_none() {
+                prev.merge_horizontal && (prev.y0 - y0).abs() < 0.5 && x0 - prev.x1 < size
+            } else {
+                // Upright characters of one turned run are drawn one by one, each with its own
+                // rectangle: a neighbour with the same cross-axis extent and no gap along the
+                // line continues the link.
+                prev.merge_turned
+                    && quad.is_none()
+                    && prev.quad.is_none()
+                    && turned_neighbours((prev.x0, prev.y0, prev.x1, prev.y1), (x0, y0, x1, y1), size)
+            }
         {
             prev.x0 = prev.x0.min(x0);
             prev.x1 = prev.x1.max(x1);
+            if turn.is_some() {
+                prev.y0 = prev.y0.min(y0);
+                prev.y1 = prev.y1.max(y1);
+            }
             self.last_link = Some(self.links.len() - 1);
             return;
         }
         if self.links.len() < 10_000 {
-            self.links.push(super::LinkRect { x0, y0, x1, y1, target: link.to_string(), picture: false, tag: None, at: self.at });
+            self.links.push(super::LinkRect {
+                x0,
+                y0,
+                x1,
+                y1,
+                quad,
+                target: link.to_string(),
+                merge_horizontal: turn.is_none(),
+                merge_turned: turn.is_some(),
+                tag: None,
+                at: self.at,
+            });
             self.last_link = Some(self.links.len() - 1);
         }
     }
@@ -260,11 +304,10 @@ impl Exporter<'_> {
     /// Draws a metafile text run as PDF text (outlines when the font cannot be embedded). `tf` maps
     /// its text space (`craft_metafile::Text::transform`) to the page.
     pub(crate) fn vector_text(&mut self, s: &mut Surface, t: &craft_metafile::Text, tf: kurbo::Affine) {
-        let (face, shaped) = wordcraft_layout::metafile_text_run(t);
-        let glyphs: Vec<_> = shaped.iter().map(|g| (g.cluster, f64::from(g.x_advance), f64::from(g.x_offset), f64::from(g.y_offset))).collect();
-        let Some(lay) = wordcraft_layout::layout_metafile_text(t, face.upem, face.ascent, face.descent, &glyphs) else { return };
-        let font = self.font(&face);
-        if font.is_none() && !self.outlined.contains(&face.id()) {
+        let run = wordcraft_layout::metafile_text_run(t);
+        let Some(lay) = run.layout(t) else { return };
+        let fonts: Vec<_> = run.spans.iter().map(|span| self.font(&span.face)).collect();
+        if run.spans.iter().zip(&fonts).all(|(span, font)| font.is_none() && !self.outlined.contains(&span.face.id())) {
             return;
         }
         let em = lay.em as f32;
@@ -275,7 +318,7 @@ impl Exporter<'_> {
         let (paint, opacity) = paint_of(t.color);
         s.push_transform(&Transform::from_row(c[0], c[1], c[2], c[3], c[4], c[5]));
         s.set_stroke(None);
-        // An opaque background mode fills the character cells first.
+        // An opaque background mode fills the character cells once for the whole record.
         if let Some(bg) = t.background {
             let [x0, y0, x1, y1] = lay.cell.map(|v| v as f32);
             if let Some(cell) = rect_path(&Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }) {
@@ -285,38 +328,59 @@ impl Exporter<'_> {
             }
         }
         s.set_fill(Some(Fill { paint: paint.into(), opacity, rule: FillRule::NonZero }));
-        match font {
-            Some(font) => {
-                let upem = face.upem.max(1.0) as f32;
-                let ends = cluster_ends(&shaped.iter().map(|g| g.cluster).collect::<Vec<_>>(), t.text.len());
-                let kg: Vec<KrillaGlyph> = shaped
-                    .iter()
-                    .enumerate()
-                    .map(|(i, g)| {
-                        let end = ends.get(i).copied().unwrap_or(t.text.len());
-                        let start = g.cluster.min(end);
-                        let x = lay.glyphs.get(i).map_or(0.0, |p| p.0);
-                        let adv = match lay.glyphs.get(i + 1) {
-                            Some(n) => ((n.0 - x) / lay.em) as f32,
-                            None => g.x_advance as f32 / upem,
-                        };
-                        let dy = lay.glyphs.get(i).map_or(0.0, |p| ((lay.baseline - p.1) / lay.em) as f32);
-                        KrillaGlyph::new(glyph_id(g.gid), adv, 0.0, dy, 0.0, start..end, None)
-                    })
-                    .collect();
-                let x0 = lay.glyphs.first().map_or(0.0, |p| p.0) as f32;
-                s.draw_glyphs(Point::from_xy(x0, lay.baseline as f32), &kg, font, &t.text, em, false);
-            }
-            None => {
-                let pen: Vec<(u32, f32, f32)> = shaped.iter().zip(&lay.glyphs).map(|(g, (x, y))| (g.gid, *x as f32, *y as f32)).collect();
-                if let Some(path) = glyph_outlines(&face, em, &pen) {
-                    s.draw_path(&path);
+        // Cluster ends and positions remain record-wide across font changes.
+        let ends = cluster_ends(&run.glyphs().map(|(_, g)| g.cluster).collect::<Vec<_>>(), t.text.len());
+        let mut offset = 0usize;
+        for (span, font) in run.spans.iter().zip(fonts) {
+            let end = offset.saturating_add(span.glyphs.len());
+            let start = offset;
+            offset = end;
+            let Some(positions) = lay.glyphs.get(start..end) else { continue };
+            let face = span.face;
+            match font {
+                Some(font) => {
+                    let upem = face.upem.max(1.0) as f32;
+                    let kg: Vec<KrillaGlyph> = span
+                        .glyphs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, g)| {
+                            let i = start + i;
+                            let end = ends.get(i).copied().unwrap_or(t.text.len());
+                            let from = g.cluster.min(end);
+                            let x = lay.glyphs.get(i).map_or(0.0, |p| p.0);
+                            let adv = match lay.glyphs.get(i + 1) {
+                                Some(n) => ((n.0 - x) / lay.em) as f32,
+                                None => g.x_advance as f32 / upem,
+                            };
+                            let dy = lay.glyphs.get(i).map_or(0.0, |p| ((lay.baseline - p.1) / lay.em) as f32);
+                            KrillaGlyph::new(glyph_id(g.gid), adv, 0.0, dy, 0.0, from..end, None)
+                        })
+                        .collect();
+                    let x0 = positions.first().map_or(0.0, |p| p.0) as f32;
+                    s.draw_glyphs(Point::from_xy(x0, lay.baseline as f32), &kg, font, &t.text, em, false);
                 }
+                None if self.outlined.contains(&face.id()) => {
+                    let pen: Vec<_> = span.glyphs.iter().zip(positions).map(|(g, (x, y))| (g.gid, *x as f32, *y as f32)).collect();
+                    if let Some(path) = glyph_outlines(&face, em, &pen) {
+                        s.draw_path(&path);
+                    }
+                }
+                None => {}
             }
         }
         s.set_fill(None);
         s.pop();
     }
+}
+
+/// Whether two axis-aligned rectangles `(x0, y0, x1, y1)` of turned text sit one after the other
+/// along the page's x or y axis: equal extent on the other axis, and a gap under one `size`.
+fn turned_neighbours(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32), size: f32) -> bool {
+    let same = |p: f32, q: f32| (p - q).abs() < 0.5;
+    let stacked = same(a.0, b.0) && same(a.2, b.2) && (b.1 - a.3).max(a.1 - b.3) < size;
+    let beside = same(a.1, b.1) && same(a.3, b.3) && (b.0 - a.2).max(a.0 - b.2) < size;
+    stacked || beside
 }
 
 /// Partitions `placed` into contiguous glyph slices paired with an optional `/ActualText` override

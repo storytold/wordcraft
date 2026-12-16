@@ -1083,6 +1083,39 @@ fn queued_save_as_stays_with_its_requesting_window() {
     assert_eq!(a.file_panel_owner(), None);
 }
 
+#[test]
+fn queued_insert_picture_answers_only_the_requesting_document() {
+    let (mut rig, app, files, second) = blank_beside_a_document();
+    let mut a = app.with_window_file_panels();
+    let first = a.windows.root_key();
+    assert_ne!(first, second);
+    assert_eq!(a.window_viewport(first), Some(ViewportId::ROOT));
+    assert!(a.window_viewport(second).is_some_and(|viewport| viewport != ViewportId::ROOT));
+
+    let picture = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 30, 30, 255])));
+    let png = wordcraft_geom::picture::encode_format(&picture, image::ImageFormat::Png).unwrap();
+    let count_objects = |a: &mut WordApp| a.session.run("arrange.selectionPane", &json!({})).unwrap().as_array().unwrap().len();
+
+    for (answer, expected) in [(Picked::Contents(vec![("picture.png".into(), png)]), 1), (Picked::Cancelled, 1)] {
+        assert!(a.enter_window(second));
+        a.run("insert.picture", json!({})).unwrap();
+        assert!(a.enter_window(first));
+        assert_eq!(a.file_panel_owner(), Some(second));
+        a.submit_file_panel(first);
+        assert!(files.pending_pick().is_none());
+        a.submit_file_panel(second);
+        assert!(files.answer(answer).is_some());
+
+        rig.frames(&mut a, 2);
+        assert_eq!(a.file_panel_owner(), None);
+        assert!(a.enter_window(first));
+        assert_eq!(text(&a), "First");
+        assert_eq!(count_objects(&mut a), 0);
+        assert!(a.enter_window(second));
+        assert_eq!(count_objects(&mut a), expected);
+    }
+}
+
 /// Each way of opening a file replaces an untouched blank document in its own window, even
 /// when the file arrives while another window draws: File › Open, ⌘O and the File page's
 /// Browse (an asynchronous dialog), the File page's and Start screen's recent list, and
@@ -1121,9 +1154,16 @@ fn every_open_replaces_an_untouched_blank_document_in_its_window() {
 /// Open a new document after the focused root reports its geometry. Return the actual opening
 /// request recorded by the simulated native viewport and the configured cascade step.
 fn new_document_builder(inner_rect: Option<egui::Rect>, outer_rect: Option<egui::Rect>) -> (egui::ViewportBuilder, f32) {
-    let mut rig = Rig::new();
+    use craft::behavior::{Monitor, MonitorKey};
+
+    // A 1200 by 900 point desktop at 150% scaling.
+    let system = Arc::new(craft::ui::testing::windows::FakeSystem::new());
+    let pixels = [1800, 1350];
+    system.set_monitors(vec![Monitor::new(MonitorKey::new("Display", pixels), [0, 0], pixels, 1.5)]);
+    let kit = Kit::with(craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), system));
+    let mut rig = Rig { kit, focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() };
     let mut a = app("First draft");
-    rig.kit.root_info(ViewportInfo { inner_rect, outer_rect, focused: Some(true), ..Default::default() });
+    rig.kit.root_info(ViewportInfo { inner_rect, outer_rect, native_pixels_per_point: Some(1.5), focused: Some(true), ..Default::default() });
     rig.kit.child_info(rig.info(true));
     for _ in 0..3 {
         rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
@@ -1147,6 +1187,25 @@ fn new_document_cascade_keeps_the_predecessors_client_size_and_outer_origin() {
         let (builder, step) = new_document_builder(Some(inner), Some(outer));
         assert_eq!(builder.inner_size, Some(client), "client size with frame {frame:?}");
         assert_eq!(builder.position, Some(origin + egui::Vec2::splat(step)), "cascade uses the outer origin");
+    }
+}
+
+#[test]
+fn new_document_cascade_wraps_only_the_axis_where_the_frame_would_cross_the_edge() {
+    let client = egui::vec2(800.0, 600.0);
+    let frame = egui::vec2(16.0, 38.0);
+    for (origin, right) in [(egui::pos2(360.0, 70.0), true), (egui::pos2(50.0, 260.0), false)] {
+        let borderless = egui::Rect::from_min_size(origin, client);
+        let (plain, step) = new_document_builder(Some(borderless), Some(borderless));
+        let offset = origin + egui::Vec2::splat(step);
+        assert_eq!(plain.position, Some(offset), "the client alone fits");
+
+        let outer = egui::Rect::from_min_size(origin, client + frame);
+        let inner = egui::Rect::from_min_size(origin + egui::vec2(8.0, 30.0), client);
+        let (framed, _) = new_document_builder(Some(inner), Some(outer));
+        let wrapped = if right { egui::pos2(0.0, offset.y) } else { egui::pos2(offset.x, 0.0) };
+        assert_eq!(framed.position, Some(wrapped), "frame at {origin:?}");
+        assert_eq!(framed.inner_size, Some(client));
     }
 }
 
