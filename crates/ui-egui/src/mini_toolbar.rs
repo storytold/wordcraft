@@ -114,8 +114,13 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, body: &PageBody<'_>) {
         app.canvas.mini_dismissed = None;
     }
     if !app.ui.mini_toolbar || !visible(app) {
-        app.canvas.list_preview = None;
-        if app.canvas.command_previewed.is_some() {
+        let cleared_list_preview = app.canvas.list_preview.take().is_some();
+        if hidden_toolbar_needs_repaint(
+            cleared_list_preview,
+            app.canvas.command_previewed.is_some(),
+            app.canvas.command_preview_from_toolbar,
+            app.canvas.context_menu_open,
+        ) {
             ui.ctx().request_repaint();
         }
         return;
@@ -137,6 +142,10 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, body: &PageBody<'_>) {
     if app.canvas.command_preview != app.canvas.command_previewed {
         ui.ctx().request_repaint();
     }
+}
+
+fn hidden_toolbar_needs_repaint(cleared_list_preview: bool, has_command_preview: bool, from_toolbar: bool, context_menu_open: bool) -> bool {
+    cleared_list_preview || (!context_menu_open && has_command_preview && from_toolbar)
 }
 
 /// A text context menu offers formatting at a caret too. Object and equation menus keep their
