@@ -3976,12 +3976,34 @@ fn compare_refuses_base64_without_a_whole_byte() {
         json!({"path": "revised.docx", "data": "=="}),
         json!({"path": "revised.docx", "data": "AAAAA"}),
         json!({"path": "revised.docx", "data": "AA==A"}),
+        json!({"path": "revised.docx", "data": "AA==AAAA"}),
         json!({"path": "revised.docx", "data": format!("{}A", docx_base64(&Document::from_text("Revised.")))}),
         json!({"text": "Revised.", "original": "original.docx", "originalData": "A"}),
     ] {
         let mut s = Session::new(Document::from_text("Open document."));
         assert!(matches!(s.run("review.compare", &params), Err(CmdError::Params(_))), "{params}");
         assert!(s.doc.revisions.is_empty(), "{params}");
+    }
+}
+
+/// #10969: padding must close the last group of four: too much padding is refused in either
+/// field and command, while base64 without padding is taken.
+#[test]
+fn compare_refuses_base64_padded_past_its_last_group() {
+    let data = docx_base64(&Document::from_text("Revised."));
+    for cmd in ["review.compare", "review.combine"] {
+        for params in [
+            json!({"path": "revised.docx", "data": format!("{data}====")}),
+            json!({"path": "revised.docx", "data": "AAAA="}),
+            json!({"text": "Revised.", "original": "original.docx", "originalData": format!("{data}====")}),
+        ] {
+            let mut s = Session::new(Document::from_text("Open document."));
+            assert!(matches!(s.run(cmd, &params), Err(CmdError::Params(_))), "{cmd} {params}");
+            assert!(s.doc.revisions.is_empty(), "{cmd} {params}");
+        }
+        let mut s = Session::new(Document::from_text("Open document."));
+        let unpadded = json!({"path": "revised.docx", "data": data.trim_end_matches('=')});
+        assert!(s.run(cmd, &unpadded).is_ok(), "{cmd}: base64 without padding");
     }
 }
 

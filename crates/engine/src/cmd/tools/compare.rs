@@ -32,21 +32,22 @@ fn given_document(s: &mut Session, v: &Value, path_key: &str, data_key: &str) ->
     crate::io::open_bytes(name, &bytes).map(Some).map_err(CmdError::Failed)
 }
 
-/// Whether base64 `data` ends on whole bytes: no character after the padding, and no single
-/// character left over (6 bits are no byte). The decoder ignores both, so they are checked here.
+/// Whether base64 `data` ends on whole bytes: no character after the padding, no single
+/// character left over (6 bits are no byte), and padding, if any, only closing the last group of
+/// four. The decoder ignores all three, so they are checked here.
 fn whole_base64(data: &str) -> bool {
     let mut chars = 0usize;
-    let mut padded = false;
+    let mut padding = 0usize;
     for c in data.bytes().filter(|c| !c.is_ascii_whitespace()) {
         if c == b'=' {
-            padded = true;
-        } else if padded {
+            padding += 1;
+        } else if padding > 0 {
             return false;
         } else {
             chars += 1;
         }
     }
-    chars % 4 != 1
+    chars % 4 != 1 && (padding == 0 || (padding <= 2 && (chars + padding).is_multiple_of(4)))
 }
 
 /// What Compare / Combine compares (the More >> settings of Word's dialog).
