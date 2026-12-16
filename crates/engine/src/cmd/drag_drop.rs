@@ -144,10 +144,12 @@ fn move_text(s: &mut Session, v: &Value) -> CmdResult {
     if frag.blocks.is_empty() {
         return Err(CmdError::Failed("nothing to move".into()));
     }
-    // Track Changes marks a table's text but not its grid: accepting the move would leave an empty
-    // table where it was, and rejecting it one where it landed.
-    if !copy && s.doc.settings.track_changes && frag.blocks.iter().any(|b| b.as_table().is_some()) {
-        return Err(CmdError::Failed("a table can't be moved by dragging while Track Changes is on".into()));
+    // Track Changes marks a table's text but not its grid: accepting a move would leave an empty
+    // table where it was, and rejecting a move or a copy one where it landed. (Paste does the same;
+    // a drag doesn't add another way to it.)
+    if s.doc.settings.track_changes && frag.blocks.iter().any(|b| b.as_table().is_some()) {
+        let what = if copy { "copied" } else { "moved" };
+        return Err(CmdError::Failed(format!("a table can't be {what} by dragging while Track Changes is on")));
     }
     if let StoryRef::Part(id) = to.story {
         if carried(&s.doc, &frag).contains(&id) {
@@ -467,9 +469,10 @@ mod tests {
         let e = drop_at(&mut s, 3, 3, false).unwrap_err();
         assert!(e.to_string().contains("Track Changes"), "{e}");
         assert_eq!(s.doc, before, "nothing changed");
-        // A copy leaves the table where it is, and text without a table still moves.
-        drop_at(&mut s, 3, 3, true).unwrap();
-        assert_eq!(s.doc.body.iter().filter(|b| b.as_table().is_some()).count(), 2);
+        // Nor is it copied: rejecting the copy would leave an empty table. Text without a table still moves.
+        let e = drop_at(&mut s, 3, 3, true).unwrap_err();
+        assert!(e.to_string().contains("Track Changes"), "{e}");
+        assert_eq!(s.doc, before, "nothing copied");
         select(&mut s, (0, 0), (0, 2));
         drop_at(&mut s, 0, 5, false).unwrap();
     }
