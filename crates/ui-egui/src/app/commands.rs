@@ -389,6 +389,7 @@ impl WordApp {
                 name: name.clone(),
                 document,
                 marked_saved,
+                export_copy: as_copy,
                 rev,
                 dirty_before,
                 after_failed: false,
