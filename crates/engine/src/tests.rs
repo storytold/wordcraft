@@ -2542,12 +2542,7 @@ fn paste_merge_keeps_emphasis_on_note_marks_and_generated_fields() {
     for (label, result, props, expected) in [
         ("empty STYLEREF", "", json!({"bold": true, "italic": true}), (true, true)),
         ("Latin STYLEREF", "Heading", json!({"bold": true, "italic": false}), (true, false)),
-        (
-            "Arabic STYLEREF",
-            "عنوان",
-            json!({"bold": true, "boldCs": false, "italic": false, "italicCs": true}),
-            (false, true),
-        ),
+        ("Arabic STYLEREF", "عنوان", json!({"bold": true, "boldCs": false, "italic": false, "italicCs": true}), (false, true)),
     ] {
         let mut s = Session::new(wordcraft_doc::Document::from_text("Source \nTarget Z"));
         let start = "Source ".len();
