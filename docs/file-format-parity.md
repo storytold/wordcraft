@@ -101,6 +101,8 @@ Weights are the share of a Word user's file traffic (estimate). Read/write: ✅ 
 | `.png` page images | — | (Save as picture, Mac) | — | ✅ | — | — | `io_ext.rs` | |
 | `.json` document model | — | — | ✅ | ✅ | — | — | engine tests | For agents. A table cell's span is any number in the file; Insert Column and Merge Cells count it as at most 63 columns, as the `.docx` reader does (#3637) |
 
+> **DOCX validation** · 2026-12-16 · Checks for style definitions and numbering references now skip the same unresolved `AlternateContent` subtrees as the main XML scan. A known foreign namespace still leaves its children visible (#10787).
+
 ## DOCX in depth
 
 Measured by grepping `crates/docx/src/read` and `src/write` for the OOXML elements (2026-10-10).
@@ -372,6 +374,7 @@ Headless MCP initializes the session region through the CLI's existing locale re
 | 2026-12-11 | trivial | For a mismatched image signature, `MEDIA-MAGIC` reports a WebP decoder refusal only when the codec reports an unsupported layout (#8187). |
 | 2026-11-18 | trivial | DOCX validation warns on an image signature mismatch when the image is unused or can be decoded in another raster format. Used, unusable images retain their error. |
 | 2026-11-18 | trivial | DOCX validation warns once per duplicated folded font name, including case variants. |
+| 2026-12-16 | trivial | Covered literal, entity-based and locally rebound compatibility prefixes (#10787). |
 | 2026-11-18 | trivial | DOCX validation reports unattached custom XML schemas in coverage notes. Inline custom XML inside revision or move wrappers still fails under `CUSTOMXML-SCHEMA`. |
 | 2026-11-17 | trivial | A shape drawn with DrawingML's `frame` preset opens, saves and draws as a picture frame with its own border width (`adj1`); it was read as a plain rectangle (#6162, storytold/craft-libs#1868) |
 | 2026-11-15 | trivial | Arrowheads: a line's or connector's stroke ran to each arrowhead's tip, so a thick line's body and cap stuck out of the head; each arrowed end now stops where the head is as wide as the stroke, and a square or round cap's reach further back; on a short straight line, an end without an arrowhead leaves its share of the length to the arrowed end. Two cases stop short of that: an elbow or curved connector's end moves at most half way to its neighbouring point, so its shape and end direction stay, and a straight line arrowed at both ends shares its length between them; where that is less than the inset, the stroke, or a square or round cap, can still show past the head (#6767) |
