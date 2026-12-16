@@ -20,6 +20,8 @@
 > **2026-12-06 tracked changes update:** Pasting keeps tracked cell merge authors in earlier formatting (#9867).
 > **Printing update:** 2026-12-11 · Native printing looks up paper in the layout for the chosen Print Markup setting (#8443).
 
+> **XML validation** · 2026-12-16 · The XML scanner can read internal entity declarations when a part’s root element is named `SYSTEM` or `PUBLIC`. External subsets still limit validation coverage (#10741).
+
 > **Page Setup update:** 2026-11-07 · Page Setup number boxes keep long input inside the field, including accepted margin values after focus leaves (#5650); accepted ranges and readiness estimates are unchanged.
 
 > **ODT table spacing:** 2026-12-11 · Keep with next counts the space above an in-flow table (#8395).
@@ -309,6 +311,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-12 | minor | #5875 W5: symmetric extension activation and one duplicate-ID binding policy; estimates unchanged |
 | 2026-11-12 | minor | #5875 W3/W4: per-part observations, distinct glossary memberships and established-unowned declarations scoped only to the named package registry; estimates unchanged |
 | 2026-11-12 | minor | #5875 W2: roots, profile and supporting sources use explicit resolution states; content-type fallback rejects competing candidates. Remaining redesign work is outstanding; synthetic controls only. |
+| 2026-12-16 | trivial | Distinguish root names from external identifiers when collecting declared entities (#10741). |
 | 2026-11-12 | minor | Validator representation lane: decimal/hex identity keys and lexical relationship/style types; ownership migration stopped before changing seven conflicting existing test expectations (#5875). Synthetic controls; no readiness estimate changed. |
 | 2026-11-12 | trivial | Validator: keep nested glossary descendants in the selected glossary scope; exclude boundary-crossed subtrees from main and no-owner fallback while retaining direct main reachability (#5875). Synthetic controls; readiness estimates unchanged. |
 | 2026-11-12 | trivial | Validator: exclude every glossary-typed part from main traversal and fallback assignment; multiple content-type fallback candidates are ambiguous, with no selected anchor (#5875). Synthetic controls; no parity estimate changed. |

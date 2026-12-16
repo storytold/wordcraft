@@ -4592,7 +4592,10 @@ pub(crate) fn parse_doctype_entities(raw: &[u8], cap: usize) -> (Observed<HashSe
         i += 1;
     }
     let header = open_bracket.and_then(|idx| text.get(..idx)).unwrap_or(text.as_ref());
-    if quote.is_some() || has_unquoted_keyword(header, "SYSTEM") || has_unquoted_keyword(header, "PUBLIC") {
+    // The first name is the root element. A lone SYSTEM or PUBLIC is legal there.
+    // Keep checking the full header when anything follows, including a second keyword.
+    let root_only = matches!(header.trim_matches(xml_space), "SYSTEM" | "PUBLIC");
+    if quote.is_some() || (!root_only && (has_unquoted_keyword(header, "SYSTEM") || has_unquoted_keyword(header, "PUBLIC"))) {
         let mut obs = Observed::complete(HashSet::new());
         obs.invalidate("external DOCTYPE subset");
         return (obs, BTreeMap::new());
@@ -6095,6 +6098,23 @@ mod tests {
         branch_zero_pair[len as usize - 1].1 = 1;
         assert!(paths_conflict(&a, &branch_zero_pair), "branch 0 in either occurrence does not excuse a collision");
         assert!(start.elapsed() < std::time::Duration::from_secs(1), "deep path comparison took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn external_id_keywords_as_root_names_keep_internal_entities() {
+        for root in ["SYSTEM", "PUBLIC", "ordinary"] {
+            let xml = |tail: &str| format!(r#"<!DOCTYPE {root}{tail}[<!ENTITY ns "urn:example">]><{root}>&ns;</{root}>"#);
+            for gap in ["", " ", "\t\r\n"] {
+                let part = xml(gap);
+                assert_eq!(expand_content_entities(&part), Some(format!("<{root}>urn:example</{root}>")));
+                let mut acc = Acc::with_limits(crate::Limits::default());
+                let scan = scan_part("word/document.xml", &part, PartRole::Main, &mut acc);
+                assert!(scan.syntax_complete && scan.malformed.is_none(), "{root}: {:?}", acc.finish());
+            }
+            for external in [r#" SYSTEM "other.dtd" "#, r#" PUBLIC "label" "other.dtd" "#] {
+                assert!(expand_content_entities(&xml(external)).is_none(), "{root}{external}");
+            }
+        }
     }
 
     #[test]
