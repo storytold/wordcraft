@@ -127,11 +127,57 @@ fn directory_unproven(report: &Value) -> bool {
     })
 }
 
+fn rec_name(rec: &Rec) -> String {
+    String::from_utf8_lossy(&rec.central[46..46 + u16_at(&rec.central, 28)]).trim_start_matches('/').to_string()
+}
+
+/// The singleton a twin group of `recs[k]` collapses to: every record that is not repeated, in
+/// order, then the repeated one (the singleton ordering rule, `package.rs`).
+fn canonical(recs: &[Rec], k: usize) -> Vec<&Rec> {
+    recs.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, r)| r).chain([&recs[k]]).collect()
+}
+
+/// The twin of `recs[k]` in every placement: beside it, at the end, at the front, and in the middle.
+fn placements(recs: &[Rec], k: usize) -> Vec<Vec<&Rec>> {
+    let all: Vec<&Rec> = recs.iter().collect();
+    let rec = &recs[k];
+    vec![
+        [&all[..=k], &[rec], &all[k + 1..]].concat(),
+        [&all[..], &[rec]].concat(),
+        [&[rec], &all[..]].concat(),
+        [&all[..recs.len() / 2], &[rec], &all[recs.len() / 2..]].concat(),
+    ]
+}
+
+/// P1-P3 for the twin of `recs[k]`: the same report wherever the copy sits, equal to its singleton's
+/// plus the identity finding. Returns the placement reports.
+fn check_twin(label: &str, recs: &[Rec], k: usize) -> Vec<Value> {
+    let name = rec_name(&recs[k]);
+    let single = json(&validate_bytes(&assemble(&canonical(recs, k))));
+    let reports: Vec<Value> = placements(recs, k).iter().map(|p| json(&validate_bytes(&assemble(p)))).collect();
+    // P1: the whole serialized report is the same wherever the twin sits.
+    for (i, report) in reports.iter().enumerate().skip(1) {
+        assert_eq!(&reports[0], report, "{label} record {k} {name}: placement 0 vs {i}");
+    }
+    // P2/P3: the singleton's findings plus the identity finding, nothing lost and nothing added.
+    let twin = &reports[0];
+    let mut want = sorted(&single, "findings");
+    want.push(identity(&name).to_string());
+    want.sort();
+    assert_eq!(sorted(twin, "findings"), want, "{label} record {k} {name}");
+    assert_eq!(twin["checks_run"], single["checks_run"], "{label} record {k} {name}: checks_run");
+    let mut notes = sorted(&single, "coverage_notes");
+    notes.push(Value::from(twin_note(&name)).to_string());
+    notes.sort();
+    assert_eq!(sorted(twin, "coverage_notes"), notes, "{label} record {k} {name}: notes");
+    assert_eq!(twin["verdict"], "Fail", "{label} record {k} {name}");
+    reports
+}
+
 /// P1-P3 on one seed archive; returns the number of twin cases checked.
 fn check_seed(label: &str, zip: &[u8]) -> usize {
     let Some((recs, _)) = split(zip) else { return 0 };
-    let names: Vec<String> =
-        recs.iter().map(|r| String::from_utf8_lossy(&r.central[46..46 + u16_at(&r.central, 28)]).trim_start_matches('/').to_lowercase()).collect();
+    let names: Vec<String> = recs.iter().map(rec_name).collect();
     if names.iter().any(|n| names.iter().filter(|m| *m == n).count() > 1) {
         return 0; // not a singleton archive
     }
@@ -141,26 +187,20 @@ fn check_seed(label: &str, zip: &[u8]) -> usize {
         return 0;
     }
     let mut cases = 0;
-    for (k, rec) in recs.iter().enumerate() {
-        let name = String::from_utf8_lossy(&rec.central[46..46 + u16_at(&rec.central, 28)]).trim_start_matches('/').to_string();
-        let placements = [[&all[..=k], &[rec], &all[k + 1..]].concat(), [&all[..], &[rec]].concat(), [&[rec], &all[..]].concat()];
-        let reports: Vec<Value> = placements.iter().map(|p| json(&validate_bytes(&assemble(p)))).collect();
-        cases += reports.len();
-        // P1: the whole serialized report is the same wherever the twin sits.
-        assert_eq!(reports[0], reports[1], "{label} record {k} {name}: after vs tail");
-        assert_eq!(reports[0], reports[2], "{label} record {k} {name}: after vs front");
-        // P2/P3: the singleton's findings plus the identity finding, nothing lost and nothing added.
-        let twin = &reports[0];
-        let mut want = sorted(&single, "findings");
-        want.push(identity(&name).to_string());
-        want.sort();
-        assert_eq!(sorted(twin, "findings"), want, "{label} record {k} {name}");
-        assert_eq!(twin["checks_run"], single["checks_run"], "{label} record {k} {name}: checks_run");
-        let mut notes = sorted(&single, "coverage_notes");
-        notes.push(Value::from(twin_note(&name)).to_string());
-        notes.sort();
-        assert_eq!(sorted(twin, "coverage_notes"), notes, "{label} record {k} {name}: notes");
-        assert_eq!(twin["verdict"], "Fail", "{label} record {k} {name}");
+    for k in 0..recs.len() {
+        let canonical = json(&validate_bytes(&assemble(&canonical(&recs, k))));
+        // A group whose entry the loader cannot read is not admitted: it keeps the old path.
+        let name = rec_name(&recs[k]);
+        let unreadable = canonical["coverage_notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|n| n.contains(&format!("part {name} could not be")) || n.contains(&format!("({name}) could not be read")));
+        if directory_unproven(&canonical) || unreadable {
+            continue;
+        }
+        cases += check_twin(label, &recs, k).len();
     }
     cases
 }
@@ -332,4 +372,245 @@ fn exact_directory_twins_report_only_the_identity() {
     let twin = validate_bytes(&with_twin(&d, "word/x/", false));
     assert_eq!(twin.findings.len(), single.findings.len() + 1, "{twin:?}");
     assert!(twin.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"));
+}
+
+// ---- The singleton ordering rule (fix round 1) --------------------------------------------------
+//
+// An exact-twin package is validated as one archive that holds every name once: the names no
+// record repeats, in reader order, then the repeated names in ascending order. Where a copy sits
+// never changes that archive.
+
+fn recs_of(entries: Vec<(String, Vec<u8>)>) -> Vec<Rec> {
+    split(&Doc { entries }.build()).expect("plain archive").0
+}
+
+fn index_of(recs: &[Rec], name: &str) -> usize {
+    recs.iter().position(|r| rec_name(r) == name).unwrap_or_else(|| panic!("{name}"))
+}
+
+/// `Doc::minimal()` followed by a second spelling of the manifest, which declares nothing.
+fn minimal_and_lowercase_manifest() -> Vec<(String, Vec<u8>)> {
+    let mut entries = Doc::minimal().entries;
+    entries.push(("[content_types].xml".to_string(), b"<Types/>".to_vec()));
+    entries
+}
+
+#[test]
+fn a_copy_of_the_second_manifest_spelling_never_changes_the_singleton() {
+    // The copy at the end and at the front are one archive's twins: both report as the singleton
+    // that holds the lowercase manifest after the original, with the identity finding.
+    let recs = recs_of(minimal_and_lowercase_manifest());
+    let reports = check_twin("lowercase manifest", &recs, index_of(&recs, "[content_types].xml"));
+    let errors: Vec<&str> =
+        reports[0]["findings"].as_array().unwrap().iter().filter(|f| f["severity"] == "Error").filter_map(|f| f["rule"].as_str()).collect();
+    assert!(errors.contains(&"PKG-CASE-COLLISION") && !errors.contains(&"CT-MAIN-TYPE"), "{errors:?}");
+}
+
+#[test]
+fn a_copy_of_the_first_manifest_spelling_never_changes_the_singleton() {
+    // The lowercase manifest comes first: the mixed-case manifest's copy, wherever it sits, leaves
+    // the lowercase one as the manifest the loader reads.
+    let mut entries = minimal_and_lowercase_manifest();
+    let lower = entries.pop().unwrap();
+    entries.insert(0, lower);
+    let recs = recs_of(entries);
+    let reports = check_twin("mixed-case manifest", &recs, index_of(&recs, "[Content_Types].xml"));
+    let errors: Vec<&str> =
+        reports[0]["findings"].as_array().unwrap().iter().filter(|f| f["severity"] == "Error").filter_map(|f| f["rule"].as_str()).collect();
+    assert!(errors.contains(&"PKG-CASE-COLLISION") && errors.contains(&"CT-MAIN-TYPE"), "{errors:?}");
+}
+
+#[test]
+fn the_same_record_sequence_has_one_singleton() {
+    // L,M,L is a tail copy added to L,M and a front copy added to M,L. It is one archive, so it has
+    // one singleton: M,L, the repeated name after the unrepeated ones. L,M is not its singleton.
+    let recs = recs_of(minimal_and_lowercase_manifest());
+    let k = index_of(&recs, "[content_types].xml");
+    let lower = &recs[k];
+    let rest: Vec<&Rec> = recs.iter().filter(|r| r.central != lower.central).collect();
+    let sequence: Vec<&Rec> = [&[lower], &rest[..], &[lower]].concat();
+    let report = json(&validate_bytes(&assemble(&sequence)));
+    let mut want = sorted(&json(&validate_bytes(&assemble(&canonical(&recs, k)))), "findings");
+    want.push(identity("[content_types].xml").to_string());
+    want.sort();
+    assert_eq!(sorted(&report, "findings"), want);
+    // The other candidate, L,M, is a different archive with different findings.
+    let other: Vec<&Rec> = [&[lower], &rest[..]].concat();
+    let mut other_want = sorted(&json(&validate_bytes(&assemble(&other))), "findings");
+    other_want.push(identity("[content_types].xml").to_string());
+    other_want.sort();
+    assert_ne!(sorted(&report, "findings"), other_want);
+}
+
+#[test]
+fn a_copy_of_the_last_part_never_changes_which_findings_survive_the_cap() {
+    // 5,001 undeclared parts: the per-rule findings cap keeps the first 5,000 in singleton order.
+    let mut entries = Doc::minimal().entries;
+    for i in 0..=5000 {
+        entries.push((format!("part{i:04}.bin"), b"1".to_vec()));
+    }
+    let recs = recs_of(entries);
+    let reports = check_twin("5001 parts", &recs, index_of(&recs, "part5000.bin"));
+    let undeclared = reports[0]["findings"].as_array().unwrap().iter().filter(|f| f["rule"] == "CT-UNDECLARED").count();
+    assert_eq!(undeclared, 5000);
+}
+
+#[test]
+fn a_copy_never_displaces_a_case_collision_at_the_entry_cap() {
+    // 20,001 reader keys: the case-colliding pair sits inside the cap in every placement, and the
+    // truncation note counts the singleton's records, not the raw ones.
+    let mut entries = Doc::minimal().entries;
+    for i in 0..19_994 {
+        entries.push((format!("pad{i}/"), Vec::new()));
+    }
+    entries.push(("X.xml".to_string(), b"<x/>".to_vec()));
+    entries.push(("x.xml".to_string(), b"<x/>".to_vec()));
+    entries.push(("last/".to_string(), Vec::new()));
+    let recs = recs_of(entries);
+    let reports = check_twin("cap collision", &recs, index_of(&recs, "word/document.xml"));
+    let rules: Vec<&str> = reports[0]["findings"].as_array().unwrap().iter().filter_map(|f| f["rule"].as_str()).collect();
+    assert!(rules.contains(&"PKG-CASE-COLLISION"), "{rules:?}");
+    let notes: Vec<&str> = reports[0]["coverage_notes"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(notes.iter().any(|n| n.contains("holds 20001 records")), "{notes:?}");
+}
+
+// ---- Admission is the whole directory (fix round 1) ---------------------------------------------
+
+fn has_note(report: &Value, needle: &str) -> bool {
+    report["coverage_notes"].as_array().unwrap().iter().filter_map(Value::as_str).any(|n| n.contains(needle))
+}
+
+/// `Doc::minimal()` and `pad` directories, then `tail`.
+fn padded(pad: usize, tail: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
+    let mut entries = Doc::minimal().entries;
+    for i in 0..pad {
+        entries.push((format!("pad{i}/"), Vec::new()));
+    }
+    entries.extend(tail);
+    entries
+}
+
+/// A record that repeats `name` with different bytes, built by renaming a record of the same length.
+fn disputed_pair(name: &str, a: &[u8], b: &[u8]) -> Vec<Rec> {
+    let alias = format!("~{}", &name[1..]);
+    let recs = recs_of(vec![(name.to_string(), a.to_vec()), (alias.clone(), b.to_vec())]);
+    let mut out = Vec::new();
+    for (i, mut r) in recs.into_iter().enumerate() {
+        if i == 1 {
+            r.central[46] = name.as_bytes()[0];
+            let at = r.local.windows(alias.len()).position(|w| w == alias.as_bytes()).unwrap();
+            r.local[at] = name.as_bytes()[0];
+        }
+        out.push(r);
+    }
+    out
+}
+
+#[test]
+fn an_exact_group_beside_a_disputed_group_past_the_cap_keeps_the_old_path() {
+    // Exact main twins, then 19,996 directories and two different `last.xml` records: the last key
+    // is reader entry 20,001, past the cap, and its records disagree. Nothing is admitted.
+    let recs = recs_of(padded(19_996, vec![]));
+    let main = index_of(&recs, "word/document.xml");
+    let disputed = disputed_pair("last.xml", b"<a/>", b"<b/>");
+    let mut seq: Vec<&Rec> = recs.iter().collect();
+    seq.insert(main + 1, &recs[main]);
+    seq.extend(&disputed);
+    let report = json(&validate_bytes(&assemble(&seq)));
+    assert!(!has_note(&report, "byte-identical"), "{:?}", report["coverage_notes"]);
+    assert!(
+        has_note(&report, "duplicate records for word/document.xml: the other record's content was not examined"),
+        "{:?}",
+        report["coverage_notes"]
+    );
+}
+
+#[test]
+fn a_group_past_the_cap_is_admitted_wherever_its_copies_sit() {
+    // Two identical `end.xml` records at the end, and one of them moved to the front.
+    let recs = recs_of(padded(19_996, vec![("end.xml".to_string(), b"<end>".to_vec())]));
+    let reports = check_twin("end group", &recs, index_of(&recs, "end.xml"));
+    assert!(has_note(&reports[0], "duplicate records for end.xml: both records were examined and are byte-identical"));
+}
+
+// ---- Admission needs the entry to be readable (fix round 1) -------------------------------------
+
+fn stored(entries: &[(&str, &[u8])]) -> Vec<Rec> {
+    use std::io::Write;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, bytes) in entries {
+        w.start_file(*name, opts).unwrap();
+        w.write_all(bytes).unwrap();
+    }
+    split(&w.finish().unwrap().into_inner()).expect("plain archive").0
+}
+
+fn minimal_stored() -> Vec<Rec> {
+    let doc = Doc::minimal();
+    let entries: Vec<(&str, &[u8])> = doc.entries.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    stored(&entries)
+}
+
+fn twin_main(recs: &mut [Rec], mutate: impl Fn(&mut Rec)) -> Vec<u8> {
+    let main = index_of(recs, "word/document.xml");
+    mutate(&mut recs[main]);
+    let all: Vec<&Rec> = recs.iter().collect();
+    assemble(&[&all[..=main], &[&recs[main]], &all[main + 1..]].concat())
+}
+
+#[test]
+fn twins_the_loader_cannot_open_keep_the_old_path() {
+    // Compression method 98 in the local and central header of both copies.
+    let mut recs = minimal_stored();
+    let bytes = twin_main(&mut recs, |r| {
+        r.central[10..12].copy_from_slice(&98u16.to_le_bytes());
+        r.local[8..10].copy_from_slice(&98u16.to_le_bytes());
+    });
+    let report = json(&validate_bytes(&bytes));
+    assert!(has_note(&report, "could not be read"), "{:?}", report["coverage_notes"]);
+    assert!(!has_note(&report, "byte-identical"), "{:?}", report["coverage_notes"]);
+    assert!(
+        has_note(&report, "duplicate records for word/document.xml: the other record's content was not examined"),
+        "{:?}",
+        report["coverage_notes"]
+    );
+}
+
+#[test]
+fn twins_that_fail_to_decompress_keep_the_old_path() {
+    // The same payload byte flipped in both stored copies, their checksums left as they were.
+    let mut recs = minimal_stored();
+    let bytes = twin_main(&mut recs, |r| {
+        let last = r.local.len() - 1;
+        r.local[last] ^= 0x20;
+    });
+    let report = json(&validate_bytes(&bytes));
+    assert!(has_note(&report, "could not be decompressed"), "{:?}", report["coverage_notes"]);
+    assert!(!has_note(&report, "byte-identical"), "{:?}", report["coverage_notes"]);
+}
+
+#[test]
+fn readable_twins_in_a_stored_archive_still_collapse() {
+    let mut recs = minimal_stored();
+    let bytes = twin_main(&mut recs, |_| {});
+    let report = json(&validate_bytes(&bytes));
+    assert!(has_note(&report, &twin_note("word/document.xml")), "{:?}", report["coverage_notes"]);
+}
+
+// ---- Retained state (fix round 1) ---------------------------------------------------------------
+
+#[test]
+fn many_references_to_one_file_are_one_group() {
+    // 20,001 central records name one small file and hold the same bytes. The raw count is past the
+    // cap; the singleton holds that file once.
+    let recs = recs_of(Doc::minimal().entries);
+    let main = index_of(&recs, "word/document.xml");
+    let mut seq: Vec<&Rec> = recs.iter().collect();
+    for _ in 0..20_000 {
+        seq.push(&recs[main]);
+    }
+    let report = json(&validate_bytes(&assemble(&seq)));
+    assert!(has_note(&report, "all 20001 records were examined and are byte-identical"), "{:?}", report["coverage_notes"]);
+    assert!(!has_note(&report, "duplicate entry checking stopped early"), "{:?}", report["coverage_notes"]);
 }

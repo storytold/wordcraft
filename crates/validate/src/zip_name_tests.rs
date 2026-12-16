@@ -46,3 +46,26 @@ fn directory_count_residual_is_signed_and_ignores_truncation() {
     assert_eq!(directory_residual(7, 4, 2, true), None);
     assert_eq!(directory_residual(5, 4, 2, true), None);
 }
+
+/// The singleton directory the twin walk keeps holds one record per reader key, however many raw
+/// records repeat one name: 20,001 references to one file leave one name, not 20,001.
+#[test]
+fn twin_walk_retains_one_record_per_key() {
+    let mut records = vec![Record::new(b"a.xml", 0, b"<a/>"), Record::new(b"b.xml", 0, b"<b/>")];
+    records.extend((0..20_000).map(|_| Record::new(b"c.xml", 0, b"<c/>")));
+    records.push(Record::new(b"c.xml", 0, b"<c/>"));
+    let bytes = build(&records);
+    let zip = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+    let limits = crate::Limits::default();
+    let selection = find_eocd(&bytes).unwrap();
+    let dir = central_directory(&bytes, limits.entries, &selection).unwrap();
+    assert!(dir.truncated, "the raw directory is past the entry cap");
+    let plan = plan_twins(&bytes, &zip, &dir, &limits).expect("one exact group");
+    assert_eq!(zip.len(), 3);
+    assert_eq!(plan.directory.names.len(), 3);
+    assert_eq!(plan.directory.decoded_names.len(), 3);
+    assert_eq!(plan.directory.total, 3);
+    assert!(!plan.directory.truncated);
+    assert_eq!(plan.counts.get("c.xml"), Some(&20_001));
+    assert_eq!(plan.read_order.len(), 3);
+}

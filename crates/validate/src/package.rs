@@ -301,37 +301,37 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
     acc.add(&crate::PKG_NOT_ZIP, None, "the input is not a readable zip archive".to_string());
 }
 
-/// Load a zip into the package model. Returns `None` only when the input is not a readable zip
-/// (after a `PKG-NOT-ZIP` finding, or a coverage note for a password-protected package): every
-/// other problem becomes a finding or a coverage note.
-pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
+/// What the entry loop produced. Its notes and incompleteness are held back so a load that is
+/// discarded leaves no trace in the report.
+struct Loaded {
+    entries: Vec<Entry>,
+    held_messages: Vec<String>,
+    held_incomplete: bool,
+    /// An entry that failed to open could not be named at all.
+    unknown_unreadable: bool,
+    /// Slash-trimmed names of the entries whose content the loader could not read: an open or
+    /// decompression failure, or a size limit.
+    unread_names: Vec<String>,
+}
+
+/// Load the reader entries at `order` (reader indices) into the package model, in that order.
+fn load_entries(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, order: &[usize], limits: &crate::Limits) -> Loaded {
     observation_contract! {
-        rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*6,field.incomplete*5,field.rels*1,parser.parse_content_types*1,type.Vec*2";
+        rules: "-";
+        collections: "type.Vec*4";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
-        package_loss: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN";
+        package_loss: "independent";
     }
 
-    acc.ran("PKG-NOT-ZIP");
-    let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else {
-        report_not_zip(bytes, acc);
-        return None;
-    };
-    let limits = acc.limits;
-    let entries_truncated = zip.len() > limits.entries;
-    if entries_truncated {
-        acc.note(format!("the archive declares {} entries; only the first {} were examined", zip.len(), limits.entries));
-        acc.set_incomplete();
-    }
-    let limit = zip.len().min(limits.entries);
     let mut entries = Vec::new();
+    let mut messages = Vec::new();
+    let mut incomplete = false;
+    let mut unread = Vec::new();
     let mut total: u64 = 0;
-    // Set when an entry that failed to open could not be named at all. Its identity is unknown, so
-    // nothing can be concluded about what is absent from the package while it is set.
     let mut unknown_unreadable = false;
-    for i in 0..limit {
+    for &i in order {
         // The identity is read before opening: `by_index` holds a mutable borrow of the archive for
         // the whole match, so the name must be cloned first. Both come from the same table, keyed by
         // the same index, so the recovered name can never disagree with the entry that failed.
@@ -343,8 +343,9 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                     Some(n) => format!("entry {i} ({n})"),
                     None => format!("entry {i}"),
                 };
-                acc.note(format!("{described} could not be read from the archive and was not checked"));
-                acc.set_incomplete();
+                messages.push(format!("{described} could not be read from the archive and was not checked"));
+                incomplete = true;
+                unread.extend(name.clone());
                 match name {
                     // A directory entry: never register it as a part (the readable path skips
                     // directories too, and the unreadable path must not invent one).
@@ -369,14 +370,16 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         }
         let size = f.size();
         if size > limits.part_bytes {
-            acc.note(format!("part {name} is larger than the {}-byte per-part limit and was not checked", limits.part_bytes));
-            acc.set_incomplete();
+            messages.push(format!("part {name} is larger than the {}-byte per-part limit and was not checked", limits.part_bytes));
+            incomplete = true;
+            unread.push(name.clone());
             entries.push(blank_entry(name, false));
             continue;
         }
         if total.saturating_add(size) > limits.total_bytes {
-            acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
-            acc.set_incomplete();
+            messages.push(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
+            incomplete = true;
+            unread.push(name.clone());
             entries.push(blank_entry(name, false));
             continue;
         }
@@ -386,14 +389,16 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         match (&mut f).take(read_cap.saturating_add(1)).read_to_end(&mut buf) {
             Ok(_) if buf.len() as u64 > limits.part_bytes => {
                 total = total.saturating_add(buf.len() as u64);
-                acc.note(format!("part {name} decompresses past the {}-byte per-part limit and was not checked", limits.part_bytes));
-                acc.set_incomplete();
+                messages.push(format!("part {name} decompresses past the {}-byte per-part limit and was not checked", limits.part_bytes));
+                incomplete = true;
+                unread.push(name.clone());
                 entries.push(blank_entry(name, false));
             }
             Ok(_) if total.saturating_add(buf.len() as u64) > limits.total_bytes => {
                 total = total.saturating_add(buf.len() as u64);
-                acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
-                acc.set_incomplete();
+                messages.push(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
+                incomplete = true;
+                unread.push(name.clone());
                 entries.push(blank_entry(name, false));
             }
             Ok(_) => {
@@ -406,14 +411,78 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                 total = total.saturating_add(buf.len() as u64);
                 // Any part whose content could not be read leaves the run INCOMPLETE: a check that
                 // depended on it could not run. (This subsumes the old main-part special case.)
-                acc.note(format!("part {name} could not be decompressed and was not checked"));
-                acc.set_incomplete();
+                messages.push(format!("part {name} could not be decompressed and was not checked"));
+                incomplete = true;
+                unread.push(name.clone());
                 entries.push(blank_entry(name, false));
             }
         }
     }
+    Loaded { entries, held_messages: messages, held_incomplete: incomplete, unknown_unreadable, unread_names: unread }
+}
 
-    let (cd, directory_disagreement) = reader_checked_directory(bytes, &zip, acc.limits.entries, acc);
+/// Load a zip into the package model. Returns `None` only when the input is not a readable zip
+/// (after a `PKG-NOT-ZIP` finding, or a coverage note for a password-protected package): every
+/// other problem becomes a finding or a coverage note.
+pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
+    observation_contract! {
+        rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
+        collections: "field.bytes*1,field.entries*7,field.held_messages*1,field.incomplete*5,field.read_order*1,field.rels*1,parser.parse_content_types*1,type.Vec*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
+        package_loss: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN";
+    }
+
+    acc.ran("PKG-NOT-ZIP");
+    let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+        report_not_zip(bytes, acc);
+        return None;
+    };
+    let limits = acc.limits;
+    let entries_truncated = zip.len() > limits.entries;
+    if entries_truncated {
+        acc.note(format!("the archive declares {} entries; only the first {} were examined", zip.len(), limits.entries));
+        acc.set_incomplete();
+    }
+    let limit = zip.len().min(limits.entries);
+    // The directory is read before the entries so that the order they are loaded in can be the order
+    // of the singleton a set of exact twin groups collapses to. The read is pure: its note is
+    // emitted below, where it always was.
+    let directory = read_directory(bytes, &zip, limits.entries);
+    let plan = match directory.cd.as_ref() {
+        Some(dir) if !directory.disagreement => plan_twins(bytes, &zip, dir, &limits),
+        _ => None,
+    };
+    let base_order: Vec<usize> = (0..limit).collect();
+    let mut loaded = None;
+    let mut plan = plan;
+    if let Some(p) = &plan {
+        let attempt = load_entries(&mut zip, &p.read_order, &limits);
+        // An entry the loader could not read is not a source whose bytes were examined: the
+        // package then keeps the path it took before.
+        if unread_in_group(p, &attempt) {
+            plan = None;
+        } else {
+            loaded = Some(attempt);
+        }
+    }
+    let loaded = loaded.unwrap_or_else(|| load_entries(&mut zip, &base_order, &limits));
+    let mut entries = loaded.entries;
+    for note in loaded.held_messages {
+        acc.note(note);
+    }
+    if loaded.held_incomplete {
+        acc.set_incomplete();
+    }
+    // Set when an entry that failed to open could not be named at all. Its identity is unknown, so
+    // nothing can be concluded about what is absent from the package while it is set.
+    let mut unknown_unreadable = loaded.unknown_unreadable;
+
+    if let Some(note) = directory.note {
+        acc.note(note.to_string());
+    }
+    let directory_disagreement = directory.disagreement;
     unknown_unreadable |= directory_disagreement;
     if directory_disagreement {
         // The reader may have retained an arbitrary decoded-name twin. Even a
@@ -424,7 +493,10 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         acc.set_incomplete();
         return None;
     }
-    let (cd, twin_counts) = resolve_twins(bytes, &zip, cd, &limits);
+    let (cd, twin_counts) = match plan {
+        Some(p) => (Some(p.directory), p.counts),
+        None => (directory.cd, TwinCounts::new()),
+    };
     let directory_truncated = cd.as_ref().is_none_or(|dir| dir.truncated);
     let (collapsed_names, unexplained) = check_duplicate_entries(cd.as_ref(), zip.len(), &twin_counts, acc);
     unknown_unreadable |= unexplained;
@@ -1095,13 +1167,16 @@ struct CentralDirectory<'a> {
     truncated: bool,
 }
 
+/// The central directory as the reader's entries allow it to be read, and what was disputed.
+struct DirectoryRead<'a> {
+    cd: Option<CentralDirectory<'a>>,
+    /// The directory's identities cannot be established; the note says why.
+    disagreement: bool,
+    note: Option<&'static str>,
+}
+
 /// Reject disputed directory identities before deriving duplicates or absence from them.
-fn reader_checked_directory<'a>(
-    bytes: &'a [u8],
-    zip: &zip::ZipArchive<Cursor<&[u8]>>,
-    limit: usize,
-    acc: &mut Acc,
-) -> (Option<CentralDirectory<'a>>, bool) {
+fn read_directory<'a>(bytes: &'a [u8], zip: &zip::ZipArchive<Cursor<&[u8]>>, limit: usize) -> DirectoryRead<'a> {
     let selection = find_eocd(bytes);
     let cd = selection.as_ref().and_then(|selected| central_directory(bytes, limit, selected));
     let reader_matches = cd.as_ref().is_some_and(|dir| dir.consistent && directory_matches_reader(dir, zip));
@@ -1122,15 +1197,23 @@ fn reader_checked_directory<'a>(
     if structural_disagreement || cd.as_ref().is_some_and(|_| !reader_matches) {
         // A different directory or an inconsistent count can invent duplicates even when
         // decoded names and the residual agree. No finding may rely on those identities.
-        acc.note("the zip central directory's selection or decoded names disagree with the reader; entry identities are unknown and dependent absence checks were skipped".to_string());
-        (None, true)
+        DirectoryRead {
+            cd: None,
+            disagreement: true,
+            note: Some(
+                "the zip central directory's selection or decoded names disagree with the reader; entry identities are unknown and dependent absence checks were skipped",
+            ),
+        }
     } else if cd.is_none() {
         // Retain the unsupported-layout path, including trailing data and prepended stubs.
         // Unknown multiplicity can conceal a competing source, so suppress absence too.
-        acc.note("the zip central directory could not be parsed; duplicate entry names were not checked".to_string());
-        (None, true)
+        DirectoryRead {
+            cd: None,
+            disagreement: true,
+            note: Some("the zip central directory could not be parsed; duplicate entry names were not checked"),
+        }
     } else {
-        (cd, false)
+        DirectoryRead { cd, disagreement: false, note: None }
     }
 }
 
@@ -2397,14 +2480,25 @@ fn attr_plain(e: &BytesStart, name: &[u8]) -> Option<String> {
 // header and the compressed payload. Byte equality is the whole test; decoded content, CRC and
 // length equality are never consulted, so a twin whose payload cannot be read still compares.
 //
-// A package where every repeated name is an exact twin group is validated as the package that
-// holds each such record once. A package with any other repeated name, or whose comparison cannot
-// be completed within its budget, takes the path it took before.
+// ADMISSION. A package is an exact-twin package when it repeats a name, every repeated name is an
+// exact twin group, and the whole raw directory was accounted for: every record parsed, was
+// accepted by the reader and had a verified payload span, every record's name is one of the
+// reader's, and the comparison stayed within its budget. Any group that cannot be completely
+// compared, for any reason and wherever its records sit, takes the whole package down the path it
+// took before; so does a package whose collapsed entry the loader could not read.
 //
-// The walk is header-only and covers the whole raw directory, so records past the entry cap, and
-// names that occur only past it, are found. It keeps one reference record per visible reader key
-// and a count, so its state is bounded by the entry cap; and "exact" is a property of the record
-// multiset, so no record order changes the answer.
+// SINGLETON ORDERING RULE. An exact-twin package is validated as one archive, its singleton, that
+// holds each distinct name once: first every name that no record repeats, in the order the reader
+// lists them, then every repeated name, in ascending order of its slash-trimmed name. Nothing
+// else about the records' placement is consulted, so moving a copy of a twin never changes the
+// singleton, and the same record sequence has one singleton however it was made: A,B,A is B,A
+// whether a copy was added to A,B or to B,A. The singleton is used for everything the loader
+// derives from order: the entry cap, the manifest choice, the total byte budget, the case
+// collision inputs and the truncation note's record count.
+//
+// The walk is header-only and covers the whole raw directory. It keeps, for each reader key, where
+// its first record starts and how many records hold the name: state is one slot per reader key and
+// none per raw record, and the reader itself holds an entry per key.
 
 /// How many records each exact twin group holds, by slash-trimmed name.
 type TwinCounts = BTreeMap<String, u64>;
@@ -2437,13 +2531,16 @@ impl TwinRecord<'_> {
     }
 }
 
-/// The group of records sharing one slash-trimmed name, as a count and the first record met.
-struct TwinGroup<'a> {
-    first: TwinRecord<'a>,
-    count: u64,
+impl<'a> TwinRecord<'a> {
+    /// The raw name bytes of the central record.
+    fn name(&self) -> Option<&'a [u8]> {
+        let len = usize::from(u16_at(self.central, 28)?);
+        self.central.get(46..46usize.checked_add(len)?)
+    }
 }
 
-/// Locate the record at central offset `at`, returning it with the offset of the next record.
+/// Locate the record at central offset `at`, returning its decoded name, the record, and the
+/// offset of the next record.
 fn twin_record_at<'a>(bytes: &'a [u8], at: usize, dir: &CentralDirectory) -> Option<(String, TwinRecord<'a>, usize)> {
     let name_len = usize::from(u16_at(bytes, at.checked_add(28)?)?);
     let extra_len = usize::from(u16_at(bytes, at.checked_add(30)?)?);
@@ -2461,94 +2558,138 @@ fn twin_record_at<'a>(bytes: &'a [u8], at: usize, dir: &CentralDirectory) -> Opt
     let (data_start, data_end) = entry_payload_span(bytes, local_offset, compressed, header, name, dir.start)?;
     let local_start = usize::try_from(local_offset).ok()?;
     let record = TwinRecord { central: bytes.get(at..next)?, local: bytes.get(local_start..data_start)?, payload: bytes.get(data_start..data_end)? };
-    Some((key.trim_start_matches('/').to_string(), record, next))
+    Some((key, record, next))
 }
 
-/// Find the exact twin groups of the archive whose central directory is `dir`.
+/// Whether two reader keys share one slash-trimmed name. The duplicate check counts trimmed names,
+/// so such a package is not one the singleton rule describes.
+fn trimmed_names_collide(zip: &zip::ZipArchive<Cursor<&[u8]>>) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "type.HashSet*2";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed";
+        fallback: "not an exact-twin package: the directory is read as before";
+        package_loss: "independent";
+    }
+
+    let mut slashed: HashSet<&str> = HashSet::new();
+    for i in 0..zip.len() {
+        if let Some(name) = zip.name_for_index(i)
+            && name.starts_with('/')
+            && !slashed.insert(name.trim_start_matches('/'))
+        {
+            return true;
+        }
+    }
+    !slashed.is_empty() && (0..zip.len()).filter_map(|i| zip.name_for_index(i)).any(|name| !name.starts_with('/') && slashed.contains(name))
+}
+
+/// Whether the loader failed to read any entry of an exact twin group.
+fn unread_in_group(plan: &TwinPlan<'_>, loaded: &Loaded) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.unread_names*1";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed";
+        fallback: "not an exact-twin package: the directory is read as before";
+        package_loss: "independent";
+    }
+
+    loaded.unread_names.iter().any(|name| plan.counts.contains_key(name))
+}
+
+/// What an exact-twin package is validated as.
+struct TwinPlan<'a> {
+    /// Records in each exact twin group, by slash-trimmed name.
+    counts: TwinCounts,
+    /// The reader indices the loader reads, in singleton order, up to the entry cap.
+    read_order: Vec<usize>,
+    /// The singleton's central directory: one record per reader key, in singleton order.
+    directory: CentralDirectory<'a>,
+}
+
+/// Admit `dir`'s package as an exact-twin package, or return `None` when it keeps its old path.
 ///
-/// `visible` holds the slash-trimmed names the loader can see, and `budget` bounds the bytes the
-/// comparison may read. Returns `None` when the package is not an exact-twin package: some
-/// repeated name has records that differ, a record cannot be read or compared, or the budget is
-/// spent. An empty map means no name repeats.
-fn discover_twins(bytes: &[u8], dir: &CentralDirectory, visible: &HashSet<&str>, budget: u64) -> Option<TwinCounts> {
+/// `dir` is the directory the reader agrees with. Retained state is one slot per reader key.
+fn plan_twins<'a>(bytes: &'a [u8], zip: &zip::ZipArchive<Cursor<&[u8]>>, dir: &CentralDirectory<'a>, limits: &crate::Limits) -> Option<TwinPlan<'a>> {
     observation_contract! {
         rules: "PKG-DUP-ENTRY";
-        collections: "field.first*1,type.HashMap*2,type.HashSet*1";
+        collections: "field.decoded_names*1,type.HashSet*2,type.Vec*6";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; reader-rejected central record; comparison budget";
         fallback: "not an exact-twin package: the directory is read as before; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    let mut groups: HashMap<String, TwinGroup<'_>> = HashMap::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let repeats = dir.decoded_names.iter().any(|n| !seen.insert(n.trim_start_matches('/')));
+    if !dir.truncated && !repeats {
+        return None;
+    }
+    if !dir.consistent || trimmed_names_collide(zip) {
+        return None;
+    }
+    // One slot per reader key: where its first record starts, and how many records hold the name.
+    let mut groups: Vec<Option<(usize, u64)>> = vec![None; zip.len()];
     let mut spent = 0u64;
     let mut at = usize::try_from(dir.start).ok()?;
     for _ in 0..dir.total {
         if u32_at(bytes, at)? != 0x0201_4B50 {
             return None;
         }
+        let first_at = at;
         let (key, record, next) = twin_record_at(bytes, at, dir)?;
         at = next;
-        let Some(_) = visible.get(key.as_str()) else { continue };
-        match groups.get_mut(&key) {
-            None => {
-                groups.insert(key, TwinGroup { first: record, count: 1 });
-            }
-            Some(group) => {
+        let slot = groups.get_mut(zip.index_for_name(&key)?)?;
+        match slot {
+            None => *slot = Some((first_at, 1)),
+            Some((first_at, count)) => {
                 spent = spent.saturating_add(record.cost());
-                if spent > budget || !group.first.same_bytes(&record) {
+                let (_, first, _) = twin_record_at(bytes, *first_at, dir)?;
+                if spent > limits.total_bytes || !first.same_bytes(&record) {
                     return None;
                 }
-                group.count += 1;
+                *count += 1;
             }
         }
     }
-    Some(groups.into_iter().filter(|(_, g)| g.count > 1).map(|(k, g)| (k, g.count)).collect())
-}
-
-/// Resolve the exact twin groups of a package, and give the directory the checks should read.
-///
-/// A directory the entry cap cut short is read whole when every repeated name is an exact twin
-/// group and no reader entry lies past the cap, so the package is checked as the package that
-/// holds each record once. Any other package keeps its directory and no twin counts.
-fn resolve_twins<'a>(
-    bytes: &'a [u8],
-    zip: &zip::ZipArchive<std::io::Cursor<&[u8]>>,
-    cd: Option<CentralDirectory<'a>>,
-    limits: &crate::Limits,
-) -> (Option<CentralDirectory<'a>>, TwinCounts) {
-    observation_contract! {
-        rules: "PKG-DUP-ENTRY";
-        collections: "field.decoded_names*1,type.HashSet*3";
-        scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; reader-rejected central record; comparison budget";
-        fallback: "not an exact-twin package: the directory is read as before; no negative membership from an incomplete set";
-        package_loss: "independent";
+    // Every reader key must have been met, so the directory and the reader hold the same names.
+    let groups: Vec<(usize, u64)> = groups.into_iter().collect::<Option<_>>()?;
+    let mut counts = TwinCounts::new();
+    let mut singles = Vec::new();
+    let mut repeated = Vec::new();
+    for (i, &(_, count)) in groups.iter().enumerate() {
+        let name = zip.name_for_index(i)?;
+        if count > 1 {
+            counts.insert(name.trim_start_matches('/').to_string(), count);
+            repeated.push((name.trim_start_matches('/'), i));
+        } else {
+            singles.push(i);
+        }
     }
-
-    let Some(dir) = cd.as_ref() else { return (cd, TwinCounts::new()) };
-    let mut seen: HashSet<&str> = HashSet::new();
-    let repeats = dir.decoded_names.iter().any(|n| !seen.insert(n.trim_start_matches('/')));
-    if !dir.truncated && !repeats {
-        return (cd, TwinCounts::new());
+    if counts.is_empty() {
+        return None;
     }
-    let visible_len = zip.len().min(limits.entries);
-    let visible: HashSet<&str> = (0..visible_len).filter_map(|i| zip.name_for_index(i)).map(|n| n.trim_start_matches('/')).collect();
-    let counts = match discover_twins(bytes, dir, &visible, limits.total_bytes) {
-        Some(counts) if !counts.is_empty() => counts,
-        _ => return (cd, TwinCounts::new()),
+    repeated.sort_unstable();
+    let mut order = singles;
+    order.extend(repeated.into_iter().map(|(_, i)| i));
+    order.truncate(limits.entries);
+    let mut names = Vec::with_capacity(order.len());
+    let mut decoded_names = Vec::with_capacity(order.len());
+    for &i in &order {
+        names.push(twin_record_at(bytes, groups.get(i)?.0, dir)?.1.name()?);
+        decoded_names.push(zip.name_for_index(i)?.to_string());
+    }
+    let directory = CentralDirectory {
+        start: dir.start,
+        consistent: true,
+        names,
+        decoded_names,
+        total: u64::try_from(zip.len()).ok()?,
+        truncated: zip.len() > limits.entries,
     };
-    if !dir.truncated || zip.len() > limits.entries {
-        return (cd, counts);
-    }
-    let whole = usize::try_from(dir.total)
-        .ok()
-        .and_then(|total| find_eocd(bytes).and_then(|selected| central_directory(bytes, total, &selected)))
-        .filter(|whole| whole.consistent && !whole.truncated && directory_matches_reader(whole, zip));
-    match whole {
-        Some(whole) => (Some(whole), counts),
-        None => (cd, TwinCounts::new()),
-    }
+    Some(TwinPlan { counts, read_order: order, directory })
 }
 
 #[cfg(test)]

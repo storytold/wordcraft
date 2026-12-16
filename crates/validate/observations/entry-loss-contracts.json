@@ -17,8 +17,8 @@
   "package.rs::load": [
     "producer entries_truncated = zip . len () > limits . entries",
     "entries_truncated",
-    "producer mut unknown_unreadable = false",
-    "unknown_unreadable = true",
+    "producer mut unknown_unreadable = loaded . unknown_unreadable",
+    "loaded . unknown_unreadable",
     "unknown_unreadable |= directory_disagreement",
     "unknown_unreadable |= unexplained",
     "unknown_unreadable",
@@ -28,6 +28,11 @@
     "! entries_truncated && ! unknown_unreadable && ! directory_truncated && ! package_rels_unavailable && ! package_rels . is_some_and (| rp | rp . incomplete)",
     "! entries_truncated && ! unknown_unreadable && ! directory_truncated",
     "entries_truncated",
+    "unknown_unreadable"
+  ],
+  "package.rs::load_entries": [
+    "producer mut unknown_unreadable = false",
+    "unknown_unreadable = true",
     "unknown_unreadable"
   ],
   "package.rs::canonical_entry": [
