@@ -175,6 +175,7 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
     // A list's preview, started in an earlier frame, holds until its list ends it.
     if preview && let Some(held) = app.canvas.list_preview.clone() {
         app.canvas.command_preview = Some(held);
+        app.canvas.command_preview_from_toolbar = true;
     }
     with_env(
         ui,
@@ -324,6 +325,7 @@ fn toggle(ui: &mut Ui, app: &mut WordApp, id: &str, icon: &'static str, on: bool
 fn preview_on_hover(app: &mut WordApp, hover: Hover, enabled: bool, id: &str, params: Value, preview: bool) {
     if preview && enabled && hover.over && !hover.clicked {
         app.canvas.command_preview = Some((id.to_string(), params));
+        app.canvas.command_preview_from_toolbar = true;
     }
 }
 

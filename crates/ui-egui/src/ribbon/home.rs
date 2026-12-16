@@ -133,6 +133,7 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
                     let held = FontHoverPreview { family: family.clone(), document_id, revision, selection, pass };
                     ui.ctx().data_mut(|data| data.insert_temp(preview_id, held));
                     if !app.session.sel.is_collapsed() {
+                        app.canvas.command_preview_from_toolbar = false;
                         app.canvas.command_preview = Some(("format.font".to_string(), json!({"name": family})));
                     }
                 }

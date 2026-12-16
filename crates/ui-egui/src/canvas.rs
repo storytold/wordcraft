@@ -266,6 +266,9 @@ pub struct CanvasState {
     pub(crate) command_preview: Option<(String, serde_json::Value)>,
     /// The command preview the page last drew, so the bar repaints only when its hover changes.
     pub(crate) command_previewed: Option<(String, serde_json::Value)>,
+    /// Whether the current command preview came from the floating formatting toolbar. Its layout
+    /// must keep the toolbar anchored, so it cannot change the number of pages under that toolbar.
+    pub(crate) command_preview_from_toolbar: bool,
     /// The preview a bar list (font, size, highlight, font colour) started: the framework reports a
     /// list's preview once, when it starts (`Preview::Shows`) and once when it ends, so the bar keeps
     /// it here and re-asserts it each frame until the list's `Preview::Ended`.
@@ -523,6 +526,7 @@ impl Default for CanvasState {
             table_preview: None,
             command_preview: None,
             command_previewed: None,
+            command_preview_from_toolbar: false,
             list_preview: None,
             preview_scroll: None,
             layout_preview: None,

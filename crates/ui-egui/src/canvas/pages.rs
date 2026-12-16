@@ -148,11 +148,31 @@ pub(super) fn shown_layout(app: &mut WordApp) -> std::sync::Arc<DocLayout> {
         // A formatting preview that adds or removes a sheet can rearrange the columns under its
         // own button. The pointer then leaves and re-enters it every other frame (#10591).
         // Defer that reflow to the click. Insert Table's grid is anchored outside the page.
-        let toolbar = app.canvas.command_previewed.is_some();
-        let shown = app.session.preview_layout(&id, &params).filter(|(_, _, trial)| !toolbar || trial.pages.len() == live.pages.len());
+        let toolbar = app.canvas.command_previewed.is_some() && app.canvas.command_preview_from_toolbar;
+        let shown =
+            app.session.preview_layout(&id, &params).filter(|(_, _, trial)| preview_page_count_allowed(toolbar, live.pages.len(), trial.pages.len()));
         app.canvas.layout_preview = Some(super::LayoutPreview { request, live: live.clone(), shown });
     }
     app.canvas.shown_preview().map_or(live, |(_, _, layout)| layout.clone())
+}
+
+/// A floating toolbar stays anchored to its selection, so its preview keeps the live page count.
+/// Ribbon previews such as Home's font list can reflow through the added or removed pages.
+fn preview_page_count_allowed(from_toolbar: bool, live: usize, trial: usize) -> bool {
+    !from_toolbar || live == trial
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::preview_page_count_allowed;
+
+    #[test]
+    fn only_floating_toolbar_previews_are_limited_to_the_live_page_count() {
+        assert!(preview_page_count_allowed(false, 1, 2), "a Home font preview may reflow onto another page");
+        assert!(preview_page_count_allowed(false, 2, 1), "a Home font preview may reflow back");
+        assert!(preview_page_count_allowed(true, 1, 1), "a toolbar preview with the current page count remains visible");
+        assert!(!preview_page_count_allowed(true, 1, 2), "a toolbar preview cannot strand its floating anchor on another page");
+    }
 }
 
 /// The document the pages of [`shown_layout`] are drawn from: the previewed copy while the page
