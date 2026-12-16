@@ -1112,6 +1112,14 @@ fn assert_menu(h: &H, labels: &[&str], there: bool) {
     }
 }
 
+/// Whether a label belongs to the open menu itself. `menu_entry` also accepts same-named ribbon
+/// or tooltip nodes below the page top, which can make a read-only-menu assertion flaky depending
+/// on what else was on screen earlier in the suite (#10132 re-review).
+fn menu_has(h: &H, label: &str) -> bool {
+    let menu = h.get_by_role(egui::accesskit::Role::Menu).rect();
+    h.query_all_by_label_contains(label).any(|n| menu.contains(n.rect().center()))
+}
+
 /// The screen point at the centre of the object at `pos`, on its page.
 fn object_centre(h: &mut H, pos: &Pos) -> Pos2 {
     let rect = h.state_mut().session.layout().object(pos, 0).expect("the object is laid out").rect;
@@ -1325,6 +1333,199 @@ fn the_context_menu_rows_follow_the_target() {
         .map(|p| p.plain_text())
         .collect();
     assert_eq!(paras.last().map(String::as_str), Some("Figure 1"), "{paras:?}");
+}
+
+/// Read Mode must not offer to remove the document's TOC even when the caret is inside a TOC
+/// entry. The pointer-selection path can now put the caret there, but a reading menu is read-only:
+/// Copy stays available and Page View keeps both TOC rows (#10132 re-review).
+#[test]
+fn read_mode_hides_toc_editing_rows() {
+    let (mut h, entry) = toc_window();
+    h.state_mut().run("view.readMode", json!({})).unwrap();
+    steps(&mut h, 6);
+    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(Pos::body(entry, 2)));
+    steps(&mut h, 2);
+    assert!(wordcraft_engine::cmd::references::caret_in_toc(&h.state().session), "the caret is in the TOC");
+    assert!(wordcraft_engine::cmd::fields::selected(&h.state().session).is_empty(), "the caret is on plain TOC text, not a field");
+    h.state_mut().canvas.context_request = Some(crate::canvas::context_menu::ContextAsk::AtCaret);
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "the Read Mode menu opens");
+    assert!(menu_has(&h, "Copy"), "Copy stays available in Read Mode");
+    for label in ["Update Field", "Edit Field…", "Toggle Field Codes", "Remove Table of Contents"] {
+        assert!(!menu_has(&h, label), "{label} must not be in the Read Mode menu");
+    }
+}
+
+/// A screen point on a body word of the first Read Mode column: the laid-out caret at `off`
+/// mapped through the reading page's screen scale. A fixed page-corner offset can land in the
+/// margin, where no word is under the pointer (#10132 re-review).
+fn reading_word_point(h: &mut H, off: usize) -> egui::Pos2 {
+    let zoom = h.state().session.view.read_zoom.clamp(0.75, 1.5);
+    let columns = h.state().canvas.shown.rect;
+    let layout = h.state_mut().session.layout();
+    let pages = super::super::reading::reading_pages(&layout, columns, zoom, 12.0, 0, false);
+    let page = pages.first().expect("a laid-out reading page");
+    let caret = layout.caret(&Pos::body(0, off)).expect("a caret on the first body line");
+    let scale = page.scale as f32;
+    page.rect.left_top() + egui::vec2(caret.x as f32 * scale, (caret.top + caret.height / 2.0) as f32 * scale)
+}
+
+/// Read Mode's pointer menu is a reading menu: the right-click may select text so Copy acts on
+/// what was clicked, but none of the surrounding document-edit rows may turn that caret into an
+/// insertion point (#10132 review finding 4907628718).
+#[test]
+fn read_mode_pointer_menu_is_read_only() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("alpha beta gamma")), Default::default());
+    a.run("caret.set", json!({"pos": Pos::body(0, 10)})).unwrap();
+    a.run("view.readMode", json!({})).unwrap();
+    let mut h = window(a);
+    // Drive a real pointer ask at a known Read Mode text position, not AtCaret: a regression that
+    // restores edit rows only for pointer asks would pass a caret-driven test (#10132 re-review).
+    let at = reading_word_point(&mut h, 2);
+    h.state_mut().canvas.context_request = Some(crate::canvas::context_menu::ContextAsk::AtPointer(at));
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "the Read Mode menu opens");
+    assert!(h.state().session.sel.focus.story == wordcraft_doc::StoryRef::Body, "a pointer ask selects clicked body text for Copy");
+    assert!(!h.state().session.sel.is_collapsed(), "a pointer ask selects a copyable word range");
+    assert!(menu_has(&h, "Copy"), "Copy stays available for reading");
+    for label in [
+        "Cut",
+        "Paste",
+        "Keep Text Only",
+        "Merge Formatting",
+        "Paste Special…",
+        "Font…",
+        "Paragraph…",
+        "Link…",
+        "New Comment",
+        "Update Field",
+        "Remove Table of Contents",
+        "Delete Table",
+    ] {
+        assert!(!menu_has(&h, label), "{label} must not be in the Read Mode menu");
+    }
+}
+
+/// The reading menu's Copy row must be usable for an existing selection, independently of the
+/// right-click word selection covered elsewhere. A collapsed caret can leave Copy present but
+/// disabled, so check the command state and that `edit.copy` carries the selected text
+/// (#10132 re-review).
+#[test]
+fn read_mode_menu_copy_uses_an_existing_selection() {
+    use craft::ui::runtime::commands::CommandRef;
+
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("alpha beta gamma")), Default::default());
+    a.run("select.text", json!({"text": "beta"})).unwrap();
+    a.run("view.readMode", json!({})).unwrap();
+    let mut h = window(a);
+    steps(&mut h, 3);
+    assert!(!h.state().session.sel.is_collapsed(), "the fixture starts with selected text");
+    h.state_mut().canvas.context_request = Some(crate::canvas::context_menu::ContextAsk::AtCaret);
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "the reading menu opens");
+    assert!(menu_has(&h, "Copy"), "Copy is in the reading menu");
+    assert!(
+        h.state().command_states.get(&CommandRef::new("edit.copy")).is_some_and(|state| state.is_enabled()),
+        "Copy is enabled for the selected text"
+    );
+    let copied = h.state_mut().run("edit.copy", json!({})).expect("Copy runs on the selection");
+    assert!(copied.to_string().contains("beta"), "Copy carries the selected text: {copied}");
+}
+
+/// A real right click opens the Read Mode menu from closed state and leaves Copy with a copyable
+/// word. The reading response does not sense secondary clicks, so the raw gesture fallback is the
+/// only path here; injecting `AtPointer` would not cover it (#10132 re-review).
+#[test]
+fn a_real_right_click_opens_the_read_mode_menu_from_closed_state() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("alpha beta gamma")), Default::default());
+    a.run("view.readMode", json!({})).unwrap();
+    let mut h = window(a);
+    assert!(!h.state().canvas.context_menu_open, "the menu starts closed");
+    let at = reading_word_point(&mut h, 2);
+    right_click(&mut h, at);
+    steps(&mut h, 3);
+    assert!(h.state().canvas.context_menu_open, "the raw secondary gesture opens the menu");
+    assert!(menu_has(&h, "Copy"), "Copy stays available for reading");
+    assert!(
+        !h.state().session.sel.is_collapsed() && h.state().session.sel.focus.story == wordcraft_doc::StoryRef::Body,
+        "the clicked word is selected for Copy"
+    );
+}
+
+/// A caret position whose selection holds a field. `range` asks for the imported field form:
+/// `FieldStart` … `FieldEnd`, as the DOCX reader keeps an imported TOC (#10132 re-review).
+fn caret_in_selected_field(h: &mut H, range: bool) -> Pos {
+    let paras: Vec<(usize, usize)> = h.state().session.doc.body.iter().enumerate().filter_map(|(i, b)| b.as_para().map(|p| (i, p.len()))).collect();
+    for (para, len) in paras {
+        for off in 0..=len {
+            let pos = Pos::body(para, off);
+            h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(pos.clone()));
+            let selected = wordcraft_engine::cmd::fields::selected(&h.state().session);
+            let hit =
+                if range { selected.iter().any(|f| f.end.is_some() && f.instr.starts_with("TOC")) } else { selected.iter().any(|f| f.end.is_none()) };
+            if hit {
+                return pos;
+            }
+        }
+    }
+    panic!("no {} field to select", if range { "range" } else { "simple" });
+}
+
+/// A document-shaped imported TOC: the markers the DOCX reader leaves around the cached result,
+/// with no engine TOC heading to convert it back on load (#10132 re-review).
+fn imported_toc_range_window() -> (H, Pos) {
+    use wordcraft_doc::para::InlineObject;
+    use wordcraft_doc::props::CharProps;
+
+    let mut doc = wordcraft_doc::Document::from_text("Imported TOC entry\nAlpha");
+    {
+        let p = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let n = p.len();
+        p.insert_object(n, InlineObject::FieldEnd, &CharProps::default()).unwrap();
+        p.insert_object(0, InlineObject::FieldStart { instr: r#"TOC \o "1-2" \h"#.into(), locked: false, dirty: false }, &CharProps::default())
+            .unwrap();
+    }
+    let mut a = WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
+    a.run("view.readMode", json!({})).unwrap();
+    let mut h = window(a);
+    steps(&mut h, 2);
+    let at_field = caret_in_selected_field(&mut h, true);
+    (h, at_field)
+}
+
+/// With the caret on a field, Read Mode is a reading menu: Copy stays and every field-editing row
+/// stays out, whether the field is the simple one made by Insert TOC or an imported range.
+fn assert_read_mode_hides_field_editing_rows(h: &mut H, at_field: &Pos, range: bool) {
+    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(at_field.clone()));
+    steps(h, 2);
+    let selected = wordcraft_engine::cmd::fields::selected(&h.state().session);
+    if range {
+        assert!(selected.iter().any(|f| f.end.is_some() && f.instr.starts_with("TOC")), "the selected field is the imported TOC range: {selected:?}");
+    } else {
+        assert!(selected.iter().any(|f| f.end.is_none()), "the selected field is the simple TOC field: {selected:?}");
+    }
+    h.state_mut().canvas.context_request = Some(crate::canvas::context_menu::ContextAsk::AtCaret);
+    steps(h, 3);
+    assert!(h.state().canvas.context_menu_open, "the Read Mode menu opens");
+    assert!(menu_has(h, "Copy"), "Copy stays available in Read Mode");
+    for label in ["Update Field", "Edit Field…", "Toggle Field Codes"] {
+        assert!(!menu_has(h, label), "{label} must not be in the Read Mode menu");
+    }
+}
+
+/// The field branch has the same read-only contract as plain TOC text: a simple TOC field and an
+/// imported TOC range must not offer Update Field / Edit Field / Toggle Field Codes in Read Mode
+/// (#10132 re-review). Copy stays available and Page View keeps every field row.
+#[test]
+fn read_mode_hides_field_editing_rows() {
+    let (mut h, _) = toc_window();
+    h.state_mut().run("view.readMode", json!({})).unwrap();
+    steps(&mut h, 6);
+    let at_field = caret_in_selected_field(&mut h, false);
+    assert_read_mode_hides_field_editing_rows(&mut h, &at_field, false);
+
+    let (mut h, at_field) = imported_toc_range_window();
+    assert_read_mode_hides_field_editing_rows(&mut h, &at_field, true);
 }
 
 /// #2182: after Update Field has refreshed a table of contents once, the context menu on it
