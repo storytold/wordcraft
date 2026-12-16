@@ -8714,6 +8714,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "wordcraft-audit"
+version = "0.21.0"
+dependencies = [
+ "quick-xml 0.41.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "zip 3.0.0",
+]
+
+[[package]]
 name = "wordcraft-cli"
 version = "0.21.0"
 dependencies = [
@@ -8722,6 +8733,7 @@ dependencies = [
  "image",
  "serde_json",
  "sys-locale",
+ "wordcraft-audit",
  "wordcraft-doc",
  "wordcraft-engine",
  "wordcraft-fonts",
@@ -8730,6 +8742,7 @@ dependencies = [
  "wordcraft-render",
  "wordcraft-validate",
  "wordcraft-zotero",
+ "zip 3.0.0",
 ]
 
 [[package]]
