@@ -529,11 +529,20 @@ pub fn row_changed(r: &RowProps) -> bool {
 
 /// Accept or reject a row's changes.
 pub fn resolve_row(r: &mut Row, accept: bool) {
-    resolve_row_own(r, accept);
     resolve_row_table(r, accept);
+    resolve_row_own(r, accept);
+}
+
+/// The old table properties a row's own change brings back when rejected: native files saved before
+/// those had a change of their own hold them in the row's old properties. One they carry decides itself.
+fn held_overrides(r: &RowProps) -> Option<&TableProps> {
+    let old = r.fmt_change.as_ref()?.old.exceptions.as_deref()?;
+    let own = [Some(old), r.exceptions.as_deref()].into_iter().flatten().any(|x| x.fmt_change.is_some());
+    (!own).then_some(old)
 }
 
 /// Accept or reject the change to the table properties a row overrides. Empty ones override nothing.
+/// The row's own change no longer brings back older ones ([`held_overrides`]).
 pub fn resolve_row_table(r: &mut Row, accept: bool) {
     let Some(ex) = r.props.exceptions.as_deref_mut() else { return };
     let Some(ch) = ex.fmt_change.take() else { return };
@@ -543,16 +552,17 @@ pub fn resolve_row_table(r: &mut Row, accept: bool) {
     if *ex == TableProps::default() {
         r.props.exceptions = None;
     }
+    if let Some(row) = r.props.fmt_change.as_mut() {
+        row.old.exceptions = None;
+    }
 }
 
 /// Accept or reject the change to a row's own properties: the table properties the row overrides are
-/// not part of it ([`resolve_row_table`]). Only native files saved before they had a change of their
-/// own hold them in the row's old properties: rejected, those come back, unless either side has one.
+/// not part of it ([`resolve_row_table`]), except in older files ([`held_overrides`]).
 pub fn resolve_row_own(r: &mut Row, accept: bool) {
-    if let Some(mut ch) = r.props.fmt_change.take().filter(|_| !accept) {
-        let own_change = |p: &RowProps| p.exceptions.as_ref().is_some_and(|x| x.fmt_change.is_some());
-        let legacy = ch.old.exceptions.take_if(|_| !own_change(&r.props)).filter(|x| x.fmt_change.is_none());
-        r.props = RowProps { fmt_change: None, exceptions: legacy.or(r.props.exceptions.take()), ..ch.old };
+    let held = held_overrides(&r.props).cloned().map(Box::new);
+    if let Some(ch) = r.props.fmt_change.take().filter(|_| !accept) {
+        r.props = RowProps { fmt_change: None, exceptions: held.or(r.props.exceptions.take()), ..ch.old };
     }
 }
 
@@ -604,7 +614,11 @@ pub fn table_diff(t: &TableProps) -> Vec<Value> {
         .unwrap_or_default()
 }
 pub fn row_diff(r: &RowProps) -> Vec<Value> {
-    r.fmt_change.as_ref().map(|ch| diff(&strip_row(&ch.old), &strip_row(r))).unwrap_or_default()
+    let mut props = r.fmt_change.as_ref().map(|ch| diff(&strip_row(&ch.old), &strip_row(r))).unwrap_or_default();
+    if let Some(old) = held_overrides(r) {
+        props.extend(diff(old, &r.exceptions.as_deref().cloned().unwrap_or_default()));
+    }
+    props
 }
 pub fn cell_diff(c: &CellProps) -> Vec<Value> {
     c.fmt_change
@@ -726,11 +740,19 @@ mod tests {
                 ..Default::default()
             };
             let mut other = row.clone();
+            // Resolved first, their own change decides for the row's later rejection too.
+            let mut apart = row.clone();
+            resolve_row_table(&mut apart, true);
+            resolve_row_own(&mut apart, false);
+            let listed = row_diff(&row.props).iter().any(|p| p["prop"] == "indent");
             resolve_row_own(&mut row, false);
             resolve_row(&mut other, false);
             let indent = |r: &Row| r.props.exceptions.as_ref().and_then(|x| x.indent);
             assert_eq!((row.props.height, indent(&row)), (None, Some(own)));
             assert_eq!((other.props.height, indent(&other)), (None, Some(all)));
+            assert_eq!((apart.props.height, indent(&apart)), (None, Some(own)));
+            // The row's entry names them where rejecting it changes them.
+            assert_eq!(listed, own == 10.0);
         }
     }
 
