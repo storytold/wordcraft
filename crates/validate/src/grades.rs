@@ -834,9 +834,42 @@ pub(crate) struct Acc {
     /// An entry was found whose identity could not be recovered. It could be any part, so no
     /// absence conclusion is established while this is set (see [`contracts_generated::PACKAGE_ABSENCE_RULES`]).
     unknown_unreadable: bool,
+    /// Times a per-rule findings cap refused a finding (every refusal, silent or noted).
+    rule_cap_events: usize,
+    /// Times the coverage-note budget refused or replaced a note.
+    note_cap_events: usize,
+    /// Exact-twin groups the admitted package collapsed; zero when no package was admitted.
+    twin_groups: usize,
+    /// The exact-twin admission is switched off: the base path, by construction.
+    twins_off: bool,
 }
 
 impl Acc {
+    /// Cap events recorded so far: a finding or note a budget refused. Counts only, so an
+    /// admitted exact-twin package whose report met no cap proves its singleton met none either.
+    pub(crate) fn cap_events(&self) -> usize {
+        self.rule_cap_events + self.note_cap_events
+    }
+
+    /// Exact-twin groups of the admitted package (zero when none was admitted).
+    pub(crate) fn twin_groups(&self) -> usize {
+        self.twin_groups
+    }
+
+    /// Switch the exact-twin admission off for this accumulator's validation.
+    pub(crate) fn without_twins(mut self) -> Acc {
+        self.twins_off = true;
+        self
+    }
+
+    pub(crate) fn twins_allowed(&self) -> bool {
+        !self.twins_off
+    }
+
+    pub(crate) fn set_twin_groups(&mut self, groups: usize) {
+        self.twin_groups = groups;
+    }
+
     /// Create a new accumulator initialized with the specified resource limits.
     pub(crate) fn with_limits(limits: Limits) -> Acc {
         Acc { limits, ..Acc::default() }
@@ -925,6 +958,7 @@ impl Acc {
         let cap = self.limits.findings_per_rule;
         let count = self.rule_counts.entry(rule).or_insert(0);
         if *count >= cap {
+            self.rule_cap_events += 1;
             if *count == cap {
                 self.incomplete = true;
                 if self.coverage.len() < self.limits.notes {
@@ -1038,6 +1072,7 @@ impl Acc {
 
         const MARKER: &str = "coverage-note budget exhausted; additional explanations omitted";
         if self.coverage.len() >= self.limits.notes {
+            self.note_cap_events += 1;
             self.incomplete = true;
             if self.limits.notes > 0 {
                 let last = self.coverage.len() - 1;

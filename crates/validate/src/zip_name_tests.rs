@@ -47,25 +47,38 @@ fn directory_count_residual_is_signed_and_ignores_truncation() {
     assert_eq!(directory_residual(5, 4, 2, true), None);
 }
 
+/// The planner for the archive of `records`, under `limits`, or `None` when it keeps the old path.
+fn planned(records: &[Record], limits: &crate::Limits) -> Option<(usize, Vec<usize>, usize)> {
+    let bytes = build(records);
+    let zip = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+    let selection = find_eocd(&bytes).unwrap();
+    let dir = central_directory(&bytes, limits.entries, &selection).unwrap();
+    plan_twins(&bytes, &zip, &dir, limits).map(|p| (p.directory.names.len(), p.read_order, p.counts.len()))
+}
+
 /// The singleton directory the twin walk keeps holds one record per reader key, however many raw
-/// records repeat one name: 20,001 references to one file leave one name, not 20,001.
+/// records repeat one name.
 #[test]
 fn twin_walk_retains_one_record_per_key() {
     let mut records = vec![Record::new(b"a.xml", 0, b"<a/>"), Record::new(b"b.xml", 0, b"<b/>")];
-    records.extend((0..20_000).map(|_| Record::new(b"c.xml", 0, b"<c/>")));
-    records.push(Record::new(b"c.xml", 0, b"<c/>"));
-    let bytes = build(&records);
-    let zip = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
-    let limits = crate::Limits::default();
-    let selection = find_eocd(&bytes).unwrap();
-    let dir = central_directory(&bytes, limits.entries, &selection).unwrap();
-    assert!(dir.truncated, "the raw directory is past the entry cap");
-    let plan = plan_twins(&bytes, &zip, &dir, &limits).expect("one exact group");
-    assert_eq!(zip.len(), 3);
-    assert_eq!(plan.directory.names.len(), 3);
-    assert_eq!(plan.directory.decoded_names.len(), 3);
-    assert_eq!(plan.directory.total, 3);
-    assert!(!plan.directory.truncated);
-    assert_eq!(plan.counts.get("c.xml"), Some(&20_001));
-    assert_eq!(plan.read_order.len(), 3);
+    records.extend((0..40).map(|_| Record::new(b"c.xml", 0, b"<c/>")));
+    let (names, order, groups) = planned(&records, &crate::Limits::default()).expect("one exact group");
+    assert_eq!((names, groups), (3, 1));
+    // Singles in reader order, then the repeated name.
+    assert_eq!(order, vec![0, 1, 2]);
+}
+
+/// C1: the walk is refused before any state is built when the raw count or the key count is not
+/// at most `cap - 1`, however few keys the records name.
+#[test]
+fn twin_walk_refuses_counts_past_the_cap_before_any_state() {
+    let mut records = vec![Record::new(b"a.xml", 0, b"<a/>")];
+    records.extend((0..20_001).map(|_| Record::new(b"c.xml", 0, b"<c/>")));
+    assert!(planned(&records, &crate::Limits::default()).is_none(), "20,002 raw records name two keys");
+    let at = |raw: usize| {
+        let mut records = vec![Record::new(b"a.xml", 0, b"<a/>")];
+        records.extend((1..raw).map(|_| Record::new(b"c.xml", 0, b"<c/>")));
+        planned(&records, &crate::Limits { entries: 5, ..crate::Limits::default() }).is_some()
+    };
+    assert!(at(4) && !at(5), "R = cap - 1 is inside, R = cap is not");
 }

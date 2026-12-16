@@ -323,7 +323,6 @@ def unit_audit(name, func, header, body, semantic_json, fields, enum_variants,
         ('package.rs', 'classified_xml_parts', 'office_document_targets'),
         ('package.rs', 'is_xml_part', 'pkg.xml_parts'),
         # Exact twin admission: the walked directory's own key sets, not an observed definition set.
-        ('package.rs', 'unread_in_group', 'plan.counts'),
         ('package.rs', 'trimmed_names_collide', 'slashed'),
         ('ownership.rs', 'with_budget', 'roots'),
         ('ownership.rs', 'parts', 'owners'),

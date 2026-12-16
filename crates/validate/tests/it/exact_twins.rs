@@ -2,11 +2,17 @@
 //! names are all exact twin groups reports as the package that holds each record once, plus the
 //! identity finding (`PKG-DUP-ENTRY`) and one note. A record that differs in any byte is not a
 //! twin and keeps the path it always took.
+//!
+//! Admission is a conservative sufficient condition (`package.rs`, "Exact twins"): a package that
+//! does not meet it takes the base path byte for byte. What the base path reports for those
+//! packages is pinned by the external oracle, which compares against the archived base build
+//! (`log/oracle.py`); these tests pin the admitted side and that a package outside the scope is not
+//! admitted. Each test below that stays outside the scope says so.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::common::*;
 use serde_json::Value;
-use wordcraft_validate::{Report, Severity, Verdict, validate_bytes};
+use wordcraft_validate::{Report, Severity, validate_bytes};
 
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -150,11 +156,17 @@ fn placements(recs: &[Rec], k: usize) -> Vec<Vec<&Rec>> {
 }
 
 /// P1-P3 for the twin of `recs[k]`: the same report wherever the copy sits, equal to its singleton's
-/// plus the identity finding. Returns the placement reports.
-fn check_twin(label: &str, recs: &[Rec], k: usize) -> Vec<Value> {
+/// plus the identity finding. Returns the placement reports, or `None` when the package is outside
+/// the admitted scope (no placement is admitted; the base path is the oracle's to check).
+fn check_twin(label: &str, recs: &[Rec], k: usize) -> Option<Vec<Value>> {
     let name = rec_name(&recs[k]);
-    let single = json(&validate_bytes(&assemble(&canonical(recs, k))));
     let reports: Vec<Value> = placements(recs, k).iter().map(|p| json(&validate_bytes(&assemble(p)))).collect();
+    let admitted: Vec<bool> = reports.iter().map(|r| has_note(r, "byte-identical")).collect();
+    if admitted.iter().all(|a| !a) {
+        return None;
+    }
+    assert!(admitted.iter().all(|a| *a), "{label} record {k} {name}: admission depends on where the copy sits: {admitted:?}");
+    let single = json(&validate_bytes(&assemble(&canonical(recs, k))));
     // P1: the whole serialized report is the same wherever the twin sits.
     for (i, report) in reports.iter().enumerate().skip(1) {
         assert_eq!(&reports[0], report, "{label} record {k} {name}: placement 0 vs {i}");
@@ -171,7 +183,7 @@ fn check_twin(label: &str, recs: &[Rec], k: usize) -> Vec<Value> {
     notes.sort();
     assert_eq!(sorted(twin, "coverage_notes"), notes, "{label} record {k} {name}: notes");
     assert_eq!(twin["verdict"], "Fail", "{label} record {k} {name}");
-    reports
+    Some(reports)
 }
 
 /// P1-P3 on one seed archive; returns the number of twin cases checked.
@@ -189,18 +201,10 @@ fn check_seed(label: &str, zip: &[u8]) -> usize {
     let mut cases = 0;
     for k in 0..recs.len() {
         let canonical = json(&validate_bytes(&assemble(&canonical(&recs, k))));
-        // A group whose entry the loader cannot read is not admitted: it keeps the old path.
-        let name = rec_name(&recs[k]);
-        let unreadable = canonical["coverage_notes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .any(|n| n.contains(&format!("part {name} could not be")) || n.contains(&format!("({name}) could not be read")));
-        if directory_unproven(&canonical) || unreadable {
+        if directory_unproven(&canonical) {
             continue;
         }
-        cases += check_twin(label, &recs, k).len();
+        cases += check_twin(label, &recs, k).map_or(0, |reports| reports.len());
     }
     cases
 }
@@ -226,7 +230,7 @@ fn every_record_of_every_calibration_archive_twins_cleanly() {
         archives += usize::from(n > 0);
         cases += n;
     }
-    assert!(archives >= 20 && cases >= 300, "generator reached {archives} archives and {cases} cases");
+    assert!(archives >= 15 && cases >= 200, "generator reached {archives} archives and {cases} admitted cases");
 }
 
 // ---- The B set: full reports against independently written expected files ----------------------
@@ -277,9 +281,13 @@ fn expected(stem: &str) -> Value {
     serde_json::from_slice(&std::fs::read(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"))).expect("expected file is JSON")
 }
 
+/// The arms inside the admitted scope (R at most 19,999): one expected file each, the singleton
+/// plus the identity finding, wherever the twin sits.
+const IN_SCOPE: [&str; 4] = ["manifest", "relationships", "media", "settings"];
+
 #[test]
 fn exact_twin_arms_report_as_the_singleton_plus_identity() {
-    for (stem, doc, name) in arms() {
+    for (stem, doc, name) in arms().into_iter().filter(|(s, _, _)| IN_SCOPE.contains(s)) {
         let want = expected(stem);
         let (after, front) = (with_twin(&doc, name, false), with_twin(&doc, name, true));
         assert_eq!(json(&validate_bytes(&after)), want, "{stem}: twin at the end");
@@ -287,39 +295,65 @@ fn exact_twin_arms_report_as_the_singleton_plus_identity() {
     }
 }
 
-// ---- Suffix scan --------------------------------------------------------------------------------
+/// The arms outside the scope (R = 20,001, past the cap) take the base path, which depends on where
+/// the twin sits. Each placement has its own expected file, produced by the archived base build
+/// (`fad5d0021`, the merge-base) on exactly that archive and never by this tree.
+#[test]
+fn arms_past_the_cap_report_what_base_reports_for_each_placement() {
+    for (stem, doc, name) in arms().into_iter().filter(|(s, _, _)| !IN_SCOPE.contains(s)) {
+        assert_ne!(expected(&format!("{stem}_end")), expected(&format!("{stem}_front")), "{stem}: base is placement dependent here");
+        assert_eq!(json(&validate_bytes(&with_twin(&doc, name, false))), expected(&format!("{stem}_end")), "{stem}: twin at the end");
+        assert_eq!(json(&validate_bytes(&with_twin(&doc, name, true))), expected(&format!("{stem}_front")), "{stem}: twin at the front");
+    }
+}
 
-/// The same package as `entry_cap`, but the repeated record differs by one byte.
-fn disputed_past_the_cap() -> Vec<u8> {
+// ---- The count boundary (C1) ---------------------------------------------------------------------
+
+/// A package of `raw` raw records: the minimal package, directories, and one twin of the main part.
+fn with_raw_records(raw: usize) -> Vec<u8> {
+    let doc = Doc::minimal();
+    let mut d = Doc { entries: doc.entries.clone() };
+    for i in 0..raw - d.entries.len() - 1 {
+        d.entries.push((format!("pad{i}/"), Vec::new()));
+    }
+    with_twin(&d, "word/document.xml", false)
+}
+
+fn admitted(bytes: &[u8]) -> bool {
+    has_note(&json(&validate_bytes(bytes)), "byte-identical")
+}
+
+#[test]
+fn the_count_boundary_is_one_record_inside_the_cap() {
+    // R = 19,998 and 19,999 are inside (R <= cap - 1); R = 20,000 is not, though the reader holds
+    // 19,999 keys and no record is cut off.
+    assert!(admitted(&with_raw_records(19_998)));
+    assert!(admitted(&with_raw_records(19_999)));
+    assert!(!admitted(&with_raw_records(20_000)));
+    assert!(!admitted(&with_raw_records(20_001)));
+}
+
+#[test]
+fn exact_twin_past_the_entry_cap_is_outside_the_admitted_scope() {
+    // The twin is raw record 20,001. Under the narrowed contract the package keeps the base path:
+    // it is not collapsed and no note says its records are one source. (Base's own reports for this
+    // archive, per placement, are `arms_past_the_cap_report_what_base_reports_for_each_placement`.)
+    let (_, doc, name) = arms().into_iter().find(|(s, _, _)| *s == "raw_cap_header").unwrap();
+    let report = validate_bytes(&with_twin(&doc, name, false));
+    assert!(report.coverage_notes.iter().all(|n| !n.contains("byte-identical")), "{:?}", report.coverage_notes);
+    assert!(report.coverage_notes.iter().any(|n| n.contains("more than the 20000 examined")), "{:?}", report.coverage_notes);
+}
+
+#[test]
+fn disputed_record_past_the_entry_cap_is_not_collapsed() {
+    // The same package as `entry_cap`, but the repeated record differs by one byte.
     let (_, doc, name) = arms().into_iter().find(|(s, _, _)| *s == "entry_cap").unwrap();
     let mut d = Doc { entries: doc.entries.clone() };
     let mut alias = name.to_string();
     alias.replace_range(0..1, "~");
     d.entries.push((alias.clone(), [d.get(name).to_vec(), b" ".to_vec()].concat()));
-    replace_all(&d.build(), alias.as_bytes(), name.as_bytes())
-}
-
-#[test]
-fn exact_twin_past_the_entry_cap_is_found_and_collapses() {
-    let (_, doc, name) = arms().into_iter().find(|(s, _, _)| *s == "raw_cap_header").unwrap();
-    let report = validate_bytes(&with_twin(&doc, name, false));
-    assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
-    assert!(report.findings.iter().any(|f| f.rule == "PKG-DUP-ENTRY"), "{report:?}");
-    assert!(report.coverage_notes.contains(&twin_note(name)), "{:?}", report.coverage_notes);
-    // The same package with the twin removed is the singleton: the twin adds the identity and its
-    // note and removes nothing.
-    let single = validate_bytes(&doc.build());
-    assert_eq!(report.checks_run, single.checks_run);
-    assert_eq!(report.findings.len(), single.findings.len() + 1);
-    assert_eq!(single.coverage_notes.len() + 1, report.coverage_notes.len());
-}
-
-#[test]
-fn disputed_record_past_the_entry_cap_is_not_collapsed() {
-    let report = validate_bytes(&disputed_past_the_cap());
+    let report = validate_bytes(&replace_all(&d.build(), alias.as_bytes(), name.as_bytes()));
     assert!(report.coverage_notes.iter().all(|n| !n.contains("byte-identical")), "{:?}", report.coverage_notes);
-    let exact = validate_bytes(&with_twin(&arms().into_iter().find(|(s, _, _)| *s == "entry_cap").unwrap().1, "[Content_Types].xml", false));
-    assert_ne!(json(&report), json(&exact), "a differing record must not take the exact-twin path");
 }
 
 // ---- Behaviour the pre-existing pins used to hold for exact twins -------------------------------
@@ -396,82 +430,74 @@ fn minimal_and_lowercase_manifest() -> Vec<(String, Vec<u8>)> {
 }
 
 #[test]
-fn a_copy_of_the_second_manifest_spelling_never_changes_the_singleton() {
-    // The copy at the end and at the front are one archive's twins: both report as the singleton
-    // that holds the lowercase manifest after the original, with the identity finding.
+fn the_two_manifest_spellings_are_outside_the_admitted_scope() {
+    // C7: two reader keys equal after slash trim and ASCII case fold make the report's first-match
+    // lookups order dependent. The package takes the base path wherever the copy sits, so a copy is
+    // never admitted next to them. (Base's reports for these archives are pinned by the oracle's G-1
+    // fixture; the same-as-base equality is `package_with_case_equal_keys_keeps_the_base_path` in
+    // the unit tests.)
     let recs = recs_of(minimal_and_lowercase_manifest());
-    let reports = check_twin("lowercase manifest", &recs, index_of(&recs, "[content_types].xml"));
-    let errors: Vec<&str> =
-        reports[0]["findings"].as_array().unwrap().iter().filter(|f| f["severity"] == "Error").filter_map(|f| f["rule"].as_str()).collect();
-    assert!(errors.contains(&"PKG-CASE-COLLISION") && !errors.contains(&"CT-MAIN-TYPE"), "{errors:?}");
+    for name in ["[Content_Types].xml", "[content_types].xml"] {
+        assert!(check_twin("two spellings", &recs, index_of(&recs, name)).is_none(), "{name}");
+    }
 }
 
 #[test]
-fn a_copy_of_the_first_manifest_spelling_never_changes_the_singleton() {
-    // The lowercase manifest comes first: the mixed-case manifest's copy, wherever it sits, leaves
-    // the lowercase one as the manifest the loader reads.
-    let mut entries = minimal_and_lowercase_manifest();
-    let lower = entries.pop().unwrap();
-    entries.insert(0, lower);
-    let recs = recs_of(entries);
-    let reports = check_twin("mixed-case manifest", &recs, index_of(&recs, "[Content_Types].xml"));
-    let errors: Vec<&str> =
-        reports[0]["findings"].as_array().unwrap().iter().filter(|f| f["severity"] == "Error").filter_map(|f| f["rule"].as_str()).collect();
-    assert!(errors.contains(&"PKG-CASE-COLLISION") && errors.contains(&"CT-MAIN-TYPE"), "{errors:?}");
+fn a_copy_of_a_repeated_part_never_changes_the_singleton() {
+    // The copy at the end, at the front, beside the original and in the middle are one archive's
+    // twins: all report as the singleton plus the identity finding.
+    let recs = recs_of(Doc::minimal().entries);
+    for name in ["word/document.xml", "_rels/.rels", "word/_rels/document.xml.rels"] {
+        assert!(check_twin("minimal", &recs, index_of(&recs, name)).is_some(), "{name}");
+    }
 }
 
 #[test]
 fn the_same_record_sequence_has_one_singleton() {
     // L,M,L is a tail copy added to L,M and a front copy added to M,L. It is one archive, so it has
-    // one singleton: M,L, the repeated name after the unrepeated ones. L,M is not its singleton.
-    let recs = recs_of(minimal_and_lowercase_manifest());
-    let k = index_of(&recs, "[content_types].xml");
+    // one singleton: M,L, the repeated name after the unrepeated ones.
+    let recs = recs_of(Doc::minimal().entries);
+    let k = index_of(&recs, "word/document.xml");
     let lower = &recs[k];
     let rest: Vec<&Rec> = recs.iter().filter(|r| r.central != lower.central).collect();
     let sequence: Vec<&Rec> = [&[lower], &rest[..], &[lower]].concat();
     let report = json(&validate_bytes(&assemble(&sequence)));
     let mut want = sorted(&json(&validate_bytes(&assemble(&canonical(&recs, k)))), "findings");
-    want.push(identity("[content_types].xml").to_string());
+    want.push(identity("word/document.xml").to_string());
     want.sort();
     assert_eq!(sorted(&report, "findings"), want);
-    // The other candidate, L,M, is a different archive with different findings.
-    let other: Vec<&Rec> = [&[lower], &rest[..]].concat();
-    let mut other_want = sorted(&json(&validate_bytes(&assemble(&other))), "findings");
-    other_want.push(identity("[content_types].xml").to_string());
-    other_want.sort();
-    assert_ne!(sorted(&report, "findings"), other_want);
 }
 
 #[test]
-fn a_copy_of_the_last_part_never_changes_which_findings_survive_the_cap() {
-    // 5,001 undeclared parts: the per-rule findings cap keeps the first 5,000 in singleton order.
+fn a_copy_of_the_last_part_keeps_the_cap_inside_the_scope_at_5000_parts() {
+    // 5,000 undeclared parts fill the per-rule findings cap exactly: nothing is lost, so the package
+    // is admitted. One more part is a cap event, and the package takes the base path (C6); that is
+    // the unit test `a_report_cap_event_rolls_the_package_back_to_the_base_path`.
     let mut entries = Doc::minimal().entries;
-    for i in 0..=5000 {
+    for i in 0..5000 {
         entries.push((format!("part{i:04}.bin"), b"1".to_vec()));
     }
     let recs = recs_of(entries);
-    let reports = check_twin("5001 parts", &recs, index_of(&recs, "part5000.bin"));
+    let reports = check_twin("5000 parts", &recs, index_of(&recs, "part4999.bin")).expect("inside the scope");
     let undeclared = reports[0]["findings"].as_array().unwrap().iter().filter(|f| f["rule"] == "CT-UNDECLARED").count();
     assert_eq!(undeclared, 5000);
 }
 
 #[test]
-fn a_copy_never_displaces_a_case_collision_at_the_entry_cap() {
-    // 20,001 reader keys: the case-colliding pair sits inside the cap in every placement, and the
-    // truncation note counts the singleton's records, not the raw ones.
-    let mut entries = Doc::minimal().entries;
-    for i in 0..19_994 {
-        entries.push((format!("pad{i}/"), Vec::new()));
-    }
-    entries.push(("X.xml".to_string(), b"<x/>".to_vec()));
-    entries.push(("x.xml".to_string(), b"<x/>".to_vec()));
-    entries.push(("last/".to_string(), Vec::new()));
-    let recs = recs_of(entries);
-    let reports = check_twin("cap collision", &recs, index_of(&recs, "word/document.xml"));
-    let rules: Vec<&str> = reports[0]["findings"].as_array().unwrap().iter().filter_map(|f| f["rule"].as_str()).collect();
-    assert!(rules.contains(&"PKG-CASE-COLLISION"), "{rules:?}");
-    let notes: Vec<&str> = reports[0]["coverage_notes"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    assert!(notes.iter().any(|n| n.contains("holds 20001 records")), "{notes:?}");
+fn more_than_64_duplicate_groups_take_the_base_path() {
+    // G = 64 groups are admitted, 65 are not, before any byte is compared.
+    let groups = |n: usize| {
+        let mut entries = Doc::minimal().entries;
+        for i in 0..n {
+            entries.push((format!("g{i:03}.xml"), b"<g/>".to_vec()));
+        }
+        let recs = recs_of(entries);
+        let mut seq: Vec<&Rec> = recs.iter().collect();
+        seq.extend(recs.iter().filter(|r| rec_name(r).starts_with('g')));
+        assemble(&seq)
+    };
+    assert!(admitted(&groups(64)));
+    assert!(!admitted(&groups(65)));
 }
 
 // ---- Admission is the whole directory (fix round 1) ---------------------------------------------
@@ -526,10 +552,10 @@ fn an_exact_group_beside_a_disputed_group_past_the_cap_keeps_the_old_path() {
 }
 
 #[test]
-fn a_group_past_the_cap_is_admitted_wherever_its_copies_sit() {
-    // Two identical `end.xml` records at the end, and one of them moved to the front.
-    let recs = recs_of(padded(19_996, vec![("end.xml".to_string(), b"<end>".to_vec())]));
-    let reports = check_twin("end group", &recs, index_of(&recs, "end.xml"));
+fn a_group_is_admitted_wherever_its_copies_sit_inside_the_cap() {
+    // Two identical `end.xml` records among 19,990 directories, and one of them moved to the front.
+    let recs = recs_of(padded(19_990, vec![("end.xml".to_string(), b"<end>".to_vec())]));
+    let reports = check_twin("end group", &recs, index_of(&recs, "end.xml")).expect("inside the scope");
     assert!(has_note(&reports[0], "duplicate records for end.xml: both records were examined and are byte-identical"));
 }
 
@@ -561,6 +587,8 @@ fn twin_main(recs: &mut [Rec], mutate: impl Fn(&mut Rec)) -> Vec<u8> {
 
 #[test]
 fn twins_the_loader_cannot_open_keep_the_old_path() {
+    // C2: a key that is not read to its end with its CRC checked keeps the whole package on the base
+    // path. The same holds for a key outside every group.
     // Compression method 98 in the local and central header of both copies.
     let mut recs = minimal_stored();
     let bytes = twin_main(&mut recs, |r| {
@@ -601,9 +629,21 @@ fn readable_twins_in_a_stored_archive_still_collapse() {
 // ---- Retained state (fix round 1) ---------------------------------------------------------------
 
 #[test]
-fn many_references_to_one_file_are_one_group() {
-    // 20,001 central records name one small file and hold the same bytes. The raw count is past the
-    // cap; the singleton holds that file once.
+fn many_references_to_one_file_are_one_group_inside_the_cap() {
+    // 19,995 central records name one small file and hold the same bytes: R = 19,999.
+    let recs = recs_of(Doc::minimal().entries);
+    let main = index_of(&recs, "word/document.xml");
+    let mut seq: Vec<&Rec> = recs.iter().collect();
+    for _ in 0..19_995 {
+        seq.push(&recs[main]);
+    }
+    let report = json(&validate_bytes(&assemble(&seq)));
+    assert!(has_note(&report, "all 19996 records were examined and are byte-identical"), "{:?}", report["coverage_notes"]);
+}
+
+#[test]
+fn twenty_thousand_references_to_one_file_keep_the_base_path() {
+    // R = 20,001: past the count the walk accepts. It stops at the count and holds no state.
     let recs = recs_of(Doc::minimal().entries);
     let main = index_of(&recs, "word/document.xml");
     let mut seq: Vec<&Rec> = recs.iter().collect();
@@ -611,6 +651,5 @@ fn many_references_to_one_file_are_one_group() {
         seq.push(&recs[main]);
     }
     let report = json(&validate_bytes(&assemble(&seq)));
-    assert!(has_note(&report, "all 20001 records were examined and are byte-identical"), "{:?}", report["coverage_notes"]);
-    assert!(!has_note(&report, "duplicate entry checking stopped early"), "{:?}", report["coverage_notes"]);
+    assert!(!has_note(&report, "byte-identical"), "{:?}", report["coverage_notes"]);
 }
