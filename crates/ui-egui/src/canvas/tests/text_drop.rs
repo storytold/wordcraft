@@ -202,6 +202,21 @@ fn selected_text_replaced_during_the_drag_is_not_moved() {
     assert_eq!(body(&h), "The slow! brown fox jumps");
 }
 
+/// An edit during the drag (by an agent, say) put other text under the drop caret, leaving the
+/// selection as it was: the release, with no move since, drops nothing at the old place.
+#[test]
+fn text_is_not_dropped_where_the_drop_caret_no_longer_is() {
+    let mut h = window();
+    let (from, to) = (at_off(&mut h, 6), at_off(&mut h, 16));
+    press_drag(&mut h, from, to, egui::Modifiers::NONE, |h| {
+        let s = &mut h.state_mut().session;
+        s.run("caret.set", &json!({"pos": Pos::body(0, 10)})).unwrap();
+        s.run("text.insert", &json!({"text": "very "})).unwrap();
+        s.run("select.range", &json!({"anchor": Pos::body(0, 4), "focus": Pos::body(0, 10)})).unwrap();
+    });
+    assert_eq!(body(&h), "The quick very brown fox jumps");
+}
+
 /// The window on a line whose word "picture" is selected over a Behind Text picture, the
 /// picture's position and the offset of the line's text.
 fn over_a_behind_text_picture() -> (H, Pos, usize) {

@@ -28,6 +28,9 @@ pub(crate) struct TextDrop {
     pub(super) started: bool,
     /// Where the text would land, and that page: the drop caret.
     pub(super) to: Option<(Pos, usize)>,
+    /// The change counter of the paragraph at `to` when it was found: an edit during the drag that
+    /// changed that paragraph, or moved another one to its place, leaves `to` meaning another spot.
+    to_rev: Option<u64>,
     /// The copy key (Ctrl, Option on a Mac) is held.
     pub(super) copy: bool,
     /// The text boxes and notes the dragged text carries: it can't land in them.
@@ -89,6 +92,7 @@ pub(super) fn hold(app: &mut WordApp, at: Pos, page: usize, mods: egui::Modifier
         sentence: !mac && mods.command,
         started: false,
         to: None,
+        to_rev: None,
         copy: copy_key(mods, mac),
         carried: BTreeSet::new(),
         held: (a.clone(), b.clone()),
@@ -139,6 +143,7 @@ pub(super) fn drag(app: &mut WordApp, layout: &DocLayout, pages: &[PlacedPage], 
     d.copy = copy_key(mods, mac);
     // Over a margin with no text to hit, the caret stays where it last was.
     if to.is_some() {
+        d.to_rev = to.as_ref().and_then(|(at, _)| app.session.doc.para_at(at)).map(|p| p.rev);
         d.to = to;
     }
 }
@@ -165,6 +170,9 @@ pub(super) fn release(app: &mut WordApp, p: Pos2, mods: egui::Modifiers, view: e
         return true;
     }
     match d.to {
+        // The document changed under the drop caret since it was placed: it no longer marks the
+        // spot the user saw, so nothing lands.
+        Some((to, _)) if app.session.doc.para_at(&to).map(|p| p.rev) != d.to_rev => {}
         Some((to, page)) if on_selection(app, &to) => click(app, &to, page),
         Some((to, page)) => {
             let copy = copy_key(mods, mac(app));
