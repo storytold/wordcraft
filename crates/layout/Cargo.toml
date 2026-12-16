@@ -8,6 +8,10 @@ description = "WordCraft layout: shaping, line breaking, tabs, lists, tables, pa
 [lints]
 workspace = true
 
+[features]
+# Allow the process to request legacy repeated headers with WORDCRAFT_LEGACY_ROW_HEADERS=1.
+legacy-row-headers = []
+
 [dependencies]
 wordcraft-geom = { workspace = true, features = ["image"] }
 wordcraft-doc = { workspace = true }
