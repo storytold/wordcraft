@@ -2254,9 +2254,10 @@ impl Document {
         self.insert_fragment_inner(pos, frag, false, false, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
     }
 
-    /// [`Document::insert_fragment`] that brings every text box of `frag` with its story or
-    /// nothing: where one box would be left empty (past what one paste copies, or no part id
-    /// left), it fails before inserting the blocks. `linked`: as [`Document::insert_fragment_linked`]. A command that took the text away first (a
+    /// [`Document::insert_fragment`] that brings every text box of `frag` with its story, and
+    /// every table with its grid, or nothing: where one box would be left empty (past what one
+    /// paste copies, or no part id left), or a table would nest too deep here and become its
+    /// paragraphs, it fails before inserting the blocks. `linked`: as [`Document::insert_fragment_linked`]. A command that took the text away first (a
     /// move) can then fail and roll back instead of reporting success for a partial result.
     /// Stories already copied stay in the document unshown until the caller rolls back.
     pub fn insert_fragment_whole(&mut self, pos: &Pos, frag: &Fragment, linked: bool) -> Result<Pos> {
@@ -2292,9 +2293,13 @@ impl Document {
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
-        let media_remap = self.adopt_media(&frag.media);
         // Tables that would nest deeper than the limit here become their paragraphs (#1596).
         let room = MAX_TABLE_DEPTH.saturating_sub(pos.path.depth());
+        // Brought whole, a table keeps its grid: one too deep here fails before anything changes.
+        if whole && frag.blocks.iter().any(|b| matches!(b, Block::Table(t) if table_height(t) > room)) {
+            return Err(DocError::Invalid(format!("a table would nest more than {MAX_TABLE_DEPTH} deep here and lose its grid")));
+        }
+        let media_remap = self.adopt_media(&frag.media);
         let mut blocks = Vec::with_capacity(frag.blocks.len());
         for b in frag.blocks.iter().cloned() {
             fit_tables(b, room, &mut blocks);

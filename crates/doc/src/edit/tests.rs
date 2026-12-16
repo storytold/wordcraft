@@ -361,6 +361,31 @@ fn pasting_a_table_into_its_own_cell_stops_at_max_table_depth() {
     assert_eq!((count(&d.body, 'x'), count(&d.body, 'a')), (256, 256));
 }
 
+#[test]
+fn a_whole_insert_fails_where_a_table_would_lose_its_grid() {
+    let mut d = doc(&["x", ""]);
+    for _ in 0..MAX_TABLE_DEPTH {
+        let at = deepest(&d);
+        d.insert_block(StoryRef::Body, &at, Block::Table(Table::new(1, 1, 100.0))).unwrap();
+    }
+    let para = |t: &str| Block::Para(Paragraph::with_text(t, CharProps::default()));
+    let frag = Fragment::new(vec![para("a"), Block::Table(Table::new(1, 1, 100.0)), para("b")], BTreeMap::new(), BTreeMap::new());
+    // In the deepest cell the table would become its paragraphs.
+    let deep = Pos { story: StoryRef::Body, path: deepest(&d), off: 0 };
+    let before = d.clone();
+    let e = d.insert_fragment_whole(&deep, &frag, false).unwrap_err();
+    assert!(e.to_string().contains("table"), "{e}");
+    assert_eq!(d, before, "nothing changed");
+    // A level up it fits, grid and all: in the paragraph after the deepest table.
+    let mut up = deep.path.0[..deep.path.0.len() - 3].to_vec();
+    if let Some(last) = up.last_mut() {
+        *last = 1;
+    }
+    let up = Pos { story: StoryRef::Body, path: Path(up), off: 0 };
+    d.insert_fragment_whole(&up, &frag, false).unwrap();
+    assert_eq!(body_height(&d), MAX_TABLE_DEPTH);
+}
+
 fn text_box(d: &mut Document, pos: &Pos, text: &str) -> u32 {
     let id = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text(text, CharProps::default()))]);
     d.insert_object(pos, box_shape(Some(id)), &CharProps::default()).unwrap();
