@@ -21916,7 +21916,8 @@ fn a_border_group_ending_with_its_page_keeps_its_bottom_rule_above_the_margin() 
     assert!(!rules.is_empty());
     for &(page, y) in &rules {
         let bottom = l.pages[page].body.y + l.pages[page].body.h;
-        assert!(y <= bottom + 0.01, "a rule at {y} on page {page}, below the margin at {bottom}: {rules:?}");
+        // Its lower edge, half its 0.5pt width below the centre.
+        assert!(y + 0.25 <= bottom + 0.01, "a rule at {y} on page {page}, below the margin at {bottom}: {rules:?}");
     }
 }
 
