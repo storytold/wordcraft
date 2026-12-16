@@ -56,6 +56,72 @@ fn compare_marks_a_whole_paragraph_and_its_mark() {
 }
 
 #[test]
+fn resolving_a_middle_paragraph_keeps_the_caret_with_its_text() {
+    for (original, revised, command) in [("A\nB\nC", "A\nNEW\nB\nC", "review.rejectAll"), ("A\nOLD\nB\nC", "A\nB\nC", "review.acceptAll")] {
+        let mut s = Session::new(Document::from_text(original));
+        s.run("review.compare", &json!({"text": revised})).unwrap();
+        s.sel = Selection::caret(Pos::body(2, 1));
+        s.run(command, &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB\nC");
+        assert!(s.sel.is_collapsed());
+        assert_eq!(s.sel.focus, Pos::body(1, 1), "{command} keeps the caret after B");
+        s.run("text.insert", &json!({"text": "!"})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB!\nC");
+    }
+}
+
+#[test]
+fn resolving_all_keeps_selection_with_surviving_multibyte_text_in_the_same_paragraph() {
+    for (cmd, initial) in [("review.acceptAll", "雪漢字Q"), ("review.rejectAll", "漢字Q")] {
+        let mut original = Session::new(Document::from_text(initial));
+        let removed = "雪".len();
+        let first_kept = "漢".len();
+        original.run("review.trackChanges", &json!({"value": true})).unwrap();
+        if cmd == "review.acceptAll" {
+            original.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, removed) };
+            original.run("text.delete", &json!({})).unwrap();
+        } else {
+            original.sel = Selection::caret(Pos::body(0, 0));
+            original.run("text.insert", &json!({"text": "雪"})).unwrap();
+        }
+        assert_eq!(original.doc.plain_text(StoryRef::Body), "雪漢字Q");
+
+        for (before, after, typed) in [
+            (Selection::caret(Pos::body(0, removed)), Selection::caret(Pos::body(0, 0)), "!漢字Q"),
+            (
+                Selection { anchor: Pos::body(0, removed + first_kept), focus: Pos::body(0, removed) },
+                Selection { anchor: Pos::body(0, first_kept), focus: Pos::body(0, 0) },
+                "!字Q",
+            ),
+        ] {
+            let mut s = Session::new(original.doc.clone());
+            s.sel = before;
+            s.run(cmd, &json!({"stopTracking": true})).unwrap();
+            assert_eq!(s.doc.plain_text(StoryRef::Body), "漢字Q", "{cmd}");
+            assert_eq!(s.sel, after, "{cmd}");
+            s.run("text.insert", &json!({"text": "!"})).unwrap();
+            assert_eq!(s.doc.plain_text(StoryRef::Body), typed, "{cmd}");
+        }
+    }
+}
+
+#[test]
+fn accepting_a_middle_paragraph_join_keeps_the_backward_selection() {
+    let mut s = Session::new(Document::from_text("A\néDROP\nX🙂B\nC"));
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.sel = Selection { anchor: Pos::body(1, "é".len()), focus: Pos::body(2, "X".len()) };
+    s.run("text.delete", &json!({})).unwrap();
+    s.sel = Selection { anchor: Pos::body(2, "X🙂".len()), focus: Pos::body(1, 0) };
+
+    s.run("review.acceptAll", &json!({"stopTracking": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\né🙂B\nC");
+    assert_eq!(s.sel.anchor, Pos::body(1, "é🙂".len()));
+    assert_eq!(s.sel.focus, Pos::body(1, 0));
+    s.run("text.insert", &json!({"text": "Q"})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nQB\nC");
+}
+
+#[test]
 fn compare_marks_an_empty_paragraphs_mark() {
     // An empty inserted paragraph is stamped on its mark, though `format` skips its empty range.
     let mut s = Session::new(Document::from_text("A\nB"));
@@ -105,31 +171,68 @@ fn compare_keeps_another_authors_deletion_stamp() {
 }
 
 #[test]
-fn compare_pins_the_terminal_inserted_paragraph_limitation() {
-    // Characterizes the limitation documented on `mark_block` (compare.rs): resolving a revision
-    // needs a following paragraph, so a paragraph inserted at the very end is rejected but leaves
-    // one empty paragraph behind. Flip this test when the follow-up fix lands.
+fn compare_terminal_inserted_paragraph_resolves_fully() {
+    // A paragraph inserted at the very end is removed whole when rejected, leaving no empty
+    // paragraph behind.
     let mut s = Session::new(Document::from_text("A\nB"));
     s.run("review.compare", &json!({"text": "A\nB\nC"})).unwrap();
     assert_eq!(s.doc.body.len(), 3);
     s.run("review.rejectAll", &json!({})).unwrap();
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB\n", "the rejected terminal paragraph still leaves a line");
-    assert_eq!(s.doc.body.len(), 3);
-    assert_eq!(empty_paras(&s), 1, "the rejected terminal paragraph is left as one empty paragraph");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
+    assert_eq!(empty_paras(&s), 0, "rejecting a terminal inserted paragraph left an empty paragraph behind");
 }
 
 #[test]
-fn compare_pins_the_terminal_deleted_paragraph_limitation() {
-    // The mirror of `compare_pins_the_terminal_inserted_paragraph_limitation`: a paragraph deleted
-    // from the very end is accepted but still leaves one empty paragraph. Characterizes the
-    // limitation documented on `mark_block` (compare.rs); flip when the follow-up fix lands.
+fn compare_terminal_deleted_paragraph_resolves_fully() {
+    // The mirror of `compare_terminal_inserted_paragraph_resolves_fully`: a paragraph deleted
+    // from the very end is removed whole when accepted, leaving no empty paragraph behind.
     let mut s = Session::new(Document::from_text("A\nB\nC"));
     s.run("review.compare", &json!({"text": "A\nB"})).unwrap();
     assert_eq!(s.doc.body.len(), 3);
     s.run("review.acceptAll", &json!({})).unwrap();
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB\n", "the accepted terminal deletion still leaves a line");
-    assert_eq!(s.doc.body.len(), 3);
-    assert_eq!(empty_paras(&s), 1, "the accepted terminal deletion is left as one empty paragraph");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB");
+    assert_eq!(s.doc.body.len(), 2);
+    assert_eq!(empty_paras(&s), 0, "accepting a terminal deleted paragraph left an empty paragraph behind");
+}
+
+#[test]
+fn resolving_a_selected_terminal_paragraph_puts_the_caret_before_it() {
+    let keep = "A\nKeep this";
+    // Both endpoints of the removed paragraph go to the preceding paragraph's end (#8500),
+    // even if removing another paragraph subsequently shifts that paragraph up (#8913).
+    for (changed, last) in [("A\nKeep this\nNEW", 2), ("A\nEarlier\nKeep this\nNEW", 3)] {
+        for (orig, revised, cmd) in [(keep, changed, "review.rejectAll"), (changed, keep, "review.acceptAll")] {
+            let mut s = Session::new(Document::from_text(orig));
+            s.run("review.compare", &json!({"text": revised})).unwrap();
+            s.run("select.range", &json!({"anchor": Pos::body(last, 0), "focus": Pos::body(last, 3)})).unwrap();
+            s.run(cmd, &json!({})).unwrap();
+            assert_eq!(s.doc.plain_text(StoryRef::Body), keep, "{cmd}, last block {last}");
+            assert_eq!(s.sel, Selection::caret(Pos::body(1, "Keep this".len())), "{cmd}, last block {last}");
+            s.run("text.insert", &json!({"text": "Z"})).unwrap();
+            assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nKeep thisZ", "{cmd}, last block {last}");
+        }
+    }
+}
+
+#[test]
+fn reject_all_keeps_an_empty_inserted_paragraph_between_tables() {
+    // An empty paragraph between two tables is not the container's last block: removing it
+    // would make the tables adjacent, and they would join into one on reopen. Reject All only
+    // clears its mark.
+    use wordcraft_doc::{Block, Paragraph, para_block};
+    let mut doc = Document::from_text("");
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Alice", ""));
+    let table = || std::sync::Arc::new(Block::Table(wordcraft_doc::table::Table::new(1, 1, 100.0)));
+    let mut between = Paragraph::default();
+    between.mark.ins = Some(0);
+    doc.body = vec![table(), para_block(between), table(), para_block(Paragraph::with_text("end", Default::default()))];
+    let mut s = Session::new(doc);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let kinds: Vec<bool> = s.doc.body.iter().map(|b| matches!(**b, Block::Table(_))).collect();
+    assert_eq!(kinds, [true, false, true, false]);
+    let kept = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    assert!(kept.is_empty() && kept.mark.ins.is_none(), "{kept:?}");
 }
 
 #[test]
@@ -199,6 +302,35 @@ fn compare_pins_accepting_a_deleted_section_keeps_the_next_paragraphs_style() {
     let body = s.doc.body[1].as_para().unwrap();
     assert_eq!(body.plain_text(), "B");
     assert_eq!(body.props.style.as_deref(), Some("Heading1"), "the following paragraph keeps its own properties (fixed on main by #5734)");
+}
+
+#[test]
+fn compare_keeps_terminal_paragraph_when_insertion_accepted_or_deletion_rejected() {
+    // Inserted last paragraph: accepting keeps it whole.
+    let mut s = Session::new(Document::from_text("A\nB"));
+    s.run("review.compare", &json!({"text": "A\nB\nNEW"})).unwrap();
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB\nNEW");
+    assert_eq!(s.doc.body.len(), 3);
+    assert_eq!(empty_paras(&s), 0);
+
+    // Deleted last paragraph: rejecting keeps it whole.
+    let mut s = Session::new(Document::from_text("A\nB\nOLD"));
+    s.run("review.compare", &json!({"text": "A\nB"})).unwrap();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "A\nB\nOLD");
+    assert_eq!(s.doc.body.len(), 3);
+    assert_eq!(empty_paras(&s), 0);
+}
+
+#[test]
+fn compare_keeps_the_only_paragraphs_mark() {
+    let mut s = Session::new(Document::from_text(""));
+    s.doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, s.author.clone(), ""));
+    s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().mark.ins = Some(0);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.body.len(), 1);
+    assert!(s.doc.body[0].as_para().unwrap().mark.ins.is_none());
 }
 
 #[test]
@@ -1581,6 +1713,170 @@ fn compare_with_a_revised_file_keeps_its_text_boxes_backed() {
 }
 
 #[test]
+fn compare_keeps_the_revised_instruction_of_a_field_whose_result_is_unchanged() {
+    // #6271: only an IF field's condition changed; it still shows "Done". Word keeps the revised
+    // field code, unmarked (the code is content, not a revision).
+    fn with_if(instr: &str) -> Document {
+        let mut d = Document::from_text("Status:  today.");
+        let field = wordcraft_doc::InlineObject::Field {
+            instr: instr.into(),
+            result: "Done".into(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object("Status: ".len(), field, &Default::default()).unwrap();
+        d
+    }
+    /// Each field in the body: its code, its result, and whether the paragraph has any tracked
+    /// change.
+    fn fields(d: &Document) -> Vec<(String, String, bool)> {
+        let mut out = Vec::new();
+        for path in d.para_paths(StoryRef::Body) {
+            let p = d.para(StoryRef::Body, &path).unwrap();
+            let marked = p.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some());
+            for o in &p.objects {
+                if let wordcraft_doc::InlineObject::Field { instr, result, .. } = o {
+                    out.push((instr.trim().to_string(), result.clone(), marked));
+                }
+            }
+        }
+        out
+    }
+    let revised = r#"IF 2 = 2 "Done" "Open""#;
+    let path = std::env::temp_dir().join(format!("wc-compare-if-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &with_if(revised)).unwrap();
+    let mut s = Session::new(with_if(r#"IF 1 = 1 "Done" "Open""#));
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let want = vec![(revised.to_string(), "Done".to_string(), false)];
+    assert_eq!(fields(&s.doc), want);
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Status: Done today.");
+    // The saved result keeps the revised code too.
+    let out = std::env::temp_dir().join(format!("wc-compare-if-out-{}.docx", std::process::id()));
+    crate::io::save_path(&out, &s.doc).unwrap();
+    let reopened = crate::io::open_path(&out).unwrap();
+    let _ = std::fs::remove_file(&out);
+    assert_eq!(fields(&reopened), want);
+}
+
+#[test]
+fn compare_strips_source_revisions_when_keeping_a_revised_field_instruction() {
+    fn with_if(instr: &str) -> Document {
+        let mut d = Document::from_text("Status:  today.");
+        let field = wordcraft_doc::InlineObject::Field {
+            instr: instr.into(),
+            result: "Done".into(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object("Status: ".len(), field, &Default::default()).unwrap();
+        d
+    }
+    let revised_instr = r#"IF 2 = 2 "Done" "Open""#;
+    let orig = with_if(r#"IF 1 = 1 "Done" "Open""#);
+    let mut rev = with_if(revised_instr);
+    rev.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Other", ""));
+    rev.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Other", ""));
+    {
+        let p = rev.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let len = p.len();
+        p.format(0, "Status: ".len(), &|c| c.ins = Some(0)).unwrap();
+        p.format(len - " today.".len(), len, &|c| c.del = Some(1)).unwrap();
+    }
+
+    let path = std::env::temp_dir().join(format!("wc-compare-if-srcrevs-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let reopened = crate::io::open_path(&path).unwrap();
+    let check_p = reopened.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert!(check_p.props_of_char(0).ins.is_some(), "source insertion on \"Status: \" must survive DOCX round-trip");
+    assert!(check_p.props_of_char(check_p.len() - 1).del.is_some(), "source deletion on \" today.\" must survive DOCX round-trip");
+
+    let mut s = Session::new(orig);
+    let res = s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(res["changes"], 0);
+
+    let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert!(p.runs.iter().all(|r| r.props.ins.is_none() && r.props.del.is_none() && r.props.fmt_change.is_none()));
+    assert!(p.mark.ins.is_none() && p.mark.del.is_none() && p.mark.fmt_change.is_none());
+    assert!(p.props.fmt_change.is_none() && p.props.num_change.is_none());
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Status: Done today.");
+    let field_info: Vec<(String, String)> = p
+        .objects
+        .iter()
+        .filter_map(|o| match o {
+            InlineObject::Field { instr, result, .. } => Some((instr.trim().to_string(), result.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(field_info, vec![(revised_instr.to_string(), "Done".to_string())]);
+
+    let mut accepted = Session::new(s.doc.clone());
+    s.run("review.rejectAll", &json!({})).unwrap();
+    accepted.run("review.acceptAll", &json!({})).unwrap();
+    for (label, doc) in [("rejectAll", &s.doc), ("acceptAll", &accepted.doc)] {
+        assert_eq!(doc.plain_text(StoryRef::Body), "Status: Done today.", "{label}");
+        let resolved_p = doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let resolved_fields: Vec<(String, String)> = resolved_p
+            .objects
+            .iter()
+            .filter_map(|o| match o {
+                InlineObject::Field { instr, result, .. } => Some((instr.trim().to_string(), result.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(resolved_fields, vec![(revised_instr.to_string(), "Done".to_string())], "{label}");
+    }
+}
+
+#[test]
+fn compare_marks_a_changed_field_without_a_result() {
+    // An XE index entry shows nothing, so its code is all there is to compare: a changed entry
+    // stays a tracked change, which Reject All undoes and Accept All keeps.
+    fn with_xe(entry: &str) -> Document {
+        let mut d = Document::from_text("Fruit  here.");
+        let field = wordcraft_doc::InlineObject::Field {
+            instr: format!(r#" XE "{entry}" "#),
+            result: String::new(),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object("Fruit ".len(), field, &Default::default()).unwrap();
+        d
+    }
+    fn codes(d: &Document) -> Vec<String> {
+        let mut out = Vec::new();
+        for path in d.para_paths(StoryRef::Body) {
+            for o in &d.para(StoryRef::Body, &path).unwrap().objects {
+                if let wordcraft_doc::InlineObject::Field { instr, .. } = o {
+                    out.push(instr.trim().to_string());
+                }
+            }
+        }
+        out
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-xe-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &with_xe("Banana")).unwrap();
+    for (then, left) in [("review.acceptAll", r#"XE "Banana""#), ("review.rejectAll", r#"XE "Apple""#)] {
+        let mut s = Session::new(with_xe("Apple"));
+        s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+        let p = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        assert!(p.runs.iter().any(|r| r.props.ins.is_some()), "the revised entry is marked inserted");
+        assert!(p.runs.iter().any(|r| r.props.del.is_some()), "the original entry is marked deleted");
+        s.run(then, &json!({})).unwrap();
+        assert_eq!(codes(&s.doc), [left], "{then}");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Fruit  here.", "{then}");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn compare_bounds_total_diff_work() {
     // Many long, slightly different paragraphs: each pair alone fits one comparison table,
     // but the work over all pairs must stay bounded. Pairs past the budget are compared
@@ -1680,55 +1976,123 @@ fn compare_lcs_window_move_past_cap_does_not_cascade_false_revisions() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), revised);
 }
 
+fn assert_whole_block_mark_compare(from: &str, to: &str, expected_mid: &str, is_del: bool, preserve_bold: bool) {
+    let expected_empty = |text: &str| text.split('\n').filter(|line| line.is_empty()).count();
+    let from_len = from.split('\n').count();
+    let to_len = to.split('\n').count();
+    let mut s = Session::new(Document::from_text(from));
+    if preserve_bold && let Some(Block::Para(p)) = s.doc.body.get_mut(1).map(Arc::make_mut) {
+        p.mark.bold = Some(true);
+    }
+    s.run("review.compare", &json!({"text": to})).unwrap();
+
+    assert_eq!(s.doc.body.len(), 3);
+    let mid = s.doc.body[1].as_para().expect("block 1 must be paragraph");
+    assert_eq!(mid.plain_text(), expected_mid);
+    if expected_mid.is_empty() {
+        assert_eq!(mid.len(), 0);
+    }
+    if is_del {
+        assert!(mid.mark.del.is_some(), "whole-block delete must record revision on paragraph mark");
+    } else {
+        assert!(mid.mark.ins.is_some(), "whole-block insert must record revision on paragraph mark");
+    }
+    if preserve_bold {
+        assert_eq!(mid.mark.bold, Some(true), "paragraph mark formatting must be preserved on deleted block");
+    }
+
+    let mut s_rej = Session::new(s.doc.clone());
+    s_rej.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s_rej.doc.plain_text(StoryRef::Body), from);
+    assert_eq!(s_rej.doc.body.len(), from_len);
+    assert_eq!(empty_paras(&s_rej), expected_empty(from), "rejecting a whole-block revision changed empty paragraph count");
+
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), to);
+    assert_eq!(s.doc.body.len(), to_len);
+    assert_eq!(empty_paras(&s), expected_empty(to), "accepting a whole-block revision changed empty paragraph count");
+}
+
 /// Verifies that `mark_block` records paragraph mark revisions on whole-block deletions,
-/// whole-block insertions, empty paragraphs, and ensures clean resolution via `review.acceptAll`.
+/// whole-block insertions, empty paragraphs, and ensures clean resolution via `review.acceptAll`
+/// and `review.rejectAll`.
 #[test]
 fn compare_mark_block_records_paragraph_mark_revisions_on_whole_block_changes() {
     // Whole block delete/insert: test with differing paragraph count so whole-block paths trigger
     let orig_multi = "Keep start.\nDelete me.\nKeep end.";
     let rev_multi = "Keep start.\nKeep end.";
-    let mut s2 = Session::new(Document::from_text(orig_multi));
-    if let Some(Block::Para(p)) = s2.doc.body.get_mut(1).map(Arc::make_mut) {
-        p.mark.bold = Some(true);
-    }
-    s2.run("review.compare", &json!({"text": rev_multi})).unwrap();
-
-    // In s2.doc.body, block 1 was deleted whole.
-    // Verify that p.mark.del is recorded by mark_block and formatting is preserved.
-    let del_para = s2.doc.body[1].as_para().expect("block 1 must be paragraph");
-    assert!(del_para.mark.del.is_some(), "whole-block delete must record revision on paragraph mark");
-    assert_eq!(del_para.mark.bold, Some(true), "paragraph mark formatting must be preserved on deleted block");
-
-    // Accept all changes: deleted paragraph is removed
-    s2.run("review.acceptAll", &json!({})).unwrap();
-    assert_eq!(s2.doc.plain_text(StoryRef::Body), rev_multi);
-
-    // Test whole-block insertion
-    let mut s3 = Session::new(Document::from_text(rev_multi));
-    s3.run("review.compare", &json!({"text": orig_multi})).unwrap();
-    let ins_para = s3.doc.body[1].as_para().expect("block 1 must be paragraph");
-    assert!(ins_para.mark.ins.is_some(), "whole-block insert must record revision on paragraph mark");
-    s3.run("review.acceptAll", &json!({})).unwrap();
-    assert_eq!(s3.doc.plain_text(StoryRef::Body), orig_multi);
+    assert_whole_block_mark_compare(orig_multi, rev_multi, "Delete me.", true, true);
+    assert_whole_block_mark_compare(rev_multi, orig_multi, "Delete me.", false, false);
 
     // Test empty paragraph deletion and insertion (len == 0, where only mark carries the revision)
     let orig_empty = "Before.\n\nAfter.";
     let rev_empty = "Before.\nAfter.";
-    let mut s4 = Session::new(Document::from_text(orig_empty));
-    s4.run("review.compare", &json!({"text": rev_empty})).unwrap();
-    let empty_del = s4.doc.body[1].as_para().expect("empty paragraph block");
-    assert_eq!(empty_del.len(), 0);
-    assert!(empty_del.mark.del.is_some(), "empty paragraph deletion must set mark.del");
-    s4.run("review.acceptAll", &json!({})).unwrap();
-    assert_eq!(s4.doc.plain_text(StoryRef::Body), rev_empty);
+    assert_whole_block_mark_compare(orig_empty, rev_empty, "", true, false);
+    assert_whole_block_mark_compare(rev_empty, orig_empty, "", false, false);
+}
 
-    let mut s5 = Session::new(Document::from_text(rev_empty));
-    s5.run("review.compare", &json!({"text": orig_empty})).unwrap();
-    let empty_ins = s5.doc.body[1].as_para().expect("empty paragraph block");
-    assert_eq!(empty_ins.len(), 0);
-    assert!(empty_ins.mark.ins.is_some(), "empty paragraph insertion must set mark.ins");
-    s5.run("review.acceptAll", &json!({})).unwrap();
-    assert_eq!(s5.doc.plain_text(StoryRef::Body), orig_empty);
+/// Issue #6899: when the revised document's paragraph mark already carries another author's
+/// pending deletion, a whole-paragraph insertion by compare must not leave the mark with both
+/// `ins` and `del` — on accept the deletion branch would remove the inserted paragraph (or join
+/// it away), losing the inserted break. The revised clone's mark keeps only the compare's `ins`.
+#[test]
+fn compare_inserted_paragraph_mark_drops_a_foreign_del() {
+    use wordcraft_doc::{Revision, RevisionKind};
+    let mut rev = Document::from_text("Keep start.\nNew line.\nKeep end.");
+    rev.revisions.push(Revision { kind: RevisionKind::Delete, author: "Other".into(), date: String::new(), date_utc: None, move_name: None });
+    if let Some(Block::Para(p)) = rev.body.get_mut(1).map(Arc::make_mut) {
+        p.mark.del = Some(0);
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-6899-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let check = crate::io::open_path(&path).unwrap();
+    assert!(check.body[1].as_para().unwrap().mark.del.is_some(), "the foreign del must survive the docx round-trip, or this test proves nothing");
+
+    let mut s = Session::new(Document::from_text("Keep start.\nKeep end."));
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let ins = s.doc.body[1].as_para().expect("block 1 is the inserted paragraph");
+    assert!(ins.mark.ins.is_some(), "compare marks the whole inserted paragraph's mark");
+    assert!(ins.mark.del.is_none(), "the foreign del does not sit next to the compare's ins");
+    // Accepting keeps the inserted paragraph break: the text reads as the revised document's.
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Keep start.\nNew line.\nKeep end.");
+}
+
+/// Issue #6899, inside a table: `mark_block` recurses into cells, so a paragraph mark there gets
+/// the same treatment — a foreign `del` does not sit next to the compare's `ins`.
+#[test]
+fn compare_inserted_table_cell_paragraph_mark_drops_a_foreign_del() {
+    use wordcraft_doc::{Revision, RevisionKind, Table};
+    let mut rev = Document::from_text("Keep start.\nKeep end.");
+    rev.revisions.push(Revision { kind: RevisionKind::Delete, author: "Other".into(), date: String::new(), date_utc: None, move_name: None });
+    let mut t = Table::new(1, 1, 200.0);
+    if let Some(c) = t.rows.first_mut().and_then(|r| r.cells.first_mut())
+        && let Some(Block::Para(p)) = c.blocks.first_mut().map(Arc::make_mut)
+    {
+        p.mark.del = Some(0);
+    }
+    rev.body.insert(1, Arc::new(Block::Table(t)));
+    let path = std::env::temp_dir().join(format!("wc-compare-6899-table-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let check = crate::io::open_path(&path).unwrap();
+    let cell_marked = check.body.iter().any(|b| match &**b {
+        Block::Table(t) => {
+            t.rows.iter().flat_map(|r| r.cells.iter()).flat_map(|c| c.blocks.iter()).any(|b| b.as_para().is_some_and(|p| p.mark.del.is_some()))
+        }
+        _ => false,
+    });
+    assert!(cell_marked, "the cell paragraph's foreign del must survive the docx round-trip, or this test proves nothing");
+
+    let mut s = Session::new(Document::from_text("Keep start.\nKeep end."));
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let Some(Block::Table(t)) = s.doc.body.get(1).map(|b| &**b) else { panic!("block 1 is the inserted table") };
+    let cell_para = t.rows[0].cells[0].blocks[0].as_para().expect("the cell paragraph");
+    assert!(cell_para.mark.ins.is_some(), "compare marks the inserted cell paragraph's mark");
+    assert!(cell_para.mark.del.is_none(), "the foreign del does not sit next to the compare's ins");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert!(matches!(s.doc.body.get(1).map(|b| &**b), Some(Block::Table(_))), "accepting keeps the inserted table");
 }
 
 #[test]
@@ -3303,4 +3667,248 @@ fn language_document_scope_is_refused_under_protection() {
         assert!(s.doc == before, "{mode}: nothing changed");
         assert!(s.prefs.detect_language, "{mode}: the detect preference is untouched");
     }
+}
+
+/// #5861: Verifies revision range mapping across lowercase expansions (e.g. İ -> i\u{0307}).
+#[test]
+fn compare_maps_revision_ranges_across_lowercase_expansions() {
+    let mut orig = Document::from_text("i\u{0307}x keep old");
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Insert,
+        author: "Author".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(0, 3, &|c| {
+            c.bold = Some(true);
+            c.ins = Some(0);
+        });
+        let _ = p.format(3, 5, &|c| {
+            c.italic = Some(true);
+            c.ins = Some(0);
+        });
+    }
+    let mut rev = Document::from_text("İx keep new");
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        let _ = p.format(0, 2, &|c| c.bold = Some(true));
+        let _ = p.format(2, 4, &|c| c.italic = Some(true));
+    }
+    let mut s = Session::new(orig);
+    let path = std::env::temp_dir().join(format!("wc-compare-case-exp-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "caseChanges": false})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let p = s.doc.body[0].as_para().unwrap();
+    let expanded_run = p.run_ranges().find(|(r, _)| &p.text[r.clone()] == "İ").unwrap();
+    assert_eq!(expanded_run.1.bold, Some(true));
+    assert_eq!(expanded_run.1.fmt_change, None);
+    let suffix_run = p.run_ranges().find(|(r, _)| &p.text[r.clone()] == "x ").unwrap();
+    assert_eq!(suffix_run.1.bold, None);
+    assert_eq!(suffix_run.1.italic, Some(true));
+    assert_eq!(suffix_run.1.fmt_change, None);
+    let keep_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("keep")).unwrap();
+    assert_eq!(keep_run.1.ins, None);
+}
+
+/// #5861: Verifies revision range mapping across Greek final sigma and whitespace normalization.
+#[test]
+fn compare_maps_revision_ranges_across_greek_final_sigma() {
+    let mut orig = Document::from_text("ΟΣ\t\tx keep old");
+    orig.revisions.push(wordcraft_doc::Revision {
+        kind: RevisionKind::Insert,
+        author: "Author".into(),
+        date: "2026-11-11T00:00:00Z".into(),
+        move_name: None,
+        date_utc: None,
+    });
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = p.format(0, 4, &|c| {
+            c.bold = Some(true);
+            c.ins = Some(0);
+        });
+        let _ = p.format(4, 6, &|c| c.ins = Some(0));
+        let _ = p.format(6, 8, &|c| {
+            c.italic = Some(true);
+            c.ins = Some(0);
+        });
+    }
+    let mut rev = Document::from_text("ος\tx keep new");
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        let _ = p.format(0, 4, &|c| c.bold = Some(true));
+        let _ = p.format(5, 7, &|c| c.italic = Some(true));
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-greek-sigma-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "caseChanges": false, "whiteSpace": false})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let p = s.doc.body[0].as_para().unwrap();
+    let sigma_run = p.run_ranges().find(|(r, _)| &p.text[r.clone()] == "ος").unwrap();
+    assert_eq!(sigma_run.1.bold, Some(true));
+    assert_eq!(sigma_run.1.fmt_change, None);
+    let suffix_run = p.run_ranges().find(|(r, _)| &p.text[r.clone()] == "x ").unwrap();
+    assert_eq!(suffix_run.1.italic, Some(true));
+    assert_eq!(suffix_run.1.fmt_change, None);
+    let keep_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains("keep")).unwrap();
+    assert_eq!(keep_run.1.ins, None);
+}
+
+/// #5861: Leading whitespace keeps its formatting when `whiteSpace: false` normalizes runs.
+#[test]
+fn compare_preserves_leading_whitespace_formatting_when_whitespace_ignored() {
+    let mut orig = Document::from_text("\tfoo old");
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        p.runs = vec![
+            wordcraft_doc::Run { len: 1, props: CharProps { bold: Some(true), ..Default::default() } },
+            wordcraft_doc::Run { len: 7, props: CharProps { italic: Some(true), ..Default::default() } },
+        ];
+    }
+    let mut rev = Document::from_text("\t\tfoo new");
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        p.runs = vec![
+            wordcraft_doc::Run { len: 2, props: CharProps { bold: Some(true), ..Default::default() } },
+            wordcraft_doc::Run { len: 7, props: CharProps { italic: Some(true), ..Default::default() } },
+        ];
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-lead-ws-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "whiteSpace": false})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let p = s.doc.body[0].as_para().unwrap();
+    let tab_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].starts_with('\t')).unwrap();
+    assert_eq!(tab_run.1.bold, Some(true), "leading tab keeps bold formatting");
+    assert_eq!(tab_run.1.fmt_change, None, "leading tab has no spurious fmt_change");
+}
+
+/// #5861: Trailing whitespace keeps its original formatting on Reject when `whiteSpace: false`.
+#[test]
+fn compare_preserves_trailing_whitespace_formatting_when_whitespace_ignored() {
+    let mut orig = Document::from_text("foo\t old");
+    if let Block::Para(p) = Arc::make_mut(&mut orig.body[0]) {
+        p.runs = vec![
+            wordcraft_doc::Run { len: 4, props: CharProps { bold: Some(true), ..Default::default() } },
+            wordcraft_doc::Run { len: 1, props: CharProps { italic: Some(true), ..Default::default() } },
+            wordcraft_doc::Run { len: 3, props: CharProps::default() },
+        ];
+    }
+    let mut rev = Document::from_text("FOO\t new");
+    if let Block::Para(p) = Arc::make_mut(&mut rev.body[0]) {
+        p.runs = vec![
+            wordcraft_doc::Run { len: 3, props: CharProps { bold: Some(true), ..Default::default() } },
+            wordcraft_doc::Run {
+                len: 1,
+                props: CharProps { bold: Some(true), underline: Some(wordcraft_doc::props::Underline::Single), ..Default::default() },
+            },
+            wordcraft_doc::Run { len: 1, props: CharProps { italic: Some(true), ..Default::default() } },
+            wordcraft_doc::Run { len: 3, props: CharProps::default() },
+        ];
+    }
+    let path = std::env::temp_dir().join(format!("wc-compare-trail-ws-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"path": path.to_string_lossy(), "caseChanges": false, "whiteSpace": false})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let p = s.doc.body[0].as_para().unwrap();
+    let tab_run = p.run_ranges().find(|(r, _)| p.text[r.clone()].contains('\t')).unwrap();
+    assert_eq!(tab_run.1.bold, Some(true), "rejected trailing tab restores original bold");
+    assert_eq!(tab_run.1.italic, None, "rejected trailing tab is not italic");
+    assert_eq!(tab_run.1.underline, None, "rejected trailing tab drops revised underline");
+}
+
+/// Verifies that paired CJK paragraphs diff by character by default when within MAX_CHAR_DIFF.
+#[test]
+fn compare_paired_cjk_paragraphs_diff_by_character_without_explicit_option() {
+    let orig = Document::from_text("会议改到周三下午。");
+    let rev = Document::from_text("会议改到周四下午。");
+
+    let mut s = Session::new(orig);
+    let path = std::env::temp_dir().join(format!("wc-compare-cjk-default-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &rev).unwrap();
+    s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let p = s.doc.body[0].as_para().unwrap();
+    let runs: Vec<_> = p.run_ranges().map(|(r, props)| (&p.text[r], props.ins, props.del)).collect();
+
+    assert!(runs.iter().any(|(t, _, del)| *t == "三" && del.is_some()), "三 must be marked as deleted");
+    assert!(runs.iter().any(|(t, ins, _)| *t == "四" && ins.is_some()), "四 must be marked as inserted");
+    assert!(runs.iter().any(|(t, ins, del)| t.contains("会议改到周") && ins.is_none() && del.is_none()));
+    assert!(runs.iter().any(|(t, ins, del)| t.contains("下午。") && ins.is_none() && del.is_none()));
+}
+
+/// #5861: Verifies that WordBuilder borrows source text and CharProps references without cloning.
+#[test]
+fn compare_tokens_borrow_source_text_and_char_props_without_cloning() {
+    let mut p = Paragraph::with_text("alpha beta gamma", CharProps::default());
+    let _ = p.format(6, 8, &|c| c.bold = Some(true));
+    let (count, borrowed, single_run, tok_size) = super::token_borrowing_stats(&p, false);
+    assert_eq!(count, 3);
+    assert_eq!(borrowed, 3);
+    assert_eq!(single_run, 2);
+    assert!(tok_size < std::mem::size_of::<CharProps>());
+
+    let mut orig = Document::from_text("prepost keep");
+    if let Block::Para(para) = Arc::make_mut(&mut orig.body[0]) {
+        let _ = para.insert_object(
+            3,
+            InlineObject::Field { instr: "DATE".into(), result: "X".into(), locked: false, dirty: false, code: false, form: String::new() },
+            &CharProps { bold: Some(true), ..Default::default() },
+        );
+    }
+    let mut s = Session::new(orig);
+    s.run("review.compare", &json!({"text": "other keep"})).unwrap();
+    let compared = s.doc.body[0].as_para().unwrap();
+    assert!(compared.run_ranges().any(|(r, c)| c.del.is_some() && compared.text[r].contains('X')));
+    assert!(compared.run_ranges().any(|(r, c)| c.del.is_some() && c.bold == Some(true) && compared.text[r].contains('X')));
+    assert!(compared.run_ranges().any(|(r, c)| c.ins.is_some() && compared.text[r].contains("other")));
+}
+
+/// A Latin paragraph that merely contains a full-width colon and a short CJK name must still
+/// diff by word: the changed word is marked whole, not split into sub-word fragments (#10471).
+#[test]
+fn compare_latin_paragraph_with_cjk_name_and_fullwidth_colon_diffs_by_word() {
+    let mut s = Session::new(Document::from_text("Please ask 张伟 to file the budget： today."));
+    s.run("review.compare", &json!({"text": "Please ask 张伟 to file the budgets： today."})).unwrap();
+
+    let p = s.doc.body[0].as_para().unwrap();
+    let marked = |pick: fn(&wordcraft_doc::CharProps) -> bool| -> String {
+        p.run_ranges().filter(|(_, c)| pick(c)).map(|(r, _)| p.text[r].to_string()).collect()
+    };
+    let deleted = marked(|c| c.del.is_some());
+    let inserted = marked(|c| c.ins.is_some());
+    let unmarked = marked(|c| c.ins.is_none() && c.del.is_none());
+
+    assert!(deleted.contains("budget："), "the whole original word must be deleted, got {deleted:?}");
+    assert!(inserted.contains("budgets："), "the whole revised word must be inserted, got {inserted:?}");
+    assert!(!unmarked.contains("budget"), "no part of the changed word stays unmarked, got {unmarked:?}");
+    assert!(unmarked.contains("Please ask 张伟 to file the"), "unchanged text stays plain, got {unmarked:?}");
+    assert!(unmarked.contains("today."), "unchanged text stays plain, got {unmarked:?}");
+}
+
+/// An explicit `"level": "word"` is honoured even for a purely CJK paragraph, which by
+/// default diffs by character: with no spaces the paragraph is one word token, so it is
+/// marked as a whole instead of character by character (#10471).
+#[test]
+fn compare_explicit_word_level_is_honoured_for_cjk_paragraphs() {
+    let mut s = Session::new(Document::from_text("会议改到周三下午。"));
+    let r = s.run("review.compare", &json!({"text": "会议改到周四下午。", "level": "word"})).unwrap();
+    assert_eq!(r["characterFallback"].as_u64(), Some(0));
+    let not_honoured = r["notHonoured"].as_array().expect("notHonoured array");
+    assert!(!not_honoured.iter().any(|v| v == "level"), "explicit word level must not be reported as not honoured");
+
+    let p = s.doc.body[0].as_para().unwrap();
+    let marked = |pick: fn(&wordcraft_doc::CharProps) -> bool| -> String {
+        p.run_ranges().filter(|(_, c)| pick(c)).map(|(r, _)| p.text[r].to_string()).collect()
+    };
+    let deleted = marked(|c| c.del.is_some());
+    let inserted = marked(|c| c.ins.is_some());
+    let unmarked = marked(|c| c.ins.is_none() && c.del.is_none());
+
+    assert!(deleted.contains("三"), "the original paragraph is deleted as one word, got {deleted:?}");
+    assert!(inserted.contains("四"), "the revised paragraph is inserted as one word, got {inserted:?}");
+    assert!(!unmarked.contains("会议"), "word level leaves no character-matched fragment unmarked, got {unmarked:?}");
 }

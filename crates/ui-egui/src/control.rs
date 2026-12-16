@@ -4,13 +4,13 @@
 //! - `engine.execute {command, params, doc?}`: run any command (engine or `ui.*`)
 //! - `engine.commands {search?}`: engine and app print commands with enablement and parameters
 //! - `document.inspect`: document structure; `ui.inspect`: UI state, canvas geometry, perf
-//! - `ui.click`, `ui.move`, `ui.wheel`, `ui.key`, `ui.release`, `ui.type`, `ui.ime`, `ui.capsLock`:
+//! - `ui.click`, `ui.move`, `ui.drag`, `ui.wheel`, `ui.key`, `ui.release`, `ui.type`, `ui.ime`, `ui.capsLock`:
 //!   real input in screen points (or document points with `coordinates`), delivered by the
 //!   control library
 //! - `ui.clickText {page, x, y}`: click at a page position (points from the page's top-left)
 //! - `ui.dialog.set`, `ui.dialog.confirm`, `ui.dialog.cancel`: the open dialogs' fields and answers
 //! - `ui.screenshot {path?, region?}`: PNG of the window (or of `region` `[x0, y0, x1, y1]` in points); `ui.render {path?, page?, scale?}`: page PNG
-//!   (without `path`, both reply with the PNG as base64 `png`)
+//!   (without `path`, the reply carries the PNG as base64: `base64` for a screenshot, `png` for a render)
 //! - `ui.resize`, `ui.focus`, `ui.closeWindow`, `ui.clipboard`, `ui.replayAt`, `ui.accessTree`
 //! - `ui.parity`: feature catalog parity
 //!
@@ -21,7 +21,7 @@
 mod handler;
 mod screenshots;
 
-pub(crate) use handler::close_refused;
+pub(crate) use handler::{close_refused, quit_refused};
 pub use handler::{handle, inspect};
 #[cfg(test)]
 mod doc_tests;

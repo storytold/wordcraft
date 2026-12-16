@@ -126,17 +126,28 @@ fn closing(form: &str, force: Option<&Value>, target: u64, background: bool) -> 
             ("file.closeDocument", Value::Object(params))
         }
         "app.quit" => ("app.quit", Value::Object(params)),
+        "ui.quit" => ("ui.quit", Value::Object(params)),
+        "engine.execute:ui.quit" => ("engine.execute", json!({"command": "ui.quit", "params": Value::Object(params)})),
         _ => ("file.close", Value::Object(params)),
     }
 }
 
 /// Every way to close or quit over the control channel keeps unsaved work unless `force` is the
-/// boolean true, for the active document and for one in the background (#1268, #3274).
+/// boolean true, for the active document and for one in the background (#1268, #3274, #8793).
 #[test]
 fn programmatic_close_guard_covers_every_form() {
     let ctx = crate::test_harness::context();
     let forces: [(Option<Value>, bool); 4] = [(None, false), (Some(json!("yes")), false), (Some(json!(1)), false), (Some(json!(true)), true)];
-    let forms = ["engine.execute", "command", "file.close", "engine.execute:closeDocument", "file.closeDocument", "app.quit"];
+    let forms = [
+        "engine.execute",
+        "command",
+        "file.close",
+        "engine.execute:closeDocument",
+        "file.closeDocument",
+        "app.quit",
+        "ui.quit",
+        "engine.execute:ui.quit",
+    ];
     for form in forms {
         for background in [false, true] {
             // A direct `file.close` method has no `doc`.
@@ -154,13 +165,14 @@ fn programmatic_close_guard_covers_every_form() {
                 let what = format!("{form} background={background} {params}: {r}");
                 assert_eq!(r["ok"], json!(*accepted), "{what}");
                 if *accepted {
-                    if form == "app.quit" {
+                    if matches!(form, "app.quit" | "ui.quit" | "engine.execute:ui.quit") {
                         assert!(a.quit_requested, "{what}");
                     } else {
                         assert!(!a.session.is_open(first), "{what}");
                     }
                 } else {
                     assert!(!a.quit_requested && a.session.is_open(first), "{what}");
+                    assert!(prompt(&a).is_none() && a.closing.is_none(), "{what}");
                 }
             }
         }
@@ -172,7 +184,13 @@ fn programmatic_close_guard_covers_every_form() {
 #[test]
 fn programmatic_close_keeps_a_save_the_picker_hasnt_finished() {
     let ctx = crate::test_harness::context();
-    for (method, params) in [("engine.execute", json!({"command": "file.close"})), ("file.close", json!({})), ("app.quit", json!({}))] {
+    for (method, params) in [
+        ("engine.execute", json!({"command": "file.close"})),
+        ("file.close", json!({})),
+        ("app.quit", json!({})),
+        ("ui.quit", json!({})),
+        ("engine.execute", json!({"command": "ui.quit"})),
+    ] {
         let (mut a, saves) = web_picker_app();
         a.run("file.close", json!({})).unwrap();
         let r = a.run("ui.saveChanges", json!({"answer": "save"})).unwrap();
@@ -364,4 +382,104 @@ fn a_script_opens_the_dialog_a_launcher_command_asks_for() {
     let r = call(&mut b, &ctx, "engine.execute", json!({"command": "insert.icon"}));
     assert!(r["result"]["icons"].is_array(), "{r}");
     assert!(b.dialog_host.open_dialogs().is_empty(), "a script's Insert Icon without an id opens no picker");
+}
+
+/// Every method the Methods table of `docs/control-protocol.md` lists is one the control channel answers: none falls
+/// through to the commands as an unknown id. When input methods moved to the framework's names in #7101, the old table
+/// kept names that no longer existed; `ui.drag` is now a real one-request `{from, to}` method the channel answers.
+#[test]
+fn every_method_the_protocol_doc_lists_is_answered() {
+    let doc = include_str!("../../../../docs/control-protocol.md");
+    // `lines`, so a checkout with CRLF line endings (Windows) reads the table too.
+    let methods: Vec<&str> = doc
+        .lines()
+        .skip_while(|line| *line != "## Methods")
+        .skip_while(|line| !line.starts_with('|'))
+        .take_while(|line| line.starts_with('|'))
+        .filter_map(|row| row.strip_prefix("| `")?.split(" |").next())
+        .flat_map(|cell| cell.split(" / "))
+        .map(|name| name.trim_matches('`'))
+        .collect();
+    assert!(methods.contains(&"engine.execute"), "the Methods table: {methods:?}");
+    assert!(methods.contains(&"ui.drag"), "the Methods table: {methods:?}");
+    let ctx = installed();
+    for method in methods {
+        let r = call(&mut app(), &ctx, method, json!({}));
+        let unknown = wordcraft_engine::CmdError::Unknown(method.to_string()).to_string();
+        assert_ne!(r["error"].as_str(), Some(unknown.as_str()), "the doc lists `{method}`, which the control channel doesn't answer");
+    }
+    let (req, _rx) = ControlRequest::new("ui.drag", json!({"from": {"x": 10.0, "y": 10.0}, "to": {"x": 20.0, "y": 20.0}}));
+    assert!(matches!(control::handle(&mut app(), &ctx, &req), Reply::AfterInput));
+}
+
+/// #8421: `ui.inspect` lists recent documents as full paths that `file.open` can open, not the
+/// `~/...` form the preferences file keeps.
+#[test]
+fn inspect_lists_recent_documents_as_full_paths() {
+    let full = crate::prefs::expand_recent_path("~/Documents/report.docx");
+    assert!(!full.starts_with('~'), "the test needs a home folder");
+    assert_eq!(crate::prefs::contract_recent_path(&full), "~/Documents/report.docx", "the stored form is contracted");
+    let mut a = app();
+    a.ui.recent = vec![full.clone()];
+    let (req, _rx) = ControlRequest::new("ui.inspect", json!({}));
+    let Reply::Done(r) = control::handle(&mut a, &installed(), &req) else { panic!("ui.inspect answers at once") };
+    assert_eq!(r["result"]["ui"]["recent"], json!([full]), "{r}");
+}
+
+/// Quit with a table title still typed in the focused Alt Text field: the root window's close (the built-in Quit)
+/// commits the draft and asks Save Changes; `ui.quit` (the app menu's Quit, ⌘Q, the Dock) must do the same (#8790),
+/// and asks only once: Don't Save quits.
+#[test]
+fn quit_commits_the_focused_fields_draft_before_asking() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    fn caption(a: &WordApp) -> Option<String> {
+        let focus = &a.session.sel.focus;
+        let (path, _, _) = focus.path.cell()?;
+        a.session.doc.table(focus.story, &path)?.props.caption.clone()
+    }
+    fn typed_title() -> egui_kittest::Harness<'static, WordApp> {
+        let mut a = app();
+        a.run("insert.table", json!({"rows": 1, "cols": 1})).unwrap();
+        a.session.dirty = false;
+        a.session.view.alt_text_pane = true;
+        let mut h = harness(a);
+        h.get_by_role_and_label(Role::TextInput, "Title:").click();
+        frames(&mut h, 2);
+        h.get_by_role_and_label(Role::TextInput, "Title:").type_text("Prices");
+        frames(&mut h, 2);
+        assert!(!h.state().session.dirty && caption(h.state()).is_none(), "the title is still a draft in the focused field");
+        h
+    }
+    fn host_close(h: &mut egui_kittest::Harness<'static, WordApp>) {
+        h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        frames(h, 6);
+    }
+
+    // The root window's close, as the built-in Quit sent it.
+    let mut h = typed_title();
+    host_close(&mut h);
+    let a = h.state();
+    assert_eq!(prompt(a), Some("saveChanges"), "root close asks about the committed title");
+
+    // The app menu's Quit (⌘Q), then the close the host sends once `quit_requested` is set.
+    let mut h = typed_title();
+    h.state_mut().run("ui.quit", json!({})).unwrap();
+    frames(&mut h, 2);
+    host_close(&mut h);
+    let a = h.state();
+    assert!(
+        prompt(a) == Some("saveChanges") && !a.quit_requested,
+        "ui.quit lost the typed title: caption={:?} dirty={} quit_requested={}",
+        caption(a),
+        a.session.dirty,
+        a.quit_requested
+    );
+    assert_eq!(caption(a).as_deref(), Some("Prices"), "the prompt is about the committed title");
+
+    // Don't Save answers the quit: it is not asked again, though the last document stays open and modified.
+    h.state_mut().run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+    assert!(h.state().quit_requested, "Don't Save quits");
+    host_close(&mut h);
+    assert!(h.state().quit_requested && prompt(h.state()).is_none(), "the answered quit is not asked about again");
 }
