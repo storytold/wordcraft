@@ -413,8 +413,8 @@ fn stored_name(name: &str, sfnt: &[u8]) -> String {
 }
 
 impl FontDb {
-    /// A counter that changes whenever user fonts are added or removed: a UI caching the font
-    /// list or a layout redraws when it moves.
+    /// Changes when user fonts are added or removed, installed fonts are rescanned, or
+    /// system fallback is toggled. Font lists and layouts can refresh when it moves.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
@@ -481,6 +481,21 @@ impl FontDb {
         added
     }
 
+    /// Remove document fonts added for `families`: their faces leave the font list
+    /// and cached fallback choices are forgotten ([`FontDb::generation`]).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn remove_document_fonts(&self, families: &[&str]) {
+        let ids: Vec<u32> = {
+            let faces = self.read_faces();
+            faces.iter().filter(|f| families.iter().any(|name| f.named(name))).map(|f| f.id).collect()
+        };
+        if ids.is_empty() {
+            return;
+        }
+        self.faces.write().unwrap_or_else(|e| e.into_inner()).retain(|f| !ids.contains(&f.id));
+        self.fonts_changed();
+    }
+
     /// Check the faces in `sfnt` and add the new ones, recording them as a user font.
     fn add_user_faces(&self, name: &str, sfnt: Vec<u8>, path: Option<PathBuf>) -> Result<UserFont, UserFontError> {
         if self.read_user().fonts.len() >= MAX_USER_FONTS {
@@ -543,8 +558,8 @@ impl FontDb {
 
     /// Forget cached fallback choices and tell watchers ([`FontDb::generation`]).
     fn fonts_changed(&self) {
-        self.fallbacks.write().unwrap_or_else(|e| e.into_inner()).map.clear();
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.clear_fallback_caches();
     }
 
     /// Remove the user fonts that added `family` (a typographic or legacy family name): their

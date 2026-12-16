@@ -175,6 +175,7 @@ mod tests {
             ch_w: 64.0,
             ch_h: 48.0,
             children: vec![craft_wordmodel::para::GroupChild {
+                link: None,
                 x: 4.0,
                 y: 6.0,
                 obj: craft_wordmodel::para::InlineObject::Field {
@@ -202,7 +203,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        source.settings.compat_mode = 11;
+        source.settings.compat_mode = Some(11);
         let image = Arc::new(vec![0x5a; 1 << 20]);
         source.media.insert("image1.png".into(), image.clone());
 
@@ -223,7 +224,7 @@ mod tests {
         let table = document.body[1].as_table().expect("table block");
         assert_eq!(table.rows[0].cells[0].blocks[0].as_para().map(|p| p.text.as_str()), Some("nested cell"));
         assert_eq!(document.parts[&12].blocks[0].as_para().map(|p| p.text.as_str()), Some("part story"));
-        assert_eq!(document.settings.compat_mode, 11);
+        assert_eq!(document.settings.compat_mode, Some(11));
         assert!(Arc::ptr_eq(document.media.get("image1.png").expect("moved media"), &image));
         assert!(document.fit_state.is_none());
     }

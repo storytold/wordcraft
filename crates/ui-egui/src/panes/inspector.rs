@@ -1,9 +1,7 @@
-use craft::behavior::IconId;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{Props, Show, ShowContainer};
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
-use craft::ui::primitives::IconSpec;
 use craft::ui::sections::GroupBox;
 use egui::Ui;
 use serde_json::{Value, json};
@@ -79,7 +77,7 @@ fn level_row(ui: &mut Ui, caption: &str, value: &str, none: bool, tip: &str, not
         Text::new(tl!(caption).to_owned()).shade(Shade::Muted).show(ui);
         Row::new().show(ui, |ui, _| {
             Text::new(value.to_owned()).shade(if none { Shade::Faint } else { Shade::Normal }).show(ui);
-            let clear = IconButton::new(IconSpec::svg(IconId::new("clear"))).label(tl!(tip).to_owned()).enabled(!nothing_to_clear).show(ui);
+            let clear = IconButton::new(crate::icons::spec("clear")).label(tl!(tip).to_owned()).enabled(!nothing_to_clear).show(ui);
             clicked = clear.clicked();
         });
     });
@@ -88,7 +86,7 @@ fn level_row(ui: &mut Ui, caption: &str, value: &str, none: bool, tip: &str, not
 
 /// Readable descriptions of the inspector's `direct` entries (`[{"prop", "value"}]`).
 fn direct_list(v: &Value) -> Vec<String> {
-    v.as_array().map(|a| a.iter().take(64).map(|d| describe(d["prop"].as_str().unwrap_or(""), &d["value"])).collect()).unwrap_or_default()
+    v.as_array().map(|a| describe_props(a)).unwrap_or_default()
 }
 
 /// Each `{"prop", "value"}` of a list (the Style Inspector's, or a formatting change's) as text.
@@ -100,9 +98,14 @@ pub(crate) fn describe_props(list: &[Value]) -> Vec<String> {
 fn describe(prop: &str, v: &Value) -> String {
     let label = match prop {
         "font" => "Font",
+        "fontCs" => "Complex-script font",
+        "fontEa" => "East Asian font",
         "size" => "Size",
+        "sizeCs" => "Complex-script size",
         "bold" => "Bold",
+        "boldCs" => "Complex-script bold",
         "italic" => "Italic",
+        "italicCs" => "Complex-script italic",
         "underline" => "Underline",
         "underlineColor" => "Underline color",
         "strike" => "Strikethrough",
@@ -164,6 +167,7 @@ fn describe(prop: &str, v: &Value) -> String {
             l @ 0..=8 => crate::i18n::fmt(tl!("Level {n}"), &[("n", &(l + 1).to_string())]),
             _ => tl!("Body Text").to_string(),
         },
+        ("font" | "fontCs" | "fontEa", Value::String(s)) => s.chars().take(64).collect(),
         ("dropCapFont", Value::String(s)) => s.clone(),
         ("dropCap", Value::Number(n)) => crate::i18n::fmt(tl!("{n} lines"), &[("n", &n.to_string())]),
         (_, Value::Number(n)) => pt(n.as_f64().unwrap_or(0.0)),
@@ -212,4 +216,19 @@ fn camel_words(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspector_direct_formatting_preserves_script_specific_font_names() {
+        let labels = direct_list(&json!([
+            {"prop": "font", "value": "Georgia"},
+            {"prop": "fontCs", "value": "Noto Sans Arabic"},
+            {"prop": "fontEa", "value": "Noto Sans CJK JP"}
+        ]));
+        assert_eq!(labels, ["Font: Georgia", "Complex-script font: Noto Sans Arabic", "East Asian font: Noto Sans CJK JP"]);
+    }
 }
