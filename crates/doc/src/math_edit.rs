@@ -1095,12 +1095,11 @@ fn unbalanced(nodes: &[MNode], depth: usize) -> bool {
     })
 }
 
-/// Whether linear text closes a bracket it doesn't open (`+c)` on a line whose bracket opened on
-/// the line before).
-fn closes_unopened(s: &str) -> bool {
+/// Whether the text typed in `a` closes a bracket it doesn't open (`+c)` on a line whose bracket
+/// opened on the line before). Structures, delimiters among them, are complete groups.
+fn closes_unopened(a: &[MNode]) -> bool {
     let mut depth = 0usize;
-    for c in s.chars() {
-        // `├` opens an explicit delimiter that `┤` closes.
+    for c in a.iter().filter_map(|n| if let MNode::Run(r) = n { Some(r.text.chars()) } else { None }).flatten() {
         if c == '├' || crate::math_linear::closer(c).is_some() {
             depth += 1;
         } else if crate::math_linear::is_closer(c) {
@@ -1155,7 +1154,7 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
     // line after a break that closes a bracket opened before the break.
     if (!latex && !builds(&text))
         || text.chars().nth(crate::math_linear::MAX_PARSE_CHARS).is_some()
-        || (!latex && broken.is_some() && closes_unopened(&text))
+        || (!latex && broken.is_some() && closes_unopened(&region))
     {
         tidy(root);
         return None;
@@ -1791,6 +1790,15 @@ mod tests {
         let end = MathPos::new(vec![], units(&eq));
         let p = insert_text(&mut eq, &end, "+x/y", TypeStyle::default());
         build_up(&mut eq, &p, false).expect("builds after the delimiter");
+        assert!(matches!(eq.last(), Some(MNode::Frac { .. })), "{eq:#?}");
+        assert!(eq.iter().any(|n| matches!(n, MNode::Delim { .. })), "{eq:#?}");
+        // And after a delimiter with only a closing bracket (`rcases`).
+        let mut eq = vec![MNode::Run(MRun { brk: Some(1), ..MRun::new("=") })];
+        eq.extend(crate::math_latex::parse_latex("\\begin{rcases}a\\end{rcases}"));
+        assert!(matches!(eq.last(), Some(MNode::Delim { .. })), "{eq:#?}");
+        let end = MathPos::new(vec![], units(&eq));
+        let p = insert_text(&mut eq, &end, "+x/y", TypeStyle::default());
+        build_up(&mut eq, &p, false).expect("builds after the right-only delimiter");
         assert!(matches!(eq.last(), Some(MNode::Frac { .. })), "{eq:#?}");
         assert!(eq.iter().any(|n| matches!(n, MNode::Delim { .. })), "{eq:#?}");
     }
