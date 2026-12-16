@@ -637,7 +637,9 @@ impl<'a> Flow<'a> {
         }
         // A terminal page-break mark stays with the break and draws no bottom border there.
         let break_mark = !pb.web && ends_in_break_mark(self.p, &self.pl);
-        let height = self.pl.height + rooms.head.top + if break_mark { 0.0 } else { rooms.bottom() };
+        // The group it ends on the line it shares closes below that line (`Self::emit`).
+        let rule = if self.shares_group_line(0, *rooms) && !rooms.below && self.n() <= 1 { pb.rule_room() } else { 0.0 };
+        let height = self.pl.height + rooms.head.top + if break_mark { 0.0 } else { rooms.bottom().max(rule) };
         // It fits by itself where its last line does, that line's leading past its text in the bottom
         // margin (Word moves a kept double-spaced caption whose text ends above the margin), and with
         // its group's bottom border room as the line loop takes it (`end_room`).
@@ -974,6 +976,10 @@ impl<'a> Flow<'a> {
             && let Some(first) = self.pl.lines.first()
         {
             items.splice(0..0, pb.stretch_group(y + first.height));
+            // A paragraph that goes on elsewhere leaves its box open here, as any that splits.
+            if l1 < n {
+                pb.group_close.0.clear();
+            }
         }
         if boxed {
             pb.para_end = Some((pb.pages.len(), pb.col, end));

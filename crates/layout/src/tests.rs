@@ -22321,9 +22321,9 @@ fn a_taller_member_on_a_shared_line_stretches_its_border_group() {
     }
 }
 
-/// Two members of a border group sharing a line, the second one triple-spaced and `text` long, on a
-/// page `page_h` high.
-fn lay_shared_box(text: &str, space: f32, page_h: f32) -> DocLayout {
+/// Two members of a border group sharing a line, the second one (block 4) triple-spaced and `text`
+/// long, on a page `page_h` high, with `change` made to the document.
+fn lay_shared_box(text: &str, space: f32, page_h: f32, change: fn(&mut Document)) -> DocLayout {
     use wordcraft_doc::props::{LineSpacing, Rgb};
     let para = |text: &str, spacing: f32| {
         let mut p = ruled_para(text, boxed(space));
@@ -22337,33 +22337,64 @@ fn lay_shared_box(text: &str, space: f32, page_h: f32) -> DocLayout {
     let lead = (0..3).map(|_| ruled_para("Above", None));
     d.body = lead.chain([first, para(text, 3.0)]).map(wordcraft_doc::para_block).collect();
     d.last_section.page_h = page_h;
+    change(&mut d);
     lay(&d)
 }
 
 /// The closing rule of a border group that ends on a taller shared line stays in the page body: the
-/// line moves on when there is no room for the rule below it.
+/// line moves on when there is no room for the rule below it. A paragraph that only starts on that
+/// line, going on on the next page, leaves the box open.
 #[test]
 fn a_taller_shared_lines_closing_rule_stays_above_the_bottom_margin() {
     let margin = Document::from_text("").last_section.margin_bottom;
-    let (mut together, mut moved) = (0, 0);
-    for space in [1.0, 20.0] {
-        for h in 0..80 {
-            let page_h = 230.0 + h as f32;
-            let l = lay_shared_box("Beta", space, page_h);
-            for (page, y) in horizontal_rules(&l) {
-                assert!(y <= page_h - margin + 0.01, "{space}pt, page of {page_h}pt: a rule at {y} on page {page}");
+    let broken = format!("Beta{}more", wordcraft_doc::para::PAGE_BREAK);
+    let wraps = "Beta wraps ".repeat(12);
+    for text in ["Beta", &broken, &wraps] {
+        let (mut together, mut apart) = (0, 0);
+        for space in [1.0, 20.0] {
+            for h in 0..80 {
+                let page_h = 230.0 + h as f32;
+                let l = lay_shared_box(text, space, page_h, |d| {
+                    d.para_mut(StoryRef::Body, &Path::top(4)).unwrap().props.widow_control = Some(false);
+                });
+                let rules = horizontal_rules(&l);
+                for (page, y) in &rules {
+                    assert!(*y <= page_h - margin + 0.01, "{text} {space}pt, page of {page_h}pt: a rule at {y} on page {page}");
+                }
+                let first = pieces_of(&l, 4)[0];
+                if first.0 == 0 && pieces_of(&l, 4).len() > 1 {
+                    assert_eq!(rules.iter().filter(|r| r.0 == 0).count(), 1, "{text} {space}pt, page of {page_h}pt: {rules:?}");
+                }
+                *(if first.0 == 0 { &mut together } else { &mut apart }) += 1;
             }
-            *(if l.pages.len() == 1 { &mut together } else { &mut moved }) += 1;
         }
+        assert!(together > 0 && apart > 0, "{text}: {together} starting on the first page, {apart} on the second");
     }
-    assert!(together > 0 && moved > 0, "{together} on one page, {moved} on two");
+}
+
+/// A kept paragraph that ends its border group on the line it shares counts the closing rule below
+/// it: it moves on with the next one when that one doesn't fit below the rule.
+#[test]
+fn a_kept_paragraph_ending_its_box_on_a_shared_line_stays_with_the_next() {
+    let (mut first, mut second) = (0, 0);
+    // From a page that holds the two on their own.
+    for page_h in 250..370u16 {
+        let l = lay_shared_box("Beta", 20.0, f32::from(page_h), |d| {
+            d.para_mut(StoryRef::Body, &Path::top(4)).unwrap().props.keep_next = Some(true);
+            d.body.push(wordcraft_doc::para_block(ruled_para("After", None)));
+        });
+        let (kept, after) = (pieces_of(&l, 4)[0].0, pieces_of(&l, 5)[0].0);
+        assert_eq!(kept, after, "page of {page_h}pt");
+        *(if kept == 0 { &mut first } else { &mut second }) += 1;
+    }
+    assert!(first > 0 && second > 0, "{first} on the first page, {second} on the second");
 }
 
 /// The sides and shading of a border group run on without a gap past a taller shared line when the
 /// second paragraph goes on below it.
 #[test]
 fn a_taller_wrapped_member_on_a_shared_line_leaves_no_gap_in_its_box() {
-    let l = lay_shared_box(&"Beta wraps ".repeat(30), 1.0, 792.0);
+    let l = lay_shared_box(&"Beta wraps ".repeat(30), 1.0, 792.0, |_| {});
     let rules: Vec<f32> = horizontal_rules(&l).into_iter().map(|r| r.1).collect();
     assert_eq!((l.pages.len(), rules.len()), (1, 2), "{rules:?}");
     let covered = |mut spans: Vec<(f32, f32)>| {
