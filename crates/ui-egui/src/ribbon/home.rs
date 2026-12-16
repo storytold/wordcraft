@@ -67,27 +67,34 @@ const BULLETS: [&str; 7] = ["•", "○", "▪", "◆", "➢", "✓", "–"];
 
 /// Change List Level › and Define New Bullet… at the foot of the Bullets drop-down (#2786).
 /// Change List Level is for a paragraph in a list of its own numbering, the one `para.listLevel`
-/// changes (a style's numbering it leaves alone).
-fn bullet_list_items(ui: &mut Ui, app: &mut WordApp) {
+/// changes (a style's numbering it leaves alone), whose list defines a level to move to.
+fn bullet_list_items(ui: &mut Ui, menu: &mut BodyCx<'_>, app: &mut WordApp) {
     Divider::horizontal().show(ui);
-    let in_list = app.session.doc.para_at(&app.session.sel.focus).and_then(|p| p.props.numbering).is_some_and(|n| n.num != 0);
-    Menu::submenu_row_enabled(ui, tl!("Change List Level").to_string(), in_list, |ui, cx| {
-        list_level_tiles(ui, app);
-        let _ = cx;
-    });
+    let numbering = app.session.doc.para_at(&app.session.sel.focus).and_then(|p| p.props.numbering).filter(|n| n.num != 0);
+    // A damaged file can point at a list with no definition: nothing to show then.
+    let in_list = numbering.is_some_and(|n| (0..9u8).any(|k| app.session.doc.numbering.level(n.num, k).is_some()));
+    let mut picked = false;
+    Menu::submenu_row_enabled(ui, tl!("Change List Level").to_string(), in_list, |ui, _| picked |= list_level_tiles(ui, app));
+    // A submenu's own close leaves the Bullets menu open: a pick closes the menu, and the submenu with it.
+    if picked {
+        menu.request_close();
+        // The paragraph keeps the caret: the page takes the keyboard back, as after a Bullet Library pick.
+        app.canvas.focus_page(ui.ctx());
+    }
     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "defineBullet"}))).label(tl!("Define New Bullet…").to_string()).show(ui);
 }
 
 /// Change List Level ›: a tile per level the caret's list defines, its bullet or number at its
 /// aligned-at position and a grey line from its text indent, each level further in; the
-/// caret's level is marked. A click runs `para.listLevel`. A level the list doesn't define has no
-/// tile: a paragraph moved there would lose its label.
-pub(super) fn list_level_tiles(ui: &mut Ui, app: &mut WordApp) {
+/// caret's level is marked. A click runs `para.listLevel` and gives true, for the menu to close.
+/// A level the list doesn't define has no tile: a paragraph moved there would lose its label.
+pub(super) fn list_level_tiles(ui: &mut Ui, app: &mut WordApp) -> bool {
     let t = Tokens::get(ui.ctx());
     let doc = &app.session.doc;
     // The paragraph's own list, the one `para.listLevel` changes.
-    let Some(n) = doc.para_at(&app.session.sel.focus).and_then(|p| p.props.numbering).filter(|n| n.num != 0) else { return };
-    // (label and its formatting, alignment, aligned-at and text positions in points) per level.
+    let Some(n) = doc.para_at(&app.session.sel.focus).and_then(|p| p.props.numbering).filter(|n| n.num != 0) else { return false };
+    // Per level: its index, label, the label's formatting, its alignment, and the aligned-at and
+    // text positions in points, then its suffix.
     let levels: Vec<_> = (0..9u8)
         .filter_map(|k| {
             let def = doc.numbering.level(n.num, k)?.clone();
@@ -101,12 +108,14 @@ pub(super) fn list_level_tiles(ui: &mut Ui, app: &mut WordApp) {
         .collect();
     let enabled = app.session.why_disabled("para.listLevel").is_none();
     let (w, h) = (200.0, 28.0);
-    // Scaled so the deepest level still has room for its line.
-    let deepest = levels.iter().map(|l| l.4).fold(0.0f32, f32::max);
+    // Scaled so the deepest level, its text line as well as its label, still has room.
+    let deepest = levels.iter().map(|l| l.4.max(l.5)).fold(0.0f32, f32::max);
     let scale = if deepest > 0.0 { ((w - 64.0) / deepest).min(0.6) } else { 0.6 };
-    let page = Color32::WHITE;
+    // A disabled tile keeps its shape in the interface's disabled colours.
+    let line = if enabled { t.page_line } else { t.text_disabled };
     ui.spacing_mut().item_spacing.y = 1.0;
     let ppp = ui.ctx().pixels_per_point();
+    let mut picked = false;
     for (k, label, chr, align, at, text_at, suffix) in levels {
         let name = format!("{} {}", tl!("Level"), k + 1);
         let (outer, resp) = ui.allocate_exact_size(vec2(w, h), if enabled { Sense::click() } else { Sense::hover() });
@@ -117,8 +126,12 @@ pub(super) fn list_level_tiles(ui: &mut Ui, app: &mut WordApp) {
         } else if resp.hovered() && enabled {
             ui.painter().rect_filled(outer, 3.0, t.hover);
         }
+        // The keyboard's tile, which Enter runs.
+        if resp.has_focus() {
+            ui.painter().rect_stroke(outer, 3.0, Stroke::new(2.0, t.text), StrokeKind::Inside);
+        }
         let tile = outer.shrink(3.0);
-        ui.painter().rect(tile, 1.0, page, Stroke::new(1.0, t.border_strong), StrokeKind::Inside);
+        ui.painter().rect(tile, 1.0, t.page, Stroke::new(1.0, if enabled { t.border_strong } else { t.border }), StrokeKind::Inside);
         let left = tile.left() + 6.0;
         let x_of = |v: f32| left + (v * scale).clamp(0.0, tile.width() - 40.0);
         let y = tile.center().y;
@@ -130,13 +143,25 @@ pub(super) fn list_level_tiles(ui: &mut Ui, app: &mut WordApp) {
             let gw = r.width().max(1.0);
             let gh = r.height().max(1.0);
             let sized = wordcraft_doc::props::CharProps { size: Some(gh * 0.7), ..chr.clone() };
-            let key = format!("list-level-glyph:{label}:{sized:?}:{gw}:{gh}:{ppp}");
+            let key = format!("list-level-glyph:{label}:{sized:?}:{align:?}:{gw}:{gh}:{ppp}:{}", t.dark);
             let tex = TextureCache::texture(ui.ctx(), key, || {
-                crate::previews::glyph_image(&label, &sized, (gw, gh, ppp), false)
-                    .unwrap_or_else(|| egui::ColorImage::new([1, 1], vec![Color32::TRANSPARENT]))
+                // The label sits at the edge of its box that its alignment names, so it is drawn at its aligned-at position.
+                let edge = match align {
+                    Align::Center => Align::Center,
+                    Align::Right => Align::Right,
+                    _ => Align::Left,
+                };
+                let img = crate::previews::glyph_image_aligned(&label, &sized, (gw, gh, ppp), false, edge);
+                let mut img = img.unwrap_or_else(|| egui::ColorImage::new([1, 1], vec![Color32::TRANSPARENT]));
+                // The page tint of the galleries, so the tile isn't the brightest thing on a dark interface.
+                if t.dark {
+                    crate::previews::dim(&mut img);
+                }
+                img
             });
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            ui.painter().image(tex, r, uv, Color32::WHITE);
+            let tint = if enabled { Color32::WHITE } else { Color32::WHITE.gamma_multiply(0.45) };
+            ui.painter().image(tex, r, uv, tint);
             text_x = match suffix {
                 LevelSuffix::Tab => x_of(text_at).max(r.right() + 2.0),
                 LevelSuffix::Space => r.right() + 3.0,
@@ -145,13 +170,14 @@ pub(super) fn list_level_tiles(ui: &mut Ui, app: &mut WordApp) {
         }
         let bar = Rect::from_min_max(pos2(text_x, y - 2.0), pos2(tile.right() - 6.0, y + 2.0));
         if bar.width() > 0.0 {
-            ui.painter().rect_filled(bar, 1.0, Color32::from_gray(if on { 150 } else { 205 }));
+            ui.painter().rect_filled(bar, 1.0, if on && enabled { t.accent } else { line });
         }
         if resp.clicked() {
             let _ = app.run("para.listLevel", json!({"level": k}));
-            ui.close();
+            picked = true;
         }
     }
+    picked
 }
 
 /// Where a level tile draws its label, aligned at `x`. Bullets are one character; a number gets
@@ -192,7 +218,7 @@ fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         }
     }
     MenuItem::command(CommandRef::with_params("para.bullets", json!({"off": true}))).label(tl!("None").to_string()).show(ui);
-    bullet_list_items(ui, app);
+    bullet_list_items(ui, cx, app);
 }
 
 /// One Bullet Library tile. The interface fonts have no ➢, so its tile draws the arrowhead, scaled from the tile.

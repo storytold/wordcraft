@@ -194,9 +194,12 @@ fn change_list_level_tiles_name_mark_and_set_the_level() {
     let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("One\nTwo")), crate::Services::default());
     app.run("para.bullets", json!({"kind": "▪"})).unwrap();
     app.run("para.listLevel", json!({"level": 1})).unwrap();
-    let mut h = egui_kittest::Harness::builder()
-        .with_size(vec2(260.0, 400.0))
-        .build_ui_state(|ui, app: &mut WordApp| super::home::list_level_tiles(ui, app), app);
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(260.0, 400.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let _ = super::home::list_level_tiles(ui, app);
+        },
+        app,
+    );
     h.run_steps(2);
     let toggled = |h: &egui_kittest::Harness<'_, WordApp>, n: usize| h.get_by_label(&format!("Level {n}")).accesskit_node().toggled();
     for n in 1..=9 {
@@ -213,6 +216,48 @@ fn change_list_level_tiles_name_mark_and_set_the_level() {
     assert_eq!(toggled(&h, 4), Some(egui::accesskit::Toggled::True), "the tile now marks level 4");
 }
 
+/// Open the Bullets drop-down by its arrow, the split button's second node.
+fn open_bullets_menu(h: &mut Harness) {
+    let arrow = h.query_all(By::new().role(egui::accesskit::Role::Button).label("Bullets")).nth(1).expect("the Bullets menu arrow");
+    arrow.click();
+    crate::test_harness::frames(h, 3);
+}
+
+/// #2876 review: a click on a level tile in the real menu moves the paragraph and closes the menu,
+/// as a Bullet Library tile does; Change List Level is off for a list with no definition.
+#[test]
+fn change_list_level_tile_click_closes_the_menu() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("One")), crate::Services::default());
+    app.run("para.bullets", json!({"kind": "•"})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+    open_bullets_menu(&mut h);
+    click_row(&mut h, "Change List Level");
+    assert!(h.query_by_label("Level 4").is_some(), "the submenu shows its tiles");
+    click_row(&mut h, "Level 4");
+    let level = h.state().session.doc.para_at(&h.state().session.sel.focus).and_then(|p| p.props.numbering).map(|n| n.level);
+    assert_eq!(level, Some(3), "the paragraph moved to level 4");
+    assert!(h.query_by_label("Level 4").is_none(), "the menu closed");
+    assert!(h.query_all(menu_row("Change List Level")).next().is_none(), "with its parent");
+    assert_eq!(h.query_all(By::new().label("Bullet Library")).count(), 0, "and the Bullets menu");
+    let ctx = h.ctx.clone();
+    assert!(h.state().canvas.focused(&ctx), "the page has the keyboard back");
+}
+
+/// #2876 review: a paragraph whose list has no definition gets no Change List Level to open.
+#[test]
+fn change_list_level_is_off_without_a_list_definition() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("One")), crate::Services::default());
+    app.run("para.bullets", json!({"kind": "•"})).unwrap();
+    let doc_numbering = std::sync::Arc::make_mut(&mut app.session.doc.numbering);
+    doc_numbering.abstracts.clear();
+    doc_numbering.nums.iter_mut().for_each(|n| n.level_overrides.clear());
+    let mut h = tab_harness(app, "Home");
+    open_bullets_menu(&mut h);
+    let row = h.query_all(menu_row("Change List Level")).next().expect("the row is listed");
+    assert!(row.accesskit_node().is_disabled(), "nothing to move to");
+}
+
 /// #2876 review: a list that defines fewer than nine levels (a file's can) gets a tile per level
 /// it defines, not one for a level whose paragraphs would have no label.
 #[test]
@@ -221,9 +266,12 @@ fn change_list_level_shows_only_the_levels_the_list_defines() {
     let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("One")), crate::Services::default());
     app.run("para.numbering", json!({})).unwrap();
     std::sync::Arc::make_mut(&mut app.session.doc.numbering).abstracts.iter_mut().for_each(|a| a.levels.truncate(2));
-    let mut h = egui_kittest::Harness::builder()
-        .with_size(vec2(260.0, 400.0))
-        .build_ui_state(|ui, app: &mut WordApp| super::home::list_level_tiles(ui, app), app);
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(260.0, 400.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let _ = super::home::list_level_tiles(ui, app);
+        },
+        app,
+    );
     h.run_steps(2);
     for n in 1..=2 {
         assert!(h.query_by_label(&format!("Level {n}")).is_some(), "Level {n} has a tile");
@@ -246,7 +294,8 @@ fn level_tile_labels_get_room_for_every_number() {
         assert!(r.left() > tile.left() && r.right() < tile.right(), "{align:?} at {x}: inside the tile");
     }
     let bullet = super::home::label_rect("•", Align::Left, 9.0, tile);
-    assert_eq!((bullet.left(), bullet.width()), (9.0, 18.0), "a bullet keeps its place and size");
+    assert_eq!(bullet.left(), 9.0, "a bullet starts at its aligned-at position");
+    assert_eq!(bullet.width(), bullet.height(), "and a one-character label's box is as wide as the glyph is tall");
 }
 
 /// #2876 review: a level with no label (a "none" level with no text) draws its text line from
@@ -260,9 +309,12 @@ fn level_tiles_without_a_label_start_the_text_at_its_indent() {
             (l.format, l.text) = (wordcraft_doc::section::NumFormat::None, String::new());
         }
     }
-    let mut h = egui_kittest::Harness::builder()
-        .with_size(vec2(260.0, 400.0))
-        .build_ui_state(|ui, app: &mut WordApp| super::home::list_level_tiles(ui, app), app);
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(260.0, 400.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let _ = super::home::list_level_tiles(ui, app);
+        },
+        app,
+    );
     h.run_steps(2);
     // The grey text lines, top tile first.
     let mut bars: Vec<egui::Rect> = h
