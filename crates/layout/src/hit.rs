@@ -171,9 +171,19 @@ fn objects_in(items: &[Placed], index: usize) -> impl Iterator<Item = ObjectHit>
 fn by_drawing(cands: &mut [ObjectHit], lists: &[&[Placed]]) {
     // Each object's list and the place of its drawing in it (of its area when it has none).
     let (mut drawn, mut listed): (HashMap<Pos, (usize, usize)>, HashMap<Pos, (usize, usize)>) = Default::default();
+    // Each text box story's hosts: the box's page frame and its host's story and wrap. What a box
+    // holds is drawn with the box, in its host's layer, whatever its own wrap.
+    let mut hosts: HashMap<u32, Vec<(Rect, StoryRef, Wrap)>> = HashMap::new();
     for (l, items) in lists.iter().enumerate() {
         for (i, it) in items.iter().enumerate() {
             wordcraft_doc::work::steps(1);
+            if let Placed::Object { rect, story, text_box, wrap, group_boxes, .. } = it {
+                let boxes = text_box.map(|id| (*rect, id)).into_iter();
+                let boxes = boxes.chain(group_boxes.iter().map(|(r, id)| (Rect::new(rect.x + r.x, rect.y + r.y, r.w, r.h), *id)));
+                for (r, id) in boxes {
+                    hosts.entry(id).or_default().push((r, *story, *wrap));
+                }
+            }
             let (map, pos) = match it {
                 Placed::Image { story, path, off, .. } | Placed::Graphic { story, path, off, .. } => {
                     (&mut drawn, Pos { story: *story, path: path.clone(), off: *off })
@@ -187,11 +197,23 @@ fn by_drawing(cands: &mut [ObjectHit], lists: &[&[Placed]]) {
     }
     // Lower is nearer the top: the list, the layer (in front, in line, behind), then the drawing
     // backwards. An object in line with the text, or without a drawing, goes by its area's place.
+    // An object in a text box is drawn in the layer of the outermost box holding it (of the one
+    // over it, of a linked chain's).
+    let host_wrap = |o: &ObjectHit| {
+        let (mut story, mut wrap, centre) = (o.story, None, Point::new(o.rect.x + o.rect.w / 2.0, o.rect.y + o.rect.h / 2.0));
+        for _ in 0..hosts.len() {
+            let StoryRef::Part(id) = story else { break };
+            let Some(hs) = hosts.get(&id) else { break };
+            let Some(h) = hs.iter().find(|h| h.0.contains(centre)).or(hs.first()) else { break };
+            (story, wrap) = (h.1, Some(h.2));
+        }
+        wrap
+    };
     let key = |o: &ObjectHit| {
         let pos = o.pos();
         let area = listed.get(&pos).copied().unwrap_or_default();
         let at = drawn.get(&pos).copied().filter(|d| o.floating() && d.0 == area.0).unwrap_or(area);
-        let layer = if o.behind() {
+        let layer = if o.behind() || host_wrap(o) == Some(Wrap::BehindText) {
             2
         } else if o.floating() {
             0

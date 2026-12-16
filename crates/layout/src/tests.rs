@@ -24552,4 +24552,17 @@ fn a_click_picks_the_object_drawn_on_top() {
         let top = top.unwrap_or_else(|| panic!("{case}: drawn"));
         assert_eq!(l.object_at(0, x, y, 4.0).map(|o| o.pos()), Some(top), "{case}");
     }
+    // A shape in front of the text inside a text box behind it is drawn with the box, under a
+    // picture in line with the text over it: the picture is on top.
+    let mut d = Document::from_text("A\nB");
+    d.insert_object(&Pos::body(1, 1), picture(300.0, 300.0, Float { wrap: Wrap::Inline, ..Default::default() }), &Default::default()).unwrap();
+    let id = text_box(&mut d, 1, "x", 400.0, 400.0, Float { wrap: Wrap::BehindText, ..page_float(0.0, 0.0) });
+    let held = Pos { story: StoryRef::Part(id), path: Path::top(0), off: 1 };
+    d.insert_object(&held, picture(50.0, 50.0, page_float(150.0, 150.0)), &Default::default()).unwrap();
+    let l = lay(&d);
+    let rect = |pos: &Pos| l.object(pos, 0).map(|o| o.rect).unwrap_or_else(|| panic!("{pos:?} laid out"));
+    let (pic, shape) = (Pos::body(1, 1), rect(&held));
+    let (x, y) = (shape.x + shape.w / 2.0, shape.y + shape.h / 2.0);
+    assert!(rect(&pic).contains(wordcraft_geom::Point::new(x, y)), "the picture covers the shape: {:?} {shape:?}", rect(&pic));
+    assert_eq!(l.object_at(0, x, y, 4.0).map(|o| o.pos()), Some(pic));
 }
