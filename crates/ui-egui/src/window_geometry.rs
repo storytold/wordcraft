@@ -41,11 +41,16 @@ pub fn fit_on_screen(outer: egui::Rect, monitor: egui::Rect) -> Option<egui::Rec
     }
     let mut work = monitor;
     work.max.y -= craft::window::desktop::TASKBAR.min(monitor.height() / 2.0);
+    // Rounding can collapse a tiny monitor's work area.
+    if !finite(work) {
+        return None;
+    }
     if work.contains_rect(outer) {
         return None;
     }
     let size = outer.size().min(work.size());
-    let min = outer.min.clamp(work.min, work.max - size);
+    // Rounding can put `work.max - size` just below `work.min`; clamp panics on reversed bounds.
+    let min = outer.min.clamp(work.min, (work.max - size).max(work.min));
     Some(egui::Rect::from_min_size(min, size))
 }
 
@@ -75,6 +80,17 @@ mod tests {
         let off = window.translate(egui::vec2(3000.0, 0.0));
         let back = fit_on_screen(off, large).expect("off screen");
         assert!(large.contains_rect(back) && back.size() == off.size(), "{back:?}");
+
+        // Rounding at awkward coordinates: no zero-height result, no reversed clamp bounds.
+        let tiny = egui::Rect::from_min_max(egui::pos2(0.0, 1.0), egui::pos2(1.0, 1.000_000_1));
+        let outside = egui::Rect::from_min_max(egui::pos2(2.0, 0.0), egui::pos2(3.0, 1.0));
+        if let Some(r) = fit_on_screen(outside, tiny) {
+            assert!(r.width() > 0.0 && r.height() > 0.0, "{r:?}");
+        }
+        let offset = egui::Rect::from_min_max(egui::pos2(-0.1, 0.0), egui::pos2(2559.9, 1080.0));
+        let wide = egui::Rect::from_min_max(egui::pos2(-5000.0, 0.0), egui::pos2(1000.0, 600.0));
+        let fitted = fit_on_screen(wide, offset).expect("wider than the screen");
+        assert!(fitted.min.x >= offset.min.x && fitted.width() <= offset.width(), "{fitted:?}");
 
         for bad in [egui::Rect::NOTHING, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(f32::NAN, 1.0))] {
             assert_eq!(fit_on_screen(window, bad), None);
