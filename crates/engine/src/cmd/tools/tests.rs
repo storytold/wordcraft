@@ -3912,3 +3912,56 @@ fn compare_explicit_word_level_is_honoured_for_cjk_paragraphs() {
     assert!(inserted.contains("四"), "the revised paragraph is inserted as one word, got {inserted:?}");
     assert!(!unmarked.contains("会议"), "word level leaves no character-matched fragment unmarked, got {unmarked:?}");
 }
+
+/// A document saved as `.docx` bytes, base64, as a web page hands it over.
+fn docx_base64(doc: &Document) -> String {
+    crate::cmd::insert::base64_encode(&crate::io::save_bytes("doc.docx", doc).unwrap())
+}
+
+/// #10969: Compare and Combine take the revised document as bytes (`data`, with `path` only
+/// naming it), so a page with no file system compares a real document: a difference in
+/// formatting alone, which plain `text` can't carry, becomes a formatting change.
+#[test]
+fn compare_and_combine_take_the_revised_document_as_bytes() {
+    let mut rev = Document::from_text("Same words.");
+    rev.format_range(&rev.start_of(StoryRef::Body), &rev.end_of(StoryRef::Body), &|c| c.bold = Some(true)).unwrap();
+    let data = docx_base64(&rev);
+    for cmd in ["review.compare", "review.combine"] {
+        let mut s = Session::new(Document::from_text("Same words."));
+        let r = s.run(cmd, &json!({"path": "revised.docx", "data": data})).unwrap();
+        assert_eq!(r["changes"], 1, "{cmd}");
+        assert!(s.doc.revisions.iter().any(|x| x.kind == RevisionKind::Format), "{cmd}");
+    }
+}
+
+/// #10969: the original can come as bytes too (`originalData`, with `original` naming it): the
+/// result is that document with the revised one's differences, not the open one.
+#[test]
+fn compare_takes_the_original_document_as_bytes() {
+    let mut rev = Document::from_text("Same words.");
+    rev.format_range(&rev.start_of(StoryRef::Body), &rev.end_of(StoryRef::Body), &|c| c.bold = Some(true)).unwrap();
+    let mut s = Session::new(Document::from_text("Another document."));
+    let params = json!({"path": "revised.docx", "data": docx_base64(&rev), "original": "original.docx", "originalData": docx_base64(&Document::from_text("Same words."))});
+    let r = s.run("review.compare", &params).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Same words.");
+    assert_eq!(r["changes"], 1);
+    assert!(s.doc.revisions.iter().any(|x| x.kind == RevisionKind::Format));
+}
+
+/// #10969: bytes need a name that gives their format, and must be base64. Refused, the open
+/// document stays as it is.
+#[test]
+fn compare_refuses_bytes_without_a_name_or_not_base64() {
+    let data = docx_base64(&Document::from_text("Revised."));
+    for params in [
+        json!({"data": data}),
+        json!({"path": "revised.docx", "data": "not base64!"}),
+        json!({"text": "Revised.", "originalData": data}),
+        json!({"text": "Revised.", "original": "original.docx", "originalData": "not base64!"}),
+    ] {
+        let mut s = Session::new(Document::from_text("Open document."));
+        assert!(matches!(s.run("review.compare", &params), Err(CmdError::Params(_))), "{params}");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Open document.", "{params}");
+        assert!(s.doc.revisions.is_empty(), "{params}");
+    }
+}
