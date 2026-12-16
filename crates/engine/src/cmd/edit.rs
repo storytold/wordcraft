@@ -225,7 +225,9 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
 ///
 /// The copy goes on the clipboard whole or not at all: a copy whose HTML or RTF cannot be made
 /// is refused, and the clipboard keeps what it held.
-pub(crate) fn copy_result(s: &mut Session, f: Fragment, text: String) -> CmdResult {
+pub(crate) fn copy_result(s: &mut Session, mut f: Fragment, text: String) -> CmdResult {
+    // Pasted back into this document, a cut text box keeps its link (#10051).
+    f.source = Some(s.document_id());
     let mut d = f.to_document();
     d.styles = s.doc.styles.clone();
     // The copy's list paragraphs point at the document's list definitions; without them the HTML
@@ -535,6 +537,29 @@ struct Seg {
     mark: bool,
 }
 
+/// Restore paragraph separators in a regex capture; real newlines in the text stay soft breaks.
+fn regex_capture<'a>(hay: &'a str, segs: &[Seg], range: std::ops::Range<usize>) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    let text = hay.get(range.clone()).unwrap_or("");
+    if !text.contains('\n') {
+        return Cow::Borrowed(text);
+    }
+    let first = segs.partition_point(|seg| seg.hay < range.start);
+    let mut marks = segs[first..].iter().take_while(|seg| seg.hay < range.end).filter(|seg| seg.mark).peekable();
+    if marks.peek().is_none() {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut start = range.start;
+    for mark in marks {
+        out.push_str(&hay[start..mark.hay]);
+        out.push('\r');
+        start = mark.hay + 1;
+    }
+    out.push_str(&hay[start..range.end]);
+    Cow::Owned(out)
+}
+
 /// All matches of the find state in the current story. Text marked deleted by
 /// Track Changes is no longer part of the document, so the search reads each
 /// paragraph without it: a match lies within one stretch of live text, and word
@@ -577,7 +602,7 @@ fn search_matches(s: &Session, story: StoryRef, with_rep: bool, chain: bool) -> 
     let opts = find_opts(f);
     let c = find_pattern::compile(&f.query, &opts).map_err(CmdError::Params)?;
     let re = meta::Regex::builder()
-        .syntax(syntax::Config::new().case_insensitive(c.case_insensitive))
+        .syntax(syntax::Config::new().case_insensitive(c.case_insensitive).multi_line(opts.regex))
         .configure(meta::Config::new().nfa_size_limit(Some(1 << 20)))
         .build(&c.pattern)
         .map_err(|e| CmdError::Params(format!("bad pattern: {e}")))?;
@@ -592,8 +617,13 @@ fn search_matches(s: &Session, story: StoryRef, with_rep: bool, chain: bool) -> 
     // Paragraphs read as one text: consecutive siblings when the pattern spans paragraphs.
     let mut chunks: Vec<std::ops::Range<usize>> = Vec::new();
     for i in 0..paths.len() {
-        let joins =
-            c.spans_paras && i > 0 && paths.get(i - 1).zip(paths.get(i)).is_some_and(|(x, y)| x.parent() == y.parent() && x.last() + 1 == y.last());
+        let joins = c.spans_paras
+            && i > 0
+            && paths.get(i - 1).zip(paths.get(i)).is_some_and(|(x, y)| {
+                x.parent() == y.parent()
+                    && x.last() + 1 == y.last()
+                    && (!opts.regex || s.doc.para(story, x).is_some_and(|p| p.section.is_none() && p.mark.del.is_none()))
+            });
         match chunks.last_mut() {
             Some(r) if joins => r.end = i + 1,
             _ => chunks.push(i..i + 1),
@@ -633,7 +663,13 @@ fn search_matches(s: &Session, story: StoryRef, with_rep: bool, chain: bool) -> 
                     cuts.push(hay.len());
                 }
                 segs.push(Seg { hay: hay.len(), para: i, raw: p.text.len(), len: 1, mark: true });
-                hay.push(if p.section.is_some() { find_pattern::SECT_MARK } else { find_pattern::PARA_MARK });
+                hay.push(if opts.regex {
+                    '\n'
+                } else if p.section.is_some() {
+                    find_pattern::SECT_MARK
+                } else {
+                    find_pattern::PARA_MARK
+                });
             }
         }
         let pos_of = |x: usize, end: bool| -> Option<Pos> {
@@ -686,8 +722,11 @@ fn search_matches(s: &Session, story: StoryRef, with_rep: bool, chain: bool) -> 
                 .filter(|c| *c != find_pattern::SECT_MARK);
                 let quotes = if smart { find_pattern::Quotes::Smart { before } } else { find_pattern::Quotes::Straight };
                 let rep = pieces.as_ref().map(|pc| {
-                    let group = |n: usize| caps.get_group(n).and_then(|g| hay.get(g.range())).map(str::to_string);
-                    find_pattern::expand(pc, found, &group, &s.clipboard_text, quotes)
+                    let captured = |range| {
+                        if opts.regex { regex_capture(&hay, &segs, range) } else { std::borrow::Cow::Borrowed(hay.get(range).unwrap_or("")) }
+                    };
+                    let group = |n: usize| caps.get_group(n).map(|g| captured(g.range()).into_owned());
+                    find_pattern::expand(pc, &captured(m.range()), &group, &s.clipboard_text, quotes)
                 });
                 let keep = smart && rep.as_deref().is_some_and(|r| find_pattern::already_curled(found, r));
                 let stays = if keep { found } else { rep.as_deref().unwrap_or(found) };
@@ -875,6 +914,13 @@ fn replace_stories(s: &Session) -> Vec<StoryRef> {
 /// content in any story stops it before anything changes.
 fn replace_all(s: &mut Session, v: &Value) -> CmdResult {
     need_query(s, v)?;
+    if let Some(key) = v.as_object().and_then(|params| {
+        let known =
+            ["text", "with", "matchCase", "wholeWord", "regex", "wildcards", "special", "matchPrefix", "matchSuffix", "ignorePunct", "ignoreSpace"];
+        params.keys().find(|key| !known.contains(&key.as_str()))
+    }) {
+        return Err(CmdError::Params(format!("unknown parameter `{key}`")));
+    }
     read_opts(s, v);
     let mut found = Vec::new();
     // A protected document only lets the editable regions change: matches elsewhere (in a header,
