@@ -996,6 +996,81 @@ fn formatting_is_tracked_while_tracking_changes() {
     assert!(body_para(&s).props_of_char(6).fmt_change.is_some(), "explicit Not Bold and 11 pt differ from inherited");
 }
 
+/// #10655: a whole-document font change appears once per paragraph, including empty cells.
+#[test]
+fn tracked_font_groups_matching_paragraph_marks_in_the_list_and_balloons() {
+    use wordcraft_doc::StoryRef;
+
+    let mut s = Session::new(Document::from_text("One\nTwo\nThree"));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.table", &json!({"rows": 3, "cols": 3})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("select.all", &json!({})).unwrap();
+    s.run("format.font", &json!({"eastAsia": "SimSun"})).unwrap();
+    let paths = s.doc.para_paths(StoryRef::Body);
+    let list = s.run("review.changes", &json!({})).unwrap();
+    let listed = list.as_array().unwrap();
+    assert_eq!(listed.len(), paths.len(), "{list}");
+    for (change, path) in listed.iter().zip(&paths) {
+        assert_eq!(change["start"]["path"], json!(path));
+        assert_eq!(change["end"]["path"], json!(path));
+        assert_eq!(change["text"], s.doc.para(StoryRef::Body, path).unwrap().text);
+    }
+    let balloons = super::format_changes(&s);
+    assert_eq!(balloons.into_iter().map(|(pos, _, _)| pos.path).collect::<Vec<_>>(), paths);
+}
+
+/// A navigated change owns the mark's matching formatting, but not a tracked deletion of the break.
+#[test]
+fn tracked_font_navigation_resolves_text_and_mark_without_joining_paragraphs() {
+    use wordcraft_doc::{Path, Pos, Revision, RevisionKind, StoryRef};
+
+    for accept in [true, false] {
+        let mut s = Session::new(Document::from_text("First\nSecond"));
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("select.all", &json!({})).unwrap();
+        s.run("format.font", &json!({"eastAsia": "SimSun"})).unwrap();
+        let deletion = s.doc.revisions.len() as u32;
+        s.doc.revisions.push(Revision::new(RevisionKind::Delete, "Editor", ""));
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark.del = Some(deletion);
+        s.run("caret.docStart", &json!({})).unwrap();
+        s.run("review.nextChange", &json!({})).unwrap();
+        assert_eq!(s.sel.ordered(), (Pos::body(0, 0), Pos::body(0, 5)));
+        s.run(if accept { "review.acceptAndNext" } else { "review.rejectAndNext" }, &json!({})).unwrap();
+        let p = body_para(&s);
+        for c in [p.props_of_char(0), &p.mark] {
+            assert!(c.fmt_change.is_none());
+            assert_eq!(c.font_ea.as_deref(), accept.then_some("SimSun"));
+        }
+        assert_eq!(p.mark.del, Some(deletion));
+        assert_eq!(s.sel.ordered(), (Pos::body(0, 5), Pos::body(1, 0)));
+        assert!(s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().mark.fmt_change.is_some());
+    }
+}
+
+/// Equal displayed properties alone do not identify a revision, and one revision can set different properties.
+#[test]
+fn tracked_font_keeps_a_distinct_mark_change_separate() {
+    use wordcraft_doc::{Path, Revision, RevisionKind, StoryRef};
+
+    let mut s = Session::new(Document::from_text("Text"));
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("select.all", &json!({})).unwrap();
+    s.run("format.font", &json!({"eastAsia": "SimSun"})).unwrap();
+    let other = s.doc.revisions.len() as u32;
+    s.doc.revisions.push(Revision::new(RevisionKind::Format, "Other", ""));
+    let mark = &mut s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark;
+    mark.bold = Some(true);
+    assert_eq!(super::format_changes(&s).len(), 2);
+    let mark = &mut s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark;
+    mark.bold = None;
+    mark.fmt_change.as_mut().unwrap().rev = other;
+    let list = s.run("review.changes", &json!({})).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list[1]["author"], "Other");
+    assert_eq!(list[1]["start"], list[1]["end"]);
+}
+
 /// #41: rejecting restores the formatting before the change; accepting keeps the new
 /// formatting and drops the record. Both find formatting changes at the caret too.
 #[test]
