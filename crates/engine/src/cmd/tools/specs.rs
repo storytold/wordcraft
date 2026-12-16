@@ -261,7 +261,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let block = crate::cmd::page::section_end_of_focus(s);
             let sect = s.doc.section_mut(block);
             crate::cmd::page::set_hf_distances(sect, v);
-            Ok(json!({"header": sect.header, "footer": sect.footer}))
+            Ok(json!({"header": sect.header, "footer": sect.footer, "headerGap": sect.header_gap, "footerGap": sect.footer_gap}))
         })
         .params(r#"{"header"?: pt, "footer"?: pt, "headerGap"?: pt, "footerGap"?: pt} (the caret's section; 0 to the page height, as layout.margins takes them)"#),
         CommandSpec::new("table.cellMargins", "Cell Margins", "Table Layout › Alignment", |s, v| {

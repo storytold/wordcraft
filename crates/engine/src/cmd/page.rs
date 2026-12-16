@@ -588,10 +588,23 @@ fn margins(s: &mut Session, v: &Value) -> CmdResult {
     };
     let gutter = p::f32(v, "gutter").map(|g| g.max(0.0));
     // Without a side or a preset (only distances, gutter or `mirror`), the sections keep their
-    // own margins instead of taking the caret section's.
-    let sides = preset.is_some() || ["top", "bottom", "left", "right"].iter().any(|k| v.get(*k).is_some());
-    let cur = sect(s);
-    if !margins_fit((cur.page_w, cur.page_h), (t.abs(), b.abs(), l, r), gutter.unwrap_or(cur.gutter)) {
+    // own margins instead of taking the caret section's. A gutter then has to fit each section's
+    // own margins; distances alone change no margin, so they are not checked against them.
+    let sides = preset.is_some() || ["top", "bottom", "left", "right"].iter().any(|k| p::f32(v, k).is_some());
+    let fits = if sides {
+        let cur = sect(s);
+        margins_fit((cur.page_w, cur.page_h), (t.abs(), b.abs(), l, r), gutter.unwrap_or(cur.gutter))
+    } else if let Some(g) = gutter {
+        let ends = selected_section_ends(s);
+        s.doc
+            .sections()
+            .iter()
+            .filter(|(end, _)| ends.contains(end))
+            .all(|(_, x)| margins_fit((x.page_w, x.page_h), (x.margin_top.abs(), x.margin_bottom.abs(), x.margin_left, x.margin_right), g))
+    } else {
+        true
+    };
+    if !fits {
         return Err(CmdError::Params("margins leave no room for text".into()));
     }
     // A preset picks mirrored or not, as does `mirror` (Page Setup's Multiple pages); plain numbers
@@ -618,7 +631,7 @@ fn margins(s: &mut Session, v: &Value) -> CmdResult {
 /// page height as [`validate_section`] clamps the distances. One left out keeps its value. Margins
 /// and Header & Footer's Position both set them here, so they share one range.
 pub(crate) fn set_hf_distances(x: &mut SectionProps, v: &Value) {
-    let page_h = x.page_h;
+    let page_h = x.page_h.max(0.0);
     for (k, field) in [("header", &mut x.header), ("footer", &mut x.footer), ("headerGap", &mut x.header_gap), ("footerGap", &mut x.footer_gap)] {
         if let Some(d) = p::f32(v, k) {
             *field = d.clamp(0.0, page_h);

@@ -930,7 +930,7 @@ fn two_sections_selected() -> Session {
 #[test]
 fn margins_set_header_and_footer_distances_in_every_selected_section() {
     let mut s = two_sections_selected();
-    s.run("layout.margins", &json!({"header": 400.0, "headerGap": 12.0})).unwrap();
+    s.run("layout.margins", &json!({"header": 400.0, "headerGap": 12.0, "top": null})).unwrap();
     let got: Vec<(f32, f32, f32, f32)> = s.doc.sections().iter().map(|(_, x)| (x.header, x.footer, x.header_gap, x.margin_left)).collect();
     assert_eq!(got, vec![(400.0, 25.0, 12.0, 100.0), (400.0, 35.0, 12.0, 50.0)], "both sections, footers and margins kept");
     s.run("layout.margins", &json!({"footer": 5000.0, "footerGap": 9999.0, "headerGap": -3.0})).unwrap();
@@ -938,11 +938,35 @@ fn margins_set_header_and_footer_distances_in_every_selected_section() {
     assert!(got.iter().all(|(f, gap, hgap, h)| f == h && gap == h && *hgap == 0.0), "clamped to each page and to 0: {got:?}");
 }
 
-/// #11080: Header & Footer's Position takes the same range as Margins: up to the page height.
+/// #11080: a gutter given without margins goes to every selected section, so each one's own
+/// margins must leave text room with it. Distances alone change no margin and are not refused
+/// for margins that already leave less room than Margins asks for.
+#[test]
+fn margins_check_each_section_for_a_gutter_and_none_for_distances_alone() {
+    let mut s = two_sections_selected();
+    let first = s.doc.sections()[0].0;
+    let x = s.doc.section_mut(first);
+    (x.margin_left, x.margin_right) = (240.0, 240.0);
+    let before: Vec<SectionProps> = s.doc.sections().iter().map(|(_, x)| (*x).clone()).collect();
+    assert!(s.run("layout.margins", &json!({"gutter": 150.0})).is_err(), "section 1 would have no text room");
+    assert!(s.doc.sections().iter().map(|(_, x)| (*x).clone()).eq(before), "nothing changed");
+    let mut s = doc();
+    let x = &mut s.doc.last_section;
+    (x.page_w, x.page_h, x.margin_top, x.margin_bottom, x.margin_left, x.margin_right) = (7.2, 7.2, 0.0, 0.0, 0.0, 0.0);
+    s.run("layout.margins", &json!({"header": 3.0})).unwrap();
+    assert_eq!(s.doc.last_section.header, 3.0);
+}
+
+/// #11080: Header & Footer's Position takes the same range as Margins: up to the page height,
+/// and a header with its spacing that far down still lays out.
 #[test]
 fn header_position_reaches_past_300_points_up_to_the_page() {
     let mut s = doc();
-    s.run("hf.position", &json!({"header": 400.0, "footer": 5000.0})).unwrap();
-    let x = &s.doc.last_section;
-    assert_eq!((x.header, x.footer), (400.0, x.page_h));
+    s.run("insert.header", &json!({"text": "Head"})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    let r = s.run("hf.position", &json!({"header": 400.0, "footer": 5000.0, "headerGap": 5000.0})).unwrap();
+    let x = s.doc.last_section.clone();
+    assert_eq!((x.header, x.footer, x.header_gap), (400.0, x.page_h, x.page_h));
+    assert_eq!((r["header"].as_f64(), r["headerGap"].as_f64()), (Some(400.0), Some(f64::from(x.page_h))));
+    assert!(!s.layout().pages.is_empty());
 }
