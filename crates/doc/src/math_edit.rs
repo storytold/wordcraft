@@ -1095,6 +1095,23 @@ fn unbalanced(nodes: &[MNode], depth: usize) -> bool {
     })
 }
 
+/// Whether linear text closes a bracket it doesn't open (`+c)` on a line whose bracket opened on
+/// the line before).
+fn closes_unopened(s: &str) -> bool {
+    let mut depth = 0usize;
+    for c in s.chars() {
+        if crate::math_linear::closer(c).is_some() {
+            depth += 1;
+        } else if crate::math_linear::is_closer(c) {
+            let Some(d) = depth.checked_sub(1) else {
+                return true;
+            };
+            depth = d;
+        }
+    }
+    false
+}
+
 /// Build up the linear text before the caret in its argument (`latex`: read it as LaTeX).
 /// After a manual line break it starts no earlier than the run carrying the break, and the run built first takes
 /// that break (a line that would start with a structure is left as typed).
@@ -1133,8 +1150,12 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
         return None;
     }
     let text = to_linear(&region);
-    // Text the parser would not read all of is left as typed rather than cut short.
-    if (!latex && !builds(&text)) || text.chars().nth(crate::math_linear::MAX_PARSE_CHARS).is_some() {
+    // Text the parser would not read all of is left as typed rather than cut short, and so is a
+    // line after a break that closes a bracket opened before the break.
+    if (!latex && !builds(&text))
+        || text.chars().nth(crate::math_linear::MAX_PARSE_CHARS).is_some()
+        || (!latex && broken.is_some() && closes_unopened(&text))
+    {
         tidy(root);
         return None;
     }
@@ -1744,6 +1765,23 @@ mod tests {
         let end = MathPos::new(vec![], units(&eq));
         build_up(&mut eq, &end, false).expect("builds after the formatted run");
         assert_eq!(eq.get(..2), Some(&[MNode::Run(MRun { brk: Some(1), ..MRun::new("=a") }), MNode::Run(red)][..]), "{eq:#?}");
+        assert!(matches!(eq.last(), Some(MNode::Frac { .. })), "{eq:#?}");
+    }
+
+    /// A bracket opened before a manual break and closed after it is left as typed: what follows
+    /// the break alone has no opening bracket for it.
+    #[test]
+    fn build_up_after_a_break_leaves_a_bracket_opened_before_it() {
+        let mut eq = vec![MNode::Run(MRun::new("(a+b")), MNode::Run(MRun { brk: Some(1), ..MRun::new("+c") })];
+        let end = MathPos::new(vec![], units(&eq));
+        let p = insert_text(&mut eq, &end, ")/d", TypeStyle::default());
+        let typed = eq.clone();
+        assert_eq!(build_up(&mut eq, &p, false), None);
+        assert_eq!(eq, typed, "{}", lin(&eq));
+        // Brackets opened and closed after the break still build.
+        let mut eq = vec![MNode::Run(MRun::new("(a+b")), MNode::Run(MRun { brk: Some(1), ..MRun::new("+(c+e)/d") })];
+        let end = MathPos::new(vec![], units(&eq));
+        build_up(&mut eq, &end, false).expect("builds after the break");
         assert!(matches!(eq.last(), Some(MNode::Frac { .. })), "{eq:#?}");
     }
 

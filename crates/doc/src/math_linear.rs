@@ -79,7 +79,8 @@ pub fn closer(c: char) -> Option<char> {
     })
 }
 
-fn is_closer(c: char) -> bool {
+/// Whether `c` closes a bracket.
+pub(crate) fn is_closer(c: char) -> bool {
     matches!(c, ')' | ']' | '}' | '⟩' | '〉' | '⌉' | '⌋' | '⟧' | '〗' | '┤')
 }
 
