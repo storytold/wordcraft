@@ -1016,6 +1016,31 @@ fn insert_fragment_remaps_drawing_ids_and_connectors() {
     assert_eq!(pairs.iter().filter(|(id, _)| *id == 1).count(), 1, "the destination keeps id 1: {pairs:?}");
 }
 
+/// #8168: a connector binds to a shape in another paragraph of the same fragment.
+#[test]
+fn insert_fragment_remaps_connector_across_paragraphs() {
+    let mut d = doc(&["destination"]);
+    let dest = drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, dest, &CharProps::default()).unwrap();
+
+    let source = drawn_shape(ShapeKind::Rectangle, ShapeExtra { id: 1, ..Default::default() }, None);
+    let connector = drawn_shape(ShapeKind::StraightConnector, ShapeExtra { start: Some(ConnEnd { id: 1, site: 0 }), ..Default::default() }, None);
+    let mut first = Paragraph::new();
+    first.insert_object(0, source, &CharProps::default()).unwrap();
+    let mut second = Paragraph::new();
+    second.insert_object(0, connector, &CharProps::default()).unwrap();
+    let frag = Fragment { blocks: vec![Block::Para(first), Block::Para(second)], ..Default::default() };
+
+    d.insert_fragment(&Pos::body(0, 0), &frag).unwrap();
+
+    let pairs = body_shapes(&d);
+    // insert_fragment puts the copy before the destination: [inserted shape, connector, dest].
+    let inserted = pairs.first().expect("the inserted shape").0;
+    let glued = pairs.get(1).and_then(|p| p.1).expect("the inserted connector's glued end");
+    assert_ne!(inserted, 1, "the inserted shape gets a fresh id: {pairs:?}");
+    assert_eq!(glued, inserted, "the connector in the next paragraph follows the inserted shape: {pairs:?}");
+}
+
 /// #8168: a shape and connector inside a group are remapped together.
 #[test]
 fn insert_fragment_remaps_drawing_ids_in_nested_groups() {
