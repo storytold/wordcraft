@@ -50,8 +50,9 @@ fn panic_after_set_as_default_never_writes_the_template() {
         let e = s.run(id, &params).unwrap_err().to_string();
         assert!(e.contains("injected after-command panic"), "{id}: {e}");
         assert_eq!(store.get(), kept, "{id}: the template is as it was");
+        assert!(s.pending_template.is_empty(), "{id}: nothing was left queued");
         run(&mut s, "text.insert", json!({"text": "x"}));
-        assert_eq!(store.get(), kept, "{id}: nothing was left queued");
+        assert_eq!(store.get(), kept, "{id}: the next command writes no template");
         run(&mut s, "edit.undo", json!({}));
     }
     assert_eq!(s.doc.styles, styles);
@@ -231,7 +232,7 @@ fn panic_after_a_find_in_a_selection_keeps_the_one_before() {
 }
 
 /// Close fails after its work, alone or as a macro's step: the app isn't asked to close, and what
-/// it was asked for before stays.
+/// it was asked for before stays, also when the queue is full and Close pushed out the oldest.
 #[test]
 fn panic_after_close_asks_for_no_close() {
     let mut s = Session::new(Document::from_text("Text"));
@@ -243,6 +244,15 @@ fn panic_after_close_asks_for_no_close() {
         PANIC_AFTER_COMMAND.with(|f| f.set(true));
         assert!(s.run(id, &json!({})).is_err(), "{id}");
         assert_eq!(s.ui_requests, [json!({"open": "font"})], "{id}");
+    }
+    for i in 0..crate::doc_state::MAX_UI_REQUESTS {
+        s.push_ui_request(json!({"request": i}));
+    }
+    let full = s.ui_requests.clone();
+    for id in ["file.close", "test.closeStep"] {
+        PANIC_AFTER_COMMAND.with(|f| f.set(true));
+        assert!(s.run(id, &json!({})).is_err(), "{id}");
+        assert_eq!(s.ui_requests, full, "{id}");
     }
 }
 

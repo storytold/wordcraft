@@ -300,7 +300,7 @@ impl Session {
         self.prefs.default_language = before.default_language;
         // Nor may what it asked the front end for still happen (Close, a dialog).
         if succeeded {
-            self.ui_requests.truncate(before.ui_requests);
+            self.ui_requests = before.ui_requests;
         }
         // Quick Parts aren't part of the document (the Spike).
         if let Some(blocks) = before.blocks {
@@ -775,8 +775,8 @@ struct Before {
     pictures: Pictures,
     /// The results of a Find in a selection: an edit can clear them, not only move their bounds.
     find: Option<StashedResults>,
-    /// How many requests the front end had waiting.
-    ui_requests: usize,
+    /// The requests waiting for the front end: one more can push out or replace an earlier one.
+    ui_requests: Vec<Value>,
     /// Quick Parts, for the commands that can change them.
     blocks: Option<std::collections::BTreeMap<String, Fragment>>,
     md: Option<MdSnapshot>,
@@ -833,7 +833,7 @@ impl Before {
             merge: (s.merge.record, s.merge.preview),
             pictures: (s.originals.clone(), s.picture_looks.clone()),
             find: s.find.scoped_results(),
-            ui_requests: s.ui_requests.len(),
+            ui_requests: s.ui_requests.clone(),
             blocks: None,
             md: None,
             replaced: None,
