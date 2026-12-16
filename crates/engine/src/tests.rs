@@ -7969,15 +7969,14 @@ fn copied_shape_is_a_picture_in_html_and_rtf_and_a_shape_when_pasted_back() {
     assert!(html.contains("<img"), "{html}");
     let img = first_png_of_html(html);
     assert!(img.width() > 0 && img.height() > 0);
-    // The picture has the shape's proportions (100 x 40) and its fill.
-    assert_eq!(img.width() * 40, img.height() * 100);
+    // Default 1.0 pt outline adds 0.5 pt overhang on each side (101 x 41 at 2x = 202 x 82).
+    assert_eq!((img.width(), img.height()), (202, 82));
     assert!(img.pixels().any(|p| p.0[..3] == [0xFF, 0, 0]));
-    // Shown at the shape's size: 100 x 40 points, CSS pixels in the attributes.
     let attr = |name: &str| -> f32 {
         let at = html.find(&format!("{name}=\"")).unwrap() + name.len() + 2;
         html[at..].split('"').next().unwrap().parse().unwrap()
     };
-    assert!((attr("width") * 40.0 - attr("height") * 100.0).abs() < 100.0, "{html}");
+    assert!((attr("width") * 41.0 - attr("height") * 101.0).abs() < 100.0, "{html}");
     let rtf = r["rtf"].as_str().unwrap();
     assert!(rtf.contains("\\pict") && rtf.contains("\\pngblip"), "{rtf}");
 
@@ -8041,6 +8040,163 @@ fn copied_rotated_shape_and_zero_height_connector_render_into_html() {
     let html = run(&mut s, "edit.copy", json!({}))["html"].as_str().unwrap().to_string();
     let img = first_png_of_html(&html);
     assert!(img.width() > img.height() && img.pixels().any(|p| p.0[..3] == [0, 0, 0xFF]));
+}
+
+/// Copying a shape ignores the document's watermark, page colour, and page picture (#3146).
+#[test]
+fn copied_shape_ignores_watermark_and_page_picture() {
+    let mut s = s();
+    let mut green_png = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255])))
+        .write_to(&mut std::io::Cursor::new(&mut green_png), image::ImageFormat::Png)
+        .unwrap();
+    s.doc.media.insert("bg.png".into(), std::sync::Arc::new(green_png));
+    s.doc.settings.page_color = Some(wordcraft_doc::Rgb(0, 0, 255));
+    s.doc.settings.page_picture = Some(wordcraft_doc::PagePicture { media: "bg.png".into(), fill_type: "tile".into(), title: String::new() });
+    s.doc.settings.watermark =
+        Some(wordcraft_doc::Watermark { text: "CONFIDENTIAL".into(), color: wordcraft_doc::Rgb(255, 0, 0), ..Default::default() });
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 80.0, "height": 40.0, "fill": "FFFFFF", "stroke": "000000"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    let html = run(&mut s, "edit.copy", json!({}))["html"].as_str().unwrap().to_string();
+    let img = first_png_of_html(&html);
+    // Inside the white interior (away from the black border), pixels stay pure white.
+    assert_eq!(img.get_pixel(img.width() / 2, img.height() / 2).0[..3], [255, 255, 255]);
+}
+
+/// A thin line with a large centered arrowhead keeps enough vertical room for the whole head (#3146).
+#[test]
+fn copied_thin_line_with_large_arrowhead_keeps_full_arrowhead_bounds() {
+    let mut s = s();
+    run(&mut s, "insert.shape", json!({"kind": "straightConnector", "width": 100.0, "height": 0.0, "stroke": "000000", "arrow": "end"}));
+    if let wordcraft_doc::Block::Para(p) = Arc::make_mut(&mut s.doc.body[0])
+        && let Some(wordcraft_doc::InlineObject::Shape { stroke_width, extra, .. }) = p.objects.first_mut()
+    {
+        *stroke_width = 0.75;
+        extra.end_style.width = wordcraft_doc::connector::ArrowSize::Large;
+        extra.end_style.length = wordcraft_doc::connector::ArrowSize::Large;
+        p.touch();
+    }
+
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    let html = run(&mut s, "edit.copy", json!({}))["html"].as_str().unwrap().to_string();
+    let img = first_png_of_html(&html);
+    // Large arrowhead width = 5 * arrow_unit(0.75) = 10 pt => 20 px at 2x scale.
+    assert!(img.height() >= 20, "expected >= 20 px height for 10pt arrowhead, got {}x{}", img.width(), img.height());
+}
+
+/// Shadows, glows, and outlines expand the PNG bounds and shift the replacement image's origin (#3146).
+#[test]
+fn copied_shape_with_shadow_and_outline_expands_bounds_and_adjusts_placement() {
+    use wordcraft_doc::para::{Anchor, Wrap};
+    let mut s = s();
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 60.0, "height": 30.0, "fill": "FF0000"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    run(&mut s, "arrange.wrap", json!({"wrap": "inFrontOfText"}));
+    run(&mut s, "shape.outline", json!({"color": "000000", "width": 8.0}));
+    run(&mut s, "shape.effects", json!({"shadow": "offsetBottomRight"}));
+    if let wordcraft_doc::Block::Para(p) = Arc::make_mut(&mut s.doc.body[0])
+        && let Some(f) = p.objects[0].float_mut()
+    {
+        f.h_rel = Anchor::Page;
+        f.v_rel = Anchor::Page;
+        f.h_align = None;
+        f.v_align = None;
+        f.x = 100.0;
+        f.y = 120.0;
+    }
+
+    let (a, b) = s.sel.ordered();
+    let frag = s.doc.copy_range(&a, &b);
+    let mut d = frag.to_document();
+    d.styles = s.doc.styles.clone();
+    d.numbering = s.doc.numbering.clone();
+    let count = crate::cmd::copy_picture::pictures_for_drawings(&mut s, &mut d);
+    assert_eq!(count, 1);
+
+    let wordcraft_doc::Block::Para(p) = &*d.body[0] else { panic!("expected para") };
+    let wordcraft_doc::InlineObject::Image { w, h, float, .. } = &p.objects[0] else { panic!("expected image") };
+    // 8 pt stroke adds 4 pt left/top; offsetBottomRight shadow adds extra right/bottom overhang.
+    assert!(*w > 68.0 && *h > 38.0, "expanded size {w}x{h}");
+    assert_eq!(float.wrap, Wrap::InFrontOfText);
+    assert!((float.x - 96.0).abs() < 0.01, "x shifted left by 4pt stroke half-width: {}", float.x);
+    assert!((float.y - 116.0).abs() < 0.01, "y shifted up by 4pt stroke half-width: {}", float.y);
+    assert_eq!(float.effect, [0.0; 4]);
+}
+
+/// A drawing sized by `rel_w`/`rel_h` renders at its resolved layout size and clears relative flags (#3146).
+#[test]
+fn copied_relative_sized_shape_uses_resolved_layout_size() {
+    use wordcraft_doc::para::{RelSize, SizeFrom};
+    let mut s = s();
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 40.0, "height": 20.0, "fill": "00AA00"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    run(&mut s, "arrange.wrap", json!({"wrap": "inFrontOfText"}));
+    if let wordcraft_doc::Block::Para(p) = Arc::make_mut(&mut s.doc.body[0])
+        && let Some(f) = p.objects[0].float_mut()
+    {
+        f.rel_w = Some(RelSize { from: SizeFrom::Margin, pct: 50_000 });
+    }
+    s.touch();
+    let _ = s.layout();
+
+    let (a, b) = s.sel.ordered();
+    let frag = s.doc.copy_range(&a, &b);
+    let mut d = frag.to_document();
+    d.styles = s.doc.styles.clone();
+    d.numbering = s.doc.numbering.clone();
+    assert_eq!(crate::cmd::copy_picture::pictures_for_drawings(&mut s, &mut d), 1);
+
+    let wordcraft_doc::Block::Para(p) = &*d.body[0] else { panic!("expected para") };
+    let wordcraft_doc::InlineObject::Image { w, float, .. } = &p.objects[0] else { panic!("expected image") };
+    assert!(*w > 200.0, "expected ~234pt resolved margin share instead of stored 40pt, got {w}");
+    assert!(float.rel_w.is_none() && float.rel_h.is_none());
+}
+
+/// Copying a linked text-box follower alone still renders its overflow text from predecessors (#3146).
+#[test]
+fn copied_linked_text_box_follower_renders_overflow_text() {
+    let mut s = s();
+    let long = (0..12).map(|i| format!("Line{i}OverflowToken")).collect::<Vec<_>>().join(" ");
+    run(&mut s, "insert.textBox", json!({"text": long, "width": 90.0, "height": 40.0}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+    run(&mut s, "insert.textBox", json!({"text": "", "width": 120.0, "height": 60.0}));
+    run(&mut s, "select.objects", json!({"index": 0}));
+    run(&mut s, "shape.link", json!({"target": 1}));
+
+    // Copy ONLY the follower text box.
+    run(&mut s, "select.objects", json!({"index": 1}));
+    let html = run(&mut s, "edit.copy", json!({}))["html"].as_str().unwrap().to_string();
+    let img = first_png_of_html(&html);
+    let mut dark_interior = false;
+    for y in 6..img.height().saturating_sub(6) {
+        for x in 6..img.width().saturating_sub(6) {
+            let px = img.get_pixel(x, y).0;
+            if px[0] < 128 && px[1] < 128 && px[2] < 128 {
+                dark_interior = true;
+                break;
+            }
+        }
+        if dark_interior {
+            break;
+        }
+    }
+    assert!(dark_interior, "follower box PNG should contain overflow text from predecessor");
+}
+
+/// Many drawings in one copy stay within the operation raster and 16 MiB transfer budgets (#3146).
+#[test]
+fn copied_many_drawings_respect_operation_and_transfer_budgets() {
+    let mut s = s();
+    for _ in 0..70 {
+        run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 40.0, "height": 20.0, "fill": "336699"}));
+    }
+    run(&mut s, "select.all", json!({}));
+    let r = run(&mut s, "edit.copy", json!({}));
+    let html = r["html"].as_str().unwrap();
+    let rtf = r["rtf"].as_str().unwrap();
+    assert!(html.len() <= crate::cmd::paste::MAX_PASTE_BYTES);
+    assert!(rtf.len() <= crate::cmd::paste::MAX_PASTE_BYTES);
+    assert!(html.matches("data:image/png;base64,").count() <= 64);
 }
 
 /// Cut and Copy with a bare caret beside an object (collapsed selection) change nothing (#5859).
