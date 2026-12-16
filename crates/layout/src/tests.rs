@@ -7962,6 +7962,46 @@ fn kept_rows_that_just_overflow_a_page_take_no_extra_page() {
     }
 }
 
+/// #11041 review: before Word 2013 layout the first of two header rows can stay at the foot of a
+/// page while the second, taller one moves to the top of the next. A body row kept with a row
+/// taller than the first header row then stays under it there instead of leaving it alone.
+#[test]
+fn a_second_header_row_moved_to_a_page_top_is_not_left_alone_there() {
+    crate::test_fonts();
+    // 30 pt left for the table on the letter page's 648 pt body.
+    let mut d = Document::from_text("Text above the table");
+    d.settings.compat_mode = Some(14);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.space_after = Some(648.0 - 30.0 - 14.0);
+    let mut t = Table::new(4, 1, 468.0);
+    for (ri, (row, h)) in t.rows.iter_mut().zip([20.0, 40.0, 320.0, 300.0]).enumerate() {
+        row.props.header = ri < 2;
+        row.props.cant_split = true;
+        row.props.height = Some(h);
+        row.props.height_rule = wordcraft_doc::props::HeightRule::AtLeast;
+        let mut p = wordcraft_doc::Paragraph::with_text(&format!("Row {ri}"), Default::default());
+        p.props.keep_next = Some(ri == 2);
+        row.cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+    }
+    d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+    let top = d.last_section.margin_top;
+    let pages: Vec<(Vec<usize>, f32)> = lay(&d)
+        .pages
+        .iter()
+        .map(|p| {
+            let cells = p.items.iter().filter_map(|i| if let Placed::Cell { row, cell: 0, rect, .. } = i { Some((*row, rect.y)) } else { None });
+            let (rows, tops): (Vec<usize>, Vec<f32>) = cells.unzip();
+            (rows, tops.into_iter().fold(f32::INFINITY, f32::min))
+        })
+        .collect();
+    let shown: Vec<&Vec<usize>> = pages.iter().map(|(r, _)| r).collect();
+    assert_eq!(pages.first().map(|(r, _)| r.as_slice()), Some(&[0][..]), "the first header row stays at the foot: {shown:?}");
+    for (n, (rows, first_y)) in pages.iter().enumerate() {
+        let only_headers = !rows.is_empty() && rows.iter().all(|r| *r < 2);
+        assert!(!(only_headers && *first_y <= top + 1.0), "page {} holds only header rows at its top: {shown:?}", n + 1);
+    }
+    assert_eq!(pages.iter().flat_map(|(r, _)| r).copied().filter(|r| *r >= 2).collect::<Vec<_>>(), [2, 3], "{shown:?}");
+}
+
 /// #11041 review: a table with a repeated header row that starts a continuous section near the
 /// foot of a page is at the top of its section, not of the page, so its kept rows still move on
 /// together when they don't fit under it there (the section's text is above them on that page).

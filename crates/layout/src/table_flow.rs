@@ -473,8 +473,10 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             fresh = true;
         }
         let last = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
-        if ri == 0 && !header_rows.is_empty() {
-            headers_at_page_top = pb.at_page_top();
+        // A header row placed at the top of a page puts the header rows there, also a later one
+        // that moved on alone (before Word 2013 layout); one placed under another keeps that.
+        if ri < header_rows.len() {
+            headers_at_page_top = pb.at_page_top() || (ri > 0 && headers_at_page_top);
         }
         place(pb, last, true);
         table_notes(ctx, pb, &last.items);
