@@ -305,6 +305,59 @@ fn synthetic_input_waits_for_font_warm_up() {
     assert!(reply.try_recv().is_ok(), "answered once the fonts are warm");
 }
 
+/// #10856: a hidden page gets no more frames. A write must reach both the next read and
+/// the host's unsaved-work guard before the page is shown again.
+#[test]
+fn hidden_page_answers_document_requests_without_a_frame() {
+    let ctx = installed();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut a = app().with_control(ControlChannel::new(rx));
+    a.fonts_frames = 2;
+    let dirty = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = dirty.clone();
+    a.services.on_dirty = Some(Box::new(move |d| seen.set(d)));
+    let queue = |method: &str, params| {
+        let (req, reply) = ControlRequest::new(method, params);
+        tx.send(req).unwrap();
+        reply
+    };
+    let write = queue("engine.execute", json!({"command": "text.insert", "params": {"text": "Hidden"}}));
+    let capture = queue("ui.screenshot", json!({}));
+    let read = queue("engine.execute", json!({"command": "document.text"}));
+    let inspect = queue("document.inspect", json!({}));
+
+    a.run_hidden_page_requests(&ctx);
+    assert_eq!(write.try_recv().unwrap()["ok"], true);
+    assert!(matches!(capture.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    assert_eq!(read.try_recv().unwrap()["result"]["text"].as_str().unwrap().trim(), "Hidden");
+    assert_eq!(inspect.try_recv().unwrap()["result"]["blocks"][0]["text"], "Hidden");
+    assert!(dirty.get());
+    a.control_logic(&ctx);
+    assert_eq!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).trim(), "Hidden");
+}
+
+#[test]
+fn hidden_page_opens_the_hosts_file_before_applying_a_batch() {
+    let ctx = installed();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut a = app().with_control(ControlChannel::new(rx));
+    a.fonts_frames = 2;
+    drop_files(&mut a, vec![dropped_bytes("report.txt", b"step0".to_vec())]);
+    let mut replies = Vec::new();
+    for i in 0..20 {
+        let params = json!({"command": "edit.replaceAll", "params": {"text": format!("step{i}"), "with": format!("step{}", i + 1)}});
+        let (req, reply) = ControlRequest::new("engine.execute", params);
+        tx.send(req).unwrap();
+        replies.push(reply);
+    }
+    a.run_hidden_page_requests(&ctx);
+    for reply in replies {
+        let r = reply.try_recv().unwrap();
+        assert_eq!(r["result"]["replaced"], 1, "{r}");
+    }
+    assert_eq!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).trim(), "step20");
+}
+
 /// #2420: control text reaches the document once, as one undo step, and foregrounding never replays it.
 #[test]
 fn control_keyboard_reaches_the_background_document_once() {

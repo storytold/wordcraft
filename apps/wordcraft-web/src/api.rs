@@ -3,8 +3,8 @@
 //!
 //! The crate owns the JavaScript side (`request`, `execute`, `commands`, `docInspect`, `uiInspect`,
 //! `screenshot`, as promises with a timeout). This module is WordCraft's part: a [`Request`] that
-//! queues a [`ControlRequest`] for the app, which answers it on its next frame, and waits for the
-//! reply. A call the page gave up on still runs when the app reaches it, as it does for a desktop
+//! queues a [`ControlRequest`] for the app and waits for the reply. A visible page answers on its
+//! next frame. A call the page gave up on still runs when the app reaches it, as it does for a desktop
 //! client that timed out.
 
 use std::rc::Rc;
@@ -24,7 +24,7 @@ const POLL_MS: i32 = 16;
 
 /// Put `window.wordcraft` on the page and return the queue the app drains each frame (hand it to
 /// `ControlChannel::new`). An existing `window.wordcraft` keeps the functions it already has.
-pub fn install(ctx: egui::Context) -> Receiver<ControlRequest> {
+pub fn install(ctx: egui::Context, run_hidden: impl Fn(&egui::Context) + 'static) -> Receiver<ControlRequest> {
     let (queue, requests) = channel::<ControlRequest>();
     let request: Request = Rc::new(move |method, params| {
         let params = super::page_params::control_params(&method, params);
@@ -33,6 +33,11 @@ pub fn install(ctx: egui::Context) -> Receiver<ControlRequest> {
             return Box::pin(async { json!({"ok": false, "error": "the app is not running"}) });
         }
         ctx.request_repaint();
+        // A hidden tab can have neither frames nor timely timers. Drain the same FIFO
+        // here, so wait's first try_recv sees a document reply before it ever sleeps.
+        if web_sys::window().and_then(|w| w.document()).is_some_and(|doc| doc.hidden()) {
+            run_hidden(&ctx);
+        }
         Box::pin(wait(reply))
     });
     if let Err(e) = Rc::new(PageApi::new(APP, Methods::default(), request)).install() {
