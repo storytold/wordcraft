@@ -1125,17 +1125,18 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
     // reads the region's linear text, so there a structure it would not build back the same (a
     // fraction, read as `a/b`) ends the rewrite as well, and one it would (`x_1`) can take a script.
     // Bold is left out of that: the linear text doesn't carry it, and it is put back below.
-    let lost_in_latex = |n: &MNode| {
+    let lost = |n: &MNode, latex: bool| {
         if matches!(n, MNode::Run(_)) {
             return false;
         }
-        let mut back = crate::math_latex::parse_latex(&to_linear(std::slice::from_ref(n)));
+        let lin = to_linear(std::slice::from_ref(n));
+        let mut back = if latex { crate::math_latex::parse_latex(&lin) } else { crate::math_linear::parse(&lin) };
         let mut was = vec![n.clone()];
         set_bold_all(&mut back, false);
         set_bold_all(&mut was, false);
         back != was
     };
-    let start = a.get(..at)?.iter().rposition(|n| !plain(n) || (latex && lost_in_latex(n))).map(|k| k + 1).unwrap_or(0);
+    let start = a.get(..at)?.iter().rposition(|n| !plain(n) || (latex && lost(n, true))).map(|k| k + 1).unwrap_or(0);
     // A manual break stays on the run that starts its line: rewrite from the last such run on,
     // and give its break to the run built first there (#11090).
     let broken = a.get(..at)?.iter().rposition(|n| matches!(n, MNode::Run(r) if r.brk.is_some())).filter(|&k| k >= start);
@@ -1151,10 +1152,11 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
     }
     let text = to_linear(&region);
     // Text the parser would not read all of is left as typed rather than cut short, and so is a
-    // line after a break that closes a bracket opened before the break.
+    // line after a break that closes a bracket opened before the break or holds a structure its
+    // linear text wouldn't build back the same.
     if (!latex && !builds(&text))
         || text.chars().nth(crate::math_linear::MAX_PARSE_CHARS).is_some()
-        || (!latex && broken.is_some() && closes_unopened(&region))
+        || (!latex && broken.is_some() && (closes_unopened(&region) || region.iter().any(|n| lost(n, false))))
     {
         tidy(root);
         return None;
@@ -1801,6 +1803,15 @@ mod tests {
         build_up(&mut eq, &p, false).expect("builds after the right-only delimiter");
         assert!(matches!(eq.last(), Some(MNode::Frac { .. })), "{eq:#?}");
         assert!(eq.iter().any(|n| matches!(n, MNode::Delim { .. })), "{eq:#?}");
+        // A structure after the break that its linear text wouldn't build back (a numerator `a)`)
+        // is not rewritten.
+        let frac =
+            MNode::Frac { kind: crate::math::FracKind::default(), num: vec![MNode::Run(MRun::new("a)"))], den: vec![MNode::Run(MRun::new("b"))] };
+        let mut eq = vec![MNode::Run(MRun { brk: Some(1), ..MRun::new("=") }), frac.clone()];
+        let end = MathPos::new(vec![], units(&eq));
+        let p = insert_text(&mut eq, &end, "+x/y", TypeStyle::default());
+        build_up(&mut eq, &p, false);
+        assert!(eq.contains(&frac), "{eq:#?}");
     }
 
     /// Text longer than the parsers read is not built up over: none of it is lost, after a manual
