@@ -14,7 +14,7 @@ pub fn commands(app: &crate::WordApp) -> Vec<Value> {
     let submit_params = "pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; copies?: integer 1..999; collate?: bool; orientation?: auto|portrait|landscape; paper?: none|Letter|Legal|A4|… (Layout › Size names: Scale to paper size, every page scaled onto that paper and centred; the document is unchanged). Native uses the selected printer, duplex and grayscale from ui.printSettings; omitted copies/collation use current settings. Browser printing opens its dialog. Submits only when explicitly executed.";
     vec![
         json!({"id":"ui.printSettings", "label":"Print settings", "location":"File › Print", "shortcut":null,
-            "params":"printer?: discovered name; copies?: integer 1..999; duplex?: printerDefault|off|longEdge|shortEdge|null; grayscale?: bool; refresh?: bool. Empty params inspect printer/copies/duplex/grayscale, printers, busy/discovering/ready and status/detail. Updates are atomic; refresh discovers only on native hosts. Never submits or opens a dialog.",
+            "params":"printer?: discovered name; copies?: integer 1..999; duplex?: printerDefault|off|longEdge|shortEdge|null; grayscale?: bool; color?: bool (ask the printer for colour; neither keeps its default); refresh?: bool. Empty params inspect printer/copies/duplex/grayscale/color, printers, busy/discovering/ready and status/detail. Updates are atomic; refresh discovers only on native hosts. Never submits or opens a dialog.",
             "enabled":true}),
         json!({"id":"ui.printPage", "label":"Print page settings", "location":"File › Print", "shortcut":null,
             "params":"range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; orientation?: auto|portrait|landscape; pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; paper?: none|Layout › Size name; preview?: sheet index (0-based); zoom?: number 0.1..5 or null (fit). Empty params inspect. Updates are atomic. Never prints or opens a dialog.",
@@ -31,8 +31,8 @@ pub fn commands(app: &crate::WordApp) -> Vec<Value> {
 /// `refresh: true` starts discovery only; this command never submits a job or opens a dialog.
 pub fn settings(state: &mut State, params: &Value, discover: Option<&Discover>) -> Result<Value, String> {
     let object = params.as_object().ok_or("print settings must be an object")?;
-    if object.keys().any(|key| !["printer", "copies", "duplex", "grayscale", "refresh"].contains(&key.as_str())) {
-        return Err("unknown print setting; use printer, copies, duplex, grayscale or refresh".into());
+    if object.keys().any(|key| !["printer", "copies", "duplex", "grayscale", "color", "refresh"].contains(&key.as_str())) {
+        return Err("unknown print setting; use printer, copies, duplex, grayscale, color or refresh".into());
     }
     if state.busy() && !object.is_empty() {
         return Err("wait for the active print submission before changing settings".into());
@@ -62,6 +62,13 @@ pub fn settings(state: &mut State, params: &Value, discover: Option<&Discover>) 
     if let Some(value) = object.get("grayscale") {
         next.grayscale = value.as_bool().ok_or("grayscale must be a boolean")?;
     }
+    if let Some(value) = object.get("color") {
+        next.color = value.as_bool().ok_or("color must be a boolean")?;
+        // Asking for colour alone takes an earlier grayscale back.
+        if next.color && !object.contains_key("grayscale") {
+            next.grayscale = false;
+        }
+    }
     let refresh = object.get("refresh").map(|value| value.as_bool().ok_or("refresh must be a boolean")).transpose()?.unwrap_or(false);
     if refresh {
         let discover = discover.ok_or("native printer discovery is unavailable here")?;
@@ -85,6 +92,7 @@ pub fn settings(state: &mut State, params: &Value, discover: Option<&Discover>) 
         "printer": printer_name(&state.settings), "copies": state.settings.copies,
         "duplex": match state.settings.duplex { None => "printerDefault", Some(Duplex::LongEdge) => "longEdge", Some(Duplex::ShortEdge) => "shortEdge", Some(_) => "off" },
         "grayscale": state.settings.grayscale,
+        "color": state.settings.color,
         "printers": state.printers.iter().map(|printer| json!({"name": printer.name, "default": printer.default})).collect::<Vec<Value>>(),
         "busy": state.busy(), "discovering": state.discovering(), "ready": state.ready(), "status": status, "detail": detail,
     }))
@@ -239,7 +247,7 @@ pub(crate) fn printer_name(settings: &Settings) -> &str {
 /// The spooler's job for `settings`: the app's choices, shrink-to-fit paper and the options list.
 // PLAN: assumed `craft::print` is reachable from ui-egui (the Job is built here, as apps/wordcraft/src/print.rs did).
 fn job_of(settings: &Settings, collate: bool, options: Vec<(String, String)>) -> craft::print::Job {
-    craft::print::Job {
+    let mut job = craft::print::Job {
         printer: Some(printer_name(settings)).filter(|name| !name.is_empty()).map(str::to_owned),
         copies: settings.copies.clamp(1, 999),
         collate,
@@ -248,13 +256,15 @@ fn job_of(settings: &Settings, collate: bool, options: Vec<(String, String)>) ->
             Duplex::ShortEdge => craft::print::Duplex::ShortEdge,
             _ => craft::print::Duplex::Off,
         }),
-        grayscale: settings.grayscale,
+        grayscale: false,
         grey_pages: false,
         scaling: craft::print::Scaling::ShrinkToFit,
         title: "WordCraft document".into(),
         options,
         driver_settings: None,
-    }
+    };
+    job.set_output_color(settings.output_color());
+    job
 }
 
 /// Build the upstream page-range/markup PDF and hand it to the spool.
