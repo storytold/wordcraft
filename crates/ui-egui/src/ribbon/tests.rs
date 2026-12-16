@@ -75,6 +75,13 @@ fn checked(h: &Harness) -> Vec<String> {
     h.query_all(By::new().predicate(|n| n.toggled() == Some(egui::accesskit::Toggled::True))).filter_map(|n| n.accesskit_node().label()).collect()
 }
 
+fn open_home_font_list(h: &mut Harness) {
+    h.get(By::new().role(egui::accesskit::Role::ComboBox).label("Font")).click();
+    h.run_steps(1);
+    h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::ArrowDown);
+    h.run_steps(3);
+}
+
 /// Hovering a font family in Home previews only the selected text. Leaving the list or changing
 /// selection ends the preview without changing the session.
 #[test]
@@ -87,10 +94,7 @@ fn hovering_a_home_font_family_previews_selected_text_without_committing() {
     let revision = h.state().session.rev();
     let document = h.state().session.doc.clone();
 
-    if h.query_by_role_and_label(egui::accesskit::Role::TreeItem, "Inter").is_none() {
-        h.get_by_role_and_label(egui::accesskit::Role::Button, "Fonts").click();
-        h.run_steps(2);
-    }
+    open_home_font_list(&mut h);
     h.get_by_role_and_label(egui::accesskit::Role::TreeItem, "Inter").hover();
     h.run_steps(3);
     assert_eq!(
@@ -108,10 +112,7 @@ fn hovering_a_home_font_family_previews_selected_text_without_committing() {
     assert_eq!(h.state().canvas.command_previewed, None, "Escape ends the transient preview");
     assert_eq!(h.state().session.doc, document);
 
-    if h.query_by_role_and_label(egui::accesskit::Role::TreeItem, "Inter").is_none() {
-        h.get_by_role_and_label(egui::accesskit::Role::Button, "Fonts").click();
-        h.run_steps(2);
-    }
+    open_home_font_list(&mut h);
     h.get_by_role_and_label(egui::accesskit::Role::TreeItem, "Inter").hover();
     h.run_steps(3);
     assert!(h.state().canvas.command_previewed.is_some(), "hover starts again after Escape");

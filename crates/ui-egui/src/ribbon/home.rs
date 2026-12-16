@@ -109,7 +109,7 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
         current,
         |ui, family| {
             let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), family);
-            let preview_id = egui::Id::new("home.font.family.preview");
+            let preview_id = out.edit.response.id.with("font_hover_preview");
             let pass = ui.ctx().cumulative_pass_nr();
             let preview = if ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
                 None

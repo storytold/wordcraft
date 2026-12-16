@@ -163,25 +163,6 @@ fn preview_page_count_allowed(from_toolbar: bool, live: usize, trial: usize) -> 
     !from_toolbar || live == trial
 }
 
-#[cfg(test)]
-mod preview_tests {
-    use super::preview_page_count_allowed;
-    use serde_json::json;
-    use wordcraft_engine::Selection;
-
-    #[test]
-    fn preview_origin_is_part_of_the_cached_layout_request() {
-        let selection = Selection::caret(wordcraft_doc::Pos::body(0, 0));
-        let home = ("format.font", json!({"name": "Inter"}), 1, 2, selection.clone(), false);
-        let toolbar = ("format.font", json!({"name": "Inter"}), 1, 2, selection, true);
-        assert_ne!(home, toolbar, "same command, selection and document have different repagination policy by origin");
-        assert!(preview_page_count_allowed(home.5, 1, 2), "a Home font preview may reflow onto another page");
-        assert!(preview_page_count_allowed(home.5, 2, 1), "a Home font preview may reflow back");
-        assert!(preview_page_count_allowed(true, 1, 1), "a toolbar preview with the current page count remains visible");
-        assert!(!preview_page_count_allowed(true, 1, 2), "a toolbar preview cannot strand its floating anchor on another page");
-    }
-}
-
 /// The document the pages of [`shown_layout`] are drawn from: the previewed copy while the page
 /// shows Insert › Table's preview, whose paragraph paths are the layout's (#3931).
 pub(crate) fn page_doc(app: &WordApp) -> &wordcraft_doc::Document {
@@ -339,4 +320,23 @@ pub(crate) fn thumbnail_render_options() -> wordcraft_render::RenderOptions {
     let mut opts = wordcraft_render::RenderOptions::default();
     crate::screen_text::ScreenText::PLATFORM.apply(&mut opts);
     opts
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::preview_page_count_allowed;
+    use serde_json::json;
+    use wordcraft_engine::Selection;
+
+    #[test]
+    fn preview_origin_is_part_of_the_cached_layout_request() {
+        let selection = Selection::caret(wordcraft_doc::Pos::body(0, 0));
+        let home = ("format.font", json!({"name": "Inter"}), 1, 2, selection.clone(), false);
+        let toolbar = ("format.font", json!({"name": "Inter"}), 1, 2, selection, true);
+        assert_ne!(home, toolbar, "same command, selection and document have different repagination policy by origin");
+        assert!(preview_page_count_allowed(home.5, 1, 2), "a Home font preview may reflow onto another page");
+        assert!(preview_page_count_allowed(home.5, 2, 1), "a Home font preview may reflow back");
+        assert!(preview_page_count_allowed(true, 1, 1), "a toolbar preview with the current page count remains visible");
+        assert!(!preview_page_count_allowed(true, 1, 2), "a toolbar preview cannot strand its floating anchor on another page");
+    }
 }
