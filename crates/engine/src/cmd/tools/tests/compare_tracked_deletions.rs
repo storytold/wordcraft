@@ -325,7 +325,8 @@ fn combine_preserves_revised_pending_deletions_through_word_diff() {
 
     // Control: Compare accepts the revised pending deletion before diffing, so "draft" is gone
     // from Accept All while Reject All restores the original paragraph.
-    let (compared, _) = compare_docs(&base, &rev_s.doc, "compare-rev-word-diff-fn-ctrl");
+    let (compared, res_ctrl) = compare_docs(&base, &rev_s.doc, "compare-rev-word-diff-fn-ctrl");
+    assert!(res_ctrl["changes"].as_u64().unwrap() >= 1, "the accepted revised deletion differs from the base: {res_ctrl}");
     assert_all_revision_indices_valid(&compared.doc);
     assert_eq!(accept_all_text(&compared.doc, StoryRef::Body), "The audit timetable was agreed.");
     assert_eq!(reject_all_text(&compared.doc, StoryRef::Body), "The draft audit timetable was agreed.");
@@ -630,7 +631,8 @@ fn combine_revised_only_pending_deleted_footnote_ref_restores_note_text_on_rejec
         .unwrap();
     rev_s.run("text.delete", &json!({})).unwrap();
 
-    // Save and reopen the revised DOCX to match the round-6 probe and confirm direct resolution.
+    // Save and reopen the revised DOCX, as a file-loaded revised document would be, and confirm
+    // the pending deletion survives the round trip.
     let rev_path = save_temp_docx(&rev_s.doc, "combine-p2-rev-fn-del");
     let reopened = crate::io::open_path(&rev_path).unwrap();
     let _ = std::fs::remove_file(&rev_path);
@@ -823,7 +825,8 @@ fn compare_handles_multi_paragraph_tracked_deletions_on_either_side() {
     s_whole.sel = Selection { anchor: Pos::body(1, 0), focus: Pos::body(2, 0) };
     s_whole.run("text.delete", &json!({})).unwrap();
     let base_two = Document::from_text("First.\nUpdated last.");
-    let (cmp_whole, _) = compare_docs(&base_two, &s_whole.doc, "multi-whole-rev");
+    let (cmp_whole, res_whole) = compare_docs(&base_two, &s_whole.doc, "multi-whole-rev");
+    assert!(res_whole["changes"].as_u64().unwrap() >= 1, "the revised text differs from the base: {res_whole}");
     assert!(!cmp_whole.doc.plain_text(StoryRef::Body).contains("Gone paragraph"));
     assert_eq!(accept_all_text(&cmp_whole.doc, StoryRef::Body), "First.\nLast.");
     assert_eq!(reject_all_text(&cmp_whole.doc, StoryRef::Body), "First.\nUpdated last.");
@@ -1086,7 +1089,8 @@ fn compare_handles_tracked_deletions_in_tables_footnotes_endnotes_and_text_boxes
             r.props.del = Some(0);
         }
     }
-    let (cmp_fn, _) = compare_docs(&orig_fn.doc, &rev_fn.doc, "rev-fn-full-del");
+    let (cmp_fn, res_fn) = compare_docs(&orig_fn.doc, &rev_fn.doc, "rev-fn-full-del");
+    assert!(res_fn["changes"].as_u64().unwrap() >= 1, "the revised note deletion is a change: {res_fn}");
     // Paired note: revised deleted " Kept note.", so Compare marks it deleted (Accept drops it, Reject restores it).
     assert_eq!(accept_all_text(&cmp_fn.doc, StoryRef::Part(orig_fn_id)), "");
     assert_eq!(reject_all_text(&cmp_fn.doc, StoryRef::Part(orig_fn_id)), " Kept note.");
@@ -1323,7 +1327,8 @@ fn compare_whole_block_delete_preserves_base_pending_insertions() {
     let fn_p = base_fn_ins.para_mut(StoryRef::Part(base_fn_id), &wordcraft_doc::Path::top(0)).unwrap();
     let draft_start = fn_p.text.find("Draft note.").unwrap();
     fn_p.format(draft_start, draft_start + "Draft note.".len(), &|c| c.ins = Some(ins_rev)).unwrap();
-    let (cmp_fn_ins, _) = compare_docs(&base_fn_ins, &rev_only_keep, "base-fn-whole-ins");
+    let (cmp_fn_ins, res_fn_ins) = compare_docs(&base_fn_ins, &rev_only_keep, "base-fn-whole-ins");
+    assert!(res_fn_ins["changes"].as_u64().unwrap() >= 1, "the revised document drops the base note: {res_fn_ins}");
     assert_all_revision_indices_valid(&cmp_fn_ins.doc);
     let out_fn_p = cmp_fn_ins.doc.para(StoryRef::Part(base_fn_id), &wordcraft_doc::Path::top(0)).unwrap();
     let out_draft_start = out_fn_p.text.find("Draft note.").unwrap();
@@ -2374,13 +2379,15 @@ fn compare_equal_paragraph_strips_foreign_formatting_and_preserves_base_record()
     rev_p.mark.fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_id, CharProps { italic: Some(true), ..Default::default() });
     rev_p.props.align = Some(wordcraft_doc::props::Align::Center);
     rev_p.props.fmt_change = wordcraft_doc::props::PropChange::boxed(fmt_id, wordcraft_doc::props::ParaProps::default());
+    rev_p.props.num_change = Some(Box::new(wordcraft_doc::props::NumChange { rev: fmt_id, original: "1.".into() }));
     rev.body[0] = para_block(rev_p);
 
-    // Verify both foreign formatting records survive a DOCX round trip.
+    // Verify the foreign formatting and numbering records survive a DOCX round trip.
     let rev_rt = roundtrip_docx(&rev, "equal-foreign-fmt-rt");
     let rt_p = rev_rt.body[0].as_para().unwrap();
     assert!(rt_p.runs.iter().any(|r| r.props.fmt_change.is_some()), "revised DOCX must retain foreign run fmt_change");
     assert!(rt_p.props.fmt_change.is_some(), "revised DOCX must retain foreign para fmt_change");
+    assert!(rt_p.props.num_change.is_some(), "revised DOCX must retain foreign numbering change");
 
     let (cmp, res) = compare_docs(&base, &rev, "equal-foreign-fmt");
     assert_eq!(res["changes"], 0, "identical resolved text and formatting must report 0 changes: {res}");
@@ -2390,6 +2397,7 @@ fn compare_equal_paragraph_strips_foreign_formatting_and_preserves_base_record()
     assert!(out_p.runs.iter().all(|r| r.props.ins.is_none() && r.props.del.is_none() && r.props.fmt_change.is_none()));
     assert!(out_p.mark.fmt_change.is_none());
     assert!(out_p.props.fmt_change.is_none());
+    assert!(out_p.props.num_change.is_none(), "foreign numbering change must not reach the result");
 
     let mut acc = Session::new(cmp.doc.clone());
     acc.run("review.acceptAll", &json!({})).unwrap();
