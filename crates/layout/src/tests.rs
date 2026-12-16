@@ -24509,3 +24509,47 @@ fn bare_code_wingdings_bullet_draws_its_square() {
     // own glyph at the private-use code, keeping Word's line height) or not.
     assert_eq!(label.text, "\u{25AA}");
 }
+
+/// #11051: a click picks the object drawn on top, not the one whose area is listed last: a
+/// shape in front of the text over a picture in line with it, the shape anchored before the
+/// picture; and of two objects behind the text, the one drawn over the other, whichever comes first.
+#[test]
+fn a_click_picks_the_object_drawn_on_top() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Float, Wrap};
+    // (picture's wrap, shape's wrap, shape anchored in the paragraph before, else after)
+    let cases = [
+        (Wrap::Inline, Wrap::InFrontOfText, true),
+        (Wrap::BehindText, Wrap::BehindText, true),
+        (Wrap::BehindText, Wrap::BehindText, false),
+        (Wrap::InFrontOfText, Wrap::InFrontOfText, true),
+        (Wrap::InFrontOfText, Wrap::InFrontOfText, false),
+    ];
+    for (pic_wrap, shape_wrap, shape_first) in cases {
+        let at = |x: f32, y: f32| {
+            let mut d = Document::from_text("A\nB");
+            let pic = picture(200.0, 200.0, Float { wrap: pic_wrap, ..page_float(100.0, 100.0) });
+            let shape = picture(50.0, 50.0, Float { wrap: shape_wrap, ..page_float(x, y) });
+            let (first, second) = if shape_first { (shape, pic) } else { (pic, shape) };
+            d.insert_object(&Pos::body(1, 1), second, &Default::default()).unwrap();
+            d.insert_object(&Pos::body(0, 1), first, &Default::default()).unwrap();
+            lay(&d)
+        };
+        // Over the middle of the picture, wherever it is laid out.
+        let pic = at(0.0, 0.0).pages[0].items.iter().find_map(|i| match i {
+            Placed::Object { rect, .. } if rect.w > 100.0 => Some(*rect),
+            _ => None,
+        });
+        let pic = pic.unwrap();
+        let l = at(pic.x + 75.0, pic.y + 75.0);
+        let (x, y) = (pic.x + 100.0, pic.y + 100.0);
+        // The last drawing there is on top (a picture in line is drawn with its line, under both).
+        let top = l.pages[0].items.iter().rev().find_map(|i| match i {
+            Placed::Shape { rect, object: Some(pos), .. } if rect.contains(wordcraft_geom::Point::new(x, y)) => Some(pos.clone()),
+            _ => None,
+        });
+        let case = format!("picture {pic_wrap:?}, shape {shape_wrap:?}, shape first {shape_first}");
+        let top = top.unwrap_or_else(|| panic!("{case}: drawn"));
+        assert_eq!(l.object_at(0, x, y, 4.0).map(|o| o.pos()), Some(top), "{case}");
+    }
+}
