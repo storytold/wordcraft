@@ -1107,8 +1107,16 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
     // Rewrite from after the last formatted run (its formatting would be lost) to the caret. LaTeX
     // reads the region's linear text, so there a structure it would not build back the same (a
     // fraction, read as `a/b`) ends the rewrite as well, and one it would (`x_1`) can take a script.
+    // Bold is left out of that: the linear text doesn't carry it, and it is put back below.
     let lost_in_latex = |n: &MNode| {
-        !matches!(n, MNode::Run(_)) && crate::math_latex::parse_latex(&to_linear(std::slice::from_ref(n))).as_slice() != std::slice::from_ref(n)
+        if matches!(n, MNode::Run(_)) {
+            return false;
+        }
+        let mut back = crate::math_latex::parse_latex(&to_linear(std::slice::from_ref(n)));
+        let mut was = vec![n.clone()];
+        set_bold_all(&mut back, false);
+        set_bold_all(&mut was, false);
+        back != was
     };
     let start = a.get(..at)?.iter().rposition(|n| !plain(n) || (latex && lost_in_latex(n))).map(|k| k + 1).unwrap_or(0);
     // A manual break stays on the run that starts its line: rewrite from the last such run on,
@@ -1758,14 +1766,19 @@ mod tests {
     /// typed after a script still joins it.
     #[test]
     fn latex_build_up_keeps_the_structures_before_it() {
-        for brk in [None, Some(1)] {
+        for (brk, bold) in [(None, false), (Some(1), false), (None, true), (Some(1), true)] {
             let mut eq = vec![MNode::Run(MRun { brk, ..MRun::new("=") })];
-            eq.extend(crate::math_latex::parse_latex("x_1"));
+            let mut script = crate::math_latex::parse_latex("x_1");
+            set_bold_all(&mut script, bold);
+            eq.extend(script);
             let end = MathPos::new(vec![], units(&eq));
             let p = insert_text(&mut eq, &end, "^2", TypeStyle::default());
             build_up(&mut eq, &p, true).expect("joins the scripts");
-            assert!(matches!(eq.as_slice(), [_, MNode::Script { kind: ScriptKind::SubSup, .. }]), "brk {brk:?}: {eq:#?}");
-            assert_eq!(eq.first(), Some(&MNode::Run(MRun { brk, ..MRun::new("=") })), "brk {brk:?}: {eq:#?}");
+            assert!(matches!(eq.as_slice(), [_, MNode::Script { kind: ScriptKind::SubSup, .. }]), "brk {brk:?}, bold {bold}: {eq:#?}");
+            assert_eq!(eq.first(), Some(&MNode::Run(MRun { brk, ..MRun::new("=") })), "brk {brk:?}, bold {bold}: {eq:#?}");
+            let mut src = Vec::new();
+            bold_chars(&eq, &mut src, 0);
+            assert_eq!(src.iter().filter(|&&(_, b)| b).count(), if bold { 2 } else { 0 }, "x and 1 keep their bold: {eq:#?}");
         }
         let fracs = |a: &Arg| a.iter().filter(|n| matches!(n, MNode::Frac { .. })).count();
         for brk in [None, Some(1)] {
