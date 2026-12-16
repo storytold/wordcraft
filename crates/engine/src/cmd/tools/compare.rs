@@ -414,6 +414,11 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
     };
     let ops = lcs_ops(&old.iter().map(key).collect::<Vec<_>>(), &new.iter().map(key).collect::<Vec<_>>(), ctx.budget);
     let mut out: Vec<Arc<Block>> = Vec::new();
+    // With formatting off: inserted paragraphs whose section break was dropped, and matched
+    // paragraphs whose original break the revised copy lacks (the revised file moved it onto an
+    // inserted paragraph). The latter get their original break back, one per dropped break.
+    let mut dropped_breaks = 0usize;
+    let mut lost_breaks: Vec<(usize, Box<wordcraft_doc::section::SectionProps>)> = Vec::new();
     let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
     while k < ops.len() {
         match ops.get(k) {
@@ -438,6 +443,12 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                             if doc.revisions.len() > before || p.rev != before_rev {
                                 ctx.changes = ctx.changes.saturating_add(1);
                             }
+                        }
+                        if !ctx.opts.formatting
+                            && p.section.is_none()
+                            && let Some(sect) = &pa.section
+                        {
+                            lost_breaks.push((out.len(), sect.clone()));
                         }
                         out.push(para_block(p));
                     }
@@ -473,7 +484,20 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                                 )));
                             }
                             if let Some(x) = b {
-                                out.push(Arc::new(mark_block(x, &|c| c.ins = Some(ctx.ins), &|c| c.del = None)));
+                                let mut marked = mark_block(x, &|c| c.ins = Some(ctx.ins), &|c| c.del = None);
+                                // A section break is formatting: with formatting comparison off the
+                                // inserted paragraph stays in the original's section instead of
+                                // importing the revised document's. Accept All would otherwise keep
+                                // the break (adding a section) and Reject All would absorb its
+                                // explicit header into the following section.
+                                if !ctx.opts.formatting
+                                    && let Block::Para(p) = &mut marked
+                                    && p.section.take().is_some()
+                                {
+                                    p.touch();
+                                    dropped_breaks += 1;
+                                }
+                                out.push(Arc::new(marked));
                             }
                         }
                     }
@@ -484,6 +508,14 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 k += run.max(1);
             }
             None => break,
+        }
+    }
+    // The original's break must stay in the result when the inserted one is dropped, or the
+    // section (and its page setup) would vanish with no tracked change recording it.
+    for (idx, sect) in lost_breaks.into_iter().take(dropped_breaks) {
+        if let Some(Block::Para(p)) = out.get_mut(idx).map(Arc::make_mut) {
+            p.section = Some(sect);
+            p.touch();
         }
     }
     out
