@@ -386,6 +386,23 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     }
     // For the move-on rule, the table's own header rows at the top of a page leave it empty.
     let table_at_top = pb.at_top();
+    // The room a merge starting in row `ri` has on a page with `room` left: down to the bottom of
+    // the last of its rows placed there whole (#8529), or to the page's bottom where a row splits.
+    let merge_room = |ri: usize, room: f32| {
+        let mut used = 0.0f32;
+        for (rj, r) in tl.rows.iter().enumerate().skip(ri) {
+            if used + r.height + r.edge <= room + 0.01 {
+                used += r.height;
+                continue;
+            }
+            let whole = t
+                .rows
+                .get(rj)
+                .is_some_and(|r| r.props.cant_split || (r.props.height_rule == HeightRule::Exact && r.props.height.is_some_and(|h| h > 0.0)));
+            return if whole && used > 0.0 { used } else { room };
+        }
+        room
+    };
     for (ri, row) in tl.rows.iter().enumerate() {
         // Word never splits a row of an exact height: it moves on whole.
         let splittable = ri >= header_rows.len()
@@ -412,7 +429,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         // Each pass places the part of the row that fits, then breaks the page.
         for _ in 0..1000 {
             if rest.is_none() && has_merge {
-                let room = (pb.bottom - pb.y).max(0.0);
+                let room = merge_room(ri, (pb.bottom - pb.y).max(0.0));
                 aligned = tl.align_row_in(ctx, t, &[block as u32], ri, room);
             }
             let cur = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
