@@ -150,7 +150,8 @@ fn load_user_fonts_in(dir: PathBuf, db: &FontDb, catalog: &Catalog) {
 }
 
 /// Scan off the UI thread, with at most one more refresh queued during a scan. Add Font may
-/// finish several files in one turn, and a removal during a scan needs a subsequent scan.
+/// finish several files in one turn, and a removal during a scan needs a subsequent scan. If the
+/// worker thread can't be started, each refresh scans on the calling thread instead.
 pub fn user_font_refresh(catalog: std::sync::Arc<Catalog>, wake: impl Fn() + Clone + Send + 'static) -> Box<dyn Fn()> {
     let (request, pending) = std::sync::mpsc::sync_channel(1);
     let worker_catalog = catalog.clone();
@@ -187,16 +188,18 @@ mod tests {
         use std::time::Duration;
 
         let profile = tempfile::tempdir().unwrap();
-        let other_profile = tempfile::tempdir().unwrap();
         let font_dir = profile.path().join("fonts");
         let db = FontDb::with_font_dirs(Vec::new());
         let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/JetBrainsMono-Regular.ttf");
         let generated = test_fonts::user_fonts();
         let user_fonts = generated.each_ref().map(|(family, file, bytes)| (*family, *file, bytes.as_slice()));
         let (_, file, bytes) = user_fonts[0];
-        std::fs::write(other_profile.path().join(file), bytes).unwrap();
+        // A copy beside the private folder, in the profile but outside it: a scan wider than the
+        // private fonts folder would find it.
+        std::fs::write(profile.path().join(file), bytes).unwrap();
         let catalog = Arc::new(Catalog::of_files(vec![bundled]));
         load_user_fonts_in(font_dir.clone(), &db, &catalog);
+        catalog.rescan();
         assert_eq!(catalog.family("JetBrains Mono").as_deref(), Some("JetBrains Mono"));
 
         let (woke, refreshed) = mpsc::channel();
@@ -204,7 +207,7 @@ mod tests {
             let _ = woke.send(());
         });
         for (family, file, bytes) in user_fonts {
-            assert_eq!(catalog.family(family), None, "only the selected profile is scanned");
+            assert_eq!(catalog.family(family), None, "only the private fonts folder is scanned");
             let installed = db.install_font(file, bytes).unwrap();
             assert_eq!(installed.font.path.as_deref(), Some(font_dir.join(file).as_path()));
             refresh();
