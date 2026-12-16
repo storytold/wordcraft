@@ -10,6 +10,7 @@ use crate::{Document, LayoutCache, LayoutOptions, Placed, layout};
 /// no installed font.
 fn symbol_encoded_family() -> &'static str {
     const FAMILY: &str = "Dings";
+    crate::test_fonts();
     let inter = wordcraft_fonts::word::resolve("Inter", false, false).face;
     let mut data = inter.data().to_vec();
     let u16_at = |d: &[u8], o: usize| u16::from_be_bytes([d[o], d[o + 1]]) as usize;

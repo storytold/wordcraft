@@ -51,6 +51,75 @@ fn snapshot(id: &str, text: &str) -> Snapshot {
         document: Document::from_text(text),
     }
 }
+
+#[test]
+fn deepest_editable_equations_keep_a_readable_recovery_snapshot() {
+    for (structure, count) in [("frac.stacked", 31), ("mat.2x2", 15)] {
+        let profile = Temp::new();
+        let mut s = session(&profile.0);
+        s.run("document.setText", &json!({"text": ""})).unwrap();
+        for _ in 0..count {
+            s.run("equation.insertStructure", &json!({"id": structure})).unwrap();
+        }
+        s.run("equation.insertSymbol", &json!({"char": "Recovered marker"})).unwrap();
+        let expected = s.doc.clone();
+        assert!(s.run("equation.insertStructure", &json!({"id": structure})).is_err());
+        save_now(&mut s);
+        assert_eq!(s.recovery_error(), None, "{structure}");
+        let id = s.recovery_slot.id.clone().unwrap();
+        let files = Store::files(&profile.0.join(id)).unwrap();
+        assert_eq!(files.len(), 1, "{structure}");
+        assert_eq!(read_snapshot(&files[0]).unwrap().document, expected, "{structure}");
+    }
+}
+
+/// #10377: a Word file with 24 nested tables serializes past serde_json's default 128-level
+/// limit, so its recovery snapshot must be read back with the same bounded reader as `.json`
+/// files, and snapshots past `NATIVE_MAX_DEPTH + 1` must still be rejected.
+#[test]
+fn deep_tables_from_word_keep_a_readable_recovery_snapshot_and_bound_stays_enforced() {
+    use wordcraft_doc::{Block, CharProps, Paragraph, table::Table};
+    let mut blk = Block::Para(Paragraph::with_text("innermost", CharProps::default()));
+    for _ in 0..24 {
+        let mut t = Table::new(1, 1, 200.0);
+        t.rows[0].cells[0].blocks = vec![Arc::new(blk), Arc::new(Block::Para(Paragraph::new()))];
+        blk = Block::Table(t);
+    }
+    let mut src = Document::new();
+    src.body = vec![Arc::new(blk), Arc::new(Block::Para(Paragraph::new()))];
+    let opened = crate::io::open_bytes("deep.docx", &crate::io::save_bytes("deep.docx", &src).unwrap()).unwrap();
+    assert!(crate::io::json_depth(&crate::io::save_bytes("deep.json", &opened).unwrap()) > 128);
+
+    let profile = Temp::new();
+    let mut s = Session::new(opened.clone());
+    s.dirty = true;
+    s.enable_recovery(profile.0.clone(), Arc::new(|| {})).unwrap();
+    settle(&mut s);
+    save_now(&mut s);
+    assert_eq!(s.recovery_error(), None);
+    let id = s.recovery_slot.id.clone().unwrap();
+    let files = Store::files(&profile.0.join(&id)).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(read_snapshot(&files[0]).unwrap().document, opened);
+    drop(s);
+
+    let mut store = Store::new(profile.0.clone()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        store.scan().unwrap();
+        if store.entries.contains_key(&id) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the scan never saw the saved record {id}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(load_retrying(&mut store, &id).document, opened);
+
+    let too_deep = profile.0.join("too-deep.json");
+    fs::write(&too_deep, "[".repeat(crate::io::NATIVE_MAX_DEPTH + 2)).unwrap();
+    let err = read_snapshot(&too_deep).err().unwrap();
+    assert!(err.contains("nested more than"), "unexpected error: {err}");
+}
 fn settle(s: &mut Session) {
     let end = Instant::now() + Duration::from_secs(5);
     loop {
@@ -618,4 +687,38 @@ fn finish_recovery_covers_every_open_document() {
     s.close_document(ids[1]).unwrap();
     s.finish_recovery();
     assert_eq!(records(&t.0), [dirty]);
+}
+
+/// Removing a record's emptied folder waits out a file Windows hasn't finished deleting (another
+/// process, such as an antivirus scanner, still has it open, so the folder isn't empty yet: os
+/// error 145), which made saving with a password, and discarding a closed document's copy, fail
+/// now and then. It doesn't wait on other errors, nor forever.
+#[test]
+fn removing_a_record_folder_waits_for_files_still_being_deleted() {
+    let not_empty = || io::Error::from(io::ErrorKind::DirectoryNotEmpty);
+    let mut pending = 3;
+    let removed = remove_record_dir(Path::new("record"), |_| {
+        if pending > 0 {
+            pending -= 1;
+            Err(not_empty())
+        } else {
+            Ok(())
+        }
+    });
+    assert!(removed.is_ok(), "{removed:?}");
+    assert_eq!(pending, 0);
+    let mut calls = 0;
+    let stuck = remove_record_dir(Path::new("record"), |_| {
+        calls += 1;
+        Err(not_empty())
+    });
+    assert_eq!(stuck.map_err(|e| e.kind()), Err(io::ErrorKind::DirectoryNotEmpty));
+    assert_eq!(calls, REMOVE_RETRIES + 1);
+    let mut calls = 0;
+    let denied = remove_record_dir(Path::new("record"), |_| {
+        calls += 1;
+        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+    });
+    assert_eq!(denied.map_err(|e| e.kind()), Err(io::ErrorKind::PermissionDenied));
+    assert_eq!(calls, 1);
 }

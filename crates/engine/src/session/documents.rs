@@ -43,7 +43,9 @@ pub struct DocState {
     pub(super) sel: Selection,
     pub(super) view: ViewState,
     pub(super) pending: Option<CharProps>,
+    pub(super) pending_at: Option<Pos>,
     pub(super) path: Option<PathBuf>,
+    pub(super) disk_stamp: Option<crate::io::FileStamp>,
     pub(super) file_name: Option<String>,
     pub(super) dirty: bool,
     pub(super) pending_move: Option<crate::cmd::moves::PendingMove>,
@@ -52,6 +54,7 @@ pub struct DocState {
     pub(super) page_hint: usize,
     pub(super) new_header_parts: Vec<u32>,
     pub(super) hf_return: Option<Selection>,
+    pub(super) hf_section: Option<usize>,
     pub(super) history: Vec<Arc<Undo>>,
     pub(super) undo_evicted: u64,
     pub(super) redo: Vec<Arc<Undo>>,
@@ -65,11 +68,14 @@ pub struct DocState {
     pub(super) document_id: u64,
     pub(super) untitled: u32,
     pub(super) made_rev: u64,
+    pub(super) password_rev: u64,
     pub(super) ime_body_epoch: u64,
     pub(super) cache: LayoutCache,
     pub(super) layout: LayoutSlots,
     pub(super) typing: Option<TypedWord>,
     pub(super) originals: std::collections::HashMap<String, String>,
+    pub(super) md_source: Option<crate::cmd::md_source::MdSource>,
+    pub(super) md_file: crate::cmd::md_source::FileText,
     pub(super) picture_looks: std::collections::HashMap<String, crate::cmd::objects::PictureLook>,
     pub(super) versions: Vec<(String, String, Document)>,
     pub(super) autosave: bool,
@@ -97,7 +103,9 @@ impl DocState {
             sel: Selection::caret(start),
             view,
             pending: None,
+            pending_at: None,
             path: None,
+            disk_stamp: None,
             file_name: None,
             dirty: false,
             pending_move: None,
@@ -106,6 +114,7 @@ impl DocState {
             page_hint: 0,
             new_header_parts: Vec::new(),
             hf_return: None,
+            hf_section: None,
             history: Vec::new(),
             undo_evicted: 0,
             redo: Vec::new(),
@@ -119,11 +128,14 @@ impl DocState {
             document_id: next_document_id(),
             untitled,
             made_rev: 1,
+            password_rev: 0,
             ime_body_epoch: 0,
             cache: LayoutCache::new(),
             layout: Default::default(),
             typing: None,
             originals: Default::default(),
+            md_source: None,
+            md_file: Default::default(),
             picture_looks: Default::default(),
             versions: Vec::new(),
             autosave: true,
@@ -187,6 +199,7 @@ fn title(path: Option<&FsPath>, file_name: Option<&str>, doc: &Document, untitle
 impl Session {
     /// Swap the active document's state with `d`'s: `d` then holds the document that was active.
     fn swap_doc(&mut self, d: &mut DocState) {
+        crate::cmd::md_source::apply(self);
         use std::mem::swap;
         // Every field is listed, so a new one doesn't build until someone decides whether each
         // open document has its own (then it goes in `DocState` and is swapped below) or the
@@ -197,7 +210,9 @@ impl Session {
             sel: _,
             view: _,
             pending: _,
+            pending_at: _,
             path: _,
+            disk_stamp: _,
             file_name: _,
             dirty: _,
             pending_move: _,
@@ -206,6 +221,7 @@ impl Session {
             page_hint: _,
             new_header_parts: _,
             hf_return: _,
+            hf_section: _,
             history: _,
             undo_evicted: _,
             redo: _,
@@ -219,11 +235,14 @@ impl Session {
             document_id: _,
             untitled: _,
             made_rev: _,
+            password_rev: _,
             ime_body_epoch: _,
             cache: _,
             layout: _,
             typing: _,
             originals: _,
+            md_source: _,
+            md_file: _,
             picture_looks: _,
             versions: _,
             autosave: _,
@@ -240,8 +259,15 @@ impl Session {
             edit_marks: _,
             go_back_step: _,
             // Shared by every open document.
+            // Names the document it belongs to, so it never applies to another one.
+            review_target: _,
             user_dict_path: _,
+            normal_store: _,
+            pending_template: _,
+            run_depth: _,
+            default_user_dict_path: _,
             clipboard: _,
+            clipboard_styles: _,
             clipboard_text: _,
             clipboard_html: _,
             clipboard_rtf: _,
@@ -250,6 +276,9 @@ impl Session {
             author: _,
             initials: _,
             painter: _,
+            copied_format: _,
+            // What the drawn window knows of the others: its front end sets it as it draws.
+            windows: _,
             status: _,
             last_command: _,
             recording: _,
@@ -260,13 +289,17 @@ impl Session {
             prefs: _,
             system_region: _,
             keymap: _,
+            // Stamped with the document id and revision, so one cache serves every document.
+            findings: _,
             ribbon: _,
             editing_lang: _,
+            math_left: _,
             math_latex: _,
             math_normal_text: _,
             last_highlight: _,
             // Keyed by document id and revision, so one cache serves every document.
             protect_facts: _,
+            format_state: _,
             // The input method talks to the window, whichever document it shows; the IME
             // context is keyed by `document_id`.
             ime_state_revision: _,
@@ -278,6 +311,7 @@ impl Session {
             ime_origin: _,
             // A picked Drawing Canvas member is cleared by a switch, not kept per document.
             member: _,
+            edit_after: _,
             others: _,
             order: _,
             untitled_count: _,
@@ -289,7 +323,9 @@ impl Session {
             sel,
             view,
             pending,
+            pending_at,
             path,
+            disk_stamp,
             file_name,
             dirty,
             pending_move,
@@ -298,6 +334,7 @@ impl Session {
             page_hint,
             new_header_parts,
             hf_return,
+            hf_section,
             history,
             undo_evicted,
             redo,
@@ -311,11 +348,14 @@ impl Session {
             document_id,
             untitled,
             made_rev,
+            password_rev,
             ime_body_epoch,
             cache,
             layout,
             typing,
             originals,
+            md_source,
+            md_file,
             picture_looks,
             versions,
             autosave,
@@ -336,7 +376,9 @@ impl Session {
         swap(&mut self.sel, sel);
         swap(&mut self.view, view);
         swap(&mut self.pending, pending);
+        swap(&mut self.pending_at, pending_at);
         swap(&mut self.path, path);
+        swap(&mut self.disk_stamp, disk_stamp);
         swap(&mut self.file_name, file_name);
         swap(&mut self.dirty, dirty);
         swap(&mut self.pending_move, pending_move);
@@ -345,6 +387,7 @@ impl Session {
         swap(&mut self.page_hint, page_hint);
         swap(&mut self.new_header_parts, new_header_parts);
         swap(&mut self.hf_return, hf_return);
+        swap(&mut self.hf_section, hf_section);
         swap(&mut self.history, history);
         swap(&mut self.undo_evicted, undo_evicted);
         swap(&mut self.redo, redo);
@@ -358,11 +401,14 @@ impl Session {
         swap(&mut self.document_id, document_id);
         swap(&mut self.untitled, untitled);
         swap(&mut self.made_rev, made_rev);
+        swap(&mut self.password_rev, password_rev);
         swap(&mut self.ime_body_epoch, ime_body_epoch);
         swap(&mut self.cache, cache);
         swap(&mut self.layout, layout);
         swap(&mut self.typing, typing);
         swap(&mut self.originals, originals);
+        swap(&mut self.md_source, md_source);
+        swap(&mut self.md_file, md_file);
         swap(&mut self.picture_looks, picture_looks);
         swap(&mut self.versions, versions);
         swap(&mut self.autosave, autosave);
@@ -387,10 +433,11 @@ impl Session {
         if id == self.document_id {
             return Ok(());
         }
+        crate::cmd::md_source::apply(self);
         let at = self.others.iter().position(|d| d.document_id == id).ok_or_else(|| unknown(id))?;
         let mut d = self.others.swap_remove(at);
         self.swap_doc(&mut d);
-        self.view.read_page_color = self.prefs.read_page_color;
+        self.view.follow_prefs(&self.prefs);
         self.others.push(d);
         Ok(())
     }
@@ -467,11 +514,14 @@ impl Session {
         self.add(doc, 0)
     }
 
+    /// Adds `doc` to the session and makes it active, parking the previously active document
+    /// and applying any pending Markdown Source text first.
     fn add(&mut self, mut doc: Document, untitled: u32) -> u64 {
+        crate::cmd::md_source::apply(self);
         doc.ensure_nonempty();
         let mut view = self.view.clone();
         view.outline.collapsed.clear();
-        view.read_page_color = self.prefs.read_page_color;
+        view.follow_prefs(&self.prefs);
         let mut d = DocState::new(doc, untitled, view);
         let id = d.document_id;
         self.order.push(id);
@@ -542,7 +592,7 @@ impl Session {
                 self.remove_parked(id);
             }
             None => {
-                let mut doc = crate::cmd::file::normal_document(self);
+                let mut doc = self.normal_document();
                 doc.ensure_nonempty();
                 self.untitled_count = self.untitled_count.saturating_add(1);
                 let mut view = self.view.clone();
