@@ -228,14 +228,20 @@ impl Vector {
     /// zoom, the next tile of a zoomed-in page) reuses it instead of rebuilding every path.
     fn placed(&self, r: &kurbo::Rect, crop: &[f32; 4], reserve: impl FnOnce(usize) -> bool) -> Arc<Vec<PlacedItem>> {
         let key = ([r.x0.to_bits(), r.y0.to_bits(), r.x1.to_bits(), r.y1.to_bits()], crop.map(f32::to_bits));
-        let mut kept = lock(&self.placed);
-        if let Some((_, items)) = kept.as_ref().filter(|(k, _)| *k == key) {
-            return Arc::clone(items);
+        let reused = |kept: &Option<(PlacedKey, Arc<Vec<PlacedItem>>)>| kept.as_ref().filter(|(k, _)| *k == key).map(|(_, items)| Arc::clone(items));
+        if let Some(items) = reused(&lock(&self.placed)) {
+            return items;
         }
+        // Placed without the lock, so another frame or crop of this picture is not kept waiting.
         let mut items = self.pic.place(*r, wordcraft_layout::crop_sides(*crop));
         items.shrink_to_fit();
         let bytes = placed_bytes(&items);
         let items = Arc::new(items);
+        let mut kept = lock(&self.placed);
+        if let Some(other) = reused(&kept) {
+            // Another thread placed the same frame meanwhile; its placement is the one charged.
+            return other;
+        }
         *kept = reserve(bytes).then(|| (key, Arc::clone(&items)));
         items
     }
