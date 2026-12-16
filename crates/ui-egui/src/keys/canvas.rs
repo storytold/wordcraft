@@ -133,14 +133,18 @@ pub(crate) fn tick_paste_wait(app: &mut WordApp, ctx: &egui::Context) {
     }
 }
 
-fn mod_shift_v_pressed_this_frame(ctx: &egui::Context) -> bool {
+/// Whether a Mod+Shift+V key press event arrived in `ctx` this frame.
+pub(crate) fn mod_shift_v_key_pressed(ctx: &egui::Context) -> bool {
     let mac = craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac;
-    let chord_pressed = ctx.input(|i| {
+    ctx.input(|i| {
         i.events.iter().any(|ev| {
             matches!(ev, egui::Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.command && modifiers.shift && !modifiers.alt && (!mac || !modifiers.ctrl))
         })
-    });
-    if !chord_pressed {
+    })
+}
+
+fn mod_shift_v_pressed_this_frame(ctx: &egui::Context) -> bool {
+    if !mod_shift_v_key_pressed(ctx) {
         return false;
     }
     craft::keymap::Chord::parse("Mod+Shift+V").ok().is_some_and(|chord| {
