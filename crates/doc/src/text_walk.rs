@@ -189,6 +189,9 @@ pub(crate) fn story_word_count_of(
                     total = total.saturating_add(count_label_words(&label));
                 }
                 total = total.saturating_add(count_words(&p.plain_text()));
+                if p.section.is_some() {
+                    counters.section_break(numbering);
+                }
             }
             Block::Table(t) => {
                 for row in &t.rows {

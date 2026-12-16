@@ -20,7 +20,11 @@ mod side;
 mod state;
 
 use comments::comments;
-pub(crate) use comments::{commit_comment, commit_reply, flush_comment_drafts, has_comment_drafts, state_has_drafts};
+pub(crate) use comments::{
+    after_comment_command, bind_balloon_comment_draft, commit_comment, commit_open_comment_edit, commit_reply, flush_comment_drafts,
+    flush_parked_comment_drafts, flush_resolved_reply_draft, has_comment_drafts, reconcile_active_comment_draft, reconcile_comment_draft,
+    resolved_comment_draft, set_comment_draft, state_has_drafts,
+};
 use host::Content;
 #[cfg(test)]
 pub(crate) use host::apply;
@@ -29,6 +33,7 @@ pub use host::show;
 pub(crate) use inspector::describe_props;
 use inspector::inspector;
 use nav::nav;
+pub(crate) use nav::results_match;
 use side::{clipboard, styles};
 pub(crate) use state::float_rect;
 #[cfg(test)]

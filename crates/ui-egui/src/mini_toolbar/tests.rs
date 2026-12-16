@@ -50,6 +50,39 @@ fn anchor_skips_rects_scrolled_offscreen_and_clips_partial_ones() {
     assert_eq!(visible_anchor([nan], clip, false), None);
 }
 
+/// #7317: a viewport narrower than the bar still places the mini toolbar inside the canvas and viewport on all four sides.
+#[test]
+fn the_bar_stays_inside_a_narrow_window() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "The quick brown fox"})).unwrap();
+    a.run("select.text", json!({"text": "quick"})).unwrap();
+    let viewport = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(220.0, 480.0));
+    let mut h = crate::test_harness::builder().with_size(viewport.size()).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h);
+    let bold = member(&h, "Bold").expect("mini toolbar Bold inside canvas");
+    // The framework's selection task bar is the group named "Formatting" that holds the bar's Bold.
+    let bar = h
+        .query_all_by_role(Role::Group)
+        .filter(|n| n.accesskit_node().label().as_deref() == Some("Formatting"))
+        .map(|n| n.rect())
+        .find(|r| r.contains_rect(bold))
+        .expect("the selection bar is shown around its Bold");
+    assert!(bar.is_finite() && bar.is_positive(), "bar placed at {bar:?}");
+    for (area, name) in [(canvas(&h), "canvas"), (viewport, "narrow viewport")] {
+        assert!(bar.left() >= area.left(), "bar's left edge stays inside the {name}: {bar:?} vs {area:?}");
+        assert!(bar.top() >= area.top(), "bar's top edge stays inside the {name}: {bar:?} vs {area:?}");
+        assert!(bar.right() <= area.right(), "bar's right edge stays inside the {name}: {bar:?} vs {area:?}");
+        assert!(bar.bottom() <= area.bottom(), "bar's bottom edge stays inside the {name}: {bar:?} vs {area:?}");
+    }
+}
+
 /// The whole window over a document with `pick` selected, run until the bar is up.
 fn bar_over(pick: &str) -> H {
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
@@ -59,7 +92,8 @@ fn bar_over(pick: &str) -> H {
 }
 
 /// `bar_over` for an app whose document and selection are already set up.
-fn bar_over_app(a: WordApp) -> H {
+fn bar_over_app(mut a: WordApp) -> H {
+    a.font_catalog.get_or_insert_with(crate::test_harness::fixed_catalog);
     let mut h = crate::test_harness::builder().with_size(Vec2::new(1440.0, 900.0)).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
@@ -352,16 +386,6 @@ fn hovering_a_bar_member_previews_its_command() {
                 h.get_by_label("20").rect().center()
             }
             Member::Font => {
-                // `FontPicker` scans `Catalog::global()` on a background thread; wait until ready so the
-                // chevron click isn't ignored while the picker is still disabled in a fresh test process.
-                let catalog = craft::font_manager::Catalog::global();
-                catalog.scan_in_background();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while !catalog.is_ready() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                assert!(catalog.is_ready(), "font catalog finished scanning");
-                steps(&mut h);
                 let b = font_box(&h);
                 let c = canvas(&h);
                 // A click on a Plain picker's name only selects it (craft-libs #3103); the chevron opens the list.
@@ -413,6 +437,32 @@ fn the_bar_stays_put_under_an_alignment_preview() {
     hover_at(&mut h, align_right.center());
     assert_eq!(h.state().canvas.command_previewed, Some(("para.alignRight".to_string(), json!({}))));
     assert_eq!(h.state().canvas.mini_anchor, Some(anchor), "the alignment preview must not move the toolbar");
+}
+
+/// #10591: a wide window has room for a second sheet beside the first. Hovering Grow Font
+/// must not move the button out from under the pointer when the larger text spills onto it.
+#[test]
+fn grow_font_waits_for_a_click_before_adding_a_sheet() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("layout.margins", json!({"top":36,"bottom":36,"left":36,"right":36})).unwrap();
+    a.run("layout.size", json!({"width":360,"height":360})).unwrap();
+    a.run("text.insert", json!({"text":"Delivery schedule\nMonday\nTuesday\nWednesday\nThursday\nFriday\nSaturday\nSunday"})).unwrap();
+    a.run("select.all", json!({})).unwrap();
+    a.run("format.size", json!({"size":26})).unwrap();
+    let mut h = bar_over_app(a);
+    let sheets = h.state().canvas.laid_page_rects().to_vec();
+    assert_eq!(sheets.len(), 1);
+    let grow = member(&h, "Increase Font Size").unwrap();
+    h.event(egui::Event::PointerMoved(grow.center()));
+    for _ in 0..8 {
+        crate::test_harness::frame(&mut h);
+        assert_eq!(h.state().canvas.laid_page_rects(), sheets, "the preview keeps the sheet in place");
+        assert_eq!(member(&h, "Increase Font Size"), Some(grow));
+    }
+    assert_eq!(format_state(&mut h)["size"], json!(26.0));
+    click_at(&mut h, grow.center());
+    assert_eq!(format_state(&mut h)["size"], json!(28.0));
+    assert_eq!(h.state().canvas.laid_page_rects().len(), 2, "committing the edit adds the second sheet");
 }
 
 /// While a preview is shown the page holds its scroll position, though the previewed text
@@ -979,4 +1029,43 @@ fn automatic_and_no_color_preview_on_hover() {
         steps(&mut h);
         assert_eq!(h.state().canvas.command_previewed, None, "{button} {item_label}: Escape clears the preview");
     }
+}
+
+fn type_size(h: &mut H, typed: &str) {
+    let at = size_box(h).center();
+    click_at(h, at);
+    press_key(h, egui::Key::A, egui::Modifiers { ctrl: true, command: true, ..Default::default() });
+    h.event(egui::Event::Text(typed.into()));
+    steps(h);
+}
+
+/// Enter takes the field's text even when it also matches the start of a listed size.
+#[test]
+fn a_size_typed_into_the_bar_size_box_applies_on_enter() {
+    let mut h = bar_over("brown fox");
+    for typed in ["20", "16.5", "4", "4", "1"] {
+        h.state_mut().run("select.text", json!({"text": "brown fox"})).unwrap();
+        steps(&mut h);
+        let selection = h.state().session.sel.clone();
+        let before = format_state(&mut h).get("size").and_then(Value::as_f64);
+        type_size(&mut h, typed);
+        assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), before, "typing {typed} alone changes nothing");
+        press_key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), typed.parse::<f64>().ok(), "Enter applies the typed size {typed}");
+        assert_eq!(h.state().session.sel, selection, "the selection stays");
+    }
+}
+
+#[test]
+fn an_explicit_pick_from_the_filtered_size_box_applies() {
+    let mut h = bar_over("brown fox");
+    type_size(&mut h, "1");
+    press_key(&mut h, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    press_key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), Some(10.5));
+
+    type_size(&mut h, "4");
+    let row = h.get_by_label("48").rect().center();
+    click_at(&mut h, row);
+    assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), Some(48.0));
 }
