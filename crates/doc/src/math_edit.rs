@@ -1096,6 +1096,8 @@ fn unbalanced(nodes: &[MNode], depth: usize) -> bool {
 }
 
 /// Build up the linear text before the caret in its argument (`latex`: read it as LaTeX).
+/// After a manual line break it starts no earlier than the run carrying the break, and the run built first takes
+/// that break (a line that would start with a structure is left as typed).
 /// Returns the new caret when the structure changed.
 pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
     let pos = clamp(root, pos);
