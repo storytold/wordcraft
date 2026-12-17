@@ -641,8 +641,10 @@ pub(crate) fn draw_page_picture(ctx: &mut RenderContext, doc: &Document, page: &
         ctx.reset_paint_transform();
         return;
     }
-    // Tiles at the picture's natural size, whatever size its cached pixmap is kept at.
-    let (sx, sy) = if tile { (0.75 * nw / pw, 0.75 * nh / ph) } else { (w / pw, h / ph) };
+    // Tiles at the picture's natural size, whatever size its cached pixmap is kept at. A repeat
+    // steps by the pixmap's whole size (a partial last sample included), so a tile is scaled by
+    // that and not by the fractional extent, which would make each tile too wide.
+    let (sx, sy) = if tile { (0.75 * nw / f64::from(pm.width().max(1)), 0.75 * nh / f64::from(pm.height().max(1))) } else { (w / pw, h / ph) };
     let extend = if tile { peniko::Extend::Repeat } else { peniko::Extend::Pad };
     ctx.set_transform(view);
     ctx.set_paint(vello_cpu::Image {

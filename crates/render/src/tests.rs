@@ -385,6 +385,26 @@ fn page_picture_is_painted_behind_the_text() {
     assert_eq!(&img.pixels[0..3], &[255, 255, 255]);
 }
 
+/// A tiled page picture repeats at its natural size at any zoom, also when it is kept reduced
+/// by a step that does not divide its sides (101 px at half size: a tile every 37.875 px).
+#[test]
+fn tiled_page_picture_repeats_at_its_natural_size_when_zoomed_out() {
+    let tile = image::RgbaImage::from_fn(101, 8, |x, _| if x < 4 { image::Rgba([0, 0, 0, 255]) } else { image::Rgba([255, 255, 255, 255]) });
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::from(tile), image::ImageFormat::Png).unwrap();
+    let mut d = Document::new();
+    d.media.insert("bg.png".into(), Arc::new(png));
+    d.settings.page_picture = Some(wordcraft_doc::PagePicture { media: "bg.png".into(), fill_type: "tile".into(), title: String::new() });
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let img = render_page(&d, &l.pages[0], 0.5, &RenderOptions::default());
+    let row = |x: u32| img.pixels[((100 * img.width + x) * 4) as usize];
+    let starts: Vec<u32> = (1..img.width).filter(|&x| row(x) < 128 && row(x - 1) >= 128).collect();
+    assert!(starts.len() >= 6, "{starts:?}");
+    for (k, x) in starts.iter().enumerate() {
+        let want = (k + 1) as f64 * 37.875;
+        assert!((f64::from(*x) - want).abs() <= 1.5, "band {k} starts at {x}, want {want}: {starts:?}");
+    }
+}
+
 /// Read Mode's Page Color: the reading paper replaces the document's page color and page
 /// picture on screen, in the raster and under the caret; the text keeps its color on Sepia.
 #[test]
