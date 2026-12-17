@@ -383,7 +383,7 @@ fn the_embedded_entry_point_refuses_mcp() {
 fn run_print_saves_everything_after_stdout_closes_and_keeps_the_status() {
     struct BrokenThenDenied(usize);
     impl Write for BrokenThenDenied {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
             self.0 += 1;
             if self.0 == 1 { Err(std::io::ErrorKind::BrokenPipe.into()) } else { Err(std::io::ErrorKind::PermissionDenied.into()) }
         }
