@@ -250,13 +250,14 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
         para.section = None;
         blocks.push(Block::Para(para));
     }
+    let bare = vec![true; blocks.len()];
     let media = s.doc.media_of_blocks(&blocks);
     // The boxes the rows' boxes link to are marked, so a cut box pasted back keeps its link (#10051).
     let f = s.doc.with_link_marks(Fragment::new(blocks, parts, media));
     // The plain text is the fragment's own, so a paste that hands it back matches the saved
     // fragment and keeps its formatting and links.
     let text = f.clipboard_text();
-    super::edit::copy_result(s, f, text)
+    super::edit::copy_result(s, f, text, &bare)
 }
 
 /// Delete each row's piece (bottom up, so earlier positions stay valid) and leave the caret at

@@ -367,8 +367,10 @@ fn copy_member(s: &mut Session, pos: &Pos, index: usize) -> CmdResult {
     if !copied {
         return Err(CmdError::Failed("the member vanished".into()));
     }
+    // The member's holder paragraph is made up, so there is no source spacing to carry over.
+    let bare = vec![true; f.blocks.len()];
     let text = f.clipboard_text();
-    let r = super::edit::copy_result(s, f, text)?;
+    let r = super::edit::copy_result(s, f, text, &bare)?;
     if let Some(f) = &s.clipboard {
         s.clip_history.push(f, &s.clipboard_text);
     }

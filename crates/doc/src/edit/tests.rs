@@ -2155,3 +2155,26 @@ fn copy_range_from_cell_into_para_after_table() {
         .collect();
     assert_eq!(texts, vec!["orld", "Foo", "Bar", "Trail"]);
 }
+
+/// #5537: a copy marks the paragraphs it takes out of table cells, one mark per block it gives, the
+/// body's paragraphs unmarked, so the clipboard's HTML can leave the cells' paragraphs bare.
+#[test]
+fn copy_range_marked_marks_the_paragraphs_taken_out_of_cells() {
+    let mut d = Document::new();
+    let mut t = Table::new(1, 2, 200.0);
+    t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("Hello", CharProps::default()))];
+    t.rows[0].cells[1].blocks = vec![para_block(Paragraph::with_text("World", CharProps::default()))];
+    d.body = vec![
+        Arc::new(Block::Para(Paragraph::with_text("Leading", CharProps::default()))),
+        Arc::new(Block::Table(t)),
+        Arc::new(Block::Para(Paragraph::with_text("Trailing", CharProps::default()))),
+    ];
+    let into_cell = Pos { story: StoryRef::Body, path: Path(vec![1, 0, 1, 0]), off: 3 };
+    let (frag, cells) = d.copy_range_marked(&Pos { story: StoryRef::Body, path: Path(vec![0]), off: 2 }, &into_cell);
+    assert_eq!(frag.blocks.len(), cells.len());
+    assert_eq!(cells, vec![false, true, true], "{:?}", frag.plain_text());
+    let out_of_cell = Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 1 };
+    let (frag, cells) = d.copy_range_marked(&out_of_cell, &Pos { story: StoryRef::Body, path: Path(vec![2]), off: 5 });
+    assert_eq!(frag.blocks.len(), cells.len());
+    assert_eq!(cells, vec![true, true, false], "{:?}", frag.plain_text());
+}

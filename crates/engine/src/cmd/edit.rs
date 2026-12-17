@@ -206,29 +206,114 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
         (None, Some(r)) => s.doc.copy_table_cells(r.story, &r.table, r.rows, r.cols),
         (None, None) => None,
     };
-    let f = match table {
-        Some(f) => f,
+    let (f, cells) = match table {
+        // A table's own copy is that table: it holds only what its cells hold.
+        Some(f) => {
+            let cells = vec![true; f.blocks.len()];
+            (f, cells)
+        }
         None if a == b => return Ok(json!({"text": ""})),
-        None => s.doc.copy_range(&a, &b),
+        None => s.doc.copy_range_marked(&a, &b),
     };
     let text = f.clipboard_text();
-    let r = copy_result(s, f, text)?;
+    let bare = bare_blocks(s, &a, &b, cells);
+    let r = copy_result(s, f, text, &bare)?;
     if let Some(f) = &s.clipboard {
         s.clip_history.push(f, &s.clipboard_text);
     }
     Ok(r)
 }
 
+/// For each block a copy of `a..b` gives, whether it goes out bare (`with_source_spacing`): a
+/// paragraph taken out of a table cell (`cells`, as the copy marks its blocks), or a piece of one
+/// paragraph.
+fn bare_blocks(s: &Session, a: &Pos, b: &Pos, cells: Vec<bool>) -> Vec<bool> {
+    if a.path == b.path && (a.off > 0 || b.off < s.doc.para(a.story, &a.path).map_or(0, |p| p.len())) {
+        return vec![true];
+    }
+    cells
+}
+
+/// The copy as a document whose top-level paragraphs carry, as their own formatting, the space
+/// before and after and the indents they have in the source document (`styles`): the copy holds
+/// only the built-in styles, so its HTML would otherwise lose what the source's styles give (#5537).
+/// Paragraphs marked in `bare` go out with none of this: layout resolves a cell's paragraphs with
+/// the table style, which the flattened copy no longer knows, a column selection's rows are lines
+/// rather than paragraphs, and a piece of a paragraph is inline text, as in Word.
+fn with_source_spacing(f: &Fragment, styles: &wordcraft_doc::StyleSheet, bare: &[bool]) -> wordcraft_doc::Document {
+    let mut d = f.to_document();
+    let is_bare = |i: usize| bare.get(i).copied().unwrap_or(false);
+    let names: Vec<Option<String>> = d
+        .body
+        .iter()
+        .enumerate()
+        .map(|(i, b)| match &**b {
+            wordcraft_doc::Block::Para(p) if !is_bare(i) => Some(styles.resolve_para(&p.props).style),
+            _ => None,
+        })
+        .collect();
+    for (i, b) in d.body.iter_mut().enumerate() {
+        if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(b) {
+            if is_bare(i) {
+                let pp = &mut p.props;
+                (pp.space_before, pp.space_after) = (None, None);
+                (pp.indent_left, pp.indent_right, pp.indent_first) = (None, None, None);
+                continue;
+            }
+            let mut r = styles.resolve_para(&p.props);
+            // Indents in characters are measured in the paragraph mark's font size, as in layout.
+            if r.indent_chars.iter().any(|c| *c != 0.0) {
+                r.set_char_unit(styles.resolve_char(p.props.style.as_deref(), &p.mark).size);
+            }
+            // A list item's indents come from its list, which the HTML writes as a list, and its
+            // style's spacing is contextual: it gets none, as before. A numbered heading goes out
+            // as a heading, so it keeps its spacing, but not those indents.
+            let list = r.numbering.is_some();
+            let heading = r.outline_level.is_some();
+            // Contextual spacing drops a paragraph's own space towards a neighbour of its style,
+            // as layout does; at the ends of the copy no neighbour takes it away.
+            // Automatic spacing resolves to the 14 pt it is laid out with.
+            let beside = |j: Option<usize>| r.contextual_spacing && j.and_then(|j| names.get(j)).and_then(Option::as_deref) == Some(r.style.as_str());
+            let space = |v: f32, gone: bool| (!list || heading).then_some(if gone { 0.0 } else { v });
+            // A right-to-left paragraph's indents would land on the wrong side in an HTML
+            // paragraph without a direction, so they are left out.
+            let ind = |v: f32| (!list && !r.bidi).then_some(v);
+            // A paragraph that switches its style's list off keeps only indents of its own, as
+            // in layout.
+            let off = p.props.numbering.is_some_and(|n| n.num == 0);
+            let own = |pts: Option<f32>, chars: Option<f32>, v: f32| {
+                if off && pts.is_none() && chars.is_none_or(|c| c == 0.0) { 0.0 } else { v }
+            };
+            // Other programs have no page margin for a negative indent to hang into.
+            let left = own(p.props.indent_left, p.props.indent_left_chars, r.indent_left).max(0.0);
+            let first = own(p.props.indent_first, p.props.indent_first_chars, r.indent_first).max(-left);
+            let pp = &mut p.props;
+            pp.space_before = space(r.space_before, beside(i.checked_sub(1)));
+            pp.space_after = space(r.space_after, beside(i.checked_add(1)));
+            pp.indent_left = ind(left);
+            pp.indent_right = ind(r.indent_right.max(0.0));
+            pp.indent_first = ind(first);
+            // The HTML writer puts a numbered paragraph in a list item, where a heading would lose
+            // its level and its spacing, so a numbered heading leaves its list in the copy.
+            if list && heading {
+                pp.numbering = Some(wordcraft_doc::props::NumRef { num: 0, level: 0 });
+            }
+        }
+    }
+    d
+}
+
 /// What Copy and Cut return: the clipboard's text, and the copy as HTML (equations as MathML,
 /// #816) and as RTF for the host to put on the system clipboard too, so other programs keep the
-/// formatting; and for a copy of one equation alone, its MathML (#1297).
+/// formatting; and for a copy of one equation alone, its MathML (#1297). `bare`: see
+/// `with_source_spacing`.
 ///
 /// The copy goes on the clipboard whole or not at all: a copy whose HTML or RTF cannot be made
 /// is refused, and the clipboard keeps what it held.
-pub(crate) fn copy_result(s: &mut Session, mut f: Fragment, text: String) -> CmdResult {
+pub(crate) fn copy_result(s: &mut Session, mut f: Fragment, text: String, bare: &[bool]) -> CmdResult {
     // Pasted back into this document, a cut text box keeps its link (#10051).
     f.source = Some(s.document_id());
-    let mut d = f.to_document();
+    let mut d = with_source_spacing(&f, &s.doc.styles, bare);
     d.styles = s.doc.styles.clone();
     // The copy's list paragraphs point at the document's list definitions; without them the HTML
     // and RTF writers see no lists, and other programs get plain paragraphs (#10296).
