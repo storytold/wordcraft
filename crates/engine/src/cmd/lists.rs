@@ -225,9 +225,11 @@ pub fn define_bullet(s: &mut Session, v: &Value) -> CmdResult {
     // paragraphs at level 2 without any of their own).
     let styles = s.doc.styles.clone();
     let level_of = |pp: &wordcraft_doc::props::ParaProps| styles.resolve_para(pp).numbering.filter(|n| n.num != 0).map_or(0, |n| n.level);
-    let story = s.sel.focus.story;
-    let used: std::collections::BTreeSet<u8> =
-        super::selected_paths(s).iter().filter_map(|p| s.doc.para(story, p)).map(|x| level_of(&x.props)).collect();
+    let used: std::collections::BTreeSet<u8> = super::selected_positions(s)
+        .iter()
+        .filter_map(|at| s.doc.para(at.story, &at.path))
+        .map(|x| level_of(&x.props))
+        .collect();
     let mut levels = levels_for(ListKind::BulletChar(ch));
     for l in used {
         if let Some(lv) = levels.get_mut(usize::from(l)) {

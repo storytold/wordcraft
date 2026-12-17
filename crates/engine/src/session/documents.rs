@@ -268,6 +268,9 @@ impl Session {
             default_user_dict_path: _,
             clipboard: _,
             clipboard_styles: _,
+            clipboard_numbering: _,
+            numbering_import_cache: _,
+            clipboard_revisions: _,
             clipboard_text: _,
             clipboard_html: _,
             clipboard_rtf: _,
@@ -300,6 +303,7 @@ impl Session {
             // Keyed by document id and revision, so one cache serves every document.
             protect_facts: _,
             format_state: _,
+            style_counts: _,
             // The input method talks to the window, whichever document it shows; the IME
             // context is keyed by `document_id`.
             ime_state_revision: _,
