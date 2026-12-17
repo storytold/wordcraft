@@ -2,10 +2,7 @@
 //! the first notes in entry order and ends with the one truncation marker.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-#[path = "../common/raw_zip.rs"]
-mod raw_zip;
-
-use raw_zip::{Record, build};
+use crate::raw_zip::{Record, build};
 use wordcraft_validate::{Verdict, validate_bytes};
 
 #[test]
