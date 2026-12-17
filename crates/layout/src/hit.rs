@@ -751,28 +751,48 @@ impl DocLayout {
     }
 
     pub fn caret_on(&self, pos: &Pos, page_hint: usize) -> Option<Caret> {
-        for (pi, it) in self.pieces(pos.story, &pos.path, page_hint) {
-            let Placed::Lines { para, l0, l1, x, y, turn, .. } = it else { continue };
-            let li = para.line_of(pos.off);
-            if li < *l0 || li >= *l1 {
-                continue;
-            }
-            let first = para.lines.get(*l0)?;
-            let l = para.lines.get(li)?;
-            let cx = para.x_of(li, pos.off)?;
-            let cx = para.caret_limit(li).map_or(cx, |m| cx.min(m));
-            // In the lines' own frame (turned text turns it onto the page).
-            let top = l.top - first.top;
-            // Caret spans the text height (ascent + descent), not the full line spacing.
-            let (asc, desc) = para.caret_metrics(li);
-            let base = top + (l.baseline - l.top);
-            let ctop = (base - asc).max(top);
-            let r = crate::turn_rect(*turn, *x, *y, Rect::new(cx, ctop, 0.0, (base + desc - ctop).max(4.0)));
-            return Some(Caret { page: pi, x: r.x, top: r.y, height: r.h, width: r.w });
-        }
-        None
+        self.pieces(pos.story, &pos.path, page_hint).into_iter().find_map(|(pi, it)| Self::caret_in(pi, it, pos.off))
     }
 
+    /// Caret geometry for offset `off` in the line piece `it` on page `page`, when one of its
+    /// lines holds it: where a repeated table header row, say, shows the same paragraph again.
+    pub fn caret_in(page: usize, it: &Placed, off: usize) -> Option<Caret> {
+        let Placed::Lines { para, l0, l1, x, y, turn, .. } = it else { return None };
+        let li = para.line_of(off);
+        if li < *l0 || li >= *l1 {
+            return None;
+        }
+        let first = para.lines.get(*l0)?;
+        let l = para.lines.get(li)?;
+        let cx = para.x_of(li, off)?;
+        let cx = para.caret_limit(li).map_or(cx, |m| cx.min(m));
+        // In the lines' own frame (turned text turns it onto the page).
+        let top = l.top - first.top;
+        // Caret spans the text height (ascent + descent), not the full line spacing.
+        let (asc, desc) = para.caret_metrics(li);
+        let base = top + (l.baseline - l.top);
+        let ctop = (base - asc).max(top);
+        let r = crate::turn_rect(*turn, *x, *y, Rect::new(cx, ctop, 0.0, (base + desc - ctop).max(4.0)));
+        Some(Caret { page, x: r.x, top: r.y, height: r.h, width: r.w })
+    }
+
+    /// The boxes the text `from..to` of the lines placed as `it` covers on the page, on the line
+    /// `from` is on: one per stretch it shows as (right-to-left text around it can split it), each
+    /// as tall as the line's text. Turned text turns them onto the page.
+    pub fn text_boxes_in(it: &Placed, from: usize, to: usize) -> Vec<Rect> {
+        let Placed::Lines { para, l0, l1, x, y, turn, .. } = it else { return Vec::new() };
+        let li = para.line_of(from);
+        if li < *l0 || li >= *l1 {
+            return Vec::new();
+        }
+        let (Some(first), Some(l)) = (para.lines.get(*l0), para.lines.get(li)) else { return Vec::new() };
+        let top = l.top - first.top;
+        let (asc, desc) = para.caret_metrics(li);
+        let base = top + (l.baseline - l.top);
+        let ctop = (base - asc).max(top);
+        let h = (base + desc - ctop).max(4.0);
+        para.x_spans(li, from, to).into_iter().map(|(a, b)| crate::turn_rect(*turn, *x, *y, Rect::new(a.min(b), ctop, (b - a).abs(), h))).collect()
+    }
     /// The style run text typed at `pos` would take (the character's before it, or at the start
     /// of a paragraph the first character's) and the baseline it sits on, on the page: `pos`'s
     /// line's, raised or lowered by the run's shift (superscript, `w:position`). An input method's

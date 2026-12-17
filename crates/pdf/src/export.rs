@@ -136,6 +136,9 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
             }
             surface.push_transform(&Transform::from_row(fit.k, 0.0, 0.0, fit.k, fit.dx, fit.dy));
             ex.page(&mut surface, page, clamp_side(fit.page_w), clamp_side(page.h));
+            if opts.links {
+                ex.note_links(slot.page);
+            }
             surface.pop();
             if clip.is_some() {
                 surface.pop();

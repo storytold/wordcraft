@@ -274,6 +274,31 @@ pub fn object_display(doc: &Document, page: &Page, o: &InlineObject, rect: Rect,
 /// The cells among `items` whose content is cut off at their edge (see [`Placed::Cell`]'s
 /// `clip`), by story and the path of their content (table, row, cell): their area, and the
 /// order they come in (the first of two that hold a line clips it).
+/// Where the lines of a page are cut off as [`page_display`] draws them: a line in a clipped
+/// table cell (a row of exact height) only inside that cell, before a turned text box turns it.
+pub struct LineClips {
+    clips: Clips,
+    frames: Vec<(u32, Rect, Spin)>,
+}
+
+impl LineClips {
+    /// The clips of the lines among `items`, a page's.
+    pub fn new(items: &[Placed]) -> Self {
+        LineClips { clips: clipped_cells(items), frames: text_frames(items) }
+    }
+
+    /// The area the lines `it` are drawn in, when they are cut off, in the lines' own frame (before a turned text box turns them).
+    pub fn of(&self, it: &Placed) -> Option<Rect> {
+        let Placed::Lines { story, path, .. } = it else { return None };
+        cell_clip(&self.clips, *story, &path.0)
+    }
+
+    /// The frame and turn of the turned text box the lines `it` are in: [`page_display`] turns
+    /// them with it, about the frame's centre.
+    pub fn spin_of(&self, it: &Placed) -> Option<(Rect, Spin)> {
+        turned_frame(&self.frames, it).and_then(|k| self.frames.get(k)).map(|(_, rect, spin)| (*rect, *spin))
+    }
+}
 type Clips = HashMap<StoryRef, HashMap<Vec<u32>, (usize, Rect)>>;
 
 fn clipped_cells(items: &[Placed]) -> Clips {
