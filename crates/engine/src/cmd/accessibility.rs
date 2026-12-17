@@ -178,7 +178,7 @@ impl Checker<'_> {
             // page's fill decides, and the worst colour it shows is the one that counts.
             let ratio = match rc.highlight.or(rc.shading).or(para_shading).or(cell) {
                 Some(bg) => contrast_ratio(fg, bg),
-                None => fills.iter().map(|bg| contrast_ratio(fg, *bg)).fold(f32::INFINITY, f32::min),
+                None => fills.iter().map(|bg| contrast_ratio(fg, *bg)).fold(f64::INFINITY, f64::min),
             };
             let large = rc.size >= 18.0 || (rc.bold && rc.size >= 14.0);
             let need = if large { 3.0 } else { 4.5 };

@@ -55,7 +55,6 @@ pub enum DraftFill {
         kind: GradientKind,
     },
     Picture {
-        path: Option<String>,
         media: Option<String>,
         data: Option<String>,
         /// The cache key of `data`, hashed once when the picker hands the picture over: the pane
@@ -107,7 +106,6 @@ impl Draft {
         let s = &doc.settings;
         let fill = if let Some(p) = &s.page_picture {
             DraftFill::Picture {
-                path: None,
                 media: Some(p.media.clone()),
                 data: None,
                 data_key: None,
@@ -134,8 +132,8 @@ impl Draft {
         Draft { loaded: true, doc: 0, base: fill_fingerprint(doc), visit: 0, closes: 0, fill }
     }
 
-    /// The command params that make this fill (a picture keeps the path or data the picker gave,
-    /// else the media key already in the document).
+    /// The command params that make this fill (a picture keeps the data the picker read, else
+    /// the media key already in the document).
     /// The gradient's stops as the page draws them: the document's own stops, with the endpoint
     /// colours from the start/end pickers; fewer than two fall back to the two endpoints. The one
     /// transparency slider moves every stop only once the user has moved it, so an untouched
@@ -177,12 +175,10 @@ impl Draft {
                     GradientKind::Path { .. } => json!({"fill": "gradient", "stops": list}),
                 }
             }
-            DraftFill::Picture { path, media, data, fill_type, transparency, .. } => {
+            DraftFill::Picture { media, data, fill_type, transparency, .. } => {
                 let mut p = json!({"fill": "picture", "type": fill_type, "transparency": transparency});
                 if let Some(o) = p.as_object_mut() {
-                    if let Some(path) = path {
-                        o.insert("path".into(), json!(path));
-                    } else if let Some(data) = data {
+                    if let Some(data) = data {
                         o.insert("data".into(), json!(data));
                     } else if let Some(media) = media {
                         o.insert("media".into(), json!(media));
@@ -258,7 +254,7 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
                 stops: Vec::new(),
                 kind: GradientKind::Linear { angle: 90.0, scaled: false },
             },
-            3 => DraftFill::Picture { path: None, media: None, data: None, data_key: None, fill_type: "frame".into(), transparency: 0.0 },
+            3 => DraftFill::Picture { media: None, data: None, data_key: None, fill_type: "frame".into(), transparency: 0.0 },
             4 => DraftFill::Pattern { preset: "ltDnDiag".into(), fore: Rgb::BLACK, back: Rgb::WHITE, transparency: 0.0 },
             _ => DraftFill::None,
         };
@@ -328,8 +324,8 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
             }
             *transparency = now;
         }
-        DraftFill::Picture { path, media, data, fill_type, transparency, .. } => {
-            let chosen = path.is_some() || media.is_some() || data.is_some();
+        DraftFill::Picture { media, data, fill_type, transparency, .. } => {
+            let chosen = media.is_some() || data.is_some();
             Text::new(Label::from(if chosen { tl!("Picture") } else { tl!("No picture chosen") })).show(ui);
             if Button::new(tl!("Select Picture…").to_string()).show(ui).clicked() {
                 picking = true;
@@ -722,22 +718,22 @@ fn gradient_mesh(rect: Rect, stops: &[GradStop], (dx, dy): (f32, f32)) -> Option
     }
     let reach = rect.width().hypot(rect.height());
     let steps = 64;
-    // `after` picks the colour just past a position rather than just before it: two stops at one
-    // position make a hard stop, and the page shows the earlier pair's end on one side of it and
-    // the later pair's start on the other.
-    let colour_at = |t: f32, after: bool| {
-        let at = ((t - lo) / span).clamp(0.0, 1.0) * 100.0;
-        let (mut left, mut right) = (stops[0], *stops.last().unwrap_or(&stops[0]));
-        for pair in stops.windows(2) {
-            if pair[0].pos <= at && at <= pair[1].pos {
-                (left, right) = (pair[0], pair[1]);
-                if !after {
-                    break;
-                }
-            }
-        }
-        // The engine pads outside the endpoint stops with their own colour, so interpolation must
-        // not extrapolate past them either.
+    // The stops ordered by position: a document read from JSON can carry them unsorted, and the
+    // sweep below needs the order the engine sorts them into on Apply. A sorted list is borrowed;
+    // only an out-of-order one is copied.
+    let mut ordered_storage = Vec::new();
+    let ordered: &[GradStop] = if stops.windows(2).all(|w| w[0].pos <= w[1].pos) {
+        stops
+    } else {
+        ordered_storage.extend_from_slice(stops);
+        ordered_storage.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+        &ordered_storage
+    };
+    let count = ordered.len();
+    // A colour between two stops at one percent position along the gradient. The engine pads
+    // outside the endpoint stops with their own colour, so interpolation does not extrapolate
+    // past them either.
+    let colour_between = |left: GradStop, right: GradStop, at: f32| {
         let f = if right.pos > left.pos { ((at - left.pos) / (right.pos - left.pos)).clamp(0.0, 1.0) } else { 1.0 };
         let lerp = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * f).round().clamp(0.0, 255.0) as u8;
         let alpha = (1.0 - (left.transparency + (right.transparency - left.transparency) * f).clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
@@ -756,11 +752,31 @@ fn gradient_mesh(rect: Rect, stops: &[GradStop], (dx, dy): (f32, f32)) -> Option
     // row there would interpolate to the next stop's colour across a band the applied fill
     // crosses at once.
     let mut rows: Vec<(f32, Color32)> = Vec::with_capacity(samples.len() + 2);
+    // The pairs a sample falls in only move forward as the samples rise (`at` increases with `t`),
+    // so the whole mesh is a linear sweep over the stops and the samples rather than a scan of
+    // every stop pair per sample: a file with thousands of stops still previews in linear work.
+    // `first` is the first pair containing the position, `last` the last (they differ at a hard
+    // stop, where two stops share a position).
+    let (mut first, mut last) = (0usize, 0usize);
     for t in &samples {
-        let (before, after) = (colour_at(*t, false), colour_at(*t, true));
-        rows.push((*t, before));
-        if after != before {
-            rows.push((*t, after));
+        let at = ((t - lo) / span).clamp(0.0, 1.0) * 100.0;
+        while first + 2 < count && ordered[first + 1].pos < at {
+            first += 1;
+        }
+        let in_pair = count >= 2 && first + 1 < count && ordered[first].pos <= at && at <= ordered[first + 1].pos;
+        if in_pair {
+            while last + 2 < count && ordered[last + 1].pos <= at {
+                last += 1;
+            }
+            let before = colour_between(ordered[first], ordered[first + 1], at);
+            let after = colour_between(ordered[last], ordered[last + 1], at);
+            rows.push((*t, before));
+            if after != before {
+                rows.push((*t, after));
+            }
+        } else {
+            // Outside the endpoint stops, or a single stop: the endpoint colour, clamped.
+            rows.push((*t, colour_between(ordered[0], ordered[count - 1], at)));
         }
     }
     for (t, colour) in &rows {
@@ -805,21 +821,12 @@ fn over_paper(stop: GradStop) -> Color32 {
     Color32::from_rgb(mix(stop.color.0), mix(stop.color.1), mix(stop.color.2))
 }
 
-/// The cache key of the chosen picture: its path, a fingerprint of its `data`, or its media key.
+/// The cache key of the chosen picture: a fingerprint of its `data` or its media key.
 /// The data fingerprint hashes the whole string: sampled windows can collide, and two pictures of
 /// one length would then share a cached texture (or a cached failure). The media fallback is
 /// scoped to the open document and the media's byte length, so a key reused by another document
 /// (or replaced bytes under one key) can't serve the wrong cached texture.
-pub(crate) fn picture_cache_key(
-    path: &Option<String>,
-    data: Option<&str>,
-    media: &Option<String>,
-    doc_id: u64,
-    media_len: impl Fn(&str) -> usize,
-) -> Option<String> {
-    if let Some(path) = path {
-        return Some(path.clone());
-    }
+pub(crate) fn picture_cache_key(data: Option<&str>, media: &Option<String>, doc_id: u64, media_len: impl Fn(&str) -> usize) -> Option<String> {
     if let Some(d) = data {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         d.hash(&mut h);
@@ -828,20 +835,18 @@ pub(crate) fn picture_cache_key(
     media.as_ref().map(|m| format!("media:{doc_id}:{m}:{}", media_len(m)))
 }
 
-/// The chosen picture's thumbnail, its texture cached by path, data or media key; a dashed frame
-/// when none is chosen or it can't be read.
+/// The chosen picture's thumbnail, its texture cached by data or media key; a dashed frame when
+/// none is chosen or it can't be read.
 fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) {
-    let DraftFill::Picture { path, media, data, data_key, fill_type, transparency } = &app.background.fill else {
+    let DraftFill::Picture { media, data, data_key, fill_type, transparency } = &app.background.fill else {
         return;
     };
     // `data_key` was hashed when the picture arrived; hashing the whole base64 string here would
     // run on every repaint. The media fallback carries the document and the media's byte length,
     // so a key reused by another document can't serve the wrong cached texture.
     let doc_id = app.session.document_id();
-    let key = path
-        .clone()
-        .or_else(|| data_key.clone())
-        .or_else(|| media.as_ref().map(|m| format!("media:{doc_id}:{m}:{}", app.session.doc.media.get(m).map_or(0, |b| b.len()))));
+    let key =
+        data_key.clone().or_else(|| media.as_ref().map(|m| format!("media:{doc_id}:{m}:{}", app.session.doc.media.get(m).map_or(0, |b| b.len()))));
     let Some(key) = key else {
         dashed_frame(p, rect, rgba_color(Env::of(ui).tokens.color.line.frame));
         return;
@@ -858,8 +863,8 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
             d.insert_temp(shown_id, key.clone());
         });
     }
-    // A load that fails (an unreadable file, a metafile, a picture past the size limit) is cached
-    // too: the pane reads and decodes the file once, not on every frame it is open.
+    // A load that fails (a metafile, a picture past the size limit) is cached too: the pane
+    // decodes the picture once, not on every frame it is open.
     let tex = match ui.ctx().data(|d| d.get_temp::<Option<egui::TextureHandle>>(tex_id)) {
         Some(cached) => cached,
         None => {
@@ -868,9 +873,7 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
                 // a 2 GiB selection is refused after a 64 MiB capped read, not held whole.
                 // Document media is borrowed: the limit checks it where it lies, and only a
                 // picture small enough to decode is ever copied.
-                let bytes: std::borrow::Cow<'_, [u8]> = if let Some(path) = path {
-                    read_preview_file(path).map(std::borrow::Cow::Owned)
-                } else if let Some(media) = media {
+                let bytes: std::borrow::Cow<'_, [u8]> = if let Some(media) = media {
                     app.session
                         .doc
                         .media
@@ -921,21 +924,6 @@ fn dashed_frame(p: &egui::Painter, rect: Rect, color: Color32) {
     }
 }
 
-/// The bytes of the preview picture picked by path: a capped file read on native, where files
-/// open from paths; `None` on the web, where files arrive through the browser as `data`/`media`.
-#[cfg(not(target_arch = "wasm32"))]
-fn read_preview_file(path: &str) -> Option<Vec<u8>> {
-    wordcraft_engine::io::read_file_capped(path, MAX_PREVIEW_BYTES, "image").ok()
-}
-
-/// The bytes of the preview picture picked by path: a capped file read on native, where files
-/// open from paths; `None` on the web, where files arrive through the browser as `data`/`media`.
-#[cfg(target_arch = "wasm32")]
-#[allow(clippy::needless_pass_by_value)]
-fn read_preview_file(_path: &str) -> Option<Vec<u8>> {
-    None
-}
-
 /// Decode `bytes` to a thumbnail the pane can show, bounded (hostile files).
 fn thumbnail(bytes: &[u8]) -> Option<egui::ColorImage> {
     if bytes.len() > 64 << 20 {
@@ -970,31 +958,6 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-
-    /// A new picture pick drops the cached thumbnail for its path — including a cached failed
-    /// load — so the pane reloads the file instead of repainting the stale entry.
-    #[test]
-    fn a_new_picture_pick_drops_the_stale_preview_cache_entry() {
-        let key = "picked.png".to_string();
-        let tex_id = Id::unique(("formatBackground.picture", &key));
-        // A fill pointing at a missing file caches its failed load. The write lands at the end
-        // of one pass and is visible from the next, as the pane's own repaints do.
-        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("x")), Default::default());
-        app.background.fill =
-            DraftFill::Picture { path: Some(key.clone()), media: None, data: None, data_key: None, fill_type: "frame".into(), transparency: 0.0 };
-        let ctx = egui::Context::default();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            paint_picture_preview(&app, ui, ui.painter(), Rect::from_min_size(pos2(10.0, 10.0), vec2(40.0, 30.0)));
-        })
-        .drop_without_applying_deltas();
-        ctx.run_ui(egui::RawInput::default(), |_| {
-            assert!(matches!(ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(tex_id)), Some(None)), "the failed load is cached");
-        })
-        .drop_without_applying_deltas();
-        // A new pick of the same path clears the entry, so the next repaint reloads the file.
-        crate::file_dialogs::clear_background_preview_cache(&ctx, &key);
-        assert!(ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(tex_id)).is_none(), "the stale entry is gone");
-    }
 
     /// A pattern's marks stop at the rectangle they are painted in: `dkDnDiag`'s strokes run to
     /// y = 2 and `dkUpDiag`'s to y = -1, so without the clip they land over the page's margin in
@@ -1044,25 +1007,13 @@ mod tests {
         let junk_len = a.session.doc.media.get("junk.png").map_or(0, |b| b.len());
         let good = format!("media:{doc_id}:good.png:{good_len}");
         let junk = format!("media:{doc_id}:junk.png:{junk_len}");
-        a.background.fill = DraftFill::Picture {
-            path: None,
-            media: Some("good.png".into()),
-            data: None,
-            data_key: None,
-            fill_type: "frame".into(),
-            transparency: 0.0,
-        };
+        a.background.fill =
+            DraftFill::Picture { media: Some("good.png".into()), data: None, data_key: None, fill_type: "frame".into(), transparency: 0.0 };
         frame(&ctx, &a);
         assert!(matches!(entry(&ctx, &good), Some(Some(_))), "the decoded picture is cached");
         // An unreadable one caches its failure, so it isn't decoded every frame.
-        a.background.fill = DraftFill::Picture {
-            path: None,
-            media: Some("junk.png".into()),
-            data: None,
-            data_key: None,
-            fill_type: "frame".into(),
-            transparency: 0.0,
-        };
+        a.background.fill =
+            DraftFill::Picture { media: Some("junk.png".into()), data: None, data_key: None, fill_type: "frame".into(), transparency: 0.0 };
         frame(&ctx, &a);
         assert!(matches!(entry(&ctx, &junk), Some(None)), "the failed load is cached");
         frame(&ctx, &a);
@@ -1077,7 +1028,6 @@ mod tests {
     fn picture_data_uses_its_stored_key() {
         let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("x")), Default::default());
         a.background.fill = DraftFill::Picture {
-            path: None,
             media: None,
             data: Some("bm90IGFuIGltYWdl".into()), // "not an image": the load fails and caches that
             data_key: Some("data:12:sentinel".into()),

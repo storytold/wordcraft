@@ -53,6 +53,26 @@ fn wordcraft_engine_png() -> String {
     crate::cmd::insert::base64_encode(&tiny_png())
 }
 
+/// The app's PNG with its IHDR size replaced (and its CRC fixed), for limit fixtures.
+fn png_of_size(w: u32, h: u32) -> Vec<u8> {
+    let mut png = tiny_png();
+    png[16..20].copy_from_slice(&w.to_be_bytes());
+    png[20..24].copy_from_slice(&h.to_be_bytes());
+    // The IHDR CRC covers the chunk type and its data.
+    let crc = {
+        let mut c = 0xFFFF_FFFFu32;
+        for &b in &png[12..29] {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        !c
+    };
+    png[29..33].copy_from_slice(&crc.to_be_bytes());
+    png
+}
+
 #[test]
 fn no_fill_clears_every_kind() {
     let mut s = s();
@@ -255,21 +275,7 @@ fn a_metafile_picture_fill_is_refused() {
 /// raster leaves such a background out (`background_size`), so Apply must not blank the page.
 #[test]
 fn a_picture_fill_refuses_a_raster_past_the_pixel_limit() {
-    let mut png = tiny_png();
-    png[16..20].copy_from_slice(&12_000u32.to_be_bytes());
-    png[20..24].copy_from_slice(&12_000u32.to_be_bytes());
-    // The IHDR CRC covers the chunk type and its data.
-    let crc = {
-        let mut c = 0xFFFF_FFFFu32;
-        for &b in &png[12..29] {
-            c ^= u32::from(b);
-            for _ in 0..8 {
-                c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-            }
-        }
-        !c
-    };
-    png[29..33].copy_from_slice(&crc.to_be_bytes());
+    let png = png_of_size(12_000, 12_000);
     assert_eq!(wordcraft_geom::picture::background_size(&png), None, "the fixture is past the page raster's limit");
     let mut s = s();
     let before = s.doc.settings.clone();
@@ -277,6 +283,22 @@ fn a_picture_fill_refuses_a_raster_past_the_pixel_limit() {
         .run("design.pageFill", &json!({"fill": "picture", "data": crate::cmd::insert::base64_encode(&png)}))
         .expect_err("a 12000×12000 picture is refused");
     assert!(err.to_string().contains("megapixel limit"), "{err}");
+    assert_eq!(s.doc.settings, before, "the previous fill is kept");
+}
+
+/// A raster under the pixel limit but with a side past the page raster's side limit (65535) is
+/// refused too: the page raster would omit it, so Apply must not blank the page.
+#[test]
+fn a_picture_fill_refuses_a_side_past_the_raster_limit() {
+    let png = png_of_size(65536, 1);
+    assert_eq!(wordcraft_geom::picture::background_size(&png), Some((65536, 1)), "under the pixel limit");
+    assert!(wordcraft_geom::picture::check_for_drawing(&png, wordcraft_layout::strict::MAX_PNG_PICTURE_SIDE).is_err(), "over the side limit");
+    let mut s = s();
+    let before = s.doc.settings.clone();
+    let err = s
+        .run("design.pageFill", &json!({"fill": "picture", "data": crate::cmd::insert::base64_encode(&png)}))
+        .expect_err("a 65536×1 picture is refused");
+    assert!(err.to_string().contains("side past the page background's"), "{err}");
     assert_eq!(s.doc.settings, before, "the previous fill is kept");
 }
 
@@ -338,6 +360,15 @@ fn page_fills_publishes_the_page_fill_contract() {
     assert_eq!(fill["variants"]["solid"]["required"], json!(["color"]));
     assert_eq!(fill["variants"]["picture"]["exactlyOneOf"], json!(["media", "path", "data"]));
     assert_eq!(fill["variants"]["gradient"]["stops"]["count"], json!([2, 32]));
+    assert!(
+        fill["variants"]["gradient"]["optional"].as_array().is_some_and(|a| a.iter().any(|v| v == "transparency")),
+        "the gradient's top-level transparency is in its optional fields: {fill}"
+    );
+    assert_eq!(fill["variants"]["gradient"]["stops"]["fields"]["pos"]["required"], json!(true), "a stop needs its pos: {fill}");
+    assert!(fill["errors"]["Params"].as_str().is_some_and(|e| e.contains("unknown pattern preset")), "{fill}");
+    assert!(!fill["errors"]["Failed"].as_str().is_some_and(|e| e.contains("pattern preset")), "{fill}");
+    let err = s.run("design.pageFill", &json!({"fill": "pattern", "preset": "noSuchPattern"})).expect_err("an unknown preset is refused");
+    assert!(err.to_string().contains("unknown pattern preset"), "{err}");
     assert!(
         fill["transparency"]["meaning"].as_str().is_some_and(|m| m.contains("100 = invisible")),
         "the transparency/opacity inversion is stated: {fill}"

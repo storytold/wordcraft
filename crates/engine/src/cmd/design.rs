@@ -387,8 +387,9 @@ fn transparency(v: &Value, default: f32) -> Result<f32, CmdError> {
     }
 }
 
-/// The gradient's stops: `stops` when given (2–8, each with a finite `pos`, a colour and an
-/// optional transparency), else the `start` and `end` colours at 0% and 100%.
+/// The gradient's stops: `stops` when given (2 to [`MAX_GRADIENT_STOPS`], each with a finite
+/// `pos`, a colour and an optional transparency), else the `start` and `end` colours at 0% and
+/// 100%.
 fn gradient_stops(s: &Session, v: &Value) -> Result<Vec<GradStop>, CmdError> {
     let overall = transparency(v, 0.0)?;
     let accent = s.doc.settings.theme_colors.get(4).copied().unwrap_or(Rgb(0x15, 0x60, 0x82));
@@ -441,23 +442,33 @@ fn picture_media(s: &mut Session, v: &Value) -> Result<String, CmdError> {
         return Err(CmdError::Params("a picture fill takes exactly one of `media`, `path` or `data`".into()));
     }
     // One check for a file, base64 data and an existing media entry, by the rule the page raster
-    // draws by (`background_size`): a raster picture within the page background's pixel limit
-    // whose decode fits the budget. Anything else is refused before the fill replaces the
-    // previous one, because the page would then show no background at all: a metafile (the page
-    // raster draws rasters only, as strict PNG export says), a raster past the limit, or an
-    // entry holding something that is not a picture (a DOCX relationship's bytes).
+    // draws by: `background_size` (a raster within the page background's pixel limit) and
+    // `check_for_drawing` (the raster's side limit and decode budget, and the bytes decode).
+    // Anything else is refused before the fill replaces the previous one, because the page would
+    // then show no background at all: a metafile (the page raster draws rasters only, as strict
+    // PNG export says), a raster past a limit, or an entry holding something that is not a
+    // picture (a DOCX relationship's bytes).
     let supported = |bytes: &[u8]| {
         wordcraft_geom::picture::background_size(bytes).is_some()
-            && wordcraft_geom::picture::probe(bytes).is_ok_and(|p| p.fits(wordcraft_geom::MAX_DECODED_BYTES))
+            && wordcraft_geom::picture::check_for_drawing(bytes, wordcraft_layout::strict::MAX_PNG_PICTURE_SIDE).is_ok()
     };
     let refusal = |bytes: &[u8]| {
         if wordcraft_render::metafile_size(bytes).is_some() {
             CmdError::Failed("a metafile (WMF or EMF) can't be a page background: the page draws raster pictures only".into())
         } else if let Some((w, h)) = wordcraft_geom::picture::dimensions(bytes) {
-            CmdError::Failed(format!(
-                "a {w}×{h} picture is past the page background's {} megapixel limit",
-                wordcraft_geom::picture::MAX_BACKGROUND_PIXELS / (1024 * 1024)
-            ))
+            if u64::from(w) * u64::from(h) > wordcraft_geom::picture::MAX_BACKGROUND_PIXELS {
+                CmdError::Failed(format!(
+                    "a {w}×{h} picture is past the page background's {} megapixel limit",
+                    wordcraft_geom::picture::MAX_BACKGROUND_PIXELS / (1024 * 1024)
+                ))
+            } else if w.max(h) > wordcraft_layout::strict::MAX_PNG_PICTURE_SIDE {
+                CmdError::Failed(format!(
+                    "a {w}×{h} picture has a side past the page background's {} pixel limit",
+                    wordcraft_layout::strict::MAX_PNG_PICTURE_SIDE
+                ))
+            } else {
+                CmdError::Failed("not a supported image (PNG, JPEG, GIF, WebP, BMP, TIFF)".into())
+            }
         } else {
             CmdError::Failed("not a supported image (PNG, JPEG, GIF, WebP, BMP, TIFF)".into())
         }
@@ -509,11 +520,11 @@ fn page_fill_schema() -> Value {
             "solid": {"required": ["color"], "optional": []},
             "gradient": {
                 "required": [],
-                "optional": ["start", "end", "stops", "angle"],
+                "optional": ["start", "end", "stops", "angle", "transparency"],
                 "stops": {
                     "count": [2, MAX_GRADIENT_STOPS],
                     "fields": {
-                        "pos": {"type": "number", "min": 0, "max": 100, "outOfRange": "clamped"},
+                        "pos": {"type": "number", "required": true, "min": 0, "max": 100, "outOfRange": "clamped"},
                         "color": {"type": "RRGGBB", "required": true},
                         "transparency": {"type": "number", "min": 0, "max": 100, "outOfRange": "clamped"},
                     },
@@ -536,8 +547,8 @@ fn page_fill_schema() -> Value {
         },
         "transparency": {"type": "number", "min": 0, "max": 100, "outOfRange": "clamped", "meaning": "percent transparent (100 = invisible)"},
         "errors": {
-            "Params": "the parameters are wrong (unknown `fill`, a missing required field, two picture sources, a stop without `pos` or `color`)",
-            "Failed": "the parameters are well formed but the fill can't be made (an unknown pattern preset, a picture that is not a supported raster, one past the pixel limit, or a metafile)",
+            "Params": "the parameters are wrong (unknown `fill`, an unknown pattern preset, a missing required field, two picture sources, a stop without `pos` or `color`)",
+            "Failed": "the parameters are well formed but the fill can't be made (a picture that is not a supported raster, one past the pixel limit, or a metafile)",
         },
     })
 }

@@ -69,15 +69,18 @@ fn close_hides_the_pane_and_reset_reads_the_document_again() {
     assert!(!h.state().session.view.format_background_pane);
 }
 
-/// A new picture pick lands in the draft (the cache-clearing itself is covered inside
-/// `format_background`, where `paint_picture_preview` is visible).
+/// A new picture pick lands in the draft as the bytes it read.
 #[test]
 fn a_new_picture_pick_lands_in_the_draft() {
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Background")), Default::default());
     a.ctx = Some(egui::Context::default());
-    a.finish_pick(crate::file_dialogs::AfterPick::BackgroundPicture, Some("picked.png".into()), None).expect("the pick lands in the draft");
+    let path = std::env::temp_dir().join(format!("wordcraft-bg-pick-lands-{}.png", std::process::id()));
+    std::fs::write(&path, crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap()).unwrap();
+    a.finish_pick(crate::file_dialogs::AfterPick::BackgroundPicture, Some(path.to_string_lossy().into_owned()), None)
+        .expect("the pick lands in the draft");
+    let _ = std::fs::remove_file(&path);
     assert!(
-        matches!(a.background.fill, crate::format_background::DraftFill::Picture { ref path, .. } if path.as_deref() == Some("picked.png")),
+        matches!(a.background.fill, crate::format_background::DraftFill::Picture { ref data, .. } if data.is_some()),
         "the new pick is the draft"
     );
 }
@@ -86,7 +89,7 @@ fn a_new_picture_pick_lands_in_the_draft() {
 /// is its signature and header, so sampling only the head would show the first one's thumbnail.
 #[test]
 fn same_length_picture_data_gets_a_different_cache_key() {
-    let key = |data: Option<&str>, media: &Option<String>| crate::format_background::picture_cache_key(&None, data, media, 7, |_| 11);
+    let key = |data: Option<&str>, media: &Option<String>| crate::format_background::picture_cache_key(data, media, 7, |_| 11);
     let no_data: Option<String> = None;
     let no_media: Option<String> = None;
     let a = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==".to_string();
@@ -106,12 +109,12 @@ fn same_length_picture_data_gets_a_different_cache_key() {
     // serve the first document's cached texture.
     assert_ne!(
         key(None, &Some("m.png".to_string())),
-        crate::format_background::picture_cache_key(&None, None, &Some("m.png".to_string()), 8, |_| 11),
+        crate::format_background::picture_cache_key(None, &Some("m.png".to_string()), 8, |_| 11),
         "another document gets its own cache"
     );
     assert_ne!(
         key(None, &Some("m.png".to_string())),
-        crate::format_background::picture_cache_key(&None, None, &Some("m.png".to_string()), 7, |_| 12),
+        crate::format_background::picture_cache_key(None, &Some("m.png".to_string()), 7, |_| 12),
         "replaced bytes under one key get their own cache"
     );
 }

@@ -54,12 +54,6 @@ fn interface_path(path: &str) -> String {
     craft::i18n::path(path, dir)
 }
 
-/// Drop the Format Background picture-preview cache entry for `key`, so a new pick of a picture the
-/// pane already tried — including one that failed to load — reloads it on the next frame.
-pub(crate) fn clear_background_preview_cache(ctx: &egui::Context, key: &str) {
-    ctx.data_mut(|d| d.remove::<Option<egui::TextureHandle>>(egui::Id::unique(("formatBackground.picture", key))));
-}
-
 /// What to do with the path picked in a dialog.
 pub(crate) enum AfterPick {
     /// Open the picked document from the window showing `document` ([`WordApp::open_file`]).
@@ -352,27 +346,20 @@ impl WordApp {
             }
             AfterPick::BackgroundPicture => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
-                if let Some(ctx) = self.ctx.clone() {
-                    // A new pick must repaint even when the cache holds this path from before,
-                    // including a cached failed load: drop that entry so the next frame reloads it.
-                    clear_background_preview_cache(&ctx, &path);
-                }
+                // Read the picked file now, while the picker's folders are still in force: the
+                // preview and Apply both use these bytes, so a path an agent chose can't be read
+                // outside its roots on a later frame, and a file swapped after the preview can't
+                // change what Apply embeds.
+                let bytes = match wordcraft_engine::io::read_file_capped(&path, crate::paste_picture::MAX_FILE_BYTES, "image") {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        self.status(e.clone());
+                        return Err(e);
+                    }
+                };
                 // The picture settings from when the picker opened, not the draft's now: the pane
                 // may have reloaded another document's fill while it was open.
-                let pick = background.unwrap_or_else(|| self.background_pick());
-                self.background.fill = crate::format_background::DraftFill::Picture {
-                    path: Some(path),
-                    media: None,
-                    data: None,
-                    data_key: None,
-                    fill_type: pick.fill_type.clone(),
-                    transparency: pick.transparency,
-                };
-                // The pane reloads a draft whose document or fingerprint does not match the one it
-                // draws: bind this pick to the document that is current now (the picker only
-                // reaches here when it is the one that opened it), or the next draw drops it.
-                self.background.bind_to_document(self.session.document_id(), &self.session.doc);
-                Ok(json!({"pending": "formatBackground"}))
+                self.background_picture_contents(&bytes, background)
             }
             AfterPick::Font => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
@@ -653,9 +640,8 @@ impl WordApp {
         let data = wordcraft_engine::cmd::insert::base64_encode(bytes);
         let pick = background.unwrap_or_else(|| self.background_pick());
         let doc_id = self.session.document_id();
-        let data_key = crate::format_background::picture_cache_key(&None, Some(data.as_str()), &None, doc_id, |_| 0);
+        let data_key = crate::format_background::picture_cache_key(Some(data.as_str()), &None, doc_id, |_| 0);
         self.background.fill = crate::format_background::DraftFill::Picture {
-            path: None,
             media: None,
             data: Some(data),
             data_key,
@@ -815,10 +801,9 @@ mod picture_dispatch_tests {
     }
 
     /// The pane's picture draft with these settings.
-    fn picture_fill(path: &str, fill_type: &str, transparency: f32) -> crate::format_background::DraftFill {
+    fn picture_fill(fill_type: &str, transparency: f32) -> crate::format_background::DraftFill {
         crate::format_background::DraftFill::Picture {
-            path: Some(path.into()),
-            media: None,
+            media: Some("draft.png".into()),
             data: None,
             data_key: None,
             fill_type: fill_type.into(),
@@ -835,7 +820,7 @@ mod picture_dispatch_tests {
         for bytes in [false, true] {
             let (mut app, files) = held_app();
             let origin = app.session.document_id();
-            app.background.fill = picture_fill("origin.png", "tile", 0.4);
+            app.background.fill = picture_fill("tile", 0.4);
             app.session.view.format_background_pane = true;
             app.background.bind_to_document(origin, &app.session.doc);
             app.pick_background_picture();
@@ -843,16 +828,21 @@ mod picture_dispatch_tests {
             // settings, which a pick read at the answer would copy.
             app.session.add_document(wordcraft_doc::Document::from_text("Other"));
             let other = app.session.document_id();
-            app.background.fill = picture_fill("other.png", "frame", 0.0);
+            app.background.fill = picture_fill("frame", 0.0);
             app.background.bind_to_document(other, &app.session.doc);
             // Back to the origin before the answer arrives, and before the pane draws again.
             app.show_document(origin).expect("the origin is still open");
+            let picked_path = std::env::temp_dir().join(format!("wordcraft-bg-origin-{}.png", std::process::id()));
             if bytes {
                 files.answer(Picked::Contents(vec![("picked.png".into(), b"not encoded".to_vec())]));
             } else {
-                files.answer(Picked::Paths(vec!["picked.png".into()]));
+                std::fs::write(&picked_path, crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap()).unwrap();
+                files.answer(Picked::Paths(vec![picked_path.to_string_lossy().into_owned()]));
             }
             app.poll_file_dialog().expect("the answer is handled").unwrap();
+            if !bytes {
+                let _ = std::fs::remove_file(&picked_path);
+            }
             let crate::format_background::DraftFill::Picture { fill_type, transparency, .. } = app.background.fill else {
                 panic!("the pick is the draft: {:?}", app.background.fill)
             };
@@ -863,5 +853,65 @@ mod picture_dispatch_tests {
             );
             assert_eq!(app.background.doc, origin, "the draft is bound to the origin document (bytes: {bytes})");
         }
+    }
+
+    /// A path an agent's picker answered with is read while the picker's folders are in force: a
+    /// file outside the read root is refused and never becomes the draft, a file inside it is read
+    /// into the draft's bytes (so no later frame reads the path unconfined).
+    #[test]
+    fn a_background_picture_path_outside_the_pickers_read_root_is_refused() {
+        use wordcraft_engine::file_access::{AutomationRoots, confine};
+        let dir = std::env::temp_dir().join(format!("wordcraft-bg-roots-{}", std::process::id()));
+        let (allowed, outside_dir) = (dir.join("allowed"), dir.join("outside"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let png = crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap();
+        let inside = allowed.join("inside.png");
+        let outside = outside_dir.join("outside.png");
+        std::fs::write(&inside, &png).unwrap();
+        std::fs::write(&outside, &png).unwrap();
+        let roots = AutomationRoots::new(Some(&allowed), None).unwrap();
+        let (mut app, files) = held_app();
+        app.run("view.formatBackgroundPane", json!({"value": true})).unwrap();
+        confine(roots.as_ref(), || app.pick_background_picture());
+        files.answer(Picked::Paths(vec![outside.to_string_lossy().into_owned()]));
+        let before = app.background.fill.clone();
+        let refused = app.poll_file_dialog().expect("the answer is handled");
+        assert!(refused.is_err(), "a path outside the picker's read root is refused: {refused:?}");
+        assert_eq!(app.background.fill, before, "the refused path did not become the draft");
+        confine(roots.as_ref(), || app.pick_background_picture());
+        files.answer(Picked::Paths(vec![inside.to_string_lossy().into_owned()]));
+        app.poll_file_dialog().expect("the answer is handled").expect("a path inside the root is accepted");
+        assert!(
+            matches!(app.background.fill, crate::format_background::DraftFill::Picture { ref data, .. } if data.is_some()),
+            "the accepted picture is kept as the bytes read: {:?}",
+            app.background.fill
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file a path pick previews is the file Apply embeds: the bytes are read once at the pick,
+    /// so a file changed afterwards does not silently replace the picture the person saw.
+    #[test]
+    fn a_background_picture_path_pick_binds_apply_to_the_bytes_it_read() {
+        let dir = std::env::temp_dir().join(format!("wordcraft-bg-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("paper.png");
+        let shown = crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap();
+        let later = crate::paste_picture::png_from_rgba(2, 2, vec![10; 2 * 2 * 4]).unwrap();
+        std::fs::write(&path, &shown).unwrap();
+        let (mut app, files) = held_app();
+        app.run("view.formatBackgroundPane", json!({"value": true})).unwrap();
+        app.pick_background_picture();
+        files.answer(Picked::Paths(vec![path.to_string_lossy().into_owned()]));
+        app.poll_file_dialog().expect("the answer is handled").unwrap();
+        std::fs::write(&path, &later).unwrap();
+        let params = app.background.params();
+        let expected = wordcraft_engine::cmd::insert::base64_encode(&shown);
+        assert_eq!(params.get("data").and_then(|d| d.as_str()), Some(expected.as_str()), "Apply uses the bytes the pick read");
+        assert!(params.get("path").is_none(), "no deferred path read: {params}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
