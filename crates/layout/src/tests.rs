@@ -7850,6 +7850,61 @@ fn a_repeated_header_moves_on_with_rows_kept_with_the_next() {
     assert_eq!(on_pages.into_iter().collect::<Vec<_>>(), [0, 1], "the sweep moves the table across the page break");
 }
 
+/// #11042: a `keepNext` caption before a short table whose header and rows are all
+/// `cantSplit` + `keepNext` moves with the table when the kept chain moves to the next page,
+/// instead of staying alone at the foot of page 1.
+#[test]
+fn a_kept_caption_goes_over_with_a_table_whose_rows_are_kept_with_the_next() {
+    let doc = |fillers: usize| {
+        let mut d = Document::new();
+        d.body.clear();
+        for i in 0..fillers {
+            let mut p = wordcraft_doc::Paragraph::with_text(&format!("Filler {i}"), Default::default());
+            p.props.space_after = Some(0.0);
+            d.body.push(wordcraft_doc::para_block(p));
+        }
+        let mut caption = wordcraft_doc::Paragraph::with_text("Caption", Default::default());
+        caption.props.keep_next = Some(true);
+        caption.props.space_after = Some(0.0);
+        d.body.push(wordcraft_doc::para_block(caption));
+        let mut t = Table::new(9, 2, 468.0);
+        for (ri, row) in t.rows.iter_mut().enumerate() {
+            row.props.header = ri == 0;
+            row.props.cant_split = true;
+            for cell in &mut row.cells {
+                let mut p = wordcraft_doc::Paragraph::with_text(&format!("Row {ri}"), Default::default());
+                p.props.keep_next = Some(true);
+                cell.blocks = vec![wordcraft_doc::para_block(p)];
+            }
+        }
+        d.insert_block(StoryRef::Body, &Path::top(d.body.len()), wordcraft_doc::Block::Table(t)).unwrap();
+        d
+    };
+    let mut on_pages = std::collections::BTreeSet::new();
+    for fillers in 1..60 {
+        let l = lay(&doc(fillers));
+        let pages: Vec<Vec<usize>> = l
+            .pages
+            .iter()
+            .map(|p| p.items.iter().filter_map(|i| if let Placed::Cell { row, cell: 0, .. } = i { Some(*row) } else { None }).collect())
+            .collect();
+        for (n, rows) in pages.iter().enumerate() {
+            assert!(rows.is_empty() || rows.iter().any(|r| *r != 0), "{fillers} fillers: page {} holds only the header row: {pages:?}", n + 1);
+        }
+        let with_rows: Vec<usize> = (0..pages.len()).filter(|n| !pages[*n].is_empty()).collect();
+        let [table_page] = with_rows[..] else { panic!("{fillers} fillers: the kept table stays on one page: {pages:?}") };
+        assert_eq!(pages[table_page], (0..9).collect::<Vec<usize>>(), "{fillers} fillers: every row, once");
+        let caption_page = l
+            .pages
+            .iter()
+            .position(|p| p.items.iter().any(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if *path == Path::top(fillers))))
+            .unwrap_or_else(|| panic!("{fillers} fillers: caption is laid out"));
+        assert_eq!(caption_page, table_page, "{fillers} fillers: caption page {caption_page} must match kept table page {table_page}");
+        on_pages.insert(table_page);
+    }
+    assert_eq!(on_pages.into_iter().collect::<Vec<_>>(), [0, 1], "the sweep moves the kept table and its caption across the page break");
+}
+
 /// #6870 review: rows kept with the next that are taller together than a page under the
 /// repeated header can't move on whole: they still run across the pages, every row once, and no
 /// page holds only the header row.
@@ -23087,6 +23142,52 @@ fn a_caption_kept_with_a_table_goes_over_with_the_start_of_its_first_row() {
     assert!(split_under_it, "the caption never stays above a first row that splits");
 }
 
+/// A caption kept with a table whose first row can split and keeps with the next stays with the
+/// split row's start when the room is shorter than that row, while the unsplittable following row
+/// carries the kept chain to the next page when it fits there.
+#[test]
+fn a_caption_kept_with_a_splittable_kept_first_row_stays_with_its_start() {
+    let mut split = false;
+    for fill in 20..40 {
+        let mut d = Document::from_text(&format!("{}Caption", "filler\n".repeat(fill)));
+        d.format_paragraphs(&Pos::body(fill, 0), &Pos::body(fill, 0), &|p| {
+            p.keep_next = Some(true);
+            p.space_after = Some(0.0);
+        })
+        .unwrap();
+        let mut t = Table::new(2, 1, 468.0);
+        let mut first = wordcraft_doc::Paragraph::with_text(&"first row words go on and on ".repeat(60), Default::default());
+        first.props.keep_next = Some(true);
+        t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(first)];
+        t.rows[1].props.cant_split = true;
+        let mut second = wordcraft_doc::Paragraph::with_text("second row", Default::default());
+        second.props.keep_next = Some(true);
+        t.rows[1].cells[0].blocks = vec![wordcraft_doc::para_block(second)];
+        d.insert_block(StoryRef::Body, &Path::top(fill + 1), wordcraft_doc::Block::Table(t)).unwrap();
+        let l = lay(&d);
+        let page = l
+            .pages
+            .iter()
+            .position(|p| p.items.iter().any(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if *path == Path::top(fill))))
+            .unwrap();
+        let first_row_lines = |pi: usize| -> usize {
+            l.pages.get(pi).map_or(0, |p| {
+                p.items
+                    .iter()
+                    .filter_map(|it| match it {
+                        Placed::Lines { path, l0, l1, .. } if path.0.len() > 1 && path.0.get(1) == Some(&0) => Some(l1 - l0),
+                        _ => None,
+                    })
+                    .sum()
+            })
+        };
+        let here = first_row_lines(page);
+        assert!(here >= 2, "{fill} filler lines: caption page {} holds {here} lines of the split first row", page + 1);
+        split |= first_row_lines(page + 1) > 0;
+    }
+    assert!(split, "the kept caption stays above a first row that splits under it");
+}
+
 /// Looking ahead at a table for keep with next lays it out once more: the list items in its cells
 /// are still counted once, where the table is placed.
 #[test]
@@ -23122,6 +23223,40 @@ fn a_caption_kept_with_an_unsplittable_row_counts_the_border_below_it() {
             let caption = page_of(&|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if *path == Path::top(fill)));
             let row = page_of(&|it| matches!(it, Placed::Cell { row: 0, .. }));
             assert_eq!(caption, row, "{fill} filler lines, {push} pt before the caption: the caption stays on page {} alone", caption + 1);
+        }
+    }
+}
+
+/// A kept caption before a table whose three `cantSplit` rows all keep with the next moves with
+/// the kept chain instead of staying alone at the foot of the page. Per-row kept-border accounting
+/// is isolated in `table_flow::tests::table_start_need_grows_with_kept_row_borders`.
+#[test]
+fn a_caption_kept_with_a_kept_table_counts_the_kept_rows_borders() {
+    for fill in 20..34 {
+        for push in 0..24 {
+            let mut d = ruled_table(fill, 3, 6.0);
+            let Some(wordcraft_doc::Block::Table(t)) = d.body.get_mut(fill).map(std::sync::Arc::make_mut) else { panic!("no table") };
+            for row in &mut t.rows {
+                row.props.cant_split = true;
+                let mut p = wordcraft_doc::Paragraph::with_text("row", Default::default());
+                p.props.keep_next = Some(true);
+                row.cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+            }
+            let mut caption = wordcraft_doc::Paragraph::with_text("Caption", Default::default());
+            caption.props.keep_next = Some(true);
+            caption.props.space_before = Some(push as f32);
+            caption.props.space_after = Some(0.0);
+            d.insert_block(StoryRef::Body, &Path::top(fill), wordcraft_doc::Block::Para(caption)).unwrap();
+            let l = lay(&d);
+            let page_of = |hit: &dyn Fn(&Placed) -> bool| l.pages.iter().position(|p| p.items.iter().any(hit)).unwrap();
+            let caption = page_of(&|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if *path == Path::top(fill)));
+            for row in 0..3 {
+                let row_page = page_of(&|it| matches!(it, Placed::Cell { row: r, .. } if *r == row));
+                assert_eq!(
+                    caption, row_page,
+                    "{fill} filler lines, {push} pt before the caption: caption page {caption} must match row {row} page {row_page}"
+                );
+            }
         }
     }
 }

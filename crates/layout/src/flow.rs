@@ -8,7 +8,7 @@ use super::floats::{
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
 use super::page::{FrameColumn, PageBuilder, PageFrame, item_bottom};
 use super::placed::Placed;
-use super::table_flow::table_start_need;
+use super::table_flow::{PageRoom, table_start_need};
 use super::{
     Arc, Block, Counters, Document, HashMap, InlineObject, Level, LineEnd, Page, ParaLayout, Paragraph, Path, StoryRef, TextDirection, ViewMode,
     outline, para,
@@ -617,18 +617,23 @@ impl<'a> Flow<'a> {
         // A paragraph closing a section that the next one starts on a new page keeps with
         // nothing: what follows is not on this page (Word ignores Keep with next there; measured for a next-page break, odd and even by analogy).
         let closes_page = pb.next_starts_page && self.p.section.is_some();
-        // A table starts below the paragraph's space after.
-        let gap = if matches!(ctx.doc.body.get(self.block + 1).map(|b| &**b), Some(Block::Table(_))) { rp.space_after } else { 0.0 };
+        // A table starts below the paragraph's space after; paragraphs merge their spacing.
+        let gap = match ctx.doc.body.get(self.block + 1).map(|b| &**b) {
+            Some(Block::Table(_)) => rp.space_after,
+            Some(Block::Para(_)) => gap_after(ctx, self.block, rp, self.label.is_some()),
+            _ => 0.0,
+        };
+        let page_room = PageRoom { column_height: pb.next_room(self.body_top), available: Some((pb.bottom + 0.01 - (pb.y + height + gap)).max(0.0)) };
         let need = height
             + if keep_next && !closes_page {
-                gap + next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone())
+                gap + next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone(), page_room)
             } else {
                 0.0
             };
         // (Against the whole column: balanced columns grow to hold it.)
         // With the 0.01 pt of slack the other fit checks take. Balancing from Word 2013's layout
         // keeps the lines and the next paragraph together at the top of a column too (#6821).
-        if pb.y + need > pb.bottom + 0.01 && (!self.fresh(pb) || Self::strict_widow_control(ctx, pb)) && need <= pb.next_room(self.body_top) {
+        if pb.y + need > pb.bottom + 0.01 && (!self.fresh(pb) || Self::strict_widow_control(ctx, pb)) && need <= page_room.column_height {
             pb.advance(self.block, self.body_top);
             unjoin(ctx, self.p);
             pb.y += rp.space_before.min(0.0);
@@ -798,9 +803,10 @@ impl<'a> Flow<'a> {
         }
         let (Some(first), Some(last)) = (self.pl.lines.get(l0), self.pl.lines.last()) else { return fit.l1 };
         let tail = last.top + last.height - first.top + rooms.bottom;
-        let need = tail
-            + gap_after(ctx, self.block, rp, self.label.is_some())
-            + next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone());
+        let gap = gap_after(ctx, self.block, rp, self.label.is_some());
+        // The room left below the tail and gap, as `keep_together` passes it.
+        let room = PageRoom { column_height: column, available: Some((pb.bottom + 0.01 - (pb.y + tail + gap)).max(0.0)) };
+        let need = tail + gap + next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone(), room);
         // A need no column can hold is left alone, as `keep_together` leaves it.
         if pb.y + need <= pb.bottom + 0.01 || need > column + 0.01 {
             return fit.l1;
@@ -1428,8 +1434,8 @@ fn gap_after(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::ResolvedPara,
         return 0.0;
     }
     let Some(Block::Para(next)) = ctx.doc.body.get(block + 1).map(|b| &**b) else { return after };
-    // Its space before in lines is of the section's grid, as it will be placed.
-    let nrp = ctx.resolve_spaced(&next.props);
+    // Its space before in lines is of the section's grid, as it will be placed, padding included.
+    let nrp = ctx.resolve_spaced_with_odf_padding(next);
     // The next paragraph's contextual spacing, and automatic spacing between two list items,
     // drop its own space before.
     let dropped = (nrp.style == rp.style && nrp.contextual_spacing) || (listed && nrp.before_auto && ctx.has_label(next));
@@ -1445,7 +1451,7 @@ fn gap_after(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::ResolvedPara,
 /// kept with the next too (a chain moves together in Word). Word carries a kept heading over
 /// when the paragraph after it cannot start on the page (#966). `new_page`: the next section starts
 /// on a new page, so the chain ends at the paragraph closing this one.
-fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_page: bool, counters: &mut Counters) -> f32 {
+fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_page: bool, counters: &mut Counters, page_room: PageRoom) -> f32 {
     // Where the paragraph at `block` ends a section, the lists that start over after a section
     // break do before the next one counts, as when it is placed (#7382).
     if let Some(Block::Para(prev)) = ctx.doc.body.get(block).map(|b| &**b)
@@ -1459,6 +1465,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
             let rp = ctx.doc.styles.resolve_para(&p.props);
             let label =
                 p.props.numbering.or(rp.numbering).filter(|n| n.num != 0).and_then(|n| counters.next_label_indexed(&ctx.numbering, n.num, n.level));
+            let listed = label.is_some();
             let pl = match ctx.para_ahead(p, width, label.clone()) {
                 Some(pl) => pl,
                 None => {
@@ -1504,7 +1511,14 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
             // ends the chain: what follows starts after the break (#6919).
             let bottom = if joined(ctx.doc, &ctx.doc.body, block + 1, Some(block + 2), None) { 0.0 } else { own.bottom };
             if pl.rp.keep_next && !holds_break(&pl) && depth < 8 && !(new_page && p.section.is_some()) {
-                space_before + top + pl.height + bottom + pl.rp.space_after + next_first_line(ctx, block + 1, width, depth + 1, new_page, counters)
+                let gap = if matches!(ctx.doc.body.get(block + 2).map(|b| &**b), Some(Block::Para(_))) {
+                    gap_after(ctx, block + 1, &pl.rp, listed)
+                } else {
+                    pl.rp.space_after
+                };
+                let own = space_before + top + pl.height + bottom + gap;
+                let next_room = PageRoom { column_height: page_room.column_height, available: page_room.available.map(|r| (r - own).max(0.0)) };
+                own + next_first_line(ctx, block + 1, width, depth + 1, new_page, counters, next_room)
             } else {
                 // A kept one that ends the chain at its break still moves whole under keep lines
                 // together, its bottom border too (`keep_together`): room for all of that.
@@ -1531,7 +1545,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
             // Measured with the look-ahead's counters (a list that started over at a section
             // break), the live ones put back after.
             let live = std::mem::replace(&mut ctx.counters, counters.clone());
-            let need = table_start_need(ctx, t, block + 1, width);
+            let need = table_start_need(ctx, t, block + 1, width, page_room.column_height, page_room.available);
             ctx.counters = live;
             need
         }
@@ -1569,12 +1583,58 @@ mod tests {
     }
 
     #[test]
+    fn the_gap_after_merges_odf_padded_next_spacing() {
+        crate::test_fonts();
+        use wordcraft_doc::props::{Border, BorderStyle, Borders};
+        let mut doc = Document::from_text("Kept\nNext");
+        doc.settings.odf = Some(wordcraft_doc::OdfLayout::default());
+        doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.space_after = Some(20.0);
+        let next = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        next.props.space_before = Some(10.0);
+        let pad = Border { style: BorderStyle::None, width: 0.0, color: None, space: 20.0 };
+        next.props.borders = Some(Borders::box_(pad));
+        crate::pass::with_flow_page(&doc, |ctx, _| {
+            let rp = ctx.resolve_spaced(&doc.body[0].as_para().unwrap().props);
+            let gap = gap_after(ctx, 0, &rp, false);
+            assert!(gap.abs() < 0.01, "the next paragraph's 10 pt before plus 20 pt top padding covers the 20 pt after: {gap}");
+        });
+    }
+
+    #[test]
+    fn the_gap_after_ignores_collapsed_hidden_padding() {
+        crate::test_fonts();
+        use wordcraft_doc::props::{Border, BorderStyle, Borders};
+        let mut doc = Document::from_text("Kept\nNext");
+        doc.settings.odf = Some(wordcraft_doc::OdfLayout::default());
+        doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.space_after = Some(20.0);
+        let next = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        next.text.clear();
+        next.runs.clear();
+        next.mark.hidden = Some(true);
+        let pad = Border { style: BorderStyle::None, width: 0.0, color: None, space: 20.0 };
+        next.props.borders = Some(Borders::box_(pad));
+        crate::pass::with_flow_page(&doc, |ctx, _| {
+            let rp = ctx.resolve_spaced(&doc.body[0].as_para().unwrap().props);
+            let gap = gap_after(ctx, 0, &rp, false);
+            assert!((gap - 20.0).abs() < 0.01, "hidden collapsed padding is not subtracted from the previous after: {gap}");
+        });
+    }
+
+    #[test]
     fn kept_paragraphs_reserve_no_room_for_suppressed_spacing() {
         crate::test_fonts();
         let room = |doc: &Document| {
             let mut reserved = None;
             crate::pass::with_flow_page(doc, |ctx, pb| {
-                reserved = Some(next_first_line(ctx, 0, pb.col_w(), 0, false, &mut ctx.counters.clone()));
+                reserved = Some(next_first_line(
+                    ctx,
+                    0,
+                    pb.col_w(),
+                    0,
+                    false,
+                    &mut ctx.counters.clone(),
+                    PageRoom { column_height: pb.bottom - pb.top, available: None },
+                ));
             });
             reserved.expect("the flow page was measured")
         };
@@ -1622,14 +1682,15 @@ mod tests {
             // "One" counted: the live counters stand at 1.
             ctx.next_label(doc.body[0].as_para().unwrap());
             let live = ctx.counters.values(&ctx.doc.numbering, num);
+            let room = PageRoom { column_height: pb.bottom - pb.top, available: None };
             let mut ahead = ctx.counters.clone();
-            next_first_line(ctx, 0, pb.col_w(), 0, false, &mut ahead);
+            next_first_line(ctx, 0, pb.col_w(), 0, false, &mut ahead, room);
             // "Two" counted again from 1 in the look-ahead.
             assert_eq!(ahead.values(&ctx.doc.numbering, num).unwrap()[0], 1);
             assert_eq!(ctx.counters.values(&ctx.doc.numbering, num), live, "the live counters are untouched");
             // From "Two", the table is measured with the look-ahead's counters and gives them back.
             let mut ahead = ctx.counters.clone();
-            next_first_line(ctx, 1, pb.col_w(), 0, false, &mut ahead);
+            next_first_line(ctx, 1, pb.col_w(), 0, false, &mut ahead, room);
             assert_eq!(ctx.counters.values(&ctx.doc.numbering, num), live, "the live counters are put back");
         });
     }
