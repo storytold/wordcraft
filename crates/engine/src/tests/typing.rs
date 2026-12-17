@@ -5158,6 +5158,7 @@ fn the_numbering_gallery_presets_each_apply_and_switch_between_each_other() {
         ("numbered", ["1.", "2.", "3."]),
         ("numberedParen", ["1)", "2)", "3)"]),
         ("outline", ["I.", "II.", "III."]),
+        ("upperLetterParen", ["A)", "B)", "C)"]),
         ("upperLetter", ["A.", "B.", "C."]),
         ("lowerLetter", ["a)", "b)", "c)"]),
         ("lowerLetterDot", ["a.", "b.", "c."]),
@@ -5187,7 +5188,7 @@ fn the_numbering_gallery_presets_each_apply_and_switch_between_each_other() {
 /// and never turns it off; deeper levels of two presets can look alike.
 #[test]
 fn another_numbering_preset_never_switches_a_list_off_at_any_level() {
-    let kinds = ["numbered", "numberedParen", "outline", "upperLetter", "lowerLetter", "lowerLetterDot", "lowerRoman"];
+    let kinds = ["numbered", "numberedParen", "outline", "upperLetter", "upperLetterParen", "lowerLetter", "lowerLetterDot", "lowerRoman"];
     for a in kinds {
         for b in kinds.into_iter().filter(|b| *b != a) {
             for level in 0..9 {

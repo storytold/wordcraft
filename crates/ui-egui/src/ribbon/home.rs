@@ -425,6 +425,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                                 ("1. 2. 3.", "numbered"),
                                 ("1) 2) 3)", "numberedParen"),
                                 ("I. II. III.", "outline"),
+                                ("A) B) C)", "upperLetterParen"),
                                 ("A. B. C.", "upperLetter"),
                                 ("a) b) c)", "lowerLetter"),
                                 ("a. b. c.", "lowerLetterDot"),
