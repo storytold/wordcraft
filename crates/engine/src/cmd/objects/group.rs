@@ -65,15 +65,25 @@ pub(super) fn group(s: &mut Session, _: &Value) -> CmdResult {
         if obj.is_canvas() {
             return Err(CmdError::Disabled("a drawing canvas can't be grouped".into()));
         }
-        if !obj.is_floating() {
-            return Err(CmdError::Disabled("objects in line with text can't be grouped: choose a text wrapping for them first".into()));
-        }
         let hit = layout.object(pos, s.page_hint).ok_or_else(|| CmdError::Failed("the object isn't laid out".into()))?;
         found.push((obj, hit));
     }
     let page = found.first().map(|(_, h)| h.page).unwrap_or(0);
     if found.iter().any(|(_, h)| h.page != page) {
         return Err(CmdError::Disabled("objects on different pages can't be grouped".into()));
+    }
+    let has_inline = found.iter().any(|(obj, _)| !obj.is_floating());
+    // A group member has no character run of its own. Don't lose a link or revision by
+    // turning the selected drawings into one floating object.
+    if has_inline
+        && picks.iter().any(|pos| {
+            s.doc.para_at(pos).is_some_and(|p| {
+                let c = p.props_of_char(pos.off);
+                c.link.is_some() || c.ins.is_some() || c.del.is_some() || c.fmt_change.is_some()
+            })
+        })
+    {
+        return Err(CmdError::Disabled("can't group inline drawings with hyperlinks or tracked changes".into()));
     }
     // The members as they show on the page: each one's unturned frame and turn (a group among
     // them gives its members, its turn taken into theirs).
@@ -123,6 +133,11 @@ pub(super) fn group(s: &mut Session, _: &Value) -> CmdResult {
         .and_then(|(o, _)| o.frame())
         .map(|(_, _, f)| Float { alt: Default::default(), rel_w: None, rel_h: None, ..f.clone() })
         .unwrap_or_default();
+    // Float only the finished group. Changing each inline member first would reflow the
+    // remaining drawings before we measured their positions (#7138).
+    if has_inline {
+        float.wrap = Wrap::InFrontOfText;
+    }
     float.set_spin(Spin::default());
     let grouped = InlineObject::Group { w, h, float, ch_w: w, ch_h: h, children, canvas: None };
     // Take the members out, last first so the earlier positions hold, and put the group where

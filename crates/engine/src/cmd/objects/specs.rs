@@ -321,7 +321,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"dx"?: pt, "dy"?: pt}"#)
         .when(has_floating),
         CommandSpec::new("arrange.group", "Group", "Layout › Arrange", group)
-            .params(r#"{}  (groups the selected pictures, shapes and text boxes: the selected one plus those added with select.addObject)"#)
+            .params(r#"{}  (groups the selected pictures, shapes and text boxes, including those added with select.addObject. If any are inline, the group floats in front of the text.)"#)
             .when(can_group),
         CommandSpec::new("arrange.ungroup", "Ungroup", "Layout › Arrange", ungroup).when(has_group),
         CommandSpec::new("select.addObject", "Add Object to Selection", "Home › Editing › Select", add_object)
