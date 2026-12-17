@@ -186,34 +186,22 @@ fn page_setup_menus_mark_the_current_setting() {
     }
 }
 
-/// Change List Level › draws a tile per level, named "Level 1" to "Level 9" with the caret's
+/// Change List Level › draws a row per level, named "Level 1" to "Level 9" with the caret's
 /// level marked; a click moves the paragraph to that level.
 #[test]
 fn change_list_level_tiles_name_mark_and_set_the_level() {
-    use egui_kittest::kittest::{NodeT, Queryable};
     let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("One\nTwo")), crate::Services::default());
     app.run("para.bullets", json!({"kind": "▪"})).unwrap();
     app.run("para.listLevel", json!({"level": 1})).unwrap();
-    let mut h = egui_kittest::Harness::builder().with_size(vec2(260.0, 400.0)).build_ui_state(
-        |ui, app: &mut WordApp| {
-            let _ = super::home::list_level_tiles(ui, app);
-        },
-        app,
-    );
-    h.run_steps(2);
-    let toggled = |h: &egui_kittest::Harness<'_, WordApp>, n: usize| h.get_by_label(&format!("Level {n}")).accesskit_node().toggled();
+    let mut h = open_level_menu(app);
+    let toggled = |h: &Harness, n: usize| h.get(menu_row(&format!("Level {n}"))).accesskit_node().toggled();
     for n in 1..=9 {
         let want = if n == 2 { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False };
         assert_eq!(toggled(&h, n), Some(want), "Level {n}");
     }
-    h.get_by_label("Level 4").click();
-    h.run_steps(2);
-    let level = |app: &WordApp| {
-        let doc = &app.session.doc;
-        doc.para_at(&app.session.sel.focus).and_then(|p| p.props.numbering).map(|n| n.level)
-    };
-    assert_eq!(level(h.state()), Some(3), "the paragraph moved to level 4");
-    assert_eq!(toggled(&h, 4), Some(egui::accesskit::Toggled::True), "the tile now marks level 4");
+    click_row(&mut h, "Level 4");
+    let level = h.state().session.doc.para_at(&h.state().session.sel.focus).and_then(|p| p.props.numbering).map(|n| n.level);
+    assert_eq!(level, Some(3), "the paragraph moved to level 4");
 }
 
 /// Open the Bullets drop-down by its arrow, the split button's second node.
@@ -221,6 +209,34 @@ fn open_bullets_menu(h: &mut Harness) {
     let arrow = h.query_all(By::new().role(egui::accesskit::Role::Button).label("Bullets")).nth(1).expect("the Bullets menu arrow");
     arrow.click();
     crate::test_harness::frames(h, 3);
+}
+
+/// The Home tab with Change List Level › open on `app`'s list.
+fn open_level_menu(app: WordApp) -> Harness {
+    let mut h = tab_harness(app, "Home");
+    h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+    open_bullets_menu(&mut h);
+    click_row(&mut h, "Change List Level");
+    h
+}
+
+/// The grey text lines of the level tiles shown, top tile first.
+fn level_bars(h: &Harness) -> Vec<egui::Rect> {
+    let (line, accent) = {
+        let t = crate::theme::Tokens::get(&h.ctx);
+        (t.page_line, t.accent)
+    };
+    let mut bars: Vec<egui::Rect> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if (r.fill == line || r.fill == accent) && r.rect.height() < 5.0 && r.rect.width() > 1.0 => Some(r.rect),
+            _ => None,
+        })
+        .collect();
+    bars.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    bars
 }
 
 /// #2876 review: a click on a level tile in the real menu moves the paragraph and closes the menu,
@@ -242,6 +258,57 @@ fn change_list_level_tile_click_closes_the_menu() {
     assert_eq!(h.query_all(By::new().label("Bullet Library")).count(), 0, "and the Bullets menu");
     let ctx = h.ctx.clone();
     assert!(h.state().canvas.focused(&ctx), "the page has the keyboard back");
+}
+
+/// #2876 review: the level rows take the menu's keys, as the text rows they replaced did. Escape
+/// closes the submenu and leaves the Bullets menu open, a second Escape closes that, and a
+/// level's number runs that level.
+#[test]
+fn change_list_level_rows_take_escape_and_a_typed_level() {
+    let open = || {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("One")), crate::Services::default());
+        app.run("para.bullets", json!({"kind": "•"})).unwrap();
+        let mut h = open_level_menu(app);
+        // The keyboard takes over from the pointer that opened the menu.
+        h.event(egui::Event::PointerGone);
+        crate::test_harness::frames(&mut h, 2);
+        h
+    };
+    let level = |h: &Harness| h.state().session.doc.para_at(&h.state().session.sel.focus).and_then(|p| p.props.numbering).map(|n| n.level);
+    let level_rows = |h: &Harness| h.query_all(By::new().label_contains("Level 4")).count();
+    let bullets_menu = |h: &Harness| h.query_all(By::new().label("Bullet Library")).count();
+    let mut h = open();
+    assert_eq!(level_rows(&h), 1, "the submenu is open");
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut h, 5);
+    assert_eq!(level_rows(&h), 0, "Escape closes the submenu");
+    assert!(bullets_menu(&h) > 0, "and leaves the Bullets menu open");
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut h, 5);
+    assert_eq!(bullets_menu(&h), 0, "a second Escape closes the Bullets menu");
+    // A typed 4 runs Level 4.
+    let mut h = open();
+    h.event(egui::Event::Text("4".into()));
+    crate::test_harness::frames(&mut h, 5);
+    assert_eq!(level(&h), Some(3), "typing 4 moved the paragraph to level 4");
+    assert_eq!(level_rows(&h), 0, "and closed the menu");
+}
+
+/// #2876 review: in the built-in legal list the deepest levels' long numbers still leave their
+/// text line room, and level 9's line doesn't step back left of level 8's.
+#[test]
+fn legal_list_tiles_keep_a_text_line_and_step_in() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("One")), crate::Services::default());
+    app.run("para.multilevel", json!({"kind": "legal"})).unwrap();
+    let h = open_level_menu(app);
+    let bars = level_bars(&h);
+    assert_eq!(bars.len(), 9, "every level keeps its text line: {bars:?}");
+    for bar in &bars {
+        assert!(bar.width() >= 4.0, "a line with room to read as one: {bar:?}");
+    }
+    for pair in bars.windows(2) {
+        assert!(pair[1].left() >= pair[0].left(), "a deeper level never steps back left: {bars:?}");
+    }
 }
 
 /// #2876 review: a paragraph whose list has no definition gets no Change List Level to open.
@@ -309,24 +376,8 @@ fn level_tiles_without_a_label_start_the_text_at_its_indent() {
             (l.format, l.text) = (wordcraft_doc::section::NumFormat::None, String::new());
         }
     }
-    let mut h = egui_kittest::Harness::builder().with_size(vec2(260.0, 400.0)).build_ui_state(
-        |ui, app: &mut WordApp| {
-            let _ = super::home::list_level_tiles(ui, app);
-        },
-        app,
-    );
-    h.run_steps(2);
-    // The grey text lines, top tile first.
-    let mut bars: Vec<egui::Rect> = h
-        .output()
-        .shapes
-        .iter()
-        .filter_map(|s| match &s.shape {
-            egui::Shape::Rect(r) if r.rect.height() < 5.0 && r.rect.width() > 10.0 => Some(r.rect),
-            _ => None,
-        })
-        .collect();
-    bars.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    let h = open_level_menu(app);
+    let bars = level_bars(&h);
     assert_eq!(bars.len(), 9, "a text line per level");
     for (k, pair) in bars.windows(2).enumerate() {
         assert!(pair[1].left() > pair[0].left(), "Level {} starts further in than Level {}: {bars:?}", k + 2, k + 1);
