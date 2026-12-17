@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"page": n, "x": pt, "y": pt, "toX": pt, "toY": pt, "reach"?: pt} (a drag from the move handle past a table's top-left corner (top-right in a right-to-left table): the table floats where it's dropped, the text wrapping around it; tables in the main text only)"#,
         ),
         CommandSpec::new("table.fitColumn", "AutoFit Column by Double-Clicking", "Table Layout › Cell Size", fit_column).params(
-            r#"{"page": n, "x": pt, "y": pt, "reach"?: pt} (a double-click on a column border: the column left of it fits its contents and the columns right of it keep their widths, moving with the border, so the table narrows or widens (up to the right margin), as in Word)"#,
+            r#"{"page": n, "x": pt, "y": pt, "reach"?: pt, "story"?: StoryRef} (an optional story selects the body or paired header/footer pointer context; omission targets the body. A double-click on a column border: the column left of it fits its contents and the columns right of it keep their widths, moving with the border, so the table narrows or widens (up to the right margin), as in Word)"#,
         ),
     ]
 }
@@ -618,7 +618,7 @@ fn move_drag(s: &mut Session, v: &Value) -> CmdResult {
 fn fit_column(s: &mut Session, v: &Value) -> CmdResult {
     let (page, x, y, reach) = point(v)?;
     let l = s.layout();
-    let Some((target, line)) = table_resize::resize_target_in(&l, &s.doc, page, x, y, reach, Reach::of(&l, &s.doc, s.sel.focus.story, page))
+    let Some((target, line)) = table_resize::resize_target_in(&l, &s.doc, page, x, y, reach, table_resize::pointer_reach(&l, &s.doc, v, page)?)
         .and_then(|t| match t.edge {
             Edge::Column(line) => Some((t, line)),
             _ => None,

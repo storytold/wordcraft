@@ -856,7 +856,7 @@ fn header_and_footer_table_pointer_controls_edit_their_own_story() {
         );
         s.run("table.selectAt", &json!({"page": 0, "x": b.x + b.w / 2.0, "y": b.y - 3.0})).unwrap();
         assert_eq!(s.sel.focus.story, story);
-        s.run("table.resizeDrag", &json!({"page": 0, "x": x, "y": y, "toX": x + 12.0, "toY": y})).unwrap();
+        s.run("table.resizeDrag", &json!({"page": 0, "x": x, "y": y, "toX": x + 12.0, "toY": y, "story": story})).unwrap();
         assert_eq!(s.doc.table(StoryRef::Body, &path).unwrap(), &body);
         let b = story_cell(&mut s, story, 0, 1);
         assert!(b.x > x + 1.0, "the targeted story's border moved: {x} -> {}", b.x);
@@ -879,12 +879,12 @@ fn header_and_footer_pen_and_eraser_reach_the_edited_table() {
         let l = s.layout();
         let reach = Reach::of(&l, &s.doc, story, 0);
         assert!(matches!(table_draw::stroke_in(&l, 0, reach, x, a.y + 1.0, x, a.bottom() - 1.0), Some(table_draw::Stroke::Vertical { .. })));
-        s.run("table.draw", &json!({"page": 0, "x0": x, "y0": a.y + 1.0, "x1": x, "y1": a.bottom() - 1.0})).unwrap();
+        s.run("table.draw", &json!({"page": 0, "x0": x, "y0": a.y + 1.0, "x1": x, "y1": a.bottom() - 1.0, "story": story})).unwrap();
         let l = s.layout();
         let a = story_cell(&mut s, story, 0, 0);
         assert!(table_draw::erase_target_in(&l, 0, reach, a.right(), mid_y(a)).is_some());
         assert_eq!(s.doc.table(story, &path).unwrap().rows[0].cells.len(), 3);
-        s.run("table.eraser", &json!({"page": 0, "x": a.right(), "y": mid_y(a)})).unwrap();
+        s.run("table.eraser", &json!({"page": 0, "x": a.right(), "y": mid_y(a), "story": story})).unwrap();
         assert_eq!(s.doc.table(story, &path).unwrap().rows[0].cells.len(), 2);
         assert_eq!(s.doc.table(other, &path).unwrap(), &opposite);
         assert_eq!(s.doc.table(StoryRef::Body, &path).unwrap(), &body);
@@ -1004,4 +1004,105 @@ fn switching_repeated_footer_on_another_page_uses_its_own_row_anchor() {
     assert_eq!(s.cell_range().unwrap().rows, (1, 1), "the header's anchor is ignored");
     s.run("table.selectAt", &json!({"page": 1, "x": a.x - 10.0, "y": mid_y(a), "extend": true})).unwrap();
     assert_eq!(s.cell_range().unwrap().rows, (0, 1), "same-story shift selection still extends");
+}
+
+#[test]
+fn rtl_pen_and_eraser_follow_logical_grid_from_the_right() {
+    let mut s = table_session(2, 2);
+    let tp = table_path(&s);
+    s.doc.table_mut(StoryRef::Body, &tp).unwrap().props.bidi_visual = true;
+    s.touch();
+    let before = first_table(&s);
+    let a = cell_rect(&mut s, 0, 0);
+    let b = cell_rect(&mut s, 0, 1);
+    assert!((a.x - b.right()).abs() < 1.0, "logical cell zero is on the right");
+    let x = a.x + a.w * 0.25;
+    s.run("table.draw", &json!({"page": 0, "x0": x, "y0": a.y + 1.0, "x1": x, "y1": a.bottom() - 1.0})).unwrap();
+    let split = first_table(&s);
+    assert_eq!(split.grid.len(), 3);
+    assert!((split.grid[0] - before.grid[0] * 0.75).abs() < 1.0, "{:?}", split.grid);
+    assert!((split.grid[1] - before.grid[0] * 0.25).abs() < 1.0, "{:?}", split.grid);
+    let first = cell_rect(&mut s, 0, 0);
+    s.run("table.eraser", &json!({"page": 0, "x": first.x, "y": mid_y(first)})).unwrap();
+    let merged = first_table(&s);
+    assert_eq!(merged.rows[0].cells.len(), 2, "the mirrored adjacent cells merge");
+    assert_eq!(merged.rows[0].cells[0].span(), 2);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(first_table(&s), split);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(first_table(&s), before);
+}
+
+#[test]
+fn repeated_footer_split_and_erase_restore_the_clicked_page() {
+    let (mut s, _, footer) = header_table_session();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "Second page"})).unwrap();
+    let rect = |s: &mut Session, cell| {
+        table_resize::story_cell_boxes(&s.layout(), 1, footer).into_iter().find(|b| b.row == 0 && b.cell == cell).unwrap().rect
+    };
+    s.sel = Selection::caret(s.doc.start_of(footer));
+    s.set_page_hint(0);
+    s.hf_section = None;
+    let section = s.layout().pages[1].section;
+    let a = rect(&mut s, 0);
+    let x = a.x + a.w / 2.0;
+    s.run("table.draw", &json!({"page": 1, "x0": x, "y0": a.y + 1.0, "x1": x, "y1": a.bottom() - 1.0, "story": footer})).unwrap();
+    assert_eq!(s.page_hint, 1);
+    assert_eq!(s.hf_section, Some(section));
+    s.set_page_hint(0);
+    s.hf_section = None;
+    let first = rect(&mut s, 0);
+    s.run("table.eraser", &json!({"page": 1, "x": first.right(), "y": mid_y(first), "story": footer})).unwrap();
+    assert_eq!(s.page_hint, 1);
+    assert_eq!(s.hf_section, Some(section));
+    assert_eq!(s.doc.table(footer, &Path::top(0)).unwrap().rows[0].cells.len(), 2);
+}
+
+#[test]
+fn unscoped_coordinate_commands_still_target_body_with_header_caret() {
+    let (mut s, header, _) = header_table_session();
+    let tp = Path::top(0);
+    let original_header = s.doc.table(header, &tp).unwrap().clone();
+    s.sel = Selection::caret(s.doc.start_of(header));
+    let body_cell = |s: &mut Session, cell| {
+        table_resize::story_cell_boxes(&s.layout(), 0, StoryRef::Body).into_iter().find(|b| b.row == 0 && b.cell == cell).unwrap().rect
+    };
+    let a = body_cell(&mut s, 0);
+    let original_body = s.doc.table(StoryRef::Body, &tp).unwrap().clone();
+    let missing = StoryRef::Part(u32::MAX);
+    for (id, params) in [
+        ("table.resizeDrag", json!({"page": 0, "x": a.right(), "y": mid_y(a), "toX": a.right() + 10.0, "toY": mid_y(a), "story": missing})),
+        ("table.fitColumn", json!({"page": 0, "x": a.right(), "y": mid_y(a), "story": missing})),
+        ("table.eraser", json!({"page": 0, "x": a.right(), "y": mid_y(a), "story": missing})),
+        ("table.draw", json!({"page": 0, "x0": a.x + a.w / 2.0, "y0": a.y + 1.0, "x1": a.x + a.w / 2.0, "y1": a.bottom() - 1.0, "story": missing})),
+    ] {
+        assert!(s.run(id, &params).is_err(), "{id} rejects an unknown story");
+        assert_eq!(s.doc.table(StoryRef::Body, &tp).unwrap(), &original_body);
+        assert_eq!(s.doc.table(header, &tp).unwrap(), &original_header);
+    }
+    s.run("table.resizeDrag", &json!({"page": 0, "x": a.right(), "y": mid_y(a), "toX": a.right() + 10.0, "toY": mid_y(a)})).unwrap();
+    assert!(body_cell(&mut s, 0).right() > a.right() + 1.0);
+    assert_eq!(s.doc.table(header, &tp).unwrap(), &original_header);
+    s.sel = Selection::caret(s.doc.start_of(header));
+    let a = body_cell(&mut s, 0);
+    s.run("table.fitColumn", &json!({"page": 0, "x": a.right(), "y": mid_y(a)})).unwrap();
+    assert_eq!(s.doc.table(header, &tp).unwrap(), &original_header);
+    let a = body_cell(&mut s, 0);
+    s.run("table.eraser", &json!({"page": 0, "x": a.right(), "y": mid_y(a)})).unwrap();
+    assert_eq!(s.doc.table(StoryRef::Body, &tp).unwrap().rows[0].cells.len(), 1);
+    assert_eq!(s.doc.table(header, &tp).unwrap(), &original_header);
+}
+
+#[test]
+fn whole_story_selection_after_opposite_footer_row_click_uses_footer() {
+    let (mut s, header, footer) = header_table_session();
+    s.sel = Selection::caret(s.doc.start_of(header));
+    let row = story_cell(&mut s, footer, 1, 0);
+    // The canvas establishes the clicked row's story before Ctrl/triple-click selects it all.
+    s.run("table.selectAt", &json!({"page": 0, "x": row.x - 10.0, "y": mid_y(row)})).unwrap();
+    s.run("select.all", &json!({"whole": true})).unwrap();
+    assert_eq!(s.sel.anchor, s.doc.start_of(footer));
+    assert_eq!(s.sel.focus, s.doc.end_of(footer));
 }

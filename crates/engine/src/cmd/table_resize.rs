@@ -31,7 +31,7 @@ const MAX_LEN: f32 = 1584.0;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec::new("table.resizeDrag", "Resize Table by Dragging", "Table Layout › Cell Size", resize_drag).params(
-        r#"{"page": n, "x": pt, "y": pt, "toX": pt, "toY": pt, "shift"?: bool, "ctrl"?: bool, "reach"?: pt} (a mouse drag in page points, 0-based page, starting on a table border or the resize handle: a column border moves (the column to its right gives or takes the difference, so the table keeps its width; with ctrl the columns right of it share it in proportion; with shift, or on the table's right edge, only the column left of it changes); the table's left edge moves a left-aligned table's indent, the first column making up the difference (a centred or right-aligned table keeps its alignment: only the first column changes); with cells of the table selected, a border of theirs moves only in their rows; a row's bottom border sets that row's height; the handle just outside the bottom-right corner scales every column and the rows on that page. A right-to-left table's are mirrored: its right edge is its start, the column left of a border makes up the difference, and the handle is past its bottom-left corner. `reach` (default 3) is how near the start has to be.)"#,
+        r#"{"page": n, "x": pt, "y": pt, "toX": pt, "toY": pt, "shift"?: bool, "ctrl"?: bool, "reach"?: pt, "story"?: StoryRef} (a mouse drag in page points, 0-based page, starting on a table border or the resize handle: a column border moves (the column to its right gives or takes the difference, so the table keeps its width; with ctrl the columns right of it share it in proportion; with shift, or on the table's right edge, only the column left of it changes); the table's left edge moves a left-aligned table's indent, the first column making up the difference (a centred or right-aligned table keeps its alignment: only the first column changes); with cells of the table selected, a border of theirs moves only in their rows; a row's bottom border sets that row's height; the handle just outside the bottom-right corner scales every column and the rows on that page. An optional story selects the body or paired header/footer pointer context; omitting it targets the body. A right-to-left table's are mirrored: its right edge is its start, the column left of a border makes up the difference, and the handle is past its bottom-left corner. `reach` (default 3) is how near the start has to be.)"#,
     )]
 }
 
@@ -646,6 +646,19 @@ pub fn resize_target_in(l: &DocLayout, doc: &Document, page: usize, x: f32, y: f
     best.map(|b| b.2)
 }
 
+/// Coordinate-only commands historically target body tables. An explicit story opts into
+/// header/footer geometry, using the same host classification as pointer selection.
+pub(crate) fn pointer_reach(l: &DocLayout, doc: &Document, v: &Value, page: usize) -> Result<Reach, CmdError> {
+    let Some(story) = v.get("story") else { return Ok(Reach::Body) };
+    let story: StoryRef = serde_json::from_value(story.clone()).map_err(|_| CmdError::Params("invalid story".into()))?;
+    if let StoryRef::Part(id) = story
+        && !doc.parts.contains_key(&id)
+    {
+        return Err(CmdError::Params("unknown story".into()));
+    }
+    Ok(Reach::of(l, doc, story, page))
+}
+
 fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
     let page =
         p::u64(v, "page").map(|n| usize::try_from(n).unwrap_or(usize::MAX)).ok_or_else(|| CmdError::Params("`page` (number) is required".into()))?;
@@ -658,7 +671,7 @@ fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
     if l.pages.get(page).is_none() {
         return Err(CmdError::Params(format!("no page {page}")));
     }
-    let mut target = resize_target_in(&l, &s.doc, page, x, y, reach, Reach::of(&l, &s.doc, s.sel.focus.story, page))
+    let mut target = resize_target_in(&l, &s.doc, page, x, y, reach, pointer_reach(&l, &s.doc, v, page)?)
         .ok_or_else(|| CmdError::Failed("there's no table border or resize handle there".into()))?;
     target.limit_to_selection(s, y);
     let plan = target.plan(to_x - x, to_y - y, share);

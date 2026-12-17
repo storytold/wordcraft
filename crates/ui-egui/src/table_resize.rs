@@ -333,11 +333,11 @@ impl<'a> TableBorders<'a> {
             let share = d.share(mods);
             let params = json!({
                 "page": d.page, "x": d.from.0, "y": d.from.1, "toX": d.to.0, "toY": d.to.1,
-                "shift": share == Share::LeftOnly, "ctrl": share == Share::Proportional, "reach": reach,
+                "shift": share == Share::LeftOnly, "ctrl": share == Share::Proportional, "reach": reach, "story": d.target.story,
             });
             ("table.resizeDrag", params)
         } else if clicks == 2 && matches!(d.target.edge, Edge::Column(_)) {
-            ("table.fitColumn", json!({"page": d.page, "x": d.from.0, "y": d.from.1, "reach": reach}))
+            ("table.fitColumn", json!({"page": d.page, "x": d.from.0, "y": d.from.1, "reach": reach, "story": d.target.story}))
         } else {
             return;
         };
@@ -548,10 +548,11 @@ pub(crate) fn ruler_params(
     target.limit_to_selection(&app.session, at.1);
     let drag = ResizeDrag { page, from: at, to, target, ruler: true };
     let share = drag.share(mods);
+    let story = drag.target.story;
     app.canvas.table_resize = Some(drag);
     Some(json!({
         "page": page, "x": at.0, "y": at.1, "toX": to.0, "toY": to.1,
-        "shift": share == Share::LeftOnly, "ctrl": share == Share::Proportional, "reach": 1.0,
+        "shift": share == Share::LeftOnly, "ctrl": share == Share::Proportional, "reach": 1.0, "story": story,
     }))
 }
 

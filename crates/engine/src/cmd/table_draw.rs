@@ -27,10 +27,10 @@ const MIN_LINE: f32 = 6.0;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("table.draw", "Draw Table", "Insert › Tables", draw).params(
-            r#"{"page": n, "x0": pt, "y0": pt, "x1": pt, "y1": pt, "story"?: StoryRef} (a pen stroke in page points, 0-based page: a rectangle at least 12 pt each way outside any table inserts a one-cell table of that size at the paragraph under its start; a straight vertical or horizontal line inside a table splits the cells it crosses there. In the app the button turns the pen on.)"#,
+            r#"{"page": n, "x0": pt, "y0": pt, "x1": pt, "y1": pt, "story"?: StoryRef} (an optional story selects the body or paired header/footer pointer context for table strokes; omission targets the body. A pen stroke in page points, 0-based page: a rectangle at least 12 pt each way outside any table inserts a one-cell table of that size at the paragraph under its start; a straight vertical or horizontal line inside a table splits the cells it crosses there. In the app the button turns the pen on.)"#,
         ),
         CommandSpec::new("table.eraser", "Eraser", "Table Layout › Draw", eraser).params(
-            r#"{"page": n, "x": pt, "y": pt} (removes the border between two cells within 4 pt of the point: cells that make one rectangle merge, including cells merged down the same rows; otherwise the border is hidden along the whole edge. In the app the button turns the eraser on.)"#,
+            r#"{"page": n, "x": pt, "y": pt, "story"?: StoryRef} (an optional story selects the body or paired header/footer pointer context; omission targets the body. Removes the border between two cells within 4 pt of the point: cells that make one rectangle merge, including cells merged down the same rows; otherwise the border is hidden along the whole edge. In the app the button turns the eraser on.)"#,
         ),
     ]
 }
@@ -96,8 +96,7 @@ fn draw(s: &mut Session, v: &Value) -> CmdResult {
     if l.pages.get(page).is_none() {
         return Err(CmdError::Params(format!("no page {page}")));
     }
-    let editing = super::story_param(s, v);
-    let reach = Reach::of(&l, &s.doc, editing, page);
+    let reach = super::table_resize::pointer_reach(&l, &s.doc, v, page)?;
     match stroke_in(&l, page, reach, x0, y0, x1, y1) {
         Some(Stroke::Rect(r)) => draw_table(s, v, &l, page, (x0, y0), r),
         Some(Stroke::Vertical { x, y0, y1 }) => split_columns(s, &l, page, reach, x, (y0, y1)),
@@ -282,7 +281,8 @@ fn split_columns(s: &mut Session, l: &DocLayout, page: usize, reach: Reach, x: f
     let a = t.grid_col(r0, c0);
     let span = t.rows.get(r0).and_then(|row| row.cells.get(c0)).map_or(1, Cell::span);
     let (start, end) = (cum.get(a).copied().unwrap_or(0.0), cum.get(a + span).or(cum.last()).copied().unwrap_or(0.0));
-    let g = start + (x - rect0.x) / rect0.w.max(1.0) * (end - start);
+    let offset = if t.props.bidi_visual { rect0.right() - x } else { x - rect0.x };
+    let g = start + offset / rect0.w.max(1.0) * (end - start);
     if !g.is_finite() || g <= 0.0 {
         return Err(CmdError::Failed("the line doesn't cross a table cell".into()));
     }
@@ -357,7 +357,7 @@ fn split_columns(s: &mut Session, l: &DocLayout, page: usize, reach: Reach, x: f
         return Err(CmdError::Failed("there's already a border there".into()));
     }
     super::table::sync_cell_widths(t);
-    finish(s, story, &tp, r0, c0 + 1)
+    finish(s, story, &tp, page, reach, r0, c0 + 1)
 }
 
 /// A horizontal line at page `y`: split the row it crosses there. Crossed cells become two;
@@ -418,11 +418,11 @@ fn split_rows(s: &mut Session, l: &DocLayout, page: usize, reach: Reach, y: f32,
         new_row.cells.push(nc);
     }
     t.rows.insert(r + 1, new_row);
-    finish(s, story, &tp, r + 1, c0)
+    finish(s, story, &tp, page, reach, r + 1, c0)
 }
 
 /// Put the caret in cell (`r`, `c`) of the table (clamped) and re-lay its paragraphs out.
-fn finish(s: &mut Session, story: StoryRef, tp: &Path, r: usize, c: usize) -> CmdResult {
+fn finish(s: &mut Session, story: StoryRef, tp: &Path, page: usize, reach: Reach, r: usize, c: usize) -> CmdResult {
     let Some(t) = s.doc.table(story, tp) else { return sel_result(s) };
     let r = r.min(t.rows.len().saturating_sub(1));
     let c = c.min(t.rows.get(r).map_or(0, |x| x.cells.len().saturating_sub(1)));
@@ -430,6 +430,11 @@ fn finish(s: &mut Session, story: StoryRef, tp: &Path, r: usize, c: usize) -> Cm
     path.extend([r as u32, c as u32, 0]);
     s.sel = Selection::caret(s.doc.clamp(&Pos { story, path: Path(path), off: 0 }));
     super::table::touch_cells(s, tp)?;
+    if reach == Reach::HeaderFooter {
+        // The command's hit layout is still cached at this revision. Its section
+        // identifies the clicked copy before the edit settles and repaginates.
+        s.set_page_hint(page);
+    }
     sel_result(s)
 }
 
@@ -440,9 +445,9 @@ pub struct EraseTarget {
     pub to: (f32, f32),
     story: StoryRef,
     table: Path,
-    /// (row, cell) of the cell left of / above the border.
+    /// (row, cell) of the logical predecessor / cell above the border.
     first: (usize, usize),
-    /// (row, cell) of the cell right of / below it.
+    /// (row, cell) of the logical successor / cell below it.
     second: (usize, usize),
     across: bool,
 }
@@ -466,22 +471,31 @@ pub fn erase_target_in(l: &DocLayout, page: usize, reach: Reach, x: f32, y: f32)
     for a in &boxes {
         let (ar, ab) = (a.rect.right(), a.rect.bottom());
         let same = |b: &&CellBox| b.story == a.story && b.table == a.table;
-        // The border on a's right, shared with the next cell of its row.
-        if (x - ar).abs() <= ERASER_REACH
+        // The next logical cell can be on either physical side in a bidi table.
+        if ((x - ar).abs() <= ERASER_REACH || (x - a.rect.x).abs() <= ERASER_REACH)
             && y >= a.rect.y
             && y <= ab
-            && let Some(b) = boxes.iter().filter(same).find(|b| b.row == a.row && b.cell == a.cell + 1 && (b.rect.x - ar).abs() <= 1.5)
+            && let Some((b, edge)) = boxes.iter().filter(same).filter(|b| b.row == a.row && b.cell == a.cell + 1).find_map(|b| {
+                if (b.rect.x - ar).abs() <= 1.5 {
+                    Some((b, ar))
+                } else if (b.rect.right() - a.rect.x).abs() <= 1.5 {
+                    Some((b, a.rect.x))
+                } else {
+                    None
+                }
+            })
+            && (x - edge).abs() <= ERASER_REACH
         {
             let e = EraseTarget {
-                from: (ar, a.rect.y.max(b.rect.y)),
-                to: (ar, ab.min(b.rect.bottom())),
+                from: (edge, a.rect.y.max(b.rect.y)),
+                to: (edge, ab.min(b.rect.bottom())),
                 story: a.story,
                 table: a.table.clone(),
                 first: (a.row, a.cell),
                 second: (b.row, b.cell),
                 across: true,
             };
-            offer((x - ar).abs(), a.table.0.len(), e);
+            offer((x - edge).abs(), a.table.0.len(), e);
         }
         // The border below a, shared with a cell of the next row.
         if (y - ab).abs() <= ERASER_REACH
@@ -512,8 +526,8 @@ fn eraser(s: &mut Session, v: &Value) -> CmdResult {
     if l.pages.get(page).is_none() {
         return Err(CmdError::Params(format!("no page {page}")));
     }
-    let e = erase_target_in(&l, page, Reach::of(&l, &s.doc, s.sel.focus.story, page), x, y)
-        .ok_or_else(|| CmdError::Failed("there's no border between two cells there".into()))?;
+    let reach = super::table_resize::pointer_reach(&l, &s.doc, v, page)?;
+    let e = erase_target_in(&l, page, reach, x, y).ok_or_else(|| CmdError::Failed("there's no border between two cells there".into()))?;
     let (story, tp) = (e.story, e.table.clone());
     let t = s.doc.table_mut(story, &tp)?;
     let ((r, c), (r2, c2)) = (e.first, e.second);
@@ -532,18 +546,18 @@ fn eraser(s: &mut Session, v: &Value) -> CmdResult {
                 }
             }
             super::table::sync_cell_widths(t);
-            return finish(s, story, &tp, rows.0, ci0);
+            return finish(s, story, &tp, page, reach, rows.0, ci0);
         }
         // Two sides that can't make one rectangle: the border is only hidden.
         hide_edge(t, true, la.g1, (la.top.min(lb.top), la.bot.max(lb.bot)));
         let ci0 = t.cell_at_grid(la.top, la.g0).unwrap_or(0);
-        return finish(s, story, &tp, la.top, ci0);
+        return finish(s, story, &tp, page, reach, la.top, ci0);
     }
     let (ga, gb) = (t.grid_col(r, c), t.grid_col(r2, c2));
     if ga != gb || sa != sb {
         hide_edge(t, false, la.bot + 1, (la.g0.min(lb.g0), la.g1.max(lb.g1)));
         let ci0 = t.cell_at_grid(la.top, la.g0).unwrap_or(0);
-        return finish(s, story, &tp, la.top, ci0);
+        return finish(s, story, &tp, page, reach, la.top, ci0);
     }
     if vb == VMerge::Continue {
         return Err(CmdError::Failed("those cells are already merged".into()));
@@ -569,7 +583,7 @@ fn eraser(s: &mut Session, v: &Value) -> CmdResult {
         }
         dst.blocks.extend(moved);
     }
-    finish(s, story, &tp, top, tc)
+    finish(s, story, &tp, page, reach, top, tc)
 }
 
 #[cfg(test)]

@@ -135,15 +135,16 @@ impl CanvasTool for TablePenCanvasTool<'_> {
         self.drag(pointer, cx);
         let Some(st) = self.app.canvas.table_stroke.take() else { return };
         let Some(tool) = self.app.canvas.table_tool else { return };
+        let story = self.app.session.sel.focus.story;
         let params = match tool {
             TableTool::Draw => {
                 // A click without a drag draws nothing.
                 if (st.to.0 - st.from.0).abs() < 2.0 && (st.to.1 - st.from.1).abs() < 2.0 {
                     return;
                 }
-                json!({"page": st.page, "x0": st.from.0, "y0": st.from.1, "x1": st.to.0, "y1": st.to.1})
+                json!({"page": st.page, "x0": st.from.0, "y0": st.from.1, "x1": st.to.0, "y1": st.to.1, "story": story})
             }
-            TableTool::Erase => json!({"page": st.page, "x": st.to.0, "y": st.to.1}),
+            TableTool::Erase => json!({"page": st.page, "x": st.to.0, "y": st.to.1, "story": story}),
         };
         if let Err(e) = self.app.run(tool.id(), params) {
             self.app.status(e);
