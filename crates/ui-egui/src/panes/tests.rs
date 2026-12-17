@@ -775,6 +775,48 @@ mod comment_wrapping {
         assert!(crate::panes::has_comment_drafts(h.state()));
     }
 
+    /// #6689: a reply keeps its parent in view and Go to still reaches that parent's anchor.
+    #[test]
+    fn comment_filters_combine_search_and_author_and_clear_together() {
+        use serde_json::json;
+        let mut h = pane(&["First note".into(), "Check schedule".into(), "Third note".into()]);
+        let app = h.state_mut();
+        let root = app.session.doc.comments.keys().next().copied().unwrap();
+        app.session.author = "Robin".into();
+        app.run("review.reply", json!({"id": root, "text": "Check price"})).unwrap();
+        let anchor = crate::canvas::go_to_anchor(&app.session, root).unwrap();
+        let before = app.session.run("review.comments", &json!({})).unwrap();
+        let depth = app.session.undo_depth();
+        crate::test_harness::frames(&mut h, 3);
+
+        h.get_by_label("Search comments").click();
+        crate::test_harness::frames(&mut h, 2);
+        type_text(&mut h, "check");
+        assert_eq!(fields(&h, "Comment").len(), 3);
+        h.get_by_role_and_label(Role::ComboBox, "Author").click();
+        crate::test_harness::frames(&mut h, 3);
+        h.get_by_label("Author: Robin").click();
+        crate::test_harness::frames(&mut h, 3);
+        assert_eq!(fields(&h, "Comment").len(), 2);
+        field_lines(&h, "Comment", "First note");
+        field_lines(&h, "Comment", "Check price");
+        let reply = h.get_all_by_label("Go to").map(|n| n.rect()).max_by(|a, b| a.min.y.total_cmp(&b.min.y)).unwrap();
+        click_at(&mut h, reply.center());
+        assert_eq!(h.state().session.sel.focus, anchor);
+        h.get_by_label("Search comments").click();
+        crate::test_harness::frames(&mut h, 2);
+        type_text(&mut h, "xyz");
+        assert!(fields(&h, "Comment").is_empty());
+        let empty = "No comments match these filters.";
+        assert!(h.query_all_by_label(empty).next().is_some());
+        assert!(h.query_by(|n| n.data().live() == Some(egui::accesskit::Live::Polite) && n.value().as_deref() == Some(empty)).is_some());
+        h.get_by_role_and_label(Role::Button, "Clear filters").click();
+        crate::test_harness::frames(&mut h, 3);
+        assert_eq!(fields(&h, "Comment").len(), 4);
+        assert_eq!(h.state_mut().session.run("review.comments", &json!({})).unwrap(), before);
+        assert_eq!(h.state().session.undo_depth(), depth);
+    }
+
     /// #10027: when the Comments pane is already open, creating a new comment from the pane focuses
     /// its field so immediate typing enters the comment rather than overwriting selected text.
     #[test]

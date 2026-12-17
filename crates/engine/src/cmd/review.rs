@@ -39,7 +39,9 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"id"?: non-negative 32-bit JSON integer (a comment or reply; omit to use the caret), "value"?: bool (omit to toggle the whole thread)}"#),
         CommandSpec::new("review.nextComment", "Next", "Review › Comments", |s, _| nav_comment(s, 1)).pure(),
         CommandSpec::new("review.previousComment", "Previous", "Review › Comments", |s, _| nav_comment(s, -1)).pure(),
-        CommandSpec::new("review.comments", "Show Comments", "Review › Comments", list_comments).pure(),
+        CommandSpec::new("review.comments", "Show Comments", "Review › Comments", list_comments)
+            .params(r#"{"search"?: string (case-insensitive substring), "author"?: string (exact name)} — returns whole discussions with a message matching both filters"#)
+            .pure(),
         CommandSpec::new("review.trackChanges", "Track Changes", "Review › Tracking", |s, v| {
             s.doc.settings.track_changes = p::bool(v, "value").unwrap_or(!s.doc.settings.track_changes);
             Ok(json!({"value": s.doc.settings.track_changes}))
