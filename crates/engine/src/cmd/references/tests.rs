@@ -285,12 +285,12 @@ fn below_caption_split_does_not_renumber_a_numbered_picture_paragraph() {
     s.run("references.caption", &json!({"label": "Figure", "text": "Below", "position": "below"})).unwrap();
 
     let numbers = super::numbers::para_numbers(&s.doc);
-    let mut numbered: Vec<_> = numbers.keys().cloned().collect();
+    let mut numbered: Vec<_> = numbers.numbers.keys().cloned().collect();
     numbered.sort_by_key(|p| p.last());
     // The picture paragraph and the item after it are the only list items; the caption and the
     // continuation text are not, so the second item stays number 2.
     assert_eq!(numbered, [Path::top(0), Path::top(3)]);
-    assert!(format!("{:?}", numbers[&Path::top(3)]).contains("values: [2]"), "{:?}", numbers[&Path::top(3)]);
+    assert!(format!("{:?}", numbers.numbers[&Path::top(3)]).contains("values: [2]"), "{:?}", numbers.numbers[&Path::top(3)]);
 }
 
 /// #775: body STYLEREF fields show the nearest paragraph of the style before them.

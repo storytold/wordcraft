@@ -17,7 +17,7 @@ pub(super) struct ParaNumber {
 /// The numbered body paragraphs, and where each list stands at any body paragraph.
 #[derive(Debug, Default)]
 pub(super) struct ParaNumbers {
-    numbers: std::collections::HashMap<Path, ParaNumber>,
+    pub(super) numbers: std::collections::HashMap<Path, ParaNumber>,
     /// Each body paragraph's place in document order.
     order: std::collections::HashMap<Path, usize>,
     /// Each list's numbered paragraphs, by their place in document order (ascending).
