@@ -1076,7 +1076,7 @@ fn internal_subset_form(mut subset: &str) -> DoctypeForm {
             let Some(end) = find_decl_end(rest.as_bytes(), 0) else { return DoctypeForm::Other };
             let Some((keyword, tail)) = rest[..end].split_once(xml_space) else { return DoctypeForm::Other };
             let declaration = match keyword {
-                "ENTITY" if internal_general_entity(tail).is_some() => DoctypeForm::InternalEntity,
+                "ENTITY" if literal_general_entity_parts(tail).is_some() => DoctypeForm::InternalEntity,
                 "ATTLIST" if !tail.trim_matches(xml_space).is_empty() => DoctypeForm::InternalAttlist,
                 _ => return DoctypeForm::Other,
             };
@@ -5075,6 +5075,13 @@ fn expand_into(
 
 /// Extract the name and replacement text of a literal internal general entity.
 fn internal_general_entity(tail: &str) -> Option<(&str, &str)> {
+    let (name, literal) = literal_general_entity_parts(tail)?;
+    // A malformed name cannot contribute an entity or make the subset look complete.
+    craft_xml::is_name(name).then_some((name, literal))
+}
+
+/// Split a literal internal general entity declaration for form grading, regardless of name validity.
+fn literal_general_entity_parts(tail: &str) -> Option<(&str, &str)> {
     // Separators in a declaration are XML whitespace only: Unicode trimming would also
     // strip legal name-start characters such as U+1680, merging two distinct entity
     // names into one key, and ASCII whitespace beyond the four XML separators (form
@@ -5085,10 +5092,7 @@ fn internal_general_entity(tail: &str) -> Option<(&str, &str)> {
     }
     let (name, value) = tail.split_once(xml_space)?;
     let (literal, trailing) = split_quoted_literal(value.trim_start_matches(xml_space))?;
-    // The name must be a name: a bracket or other non-name token in the name
-    // position is a malformed declaration, not an entity with an exotic name,
-    // and it cannot make the containing subset look complete.
-    (craft_xml::is_name(name) && trailing.trim_matches(xml_space).is_empty()).then_some((name, literal))
+    trailing.trim_matches(xml_space).is_empty().then_some((name, literal))
 }
 
 /// Extract a complete quoted literal and the remaining declaration text.

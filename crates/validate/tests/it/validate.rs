@@ -417,6 +417,7 @@ fn xml_doctype_main_part_distinguishes_measured_forms() {
     for (declaration, text, verdict, severity, evidence) in [
         (internal, "&greeting;", Verdict::Fail, Severity::Error, Evidence::ByConstruction),
         (internal, "hello", Verdict::Fail, Severity::Error, Evidence::ByConstruction),
+        (r#"<!DOCTYPE w:document [<!ENTITY ok "x">]>"#, "hello", Verdict::Fail, Severity::Error, Evidence::ByConstruction),
         (r#"<!DOCTYPE w:document [<!ATTLIST w:document probe CDATA #IMPLIED>]>"#, "hello", Verdict::Fail, Severity::Error, Evidence::ByConstruction),
         (r#"<!DOCTYPE w:document SYSTEM 'wordcraft-test.dtd'>"#, "hello", Verdict::Fail, Severity::Error, Evidence::ByConstruction),
         ("<!DOCTYPE\tw:document>", "hello", Verdict::Pass, Severity::Warning, Evidence::ByConstruction),
@@ -428,6 +429,25 @@ fn xml_doctype_main_part_distinguishes_measured_forms() {
         let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/document.xml"));
         assert_eq!((finding.severity, finding.evidence), (severity, evidence));
     }
+}
+
+fn assert_main_doctype_with_invalid_entity_name_fails(name: &str) {
+    let declaration = format!(r#"<!DOCTYPE w:document [<!ENTITY {name} "x">]>"#);
+    let mut doc = Doc::minimal();
+    doc.set("word/document.xml", with_doctype(document_xml(""), &declaration));
+    let report = validate(&doc);
+    let finding = assert_finding(&report, "XML-DOCTYPE", Some("word/document.xml"));
+    assert_eq!((finding.severity, report.verdict), (Severity::Error, Verdict::Fail), "{report:?}");
+}
+
+#[test]
+fn xml_doctype_main_part_entity_name_starting_with_digit_is_error() {
+    assert_main_doctype_with_invalid_entity_name_fails("1bad");
+}
+
+#[test]
+fn xml_doctype_main_part_entity_name_opening_bracket_is_error() {
+    assert_main_doctype_with_invalid_entity_name_fails("[");
 }
 
 #[test]
