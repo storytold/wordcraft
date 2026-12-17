@@ -496,3 +496,32 @@ fn missing_calibri_without_carlito_reports_the_drawn_fallback() {
     assert!(!crate::word::metric_compatible(word, &resolved.face.family));
     assert!(db.has_family(&resolved.face.family), "the notice names the face actually drawn");
 }
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn stale_fontconfig_load_is_discarded_after_concurrent_rescan() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let db = FontDb::with_font_dirs(Vec::new());
+    db.set_system_fallback(false);
+    let calls = AtomicUsize::new(0);
+    let aliases = db.get_or_load_fontconfig(|| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            // Simulate a concurrent `load_system_fonts()` rescan finishing before this load caches.
+            let _ = db.load_system_fonts();
+            crate::fontconfig::FontconfigAliases::from_xml(
+                r#"<fontconfig><alias><family>RaceFont</family><accept><family>StaleFace</family></accept></alias></fontconfig>"#,
+                true,
+            )
+        } else {
+            crate::fontconfig::FontconfigAliases::from_xml(
+                r#"<fontconfig><alias><family>RaceFont</family><accept><family>FreshFace</family></accept></alias></fontconfig>"#,
+                true,
+            )
+        }
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "stale load retried once");
+    assert_eq!(aliases.resolve_user("RaceFont", |f| f == "StaleFace" || f == "FreshFace").as_deref(), Some("FreshFace"));
+    // Cached value is the fresh snapshot, not the stale one.
+    assert_eq!(db.fontconfig_aliases().resolve_user("RaceFont", |f| f == "StaleFace" || f == "FreshFace").as_deref(), Some("FreshFace"));
+}

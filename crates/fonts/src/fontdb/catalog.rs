@@ -179,10 +179,24 @@ impl FontDb {
     /// Returns the number of faces cataloged.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_system_fonts(&self) -> usize {
+        // Reload fontconfig aliases on explicit system font rescan; bump `fontconfig_epoch` while
+        // holding the write lock so any in-flight alias load that started before this reset is
+        // discarded. `generation` is bumped after the new catalog is published in `scan_font_dirs`
+        // so concurrent `word::resolve` calls cannot cache pre-rescan fallbacks under the new gen.
+        #[cfg(any(test, all(unix, not(target_os = "macos"))))]
+        {
+            let mut slot = self.fontconfig.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = None;
+            self.fontconfig_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         // The first scan, or a rescan once it is done (never both at once).
         let mut first = None;
         self.cataloged.get_or_init(|| first = Some(self.scan_font_dirs()));
-        first.unwrap_or_else(|| self.scan_font_dirs())
+        let count = first.unwrap_or_else(|| self.scan_font_dirs());
+        // Advance `generation` after the new catalog is published so `word::resolve` invalidates
+        // cached resolutions against the newly cataloged families and fontconfig aliases.
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        count
     }
 
     #[cfg(not(target_arch = "wasm32"))]

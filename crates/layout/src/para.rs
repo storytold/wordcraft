@@ -548,6 +548,7 @@ mod tests {
             ("Arial MT", "Arial"),
             ("ArialFoo", "Arial"),
             ("Arial Foo", "Arial"),
+            ("Arial Narrow Foo", "Arial"),
             ("Helvetica Foo", "Arial"),
             ("Helv Foo", "Arial"),
             ("Times MT Missing", "Times New Roman"),
@@ -557,6 +558,10 @@ mod tests {
             ("Verdana MT", MISSING_SANS_FONT),
             ("Georgia Foo", MISSING_SANS_FONT),
             ("Foo Arial", MISSING_SANS_FONT),
+            // Narrow Arial/Helvetica families have their own substitutes and keep their names.
+            ("Arial Narrow", "Arial Narrow"),
+            ("Arial Nova Cond", "Arial Nova Cond"),
+            ("Helvetica Narrow", "Helvetica Narrow"),
         ] {
             assert_eq!(lookup_family(&d, font), drawn, "{font}");
         }
