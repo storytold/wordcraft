@@ -24,6 +24,7 @@ const BLANK_RUN: usize = 3;
 /// The checker's findings for `doc`, errors first, then warnings, then tips (each in document order).
 pub fn check(doc: &Document) -> Vec<Value> {
     let mut c = Checker { doc, issues: Vec::new() };
+    c.document_language();
     c.run();
     let rank = |v: &Value| match v["kind"].as_str() {
         Some("error") => 0,
@@ -77,6 +78,20 @@ fn visible_text_boxes(object: &InlineObject) -> impl Iterator<Item = (u32, Optio
 }
 
 impl Checker<'_> {
+    fn document_language(&mut self) {
+        let (_, defaults) = self.doc.styles.para_style_props("Normal");
+        // OOXML can give the default separately for Latin, complex-script and East Asian text.
+        if [defaults.lang.as_deref(), defaults.lang_bidi.as_deref(), defaults.lang_ea.as_deref()]
+            .into_iter()
+            .all(|tag| tag.is_none_or(|tag| tag.trim().is_empty()))
+        {
+            self.push(json!({
+                "kind": "warning", "rule": "documentLanguage", "issue": "Document has no default proofing language",
+                "fix": "Choose a default proofing language in Review > Language",
+            }));
+        }
+    }
+
     fn push(&mut self, v: Value) {
         if self.issues.len() < MAX_ISSUES * 2 {
             self.issues.push(v);
@@ -488,6 +503,46 @@ mod tests {
             assert_eq!(issue["select"]["focus"], json!({"story": "body", "path": [path], "off": end}));
             s.run("select.range", &issue["select"]).unwrap();
             assert_eq!(s.selected_text(), label);
+        }
+    }
+
+    #[test]
+    fn accessibility_only_warns_when_all_default_language_slots_are_unset() {
+        use std::sync::Arc;
+        use wordcraft_doc::{Path, StoryRef};
+
+        for (defaults, normal_lang, expected) in [
+            ([None, None, None], None, true),
+            ([Some("pt-BR"), None, None], None, false),
+            ([None, None, None], Some("fr-FR"), false),
+            ([None, Some("ar-SA"), None], None, false),
+            ([None, None, Some("ja-JP")], None, false),
+        ] {
+            let mut doc = Document::from_text("Lisboa and São Paulo.");
+            doc.core.title = "Course handout".into();
+            let sheet = Arc::make_mut(&mut doc.styles);
+            let [lang, bidi, east_asia] = defaults.map(|tag| tag.map(str::to_owned));
+            sheet.default_chr.lang = lang;
+            sheet.default_chr.lang_bidi = bidi;
+            sheet.default_chr.lang_ea = east_asia;
+            sheet.styles.iter_mut().find(|style| style.id == "Normal").unwrap().chr.lang = normal_lang.map(str::to_owned);
+            let paragraph = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+            paragraph.format(0, "Lisboa".len(), &|props| props.lang = Some("pt-PT".into())).unwrap();
+
+            let reopened = wordcraft_docx::read(&wordcraft_docx::write(&doc).unwrap()).unwrap();
+            let mut session = Session::new(reopened);
+            let styles = session.doc.styles.clone();
+            let body = session.doc.body[0].clone();
+            let report = session.run("file.accessibility", &json!({})).unwrap();
+            let issue = report["issues"].as_array().unwrap().iter().find(|issue| issue["rule"] == "documentLanguage");
+            assert_eq!(issue.is_some(), expected, "{defaults:?}, {normal_lang:?}");
+            if let Some(issue) = issue {
+                assert_eq!(issue["kind"], "warning");
+                assert!(issue["action"].is_null());
+            }
+            assert_eq!(session.doc.body[0].as_para().unwrap().props_at(2).lang.as_deref(), Some("pt-PT"));
+            assert!(Arc::ptr_eq(&styles, &session.doc.styles));
+            assert!(Arc::ptr_eq(&body, &session.doc.body[0]));
         }
     }
 
