@@ -665,7 +665,8 @@ fn printer_properties_failure_blocks_print_until_the_driver_returns_matching_set
 
 /// Driver settings from a dialog whose DEVMODE sets only the two-sided field (`dmDuplex`: 2 is long edge).
 fn two_sided_settings(queue: &str, duplex: i16) -> craft::print::DriverSettings {
-    let mut bytes = vec![0; 160];
+    // dmSize is 156 and there is no driver-private tail, so the buffer is exactly that long: DevMode::from_bytes checks it.
+    let mut bytes = vec![0; 156];
     bytes[68..70].copy_from_slice(&156u16.to_le_bytes());
     bytes[72..76].copy_from_slice(&0x0000_1000u32.to_le_bytes());
     bytes[94..96].copy_from_slice(&duplex.to_le_bytes());
@@ -693,6 +694,32 @@ fn accepted_printer_properties_do_not_survive_reopening_print() {
     let jobs = rec.job_options.lock().unwrap();
     assert_eq!(jobs.len(), 1);
     assert!(jobs[0].driver_settings.is_none(), "settings accepted before leaving Print don't reach a new draft");
+}
+
+/// Entering Print again through File › Print or the File tab starts a new draft too: settings accepted on the
+/// earlier visit don't reach a submission made before the page draws.
+#[test]
+fn accepted_printer_properties_do_not_survive_other_ways_into_print() {
+    for (entry, params) in [("file.print", json!({})), ("ui.tab", json!({"tab": "File"}))] {
+        let rec = Recorder::new(Reply::Sent).with_printers(["Test queue"]);
+        let mut h = print_page_harness(None, &rec);
+        h.state_mut().services.print_properties = Some(Box::new(|job, _, _| {
+            job.driver_settings = Some(two_sided_settings("Test queue", 2));
+            Ok(true)
+        }));
+        let ctx = h.ctx.clone();
+        h.state_mut().run("file.print", json!({})).unwrap();
+        h.run_steps(3);
+        crate::printing::request_properties(h.state_mut(), &ctx);
+        h.state_mut().show_print_properties(&ctx);
+        h.state_mut().run("ui.backstage", json!({"value": false})).unwrap();
+        h.state_mut().run(entry, params).unwrap();
+        h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+        h.state_mut().poll_printing(&ctx);
+        let jobs = rec.job_options.lock().unwrap();
+        assert_eq!(jobs.len(), 1, "{entry}");
+        assert!(jobs[0].driver_settings.is_none(), "{entry}: settings accepted before leaving Print don't reach a new draft");
+    }
 }
 
 #[test]

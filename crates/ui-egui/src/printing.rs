@@ -289,6 +289,15 @@ pub(crate) fn request_properties(app: &mut crate::WordApp, ctx: &egui::Context) 
 }
 
 impl crate::WordApp {
+    /// Entering Print starts a new print draft: settings accepted on an earlier visit are dropped now, not at
+    /// the next paint, so a submit made before the page draws can't reuse them. `was_shown` and `was_page` are the
+    /// Backstage state before the change; the same visit (already on Print) keeps its settings.
+    pub(crate) fn enter_print_draft(&mut self, was_shown: bool, was_page: &str) {
+        if self.ui.backstage && self.ui.backstage_page == "print" && (!was_shown || was_page != "print") {
+            self.print.driver_properties.discard_accepted_settings();
+        }
+    }
+
     pub(crate) fn properties_error(&self) -> Option<&str> {
         let (document, printer, message) = self.print.driver_properties.feedback.as_ref()?;
         (*document == self.session.document_id() && printer == printer_name(&self.printing.settings)).then_some(message.as_str())
@@ -475,20 +484,21 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
             job.scaling = craft::print::Scaling::Exact;
         }
         let properties = std::mem::take(&mut app.print.driver_properties);
-        if app.ui.backstage && app.ui.backstage_page == "print" {
-            if let Some(settings) = properties.take_for(app.session.document_id(), job.printer.as_deref()) {
-                // The driver's own two-sided and colour choices are this job's: the job's duplex and
-                // grayscale win over the dialog's, so they are set from the accepted settings here. Only
-                // this submission gets them; the draft's Duplex and Grayscale choices stay as they were.
-                let choices = settings.choices();
-                if let Some(duplex) = choices.duplex {
-                    job.duplex = Some(duplex);
-                }
-                if let Some(grey) = choices.grayscale {
-                    job.grayscale = grey;
-                }
-                job.driver_settings = Some(settings);
+        if app.ui.backstage
+            && app.ui.backstage_page == "print"
+            && let Some(settings) = properties.take_for(app.session.document_id(), job.printer.as_deref())
+        {
+            // The driver's own two-sided and colour choices are this job's: the job's duplex and
+            // grayscale win over the dialog's, so they are set from the accepted settings here. Only
+            // this submission gets them; the draft's Duplex and Grayscale choices stay as they were.
+            let choices = settings.choices();
+            if let Some(duplex) = choices.duplex {
+                job.duplex = Some(duplex);
             }
+            if let Some(grey) = choices.grayscale {
+                job.grayscale = grey;
+            }
+            job.driver_settings = Some(settings);
         }
         let receiver = spool.submit(bytes, job);
         app.printing.begin(receiver).map_err(|_| "A print job is already being submitted.".to_owned())?;

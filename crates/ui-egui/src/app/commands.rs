@@ -688,8 +688,10 @@ impl WordApp {
                 "addFont" => self.pick_font(),
                 "loadSystemFonts" => self.load_system_fonts(),
                 "print" => {
+                    let (was_shown, was_page) = (self.ui.backstage, self.ui.backstage_page.clone());
                     self.ui.backstage = true;
                     self.ui.backstage_page = "print".into();
+                    self.enter_print_draft(was_shown, &was_page);
                 }
                 "options" => {
                     self.ui.backstage = true;
@@ -755,7 +757,9 @@ impl WordApp {
             "ui.tab" => {
                 let tab = s("tab").unwrap_or("Home").to_string();
                 if tab == "File" {
+                    let (was_shown, was_page) = (self.ui.backstage, self.ui.backstage_page.clone());
                     self.ui.backstage = true;
+                    self.enter_print_draft(was_shown, &was_page);
                 } else {
                     self.ui.tab = tab;
                     self.ui.backstage = false;
@@ -773,11 +777,8 @@ impl WordApp {
                 if let Some(pg) = pg.filter(|p| *p != "close") {
                     crate::backstage::go_to_page(self, pg);
                 }
-                // Entering Print (opening the Backstage on it, or moving to it) starts a new print draft:
-                // driver settings accepted on an earlier visit don't wait for the next paint to be dropped.
-                if self.ui.backstage && self.ui.backstage_page == "print" && (!was_shown || was_page != "print") {
-                    self.print.driver_properties.discard_accepted_settings();
-                }
+                // Entering Print (opening the Backstage on it, or moving to it) starts a new print draft.
+                self.enter_print_draft(was_shown, &was_page);
                 if let Some(pane) = s("pane") {
                     self.ui.options_pane = pane.into();
                 }

@@ -44,6 +44,9 @@ impl QueuePapers {
             self.generation = self.generation.wrapping_add(1);
             self.requested = false;
             self.forms.clear();
+            // An obsolete lookup must not hold up the new queue's: its result is dropped (the generation check
+            // would reject it anyway), and the new queue's lookup starts on this same pass.
+            self.pending = None;
         }
         if let Some((generation, receiver)) = &self.pending {
             match receiver.try_recv() {
