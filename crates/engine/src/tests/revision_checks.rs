@@ -1,5 +1,6 @@
+//! Track Changes and the stored revision ranges exposed to commands.
 //! #1329: table deletion, Change Case and field unlink respect locked content controls and
-//! Track Changes (Reject All restores what they changed).
+//! Reject All restores what they changed.
 
 use serde_json::{Value, json};
 use wordcraft_doc::para::{InlineObject, OBJ};
@@ -9,6 +10,89 @@ use crate::{Selection, Session};
 
 fn run(s: &mut Session, id: &str, v: Value) -> Value {
     s.run(id, &v).unwrap_or_else(|e| panic!("{id}: {e}"))
+}
+
+fn paragraph_details(s: &mut Session) -> Value {
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    let expected = json!({"paragraph": p, "resolved": s.doc.styles.resolve_para(&p.props)});
+    let result = run(s, "document.paragraph", json!({"path": [0]}));
+    let mut raw = result.clone();
+    raw.as_object_mut().unwrap().remove("revisionSpans");
+    assert_eq!(raw, expected, "the existing paragraph and resolved props stay intact");
+    result
+}
+
+#[test]
+fn document_paragraph_reports_stored_revision_spans_after_docx_reopen() {
+    use wordcraft_doc::{CharProps, Document, Paragraph, para_block};
+
+    // A synthetic replacement after both multibyte text and a field of a different display length.
+    let (prefix, field, separator, original, inserted, suffix) = ("Préface ", "Project title", " signed by ", "Zoë", "André", ".");
+    let props = CharProps::default();
+    let mut p = Paragraph::with_text(&format!("{prefix}{separator}{original}{suffix}"), props.clone());
+    p.insert_object(
+        prefix.len(),
+        InlineObject::Field { instr: "TITLE".into(), result: field.into(), locked: false, dirty: false, code: false, form: String::new() },
+        &props,
+    )
+    .unwrap();
+    let mut doc = Document::new();
+    doc.core.title = field.into();
+    doc.body = vec![para_block(p)];
+    let mut s = Session::new(doc);
+    assert!(paragraph_details(&mut s).get("revisionSpans").is_none());
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.text", json!({"text": original}));
+    run(&mut s, "text.insert", json!({"text": inserted}));
+
+    let start = prefix.len() + OBJ.len_utf8() + separator.len();
+    let deleted_start = start + inserted.len();
+    let end = deleted_start + original.len();
+    let final_text = format!("{prefix}{field}{separator}{inserted}{suffix}");
+    let check = |s: &mut Session| {
+        let out = paragraph_details(s);
+        let text = out["paragraph"]["text"].as_str().unwrap();
+        assert_eq!(text, format!("{prefix}{OBJ}{separator}{inserted}{original}{suffix}"));
+        assert_eq!(text.get(start..deleted_start), Some(inserted));
+        assert_eq!(text.get(deleted_start..end), Some(original));
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        // The writer may renumber the revision IDs, so use the reopened document's own IDs.
+        let ins = p.run_ranges().find_map(|(_, props)| props.ins).unwrap();
+        let del = p.run_ranges().find_map(|(_, props)| props.del).unwrap();
+        assert_eq!(
+            out["revisionSpans"],
+            json!([{"start": start, "end": deleted_start, "ins": ins}, {"start": deleted_start, "end": end, "del": del}])
+        );
+        assert_eq!(run(s, "document.text", json!({}))["text"], final_text);
+    };
+    check(&mut s);
+    let saved = wordcraft_docx::write(&s.doc).unwrap();
+    let reopened = wordcraft_docx::read(&saved).unwrap();
+    check(&mut Session::new(reopened.clone()));
+    for (id, name) in [("review.acceptAll", inserted), ("review.rejectAll", original)] {
+        let mut s = Session::new(reopened.clone());
+        run(&mut s, id, json!({}));
+        let out = paragraph_details(&mut s);
+        assert!(out.get("revisionSpans").is_none(), "{id}: {out}");
+        assert_eq!(out["paragraph"]["text"], format!("{prefix}{OBJ}{separator}{name}{suffix}"));
+        assert_eq!(run(&mut s, "document.text", json!({}))["text"], format!("{prefix}{field}{separator}{name}{suffix}"));
+    }
+}
+
+#[test]
+fn document_paragraph_reports_both_revision_ids_on_one_run() {
+    use wordcraft_doc::{CharProps, Document, Paragraph, Revision, RevisionKind, para_block};
+
+    let mut doc = Document::new();
+    doc.revisions = vec![Revision::new(RevisionKind::Insert, "Ada", ""), Revision::new(RevisionKind::Delete, "Ben", "")];
+    let mut p = Paragraph::with_text("é", CharProps { ins: Some(0), del: Some(1), ..Default::default() });
+    // A marked paragraph end is already serialized separately from the text runs.
+    p.mark = CharProps { del: Some(1), ..Default::default() };
+    doc.body = vec![para_block(p)];
+    let mut s = Session::new(doc);
+    let out = paragraph_details(&mut s);
+    assert_eq!(out["revisionSpans"], json!([{"start": 0, "end": "é".len(), "ins": 0, "del": 1}]));
+    assert_eq!(out["paragraph"]["mark"]["del"], 1);
 }
 
 /// The first paragraph's text without its tracked deletions.
