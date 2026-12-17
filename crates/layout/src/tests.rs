@@ -7888,6 +7888,157 @@ fn rows_kept_with_the_next_taller_than_a_page_still_run_across_pages() {
     }
 }
 
+/// #11041: rows kept with the next whose last row no longer fits on a page under the others move
+/// on once at most, as `oversized_kept_rows_finish` expects for an oversized kept group,
+/// and then run across the pages. Header rows at the top of a page are never left there alone,
+/// however they got there: moved on by the header check, moved on as rows that didn't fit at the
+/// foot of the page (compatibility mode 14 too), or with the table starting the page. In the
+/// current mode the table also starts at most one page later than the same rows not kept, runs
+/// over consecutive pages and takes no more of them. Swept across the row count where the kept
+/// rows just overflow a page, with no, one and two header rows, from the top of a page to its foot.
+#[test]
+fn kept_rows_that_just_overflow_a_page_take_no_extra_page() {
+    let doc = |rows: usize, headers: usize, keep: bool, fillers: usize, mode: u32| {
+        let mut d = Document::new();
+        d.settings.compat_mode = Some(mode);
+        for i in 0..fillers {
+            let mut p = wordcraft_doc::Paragraph::with_text(&format!("Filler {i}"), Default::default());
+            p.props.space_after = Some(0.0);
+            d.body.push(wordcraft_doc::para_block(p));
+        }
+        let mut t = Table::new(rows, 1, 468.0);
+        for (ri, row) in t.rows.iter_mut().enumerate() {
+            row.props.header = ri < headers;
+            row.props.cant_split = true;
+            let mut p = wordcraft_doc::Paragraph::with_text(&format!("Row {ri}"), Default::default());
+            p.props.keep_next = Some(keep);
+            row.cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+        }
+        // Without fillers the table is the first block, so it starts the first page.
+        let at = if fillers == 0 { 0 } else { d.body.len() };
+        d.insert_block(StoryRef::Body, &Path::top(at), wordcraft_doc::Block::Table(t)).unwrap();
+        d
+    };
+    // The table rows on each page, and where the first of them starts.
+    let rows_per_page = |d: &Document| -> Vec<(Vec<usize>, f32)> {
+        lay(d)
+            .pages
+            .iter()
+            .map(|p| {
+                let cells = p.items.iter().filter_map(|i| if let Placed::Cell { row, cell: 0, rect, .. } = i { Some((*row, rect.y)) } else { None });
+                let (rows, tops): (Vec<usize>, Vec<f32>) = cells.unzip();
+                (rows, tops.into_iter().fold(f32::INFINITY, f32::min))
+            })
+            .collect()
+    };
+    let top = Document::new().last_section.margin_top;
+    for mode in [wordcraft_doc::COMPAT_MODE_CURRENT, 14] {
+        for headers in [0, 1, 2] {
+            for fillers in [0, 1, 20, 35, 36, 37, 38] {
+                for rows in 36..=48 {
+                    let kept = rows_per_page(&doc(rows, headers, true, fillers, mode));
+                    let case = format!("{rows} rows, {headers} header rows, {fillers} fillers, mode {mode}");
+                    let shown: Vec<&Vec<usize>> = kept.iter().map(|(r, _)| r).collect();
+                    if fillers == 0 {
+                        assert!(kept.first().is_some_and(|(_, y)| (*y - top).abs() < 1.0), "{case}: the table starts the first page: {shown:?}");
+                    }
+                    for (n, (on_page, first_y)) in kept.iter().enumerate() {
+                        let only_headers = !on_page.is_empty() && on_page.iter().all(|r| *r < headers);
+                        assert!(!(only_headers && *first_y <= top + 1.0), "{case}: page {} holds only header rows at its top: {shown:?}", n + 1);
+                    }
+                    let body: Vec<usize> = kept.iter().flat_map(|(r, _)| r).copied().filter(|r| *r >= headers).collect();
+                    assert_eq!(body, (headers..rows).collect::<Vec<usize>>(), "{case}: every row once, in order");
+                    if mode < wordcraft_doc::COMPAT_MODE_CURRENT {
+                        continue;
+                    }
+                    let plain = rows_per_page(&doc(rows, headers, false, fillers, mode));
+                    let table_pages = |pages: &[(Vec<usize>, f32)]| -> Vec<usize> { (0..pages.len()).filter(|n| !pages[*n].0.is_empty()).collect() };
+                    let (kept_on, plain_on) = (table_pages(&kept), table_pages(&plain));
+                    assert!(kept_on.first() <= plain_on.first().map(|p| p + 1).as_ref(), "{case}: moves on once at most: {shown:?}");
+                    assert!(kept_on.windows(2).all(|w| w[1] == w[0] + 1), "{case}: on consecutive pages: {shown:?}");
+                    assert!(kept_on.len() <= plain_on.len(), "{case}: {} pages kept, {} not kept: {shown:?}", kept_on.len(), plain_on.len());
+                }
+            }
+        }
+    }
+}
+
+/// #11041 review: before Word 2013 layout the first of two header rows can stay at the foot of a
+/// page while the second, taller one moves to the top of the next. A body row kept with a row
+/// taller than the first header row then stays under it there instead of leaving it alone.
+#[test]
+fn a_second_header_row_moved_to_a_page_top_is_not_left_alone_there() {
+    crate::test_fonts();
+    // 30 pt left for the table on the letter page's 648 pt body.
+    let mut d = Document::from_text("Text above the table");
+    d.settings.compat_mode = Some(14);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.space_after = Some(648.0 - 30.0 - 14.0);
+    let mut t = Table::new(4, 1, 468.0);
+    for (ri, (row, h)) in t.rows.iter_mut().zip([20.0, 40.0, 320.0, 300.0]).enumerate() {
+        row.props.header = ri < 2;
+        row.props.cant_split = true;
+        row.props.height = Some(h);
+        row.props.height_rule = wordcraft_doc::props::HeightRule::AtLeast;
+        let mut p = wordcraft_doc::Paragraph::with_text(&format!("Row {ri}"), Default::default());
+        p.props.keep_next = Some(ri == 2);
+        row.cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+    }
+    d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+    let top = d.last_section.margin_top;
+    let pages: Vec<(Vec<usize>, f32)> = lay(&d)
+        .pages
+        .iter()
+        .map(|p| {
+            let cells = p.items.iter().filter_map(|i| if let Placed::Cell { row, cell: 0, rect, .. } = i { Some((*row, rect.y)) } else { None });
+            let (rows, tops): (Vec<usize>, Vec<f32>) = cells.unzip();
+            (rows, tops.into_iter().fold(f32::INFINITY, f32::min))
+        })
+        .collect();
+    let shown: Vec<&Vec<usize>> = pages.iter().map(|(r, _)| r).collect();
+    assert_eq!(pages.first().map(|(r, _)| r.as_slice()), Some(&[0][..]), "the first header row stays at the foot: {shown:?}");
+    for (n, (rows, first_y)) in pages.iter().enumerate() {
+        let only_headers = !rows.is_empty() && rows.iter().all(|r| *r < 2);
+        assert!(!(only_headers && *first_y <= top + 1.0), "page {} holds only header rows at its top: {shown:?}", n + 1);
+    }
+    assert_eq!(pages.iter().flat_map(|(r, _)| r).copied().filter(|r| *r >= 2).collect::<Vec<_>>(), [2, 3], "{shown:?}");
+}
+
+/// #11041 review: a table with a repeated header row that starts a continuous section near the
+/// foot of a page is at the top of its section, not of the page, so its kept rows still move on
+/// together when they don't fit under it there (the section's text is above them on that page).
+#[test]
+fn kept_rows_of_a_table_starting_a_continuous_section_mid_page_stay_together() {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    for fillers in 30..=46 {
+        let mut d = Document::new();
+        for i in 0..fillers {
+            let mut p = wordcraft_doc::Paragraph::with_text(&format!("Filler {i}"), Default::default());
+            p.props.space_after = Some(0.0);
+            if i + 1 == fillers {
+                p.section = Some(Box::new(SectionProps::default()));
+            }
+            d.body.push(wordcraft_doc::para_block(p));
+        }
+        d.last_section.start = SectionStart::Continuous;
+        let mut t = Table::new(9, 1, 468.0);
+        for (ri, row) in t.rows.iter_mut().enumerate() {
+            row.props.header = ri == 0;
+            row.props.cant_split = true;
+            let mut p = wordcraft_doc::Paragraph::with_text(&format!("Row {ri}"), Default::default());
+            p.props.keep_next = Some(true);
+            row.cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+        }
+        d.insert_block(StoryRef::Body, &Path::top(d.body.len()), wordcraft_doc::Block::Table(t)).unwrap();
+        let pages: Vec<Vec<usize>> = lay(&d)
+            .pages
+            .iter()
+            .map(|p| p.items.iter().filter_map(|i| if let Placed::Cell { row, cell: 0, .. } = i { Some(*row) } else { None }).collect())
+            .collect();
+        let with_body: Vec<usize> = (0..pages.len()).filter(|n| pages[*n].iter().any(|r| *r != 0)).collect();
+        assert_eq!(with_body.len(), 1, "{fillers} fillers: the kept rows stay on one page: {pages:?}");
+    }
+}
+
 #[test]
 fn a_repeated_header_is_never_left_alone_when_the_table_starts_mid_page() {
     // #1704: a table whose repeated header row fits at the bottom of a page while a body row

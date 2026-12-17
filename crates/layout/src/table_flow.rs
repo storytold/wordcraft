@@ -529,6 +529,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     }
     // For the move-on rule, the table's own header rows at the top of a page leave it empty.
     let table_at_top = pb.at_top();
+    // Whether the header rows stand at the top of the page they were placed on, nothing above them.
+    let mut headers_at_page_top = false;
     for (ri, row) in tl.rows.iter().enumerate() {
         // Word never splits a row of an exact height: it moves on whole.
         let splittable = ri >= header_rows.len() && t.rows.get(ri).is_some_and(can_split_body_row);
@@ -558,9 +560,13 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let defer_merge = obstructed && pb.y + merged_content_bottom(cur, false) > bottom + 0.01;
             // A fitting kept row follows the next row when that row cannot start below it.
             // Move only the prefix's start; an oversized follower cannot separate its kept rows.
+            // Under the table's own header rows at the top of a page they already start as high
+            // as they can, however the header rows got there, so moving on again would only leave
+            // the header rows alone (#11041). A continuous section's top mid-page is not such a top.
             let defer_kept = pb.y + cur.height <= bottom + 0.01
                 && !pb.web
                 && (obstructed || (!pb.at_top() && !fresh))
+                && !(ri == first && headers_at_page_top)
                 && rest.is_none()
                 && kept_next_cannot_start(ri, bottom - pb.y, pb.bottom - body_top - repeated_height, obstructed);
             // A row another row follows needs room for the border below it too (measured in Word).
@@ -622,6 +628,11 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             fresh = true;
         }
         let last = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
+        // A header row placed at the top of a page puts the header rows there, also a later one
+        // that moved on alone (before Word 2013 layout); one placed under another keeps that.
+        if ri < header_rows.len() {
+            headers_at_page_top = pb.at_page_top() || (ri > 0 && headers_at_page_top);
+        }
         place(pb, last, (x, fragment_bottom), true);
         table_notes(ctx, pb, &last.items);
         remaining -= f64::from(row.height);
