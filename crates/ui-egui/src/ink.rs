@@ -27,7 +27,7 @@ use craft::ui::style::{ComponentStyle, DataColor, StyleCx, SurfaceKind};
 use egui::{Align2, Color32, Pos2, Response, Ui, Vec2};
 use serde_json::json;
 use wordcraft_doc::freeform::{InkTool, MAX_POINTS};
-use wordcraft_engine::cmd::draw::DrawMode;
+use wordcraft_engine::cmd::draw::{DrawMode, action_pen::Gesture};
 use wordcraft_layout::DocLayout;
 
 use crate::WordApp;
@@ -39,6 +39,28 @@ pub struct InkDrag {
     tool: InkTool,
     pts: Vec<[f32; 2]>,
     action: bool,
+}
+
+impl InkDrag {
+    /// Whether the Action Pen drew it (its release is read as a gesture).
+    pub(crate) fn is_action(&self) -> bool {
+        self.action
+    }
+}
+
+/// Drop an Action Pen stroke being drawn when the page's own input changed the document (`rev` is
+/// the document revision before that input ran): release reads the saved page points against the
+/// layout as it is then, so the gesture could act on text the live preview never showed.
+pub(crate) fn drop_stroke_after_edit(app: &mut WordApp, rev: u64) {
+    if app.session.rev() != rev && app.canvas.ink.as_ref().is_some_and(InkDrag::is_action) {
+        app.canvas.ink = None;
+    }
+}
+
+/// The page rects a gesture's live preview highlights: each range on its own, so a cross-out of
+/// two separate runs does not highlight the untouched text between them.
+pub(crate) fn preview_rects(layout: &DocLayout, doc: &wordcraft_doc::Document, gesture: &Gesture, page: usize) -> Vec<(usize, wordcraft_geom::Rect)> {
+    gesture.ranges().into_iter().flat_map(|(a, b)| layout.selection_rects(doc, a, b, page)).collect()
 }
 
 /// The lasso in use: a loop being drawn, or the selection being dragged (page points).
@@ -302,15 +324,13 @@ impl CanvasTool for InkCanvasTool<'_> {
             && let Some(style) = cx.style()
             && let Some(g) = wordcraft_engine::cmd::draw::action_pen::preview(&self.app.session, self.layout, d.page, &d.pts)
         {
-            if let Some((a, b)) = g.range() {
-                let tint = style.color(style.tokens.color.accent.soft);
-                for (page, r) in self.layout.selection_rects(&self.app.session.doc, a, b, d.page) {
-                    if page != d.page {
-                        continue;
-                    }
-                    let (lo, hi) = (screen_of(pg, [r.x, r.y]), screen_of(pg, [r.right(), r.bottom()]));
-                    draw.fill(&PaintShape::Rect(egui::Rect::from_min_max(lo, hi), egui::CornerRadius::ZERO), tint);
+            let tint = style.color(style.tokens.color.accent.soft);
+            for (page, r) in preview_rects(self.layout, &self.app.session.doc, &g, d.page) {
+                if page != d.page {
+                    continue;
                 }
+                let (lo, hi) = (screen_of(pg, [r.x, r.y]), screen_of(pg, [r.right(), r.bottom()]));
+                draw.fill(&PaintShape::Rect(egui::Rect::from_min_max(lo, hi), egui::CornerRadius::ZERO), tint);
             }
             if let Some(pos) = g.point()
                 && let Some(c) = self.layout.caret_on(pos, d.page)
@@ -723,6 +743,25 @@ impl Container for InkReplay {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The live preview of a cross-out highlights each run it deletes, not the untouched text
+    /// between two runs.
+    #[test]
+    fn a_cross_out_preview_highlights_each_range_on_its_own() {
+        use wordcraft_doc::Pos;
+        let mut s = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
+        s.run("document.setText", &json!({"text": "first line of text\nx\nfirst line of text"})).unwrap();
+        let layout = s.layout();
+        let map = wordcraft_engine::cmd::draw::action_pen::page_text(&s, &layout, 0);
+        let middle = map.rows.get(1).expect("the untouched middle paragraph");
+        let gesture = Gesture::Delete { ranges: vec![(Pos::body(0, 15), Pos::body(0, 16)), (Pos::body(2, 15), Pos::body(2, 16))] };
+        let rects = preview_rects(&layout, &s.doc, &gesture, 0);
+        assert!(!rects.is_empty(), "the preview highlights what the stroke crosses");
+        assert!(
+            rects.iter().all(|(_, r)| r.y >= middle.bottom || r.bottom() <= middle.top),
+            "the untouched middle paragraph is not highlighted: {rects:?}"
+        );
+    }
 
     #[test]
     fn live_ink_follows_the_dark_page() {

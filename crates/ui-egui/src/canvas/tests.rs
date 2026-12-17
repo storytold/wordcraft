@@ -3054,6 +3054,60 @@ fn the_action_pen_line_through_text_deletes_with_the_pointer() {
     assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "alpha beta gamma\nsecond line", "one undo step");
 }
 
+/// Draw › Pens › Action Pen (#5984): a keyboard edit while the stroke is drawn moves the text
+/// under it, so release must not act on text the preview never showed — the stroke is dropped.
+#[test]
+fn an_edit_during_an_action_pen_stroke_drops_the_stroke() {
+    use egui::{Event, PointerButton};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("document.setText", json!({"text": "alpha beta gamma\nsecond line"})).unwrap();
+    a.run("draw.actionPen", json!({"value": true})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    let cells = {
+        let layout = h.state_mut().session.layout();
+        let map = wordcraft_engine::cmd::draw::action_pen::page_text(&h.state().session, &layout, 0);
+        map.rows.first().map(|r| r.cells.iter().map(|c| c.rect).collect::<Vec<_>>()).unwrap_or_default()
+    };
+    assert_eq!(cells.len(), 16, "the first line \"alpha beta gamma\" is laid out");
+    let y = cells[0].y + cells[0].h / 2.0;
+    let (x0, x1) = (cells[0].x - 2.0, cells[4].right() + 2.0);
+    let screen = |h: &mut H, x: f32, y: f32| page_to_screen(h.state_mut(), 0, x, y).expect("on screen");
+    let start = screen(&mut h, x0, y);
+    h.event(Event::PointerMoved(start));
+    h.app_frame();
+    h.event(Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.app_frame();
+    for i in 1..=10 {
+        let at = screen(&mut h, x0 + (x1 - x0) * i as f32 / 10.0, y);
+        h.event(Event::PointerMoved(at));
+        h.app_frame();
+    }
+    // The pen is still down: a key types at the caret, above the stroke, and the pen comes up in
+    // the same pass.
+    let end = screen(&mut h, x1, y);
+    h.event(Event::Text("x".into()));
+    h.event(Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert_eq!(
+        h.state().session.doc.plain_text(StoryRef::Body),
+        "xalpha beta gamma\nsecond line",
+        "only the typed character: the stroke acted on nothing"
+    );
+    assert_eq!(body_ink(h.state()), 0, "the dropped stroke leaves no ink");
+}
+
 /// Ink strokes in the body.
 fn body_ink(a: &WordApp) -> usize {
     a.session
