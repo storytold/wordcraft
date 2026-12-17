@@ -5461,3 +5461,90 @@ fn devanagari_prebase_vowels_extract_in_logical_order() {
     assert!(text.contains("नमस्ते"), "{text:?}");
     assert_eq!(text.trim(), "किताब दिन हिंदी नमस्ते");
 }
+
+/// What a reader sees of the catalog's `/ViewerPreferences`, the Info title and the page count.
+struct ViewerView {
+    display_doc_title: Option<bool>,
+    title: Option<String>,
+    pages: usize,
+}
+
+fn viewer_view(bytes: &[u8]) -> ViewerView {
+    use hayro_syntax::object::{Dict, String as PdfString};
+    let pdf = hayro_syntax::Pdf::new(bytes.to_vec()).expect("the export parses");
+    let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).expect("catalog");
+    let display_doc_title = catalog.get::<Dict<'_>>(b"ViewerPreferences").and_then(|vp| vp.get::<bool>(b"DisplayDocTitle"));
+    let info = pdf.xref().info_id().and_then(|id| pdf.xref().get::<Dict<'_>>(id));
+    let title = info.and_then(|i| i.get::<PdfString<'_>>(b"Title")).map(|t| String::from_utf8_lossy(t.as_bytes()).into_owned());
+    ViewerView { display_doc_title, title, pages: pdf.pages().len() }
+}
+
+/// The offsets after each `startxref` keyword, in file order.
+fn startxrefs(bytes: &[u8]) -> Vec<usize> {
+    let raw = String::from_utf8_lossy(bytes);
+    raw.match_indices("startxref").map(|(at, key)| raw[at + key.len()..].split_whitespace().next().unwrap().parse().unwrap()).collect()
+}
+
+#[test]
+fn titled_pdf_asks_viewers_to_show_the_title() {
+    for compress in [false, true] {
+        for (doc_title, opt_title) in [("Annual report", None), ("", Some("Title from options")), ("Doc title", Some("Override"))] {
+            let mut d = Document::from_text("Body text");
+            d.core.title = doc_title.into();
+            let opts = PdfOptions { title: opt_title.map(str::to_owned), compress, tagged: true, ..Default::default() };
+            let bytes = export(&d, &opts).unwrap();
+            let label = format!("compress={compress} title={doc_title:?} override={opt_title:?}");
+
+            let view = viewer_view(&bytes);
+            assert_eq!(view.display_doc_title, Some(true), "{label}");
+            assert!(view.title.is_some_and(|t| !t.is_empty()), "{label}: the Info title is kept");
+            assert_eq!(view.pages, 1, "{label}");
+
+            // An update, not a rewrite: the earlier revision is still the same bytes, and the new
+            // cross-reference section follows the old one through `/Prev`.
+            let marks = startxrefs(&bytes);
+            assert_eq!(marks.len(), 2, "{label}");
+            assert!(bytes[marks[1]..].starts_with(b"xref"), "{label}");
+            assert!(bytes[marks[0]..].starts_with(b"xref"), "{label}");
+            let raw = String::from_utf8_lossy(&bytes[marks[1]..]).into_owned();
+            assert!(raw.contains(&format!("/Prev {}", marks[0])), "{label}");
+            assert!(String::from_utf8_lossy(&bytes).contains("/DisplayDocTitle true"), "{label}");
+        }
+    }
+}
+
+#[test]
+fn untitled_pdf_leaves_the_viewer_preferences_out() {
+    for compress in [false, true] {
+        for (doc_title, opt_title) in [("", None), ("  \t", None), ("Doc title", Some("  ")), ("Doc title", Some(""))] {
+            let mut d = Document::from_text("Body text");
+            d.core.title = doc_title.into();
+            let opts = PdfOptions { title: opt_title.map(str::to_owned), compress, ..Default::default() };
+            let bytes = export(&d, &opts).unwrap();
+            let view = viewer_view(&bytes);
+            assert_eq!(view.display_doc_title, None, "compress={compress} {doc_title:?} {opt_title:?}");
+            assert_eq!(view.title, None);
+            assert_eq!(startxrefs(&bytes).len(), 1, "no update is appended");
+            assert!(!String::from_utf8_lossy(&bytes).contains("DisplayDocTitle"));
+        }
+    }
+}
+
+#[test]
+fn viewer_preferences_update_leaves_unexpected_files_alone() {
+    let mut d = Document::from_text("Body text");
+    d.core.title = "Titled".into();
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+
+    // A second pass over an updated file changes nothing.
+    assert_eq!(crate::viewer_prefs::display_doc_title(bytes.clone()), bytes);
+
+    // Input that is not what krilla writes comes back as it came, and never panics.
+    let mut cases: Vec<Vec<u8>> = vec![Vec::new(), b"startxref".to_vec(), b"%PDF-1.7\nstartxref\n99999\n%%EOF".to_vec()];
+    for cut in [10, bytes.len() / 2, bytes.len() - 3] {
+        cases.push(bytes[..cut].to_vec());
+    }
+    for case in cases {
+        assert_eq!(crate::viewer_prefs::display_doc_title(case.clone()), case);
+    }
+}
