@@ -663,3 +663,57 @@ fn a_triple_border_closing_a_split_row_keeps_clear_of_its_last_line() {
     let gap = blue - lowest_line(&l, 0, blue);
     assert!(gap >= reach - 0.01, "the border's line is {gap} below the text, its upper line reaches {reach} above it");
 }
+
+#[test]
+fn a_cell_aligned_in_a_row_opened_at_a_page_top_is_aligned_over_the_taller_row() {
+    // Opening adds 6 pt above the text: the alignment's height grows with the row while its offset stays, so a split
+    // of the opened row aligns the cell's part as before.
+    use crate::table::{CellAlign, CellPart, MergeEdges, PageEdge, RowLayout, at_page_top};
+    use wordcraft_doc::props::VAlign;
+    let row = RowLayout {
+        edge: 0.0,
+        height: 100.0,
+        items: vec![Placed::Cell {
+            rect: Rect::new(0.0, 0.0, 200.0, 100.0),
+            covered: false,
+            table: Path::top(0),
+            row: 0,
+            cell: 0,
+            story: StoryRef::Body,
+            clip: false,
+        }],
+        bottom: 0.0,
+        cells: vec![CellPart {
+            top: 0.0,
+            items: 0..1,
+            content: 0..0,
+            end: Some(70.0),
+            align: Some(CellAlign { valign: VAlign::Center, dy: 30.0, height: 40.0 }),
+        }],
+        merge: MergeEdges { page: vec![PageEdge::opening(0.0, 200.0, Some(coloured(255, 0, 0, 6.0)))], ..Default::default() },
+    };
+    let opened = at_page_top(&row).expect("opens");
+    let align = opened.cells[0].align.as_ref().expect("still aligned");
+    assert!((align.height - 46.0).abs() < 0.01 && (align.dy - 30.0).abs() < 0.01, "height {} dy {}", align.height, align.dy);
+}
+
+#[test]
+fn a_picture_shown_once_stays_one_where_the_row_opens_without_growing() {
+    // The table's top border is no thicker than the room the row keeps: opening moves nothing, and the cell's picture,
+    // shown once, stays one picture at its size.
+    use wordcraft_doc::props::{Borders, CellPicture, PictureRepeat};
+    let mut d = Document::from_text("");
+    let media = d.add_media(vec![0u8; 8], "png");
+    let mut t = tall_rows(3, 1);
+    t.props.borders = Some(Borders { top: Some(coloured(255, 0, 0, 0.5)), ..Default::default() });
+    t.rows[2].cells[0].props.picture = Some(Box::new(CellPicture { media, size: [30.0, 6.0], repeat: PictureRepeat::None, align: [0.0; 2] }));
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    let images: Vec<Rect> = lay(&d).pages[1]
+        .items
+        .iter()
+        .filter_map(|it| if let Placed::Clip { items, .. } = it { Some(items) } else { None })
+        .flatten()
+        .filter_map(|i| if let Placed::Image { rect, .. } = i { Some(*rect) } else { None })
+        .collect();
+    assert_eq!(images.len(), 1, "{images:?}");
+}
