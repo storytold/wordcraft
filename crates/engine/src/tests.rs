@@ -2886,7 +2886,6 @@ fn copy_exports_style_inherited_paragraph_shading_to_clipboard_html() {
 fn pasting_inline_highlighted_word_mid_paragraph_keeps_run_shading_only() {
     for (html, want) in [
         (r#"<span style="background-color:yellow">word</span>"#, wordcraft_doc::Rgb(0xff, 0xff, 0x00)),
-        (r"<mark>word</mark>", wordcraft_doc::Rgb(0xff, 0xff, 0x00)),
         (r#"<code style="background-color:#eeeeee">word</code>"#, wordcraft_doc::Rgb(0xee, 0xee, 0xee)),
     ] {
         let mut s = self::s();
@@ -2900,6 +2899,18 @@ fn pasting_inline_highlighted_word_mid_paragraph_keeps_run_shading_only() {
         assert_eq!(p.props_of_char(7).shading, Some(want), "pasted word keeps run shading: {html}");
         assert_eq!(p.props_of_char(12).shading, None, "{html}");
     }
+
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "before  after"}));
+    run(&mut s, "select.range", json!({"anchor": {"block": 0, "off": 7}, "focus": {"block": 0, "off": 7}}));
+    run(&mut s, "edit.paste", json!({"text": "word", "html": r"<mark>word</mark>"}));
+    assert_eq!(text(&s), "before word after");
+    let p = s.doc.body.first().and_then(|b| b.as_para()).unwrap();
+    assert_eq!(p.props.shading, None, "destination paragraph stays unshaded: <mark>");
+    assert_eq!(p.props_of_char(0).shading, None);
+    assert_eq!(p.props_of_char(7).shading, None, "<mark> is a highlight, not run shading");
+    assert_eq!(p.props_of_char(7).highlight, Some(wordcraft_doc::props::Highlight::Yellow));
+    assert_eq!(p.props_of_char(12).shading, None);
 }
 
 /// Pasting a container-wrapped one-line snippet (no paragraph break) into the middle of a

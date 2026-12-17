@@ -20,6 +20,7 @@ pub enum TextDirection {
     #[default]
     Horizontal,
     /// Turned 90° clockwise: lines read top to bottom and stack from right to left (`tbRl`).
+    #[serde(alias = "downLeftToRight")]
     Down,
     /// Turned 90° counter-clockwise: lines read bottom to top and stack from left to right (`btLr`).
     Up,
@@ -65,6 +66,7 @@ pub enum TextVert {
     #[default]
     Horz,
     /// Turned 90° clockwise (`vert`).
+    #[serde(alias = "vertLeftToRight")]
     Vert,
     /// Turned 270° (`vert270`).
     Vert270,
