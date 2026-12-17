@@ -42,8 +42,7 @@ pub struct PrintSettings {
     pub preview: usize,
     /// `auto`, `portrait` or `landscape`.
     pub orientation: String,
-    /// Scale to paper size (#2108): `none` prints the document's page sizes, a Layout › Size
-    /// name scales every page onto that paper. The document itself is unchanged.
+    /// Scale to paper size (#2108): `none`, a Layout › Size name, or a form from the selected queue.
     pub paper: String,
     /// Physical grid size or booklet binding, independent of document page setup.
     pub pages_per_sheet: String,
@@ -96,6 +95,9 @@ impl PrintSettings {
 pub struct PrintPage {
     /// What gets printed.
     pub settings: PrintSettings,
+    pub(crate) papers: crate::printing::QueuePapers,
+    /// Settings accepted in the selected queue's driver for this print draft.
+    pub(crate) driver_properties: crate::printing::DriverProperties,
     /// The generation (`WordApp::print_gen`) of the job result this window has already said, in
     /// its status bar or on this page: a result of the same text from a later job is another one.
     pub(crate) said: Option<u64>,
@@ -118,11 +120,27 @@ impl PrintPage {
     pub(crate) fn fit_view() -> PreviewView {
         PreviewView::fitting().zoom_range(Self::ZOOM)
     }
+
+    /// The current draft with a selected printer form resolved to its physical dimensions.
+    pub(crate) fn pdf_params(&self, queue: &str) -> Result<Value, String> {
+        let mut params = self.settings.params();
+        self.papers.resolve(&mut params, queue)?;
+        Ok(params)
+    }
 }
 
 impl Default for PrintPage {
     fn default() -> Self {
-        PrintPage { settings: PrintSettings::default(), said: None, hidden: None, opened_in: None, view: PrintPage::fit_view(), layout: None }
+        PrintPage {
+            settings: PrintSettings::default(),
+            papers: Default::default(),
+            driver_properties: Default::default(),
+            said: None,
+            hidden: None,
+            opened_in: None,
+            view: PrintPage::fit_view(),
+            layout: None,
+        }
     }
 }
 
@@ -232,6 +250,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
         let opened = cx.appeared() && app.print.opened_in != Some(frame);
         if opened {
             app.print.opened_in = Some(frame);
+            app.print.driver_properties.discard_accepted_settings();
         }
         let result = |m: &Option<crate::printing::Feedback>| {
             matches!(
@@ -253,7 +272,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
             // Shown here, so the next opening needn't repeat it.
             app.print.said = result(&message).then_some(generation);
         }
-        let ready = !chooses || app.printing.ready();
+        let ready = !chooses || (app.printing.ready() && app.properties_error().is_none());
         // The row takes the page, so the preview beside the settings column fills the room left (production: the
         // preview takes the page's height beside a 380 pt column).
         Row::new().fill().gap(Gap::Section).show(ui, |ui, _| {
@@ -278,7 +297,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
 pub(crate) fn print_requested(app: &mut WordApp, _ctx: &egui::Context) {
     let chooses = app.services.print.as_ref().is_some_and(|spool| spool.chooses_printer());
     let can_print = app.services.print.is_some();
-    if can_print && (!chooses || app.printing.ready()) {
+    if can_print && (!chooses || (app.printing.ready() && app.properties_error().is_none())) {
         let params = app.print.settings.params();
         let _ = app.run("ui.print", params);
     }
@@ -297,6 +316,18 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
         if let Some(discover) = app.services.print.as_ref().map(|spool| spool.discoverer()) {
             app.printing.run(ui, &discover);
         }
+        if app.services.print_properties.is_some() {
+            let queue = crate::printing::printer_name(&app.printing.settings);
+            app.print.driver_properties.select_queue(queue);
+            if clicked(
+                &Button::new(tl!("Printer Properties…")).enabled(app.printing.ready() && !queue.is_empty()).id_salt("printer-properties").show(ui),
+            ) {
+                crate::printing::request_properties(app, ui.ctx());
+            }
+            if let Some(error) = app.properties_error() {
+                Text::new(error.to_owned()).tone(Tone::Bad).show(ui);
+            }
+        }
         if let Some(message) = app.printing.message.as_ref().filter(|_| !hide_message) {
             Text::new(crate::printing::feedback(message, |label| crate::i18n::t(label).to_owned())).show(ui);
         }
@@ -310,6 +341,7 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
     } else {
         Text::new(tl!("Save a copy in another format. Printing goes through a PDF you can print from any viewer.")).show(ui);
     }
+    crate::printing::update_papers(app, false, Some(ui.ctx()));
     if clicked(&Button::new(tl!("Save these pages as PDF…")).id_salt("save-pdf").sizing(Sizing::FillWidth).show(ui)) {
         app.print_pdf_dialog();
     }
@@ -363,8 +395,16 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
         Text::new(tl!("Booklets: duplex on the short edge. Blank pages are added at the end.")).show(ui);
     }
     // Word: Pages per sheet › Scale to paper size. Only the printout changes.
-    let papers: Vec<(&str, &str)> =
-        std::iter::once((NO_SCALING, "No Scaling")).chain(wordcraft_geom::PAPER_SIZES.iter().map(|(n, _, _)| (*n, *n))).collect();
+    let mut papers = vec![(NO_SCALING, "No Scaling")];
+    let current_paper = sheet.paper.clone();
+    if print.papers.forms.is_empty() {
+        papers.extend(wordcraft_geom::PAPER_SIZES.iter().map(|(name, _, _)| (*name, *name)));
+    } else {
+        if let Some((name, _, _)) = wordcraft_geom::paper_by_name(&current_paper) {
+            papers.push((current_paper.as_str(), name));
+        }
+        papers.extend(print.papers.forms.iter().map(|(id, form)| (id.as_str(), form.name.as_str())));
+    }
     choice(ui, tl!("Scale to paper size"), "print_paper", &mut sheet.paper, &papers);
 
     match wordcraft_engine::print::plan(&app.print.settings.params(), total, current) {
