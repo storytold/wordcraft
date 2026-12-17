@@ -63,6 +63,8 @@ pub struct CellPart {
     /// How far a cell aligned to the middle or bottom of its row moved its content down, for
     /// splitting the row; `None` for a cell at the top.
     pub(crate) align: Option<CellAlign>,
+    /// Its background picture, laid out again in each part of the cell when the row splits.
+    pub(crate) picture: Option<std::sync::Arc<wordcraft_doc::props::CellPicture>>,
 }
 
 /// The vertical alignment applied to a cell's content (see [`CellPart::align`]).
@@ -918,7 +920,14 @@ impl TableLayout {
                     if let Some(suffix) = row.items.get(tn.content.end..part.items.end) {
                         items.extend(suffix.iter().cloned());
                     }
-                    cells.push(CellPart { top: part.top, items: first..items.len(), content: content_start..content_end, end: None, align: None });
+                    cells.push(CellPart {
+                        top: part.top,
+                        items: first..items.len(),
+                        content: content_start..content_end,
+                        end: None,
+                        align: None,
+                        picture: part.picture.clone(),
+                    });
                     continue;
                 }
             }
@@ -947,7 +956,7 @@ impl TableLayout {
                     Some(CellAlign { valign: al.valign, dy: al.dy, height: al.height })
                 }
             });
-            cells.push(CellPart { top: part.top, items: first..items.len(), content, end, align });
+            cells.push(CellPart { top: part.top, items: first..items.len(), content, end, align, picture: part.picture.clone() });
         }
         Some(RowLayout { height: row.height, items, bottom: row.bottom, edge: row.edge, cells, merge: row.merge.clone() })
     }
@@ -1244,6 +1253,16 @@ fn grow_vertical_merges(t: &Table, rows: &[Vec<CellBox>], heights: &mut [f32]) {
     }
 }
 
+/// The background picture a cell part keeps: its own, or for a cell a vertical merge covers, the
+/// merge's.
+fn kept_picture(
+    own: Option<&wordcraft_doc::props::CellPicture>,
+    merged: Option<&wordcraft_doc::props::CellPicture>,
+    covered: bool,
+) -> Option<std::sync::Arc<wordcraft_doc::props::CellPicture>> {
+    if covered { merged } else { own }.map(|p| std::sync::Arc::new(p.clone()))
+}
+
 /// Append a cell's clipped background picture to `items` if it produces any placed images.
 fn push_cell_picture(items: &mut Vec<Placed>, pic: Option<&wordcraft_doc::props::CellPicture>, rect: Rect, story: StoryRef, path: &[u32]) {
     if let Some(pic) = pic {
@@ -1501,7 +1520,11 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 clip: (exact && c.h > span_h + 0.01) || (t.props.fixed && c.w - c.margins[1] - c.margins[3] < 4.0),
             });
             let top = c.margins[0] + top.map_or(0.0, |b| b.width.clamp(0.0, 12.0));
-            parts.push(CellPart { top, items: first..items.len(), content, end, align });
+            // Its background picture (a merge's for a cell it covers), to lay out again in each part
+            // of a split row or a shortened merge.
+            let own = t.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref());
+            let picture = kept_picture(own, merge_picture.get(&c.g).copied(), c.vmerge == VMerge::Continue);
+            parts.push(CellPart { top, items: first..items.len(), content, end, align, picture });
         }
         if row_has_merge && !row_merges.is_empty() {
             merges.push((ri, row_merges));
@@ -1709,7 +1732,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 && background(it)
             {
                 let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
-                let part = |r: Rect| Placed::Clip { rect: r, spin: *spin, items: fragment_background(pictures, *rect, r) };
+                let part = |r: Rect| Placed::Clip { rect: r, spin: *spin, items: fragment_background(c.picture.as_deref(), pictures, *rect, r) };
                 a.extend(above.map(part));
                 b.extend(below.map(part));
                 continue;
@@ -1808,7 +1831,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
             }
         }
         record_split_content_boundary(&c.content, &mut content, c.items.end, b.len());
-        parts.push(CellPart { top: c.top, items: start..b.len(), content, end: end.map(|e| e - shift), align: None });
+        parts.push(CellPart { top: c.top, items: start..b.len(), content, end: end.map(|e| e - shift), align: None, picture: c.picture.clone() });
     }
     // The part left on the page is placed and never split again.
     Some((
@@ -1833,7 +1856,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
             edge: row.edge,
             cells: parts,
             merge: MergeEdges {
-                top: shorter(&row.merge.top, row.height - height),
+                top: shorter(row, row.height - height),
                 end: at_y(&row.merge.end, height),
                 spans: row.merge.spans.clone(),
                 ends: row.merge.ends.clone(),
@@ -1858,35 +1881,32 @@ fn at_y(items: &[Placed], y: f32) -> Vec<Placed> {
         .collect()
 }
 
-/// Shorten a merge's continuation backgrounds by the height removed from its first row.
-fn shorter(items: &[Placed], by: f32) -> Vec<Placed> {
+/// Shorten a merge's continuation backgrounds by the height removed from its first row. A
+/// background picture is laid out again in the shortened area (the picture is kept by the part of
+/// the cell the merge covers in `row`).
+fn shorter(row: &RowLayout, by: f32) -> Vec<Placed> {
     let shorten = |rect: &Rect| Rect::new(rect.x, rect.y, rect.w, rect.h - by);
-    items
+    let covered = |area: &Rect| {
+        row.cells.iter().find(|c| {
+            row.items.get(c.items.clone()).is_some_and(|items| {
+                items.iter().any(
+                    |it| matches!(it, Placed::Cell { rect, covered: true, .. } if (rect.x - area.x).abs() < 0.01 && (rect.w - area.w).abs() < 0.01),
+                )
+            })
+        })
+    };
+    row.merge
+        .top
         .iter()
         .map(|it| match it {
             Placed::Fill { rect, color } => Placed::Fill { rect: shorten(rect), color: *color },
             Placed::Clip { rect, spin, items } => {
-                let orig = *rect;
-                let rect = shorten(rect);
-                // A single image covering the original clip is a stretched picture (or the
-                // too-many-tiles fallback), so refit it to the shortened clip; tiles keep their
-                // original geometry and only drop any that no longer intersect.
-                let items = match items.as_slice() {
-                    [Placed::Image { rect: image, media, crop, story, path, off, spin: img_spin, fx }] if *image == orig => {
-                        vec![Placed::Image {
-                            rect,
-                            media: media.clone(),
-                            crop: *crop,
-                            story: *story,
-                            path: path.clone(),
-                            off: *off,
-                            spin: *img_spin,
-                            fx: *fx,
-                        }]
-                    }
-                    _ => items.iter().filter(|it| !matches!(it, Placed::Image { rect: image, .. } if !rect.intersects(image))).cloned().collect(),
-                };
-                Placed::Clip { rect, spin: *spin, items }
+                let short = shorten(rect);
+                Placed::Clip {
+                    rect: short,
+                    spin: *spin,
+                    items: fragment_background(covered(rect).and_then(|c| c.picture.as_deref()), items, *rect, short),
+                }
             }
             other => other.clone(),
         })
@@ -2070,10 +2090,7 @@ fn cell_picture(pic: &wordcraft_doc::props::CellPicture, rect: Rect, story: Stor
             if !tiles.is_finite() || tiles > MAX_TILES as f32 {
                 return vec![image(rect)];
             }
-            // A single tile over the whole cell gets a second one below it (cut off), so that it
-            // still reads as tiles (not one picture shown once) when a split row's parts lay the
-            // background out again.
-            let (cols, rows) = (cols as usize, if tiles > 1.0 { rows as usize } else { 2 });
+            let (cols, rows) = (cols as usize, rows as usize);
             (0..rows)
                 .flat_map(|r| (0..cols).map(move |c| (r, c)))
                 .map(|(r, c)| image(Rect::new(rect.x + c as f32 * w, rect.y + r as f32 * h, w, h)))
@@ -2098,46 +2115,25 @@ fn split_rect(r: Rect, cut: f32, shift: f32) -> (Option<Rect>, Option<Rect>) {
     (above, below)
 }
 
-/// The pictures of a cell's background clip over `area` laid out again in `part`, one part of the
-/// cell when its row splits over pages. As LibreOffice Writer draws it, each part has the whole
-/// background on its own: a stretched picture (a single one as big as the area) is stretched over
-/// the part, tiles start again at its top, and a picture shown once is placed in the part by its
-/// alignment (worked out from where it was in the area).
-fn fragment_background(pictures: &[Placed], area: Rect, part: Rect) -> Vec<Placed> {
-    let mut out: Vec<Placed> = pictures.to_vec();
-    match out.as_mut_slice() {
-        [Placed::Image { rect, .. }] if *rect == area => *rect = part,
-        [Placed::Image { rect, .. }] => {
-            let free = area.h - rect.h;
-            let align = if free.abs() > 0.01 { ((rect.y - area.y) / free).clamp(0.0, 1.0) } else { 0.0 };
-            rect.y = part.y + (part.h - rect.h) * align;
-        }
-        tiles => {
-            for p in tiles.iter_mut() {
-                p.translate(0.0, part.y - area.y);
-            }
-            // The tiles covered the area: in a taller part, repeat their last row down to its
-            // bottom.
-            let last =
-                tiles.iter().filter_map(|p| if let Placed::Image { rect, .. } = p { Some(*rect) } else { None }).max_by(|a, b| a.y.total_cmp(&b.y));
-            if let Some(last) = last
-                && last.h > 0.1
-            {
-                let row: Vec<Placed> =
-                    tiles.iter().filter(|p| matches!(p, Placed::Image { rect, .. } if (rect.y - last.y).abs() < 0.01)).cloned().collect();
-                let rows = ((part.bottom() - last.bottom()) / last.h).ceil().clamp(0.0, MAX_TILES as f32) as usize;
-                for k in 1..=rows {
-                    out.extend(row.iter().map(|p| {
-                        let mut p = p.clone();
-                        p.translate(0.0, k as f32 * last.h);
-                        p
-                    }));
-                }
-            }
-            out.retain(|p| !matches!(p, Placed::Image { rect, .. } if !rect.intersects(&part)));
-        }
+/// The pictures of a cell's background clip over `area` for `part` of it (a part of a row split
+/// over pages, or a merge's area shortened). As LibreOffice Writer draws a split cell, each part
+/// has the whole background on its own: `picture` laid out in the part, stretched over it, tiled
+/// from its top left or placed by its alignment. Without the picture, the pictures move with the
+/// part's top.
+fn fragment_background(picture: Option<&wordcraft_doc::props::CellPicture>, pictures: &[Placed], area: Rect, part: Rect) -> Vec<Placed> {
+    let source = pictures.iter().find_map(|p| if let Placed::Image { story, path, .. } = p { Some((*story, &path.0)) } else { None });
+    if let (Some(pic), Some((story, path))) = (picture, source) {
+        return cell_picture(pic, part, story, path);
     }
-    out
+    pictures
+        .iter()
+        .map(|p| {
+            let mut p = p.clone();
+            p.translate(0.0, part.y - area.y);
+            p
+        })
+        .filter(|p| !matches!(p, Placed::Image { rect, .. } if !rect.intersects(&part)))
+        .collect()
 }
 
 /// A cell's table style parts.

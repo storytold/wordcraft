@@ -7710,7 +7710,7 @@ fn split_row_rejects_a_hostile_cut() {
         height,
         items: vec![line(0.0), line(150.0)],
         bottom,
-        cells: vec![CellPart { top: 2.0, items: 0..2, content: 0..1, end: Some(170.0), align: None }],
+        cells: vec![CellPart { top: 2.0, items: 0..2, content: 0..1, end: Some(170.0), align: None, picture: None }],
         merge: Default::default(),
     };
     for cut in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0, 200.0] {
@@ -7725,8 +7725,8 @@ fn split_row_rejects_a_hostile_cut() {
     }
     // Cell ranges past the items are ignored.
     let mut r = row(200.0, 4.0);
-    r.cells.push(CellPart { top: 2.0, items: 5..9, content: 5..5, end: None, align: None });
-    r.cells.push(CellPart { top: 2.0, items: std::ops::Range { start: 2, end: 1 }, content: 0..0, end: None, align: None });
+    r.cells.push(CellPart { top: 2.0, items: 5..9, content: 5..5, end: None, align: None, picture: None });
+    r.cells.push(CellPart { top: 2.0, items: std::ops::Range { start: 2, end: 1 }, content: 0..0, end: None, align: None, picture: None });
     assert!(split_row(&r, 100.0).is_some());
 }
 
@@ -13968,7 +13968,7 @@ fn a_split_row_moves_shading_below_the_cut_with_it() {
         height: 200.0,
         items: vec![line_row(0.0), line_row(150.0), fill(0.0, 200.0), fill(150.0, 50.0)],
         bottom: 0.0,
-        cells: vec![CellPart { top: 2.0, items: 0..4, content: 0..3, end: None, align: None }],
+        cells: vec![CellPart { top: 2.0, items: 0..4, content: 0..3, end: None, align: None, picture: None }],
         merge: Default::default(),
     };
     let (a, b) = split_row(&row, 100.0).expect("splits");
@@ -18876,7 +18876,7 @@ fn split_cell_moves_image_frame() {
             bottom: 4.0,
             edge: 0.0,
             items: vec![kept, image, frame],
-            cells: vec![CellPart { top, items: 0..3, content: 0..1, end: Some(170.0), align: None }],
+            cells: vec![CellPart { top, items: 0..3, content: 0..1, end: Some(170.0), align: None, picture: None }],
             merge: Default::default(),
         };
         let (first, rest) = split_row(&row, 100.0).unwrap();
@@ -22827,6 +22827,24 @@ fn a_split_cells_background_picture_is_drawn_on_both_parts() {
 /// expected drawing was measured in LibreOffice Writer 26.8 (an ODT cell's `style:background-image`
 /// in a row split over two pages): each part of the cell has the whole background on its own.
 fn split_cell_background(picture: Option<(wordcraft_doc::props::PictureRepeat, [f32; 2], [f32; 2])>) -> [(Rect, Option<(Rect, Vec<Rect>)>); 2] {
+    let l = lay(&split_cell_document(picture));
+    assert_eq!(l.pages.len(), 2, "the row splits once");
+    let part = |page: &crate::Page| {
+        let area = page.items.iter().find_map(|it| if let Placed::Cell { rect, .. } = it { Some(*rect) } else { None }).expect("cell part");
+        let clip = page.items.iter().find_map(|it| match it {
+            Placed::Clip { rect, items, .. } => {
+                Some((*rect, items.iter().filter_map(|i| if let Placed::Image { rect, .. } = i { Some(*rect) } else { None }).collect()))
+            }
+            Placed::Fill { rect, color } if *color == SPLIT_SHADE => Some((*rect, Vec::new())),
+            _ => None,
+        });
+        (area, clip)
+    };
+    [part(&l.pages[0]), part(&l.pages[1])]
+}
+
+/// The document of [`split_cell_background`].
+fn split_cell_document(picture: Option<(wordcraft_doc::props::PictureRepeat, [f32; 2], [f32; 2])>) -> Document {
     use wordcraft_doc::props::{Border, Borders, CellPicture};
     let mut d = Document::new();
     let mut t = wordcraft_doc::Table::new(1, 1, 200.0);
@@ -22842,20 +22860,7 @@ fn split_cell_background(picture: Option<(wordcraft_doc::props::PictureRepeat, [
     }
     cell.blocks = (0..35).map(|i| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&format!("Line {i}"), Default::default()))).collect();
     d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t)), wordcraft_doc::para_block(wordcraft_doc::Paragraph::new())];
-    let l = lay(&d);
-    assert_eq!(l.pages.len(), 2, "the row splits once");
-    let part = |page: &crate::Page| {
-        let area = page.items.iter().find_map(|it| if let Placed::Cell { rect, .. } = it { Some(*rect) } else { None }).expect("cell part");
-        let clip = page.items.iter().find_map(|it| match it {
-            Placed::Clip { rect, items, .. } => {
-                Some((*rect, items.iter().filter_map(|i| if let Placed::Image { rect, .. } = i { Some(*rect) } else { None }).collect()))
-            }
-            Placed::Fill { rect, color } if *color == SPLIT_SHADE => Some((*rect, Vec::new())),
-            _ => None,
-        });
-        (area, clip)
-    };
-    [part(&l.pages[0]), part(&l.pages[1])]
+    d
 }
 
 const SPLIT_SHADE: wordcraft_doc::props::Rgb = wordcraft_doc::props::Rgb(200, 220, 240);
@@ -22940,6 +22945,23 @@ fn a_split_cells_picture_shown_once_is_placed_in_each_part() {
     }
 }
 
+/// A picture shown once exactly as big as the cell is not a stretched one: each part of the split
+/// cell shows it at its own size from the part's top, cut off at the part's bottom, as LibreOffice
+/// Writer draws it (it used to be stretched over each part).
+#[test]
+fn a_split_cells_picture_shown_once_as_big_as_the_cell_keeps_its_size() {
+    use wordcraft_doc::props::PictureRepeat;
+    // The cell's area on a page tall enough for the whole row.
+    let mut d = split_cell_document(None);
+    d.last_section.page_h = 5000.0;
+    let whole = lay(&d).pages[0].items.iter().find_map(|it| if let Placed::Cell { rect, .. } = it { Some(*rect) } else { None }).expect("cell");
+    for (n, (_, clip)) in split_cell_background(Some((PictureRepeat::None, [whole.w, whole.h], [0.0, 0.0]))).into_iter().enumerate() {
+        let (clip, images) = clip.expect("background picture");
+        assert_eq!(images.len(), 1, "page {n}");
+        let image = images[0];
+        assert!(near(image.y, clip.y) && near(image.w, whole.w) && near(image.h, whole.h), "page {n}: {image:?} in {clip:?}, cell {whole:?}");
+    }
+}
 /// #9192 and #9362: a vertically merged cell draws its clipped background picture behind
 /// the text and borders on the first page and on continuation pages.
 #[test]
