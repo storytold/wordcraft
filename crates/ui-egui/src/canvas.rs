@@ -752,12 +752,11 @@ fn overshoot(target: (f32, f32), view: (f32, f32)) -> f64 {
 fn run_page_tool(app: &mut WordApp, ui: &Ui, layout: &Arc<DocLayout>, body: &PageBody<'_>, pass: &ToolPass) -> ToolHostResponse {
     // Page keys reach the page in every tool mode, once per pass, before the host runs.
     // PLAN: assumed `keys::page_input(app: &mut WordApp, input: &[EditorInput], pass: &ToolPass, ctx: &egui::Context)` (canvas-w10).
-    let rev = app.session.rev();
     crate::keys::page_input(app, &pass.editor_input, pass, ui.ctx());
-    // An Action Pen stroke is read against the layout its preview showed: when the page's input
-    // changed the document, release would classify the saved points against different text, so
-    // the stroke goes.
-    crate::ink::drop_stroke_after_edit(app, rev);
+    // An Action Pen stroke is read against the layout its preview showed: when the document
+    // changed under it, release would classify the saved points against different text, so the
+    // stroke goes.
+    crate::ink::drop_stroke_after_edit(app);
     let host = ToolHost::new().enabled(!app.modal_open());
     if let Some(mut tool) = crate::ink::active_tool(app, body, layout) {
         return host.run(ui, pass, &mut tool);

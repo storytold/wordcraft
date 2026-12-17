@@ -3108,6 +3108,59 @@ fn an_edit_during_an_action_pen_stroke_drops_the_stroke() {
     assert_eq!(body_ink(h.state()), 0, "the dropped stroke leaves no ink");
 }
 
+/// Draw › Pens › Action Pen (#5984): a document edit applied outside the page's own input (a
+/// pending paste delivered to the canvas, a command) moves the text under the stroke before the
+/// page-input guard starts; release must still drop the stroke rather than edit text the preview
+/// never showed.
+#[test]
+fn an_edit_outside_page_input_during_an_action_pen_stroke_drops_the_stroke() {
+    use egui::{Event, PointerButton};
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("document.setText", json!({"text": "alpha beta gamma\nsecond line"})).unwrap();
+    a.run("draw.actionPen", json!({"value": true})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    let cells = {
+        let layout = h.state_mut().session.layout();
+        let map = wordcraft_engine::cmd::draw::action_pen::page_text(&h.state().session, &layout, 0);
+        map.rows.first().map(|r| r.cells.iter().map(|c| c.rect).collect::<Vec<_>>()).unwrap_or_default()
+    };
+    assert_eq!(cells.len(), 16, "the first line \"alpha beta gamma\" is laid out");
+    let y = cells[0].y + cells[0].h / 2.0;
+    let (x0, x1) = (cells[0].x - 2.0, cells[4].right() + 2.0);
+    let screen = |h: &mut H, x: f32, y: f32| page_to_screen(h.state_mut(), 0, x, y).expect("on screen");
+    let start = screen(&mut h, x0, y);
+    h.event(Event::PointerMoved(start));
+    h.app_frame();
+    h.event(Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.app_frame();
+    for i in 1..=10 {
+        let at = screen(&mut h, x0 + (x1 - x0) * i as f32 / 10.0, y);
+        h.event(Event::PointerMoved(at));
+        h.app_frame();
+    }
+    // The edit lands between frames, before the release frame's page-input guard takes its
+    // snapshot: the guard sees no change during page input, so only the stroke's own revision
+    // tells it the text under the points is no longer what was previewed.
+    h.state_mut().run("document.setText", &json!({"text": "zzz zzz zzz\nsecond line"})).unwrap();
+    let end = screen(&mut h, x1, y);
+    h.event(Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "zzz zzz zzz\nsecond line", "only the edit: the stroke acted on nothing");
+    assert_eq!(body_ink(h.state()), 0, "the dropped stroke leaves no ink");
+}
+
 /// Ink strokes in the body.
 fn body_ink(a: &WordApp) -> usize {
     a.session
