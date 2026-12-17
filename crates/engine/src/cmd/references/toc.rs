@@ -167,8 +167,8 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
             }
         }
         if let Some(id) = &tc {
-            for off in p.object_offsets() {
-                let Some(InlineObject::Field { instr, .. }) = p.object_at(off) else { continue };
+            for (off, obj) in p.objects_with_offsets() {
+                let InlineObject::Field { instr, .. } = obj else { continue };
                 let c = FieldCode::parse(instr);
                 if c.name != "TC" {
                     continue;

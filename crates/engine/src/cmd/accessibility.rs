@@ -197,8 +197,10 @@ impl Checker<'_> {
 
     /// Alt text and reading order of the drawings in paragraph `p`.
     fn objects(&mut self, story: StoryRef, path: &Path, p: &Paragraph) {
-        for off in p.object_offsets() {
-            let Some(o) = p.object_at(off).filter(|o| o.is_drawing()) else { continue };
+        for (off, o) in p.objects_with_offsets() {
+            if !o.is_drawing() {
+                continue;
+            }
             let pos = at(story, path, off);
             let select = json!({"anchor": pos, "focus": at(story, path, off + OBJ.len_utf8())});
             // Ink: every stroke is its own object, so asking about each would bury the report. A

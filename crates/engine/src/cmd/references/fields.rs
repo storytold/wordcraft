@@ -501,7 +501,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
             continue;
         }
         let mut updates: Vec<(usize, String)> = Vec::new();
-        for (k, o) in p.objects.iter().enumerate() {
+        for (k, (off, o)) in p.objects_with_offsets().enumerate() {
             let InlineObject::Field { instr, result, locked: false, .. } = o else { continue };
             // A table formula reads the cells around its own cell again.
             if instr.trim_start().starts_with('=') {
@@ -520,7 +520,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
             let name = wordcraft_layout::fields::field_name(instr);
             match name.as_str() {
                 "DATE" | "TIME" | "CREATEDATE" | "SAVEDATE" | "PRINTDATE" => {
-                    let lang = field_lang(&s.doc, p, k);
+                    let lang = field_lang(&s.doc, p, off);
                     let pic = date_picture(instr).unwrap_or_else(|| default_picture(&name, lang.as_deref()));
                     let created = s.doc.core.created.trim();
                     // CREATEDATE shows when the document was created (ECMA-376 §17.16.5.11). A new
@@ -656,14 +656,14 @@ pub fn refresh_date_fields(doc: &mut wordcraft_doc::Document) {
         for path in doc.para_paths(story) {
             let Some(p) = doc.para(story, &path) else { continue };
             let mut updates: Vec<(usize, String)> = Vec::new();
-            for (k, o) in p.objects.iter().enumerate() {
+            for (k, (off, o)) in p.objects_with_offsets().enumerate() {
                 let InlineObject::Field { instr, locked: false, .. } = o else { continue };
                 let name = wordcraft_layout::fields::field_name(instr);
                 if !matches!(name.as_str(), "DATE" | "TIME") {
                     continue;
                 }
                 // Word's default picture when the code carries no `\@` switch.
-                let lang = field_lang(doc, p, k);
+                let lang = field_lang(doc, p, off);
                 let pic = date_picture(instr).unwrap_or_else(|| default_picture(&name, lang.as_deref()));
                 updates.push((k, text_result(instr, crate::cmd::insert::format_date_in(&pic, lang.as_deref()))));
             }
@@ -682,8 +682,7 @@ pub fn refresh_date_fields(doc: &mut wordcraft_doc::Document) {
 }
 
 /// Resolve a field object's language through the paragraph and document defaults.
-fn field_lang(doc: &wordcraft_doc::Document, p: &wordcraft_doc::Paragraph, k: usize) -> Option<String> {
-    let off = p.object_offsets().get(k).copied()?;
+fn field_lang(doc: &wordcraft_doc::Document, p: &wordcraft_doc::Paragraph, off: usize) -> Option<String> {
     doc.styles.resolve_char(p.props.style.as_deref(), p.props_of_char(off)).lang
 }
 
@@ -736,4 +735,55 @@ fn set_values(s: &Session, paths: &[(StoryRef, Path)]) -> std::collections::Hash
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refresh_date_fields;
+    use wordcraft_doc::para::OBJ;
+    use wordcraft_doc::{CharProps, Document, InlineObject, Paragraph, Path, Run, StoryRef, para_block};
+
+    #[test]
+    fn refresh_date_fields_work_does_not_multiply_with_paragraph_objects() {
+        fn fixture(n: usize) -> Document {
+            let mut d = Document::new();
+            let mut p = Paragraph::new();
+            p.text = OBJ.to_string().repeat(n);
+            p.runs = vec![Run { len: p.text.len(), props: CharProps::default() }];
+            p.objects = (0..n)
+                .map(|_| InlineObject::Field {
+                    instr: "DATE".into(),
+                    result: String::new(),
+                    locked: false,
+                    dirty: false,
+                    code: false,
+                    form: String::new(),
+                })
+                .collect();
+            d.body = vec![para_block(p)];
+            d
+        }
+        let mut small = fixture(250);
+        let mut big = fixture(2000);
+        let s1 = wordcraft_doc::work::count(|| refresh_date_fields(&mut small));
+        let s8 = wordcraft_doc::work::count(|| refresh_date_fields(&mut big));
+        assert!(
+            small
+                .para(StoryRef::Body, &Path::top(0))
+                .unwrap()
+                .objects
+                .iter()
+                .all(|o| matches!(o, InlineObject::Field { result, .. } if !result.is_empty()))
+        );
+        assert!(
+            big.para(StoryRef::Body, &Path::top(0))
+                .unwrap()
+                .objects
+                .iter()
+                .all(|o| matches!(o, InlineObject::Field { result, .. } if !result.is_empty()))
+        );
+        let ratio = s8 as f64 / s1.max(1) as f64;
+        assert!(s1 > 0, "no steps counted");
+        assert!(ratio <= 12.0, "refresh_date_fields repeats paragraph-prefix work: {ratio:.1}x for 8x objects ({s1} -> {s8})");
+    }
 }

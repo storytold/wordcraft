@@ -115,9 +115,9 @@ pub(super) fn edit_comment(s: &mut Session, v: &Value) -> CmdResult {
 fn has_start_marker(s: &Session, id: u32) -> bool {
     s.doc.shown_stories().into_iter().any(|story| {
         s.doc.para_paths(story).iter().any(|path| {
-            s.doc.para(story, path).is_some_and(|p| {
-                p.object_offsets().into_iter().any(|o| matches!(p.object_at(o), Some(InlineObject::CommentStart { id: x }) if *x == id))
-            })
+            s.doc
+                .para(story, path)
+                .is_some_and(|p| p.objects_with_offsets().any(|(_, obj)| matches!(obj, InlineObject::CommentStart { id: x } if *x == id)))
         })
     })
 }
@@ -127,10 +127,19 @@ fn has_start_marker(s: &Session, id: u32) -> bool {
 fn lone_end_at_caret(s: &Session) -> Option<u32> {
     let f = &s.sel.focus;
     let p = s.doc.para_at(f)?;
-    p.object_offsets().into_iter().filter(|o| *o == f.off).find_map(|o| match p.object_at(o) {
-        Some(InlineObject::CommentEnd { id }) if s.doc.comments.contains_key(id) && !has_start_marker(s, *id) => Some(*id),
-        _ => None,
-    })
+    for (o, obj) in p.objects_with_offsets() {
+        if o > f.off {
+            break;
+        }
+        if o == f.off
+            && let InlineObject::CommentEnd { id } = obj
+            && s.doc.comments.contains_key(id)
+            && !has_start_marker(s, *id)
+        {
+            return Some(*id);
+        }
+    }
+    None
 }
 
 /// The comment the caret is on: the lone reference mark at the caret, else the innermost
@@ -142,13 +151,13 @@ pub fn comment_range_at_caret(s: &Session) -> Option<u32> {
     let f = &s.sel.focus;
     let p = s.doc.para_at(f)?;
     let mut open: Vec<u32> = Vec::new();
-    for off in p.object_offsets() {
+    for (off, obj) in p.objects_with_offsets() {
         if off > f.off {
             break;
         }
-        match p.object_at(off) {
-            Some(InlineObject::CommentStart { id }) => open.push(*id),
-            Some(InlineObject::CommentEnd { id }) => open.retain(|x| x != id),
+        match obj {
+            InlineObject::CommentStart { id } => open.push(*id),
+            InlineObject::CommentEnd { id } => open.retain(|x| x != id),
             _ => {}
         }
     }
@@ -160,8 +169,8 @@ pub(super) fn comment_at_caret(s: &Session) -> Option<u32> {
     let f = &s.sel.focus;
     let p = s.doc.para_at(f)?;
     comment_range_at_caret(s).or_else(|| {
-        p.object_offsets().into_iter().find_map(|o| match p.object_at(o) {
-            Some(InlineObject::CommentStart { id }) | Some(InlineObject::CommentEnd { id }) => Some(*id),
+        p.objects_with_offsets().find_map(|(_, obj)| match obj {
+            InlineObject::CommentStart { id } | InlineObject::CommentEnd { id } => Some(*id),
             _ => None,
         })
     })
@@ -177,9 +186,11 @@ fn remove_anchors(s: &mut Session, ids: &BTreeSet<u32>) -> Result<(), CmdError> 
                 .doc
                 .para(story, &path)
                 .map(|p| {
-                    p.object_offsets()
-                        .into_iter()
-                        .filter(|o| matches!(p.object_at(*o), Some(InlineObject::CommentStart { id }) | Some(InlineObject::CommentEnd { id }) if ids.contains(id)))
+                    p.objects_with_offsets()
+                        .filter_map(|(o, obj)| match obj {
+                            InlineObject::CommentStart { id } | InlineObject::CommentEnd { id } if ids.contains(id) => Some(o),
+                            _ => None,
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -298,11 +309,11 @@ pub fn comment_list(s: &Session) -> Vec<(u32, Option<Pos>)> {
     for story in shown.iter().copied() {
         for path in s.doc.para_paths(story) {
             let Some(p) = s.doc.para(story, &path) else { continue };
-            for o in p.object_offsets() {
+            for (o, obj) in p.objects_with_offsets() {
                 let at = || Pos { story, path: path.clone(), off: o };
-                match p.object_at(o) {
-                    Some(InlineObject::CommentStart { id }) => found.push((*id, Some(at()))),
-                    Some(InlineObject::CommentEnd { id }) => {
+                match obj {
+                    InlineObject::CommentStart { id } => found.push((*id, Some(at()))),
+                    InlineObject::CommentEnd { id } => {
                         ends.entry(*id).or_insert_with(at);
                     }
                     _ => {}
@@ -310,9 +321,10 @@ pub fn comment_list(s: &Session) -> Vec<(u32, Option<Pos>)> {
             }
         }
     }
+    let anchored: std::collections::HashSet<u32> = found.iter().map(|(id, _)| *id).collect();
     let mut by_end = false;
     for id in s.doc.comments.keys() {
-        if !found.iter().any(|(x, _)| x == id) {
+        if !anchored.contains(id) {
             let at = ends.get(id).cloned();
             by_end |= at.is_some();
             found.push((*id, at));
@@ -369,4 +381,37 @@ pub(super) fn nav_comment(s: &mut Session, dir: i32) -> CmdResult {
         s.sel = Selection::caret(p.clone());
     }
     sel_result(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn measure_comment_list_work(object_count: usize) -> f64 {
+        let mut s = Session::new(Document::new());
+        let props = Default::default();
+        let pos = Pos::default();
+        for i in 0..object_count {
+            let id = 10_000 + i as u32;
+            s.doc.insert_object(&pos, InlineObject::CommentEnd { id }, &props).expect("insert_object failed");
+        }
+        assert!(new_comment(&mut s, &json!({ "text": "anchor" })).is_ok(), "new_comment failed");
+        let mut list_res = None;
+        let n = wordcraft_doc::work::count(|| {
+            list_res = Some(comment_list(&s));
+        });
+        let list = list_res.expect("comment_list was not invoked");
+        assert!(!list.is_empty(), "expected non-empty comment_list output");
+        n as f64
+    }
+
+    #[test]
+    fn comment_list_work_does_not_multiply_with_paragraph_objects() {
+        let small = measure_comment_list_work(250);
+        let large = measure_comment_list_work(2000);
+        assert!(small >= 250.0, "expected work >= 250.0 for 250 objects, got {small}");
+        assert!(large >= 2000.0, "expected work >= 2000.0 for 2000 objects, got {large}");
+        let ratio = large / small;
+        assert!(ratio <= 12.0, "expected linear work ratio <= 12.0, got {ratio:.2} (small={small}, large={large})");
+    }
 }

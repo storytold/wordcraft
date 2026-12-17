@@ -373,7 +373,7 @@ pub(crate) fn bookmark_pages(doc: &Document, pages: &[Page], sections: &[(usize,
             if !p.objects.iter().any(|o| matches!(o, InlineObject::BookmarkStart { .. })) {
                 continue;
             }
-            for (off, o) in p.object_offsets().into_iter().zip(&p.objects) {
+            for (off, o) in p.objects_with_offsets() {
                 if let InlineObject::BookmarkStart { name } = o
                     && seen.insert(name.as_str())
                 {
@@ -387,7 +387,7 @@ pub(crate) fn bookmark_pages(doc: &Document, pages: &[Page], sections: &[(usize,
         for &story in &stories {
             for path in doc.para_paths(story) {
                 let Some(p) = doc.para(story, &path) else { continue };
-                for (off, o) in p.object_offsets().into_iter().zip(&p.objects) {
+                for (off, o) in p.objects_with_offsets() {
                     for id in o.text_boxes() {
                         box_bookmarks(doc, id, (story, &path, off), &mut boxes, &mut wordcraft_doc::BoxBudget::default(), &mut seen, &mut wanted);
                     }

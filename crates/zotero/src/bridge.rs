@@ -602,7 +602,7 @@ fn find_link(s: &Session, url: &str) -> Option<(Pos, Pos)> {
 fn note_ref_pos(s: &Session, id: u32) -> Option<Pos> {
     for path in s.doc.para_paths(StoryRef::Body) {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
-        let hit = p.object_offsets().into_iter().find(|o| matches!(p.object_at(*o), Some(InlineObject::NoteRef { id: n, .. }) if *n == id));
+        let hit = p.objects_with_offsets().find_map(|(o, obj)| matches!(obj, InlineObject::NoteRef { id: n, .. } if *n == id).then_some(o));
         if let Some(off) = hit {
             return Some(Pos::new(StoryRef::Body, path, off));
         }

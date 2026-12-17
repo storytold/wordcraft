@@ -73,8 +73,8 @@ pub fn story_fields(s: &Session, story: StoryRef) -> Vec<FieldAt> {
     let mut out = Vec::new();
     for path in s.doc.para_paths(story) {
         let Some(para) = s.doc.para(story, &path) else { continue };
-        for off in para.object_offsets() {
-            if let Some(InlineObject::Field { instr, locked, code, .. }) = para.object_at(off) {
+        for (off, obj) in para.objects_with_offsets() {
+            if let InlineObject::Field { instr, locked, code, .. } = obj {
                 out.push(FieldAt { at: Pos::new(story, path.clone(), off), end: None, instr: instr.clone(), locked: *locked, code: *code });
             }
         }
@@ -480,5 +480,36 @@ mod tests {
         s.run("fields.unlink", &json!({})).unwrap();
         let text = s.doc.plain_text(wordcraft_doc::StoryRef::Body);
         assert!(text.contains("2 of 1"), "unlinked text should reflect section 2: {text}");
+    }
+
+    #[test]
+    fn story_fields_work_does_not_multiply_with_paragraph_objects() {
+        fn fixture(n: usize) -> Session {
+            let mut d = wordcraft_doc::Document::new();
+            let mut p = wordcraft_doc::Paragraph::new();
+            p.text = super::OBJ.to_string().repeat(n);
+            p.runs = vec![wordcraft_doc::Run { len: p.text.len(), props: wordcraft_doc::CharProps::default() }];
+            p.objects = (0..n)
+                .map(|i| InlineObject::Field {
+                    instr: format!("PAGE {i}"),
+                    result: String::new(),
+                    locked: false,
+                    dirty: false,
+                    code: false,
+                    form: String::new(),
+                })
+                .collect();
+            d.body = vec![wordcraft_doc::para_block(p)];
+            Session::new(d)
+        }
+        let small = fixture(250);
+        let big = fixture(2000);
+        assert_eq!(super::story_fields(&small, wordcraft_doc::StoryRef::Body).len(), 250);
+        assert_eq!(super::story_fields(&big, wordcraft_doc::StoryRef::Body).len(), 2000);
+        let s1 = wordcraft_doc::work::count(|| drop(std::hint::black_box(super::story_fields(&small, wordcraft_doc::StoryRef::Body))));
+        let s8 = wordcraft_doc::work::count(|| drop(std::hint::black_box(super::story_fields(&big, wordcraft_doc::StoryRef::Body))));
+        let ratio = s8 as f64 / s1.max(1) as f64;
+        assert!(s1 > 0, "no steps counted");
+        assert!(ratio <= 12.0, "story_fields repeats paragraph-prefix work: {ratio:.1}x for 8x objects ({s1} -> {s8})");
     }
 }

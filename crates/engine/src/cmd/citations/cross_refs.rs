@@ -52,10 +52,9 @@ pub(super) fn cross_ref(s: &mut Session, v: &Value) -> CmdResult {
 /// A caption without a `SEQ` field (typed by hand) has what comes before its first digit.
 pub(super) fn caption_label(p: &Paragraph, text: &str) -> Option<String> {
     let fields: Vec<(usize, &str)> = p
-        .object_offsets()
-        .into_iter()
-        .filter_map(|o| match p.object_at(o) {
-            Some(InlineObject::Field { instr, .. }) => Some((o, instr.as_str())),
+        .objects_with_offsets()
+        .filter_map(|(o, obj)| match obj {
+            InlineObject::Field { instr, .. } => Some((o, instr.as_str())),
             _ => None,
         })
         .collect();
@@ -158,11 +157,11 @@ pub fn ref_targets(s: &Session, to: &str) -> Vec<(String, Pos)> {
 pub(crate) fn leading_breaks(doc: &Document, pos: &Pos) -> usize {
     let Some(p) = doc.para(pos.story, &pos.path) else { return 0 };
     let mut after = 0;
+    let mut objs = p.objects.iter();
     for (i, c) in p.text.char_indices() {
         if c == '\u{0C}' {
             after = i.saturating_add(c.len_utf8());
-        } else if c != wordcraft_doc::para::OBJ
-            || !matches!(p.object_at(i), Some(InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. }))
+        } else if c != wordcraft_doc::para::OBJ || !matches!(objs.next(), Some(InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. }))
         {
             break;
         }
@@ -186,8 +185,8 @@ fn ref_bookmark(s: &mut Session, pos: &Pos, number_only: bool, mut at: Pos) -> R
             && name.starts_with("_Ref")
         {
             // Reuse it when it covers the same extent: up to the colon, or the whole paragraph.
-            let same = para.object_offsets().into_iter().any(|o| {
-                matches!(para.object_at(o), Some(InlineObject::BookmarkEnd { name: n }) if n == name)
+            let same = para.objects_with_offsets().any(|(o, obj)| {
+                matches!(obj, InlineObject::BookmarkEnd { name: n } if n == name)
                     && para.text.get(o.saturating_add(MARK)..).is_some_and(|rest| if number_only { rest.starts_with(':') } else { rest.is_empty() })
             });
             if same {

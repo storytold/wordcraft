@@ -248,8 +248,8 @@ impl<'a, 'o> Walk<'a, 'o> {
                     (ClKind::Text | ClKind::Space, None) => dp.text.get(cl.start..cl.end).unwrap_or(""),
                     (ClKind::Tab, None) => "\t",
                     (ClKind::LineBreak, None) => "\n",
-                    (ClKind::Object(_), None) => {
-                        if let Some(InlineObject::Image { alt, .. } | InlineObject::Graphic { alt, .. }) = dp.object_at(cl.start) {
+                    (ClKind::Object(idx), None) => {
+                        if let Some(InlineObject::Image { alt, .. } | InlineObject::Graphic { alt, .. }) = dp.objects.get(idx) {
                             flush(&mut cur, &mut pieces, &mut runs, false);
                             let rect = pictures.get(&(path.0.clone(), cl.start)).copied().or_else(|| {
                                 let (x0, x1) = (line.cl_left(k)?, line.cl_right(k)?);

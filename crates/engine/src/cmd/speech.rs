@@ -128,8 +128,8 @@ fn past_citation(s: &mut Session, _: &Value) -> CmdResult {
         .collect();
     for path in s.doc.para_paths(story) {
         let Some(para) = s.doc.para(story, &path) else { continue };
-        for off in para.object_offsets() {
-            if let Some(InlineObject::Field { instr, .. }) = para.object_at(off)
+        for (off, o) in para.objects_with_offsets() {
+            if let InlineObject::Field { instr, .. } = o
                 && speech::is_citation_code(instr)
             {
                 spans.push((Pos::new(story, path.clone(), off), Pos::new(story, path.clone(), off + obj)));

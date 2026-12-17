@@ -153,8 +153,8 @@ fn captioned_as(doc: &Document, p: &Paragraph, ident: &str) -> bool {
 /// A caption's text without its label and number (`\a`): what follows its SEQ field, or for a
 /// caption typed by hand what follows the label and the number, less the separator.
 fn caption_body(p: &Paragraph, label: &str) -> String {
-    let seq_end = p.object_offsets().into_iter().find_map(|o| match p.object_at(o) {
-        Some(InlineObject::Field { instr, .. }) if FieldCode::parse(instr).name == "SEQ" => Some(o + wordcraft_doc::para::OBJ.len_utf8()),
+    let seq_end = p.objects_with_offsets().find_map(|(o, obj)| match obj {
+        InlineObject::Field { instr, .. } if FieldCode::parse(instr).name == "SEQ" => Some(o + wordcraft_doc::para::OBJ.len_utf8()),
         _ => None,
     });
     let rest = match seq_end {
@@ -387,8 +387,8 @@ fn entries_for(s: &mut Session, kind: &str) -> Vec<(String, bool)> {
             }
             continue;
         }
-        for off in p.object_offsets() {
-            if let Some(InlineObject::Field { instr, .. }) = p.object_at(off) {
+        for (off, obj) in p.objects_with_offsets() {
+            if let InlineObject::Field { instr, .. } = obj {
                 let t = instr.trim_start();
                 let want = if kind.starts_with("INDEX") { "XE" } else { "TA" };
                 if t.starts_with(want) {
@@ -410,8 +410,8 @@ fn entries_for(s: &mut Session, kind: &str) -> Vec<(String, bool)> {
                 }
                 continue;
             }
-            for off in p.object_offsets() {
-                if let Some(InlineObject::Field { instr, .. }) = p.object_at(off) {
+            for (off, obj) in p.objects_with_offsets() {
+                if let InlineObject::Field { instr, .. } = obj {
                     let want = if kind.starts_with("INDEX") { "XE" } else { "TA" };
                     if instr.trim_start().starts_with(want) {
                         v.push(Pos { story: StoryRef::Body, path: path.clone(), off });
