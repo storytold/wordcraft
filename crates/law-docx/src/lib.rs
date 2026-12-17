@@ -362,7 +362,10 @@ fn doc_var_attrs(e: &BytesStart<'_>) -> (String, String) {
     for a in e.attributes().flatten() {
         let key_bytes = a.key.as_ref().to_vec();
         let key = local_name(&key_bytes);
-        let value = a.unescape_value().map(|v| v.to_string()).unwrap_or_else(|_| String::from_utf8_lossy(&a.value).to_string());
+        let value = a
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|_| String::from_utf8_lossy(&a.value).to_string());
         if key == "name" {
             name = value;
         } else if key == "val" {
@@ -487,7 +490,12 @@ fn attribute_values(xml: &str, element: &str, key: &str) -> Vec<(String, std::co
                 let attrs: std::collections::HashMap<String, String> = e
                     .attributes()
                     .flatten()
-                    .map(|a| (local_name(a.key.as_ref()).to_string(), a.unescape_value().map(|v| v.to_string()).unwrap_or_default()))
+                    .map(|a| {
+                        (
+                            local_name(a.key.as_ref()).to_string(),
+                            a.normalized_value(quick_xml::XmlVersion::Implicit1_0).map(|v| v.to_string()).unwrap_or_default(),
+                        )
+                    })
                     .collect();
                 out.push((attrs.get(key).cloned().unwrap_or_default(), attrs));
             }

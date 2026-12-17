@@ -25,7 +25,6 @@ mod input;
 mod pictures;
 mod prefs;
 
-#[cfg(test)]
 pub(crate) use commands::works_without_document;
 #[cfg(test)]
 pub(crate) use control::bind_agent_roots;

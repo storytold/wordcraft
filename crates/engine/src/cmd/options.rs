@@ -261,18 +261,7 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
     if !add.is_empty() || !remove.is_empty() {
         s.persist_user_dictionary(&remove);
     }
-    let modules_before = s.prefs.modules.clone();
-    for (id, on) in module_values {
-        if on {
-            s.prefs.modules.insert(id, true);
-        } else {
-            s.prefs.modules.remove(&id);
-        }
-    }
-    // The setting changed: the host installs or removes the modules' commands and proofing now.
-    if s.prefs.modules != modules_before {
-        crate::hooks::run_on_modules_changed(s);
-    }
+    set_modules(s, module_values);
     if setting {
         // Marks, hidden text and proofing change what is laid out.
         s.relayout();
@@ -284,6 +273,22 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
         o.insert("opened".into(), json!(!setting));
     }
     Ok(r)
+}
+
+/// Turn modules on or off. When that changes the setting, the host installs or removes the
+/// modules' commands and proofing now, before the next command.
+fn set_modules(s: &mut Session, values: impl IntoIterator<Item = (String, bool)>) {
+    let before = s.prefs.modules.clone();
+    for (id, on) in values {
+        if on {
+            s.prefs.modules.insert(id, true);
+        } else {
+            s.prefs.modules.remove(&id);
+        }
+    }
+    if s.prefs.modules != before {
+        crate::hooks::run_on_modules_changed(s);
+    }
 }
 
 /// The settings `file.options` reads and sets.
