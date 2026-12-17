@@ -12493,6 +12493,47 @@ mod budget_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #10776 fix1: a zero-entry archive whose selected footer declares a directory offset past
+    /// EOF is still an empty directory; the offset bound applies only when entries are declared.
+    #[test]
+    fn zero_entry_directory_with_out_of_range_offset_stays_parseable() {
+        fn empty_zip(cd_off: u32) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // disk
+            out.extend_from_slice(&0u16.to_le_bytes()); // cd disk
+            out.extend_from_slice(&0u16.to_le_bytes()); // entries on this disk
+            out.extend_from_slice(&0u16.to_le_bytes()); // total entries
+            out.extend_from_slice(&0u32.to_le_bytes()); // cd size
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            out
+        }
+
+        let well_formed = empty_zip(0);
+        let out_of_range = empty_zip(4096);
+        assert!(u64::from(4096u32) > out_of_range.len() as u64);
+        let expected = validate_bytes_limited(&well_formed, Limits::default());
+        let actual = validate_bytes_limited(&out_of_range, Limits::default());
+        assert!(!actual.coverage_notes.iter().any(|n| n.contains("could not be parsed")), "{actual:?}");
+        assert_eq!(
+            serde_json::to_string(&actual).unwrap(),
+            serde_json::to_string(&expected).unwrap(),
+            "zero-entry directory with an out-of-range offset diverged from a well-formed footer"
+        );
+
+        // The same out-of-range offset is not an empty directory when an entry is declared:
+        // the archive stays rejected rather than being read as an empty directory.
+        let mut one_entry = raw_zip_entries(&[("word/document.xml", 0, test_crc32(b"x"), 1, b"x")]);
+        let eocd = one_entry.len() - 22;
+        one_entry[eocd + 16..eocd + 20].copy_from_slice(&4096u32.to_le_bytes());
+        assert!(u64::from(4096u32) > one_entry.len() as u64);
+        let report = validate_bytes_limited(&one_entry, Limits::default());
+        assert_eq!(report.verdict, Verdict::Fail, "{report:?}");
+        assert!(report.findings.iter().any(|f| f.rule == "PKG-NOT-ZIP"), "{report:?}");
+        assert!(!report.coverage_notes.iter().any(|n| n.contains("could not be parsed")), "{report:?}");
+    }
+
     /// M1 & M2 regressions: underlying OS I/O errors propagate out of `validate_path`, `Interrupted`
     /// reads are retried, concurrent shrinkage fails, and in-place mutations between pass 1 and
     /// reload (H5 XML or mismatched media) are rejected.
