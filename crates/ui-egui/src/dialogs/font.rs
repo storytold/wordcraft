@@ -226,7 +226,10 @@ impl FontForm {
             // a gradient or pattern stores for older readers. The page's ink is applied before that
             // averaging (as the raster does it), and the result reaches the renderer already final.
             paper: Some({
-                let mut opts = wordcraft_render::RenderOptions { dark: app.session.view.dark_mode, ..Default::default() };
+                // The page's effective mode, not the raw preference: Read Mode with Inverse draws
+                // a dark page whatever `dark_mode` says, and the sample has to sit on the page the
+                // canvas draws.
+                let mut opts = wordcraft_render::RenderOptions { dark: crate::canvas::pages::dark_page(app), ..Default::default() };
                 if !opts.dark {
                     opts.paper = app.session.prefs.paper_color.color();
                 }
@@ -240,7 +243,7 @@ impl FontForm {
                 }
                 opts.visible_fill(&app.session.doc)
             }),
-            dark: app.session.view.dark_mode,
+            dark: crate::canvas::pages::dark_page(app),
             ..FontForm::default()
         };
         form.opened();

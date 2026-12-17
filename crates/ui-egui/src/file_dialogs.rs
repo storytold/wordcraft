@@ -121,6 +121,9 @@ pub(crate) struct BackgroundPick {
     /// The pane visit the picker was opened on: an answer started before the pane was closed and
     /// reopened must not land in the new visit's draft, even on the same document.
     visit: u32,
+    /// The pane's close count when the picker opened: a close ends the pick, whether or not the
+    /// pane has been reopened by the time the answer is polled.
+    closes: u32,
     /// The draft's picture placement (`v:fill/@type`) from when the picker opened, so an answer
     /// does not move a centered picture when only its transparency was being edited.
     fill_type: String,
@@ -187,9 +190,11 @@ impl WordApp {
                 pick.document != self.session.document_id()
                     || pick.fill != crate::format_background::fill_fingerprint(&self.session.doc)
                     || pick.visit != self.background.visit
-                    // Close forgets the draft but keeps the visit counter. A queued reopen can
-                    // therefore restore the pane before this answer is polled, and the old pick
-                    // would land in the new visit's draft.
+                    // Close forgets the draft but keeps the visit counter, and a queued reopen
+                    // restores the pane before this answer is polled. The close itself is counted
+                    // by the command that closed the pane, so a pick started before it is stale
+                    // however the pane's draws fell.
+                    || pick.closes != self.session.view.format_background_closes
                     || !self.session.view.format_background_pane
             });
             if stale {
@@ -631,6 +636,7 @@ impl WordApp {
             document: self.session.document_id(),
             fill: crate::format_background::fill_fingerprint(&self.session.doc),
             visit: self.background.visit,
+            closes: self.session.view.format_background_closes,
             fill_type,
             transparency,
         }
@@ -770,27 +776,42 @@ mod picture_dispatch_tests {
             "the picked picture is the draft"
         );
     }
-    /// A pick answered after Close must not populate a pane reopened in the same frame: the visit
-    /// counter survives `forget`, so only the pane's open state can reject it.
+    /// A pick answered after Close must not populate a pane reopened before the answer is polled.
+    /// The close is counted where it happens, so a close and a reopen queued before one draw (an
+    /// automation can queue both) still end the pick: the visit counter and the open state alone
+    /// would both match again by the time the answer arrives.
     #[test]
-    fn a_background_picture_picked_after_close_is_dropped_even_if_the_pane_reopens() {
+    fn a_background_picture_picked_before_a_close_is_dropped_even_if_the_pane_reopens() {
         let (mut app, files) = held_app();
-        app.session.view.format_background_pane = true;
+        app.run("view.formatBackgroundPane", json!({"value": true})).unwrap();
         app.pick_background_picture();
         let png = crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap();
         files.answer(Picked::Contents(vec![("picked.png".into(), png)]));
-        app.session.view.format_background_pane = false;
-        crate::format_background::forget(&mut app);
-        // The answer is polled while the pane is closed; the reopen request is handled later in
-        // the frame (app.rs polls answers before control requests).
+        // Close, then reopen, both before the answer is polled.
+        app.run("view.formatBackgroundPane", json!({"value": false})).unwrap();
+        app.run("view.formatBackgroundPane", json!({"value": true})).unwrap();
         let before = app.background.fill.clone();
         let visit = app.background.visit;
         let result = app.poll_file_dialog().expect("the answer is handled");
+        assert!(result.is_ok(), "a pick from before the close is finished cleanly: {result:?}");
+        assert!(app.session.view.format_background_pane, "the pane is open again when the answer arrives");
+        assert_eq!(app.background.fill, before, "the pick started before the close did not become the reopened pane's draft");
+        assert_eq!(app.background.visit, visit, "reopening has not reinitialized the draft yet");
+    }
+
+    /// The same pick with the pane still closed when the answer arrives is dropped as well.
+    #[test]
+    fn a_background_picture_picked_for_a_closed_pane_is_dropped() {
+        let (mut app, files) = held_app();
+        app.run("view.formatBackgroundPane", json!({"value": true})).unwrap();
+        app.pick_background_picture();
+        let png = crate::paste_picture::png_from_rgba(4, 4, vec![200; 4 * 4 * 4]).unwrap();
+        files.answer(Picked::Contents(vec![("picked.png".into(), png)]));
+        app.run("view.formatBackgroundPane", json!({"value": false})).unwrap();
+        let before = app.background.fill.clone();
+        let result = app.poll_file_dialog().expect("the answer is handled");
         assert!(result.is_ok(), "a closed-pane pick is finished cleanly: {result:?}");
         assert_eq!(app.background.fill, before, "the answer was dropped while the pane was closed");
-        app.session.view.format_background_pane = true;
-        assert_eq!(app.background.fill, before, "the reopened pane keeps the document's fill");
-        assert_eq!(app.background.visit, visit, "reopening has not reinitialized the draft yet");
     }
 
     /// The pane's picture draft with these settings.

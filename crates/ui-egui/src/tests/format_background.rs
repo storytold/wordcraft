@@ -218,6 +218,23 @@ fn preview_paints_the_multi_stop_gradient_apply_sends() {
     assert_eq!(fallback.iter().map(|s| s.pos).collect::<Vec<_>>(), [0.0, 100.0]);
 }
 
+/// A close and a reopen queued before one draw still end the draft: the reopened pane reads the
+/// document's fill again instead of keeping an unsaved change made before the close.
+#[test]
+fn a_close_queued_before_a_reopen_still_forgets_the_draft() {
+    let mut h = app_with_pane();
+    h.state_mut().background.fill = crate::format_background::DraftFill::Solid { color: wordcraft_doc::Rgb(9, 9, 9) };
+    h.state_mut().run("view.formatBackgroundPane", json!({"value": false})).unwrap();
+    h.state_mut().run("view.formatBackgroundPane", json!({"value": true})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert!(h.state().session.view.format_background_pane, "the pane is open again");
+    assert!(
+        !matches!(h.state().background.fill, crate::format_background::DraftFill::Solid { color } if color == wordcraft_doc::Rgb(9, 9, 9)),
+        "the reopened pane reads the document's fill: {:?}",
+        h.state().background.fill
+    );
+}
+
 /// A pattern swatch reports its state as selected, not as disabled: every swatch but one would
 /// otherwise be announced greyed out to a screen reader while still clickable.
 #[test]

@@ -85,6 +85,9 @@ pub struct Draft {
     /// Which open of the pane this draft belongs to: a file picker answer opened on an earlier
     /// visit is dropped, not written into this visit's draft.
     pub visit: u32,
+    /// The pane's close count when this draft was read: a close since then ends the draft, even
+    /// when the pane was reopened before the next draw.
+    pub closes: u32,
     pub fill: DraftFill,
 }
 
@@ -128,17 +131,20 @@ impl Draft {
         } else {
             DraftFill::None
         };
-        Draft { loaded: true, doc: 0, base: fill_fingerprint(doc), visit: 0, fill }
+        Draft { loaded: true, doc: 0, base: fill_fingerprint(doc), visit: 0, closes: 0, fill }
     }
 
     /// The command params that make this fill (a picture keeps the path or data the picker gave,
     /// else the media key already in the document).
-    /// The gradient's stops as the page draws them: the document's own stops (2 to 8), with the
-    /// endpoint colours from the start/end pickers; fewer or more stops fall back to the two
-    /// endpoints. The one transparency slider moves every stop only once the user has moved it, so
-    /// an untouched multi-stop gradient keeps its own per-stop values.
+    /// The gradient's stops as the page draws them: the document's own stops, with the endpoint
+    /// colours from the start/end pickers; fewer than two fall back to the two endpoints. The one
+    /// transparency slider moves every stop only once the user has moved it, so an untouched
+    /// multi-stop gradient keeps its own per-stop values. A file can hold more stops than the
+    /// pane's stop editor offers, and Apply keeps every one of them rather than trimming the
+    /// page's gradient to two endpoints (the engine refuses a list past its own limit, with the
+    /// number it takes, so Apply says so instead of quietly dropping stops).
     pub(crate) fn gradient_stops(stops: &[GradStop], start: Rgb, end: Rgb, transparency: f32, touched: bool) -> Vec<GradStop> {
-        if (2..=8).contains(&stops.len()) {
+        if stops.len() >= 2 {
             let mut kept: Vec<GradStop> = stops.to_vec();
             kept[0].color = start;
             if let Some(last) = kept.last_mut() {
@@ -204,10 +210,12 @@ pub(crate) fn fill_fingerprint(doc: &wordcraft_doc::Document) -> u64 {
 /// The pane was closed: drop the draft, including any unsaved picture bytes a browser selection
 /// put in it, and read the document's fill afresh next time it opens.
 pub fn forget(app: &mut WordApp) {
-    // The visit counter survives the draft: the pane's next open is another visit.
-    let visit = app.background.visit;
+    // The visit counter and the close count survive the draft: the pane's next open is another
+    // visit, and the closes it has already seen are not new ones.
+    let (visit, closes) = (app.background.visit, app.session.view.format_background_closes);
     app.background = Draft::default();
     app.background.visit = visit;
+    app.background.closes = closes;
 }
 
 /// The pane, while open.
@@ -221,6 +229,7 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
         app.background = Draft::from_doc(&app.session.doc);
         app.background.doc = doc_id;
         app.background.visit = visit;
+        app.background.closes = app.session.view.format_background_closes;
     }
     let theme = app.session.doc.settings.theme_colors.clone();
     let accent = theme.get(4).copied().unwrap_or(Rgb(0x15, 0x60, 0x82));
@@ -682,11 +691,20 @@ fn paint_draft_fill(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) {
 /// transparency. Bands perpendicular to the gradient are drawn past `rect` and
 /// clipped to it, so the preview matches the page's own shading. `d` is the unit vector the fill
 /// runs along, `GradientKind::linear_direction` of the draft's own kind and the preview's box.
-fn paint_gradient(p: &egui::Painter, rect: Rect, stops: &[GradStop], (dx, dy): (f32, f32)) {
+fn paint_gradient(p: &egui::Painter, rect: Rect, stops: &[GradStop], direction: (f32, f32)) {
     let Some(first) = stops.first() else { return };
-    if !(dx.is_finite() && dy.is_finite() && rect.width() > 0.0 && rect.height() > 0.0) {
-        p.rect_filled(rect, 0.0, over_paper(*first));
-        return;
+    match gradient_mesh(rect, stops, direction) {
+        Some(mesh) => p.with_clip_rect(rect.intersect(p.clip_rect())).add(egui::Shape::mesh(mesh)),
+        None => p.rect_filled(rect, 0.0, over_paper(*first)),
+    }
+}
+
+/// The mesh [`paint_gradient`] draws: bands perpendicular to the gradient direction, one row a
+/// sample position and two at a hard stop (both of its colours, in order). `None` when the box or
+/// the direction can't be drawn, and the caller fills the rectangle with the first stop instead.
+fn gradient_mesh(rect: Rect, stops: &[GradStop], (dx, dy): (f32, f32)) -> Option<egui::Mesh> {
+    if stops.is_empty() || !(dx.is_finite() && dy.is_finite() && rect.width() > 0.0 && rect.height() > 0.0) {
+        return None;
     }
     let d = vec2(dx, dy);
     let n = vec2(-d.y, d.x);
@@ -700,18 +718,22 @@ fn paint_gradient(p: &egui::Painter, rect: Rect, stops: &[GradStop], (dx, dy): (
     }
     let span = hi - lo;
     if !(span.is_finite() && span > 0.5) {
-        p.rect_filled(rect, 0.0, over_paper(*first));
-        return;
+        return None;
     }
     let reach = rect.width().hypot(rect.height());
     let steps = 64;
-    let colour_at = |t: f32| {
+    // `after` picks the colour just past a position rather than just before it: two stops at one
+    // position make a hard stop, and the page shows the earlier pair's end on one side of it and
+    // the later pair's start on the other.
+    let colour_at = |t: f32, after: bool| {
         let at = ((t - lo) / span).clamp(0.0, 1.0) * 100.0;
         let (mut left, mut right) = (stops[0], *stops.last().unwrap_or(&stops[0]));
         for pair in stops.windows(2) {
             if pair[0].pos <= at && at <= pair[1].pos {
                 (left, right) = (pair[0], pair[1]);
-                break;
+                if !after {
+                    break;
+                }
             }
         }
         // The engine pads outside the endpoint stops with their own colour, so interpolation must
@@ -730,18 +752,50 @@ fn paint_gradient(p: &egui::Painter, rect: Rect, stops: &[GradStop], (dx, dy): (
     samples.extend(stops.iter().map(|s| lo + span * (s.pos / 100.0).clamp(0.0, 1.0)));
     samples.sort_by(f32::total_cmp);
     samples.dedup();
+    // One row a position, and two where a hard stop puts two colours at one position: a single
+    // row there would interpolate to the next stop's colour across a band the applied fill
+    // crosses at once.
+    let mut rows: Vec<(f32, Color32)> = Vec::with_capacity(samples.len() + 2);
     for t in &samples {
-        let colour = colour_at(*t);
-        let centre = c + d * *t;
-        mesh.colored_vertex(centre + n * reach, colour);
-        mesh.colored_vertex(centre - n * reach, colour);
+        let (before, after) = (colour_at(*t, false), colour_at(*t, true));
+        rows.push((*t, before));
+        if after != before {
+            rows.push((*t, after));
+        }
     }
-    for k in 0..samples.len().saturating_sub(1) {
+    for (t, colour) in &rows {
+        let centre = c + d * *t;
+        mesh.colored_vertex(centre + n * reach, *colour);
+        mesh.colored_vertex(centre - n * reach, *colour);
+    }
+    for k in 0..rows.len().saturating_sub(1) {
         let (a, b, d, e) = (k * 2, k * 2 + 1, k * 2 + 2, k * 2 + 3);
         mesh.add_triangle(a as u32, b as u32, d as u32);
         mesh.add_triangle(b as u32, d as u32, e as u32);
     }
-    p.with_clip_rect(rect.intersect(p.clip_rect())).add(egui::Shape::mesh(mesh));
+    Some(mesh)
+}
+
+/// The cells a tiled picture preview draws over `area`: the picture repeated, each cell keeping
+/// the picture's own aspect ratio (`base` points along its shorter side), as the applied fill
+/// tiles it at its natural size — a wide picture is not squeezed into a square cell. Each cell
+/// comes with the part of the texture it shows, clipped to `area`.
+pub(crate) fn tile_cells(texture: egui::Vec2, area: Rect, base: f32) -> Vec<(Rect, Rect)> {
+    let (w, h) = (texture.x.max(1.0), texture.y.max(1.0));
+    let (tw, th) = if w >= h { (base * w / h, base) } else { (base, base * h / w) };
+    let mut cells = Vec::new();
+    let mut x = area.min.x;
+    while x < area.max.x {
+        let mut y = area.min.y;
+        while y < area.max.y {
+            let cell = Rect::from_min_size(pos2(x, y), vec2(tw, th)).intersect(area);
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(cell.width() / tw, cell.height() / th));
+            cells.push((cell, uv));
+            y += th;
+        }
+        x += tw;
+    }
+    cells
 }
 
 /// A gradient stop's colour as the white page shows it at its transparency.
@@ -843,17 +897,8 @@ fn paint_picture_preview(app: &WordApp, ui: &Ui, p: &egui::Painter, rect: Rect) 
     let a = (1.0 - transparency.clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
     let tint = Color32::WHITE.gamma_multiply(a);
     if fill_type.eq_ignore_ascii_case("tile") {
-        let size = 28.0_f32;
-        let mut x = rect.min.x;
-        while x < rect.max.x {
-            let mut y = rect.min.y;
-            while y < rect.max.y {
-                let r = Rect::from_min_size(pos2(x, y), vec2(size, size)).intersect(rect);
-                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(r.width() / size, r.height() / size));
-                p.image(tex.id(), r, uv, tint);
-                y += size;
-            }
-            x += size;
+        for (cell, uv) in tile_cells(tex.size(), rect, 28.0) {
+            p.image(tex.id(), cell, uv, tint);
         }
     } else {
         p.image(tex.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
@@ -1046,5 +1091,55 @@ mod tests {
         .drop_without_applying_deltas();
         let entry = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(Id::unique(("formatBackground.picture", "data:12:sentinel"))));
         assert!(matches!(entry, Some(None)), "the stored key is the one cached");
+    }
+
+    /// A hard stop keeps both of its colours: two stops at one position give the preview a row for
+    /// the colour just before it and a row for the colour just after it, so it does not blend
+    /// across a band the applied fill crosses at once.
+    #[test]
+    fn a_hard_gradient_stop_keeps_both_colours() {
+        let stops = vec![
+            GradStop { pos: 0.0, color: Rgb::BLACK, transparency: 0.0 },
+            GradStop { pos: 50.0, color: Rgb::BLACK, transparency: 0.0 },
+            GradStop { pos: 50.0, color: Rgb::WHITE, transparency: 0.0 },
+            GradStop { pos: 100.0, color: Rgb::WHITE, transparency: 0.0 },
+        ];
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 20.0));
+        let mesh = gradient_mesh(rect, &stops, (1.0, 0.0)).expect("a gradient box this size is drawn as a mesh");
+        // The vertices at the hard stop's place, the middle of the box along the gradient.
+        let at_middle: Vec<Color32> = mesh.vertices.iter().filter(|v| (v.pos.x - 50.0).abs() < 0.01).map(|v| v.color).collect();
+        assert!(at_middle.contains(&Color32::BLACK), "the colour before the hard stop is kept: {at_middle:?}");
+        assert!(at_middle.contains(&Color32::WHITE), "the colour after it is kept too: {at_middle:?}");
+        // Between distinct stop positions nothing changes: a plain two-stop gradient has one row
+        // a position.
+        let plain = vec![
+            GradStop { pos: 0.0, color: Rgb::BLACK, transparency: 0.0 },
+            GradStop { pos: 100.0, color: Rgb::WHITE, transparency: 0.0 },
+        ];
+        let mesh = gradient_mesh(rect, &plain, (1.0, 0.0)).expect("drawn");
+        let xs: Vec<f32> = mesh.vertices.chunks(2).map(|row| row[0].pos.x).collect();
+        let mut distinct = xs.clone();
+        distinct.sort_by(f32::total_cmp);
+        distinct.dedup();
+        assert_eq!(distinct.len(), xs.len(), "one row a position: {xs:?}");
+    }
+
+    /// A tiled preview keeps the picture's aspect ratio: the applied fill tiles a picture at its
+    /// natural size, so a 200×100 picture is drawn in 2:1 cells instead of being squeezed into
+    /// squares.
+    #[test]
+    fn tiled_preview_cells_keep_the_pictures_aspect_ratio() {
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 60.0));
+        let cells = tile_cells(egui::vec2(200.0, 100.0), area, 28.0);
+        let (first, uv) = cells[0];
+        assert!((first.width() - 56.0).abs() < 0.01 && (first.height() - 28.0).abs() < 0.01, "a 2:1 cell: {first:?}");
+        assert_eq!(uv, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), "a whole cell shows the whole picture");
+        // A clipped cell shows the part of the picture it covers.
+        let (clipped, uv) = *cells.last().expect("the grid reaches the far corner");
+        assert!(area.contains_rect(clipped), "{clipped:?} stays inside {area:?}");
+        assert!(uv.width() <= 1.0 && uv.height() <= 1.0, "{uv:?}");
+        // A square picture still tiles as squares.
+        let square = tile_cells(egui::vec2(64.0, 64.0), area, 28.0);
+        assert!((square[0].0.width() - 28.0).abs() < 0.01 && (square[0].0.height() - 28.0).abs() < 0.01, "{:?}", square[0].0);
     }
 }
