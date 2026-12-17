@@ -266,7 +266,7 @@ impl<'a> TableMouse<'a> {
         }
         let extend = matches!(target.spot, Spot::Row(_)) && mods.shift && story == target.geom.story;
         let anchor = match target.spot {
-            Spot::Row(r) if extend => Some(table_mouse::anchor_row(&self.app.session, target.geom.story, &target.geom.table, r)),
+            Spot::Row(r) if extend => Some(table_mouse::anchor_row(&self.app.session, &target.geom.table, r)),
             _ => None,
         };
         let at = select_params(json!({"page": placed.page, "x": x, "y": y, "reach": reach, "extend": extend}), anchor);

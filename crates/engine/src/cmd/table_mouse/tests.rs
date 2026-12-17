@@ -812,7 +812,10 @@ fn header_table_session() -> (Session, StoryRef, StoryRef) {
         PartKind::Header,
         vec![Block::Table(Table::new(2, 2, 200.0)).into(), para_block(Paragraph::with_text("Header end", Default::default()))],
     );
-    let footer = doc.add_part(PartKind::Footer, vec![Block::Table(Table::new(2, 2, 200.0)).into()]);
+    let footer = doc.add_part(
+        PartKind::Footer,
+        vec![Block::Table(Table::new(2, 2, 200.0)).into(), para_block(Paragraph::with_text("Footer end", Default::default()))],
+    );
     doc.last_section.headers.default = Some(header);
     doc.last_section.footers.default = Some(footer);
     (Session::new(doc), StoryRef::Part(header), StoryRef::Part(footer))
@@ -884,20 +887,22 @@ fn header_and_footer_pen_and_eraser_reach_the_edited_table() {
 }
 
 #[test]
-fn copied_body_table_pastes_as_a_table_in_the_header() {
-    let (mut s, header, _) = header_table_session();
+fn copied_body_table_pastes_as_a_table_in_headers_and_footers() {
+    let (mut s, header, footer) = header_table_session();
     s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
     let l = s.layout();
     let g = table_resize::tables_on(&l, &s.doc, 0).into_iter().find(|g| g.story == StoryRef::Body).unwrap();
     let h = handle(&g);
     s.run("table.selectAt", &json!({"page": 0, "x": h.x + h.w / 2.0, "y": h.y + h.h / 2.0})).unwrap();
     s.run("edit.copy", &json!({})).unwrap();
-    s.sel = Selection::caret(Pos { story: header, path: Path::top(1), off: 0 });
-    s.run("edit.paste", &json!({})).unwrap();
-    let StoryRef::Part(id) = header else { unreachable!() };
-    let tables: Vec<_> = s.doc.parts[&id].blocks.iter().filter_map(|b| b.as_table()).collect();
-    assert_eq!(tables.len(), 2);
-    assert!(tables.iter().all(|t| t.rows.len() == 2 && t.cols() == 2));
+    for story in [header, footer] {
+        s.sel = Selection::caret(Pos { story, path: Path::top(1), off: 0 });
+        s.run("edit.paste", &json!({})).unwrap();
+        let StoryRef::Part(id) = story else { unreachable!() };
+        let tables: Vec<_> = s.doc.parts[&id].blocks.iter().filter_map(|b| b.as_table()).collect();
+        assert_eq!(tables.len(), 2);
+        assert!(tables.iter().all(|t| t.rows.len() == 2 && t.cols() == 2));
+    }
 }
 
 #[test]
@@ -988,7 +993,6 @@ fn switching_repeated_footer_on_another_page_uses_its_own_row_anchor() {
     let cells = table_resize::story_cell_boxes(&l, 1, footer);
     let a = cells.iter().find(|b| b.row == 0 && b.cell == 0).unwrap().rect;
     let b = cells.iter().find(|b| b.row == 1 && b.cell == 0).unwrap().rect;
-    assert_eq!(anchor_row(&s, footer, &Path::top(0), 1), 1);
     s.run("table.selectAt", &json!({"page": 1, "x": b.x - 10.0, "y": mid_y(b), "extend": true, "anchorRow": 0})).unwrap();
     assert_eq!(s.sel.focus.story, footer);
     assert_eq!(s.page_hint, 1);

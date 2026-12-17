@@ -451,6 +451,7 @@ fn select_at(s: &mut Session, v: &Value) -> CmdResult {
     let Target { spot, geom } = target(s, page, x, y, reach)?;
     let to = p::f32(v, "toX").zip(p::f32(v, "toY"));
     let story = geom.story;
+    let tables = Reach::of(&s.layout(), &s.doc, story, page);
     let t = s.doc.table(story, &geom.table).ok_or_else(|| CmdError::Failed("there's no table there".into()))?;
     let (last_row, last_col) = (t.rows.len().saturating_sub(1), t.cols().saturating_sub(1));
     let (rows, cols) = match spot {
@@ -460,8 +461,7 @@ fn select_at(s: &mut Session, v: &Value) -> CmdResult {
             // Shift+click: the rows from the selection's anchor row to the one clicked.
             // A drag after it keeps the anchor the press had (`anchorRow`).
             let anchor = if s.sel.focus.story == story && v.get("extend").and_then(Value::as_bool).unwrap_or(false) {
-                p::u64(v, "anchorRow")
-                    .map_or_else(|| anchor_row(s, story, &geom.table, r), |a| usize::try_from(a).unwrap_or(usize::MAX).min(last_row))
+                p::u64(v, "anchorRow").map_or_else(|| anchor_row(s, &geom.table, r), |a| usize::try_from(a).unwrap_or(usize::MAX).min(last_row))
             } else {
                 r
             };
@@ -481,7 +481,7 @@ fn select_at(s: &mut Session, v: &Value) -> CmdResult {
         Spot::InsertRow(_) | Spot::InsertColumn(_) => return Err(CmdError::Failed("there's an insert button there, not a selection area".into())),
     };
     let result = table::select_range(s, story, &geom.table, rows, cols)?;
-    if Reach::of(&s.layout(), &s.doc, story, page) == Reach::HeaderFooter {
+    if tables == Reach::HeaderFooter {
         s.set_page_hint(page);
     }
     Ok(result)
@@ -490,7 +490,8 @@ fn select_at(s: &mut Session, v: &Value) -> CmdResult {
 /// The row a Shift+click on row `clicked` of table `tp` extends from: the end of the selected
 /// rows farther from it, or the caret's row; the clicked row itself when nothing of the table is
 /// selected. The app reads it at the press and sends it as `anchorRow` while the button is held.
-pub fn anchor_row(s: &Session, story: StoryRef, tp: &Path, clicked: usize) -> usize {
+pub fn anchor_row(s: &Session, tp: &Path, clicked: usize) -> usize {
+    let story = s.sel.focus.story;
     if let Some(range) = s.cell_range().filter(|c| c.story == story && &c.table == tp) {
         return if clicked >= range.rows.0 { range.rows.0 } else { range.rows.1 };
     }
@@ -522,6 +523,7 @@ fn insert_at(s: &mut Session, v: &Value) -> CmdResult {
     let (page, x, y, reach) = point(v)?;
     let Target { spot, geom } = target(s, page, x, y, reach)?;
     let story = geom.story;
+    let tables = Reach::of(&s.layout(), &s.doc, story, page);
     // The row or column goes beside a cell at the border, as Insert Above / Below / Left / Right
     // would put it there, so it takes the border's index (`line`); then, as in Word, it's selected.
     let (r, c, after, rows, line) = match spot {
@@ -552,7 +554,7 @@ fn insert_at(s: &mut Session, v: &Value) -> CmdResult {
     }
     let (sel_rows, sel_cols) = if rows { ((line, line), (0, usize::MAX)) } else { ((0, usize::MAX), (line, line)) };
     let result = table::select_range(s, story, &geom.table, sel_rows, sel_cols)?;
-    if Reach::of(&s.layout(), &s.doc, story, page) == Reach::HeaderFooter {
+    if tables == Reach::HeaderFooter {
         s.set_page_hint(page);
     }
     Ok(result)
