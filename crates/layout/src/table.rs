@@ -429,19 +429,20 @@ pub fn autofit_widths(cols: &[(f32, f32)], avail: f32) -> Vec<f32> {
 pub(crate) fn float_offset_shift(ctx: &Ctx, t: &Table) -> f32 {
     let style = table_style(ctx, t);
     let borders = table_borders(t, style.as_ref());
+    let ncols = grid_cols(t).max(1);
     if t.props.bidi_visual {
         if ctx.doc.settings.effective_compat_mode() < 15 {
             return 0.0;
         }
         let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
-        let start = if first_row_left_border(t, style.as_ref(), &borders, 0) > 0.0 { 0.0 } else { RTL_FLOAT_BARE_START };
-        return first_row_left_border(t, style.as_ref(), &borders, last) / 2.0 - start;
+        let start = if first_row_left_border(t, style.as_ref(), &borders, (0, ncols)) > 0.0 { 0.0 } else { RTL_FLOAT_BARE_START };
+        return first_row_left_border(t, style.as_ref(), &borders, (last, ncols)) / 2.0 - start;
     }
     if ctx.doc.settings.effective_compat_mode() < 15 {
-        let first = first_row_sides(t, style.as_ref(), &borders, 0).0;
+        let first = first_row_sides(t, style.as_ref(), &borders, (0, ncols)).0;
         side_inset(first_cell_left_margin_in(t, default_margins(t, style.as_ref())), first) - t.props.indent.unwrap_or(0.0)
     } else {
-        -first_row_left_border(t, style.as_ref(), &borders, 0) / 2.0
+        -first_row_left_border(t, style.as_ref(), &borders, (0, ncols)) / 2.0
     }
 }
 
@@ -454,16 +455,16 @@ const RTL_FLOAT_BARE_START: f32 = 0.72;
 /// parts it is in, else the table's (`borders`, with its style's). The table's is its left border
 /// for the first cell and its inside vertical one for the others. Word (from mode 15) moves a
 /// floating table in by half the first cell's.
-fn first_row_left_border(t: &Table, style: Option<&TableStyleProps>, borders: &Borders, cell: usize) -> f32 {
-    half_border(first_row_sides(t, style, borders, cell).0) * 2.0
+fn first_row_left_border(t: &Table, style: Option<&TableStyleProps>, borders: &Borders, (cell, ncols): (usize, usize)) -> f32 {
+    half_border(first_row_sides(t, style, borders, (cell, ncols)).0) * 2.0
 }
 
 /// The logical start (`w:left`) and end (`w:right`) borders of cell `cell` in a table's first row,
 /// as the layout resolves them ([`cell_sides`]).
-fn first_row_sides(t: &Table, style: Option<&TableStyleProps>, borders: &Borders, cell: usize) -> (Option<Border>, Option<Border>) {
+fn first_row_sides(t: &Table, style: Option<&TableStyleProps>, borders: &Borders, (cell, ncols): (usize, usize)) -> (Option<Border>, Option<Border>) {
     let Some(row) = t.rows.first() else { return (None, None) };
     let g = row.first_grid() + row.cells.iter().take(cell).map(|c| c.span()).sum::<usize>();
-    cell_sides(t, style, borders, (0, cell, g), grid_cols(t).max(1))
+    cell_sides(t, style, borders, (0, cell, g), ncols)
 }
 
 fn first_cell_left_margin_in(t: &Table, def: [f32; 4]) -> f32 {
@@ -820,20 +821,20 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
         // Word for Windows). Word for Windows, Nov 2026: a nested table's 1.5pt left line sits
         // 0.75pt right of its cell's text in mode 14 and in mode 15, whatever its own margins.
         let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
-        let last_half = if rtl { first_row_left_border(t, style, &tborders, last) / 2.0 } else { 0.0 };
-        indent + first_row_left_border(t, style, &tborders, 0) / 2.0 + last_half
+        let last_half = if rtl { first_row_left_border(t, style, &tborders, (last, ncols)) / 2.0 } else { 0.0 };
+        indent + first_row_left_border(t, style, &tborders, (0, ncols)) / 2.0 + last_half
     } else {
         // A right-to-left table too, though its first cell's left margin is on the cell's far
         // side: with a left margin of 10 pt and a right one of 2 pt its text ends 8 pt past the
         // right margin, as in Word (#8517, measured in Word for Windows). A floating one isn't
         // moved ([`float_offset_shift`]).
-        indent - legacy_outdent(t, style, margins_def, first_row_sides(t, style, &tborders, 0).0)
+        indent - legacy_outdent(t, style, margins_def, first_row_sides(t, style, &tborders, (0, ncols)).0)
     };
     // From Word 2013 on, a right-aligned table's right border stands half its width in from the
     // margin: the first row's last cell's end border (measured in Word for Windows).
     let end_offset = if ctx.doc.settings.effective_compat_mode() >= 15 {
         let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
-        half_border(first_row_sides(t, style, &tborders, last).1)
+        half_border(first_row_sides(t, style, &tborders, (last, ncols)).1)
     } else {
         0.0
     };
