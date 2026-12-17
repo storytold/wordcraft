@@ -82,10 +82,11 @@ where
             // Help and the version are the output itself: when they can't be written or flushed, that is a failure.
             // A usage error keeps its status 2 whatever happens to stderr.
             let written = write!(to, "{}", e.render()).and_then(|()| to.flush());
-            if let Err(write_error) = written {
-                if e.exit_code() == 0 && write_error.kind() != std::io::ErrorKind::BrokenPipe {
-                    return 1;
-                }
+            if let Err(write_error) = written
+                && e.exit_code() == 0
+                && write_error.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return 1;
             }
             return e.exit_code();
         }

@@ -487,7 +487,8 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
     }
     // `--format` names a kind of .xml file only: any other output would ignore it or refuse it after the input was read.
     if a.format.is_some() && !lower_output.ends_with(".xml") {
-        return Err(CliError::Usage("convert: --format needs an .xml output".into()));
+        // The engine's own wording for this refusal (`--format` is only for an .xml file) is kept, so the reason is still given.
+        return Err(CliError::Usage("convert: --format needs an .xml output; it is only for an .xml file".into()));
     }
     let password = password_from(&a.open)?;
     let mut s = open(&a.input, password.as_deref())?;
