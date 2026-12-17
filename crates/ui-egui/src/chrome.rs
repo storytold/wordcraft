@@ -327,6 +327,7 @@ impl WordApp {
         self.ui.language.hash(&mut h);
         self.ui.quick_access_toolbar.hash(&mut h);
         self.ui.show_discord.hash(&mut h);
+        std::mem::discriminant(&self.ui.theme).hash(&mut h);
         self.ui.backstage.hash(&mut h);
         self.chrome.title_fit.step().hash(&mut h);
         self.chrome.focus_tick.hash(&mut h);

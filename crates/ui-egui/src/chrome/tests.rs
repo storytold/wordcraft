@@ -546,6 +546,46 @@ fn controls_on_row_of(h: &egui_kittest::Harness<'static, WordApp>, anchor: egui:
         .collect()
 }
 
+#[test]
+fn title_bar_theme_changes_the_interface_only_even_in_an_empty_window() {
+    use crate::test_harness::frames;
+    use crate::theme::Appearance;
+    use egui::accesskit::{Role, Toggled};
+
+    for empty in [false, true] {
+        let mut a = new_app();
+        a.run("ui.theme", json!({"value": "light"})).unwrap();
+        if empty {
+            a.start_screen();
+        }
+        let mut h = integrated_harness(a);
+        if empty {
+            h.key_press(egui::Key::Escape);
+            frames(&mut h, 5);
+        }
+        let page_dark = h.state().session.view.dark_mode;
+        let open = |h: &mut egui_kittest::Harness<'static, WordApp>| {
+            let at = h.get_by_role_and_label(Role::Button, "Interface Theme").rect().center();
+            click_at(h, at, egui::PointerButton::Primary);
+        };
+        open(&mut h);
+        assert_eq!(h.get_by_role_and_label(Role::MenuItemRadio, "Light").accesskit_node().toggled(), Some(Toggled::True));
+        h.key_press(egui::Key::End);
+        frames(&mut h, 2);
+        h.key_press(egui::Key::Enter);
+        frames(&mut h, 6);
+        assert_eq!(h.state().ui.theme, Appearance::Dark);
+        assert_eq!(h.state().session.view.dark_mode, page_dark);
+        open(&mut h);
+        assert_eq!(h.get_by_role_and_label(Role::MenuItemRadio, "Dark").accesskit_node().toggled(), Some(Toggled::True));
+        h.get_by_role_and_label(Role::MenuItemRadio, "Use system setting").click();
+        frames(&mut h, 6);
+        assert_eq!(h.state().ui.theme, Appearance::System);
+        assert_eq!(h.state().has_document(), !empty);
+        assert!(!h.state().session.dirty);
+    }
+}
+
 /// #5886: down to the 600 pt minimum width (and half-screen split widths, at 100 % and 150 %) the title bar's
 /// controls stay inside the window and none covers another: the search gives way instead of covering the Quick
 /// Access Toolbar.
@@ -560,6 +600,7 @@ fn title_bar_controls_never_overlap_in_a_narrow_window() {
             let bar = h.get_by_role_and_label(egui::accesskit::Role::Group, "Document1 \u{2014} Edited").rect();
             let nodes = controls_on_row_of(&h, bar);
             assert!(nodes.iter().any(|(l, _)| l == "Search commands and help"), "{percent}% {width}: {nodes:?}");
+            assert!(nodes.iter().any(|(l, _)| l == "Interface Theme"), "{percent}% {width}: {nodes:?}");
             for (i, (la, a)) in nodes.iter().enumerate() {
                 assert!(a.max.x <= right + 0.5, "{percent}% {width}: {la} runs off the window");
                 for (lb, b) in nodes.iter().skip(i + 1) {
