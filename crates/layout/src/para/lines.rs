@@ -73,6 +73,8 @@ struct Breaker<'e> {
     /// The rest of the current row: spans on the far side of floating objects, left to right.
     row_rest: VecDeque<(f32, f32)>,
     row_first: usize,
+    /// A span of the row has the baseline of a picture on an exact line (see `Measure::pictured`).
+    row_pictured: bool,
     /// Spans skipped in a row because the next word didn't fit (see `Scan::skip`).
     skipped: usize,
     /// The paragraph goes on from the line of the one before (#3986): its first line starts right
@@ -269,6 +271,7 @@ impl<'e> Breaker<'e> {
             space_band: true,
             row_rest: VecDeque::new(),
             row_first: 0,
+            row_pictured: false,
             skipped: 0,
             joined: env.joined,
             wrapped_tab: None,
@@ -426,6 +429,16 @@ impl<'e> Breaker<'e> {
         }
     }
 
+    /// Evens out the row's lines (`even_row`), on the picture's baseline where one has it (by
+    /// analogy with text beside the picture itself; not measured in Word), and returns its height.
+    fn end_row(&mut self) -> f32 {
+        let row = self.lines.get_mut(self.row_first..).unwrap_or_default();
+        if std::mem::take(&mut self.row_pictured) {
+            row.iter_mut().for_each(|l| l.baseline = l.top + l.height * EXACT_PICTURE_BASELINE);
+        }
+        even_row(row)
+    }
+
     /// The first word doesn't fit the span beside a floating object: try the row's next span,
     /// or the next row.
     fn skip_row(&mut self, sc: &Scan) {
@@ -436,7 +449,7 @@ impl<'e> Breaker<'e> {
             return;
         }
         self.top = if self.lines.len() > self.row_first {
-            self.top + even_row(self.lines.get_mut(self.row_first..).unwrap_or_default())
+            self.top + self.end_row()
         } else {
             // Nothing on this row: go below the first object that ends, as when no span is wide enough.
             self.space_band = false;
@@ -465,6 +478,7 @@ impl<'e> Breaker<'e> {
         }
         let (c1, j, hyphen) = self.settle_clusters(pl, &mut sc);
         let v = self.measure(pl, (sc.c0, c1));
+        self.row_pictured |= v.pictured;
         self.align(pl, &mut sc, c1);
         let start = pl.clusters.get(sc.c0).map(|c| c.start).unwrap_or(pl.text_len);
         let stop = if c1 > sc.c0 { pl.clusters.get(c1 - 1).map(|c| c.end).unwrap_or(pl.text_len) } else { start };
@@ -531,7 +545,7 @@ impl<'e> Breaker<'e> {
     /// tallest picture on it (which sits on the baseline).
     fn extents(&self, pl: &ParaLayout, (c0, c1): (usize, usize)) -> Extents {
         let rp = &self.rp;
-        let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, obj_desc: 0.0, text: false, single: 0.0 };
+        let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, pic_asc: 0.0, obj_desc: 0.0, text: false, single: 0.0 };
         let mut any = false;
         let dropped = pl.drop_cap.map_or(0, |d| d.0);
         for (k, c) in pl.clusters.get(c0..c1).into_iter().flatten().enumerate() {
@@ -568,6 +582,9 @@ impl<'e> Breaker<'e> {
                     (a, d, a + d)
                 } else {
                     ex.obj_asc = ex.obj_asc.max(c.obj_h);
+                    if !holds_text {
+                        ex.pic_asc = ex.pic_asc.max(c.obj_h);
+                    }
                     // A lowered picture reaches below the baseline, with exact spacing no further
                     // than its height (the line's box is fixed; its baseline stays where it was).
                     let reach = if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { c.obj_d.min(c.obj_h + c.obj_d) } else { c.obj_d };
@@ -606,7 +623,7 @@ impl<'e> Breaker<'e> {
     /// The line's height, baseline and text extent.
     fn measure(&self, pl: &ParaLayout, range: (usize, usize)) -> Measure {
         let rp = &self.rp;
-        let Extents { mut asc, mut desc, obj_asc, obj_desc, text, single } = self.extents(pl, range);
+        let Extents { mut asc, mut desc, obj_asc, pic_asc, obj_desc, text, single } = self.extents(pl, range);
         let mut text_natural = asc + desc;
         let font_desc = desc;
         desc = desc.max(obj_desc);
@@ -690,17 +707,22 @@ impl<'e> Breaker<'e> {
             (LineSpacing::AtLeast(v), None) => ((if pictures_alone { text_natural } else { natural }).max(text_pictures).max(v), false),
             (LineSpacing::Exactly(v), _) => (v, false),
         };
+        let pictured = !centred && pic_asc > asc && matches!(rp.line_spacing, LineSpacing::Exactly(_));
         let baseline = if centred {
             let up = asc.max(obj_asc);
             self.top + ((height - up - desc) / 2.0).max(0.0) + up
         } else if let Some(m) = spacing.filter(|_| pictures_alone) {
             self.top + (text_natural * m.min(1.0) - text_pictures).max(0.0) + obj_asc
+        } else if pictured {
+            self.top + height * EXACT_PICTURE_BASELINE
         } else {
             self.top + baseline_offset(rp.line_spacing, asc, height, below).max(obj_asc.min(height - below))
         };
-        // A picture alone on its line ends at its own bottom, text at its descent.
-        let leading = (self.top + height - baseline - below).max(0.0);
-        Measure { height, baseline, text_asc, text_desc, leading }
+        // A picture alone on its line ends at its own bottom, text at its descent. On a grid the
+        // text is centred in its pitches: no evidence that the slack may hang; nor is there any
+        // below at-least or exact spacing's text.
+        let leading = if centred || spacing.is_none() { 0.0 } else { (self.top + height - baseline - below).max(0.0) };
+        Measure { height, baseline, text_asc, text_desc, leading, pictured }
     }
 
     /// Alignment / justification of the line (trailing spaces hang).
@@ -754,12 +776,14 @@ impl<'e> Breaker<'e> {
     /// After a line: whether the paragraph is done. Else the next line starts, below the row
     /// when the line ends it.
     fn next_line(&mut self, pl: &ParaLayout, end: LineEnd) -> bool {
-        // Text that wrapped continues on the row's far side; anything else ends the row.
-        if end != LineEnd::Wrap || self.i >= self.n {
+        // Text that wrapped continues on the row's far side; anything else ends the row, the line
+        // limit too.
+        let full = self.lines.len() > 200_000;
+        if end != LineEnd::Wrap || self.i >= self.n || full {
             self.row_rest.clear();
         }
         if self.row_rest.is_empty() {
-            self.top += even_row(self.lines.get_mut(self.row_first..).unwrap_or_default());
+            self.top += self.end_row();
         }
         if self.i >= self.n {
             // A paragraph ending with a line break gets an empty last line.
@@ -768,7 +792,7 @@ impl<'e> Breaker<'e> {
             }
             return true;
         }
-        self.lines.len() > 200_000
+        full
     }
 
     fn empty_last_line(&mut self, pl: &ParaLayout) {
@@ -865,6 +889,8 @@ struct Extents {
     asc: f32,
     desc: f32,
     obj_asc: f32,
+    /// The same without text boxes (see `pictured` in `Breaker::measure`).
+    pic_asc: f32,
     /// How far its lowest picture reaches below the baseline.
     obj_desc: f32,
     /// Whether the line holds text besides its pictures (spaces and tabs don't count).
@@ -872,6 +898,10 @@ struct Extents {
     /// The tallest of its runs' own heights (ascent plus descent): the multiple's leading.
     single: f32,
 }
+
+/// How far down an exact line the baseline of a picture taller than the text lies, with text beside
+/// it or not (Word 365 probes on #1172: 32pt below it at exactly 160pt, 2.4pt at exactly 12pt).
+const EXACT_PICTURE_BASELINE: f32 = 0.8;
 
 /// A line's height and baseline, and the extent of its text.
 struct Measure {
@@ -881,6 +911,8 @@ struct Measure {
     text_desc: f32,
     /// Room at the bottom of the line below its text or picture (see `Line::leading`).
     leading: f32,
+    /// An exact line with a picture taller than its text, which sets its baseline.
+    pictured: bool,
 }
 
 /// Where the line's content ends: trailing spaces and markers hang.

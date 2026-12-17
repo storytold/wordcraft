@@ -8,9 +8,10 @@ use super::page::{PageFrame, margin_y};
 use super::placed::Placed;
 use super::table_flow::below;
 use super::{
-    Anchor, Arc, Block, Blocks, Border, Document, Float, FloatAlign, HashMap, ParaLayout, Paragraph, Path, Rect, StoryRef, TableFloat, TextDirection,
+    Anchor, Arc, Block, Blocks, Border, Borders, Float, FloatAlign, HashMap, ParaLayout, Paragraph, Path, Rect, StoryRef, TableFloat, TextDirection,
     Wrap, WrapText, display, para, table,
 };
+use wordcraft_doc::props::TextFrame;
 
 /// Cell identity is independent of optional table-style formatting.
 pub(crate) enum BoxContext<'a> {
@@ -264,8 +265,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let frames = !matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox));
     // Nor in a table cell for a frame placed on the page: Word keeps its text in the cell.
     let cell_frame = |fr: &wordcraft_doc::props::TextFrame| !in_cell || fr.v_anchor == "text";
-    // The bottom of the last paragraph's lines.
-    let mut prev_end = 0.0f32;
+    let mut open = OpenGroup::default();
     // Where the last paragraph, whose mark is hidden, ended: the next one goes on from there.
     let mut joint: Option<Joint> = None;
     let outer_joined = ctx.joined;
@@ -375,24 +375,22 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 }
                 TakenUp::clear(taken.as_ref(), &mut excl);
                 // Bordered paragraphs: room for their borders, those of a group joined in one box.
-                let cell = table.map(|t| &t.para);
-                let (above, below) = (joined(ctx.doc, blocks, i, i.checked_sub(1), cell), joined(ctx.doc, blocks, i, Some(i + 1), cell));
-                let mut edges = Edges::own(&pl, 0, pl.lines.len()).sharing(&pl);
-                if above {
-                    edges.top = 0.0;
-                }
-                if below {
-                    edges.bottom = 0.0;
-                }
-                edges.joined = [above, below];
+                let group = |j: Option<usize>| joined(ctx, blocks, i, j, table, &|fr| frames && cell_frame(fr));
+                let above = open.end.filter(|_| group(i.checked_sub(1)));
+                let at = (above.is_some(), group(Some(i + 1)));
+                let mut edges = Edges::grouped(&pl, at.0, at.1).sharing(&pl);
                 let lead = pl.lines.first().map_or(0.0, |l| l.top.max(0.0)) + edges.top;
-                if above {
-                    edges.up = (y + lead - prev_end).max(0.0);
+                if let Some(end) = above {
+                    edges.up = (y + lead - edges.top - end).max(0.0);
                 }
                 let pushed = items.len();
-                prev_end = push_para(&mut items, (story, &path), &pl, (0, pl.lines.len()), (0.0, y + lead), width, edges);
+                let end = push_para(&mut items, (story, &path), &pl, (0, pl.lines.len()), (0.0, y + lead), width, edges);
                 shade_to_cell_edges(items.get_mut(pushed..).unwrap_or_default(), &pl, width, cell_edges);
-                joint = Joint::after(&pl, (0, pl.lines.len()), i, (0.0, y + lead), edges.bottom).filter(|_| mark_hidden && !shows_nothing).or(joint);
+                let closed = open.place((&mut items, pushed), &pl, (y + lead, end), at, (width, cell_edges));
+                joint = Joint::after(&pl, (0, pl.lines.len()), i, (0.0, y + lead), edges.bottom)
+                    .filter(|_| mark_hidden && !shows_nothing)
+                    .map(|j| j.below(taken.as_ref().map(|t| &t.joint), closed))
+                    .or(joint.map(|j| j.below(None, closed)));
                 // Pictures, shapes and text boxes: drawn, their areas and text boxes' text.
                 if !p.objects.is_empty() {
                     let at = ObjFrame {
@@ -437,7 +435,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 let after = if last && (pl.rp.after_auto || (in_cell && ctxl && normal())) { 0.0 } else { pl.rp.space_after };
                 y += edges.top + pl.height + edges.bottom;
                 // One going on from the line of the paragraph before ends below that line (#3986).
-                y = TakenUp::end(taken.as_ref(), ctx, (y, after), outer_joined);
+                y = TakenUp::end(taken.as_ref(), ctx, (y, closed + after), outer_joined);
                 prev_after = after;
                 prev_after_auto = pl.rp.after_auto;
                 prev_listed = listed;
@@ -703,30 +701,70 @@ pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
 
 /// Word joins neighbouring paragraphs with the same borders and indents into one box: the top
 /// border goes above the first of them only, the bottom one below the last, and the shading and
-/// side borders run on through the space between them (`table`: the cell's paragraph properties).
-fn border_group(doc: &Document, a: &Paragraph, b: &Paragraph, table: Option<&wordcraft_doc::props::ParaProps>) -> bool {
+/// side borders run on through the space between them (`table`: the cell's text properties).
+/// Indents are compared as laid out, list indents included, and so is where a hanging indent puts the
+/// side borders. Paragraphs in the same text frame
+/// (equal `w:framePr`, ECMA-376 §17.3.1.11) may share a box; one in a frame stands apart from one
+/// in another frame or in none. `framed`: whether a frame counts here (a text box has none).
+fn border_group(ctx: &Ctx, (a, b): (&Paragraph, &Paragraph), table: Option<&para::CellText>, framed: &dyn Fn(&TextFrame) -> bool) -> bool {
     // An empty paragraph that ends a section has no borders (see `paragraph_props`), so it is no part of a group.
     if [a, b].iter().any(|p| p.section.is_some() && p.text.is_empty()) {
         return false;
     }
-    let (a, b) = (doc.styles.resolve_para_in(&a.props, table), doc.styles.resolve_para_in(&b.props, table));
-    a.borders.is_some() && a.borders == b.borders && a.indent_left == b.indent_left && a.indent_right == b.indent_right
+    // Most paragraphs have no borders: the indents are worked out only for those that do.
+    let resolve = |p: &Paragraph| ctx.doc.styles.resolve_para_in(&p.props, table.map(|t| &t.para));
+    let ra = resolve(a);
+    if ra.borders.is_none() {
+        return false;
+    }
+    let rb = resolve(b);
+    if ra.borders != rb.borders || ra.frame.filter(|f| framed(f)) != rb.frame.filter(|f| framed(f)) {
+        return false;
+    }
+    let (a, b) = (para::effective_para(ctx, a, table), para::effective_para(ctx, b, table));
+    // Mirrored indents of different widths swap sides on even pages, one paragraph's only if just
+    // one mirrors. Compared on every page, so a group doesn't depend on the page it lands on.
+    let mirrored = a.mirror_indents == b.mirror_indents || a.indent_left == a.indent_right;
+    mirrored && a.indent_left == b.indent_left && a.indent_right == b.indent_right && side_indents(&a) == side_indents(&b)
 }
 
-/// Whether paragraph `i` of `blocks` and the one at `j` are of one border group.
-pub(crate) fn joined(doc: &Document, blocks: &Blocks, i: usize, j: Option<usize>, table: Option<&wordcraft_doc::props::ParaProps>) -> bool {
-    match (blocks.get(i).map(|b| &**b), j.and_then(|j| blocks.get(j)).map(|b| &**b)) {
-        (Some(Block::Para(a)), Some(Block::Para(b))) => border_group(doc, a, b, table),
+/// Whether paragraph `i` of `blocks` and the one at `j` are of one border group. A section
+/// break ends a group, and so does a paragraph mark tracked as deleted on either side (a
+/// paragraph deleted whole may be left out, drawing no borders). `framed`: see [`border_group`].
+pub(crate) fn joined(
+    ctx: &Ctx,
+    blocks: &Blocks,
+    i: usize,
+    j: Option<usize>,
+    table: Option<&para::CellText>,
+    framed: &dyn Fn(&TextFrame) -> bool,
+) -> bool {
+    let Some(j) = j else { return false };
+    match (blocks.get(i.min(j)).map(|b| &**b), blocks.get(i.max(j)).map(|b| &**b)) {
+        (Some(Block::Para(a)), Some(Block::Para(b))) if i != j => {
+            a.section.is_none() && a.mark.del.is_none() && b.mark.del.is_none() && border_group(ctx, (a, b), table, framed)
+        }
         _ => false,
     }
 }
 
-/// The room a paragraph's top or bottom border takes in the text flow: its distance from the
-/// text plus its width (Word).
+/// Most room a border takes from the text, points (distance plus width).
+const MAX_BORDER_ROOM: f32 = 64.0;
+
+/// A border's distance from the text and its width, clamped (hostile values from files and
+/// commands): never negative, together at most [`MAX_BORDER_ROOM`].
+fn border_parts(b: &Border) -> (f32, f32) {
+    let clamp = |v: f32| if !v.is_finite() { 0.0 } else { v.clamp(0.0, MAX_BORDER_ROOM) };
+    let width = clamp(b.width);
+    (clamp(b.space).min(MAX_BORDER_ROOM - width), width)
+}
+
+/// The room a paragraph's top, bottom or between border takes in the text flow: its distance
+/// from the text plus its width (Word).
 fn border_room(b: Option<Border>) -> f32 {
     b.filter(Border::is_visible).map_or(0.0, |b| {
-        let extent = b.space + b.width;
-        if extent.is_finite() { extent.max(0.0) } else { 0.0 }
+        let (space, width) = border_parts(&b);
+        space + width
     })
 }
 
@@ -754,6 +792,20 @@ impl Edges {
             joined: [false; 2],
         }
     }
+    /// A whole paragraph in its border group: joined to the paragraph `above` it, the between
+    /// border takes the top border's place (taking room like it; not verified against Word: no
+    /// public reference uses `w:between`), and joined to the one below, no bottom border.
+    pub(crate) fn grouped(pl: &ParaLayout, above: bool, below: bool) -> Edges {
+        let mut e = Edges::own(pl, 0, pl.lines.len());
+        if above {
+            e.top = border_room(pl.rp.borders.and_then(|b| b.between));
+        }
+        if below {
+            e.bottom = 0.0;
+        }
+        e.joined = [above, below];
+        e
+    }
 
     /// A paragraph going on from the line of the one before, whose mark is hidden (#3986), takes
     /// no room for its borders on that line, nor below it when that line is all it has: the
@@ -766,6 +818,127 @@ impl Edges {
             }
         }
         self
+    }
+}
+
+/// How far in from the column's left and right edges a paragraph's side borders stand.
+fn side_indents(rp: &wordcraft_doc::resolve::ResolvedPara) -> (f32, f32) {
+    // Indents are logical: a right-to-left paragraph's start indent (and hanging indent) is on the right.
+    let start = rp.indent_left.min(rp.indent_left + rp.indent_first);
+    if rp.bidi { (rp.indent_right, start) } else { (start, rp.indent_right) }
+}
+
+/// The outer edges of a paragraph's side borders, beyond their distance and width from the text
+/// (with no borders, the text's edges).
+fn side_x(pl: &ParaLayout, b: &Borders, x: f32, width: f32) -> (f32, f32) {
+    let (li, ri) = side_indents(&pl.rp);
+    (x + li - border_room(b.left), x + width - ri + border_room(b.right))
+}
+
+/// Where a paragraph's side lines are drawn: half their width inside their outer edges
+/// ([`side_x`]; those edges where there is no side line).
+fn side_centres(pl: &ParaLayout, b: &Borders, x: f32, width: f32) -> (f32, f32) {
+    let half = |o: Option<Border>| o.filter(Border::is_visible).map_or(0.0, |t| border_parts(&t).1 / 2.0);
+    let (lx, rx) = side_x(pl, b, x, width);
+    (lx + half(b.left), rx - half(b.right))
+}
+
+/// The x of a paragraph's shading and its width: out to the side borders' outer edges, and at
+/// least to the left border's distance past the text on both sides (4 pt without a left border);
+/// none past the indents without borders.
+fn shading_x(pl: &ParaLayout, x: f32, width: f32) -> (f32, f32) {
+    let (left, right) = side_x(pl, &Borders::default(), x, width);
+    let (lx, rx) = pl.rp.borders.as_ref().map_or((left, right), |b| side_x(pl, b, x, width));
+    let pad = pl.rp.borders.as_ref().map(|b| b.left.map_or(4.0, |l| border_parts(&l).0)).unwrap_or(0.0);
+    let (sl, sr) = (lx.min(left - pad), rx.max(right + pad));
+    (sl, sr - sl)
+}
+
+/// The end of a border group below member `pl` (its text ending at `end`), should the next
+/// member start another page or column: the bottom rule, the sides (and the shading) reaching
+/// down to it, and how far down they reach. The member's last line took the rule's room along on
+/// the page (`fit_lines`).
+pub(crate) fn group_end(pl: &ParaLayout, x: f32, width: f32, end: f32) -> (Vec<Placed>, f32) {
+    let Some(b) = pl.rp.borders else { return (Vec::new(), end) };
+    let Some(t) = b.bottom.filter(Border::is_visible) else { return (Vec::new(), end) };
+    let (cl, cr) = side_centres(pl, &b, x, width);
+    let (space, w) = border_parts(&t);
+    let mut close = Vec::new();
+    if let Some(c) = pl.rp.shading {
+        let (fx, fw) = shading_x(pl, x, width);
+        close.push(Placed::Fill { rect: Rect::new(fx, end, fw, space + w), color: c });
+    }
+    // The sides go on from the member above, closing at the corners as in `push_para`.
+    box_rules(&mut close, (cl, end, cr, end + space + w / 2.0), [None, Some(t), b.left, b.right], [true, false]);
+    (close, end + space + w)
+}
+
+/// Moves the pending end `close` of a border group ([`group_end`]) down by `by`; returns the sides
+/// and the shading between.
+pub(crate) fn stretch_end(close: &mut [Placed], by: f32) -> Vec<Placed> {
+    let mut between = Vec::new();
+    for it in close {
+        let mut part = it.clone();
+        match &mut part {
+            Placed::Fill { rect, .. } => rect.h = by,
+            Placed::Rule { y0, y1, .. } if *y0 < *y1 => *y1 = *y0 + by,
+            _ => {
+                it.translate(0.0, by);
+                continue;
+            }
+        }
+        between.push(part);
+        it.translate(0.0, by);
+    }
+    between
+}
+
+/// The border group the paragraphs of a box are in (the body's: `PageBuilder::group_close`).
+#[derive(Default)]
+struct OpenGroup {
+    /// Where the text of its last member that drew a box ends.
+    end: Option<f32>,
+    /// What closes the box below that one ([`group_end`]) and the room it takes, should the group
+    /// end in a paragraph that draws no box.
+    close: (Vec<Placed>, f32),
+}
+
+impl OpenGroup {
+    /// Paragraph `pl` is placed, its lines from `y` to `end` and its items from `from` on, in one
+    /// group with the paragraph above and the one below it or not. One all on the line it shares, or
+    /// laid out as nothing, draws no box: it goes on in the box above it, which a taller shared line
+    /// stretches, and closes it when it ends the group. Returns the room the closing rule takes.
+    fn place(
+        &mut self,
+        (items, from): (&mut Vec<Placed>, usize),
+        pl: &ParaLayout,
+        (y, end): (f32, f32),
+        (above, below): (bool, bool),
+        (width, cell_edges): (f32, Option<(f32, f32)>),
+    ) -> f32 {
+        if above
+            && pl.shares_line()
+            && !self.close.0.is_empty()
+            && let (Some(old), Some(first)) = (self.end.as_mut(), pl.lines.first())
+            && y + first.height > *old
+        {
+            items.splice(from..from, stretch_end(&mut self.close.0, y + first.height - *old));
+            *old = y + first.height;
+        }
+        let boxed = pl.rp.borders.is_some() && !(pl.shares_line() && pl.lines.len() <= 1);
+        if boxed || !above {
+            self.end = boxed.then_some(end);
+            let (mut close, reach) = if boxed && below { group_end(pl, 0.0, width, end) } else { (Vec::new(), end) };
+            shade_to_cell_edges(&mut close, pl, width, cell_edges);
+            self.close = (close, reach - end);
+            return 0.0;
+        }
+        if below {
+            return 0.0;
+        }
+        let (close, room) = std::mem::take(&mut self.close);
+        items.extend(close);
+        room
     }
 }
 
@@ -788,7 +961,7 @@ pub(crate) struct Joint {
     end: f32,
     /// The room under the line for the paragraph's bottom border: what follows the shared line
     /// starts below it.
-    room: f32,
+    pub(crate) room: f32,
 }
 
 impl Joint {
@@ -823,6 +996,14 @@ impl Joint {
         *joint = came.filter(|_| shows_nothing).map(|j| Joint { next: i + 1, ..j });
         let taken = came.filter(|_| !shows_nothing).and_then(|j| j.take_up(ctx, p, (width, frames), table, cell_frame));
         (mark_hidden, shows_nothing, taken)
+    }
+
+    /// With what comes after it below the line `taken` its paragraph went on from too (a taller one),
+    /// and below the closing rule of the border group it ended, `closed` high.
+    pub(crate) fn below(mut self, taken: Option<&Joint>, closed: f32) -> Joint {
+        let deeper = taken.map_or(0.0, |t| t.bottom() - self.top - self.height);
+        self.room = self.room.max(deeper) + closed;
+        self
     }
 
     /// The bottom of the shared line, with the room for the first paragraph's bottom border.
@@ -972,32 +1153,34 @@ pub(crate) fn push_para(
         return y + h;
     };
     let (y_own, e) = if shared { (y + own.top - first.top, Edges { top: 0.0, up: 0.0, ..e }) } else { (y, e) };
-    // Indents are logical: a right-to-left paragraph's start indent (and hanging indent) is on the right.
-    let start = pl.rp.indent_left.min(pl.rp.indent_left + pl.rp.indent_first);
-    let (li, ri) = if pl.rp.bidi { (pl.rp.indent_right, start) } else { (start, pl.rp.indent_right) };
-    let left = x + li;
-    let right = x + width - ri;
     let (top, bottom) = (y_own - e.top - e.up, y + h + e.bottom);
-    // The outer edges of the side borders.
-    let sides = pl.rp.borders.unwrap_or_default();
-    let (lx, rx) = (left - border_room(sides.left), right + border_room(sides.right));
     if let Some(c) = pl.rp.shading {
-        let pad = pl.rp.borders.as_ref().map(|b| b.left.map(|l| l.space).unwrap_or(4.0)).unwrap_or(0.0);
-        let (sl, sr) = (lx.min(left - pad), rx.max(right + pad));
-        items.push(Placed::Fill { rect: Rect::new(sl, top, sr - sl, bottom - top), color: c });
+        let (fx, fw) = shading_x(pl, x, width);
+        items.push(Placed::Fill { rect: Rect::new(fx, top, fw, bottom - top), color: c });
     }
     items.push(lines);
     if let Some(b) = &pl.rp.borders {
-        // All four lines lie beyond their distance from the text (`lx`, `rx`: the side lines'
-        // outer edges); `box_rules` runs the top and bottom over the side lines to those edges.
-        let half = |o: Option<Border>| o.filter(Border::is_visible).map_or(0.0, |t| t.width / 2.0);
-        let (cl, cr) = (lx + half(b.left), rx - half(b.right));
-        let tb = b.top.filter(|t| e.top > 0.0 && t.is_visible());
-        let bb = b.bottom.filter(|t| e.bottom > 0.0 && t.is_visible());
-        let ty = tb.map_or(top, |t| y_own - t.space - t.width / 2.0);
-        let by = bb.map_or(bottom, |t| y + h + t.space + t.width / 2.0);
+        // All four lines lie beyond their distance from the text (`cl`, `cr`: the side lines);
+        // `box_rules` runs the top and bottom over the side lines to their outer edges. Joined
+        // to the paragraph above, the side lines go on up past a between border.
+        let (cl, cr) = side_centres(pl, b, x, width);
+        let beyond = |t: &Border| {
+            let (space, width) = border_parts(t);
+            space + width / 2.0
+        };
+        let shown = |t: Option<Border>, room: f32| t.filter(|t| room > 0.0 && t.is_visible());
+        // Joined to the paragraph above, the top edge is the group's between border (ISO 29500
+        // §17.3.1.5), not the top border.
+        let between = e.joined[0];
+        let tb = shown(if between { None } else { b.top }, e.top);
+        let bb = shown(b.bottom, e.bottom);
+        let ty = tb.map_or(top, |t| y_own - beyond(&t));
+        let by = bb.map_or(bottom, |t| y + h + beyond(&t));
         // Open at the top where it goes on over the shared line.
         box_rules(items, (cl, ty, cr, by), [tb, bb, b.left, b.right], [e.joined[0] || shared, e.joined[1]]);
+        if let Some(t) = shown(b.between.filter(|_| between), e.top) {
+            items.push(cross_rule(t, y_own - beyond(&t), (cl, cr), [b.left, b.right]));
+        }
     }
     y + h
 }
@@ -1007,13 +1190,14 @@ pub(crate) fn push_para(
 /// that starts where the one above it ends, with the same colour and sides, is joined to that one,
 /// which reaches down over it. Drawn as two, their anti-aliased edges would meet part way across a
 /// pixel row and leave a faint line. Only lines and border rules may come between the two; the
-/// items of a clip are joined among themselves. `reading` ([`crate::Page::reading`]) loses the
+/// items of a clip are joined among themselves. The band closing a border group ([`group_end`]: a
+/// fill with no lines of its own) joins the shading it goes on from. `reading` ([`crate::Page::reading`]) loses the
 /// entries of the fills taken out, keeping the order of the rest. The joined fills are marked
 /// and taken out together, so a long run of shaded paragraphs (Web view's one page) costs one pass.
 pub(crate) fn join_shading(items: &mut Vec<Placed>, reading: &mut Vec<usize>) {
     let shading = |items: &[Placed], k: usize| match (items.get(k), items.get(k + 1)) {
-        (Some(Placed::Fill { rect, color }), Some(Placed::Lines { para, .. })) if para.rp.shading == Some(*color) => Some((*rect, *color)),
-        _ => None,
+        (Some(Placed::Fill { color, .. }), Some(Placed::Lines { para, .. })) => para.rp.shading == Some(*color),
+        _ => false,
     };
     let near = |a: f32, b: f32| (a - b).abs() < 0.01;
     // The paragraph shading that the next one may join.
@@ -1021,7 +1205,7 @@ pub(crate) fn join_shading(items: &mut Vec<Placed>, reading: &mut Vec<usize>) {
     let mut gone = vec![false; items.len()];
     let mut k = 0;
     while k < items.len() {
-        if let Some((rect, color)) = shading(items, k) {
+        if let Some(&Placed::Fill { rect, color }) = items.get(k) {
             if let Some(o) = open
                 && let Some(Placed::Fill { rect: above, color: c }) = items.get_mut(o)
                 && *c == color
@@ -1036,7 +1220,7 @@ pub(crate) fn join_shading(items: &mut Vec<Placed>, reading: &mut Vec<usize>) {
                 k += 1;
                 continue;
             }
-            open = Some(k);
+            open = shading(items, k).then_some(k);
         } else {
             match items.get_mut(k) {
                 Some(Placed::Lines { .. } | Placed::Rule { .. }) => {}
@@ -1070,17 +1254,29 @@ pub(crate) fn join_shading(items: &mut Vec<Placed>, reading: &mut Vec<usize>) {
 /// bottom).
 pub(crate) fn box_rules(items: &mut Vec<Placed>, (x0, y0, x1, y1): (f32, f32, f32, f32), sides: [Option<Border>; 4], joined: [bool; 2]) {
     let [top, bottom, left, right] = sides.map(|b| b.filter(Border::is_visible));
-    let half = |t: &Border| display::rule_width(t) / 2.0;
     for (t, y) in [(top, y0), (bottom, y1)] {
         if let Some(t) = t {
-            let over = |side: Option<Border>| half(&side.unwrap_or(t));
-            items.push(Placed::Rule { x0: x0 - over(left), y0: y, x1: x1 + over(right), y1: y, border: t });
+            items.push(cross_rule(t, y, (x0, x1), [left, right]));
         }
     }
     for (t, x) in [(left, x0), (right, x1)] {
         if let Some(t) = t {
-            let end = |o: Option<Border>, joined: bool| if joined { 0.0 } else { half(&o.unwrap_or(t)) };
+            let end = |o: Option<Border>, joined: bool| if joined { 0.0 } else { half_rule(&o.unwrap_or(t)) };
             items.push(Placed::Rule { x0: x, y0: y0 - end(top, joined[0]), x1: x, y1: y1 + end(bottom, joined[1]), border: t });
         }
     }
+}
+
+/// A top, bottom or between line `t` at `y` from side line `x0` to side line `x1`, run on over
+/// half the side line it meets at each end (`sides`: left, right), or half its own width where
+/// there is none (see [`box_rules`]).
+fn cross_rule(t: Border, y: f32, (x0, x1): (f32, f32), sides: [Option<Border>; 2]) -> Placed {
+    let over = |side: Option<Border>| half_rule(&side.filter(Border::is_visible).unwrap_or(t));
+    let [left, right] = sides;
+    Placed::Rule { x0: x0 - over(left), y0: y, x1: x1 + over(right), y1: y, border: t }
+}
+
+/// Half a rule's drawn width, bounded like the room borders take (hostile widths).
+fn half_rule(t: &Border) -> f32 {
+    display::rule_width(t).min(MAX_BORDER_ROOM) / 2.0
 }

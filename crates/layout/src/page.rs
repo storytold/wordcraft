@@ -1,4 +1,4 @@
-use super::boxes::{BoxInput, Joint, box_rules, layout_box};
+use super::boxes::{BoxInput, Joint, box_rules, layout_box, stretch_end};
 use super::ctx::{Ctx, with_pin};
 use super::floats::{EarlyFloats, WrapArea};
 use super::notes::{NOTE_SEP, NOTE_SEP_W, NoteBox, NoteSeps, v_span};
@@ -68,8 +68,14 @@ pub(crate) struct PageBuilder<'a> {
     pub(crate) page_valign: wordcraft_doc::section::PageVAlign,
     /// The document's own footnote separators, laid out for the section's text width.
     pub(crate) seps: NoteSeps,
-    /// Where the last paragraph's lines ended: page count, column and y.
+    /// Where the last paragraph's lines ended: page count, column and y (none after one that drew
+    /// no box, all on a line it shares: the next member of its border group doesn't join it).
     pub(crate) para_end: Option<(usize, usize, f32)>,
+    /// The end of a border group whose member placed last ends this page or column so far
+    /// ([`group_end`]): put on the page as it is left, the next member then starting the next
+    /// page or column with a top border of its own (Word ends a group there); and how far down it
+    /// reaches.
+    pub(crate) group_close: (Vec<Placed>, f32),
     /// Per page: how many items were inserted at the front of its list (behind the text), so a
     /// [`Snap`] can take them out again.
     pub(crate) behind: Vec<usize>,
@@ -164,6 +170,12 @@ impl PageBuilder<'_> {
             .map(|it| v_span(it).1)
             .fold(self.top, f32::max)
     }
+    /// Where the note area starts at the highest, below the text (a page of continued notes alone:
+    /// at its top), and whether the notes fit from there: else they continue on the next page.
+    fn note_area(&self) -> (f32, bool) {
+        let area = self.bottom.max(self.body_floor());
+        (area, self.notes_h() <= self.orig_bottom - area + 0.01)
+    }
     /// Place the collected footnotes at the bottom of the current page. When they don't all fit
     /// below the body (`bottom`), the note that doesn't is split at a line and its rest, with
     /// the notes after it, continues on the next page.
@@ -173,9 +185,7 @@ impl PageBuilder<'_> {
         }
         let total = self.notes_h();
         let x = self.sect.margin_left + self.sect.gutter;
-        // The note area starts below the text (a page of continued notes alone: at its top).
-        let area = self.bottom.max(self.body_floor());
-        let fits = total <= self.orig_bottom - area + 0.01;
+        let (area, fits) = self.note_area();
         let mut top = match (fits, self.beneath) {
             (false, _) => area,
             // Below the page's last line of text.
@@ -373,6 +383,7 @@ impl PageBuilder<'_> {
     /// footnotes, placed with the section state in effect (margins, gutter, separators).
     /// `new_page` starts with this; after it has run, `new_page` finds nothing left to finish.
     pub(crate) fn finish_page(&mut self) {
+        self.close_group();
         self.close_column_lines();
         self.apply_valign();
         // The page is aligned once: finishing it again before it is left moves nothing twice.
@@ -396,7 +407,7 @@ impl PageBuilder<'_> {
         self.number = self.restart_at.take().unwrap_or_else(|| self.number.saturating_add(1));
         let (w, h) = if self.web { (s.page_w, f32::MAX / 4.0) } else { (s.page_w, s.page_h) };
         let bottom = self.body_bottom(body_top);
-        self.leading_floor = (s.page_h - s.margin_bottom.abs()).min(self.foot_top);
+        self.leading_floor = self.leading_floor();
         let body = Rect::new(s.margin_left + s.gutter, body_top, s.text_width(), (bottom - body_top).max(36.0));
         let mut decor = Vec::new();
         if !self.web {
@@ -486,7 +497,7 @@ impl PageBuilder<'_> {
         }
     }
     /// Whether the body ends at the bottom margin, or at the top of a footer that reaches above
-    /// it: the page's last multiple-spaced line may leave its leading there (see `fit_height`).
+    /// it: the page's last multiple-spaced line may leave its leading there (see `hang_room`).
     /// Word lets it run past the footer's top as into the margin, whatever the footer holds (a
     /// page number, several lines of text, an empty paragraph): only the text has to end above it.
     pub(crate) fn at_margin(&self) -> bool {
@@ -514,6 +525,32 @@ impl PageBuilder<'_> {
         } else {
             self.body_bottom(body_top) - self.stack_h(&self.carry) - body_top
         }
+    }
+    /// How far a last line's leading may hang below the body: where [`Self::at_margin`] lets it,
+    /// into the bottom margin and past the top of a footer (#8345), but not past the page edge.
+    /// None in balanced columns shorter than the page (`at_margin` is false there): a pass fits
+    /// only when every line's whole box does. Columns as tall as the page keep it.
+    pub(crate) fn hang_room(&self) -> f32 {
+        if !self.at_margin() {
+            return 0.0;
+        }
+        (self.sect.page_h - self.bottom).max(0.0)
+    }
+    /// [`Self::hang_room`] where [`Self::next_room`] measures: none with notes carried onto the
+    /// page (or about to be, when this one is left), nor above a footer kept clear of the text (ODF).
+    pub(crate) fn next_hang_room(&self, body_top: f32) -> f32 {
+        if self.web || self.col + 1 < self.cols.len() {
+            return if self.notes.is_empty() { self.hang_room() } else { 0.0 };
+        }
+        let bottom = self.body_bottom(body_top);
+        if !self.carry.is_empty() || bottom < self.leading_floor() - 0.01 || !(self.notes.is_empty() || self.note_area().1) {
+            return 0.0;
+        }
+        (self.sect.page_h - bottom).max(0.0)
+    }
+    /// The bottom margin's top, or that of a footer reaching above it, on a page started now.
+    fn leading_floor(&self) -> f32 {
+        (self.sect.page_h - self.sect.margin_bottom.abs()).min(self.foot_top)
     }
     /// The bottom of the columns without balancing: above the footnotes.
     pub(crate) fn uncapped_bottom(&self) -> f32 {
@@ -570,12 +607,48 @@ impl PageBuilder<'_> {
     /// Move to the next column or page.
     pub(crate) fn advance(&mut self, block: usize, body_top: f32) {
         if self.col + 1 < self.cols.len() {
+            self.close_group();
             self.max_y = self.max_y.max(self.y);
             self.col += 1;
             self.y = self.top;
         } else {
             self.new_page(block, body_top);
         }
+    }
+    /// The room the open border group's closing rule takes below its box (see `group_close`).
+    pub(crate) fn rule_room(&self) -> f32 {
+        self.para_end.filter(|_| !self.group_close.0.is_empty()).map_or(0.0, |(_, _, end)| self.group_close.1 - end)
+    }
+    /// The open border group's box goes on down to `end`, the bottom of a line it shares with a
+    /// taller member: moves its pending close there, and returns the sides and shading between.
+    pub(crate) fn stretch_group(&mut self, end: f32) -> Vec<Placed> {
+        let (close, reach) = &mut self.group_close;
+        let Some((_, _, old)) = self.para_end.as_mut().filter(|e| !close.is_empty() && end > e.2) else { return Vec::new() };
+        let by = end - *old;
+        (*old, *reach) = (end, *reach + by);
+        stretch_end(close, by)
+    }
+    /// Ends a border group left open on the page or column being left (see `group_close`).
+    pub(crate) fn close_group(&mut self) {
+        let room = self.rule_room();
+        let (close, reach) = std::mem::take(&mut self.group_close);
+        if close.is_empty() {
+            return;
+        }
+        // The column ends below the closing band, and the last member's space after below that:
+        // vertical alignment and the next section's start count both.
+        self.y = (self.y + room).max(reach);
+        let behind = self.behind.last().copied().unwrap_or(0);
+        let Some(pg) = self.pages.last_mut() else { return };
+        let (end, n) = (pg.items.len().saturating_sub(behind), close.len());
+        pg.items.extend(close);
+        // Web view's one page is never justified (and has every block's mark).
+        if self.web {
+            return;
+        }
+        // A block that moved on whole left its mark at the end: it stays there, not a gap for
+        // justified vertical alignment.
+        self.block_marks.iter_mut().filter(|m| **m == end).for_each(|m| *m = m.saturating_add(n));
     }
     pub(crate) fn page(&mut self) -> Option<&mut Page> {
         self.pages.last_mut()
