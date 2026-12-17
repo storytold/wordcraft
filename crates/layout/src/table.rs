@@ -3,7 +3,7 @@
 //! moves whole rows or splits them between lines (`split_row`).
 
 use wordcraft_doc::numbering::Counters;
-use wordcraft_doc::props::{Align, Border, Borders, HeightRule, Rgb, TextDirection, VAlign, VMerge};
+use wordcraft_doc::props::{Align, Border, BorderStyle, Borders, HeightRule, Rgb, TextDirection, VAlign, VMerge};
 use wordcraft_doc::styles::{PartSet, TablePart, TableStyleProps};
 use wordcraft_doc::{Block, Blocks, Paragraph, Row, StoryRef, Table};
 use wordcraft_geom::Rect;
@@ -137,6 +137,8 @@ pub struct CellPart {
     pub(crate) top: f32,
     /// Its items in the row's `items` (its fill, text, borders and cell area).
     pub items: std::ops::Range<usize>,
+    /// Laid-out content, excluding this cell's background, borders and hit area.
+    pub(crate) content: std::ops::Range<usize>,
     /// Where its content ends below the row's top, its last paragraph's space after included
     /// (what the part of the row left on a page must hold); `None` for turned text and a cell
     /// covered by a vertical merge.
@@ -149,8 +151,6 @@ pub struct CellPart {
 /// The vertical alignment applied to a cell's content (see [`CellPart::align`]).
 #[derive(Clone)]
 pub(crate) struct CellAlign {
-    /// The cell's content in the row's `items`.
-    pub content: std::ops::Range<usize>,
     pub valign: VAlign,
     /// How far the content moved down.
     pub dy: f32,
@@ -162,6 +162,8 @@ pub struct TableLayout {
     /// Table x offset within the column.
     pub x: f32,
     pub width: f32,
+    /// Left and right limits of the painted grid, relative to its x.
+    pub(crate) border_bounds: (f32, f32),
     pub rows: Vec<RowLayout>,
     /// Vertically merged restart cells whose alignment or turned text can change when a merge
     /// crosses a page break, sorted ascending by row index.
@@ -980,13 +982,13 @@ impl TableLayout {
                 if delta.abs() <= 0.0 {
                     continue;
                 }
-                if let Some(slice) = items.get_mut(al.content.clone()) {
+                if let Some(slice) = items.get_mut(part.content.clone()) {
                     for it in slice {
                         it.translate(0.0, delta);
                     }
                 }
                 part.end = part.end.map(|e| e + delta);
-                part.align = (new_dy > 0.0).then_some(CellAlign { content: al.content.clone(), valign: al.valign, dy: new_dy, height: al.height });
+                part.align = (new_dy > 0.0).then_some(CellAlign { valign: al.valign, dy: new_dy, height: al.height });
             }
             return Some(RowLayout { height: row.height, items, bottom: row.bottom, edge: row.edge, cells, merge: row.merge.clone() });
         }
@@ -1006,6 +1008,8 @@ impl TableLayout {
                     if let Some(prefix) = row.items.get(part.items.start..tn.content.start) {
                         items.extend(prefix.iter().cloned());
                     }
+                    let content_start = items.len();
+                    let mut content_end = content_start;
                     if let Some(cell) = t.rows.get(ri).and_then(|r| r.cells.get(ci)) {
                         let mut cpath = path.to_vec();
                         cpath.extend([ri as u32, ci as u32]);
@@ -1016,21 +1020,23 @@ impl TableLayout {
                         (ctx.counters, ctx.eq_count) = now;
                         place_turned(&mut b.items, tn.frame, new_len, across);
                         items.extend(b.items);
+                        content_end = items.len();
                     }
                     if let Some(suffix) = row.items.get(tn.content.end..part.items.end) {
                         items.extend(suffix.iter().cloned());
                     }
-                    cells.push(CellPart { top: part.top, items: first..items.len(), end: None, align: None });
+                    cells.push(CellPart { top: part.top, items: first..items.len(), content: content_start..content_end, end: None, align: None });
                     continue;
                 }
             }
             if let Some(slice) = row.items.get(part.items.clone()) {
                 items.extend(slice.iter().cloned());
             }
+            let content = (first + part.content.start.saturating_sub(part.items.start))..(first + part.content.end.saturating_sub(part.items.start));
             let mut end = part.end;
             let align = part.align.as_ref().and_then(|al| {
-                let rel_start = al.content.start.saturating_sub(part.items.start);
-                let rel_end = al.content.end.saturating_sub(part.items.start);
+                let rel_start = part.content.start.saturating_sub(part.items.start);
+                let rel_end = part.content.end.saturating_sub(part.items.start);
                 let content = (first + rel_start)..(first + rel_end);
                 if restart.is_some_and(|m| m.turned.is_none()) {
                     let new_dy = valign_offset(al.valign, room, al.height);
@@ -1043,12 +1049,12 @@ impl TableLayout {
                         }
                         end = end.map(|e| e + delta);
                     }
-                    (new_dy > 0.0).then_some(CellAlign { content, valign: al.valign, dy: new_dy, height: al.height })
+                    (new_dy > 0.0).then_some(CellAlign { valign: al.valign, dy: new_dy, height: al.height })
                 } else {
-                    Some(CellAlign { content, valign: al.valign, dy: al.dy, height: al.height })
+                    Some(CellAlign { valign: al.valign, dy: al.dy, height: al.height })
                 }
             });
-            cells.push(CellPart { top: part.top, items: first..items.len(), end, align });
+            cells.push(CellPart { top: part.top, items: first..items.len(), content, end, align });
         }
         Some(RowLayout { height: row.height, items, bottom: row.bottom, edge: row.edge, cells, merge: row.merge.clone() })
     }
@@ -1195,7 +1201,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 turned = Some(Turned { turn, len, across, snap, region, ci, top: margins[0] + band_t });
                 (items, len)
             } else {
-                let BoxLayout { mut items, mut height, floats_bottom, last_top, .. } = layout_box(
+                let BoxLayout { mut items, mut height, floats_bottom, last_top, table_areas, .. } = layout_box(
                     ctx,
                     BoxInput {
                         context: BoxContext::Cell { text, left: -margins[1], right: x1 - x0 - margins[1], clamp: true },
@@ -1208,6 +1214,9 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                     height = last_top;
                 } else {
                     collapsed = false;
+                    if hide_end_mark_below_float(&cell.blocks, &mut items, EndMark { depth: cpath.len(), last_top, areas: &table_areas }) {
+                        height = last_top;
+                    }
                 }
                 for it in &mut items {
                     it.translate(x0 + margins[1], margins[0] + band_t);
@@ -1267,6 +1276,56 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
     }
     grow_vertical_merges(t, &rows, &mut heights);
     finish_table_rows(ctx, TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total })
+}
+
+/// Where a cell's end mark stands: its path depth, its top and the areas of the cell's
+/// floating tables (see [`hide_end_mark_below_float`]).
+struct EndMark<'a> {
+    depth: usize,
+    last_top: f32,
+    areas: &'a [Rect],
+}
+
+/// A cell ending with an empty paragraph right after the floating table it anchors, pushed
+/// below the table because it left no room beside or above it: Word gives that end-of-cell
+/// mark no line there, the cell ends with the table. Moves the mark's line up to its anchor,
+/// inside the cell (the caret and the end-of-cell marker stay off the next row), and says
+/// whether the cell drops it. A mark that shows something (a number, shading, a border) keeps
+/// its line.
+/// A table raised above text before it in the cell keeps the line in Word. One first in its
+/// cell counts as not raised: Word keeps it at the cell's top (WordCraft still draws it a
+/// little above).
+fn hide_end_mark_below_float(blocks: &Blocks, items: &mut [Placed], at: EndMark<'_>) -> bool {
+    let EndMark { depth, last_top, areas } = at;
+    let n = blocks.len();
+    if !blocks.last().and_then(|b| b.as_para()).is_some_and(|p| crate::flow::only_markers(p, 0..p.text.len())) {
+        return false;
+    }
+    let Some(Block::Table(t)) = n.checked_sub(2).and_then(|i| blocks.get(i)).map(|b| &**b) else { return false };
+    let (Some(f), Some(area)) = (t.props.float, areas.last()) else { return false };
+    // The table as placed (its area less its distance from the text) starts at the mark's top.
+    if (area.y + f.dist_from_text()[1]).max(0.0) < last_top - 0.01 {
+        return false;
+    }
+    let last = u32::try_from(n.saturating_sub(1)).unwrap_or(u32::MAX);
+    // Pushed below the floats: a line moved past an exclusion starts below its paragraph's top.
+    let Some(y) = items.iter_mut().find_map(|it| match it {
+        Placed::Lines { path, para, y, .. }
+            if path.0.len() == depth + 1
+                && path.0.last() == Some(&last)
+                && para.lines.first().is_some_and(|l| l.top > 0.01)
+                && para.label.is_none()
+                && para.rp.shading.is_none()
+                && !para.rp.borders.is_some_and(|b| b.any_visible()) =>
+        {
+            Some(y)
+        }
+        _ => None,
+    }) else {
+        return false;
+    };
+    *y = last_top;
+    true
 }
 
 fn grow_vertical_merges(t: &Table, rows: &[Vec<CellBox>], heights: &mut [f32]) {
@@ -1329,6 +1388,29 @@ fn cont_height(cont: &[Vec<usize>], heights: &[f32], ri: usize, g: usize, rh: f3
     total
 }
 
+/// Reach perpendicular to a centred rule, including the outer strokes of compound styles.
+pub(crate) fn border_outset(border: Option<Border>) -> f32 {
+    border.filter(Border::is_visible).map_or(0.0, |b| border_axis_outset(&b, 1.0))
+}
+
+/// Reach along an axis. Only the perpendicular envelope is projected onto it.
+/// The Wave's round stroke reaches the same distance on either axis.
+pub(crate) fn border_axis_outset(border: &Border, perpendicular: f32) -> f32 {
+    let width = crate::display::rule_width(border);
+    let envelope = match border.style {
+        BorderStyle::Double => 1.2 * width,
+        BorderStyle::Triple => 2.1 * width,
+        BorderStyle::Wave => (width * 1.2).max(0.8) / 2.0,
+        _ => width / 2.0,
+    };
+    envelope * perpendicular + border_cap_radius(border)
+}
+
+fn border_cap_radius(border: &Border) -> f32 {
+    // Both renderers stroke Wave with round caps at 0.8 times the rule width.
+    if border.style == BorderStyle::Wave { 0.4 * crate::display::rule_width(border) } else { 0.0 }
+}
+
 /// Place the laid-out cells of every row: vertical alignment, turned text, borders and the cell
 /// rectangles, clipped where the row's exact height or a fixed table's column is too small for
 /// the cell's text.
@@ -1355,6 +1437,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
         .collect();
     // Second pass: place cells with their row height, fills and borders.
     let mut out = Vec::with_capacity(rows.len());
+    let mut border_bounds = (0.0f32, total);
     let mut merge_fill: std::collections::HashMap<usize, Rgb> = std::collections::HashMap::new();
     let mut merge_picture: std::collections::HashMap<usize, &wordcraft_doc::props::CellPicture> = std::collections::HashMap::new();
     let mut merges: Vec<(usize, Vec<MergeRestart>)> = Vec::new();
@@ -1456,16 +1539,23 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     row_merges.push(MergeRestart { ci, span_h, turned: None });
                 }
             }
-            let align = (dy > 0.0).then_some(CellAlign { content: content_range, valign: c.valign, dy, height: align_h });
+            let align = (dy > 0.0).then_some(CellAlign { valign: c.valign, dy, height: align_h });
+            let content = content_range.clone();
             let b = c.borders;
             let (x0, x1, y0, y1) = (c.x, c.x + c.w, 0.0, rh);
             // Horizontal edges run on over half of each visible vertical edge, so the corners
             // close the way Word draws them instead of leaving a notch at thick borders.
             let half = |o: Option<Border>| o.filter(Border::is_visible).map_or(0.0, |e| crate::display::rule_width(&e) / 2.0);
             let (hx0, hx1) = (x0 - half(b.left), x1 + half(b.right));
+            let top = b.top.filter(Border::is_visible);
+            let bottom = b.bottom.filter(Border::is_visible);
+            // Each visible horizontal edge uses these endpoints, including merge continuations.
+            let cap = top.iter().chain(bottom.iter()).map(border_cap_radius).fold(0.0, f32::max);
+            border_bounds.0 = border_bounds.0.min(x0 - border_outset(b.left)).min(hx0 - cap);
+            border_bounds.1 = border_bounds.1.max(x1 + border_outset(b.right)).max(hx1 + cap);
             let top_vis = c.vmerge != VMerge::Continue;
             let (page_top, page_bottom, band) = c.page;
-            if top_vis && let Some(e) = b.top.filter(Border::is_visible) {
+            if top_vis && let Some(e) = top {
                 items.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
             }
             let last_of_merge = c.vmerge == VMerge::None || !cont.get(ri + 1).is_some_and(|v| v.contains(&c.g));
@@ -1488,7 +1578,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 if c.vmerge == VMerge::Continue {
                     merge.ends.push((c.x, c.w));
                 }
-                if let Some(e) = b.bottom.filter(Border::is_visible) {
+                if let Some(e) = bottom {
                     items.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
                 }
             }
@@ -1521,8 +1611,8 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 // clips them, as Word does, rather than letting them run past its edges.
                 clip: (exact && c.h > span_h + 0.01) || (t.props.fixed && c.w - c.margins[1] - c.margins[3] < 4.0),
             });
-            let top = c.margins[0] + c.borders.top.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
-            parts.push(CellPart { top, items: first..items.len(), end, align });
+            let top = c.margins[0] + top.map_or(0.0, |b| b.width.clamp(0.0, 12.0));
+            parts.push(CellPart { top, items: first..items.len(), content, end, align });
         }
         if row_has_merge && !row_merges.is_empty() {
             merges.push((ri, row_merges));
@@ -1538,7 +1628,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
     }
     let has_turned_merge = merges.iter().any(|(_, ms)| ms.iter().any(|m| m.turned.is_some()));
     let cell_text = if has_turned_merge { cell_text } else { Vec::new() };
-    TableLayout { x, width: total, rows: out, merges, cell_text }
+    TableLayout { x, width: total, border_bounds, rows: out, merges, cell_text }
 }
 
 /// Split a row at `cut` (points below the row's top) so the part above fits on this page.
@@ -1721,7 +1811,9 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     let mut parts = Vec::with_capacity(cells.len());
     for ((((c, items), splits), &shift), end) in row.cells.iter().zip(&cells).zip(&splits).zip(&shifts).zip(&ends) {
         let start = b.len();
-        for (it, &split) in items.iter().zip(splits) {
+        let mut content = start..start;
+        for (index, (it, &split)) in (c.items.start..).zip(items.iter().zip(splits)) {
+            record_split_content_boundary(&c.content, &mut content, index, b.len());
             // A background picture: the part above the cut stays, and the continuation's area
             // shows the rest of it, from the cut down.
             if let Placed::Clip { rect, spin, items: pictures } = it
@@ -1831,7 +1923,8 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 }
             }
         }
-        parts.push(CellPart { top: c.top, items: start..b.len(), end: end.map(|e| e - shift), align: None });
+        record_split_content_boundary(&c.content, &mut content, c.items.end, b.len());
+        parts.push(CellPart { top: c.top, items: start..b.len(), content, end: end.map(|e| e - shift), align: None });
     }
     // The part left on the page is placed and never split again.
     Some((
@@ -1918,6 +2011,17 @@ fn shorter(items: &[Placed], by: f32) -> Vec<Placed> {
         .collect()
 }
 
+/// Record where an original content boundary lands among the continuation items.
+/// An empty range records both ends at the same boundary.
+fn record_split_content_boundary(source: &std::ops::Range<usize>, tail: &mut std::ops::Range<usize>, index: usize, items: usize) {
+    if index == source.start {
+        tail.start = items;
+    }
+    if index == source.end {
+        tail.end = items;
+    }
+}
+
 type CellItems<'a> = Vec<std::borrow::Cow<'a, [Placed]>>;
 
 /// The items of each cell of a row being split, with each cell's content end, and the cells
@@ -1938,7 +2042,7 @@ fn cells_from_top(row: &RowLayout, limit: f32) -> (CellItems<'_>, Vec<Option<f32
                 return std::borrow::Cow::Borrowed(items);
             };
             let mut items = std::borrow::Cow::Borrowed(items);
-            shift_content(&mut items, c, al, -al.dy);
+            shift_content(&mut items, c, -al.dy);
             let end = c.end.map(|e| e - al.dy);
             ends.push(end);
             realign.push(end.is_some_and(|e| e <= limit + 0.01).then_some(al));
@@ -1989,14 +2093,14 @@ fn align_in_part(
         let room = (part - al.height).max(0.0);
         let dy = if al.valign == VAlign::Center { room / 2.0 } else { room };
         let dy = dy.min((limit - e).max(0.0));
-        shift_content(items, c, al, dy);
+        shift_content(items, c, dy);
         *end = Some(e + dy);
     }
 }
 
 /// Move the content of cell `c` (its items `items`) down by `dy`.
-fn shift_content(items: &mut std::borrow::Cow<[Placed]>, c: &CellPart, al: &CellAlign, dy: f32) {
-    for k in al.content.clone() {
+fn shift_content(items: &mut std::borrow::Cow<[Placed]>, c: &CellPart, dy: f32) {
+    for k in c.content.clone() {
         if let Some(it) = k.checked_sub(c.items.start).and_then(|k| items.to_mut().get_mut(k)) {
             it.translate(0.0, dy);
         }
