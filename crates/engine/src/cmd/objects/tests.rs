@@ -3160,3 +3160,49 @@ fn deleting_unlinked_text_box() {
     assert!(!s.doc.parts.contains_key(&b));
     assert!(s.doc.text_box_chains().is_empty());
 }
+
+#[test]
+fn column_delete_reconnects_linked_text_box() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let a = s.run("insert.textBox", &json!({"text": "Flow"})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("caret.set", &json!({"pos": Pos::body(0, wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    let b = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    s.run("caret.set", &json!({"pos": Pos::body(1, wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("select.column", &json!({"anchor": Pos::body(1, 0), "focus": Pos::body(2, wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+    s.run("text.delete", &json!({})).unwrap();
+    assert!(!s.doc.parts.contains_key(&b));
+    assert!(s.doc.parts.contains_key(&a));
+    assert!(s.doc.parts[&a].body.next.is_none());
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+}
+
+/// Clearing a selected table cell removes its box anchor, while Backspace over
+/// the whole table removes the table itself.
+#[test]
+fn table_deletion_reconnects_external_text_box() {
+    for command in ["text.delete", "text.backspace"] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        let a = s.run("insert.textBox", &json!({"text": "Flow"})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("caret.set", &json!({"pos": Pos::body(0, wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+        let path = s.doc.para_paths(StoryRef::Body).into_iter().find(|p| p.depth() > 0).unwrap();
+        let pos = Pos { story: StoryRef::Body, path, off: 0 };
+        s.run("caret.set", &json!({"pos": pos})).unwrap();
+        let b = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("shape.link", &json!({"target": 1})).unwrap();
+        s.run("select.objects", &json!({"index": 1})).unwrap();
+        s.run("table.selectTable", &json!({})).unwrap();
+        s.run(command, &json!({})).unwrap();
+        assert!(s.doc.parts[&a].body.next.is_none());
+        assert!(!s.doc.parts.contains_key(&b));
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+    }
+}

@@ -20,24 +20,7 @@ fn delete_text_selection_effect(s: &mut Session) -> Result<super::super::Selecti
     }
     let before = s.doc.shown_text_boxes();
     let effect = delete_effect(s)?;
-    let after = s.doc.shown_text_boxes();
-    for id in before.intersection(&after) {
-        let next = s.doc.parts.get(id).and_then(|p| p.body.next);
-        if let Some(next) = next.filter(|n| before.contains(n) && !after.contains(n)) {
-            let mut cursor = Some(next);
-            let mut visited = std::collections::BTreeSet::new();
-            while let Some(n) = cursor {
-                if !before.contains(&n) || after.contains(&n) || !visited.insert(n) {
-                    break;
-                }
-                cursor = s.doc.parts.get(&n).and_then(|p| p.body.next);
-            }
-            let successor = cursor.filter(|n| n != id && !visited.contains(n));
-            if let Some(part) = s.doc.parts.get_mut(id) {
-                part.body.next = successor;
-            }
-        }
-    }
+    super::super::repair_deleted_text_boxes(s, &before);
     Ok(effect)
 }
 
