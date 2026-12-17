@@ -1703,20 +1703,15 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
         let mut content = start..start;
         for (index, (it, &split)) in (c.items.start..).zip(items.iter().zip(splits)) {
             record_split_content_boundary(&c.content, &mut content, index, b.len());
-            // A background picture: the part above the cut stays, and the continuation's area
-            // shows the rest of it, from the cut down.
+            // A background picture: each part of the cell's area shows all of it, laid out in that
+            // part (as LibreOffice Writer draws a split cell's background).
             if let Placed::Clip { rect, spin, items: pictures } = it
                 && background(it)
             {
                 let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
-                a.extend(above.map(|rect| Placed::Clip { rect, spin: *spin, items: pictures.clone() }));
-                b.extend(below.map(|r| {
-                    let mut pictures = pictures.clone();
-                    for p in &mut pictures {
-                        p.translate(0.0, r.y - rect.y.max(cut));
-                    }
-                    Placed::Clip { rect: r, spin: *spin, items: pictures }
-                }));
+                let part = |r: Rect| Placed::Clip { rect: r, spin: *spin, items: fragment_background(pictures, *rect, r) };
+                a.extend(above.map(part));
+                b.extend(below.map(part));
                 continue;
             }
             if let Some(r) = it.turned_bounds() {
@@ -2075,7 +2070,10 @@ fn cell_picture(pic: &wordcraft_doc::props::CellPicture, rect: Rect, story: Stor
             if !tiles.is_finite() || tiles > MAX_TILES as f32 {
                 return vec![image(rect)];
             }
-            let (cols, rows) = (cols as usize, rows as usize);
+            // A single tile over the whole cell gets a second one below it (cut off), so that it
+            // still reads as tiles (not one picture shown once) when a split row's parts lay the
+            // background out again.
+            let (cols, rows) = (cols as usize, if tiles > 1.0 { rows as usize } else { 2 });
             (0..rows)
                 .flat_map(|r| (0..cols).map(move |c| (r, c)))
                 .map(|(r, c)| image(Rect::new(rect.x + c as f32 * w, rect.y + r as f32 * h, w, h)))
@@ -2098,6 +2096,48 @@ fn split_rect(r: Rect, cut: f32, shift: f32) -> (Option<Rect>, Option<Rect>) {
     let top = (r.y - shift).max(0.0);
     let below = (r.bottom() > cut).then(|| Rect::new(r.x, top, r.w, (r.bottom() - shift - top).max(0.0)));
     (above, below)
+}
+
+/// The pictures of a cell's background clip over `area` laid out again in `part`, one part of the
+/// cell when its row splits over pages. As LibreOffice Writer draws it, each part has the whole
+/// background on its own: a stretched picture (a single one as big as the area) is stretched over
+/// the part, tiles start again at its top, and a picture shown once is placed in the part by its
+/// alignment (worked out from where it was in the area).
+fn fragment_background(pictures: &[Placed], area: Rect, part: Rect) -> Vec<Placed> {
+    let mut out: Vec<Placed> = pictures.to_vec();
+    match out.as_mut_slice() {
+        [Placed::Image { rect, .. }] if *rect == area => *rect = part,
+        [Placed::Image { rect, .. }] => {
+            let free = area.h - rect.h;
+            let align = if free.abs() > 0.01 { ((rect.y - area.y) / free).clamp(0.0, 1.0) } else { 0.0 };
+            rect.y = part.y + (part.h - rect.h) * align;
+        }
+        tiles => {
+            for p in tiles.iter_mut() {
+                p.translate(0.0, part.y - area.y);
+            }
+            // The tiles covered the area: in a taller part, repeat their last row down to its
+            // bottom.
+            let last =
+                tiles.iter().filter_map(|p| if let Placed::Image { rect, .. } = p { Some(*rect) } else { None }).max_by(|a, b| a.y.total_cmp(&b.y));
+            if let Some(last) = last
+                && last.h > 0.1
+            {
+                let row: Vec<Placed> =
+                    tiles.iter().filter(|p| matches!(p, Placed::Image { rect, .. } if (rect.y - last.y).abs() < 0.01)).cloned().collect();
+                let rows = ((part.bottom() - last.bottom()) / last.h).ceil().clamp(0.0, MAX_TILES as f32) as usize;
+                for k in 1..=rows {
+                    out.extend(row.iter().map(|p| {
+                        let mut p = p.clone();
+                        p.translate(0.0, k as f32 * last.h);
+                        p
+                    }));
+                }
+            }
+            out.retain(|p| !matches!(p, Placed::Image { rect, .. } if !rect.intersects(&part)));
+        }
+    }
+    out
 }
 
 /// A cell's table style parts.

@@ -22792,8 +22792,8 @@ fn a_split_merge_stretched_continuation_picture_refits_to_the_shortened_clip() {
 
 mod shape_alpha;
 
-/// A row with a background picture split over two pages: each part draws its own piece of the
-/// picture inside its own part of the cell, and the text moving on starts at the continuation's
+/// A row with a background picture split over two pages: each part draws the picture inside its
+/// own part of the cell, and the text moving on starts at the continuation's
 /// top (the picture is the cell's background, not content moving on with the text).
 #[test]
 fn a_split_cells_background_picture_is_drawn_on_both_parts() {
@@ -22817,6 +22817,126 @@ fn a_split_cells_background_picture_is_drawn_on_both_parts() {
         // The text starts near the top of its part of the cell.
         let first = page.items.iter().find_map(|it| if let Placed::Lines { y, .. } = it { Some(*y) } else { None }).unwrap_or(f32::MAX);
         assert!(first - clip.y < 20.0, "page {n}: text at {first}, cell at {clip:?}");
+    }
+}
+
+/// A row split over two pages whose cell has top and bottom margins and borders, with `picture`
+/// (repeat, size and alignment) as its background or else a shading: the text moves up by less
+/// than the cut, so the continuation is taller than what is left of the row below the cut. Each
+/// page's cell part and its background clip with the pictures in it (`None` without one). The
+/// expected drawing was measured in LibreOffice Writer 26.8 (an ODT cell's `style:background-image`
+/// in a row split over two pages): each part of the cell has the whole background on its own.
+fn split_cell_background(picture: Option<(wordcraft_doc::props::PictureRepeat, [f32; 2], [f32; 2])>) -> [(Rect, Option<(Rect, Vec<Rect>)>); 2] {
+    use wordcraft_doc::props::{Border, Borders, CellPicture};
+    let mut d = Document::new();
+    let mut t = wordcraft_doc::Table::new(1, 1, 200.0);
+    t.props.style = None;
+    let media = d.add_media(vec![0u8; 8], "png");
+    let cell = &mut t.rows[0].cells[0];
+    cell.props.margins = Some([12.0, 5.0, 12.0, 5.0]);
+    let edge = Some(Border::single(3.0));
+    cell.props.borders = Some(Borders { top: edge, bottom: edge, left: edge, right: edge, ..Default::default() });
+    match picture {
+        Some((repeat, size, align)) => cell.props.picture = Some(Box::new(CellPicture { media, size, repeat, align })),
+        None => cell.props.shading = Some(SPLIT_SHADE),
+    }
+    cell.blocks = (0..35).map(|i| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&format!("Line {i}"), Default::default()))).collect();
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t)), wordcraft_doc::para_block(wordcraft_doc::Paragraph::new())];
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 2, "the row splits once");
+    let part = |page: &crate::Page| {
+        let area = page.items.iter().find_map(|it| if let Placed::Cell { rect, .. } = it { Some(*rect) } else { None }).expect("cell part");
+        let clip = page.items.iter().find_map(|it| match it {
+            Placed::Clip { rect, items, .. } => {
+                Some((*rect, items.iter().filter_map(|i| if let Placed::Image { rect, .. } = i { Some(*rect) } else { None }).collect()))
+            }
+            Placed::Fill { rect, color } if *color == SPLIT_SHADE => Some((*rect, Vec::new())),
+            _ => None,
+        });
+        (area, clip)
+    };
+    [part(&l.pages[0]), part(&l.pages[1])]
+}
+
+const SPLIT_SHADE: wordcraft_doc::props::Rgb = wordcraft_doc::props::Rgb(200, 220, 240);
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.05
+}
+
+/// The continuation of a split cell is taller than the rest of the row below the cut; its shading
+/// covers all of it.
+#[test]
+fn a_split_cells_shading_covers_the_continuation() {
+    let [(area1, _), (area2, fill)] = split_cell_background(None);
+    let (fill, _) = fill.expect("shading on the continuation");
+    assert!(near(fill.y, area2.y) && near(fill.bottom(), area2.bottom()), "{fill:?} vs {area2:?}");
+    assert!(area1.h > 0.0);
+}
+
+/// A stretched background picture is stretched over each part of the split cell on its own, as
+/// LibreOffice Writer draws it: the whole picture on either page, down to the cell's bottom
+/// (the continuation used to show only the rest of it, which stopped short of its bottom).
+#[test]
+fn a_split_cells_stretched_picture_fills_each_part() {
+    use wordcraft_doc::props::PictureRepeat;
+    let parts = split_cell_background(Some((PictureRepeat::Stretch, [30.0, 6.0], [0.0, 0.0])));
+    for (n, (area, clip)) in parts.into_iter().enumerate() {
+        let (clip, images) = clip.expect("background picture");
+        assert!(near(clip.y, area.y) && near(clip.h, area.h), "page {n}: {clip:?} vs {area:?}");
+        assert_eq!(images.len(), 1, "page {n}");
+        let image = images[0];
+        assert!(near(image.y, clip.y) && near(image.h, clip.h) && near(image.x, clip.x) && near(image.w, clip.w), "page {n}: {image:?} in {clip:?}");
+    }
+}
+
+/// Tiles start again at the top of each part of the split cell and reach its bottom, as
+/// LibreOffice Writer draws them.
+#[test]
+fn a_split_cells_tiles_start_again_in_each_part() {
+    use wordcraft_doc::props::PictureRepeat;
+    let tile = [190.0, 5.0];
+    for (n, (_, clip)) in split_cell_background(Some((PictureRepeat::Tile, tile, [0.0, 0.0]))).into_iter().enumerate() {
+        let (clip, tiles) = clip.expect("background picture");
+        assert!(tiles.len() > 1 && tiles.iter().all(|r| near(r.w, tile[0]) && near(r.h, tile[1])), "page {n}: {tiles:?}");
+        let mut rows: Vec<f32> = tiles.iter().map(|r| r.y).collect();
+        rows.sort_by(f32::total_cmp);
+        rows.dedup_by(|a, b| near(*a, *b));
+        assert!(near(rows[0], clip.y), "page {n}: the first tile is at the top of {clip:?}: {rows:?}");
+        assert!(rows.windows(2).all(|w| near(w[1] - w[0], tile[1])), "page {n}: {rows:?}");
+        assert!(rows[rows.len() - 1] + tile[1] >= clip.bottom() - 0.05, "page {n}: tiles cover {clip:?}: {rows:?}");
+    }
+}
+
+/// A tile as tall as the row covers the whole cell; each part of the split cell, the
+/// continuation too (taller than the rest of the row), starts with it at its top.
+#[test]
+fn a_split_cells_single_tile_starts_again_in_the_continuation() {
+    use wordcraft_doc::props::PictureRepeat;
+    let [(area1, _), (area2, _)] = split_cell_background(None);
+    // The two parts together are taller than the row, which this tile covers.
+    let tall = area1.h + area2.h - 1.0;
+    let [(_, clip1), (_, clip2)] = split_cell_background(Some((PictureRepeat::Tile, [210.0, tall], [0.0, 0.0])));
+    let ((clip1, tiles1), (clip2, tiles2)) = (clip1.expect("first part"), clip2.expect("continuation"));
+    assert_eq!(tiles1.len(), 1, "one tile covers the first part: {tiles1:?} in {clip1:?}");
+    assert!(near(tiles1[0].y, clip1.y));
+    assert!(tiles2.iter().any(|r| near(r.y, clip2.y) && r.bottom() >= clip2.bottom() - 0.05), "tile at the top of {clip2:?}: {tiles2:?}");
+}
+
+/// A picture shown once is placed in each part of the split cell by its alignment, as LibreOffice
+/// Writer draws it: at the top of each part, or at the bottom right of each part.
+#[test]
+fn a_split_cells_picture_shown_once_is_placed_in_each_part() {
+    use wordcraft_doc::props::PictureRepeat;
+    for (size, align) in [([30.0, 2000.0], [0.0, 0.0]), ([30.0, 20.0], [1.0, 1.0])] {
+        for (n, (_, clip)) in split_cell_background(Some((PictureRepeat::None, size, align))).into_iter().enumerate() {
+            let (clip, images) = clip.expect("background picture");
+            assert_eq!(images.len(), 1, "page {n}");
+            let image = images[0];
+            assert!(near(image.h, size[1]) && near(image.w, size[0]), "page {n}: {image:?}");
+            let (want_x, want_y) = (clip.x + (clip.w - size[0]) * align[0], clip.y + (clip.h - size[1]) * align[1]);
+            assert!(near(image.x, want_x) && near(image.y, want_y), "page {n}, align {align:?}: {image:?} in {clip:?}");
+        }
     }
 }
 
