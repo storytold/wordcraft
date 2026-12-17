@@ -589,7 +589,7 @@ impl<'a> Flow<'a> {
 
     /// The space before the paragraph, after the one between it and the previous paragraph is
     /// settled: same-style contextual spacing removes it, or subtracts the previous paragraph's
-    /// after-space from the merged gap (ISO/IEC 29500-1 §17.3.1.9).
+    /// after-space from the merged gap (ISO/IEC 29500-1 Â§17.3.1.9).
     fn gap_before(&self, ctx: &Ctx, pb: &mut PageBuilder, broke_before: bool) -> f32 {
         let mut before = self.pl.rp.space_before;
         let prev_para = pb.prev.clone();
@@ -697,11 +697,21 @@ impl<'a> Flow<'a> {
         let mut need = height
             + if kept_next {
                 let prev = PrevGap::of(rp, self.label.is_some());
+                // A table starts below the paragraph's space after; paragraphs merge their spacing.
+                let gap = match ctx.doc.body.get(self.block + 1).map(|b| &**b) {
+                    Some(Block::Table(_)) => rp.space_after,
+                    Some(Block::Para(next)) => {
+                        let nrp = ctx.doc.styles.resolve_para(&next.props);
+                        let (after, before) = settle_gap(&prev, nrp.space_before, &nrp, false, ctx.doc.settings.sum_paragraph_spacing);
+                        after + before
+                    }
+                    _ => 0.0,
+                };
                 // The whole chain, not just its next eight paragraphs: one that fits on a page
                 // moves over whole rather than leaving its first paragraph at the bottom (#6593
                 // review). `available` is the room left under this paragraph for a splittable first
                 // kept row.
-                let page_room = PageRoom { column_height: room, available: Some((pb.bottom + 0.01 - (pb.y + height)).max(0.0)) };
+                let page_room = PageRoom { column_height: room, available: Some((pb.bottom + 0.01 - (pb.y + height + gap)).max(0.0)) };
                 next_first_line(ctx, self.block, self.laid_width, prev, pb.next_starts_page, &mut ctx.counters.clone(), page_room)
             } else {
                 0.0
@@ -1176,7 +1186,7 @@ impl<'a> Flow<'a> {
     }
 
     /// The first piece's lines end at `l1` on this page. Floats anchored past them, on the next
-    /// page, though [`anchor_floats`] thought they would fit here (footnotes, widow control…),
+    /// page, though [`anchor_floats`] thought they would fit here (footnotes, widow controlâ€¦),
     /// are held back after all, once; and those held back whose anchor came back once they were
     /// out of the way are placed here as before, with the text wrapping around them rather than
     /// over it (before the notes of these lines are kept: the wrap can push their references on).
@@ -1424,7 +1434,7 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
 }
 
 /// Whether `range` of `p`'s text holds nothing but zero-width markers (bookmarks, field and
-/// control boundaries…), or nothing at all: a line of them takes no room after a page break.
+/// control boundariesâ€¦), or nothing at all: a line of them takes no room after a page break.
 pub(crate) fn only_markers(p: &Paragraph, range: std::ops::Range<usize>) -> bool {
     let Some(text) = p.text.get(range.clone()) else { return false };
     text.char_indices().all(|(i, c)| c == wordcraft_doc::para::OBJ && p.object_at(range.start + i).is_some_and(InlineObject::is_marker))
@@ -1584,7 +1594,7 @@ impl PrevGap {
 }
 
 /// Settle the vertical spacing between `prev` and a following paragraph (`rp`, `listed`): returns
-/// `(after_kept, before_kept)` — how much of `prev.after` stays below the previous paragraph and
+/// `(after_kept, before_kept)` â€” how much of `prev.after` stays below the previous paragraph and
 /// how much of `before` is added before the next one.
 fn settle_gap(prev: &PrevGap, mut before: f32, rp: &wordcraft_doc::resolve::ResolvedPara, listed: bool, sum_spacing: bool) -> (f32, f32) {
     let mut after = prev.after;
@@ -1617,10 +1627,10 @@ fn settle_gap(prev: &PrevGap, mut before: f32, rp: &wordcraft_doc::resolve::Reso
 }
 
 /// The room the paragraphs after `block` need on the page for keep with next: enough of the
-/// next one to start there — its first line, two of its lines with widow/orphan control (it
+/// next one to start there â€” its first line, two of its lines with widow/orphan control (it
 /// doesn't leave a single line at the bottom of a page; it moves over whole instead), all three
 /// of a three-line one under that control (two would leave a widow), or all
-/// of it under keep lines together — or all of it and what it keeps with in turn when it is
+/// of it under keep lines together â€” or all of it and what it keeps with in turn when it is
 /// kept with the next too (a chain moves together in Word), to the end of the chain or `room`,
 /// whichever comes first: a chain taller than a page is not carried over (#6593). Word carries a
 /// kept heading over when the paragraph after it cannot start on the page (#966). `prev` is the
