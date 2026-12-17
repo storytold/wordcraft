@@ -605,7 +605,8 @@ fn a_cells_picture_shown_once_or_tiled_is_laid_out_again_where_the_row_grows() {
 
 #[test]
 fn a_last_row_kept_to_the_page_ends_as_low_as_its_closing_border_still_paints_there() {
-    // The table's last row: its room below holds its 5 pt bottom border. Its text ends at 645 pt of 648; the border's
+    // The table's last row: its room below holds its 5 pt bottom border, which needs no more (close). Its text ends
+    // at 645 pt of 648; the border's
     // line can be at 645.5 pt, its stroke ending on the page, so the row is cut to the page there.
     use crate::table::{CellPart, MergeEdges, RowLayout, kept_to_page};
     let row = RowLayout {
@@ -614,7 +615,7 @@ fn a_last_row_kept_to_the_page_ends_as_low_as_its_closing_border_still_paints_th
         items: Vec::new(),
         bottom: 5.0,
         cells: vec![CellPart { top: 0.0, items: 0..0, content: 0..0, end: Some(640.0), align: None }],
-        merge: MergeEdges { least: 700.0, close: 5.0, reach: 2.5, last: true, ..Default::default() },
+        merge: MergeEdges { least: 700.0, close: 0.0, reach: 2.5, ..Default::default() },
     };
     let kept = kept_to_page(&row, 648.0).expect("cut to the page");
     assert!((kept.height - 645.5).abs() < 0.01, "{}", kept.height);
@@ -664,6 +665,26 @@ fn a_triple_border_closing_a_split_row_keeps_clear_of_its_last_line() {
     assert!(gap >= reach - 0.01, "the border's line is {gap} below the text, its upper line reaches {reach} above it");
 }
 
+#[test]
+fn a_triple_border_closing_a_split_last_row_keeps_clear_of_its_last_line() {
+    // As above with the table's last row split: its room below holds the border's width, and the part keeps the room
+    // the border paints beyond that too.
+    use wordcraft_doc::props::{BorderStyle, Borders};
+    let triple = Border { color: Some(wordcraft_doc::Rgb(0, 0, 255)), width: 4.0, style: BorderStyle::Triple, ..Default::default() };
+    let mut d = Document::from_text("");
+    let mut t = Table::new(2, 1, 400.0);
+    t.props.style = None;
+    t.props.borders = Some(Borders { bottom: Some(triple), between: Some(coloured(0, 160, 0, 0.5)), ..Default::default() });
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(exact_line("row one"))];
+    t.rows[1].cells[0].blocks = (0..45).map(|i| wordcraft_doc::para_block(exact_line(&format!("line {i}")))).collect();
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2);
+    let blue = page_rules(&l, 0).iter().rev().find(|r| r.1.color == triple.color).map(|r| r.0).expect("the closing border");
+    let reach = crate::table::border_axis_outset(&triple, 1.0);
+    let gap = blue - lowest_line(&l, 0, blue);
+    assert!(gap >= reach - 0.01, "the border's line is {gap} below the text, its upper line reaches {reach} above it");
+}
 #[test]
 fn a_cell_aligned_in_a_row_opened_at_a_page_top_is_aligned_over_the_taller_row() {
     // Opening adds 6 pt above the text: the alignment's height grows with the row while its offset stays, so a split
