@@ -8899,3 +8899,156 @@ fn dml_coordinate_profile_branch_decision_table() {
         }
     }
 }
+
+#[test]
+fn alternate_content_coverage_note_names_skipping_checks() {
+    let mut doc = Doc::minimal();
+    doc.set_document(
+        r#"<w:p><mc:AlternateContent><mc:Choice Requires="w"><w:r><w:t>a</w:t></w:r></mc:Choice><mc:Fallback><w:r><w:t>b</w:t></w:r></mc:Fallback></mc:AlternateContent></w:p>"#,
+    );
+    let report = validate(&doc);
+    assert_eq!(report.verdict, Verdict::Pass, "{:?}", report.findings);
+    let expected = "word/document.xml contains an element treated as mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
+    assert!(
+        report.coverage_notes.iter().any(|note| note == expected),
+        "expected scoped AlternateContent coverage note, got: {:?}",
+        report.coverage_notes
+    );
+    assert!(
+        !report.coverage_notes.iter().any(|note| note.contains("its contents were skipped")),
+        "coverage note must not claim contents were skipped wholesale: {:?}",
+        report.coverage_notes
+    );
+}
+
+#[test]
+fn dml_coordinate_fallback_finding_and_alternate_content_note_agree() {
+    let expected_note = "word/document.xml contains an element treated as mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
+
+    // Leading mc:Fallback carrying fractional DML geometry produces DML-COORDINATE Error findings
+    // from the branch contents alongside the scoped coverage note.
+    let mut leading_fallback = Doc::minimal();
+    leading_fallback.set(
+        "word/document.xml",
+        document_xml(
+            r#"<w:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:r><mc:AlternateContent><mc:Fallback><w:drawing><wp:inline><wp:extent cx="100" cy="100"/><wp:docPr id="1" name="Shape"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr><a:custGeom><a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:arcTo wR="407.666666666667" hR="407.666666666667" stAng="0" swAng="cd4"/></a:path></a:pathLst></a:custGeom></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Fallback></mc:AlternateContent></w:r></w:p>"#,
+        ),
+    );
+    let leading_report = validate(&leading_fallback);
+    assert_eq!(leading_report.verdict, Verdict::Fail, "{:?}", leading_report.findings);
+    let leading_dml: Vec<_> =
+        leading_report.findings.iter().filter(|f| f.rule == "DML-COORDINATE" && f.part.as_deref() == Some("word/document.xml")).collect();
+    assert_eq!(leading_dml.len(), 2, "{leading_dml:?}");
+    assert!(leading_dml.iter().all(|f| f.severity == Severity::Error && f.evidence == Evidence::Observed), "{leading_dml:?}");
+    assert!(leading_report.coverage_notes.iter().any(|note| note == expected_note), "{:?}", leading_report.coverage_notes);
+    assert!(!leading_report.coverage_notes.iter().any(|note| note.contains("its contents were skipped")), "{:?}", leading_report.coverage_notes);
+
+    // Calibration fixture 29 (fractional DML geometry in mc:Fallback behind a supported mc:Choice)
+    // likewise emits DML-COORDINATE findings alongside the scoped coverage note.
+    let fixture_report = validate_bytes(include_bytes!("../../corpus/calibration/29-dml-fallback-fractional.docx"));
+    assert_eq!(fixture_report.verdict, Verdict::Pass, "{:?}", fixture_report.findings);
+    let fixture_dml: Vec<_> =
+        fixture_report.findings.iter().filter(|f| f.rule == "DML-COORDINATE" && f.part.as_deref() == Some("word/document.xml")).collect();
+    assert_eq!(fixture_dml.len(), 2, "{fixture_dml:?}");
+    assert!(fixture_dml.iter().all(|f| f.severity == Severity::Warning && f.evidence == Evidence::Observed), "{fixture_dml:?}");
+    assert!(fixture_report.coverage_notes.iter().any(|note| note == expected_note), "{:?}", fixture_report.coverage_notes);
+    assert!(!fixture_report.coverage_notes.iter().any(|note| note.contains("its contents were skipped")), "{:?}", fixture_report.coverage_notes);
+}
+
+#[test]
+fn entity_mc_namespace_style_num_id_and_alternate_content_note_coexist() {
+    let build_doc = |mc_binding: &str| {
+        let mut d = Doc::minimal();
+        d.set("[Content_Types].xml", content_types_xml(&[], &[("/word/numbering.xml", CT_NUMBERING), ("/word/styles.xml", CT_STYLES)]));
+        d.set(
+            "word/numbering.xml",
+            format!(
+                r#"<?xml version="1.0"?><w:numbering xmlns:w="{W_NS}"><w:abstractNum w:abstractNumId="0"/><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+            ),
+        );
+        d.set(
+            "word/styles.xml",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE w:styles [<!ENTITY mcns "{MC_NS}">]><w:styles xmlns:w="{W_NS}" xmlns:mc="{mc_binding}"><w:style w:type="paragraph" w:styleId="List"><w:pPr><mc:AlternateContent><mc:Choice Requires="w"><w:numPr><w:numId w:val="99"/></w:numPr></mc:Choice></mc:AlternateContent><w:numPr><w:numId w:val="98"/></w:numPr></w:pPr></w:style></w:styles>"#
+            ),
+        );
+        d.set_doc_rels(concat!(
+            r#"<Relationship Id="rN" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>"#,
+            r#"<Relationship Id="rS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
+        ));
+        d
+    };
+
+    // Entity-valued xmlns:mc="&mcns;" is unresolved for the auxiliary styles parser, so
+    // NUM-DANGLING reports both the post-block reference (98) and the branch-only reference (99).
+    let entity_report = validate(&build_doc("&mcns;"));
+    let entity_num: Vec<&Finding> =
+        entity_report.findings.iter().filter(|f| f.rule == "NUM-DANGLING" && f.part.as_deref() == Some("word/styles.xml")).collect();
+    assert_eq!(entity_num.len(), 2, "auxiliary styles parser reports both 98 and branch-only 99: {:?}", entity_report.findings);
+    assert!(entity_num.iter().any(|f| f.message.contains("98")), "{entity_num:?}");
+    assert!(entity_num.iter().any(|f| f.message.contains("99")), "{entity_num:?}");
+
+    // Control with the literal MC URI binding: auxiliary styles parser suppresses the resolved
+    // mc:AlternateContent branch, so NUM-DANGLING reports only 98.
+    let literal_report = validate(&build_doc(MC_NS));
+    let literal_num: Vec<&Finding> =
+        literal_report.findings.iter().filter(|f| f.rule == "NUM-DANGLING" && f.part.as_deref() == Some("word/styles.xml")).collect();
+    assert_eq!(literal_num.len(), 1, "literal MC URI binding suppresses branch-only 99: {:?}", literal_report.findings);
+    assert!(literal_num[0].message.contains("98"), "{}", literal_num[0].message);
+    assert!(!literal_num.iter().any(|f| f.message.contains("99")), "{literal_num:?}");
+
+    // The main-scan-scoped coverage note coexists with the auxiliary NUM-DANGLING finding without
+    // contradicting it.
+    let expected_note = "word/styles.xml contains an element treated as mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
+    assert!(
+        entity_report.coverage_notes.iter().any(|note| note == expected_note),
+        "entity binding expected main-scan-scoped note, got: {:?}",
+        entity_report.coverage_notes
+    );
+    assert!(
+        literal_report.coverage_notes.iter().any(|note| note == expected_note),
+        "literal binding expected main-scan-scoped note, got: {:?}",
+        literal_report.coverage_notes
+    );
+    assert!(!entity_report.coverage_notes.iter().any(|note| note.contains("its contents were skipped")), "{:?}", entity_report.coverage_notes);
+    assert!(!literal_report.coverage_notes.iter().any(|note| note.contains("its contents were skipped")), "{:?}", literal_report.coverage_notes);
+}
+
+#[test]
+fn unresolved_non_mc_alternate_content_note_uses_treated_as_wording() {
+    let build_doc = |x_binding: &str| {
+        let mut d = Doc::minimal();
+        d.set(
+            "word/document.xml",
+            format!(
+                r#"<?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY ns "urn:other">]><w:document xmlns:w="{W_NS}" xmlns:x="{x_binding}"><w:body><w:p><x:AlternateContent><w:r><w:t>a</w:t></w:r></x:AlternateContent></w:p></w:body></w:document>"#
+            ),
+        );
+        d
+    };
+
+    // Control with the literal non-MC URI: the resolved namespace is not MC, so no
+    // AlternateContent coverage note fires.
+    let literal_report = validate(&build_doc("urn:other"));
+    assert!(
+        !literal_report.coverage_notes.iter().any(|note| note.contains("AlternateContent")),
+        "literal non-MC URI must not emit an AlternateContent note, got: {:?}",
+        literal_report.coverage_notes
+    );
+
+    // Entity-valued xmlns:x="&ns;" leaves the namespace unresolved even though &ns; expands to
+    // non-MC "urn:other". The main scan conservatively treats x:AlternateContent as MC and emits
+    // the note with the "an element treated as mc:AlternateContent" wording.
+    let entity_report = validate(&build_doc("&ns;"));
+    let expected_note = "word/document.xml contains an element treated as mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing";
+    assert!(
+        entity_report.coverage_notes.iter().any(|note| note == expected_note),
+        "unresolved non-MC AlternateContent expected treated-as note, got: {:?}",
+        entity_report.coverage_notes
+    );
+    assert!(
+        !entity_report.coverage_notes.iter().any(|note| note.contains("contains mc:AlternateContent")),
+        "coverage note must not overstate unresolved non-MC element as mc:AlternateContent: {:?}",
+        entity_report.coverage_notes
+    );
+}

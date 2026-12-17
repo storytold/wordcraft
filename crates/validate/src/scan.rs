@@ -1628,7 +1628,9 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
             fld_max_open: None,
         });
         if !state.alt_noted {
-            acc.note(format!("{part} contains mc:AlternateContent; its contents were skipped"));
+            acc.note(format!(
+                "{part} contains an element treated as mc:AlternateContent; the main XML scan skipped its branch contents for checks including relationship references, content-part types, structure and pairing"
+            ));
             state.alt_noted = true;
         }
         if let Some(f) = state.frames.last_mut()
