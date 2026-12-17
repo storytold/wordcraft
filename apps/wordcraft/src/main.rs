@@ -385,6 +385,9 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
         templates_dir: wordcraft_control_key::settings_dir().map(|d| d.join("Templates")),
         make_default_app,
         intake: Some(intake),
+        // The primary selection, the mouse selection a middle click pastes on Linux (#1934).
+        #[cfg(all(unix, not(target_os = "macos")))]
+        primary_selection_text: Some(Box::new(primary::text)),
         #[cfg(all(unix, not(target_os = "macos")))]
         set_primary_text: Some(Box::new(primary::set)),
         ..Default::default()

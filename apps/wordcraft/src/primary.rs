@@ -38,3 +38,14 @@ pub fn set(text: &str) -> bool {
         }
     })
 }
+
+/// The primary selection's (mouse selection) text, for a middle click paste (#1934). arboard
+/// reads it over X11 when the compositor has no data-control protocol, so this works on plain
+/// X11 sessions too. `None` when there is nothing there, or it is too large to be pasted.
+pub fn text() -> Option<String> {
+    use arboard::{GetExtLinux, LinuxClipboardKind};
+
+    let mut clipboard = arboard::Clipboard::new().ok()?;
+    let text = clipboard.get().clipboard(LinuxClipboardKind::Primary).text().ok()?;
+    (text.len() <= MAX_PRIMARY_BYTES).then_some(text)
+}
