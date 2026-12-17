@@ -9,11 +9,17 @@ pub(super) struct SegKey {
     pub(super) complex: bool,
     /// Odd bidi level: shaped right to left.
     pub(super) rtl: bool,
+    /// Fallback face keeps a Times New Roman twin's line height because Times New Roman covers the character.
+    pub(super) twin_height: bool,
 }
 
 impl SegKey {
     pub(super) fn same(&self, o: &SegKey) -> bool {
-        self.face.map(|f| f.id()) == o.face.map(|f| f.id()) && self.small == o.small && self.complex == o.complex && self.rtl == o.rtl
+        self.face.map(|f| f.id()) == o.face.map(|f| f.id())
+            && self.small == o.small
+            && self.complex == o.complex
+            && self.rtl == o.rtl
+            && self.twin_height == o.twin_height
     }
 }
 
@@ -149,7 +155,8 @@ pub(super) const MISSING_SANS_FONT: &str = "Calibri";
 /// Rules 2 to 4 skip a Thai font (drawn in a Thai face, #1549), a symbol font, and a font with
 /// substitutes of its own (Times New Roman is roman in every font table, and where it isn't
 /// installed Liberation Serif has its metrics; Word never meets it missing): those keep `font`,
-/// which [`wordcraft_fonts::word::resolve`] substitutes. Rules 2 and 4 also skip a fallback list
+/// which [`wordcraft_fonts::word::resolve`] substitutes. Aptos is one of these on purpose: Word would
+/// draw it per rule 4, but we draw it in the bundled Inter (docs/adr/0002-inter-default-font.md). Rules 2 and 4 also skip a fallback list
 /// (`Liberation Sans;Arial`, #5843), which its own candidates draw.
 pub(super) fn lookup_family<'f>(doc: &'f Document, font: &'f str) -> &'f str {
     lookup(doc, font, true)
@@ -274,31 +281,7 @@ fn theme_ea_face(doc: &Document, major: bool) -> Option<&str> {
             (k == key && t == kind && w == which && !face.trim().is_empty()).then_some(face)
         })
     };
-    find("face", "ea").or_else(|| {
-        let settings = craft_xml::parse(doc.passthrough.get("wordcraft:settings.orig")?).ok()?;
-        let lang = settings.child(craft_xml::Local("themeFontLang"))?.attr_local("eastAsia")?;
-        find("script", theme_ea_script(lang)?)
-    })
-}
-
-/// The East Asian scripts used by theme font entries. An explicit script takes precedence
-/// over the language's usual script, including Traditional Chinese outside Taiwan/Hong Kong.
-fn theme_ea_script(lang: &str) -> Option<&'static str> {
-    let mut parts = lang.trim().split(['-', '_']);
-    let language = parts.next()?;
-    let rest: Vec<_> = parts.collect();
-    if let Some(script) = rest.iter().find_map(|p| ["Hans", "Hant", "Jpan", "Hang"].into_iter().find(|s| s.eq_ignore_ascii_case(p))) {
-        return Some(script);
-    }
-    if language.eq_ignore_ascii_case("ja") {
-        Some("Jpan")
-    } else if language.eq_ignore_ascii_case("ko") {
-        Some("Hang")
-    } else if language.eq_ignore_ascii_case("zh") {
-        Some(if rest.iter().any(|p| ["TW", "HK", "MO"].iter().any(|r| r.eq_ignore_ascii_case(p))) { "Hant" } else { "Hans" })
-    } else {
-        None
-    }
+    find("face", "ea").or_else(|| find("script", doc.settings.theme_ea_script.as_deref()?))
 }
 
 /// The East Asian font effective for a run (`w:eastAsiaTheme` takes precedence over `w:eastAsia`,

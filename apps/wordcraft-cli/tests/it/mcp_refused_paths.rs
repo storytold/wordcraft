@@ -9,9 +9,9 @@ fn tool_call(id: u32, name: &str, path: &str) -> String {
     serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": {"path": path}}}).to_string()
 }
 
-/// `path` as the log shows it: without Windows' `\\?\` prefix.
+/// `path` as the log shows it: without Windows' `\\?\` prefix, escaped (`\\` for a backslash).
 fn shown(path: &std::path::Path) -> String {
-    path.to_string_lossy().trim_start_matches(r"\\?\").to_string()
+    path.to_string_lossy().trim_start_matches(r"\\?\").escape_debug().to_string()
 }
 
 #[test]
@@ -45,7 +45,7 @@ fn a_refused_path_is_logged_once_with_its_resolved_form() {
     assert_eq!(logged.len(), calls.len(), "one line per refused request: {stderr}");
     let line = logged[0];
     assert!(line.contains("outside the read root"), "{line}");
-    assert!(line.contains(&given), "the path as given: {line}");
+    assert!(line.contains(&given.escape_debug().to_string()), "the path as given: {line}");
     assert!(line.contains(&format!("(resolved: {resolved})")), "the path as resolved: {line}");
     if let Some((_, expected)) = &link {
         assert!(logged[1].contains("outside the write root") && logged[1].contains(expected), "the entry a write would replace: {}", logged[1]);
@@ -98,10 +98,11 @@ fn pictures_outside_the_root_log_nothing() {
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// Runs `wordcraft-cli mcp` with `roots`, sends `calls`, and returns its stdout and stderr.
+/// Runs `wordcraft-cli mcp` with `roots`, without the suite's AI-MCP flag (an open window would
+/// serve the calls), sends `calls`, and returns its stdout and stderr.
 fn serve(roots: &[(&str, &std::path::Path)], calls: &[String]) -> (String, String) {
     let mut cli = Command::new(env!("CARGO_BIN_EXE_wordcraft-cli"));
-    cli.arg("mcp");
+    cli.arg("mcp").env("CRAFT_FLAGS", "-AI-MCP");
     for (flag, dir) in roots {
         cli.arg(flag).arg(dir);
     }
