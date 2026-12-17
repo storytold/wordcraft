@@ -301,11 +301,12 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
     acc.add(&crate::PKG_NOT_ZIP, None, "the input is not a readable zip archive".to_string());
 }
 
-/// What the entry loop produced. Its notes and incompleteness are held back so a load that is
-/// discarded leaves no trace in the report.
+/// What the entry loop produced. Its notes go straight to the accumulator as they occur, so the
+/// memory they take is bounded by the note cap, not by the entry count. `noted` records that the
+/// loop emitted at least one; a clean pass emits none, which is what the admission requires.
 struct Loaded {
     entries: Vec<Entry>,
-    held_messages: Vec<String>,
+    noted: bool,
     held_incomplete: bool,
     /// An entry that failed to open could not be named at all.
     unknown_unreadable: bool,
@@ -332,10 +333,10 @@ struct Counters {
 }
 
 /// Load the reader entries at `order` (reader indices) into the package model, in that order.
-fn load_entries(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, order: &[usize], limits: &crate::Limits) -> Loaded {
+fn load_entries(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, order: &[usize], limits: &crate::Limits, acc: &mut Acc) -> Loaded {
     observation_contract! {
         rules: "-";
-        collections: "type.Vec*3";
+        collections: "type.Vec*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -343,7 +344,7 @@ fn load_entries(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, order: &[usize], limit
     }
 
     let mut entries = Vec::new();
-    let mut messages = Vec::new();
+    let mut noted = false;
     let mut incomplete = false;
     let mut counters = Counters::default();
     let mut total: u64 = 0;
@@ -360,7 +361,8 @@ fn load_entries(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, order: &[usize], limit
                     Some(n) => format!("entry {i} ({n})"),
                     None => format!("entry {i}"),
                 };
-                messages.push(format!("{described} could not be read from the archive and was not checked"));
+                noted = true;
+                acc.note(format!("{described} could not be read from the archive and was not checked"));
                 incomplete = true;
                 match name {
                     // A directory entry: never register it as a part (the readable path skips
@@ -389,13 +391,15 @@ fn load_entries(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, order: &[usize], limit
         }
         let size = f.size();
         if size > limits.part_bytes {
-            messages.push(format!("part {name} is larger than the {}-byte per-part limit and was not checked", limits.part_bytes));
+            noted = true;
+            acc.note(format!("part {name} is larger than the {}-byte per-part limit and was not checked", limits.part_bytes));
             incomplete = true;
             entries.push(blank_entry(name, false));
             continue;
         }
         if total.saturating_add(size) > limits.total_bytes {
-            messages.push(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
+            noted = true;
+            acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
             incomplete = true;
             entries.push(blank_entry(name, false));
             continue;
@@ -406,13 +410,15 @@ fn load_entries(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, order: &[usize], limit
         match (&mut f).take(read_cap.saturating_add(1)).read_to_end(&mut buf) {
             Ok(_) if buf.len() as u64 > limits.part_bytes => {
                 total = total.saturating_add(buf.len() as u64);
-                messages.push(format!("part {name} decompresses past the {}-byte per-part limit and was not checked", limits.part_bytes));
+                noted = true;
+                acc.note(format!("part {name} decompresses past the {}-byte per-part limit and was not checked", limits.part_bytes));
                 incomplete = true;
                 entries.push(blank_entry(name, false));
             }
             Ok(_) if total.saturating_add(buf.len() as u64) > limits.total_bytes => {
                 total = total.saturating_add(buf.len() as u64);
-                messages.push(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
+                noted = true;
+                acc.note(format!("part {name} would take the package past the {}-byte total limit and was not checked", limits.total_bytes));
                 incomplete = true;
                 entries.push(blank_entry(name, false));
             }
@@ -431,14 +437,15 @@ fn load_entries(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, order: &[usize], limit
                 total = total.saturating_add(buf.len() as u64);
                 // Any part whose content could not be read leaves the run INCOMPLETE: a check that
                 // depended on it could not run. (This subsumes the old main-part special case.)
-                messages.push(format!("part {name} could not be decompressed and was not checked"));
+                noted = true;
+                acc.note(format!("part {name} could not be decompressed and was not checked"));
                 incomplete = true;
                 entries.push(blank_entry(name, false));
             }
         }
     }
     counters.total = total;
-    Loaded { entries, held_messages: messages, held_incomplete: incomplete, unknown_unreadable, counters }
+    Loaded { entries, noted, held_incomplete: incomplete, unknown_unreadable, counters }
 }
 
 /// Load a zip into the package model. Returns `None` only when the input is not a readable zip
@@ -451,7 +458,7 @@ fn load_entries(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, order: &[usize], limit
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*7,field.held_messages*1,field.incomplete*5,field.read_order*1,field.rels*1,parser.parse_content_types*1,type.Vec*1";
+        collections: "field.bytes*1,field.entries*7,field.incomplete*5,field.read_order*1,field.rels*1,parser.parse_content_types*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -483,15 +490,12 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     // pass's output unchanged, so the fallback is a prefix of the same pass: no retry, no second
     // `total`, no probe.
     let base_order: Vec<usize> = (0..limit).collect();
-    let loaded = load_entries(&mut zip, &base_order, &limits);
+    let loaded = load_entries(&mut zip, &base_order, &limits, acc);
     let plan = plan.filter(|p| admit_twins(&mut zip, p, &loaded, &limits));
     let mut entries = loaded.entries;
     if let Some(p) = &plan {
         entries = canonical_entries(entries, &p.read_order);
         acc.set_twin_groups(p.counts.len());
-    }
-    for note in loaded.held_messages {
-        acc.note(note);
     }
     if loaded.held_incomplete {
         acc.set_incomplete();
@@ -2715,7 +2719,7 @@ fn plain_footer(bytes: &[u8]) -> Option<usize> {
 fn admit_twins(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, plan: &TwinPlan<'_>, loaded: &Loaded, limits: &crate::Limits) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.entries*4,field.held_messages*1,field.read_order*1,type.Vec*1";
+        collections: "field.entries*4,field.read_order*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed";
         fallback: "not an exact-twin package: the directory is read as before";
@@ -2726,7 +2730,7 @@ fn admit_twins(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, plan: &TwinPlan<'_>, lo
     let c = &loaded.counters;
     // The pass must have been clean: nothing failed, skipped or was cut off, and every key has an
     // entry at its own reader index.
-    if c.unnamed || loaded.held_incomplete || !loaded.held_messages.is_empty() || loaded.entries.len() != keys || plan.read_order.len() != keys {
+    if c.unnamed || loaded.held_incomplete || loaded.noted || loaded.entries.len() != keys || plan.read_order.len() != keys {
         return false;
     }
     let allowance = limits.total_bytes / 4;
