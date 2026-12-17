@@ -799,17 +799,10 @@ impl<'a> Flow<'a> {
         }
         let (Some(first), Some(last)) = (self.pl.lines.get(l0), self.pl.lines.last()) else { return fit.l1 };
         let tail = last.top + last.height - first.top + rooms.bottom;
-        let need = tail
-            + gap_after(ctx, self.block, rp, self.label.is_some())
-            + next_first_line(
-                ctx,
-                self.block,
-                self.laid_width,
-                0,
-                pb.next_starts_page,
-                &mut ctx.counters.clone(),
-                PageRoom { column_height: column, available: None },
-            );
+        let gap = gap_after(ctx, self.block, rp, self.label.is_some());
+        // The room left below the tail and gap, as `keep_together` passes it.
+        let room = PageRoom { column_height: column, available: Some((pb.bottom + 0.01 - (pb.y + tail + gap)).max(0.0)) };
+        let need = tail + gap + next_first_line(ctx, self.block, self.laid_width, 0, pb.next_starts_page, &mut ctx.counters.clone(), room);
         // A need no column can hold is left alone, as `keep_together` leaves it.
         if pb.y + need <= pb.bottom + 0.01 || need > column + 0.01 {
             return fit.l1;
