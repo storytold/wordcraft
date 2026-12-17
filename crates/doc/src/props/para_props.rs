@@ -407,6 +407,14 @@ pub struct ParaProps {
     pub space_before: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub space_after: Option<f32>,
+    /// Space before in lines (`w:beforeLines`, stored by Word in hundredths). A non-zero value
+    /// wins over `space_before`; one line is 12 pt, or the line pitch of a document grid with
+    /// lines. `Some(0.0)` cancels an inherited value. Written by WPS Office and East Asian Word.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_before_lines: Option<f32>,
+    /// Space after in lines (`w:afterLines`), like `space_before_lines`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_after_lines: Option<f32>,
     /// HTML-style automatic space before (`w:beforeAutospacing`): 14 pt, none at the top of the
     /// document or of a table cell, and collapsing with the space after the paragraph above.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -506,6 +514,11 @@ pub struct ParaProps {
     /// file (not laid out yet); Word sizes a line by it, so dropping it changes Word's pages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_alignment: Option<TextAlignment>,
+    /// A list item's paragraph after its first (or a list header's), with no number of its own,
+    /// at this list level (0..=8): formats with list items (ODT, HTML, Markdown) keep it in the
+    /// item. Set only directly, never by a style.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_item: Option<u8>,
 }
 
 impl ParaProps {
@@ -517,7 +530,8 @@ impl ParaProps {
 
     fn overlay_layout(&mut self, patch: &ParaProps) {
         overlay_fields!(self, patch; style, align, indent_left, indent_right, indent_first, indent_left_chars, indent_right_chars, indent_first_chars,
-            space_before, space_after, space_before_auto, space_after_auto, line_spacing, contextual_spacing, mirror_indents, adjust_right_indent, tabs, shading, borders);
+            space_before, space_after, space_before_lines, space_after_lines, space_before_auto, space_after_auto, line_spacing, contextual_spacing, mirror_indents,
+            adjust_right_indent, tabs, shading, borders);
     }
 
     fn overlay_pagination(&mut self, patch: &ParaProps) {
