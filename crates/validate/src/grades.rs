@@ -830,7 +830,8 @@ pub(crate) struct Acc {
     dml_coordinate_errors: usize,
     incomplete: bool,
     pub(crate) limits: Limits,
-    rule_counts: HashMap<&'static str, usize>,
+    /// A recorded count, or `None` after this rule's first overflow.
+    rule_counts: HashMap<&'static str, Option<usize>>,
     /// An entry was found whose identity could not be recovered. It could be any part, so no
     /// absence conclusion is established while this is set (see [`contracts_generated::PACKAGE_ABSENCE_RULES`]).
     unknown_unreadable: bool,
@@ -923,17 +924,17 @@ impl Acc {
         }
 
         let cap = self.limits.findings_per_rule;
-        let count = self.rule_counts.entry(rule).or_insert(0);
-        if *count >= cap {
-            if *count == cap {
-                self.incomplete = true;
-                if self.coverage.len() < self.limits.notes {
-                    self.coverage.push(format!("more than {cap} {rule} findings were found; further ones were not recorded"));
-                }
+        let count = self.rule_counts.entry(rule).or_insert(Some(0));
+        let Some(recorded) = *count else { return false };
+        if recorded >= cap {
+            *count = None;
+            self.incomplete = true;
+            if self.coverage.len() < self.limits.notes {
+                self.coverage.push(format!("more than {cap} {rule} findings were found; further ones were not recorded"));
             }
             return false;
         }
-        *count += 1;
+        *count = Some(recorded + 1);
         true
     }
 

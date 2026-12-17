@@ -1743,6 +1743,154 @@ fn collided_manifest_disagreement_without_duplicates_stays_ambiguous() {
     }
 }
 
+// These regressions generate their ZIPs from original XML and synthetic padding in the test.
+#[test]
+fn fix2_collided_manifest_duplicate_evidence_requires_a_stable_record() {
+    let mut base = Doc::minimal();
+    base.remove("word/_rels/document.xml.rels");
+    let clean = content_types_xml(&[], &[]);
+    let repeated = content_types_xml(&[("dat", "application/xml"); 2], &[]);
+    let stable = content_types_xml(&[("bin", "application/xml"); 2], &[]);
+    let mut records: Vec<_> = base.entries.iter().map(|(name, body)| Record::new(name.as_str(), 0, body)).collect();
+    records.push(Record::new("[content_types].xml", 0, &clean));
+    for i in 0..19_996 {
+        records.push(Record::new(format!("pad{i}/"), 0, b""));
+    }
+    records.push(Record::new("[content_types].xml", 0, &clean));
+    records.push(Record::new("[content_types].xml", 0, &repeated));
+    let mut order: Vec<_> = (0..records.len()).collect();
+    for (body, expected) in [(&clean, &[][..]), (&stable, &["[Content_Types].xml declares two Default entries for extension bin"][..])] {
+        records[0].body.clone_from(body);
+        let repeated_last = validate_bytes(&build_with_cd_order(&records, &order));
+        order.swap(20_000, 20_001);
+        let clean_last = validate_bytes(&build_with_cd_order(&records, &order));
+        order.swap(20_000, 20_001);
+        assert_order_invariant(&repeated_last, &clean_last, "swap only central records 20,001 and 20,002");
+        let duplicates: Vec<_> = repeated_last.findings.iter().filter(|f| f.rule == "CT-DUP-DEFAULT").map(|f| f.message.as_str()).collect();
+        assert_eq!(duplicates, expected, "only a demonstrably unique twin can prove duplicates");
+    }
+
+    // A collapsed twin that sorts first cannot spend the stable twin's declaration budget.
+    records[3].body.clone_from(&stable);
+    records[20_000] = Record::new("[Content_Types].xml", 0, &clean);
+    let over_budget = content_types_xml(&[("dat", "application/xml"); 20_000], &[]);
+    records[20_001] = Record::new("[Content_Types].xml", 0, over_budget);
+    let large_last = validate_bytes(&build_with_cd_order(&records, &order));
+    order.swap(20_000, 20_001);
+    let small_last = validate_bytes(&build_with_cd_order(&records, &order));
+    order.swap(20_000, 20_001);
+    assert_order_invariant(&large_last, &small_last, "an unproven twin cannot use up the stable twin's evidence budget");
+    assert!(large_last.findings.iter().any(|f| f.rule == "CT-DUP-DEFAULT" && f.message.ends_with("extension bin")));
+
+    // A suffix survivor is also stable if the prefix accounts for every exact repeat.
+    records[0].body.clone_from(&clean);
+    records[3].body.clone_from(&repeated);
+    records[20_000] = Record::new("pad0/", 0, b"");
+    records[20_001] = Record::new("pad1/", 0, b"");
+    order.swap(3, 20_000);
+    order.swap(6, 20_001);
+    let report = validate_bytes(&build_with_cd_order(&records, &order));
+    assert!(report.findings.iter().any(|f| f.rule == "CT-DUP-DEFAULT" && f.message.ends_with("extension dat")));
+}
+
+#[test]
+fn fix2_collided_manifest_nesting_is_local_to_each_twin() {
+    let mut base = Doc::minimal();
+    base.remove("[Content_Types].xml");
+    let open_types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#;
+    let unclosed = format!("{open_types}{}", "<x>".repeat(511));
+    let complete = content_types_xml(&[("dat", "application/xml"); 2], &[]);
+    let reports = validate_cd_permutations(&base, &[("[Content_Types].xml", unclosed.into_bytes()), ("[content_types].xml", complete)]);
+    assert_all_permutations_invariant(&reports, "unclosed depth-512 twin followed by a complete twin");
+    assert!(reports[0].findings.iter().any(|f| f.rule == "CT-DUP-DEFAULT" && f.message.ends_with("extension dat")));
+}
+
+#[test]
+fn fix2_collided_manifest_duplicate_identity_uses_the_required_attribute() {
+    let base = Doc::minimal();
+    let probes = [
+        (
+            r#"<Default Extension="dat" PartName="foo" ContentType="application/xml"/>
+               <Default Extension="bin" PartName="foo" ContentType="application/xml"/>"#,
+            &[][..],
+        ),
+        (
+            r#"<Default Extension="dat" PartName="foo" ContentType="application/xml"/>
+               <Default Extension="DAT" PartName="bar" ContentType="application/xml"/>"#,
+            &[("CT-DUP-DEFAULT", "[Content_Types].xml declares two Default entries for extension dat")][..],
+        ),
+        (r#"<Override Extension="dat" ContentType="application/xml"/><Override Extension="dat" ContentType="application/xml"/>"#, &[][..]),
+    ];
+    for (children, expected) in probes {
+        let twin = String::from_utf8(content_types_xml(&[], &[])).unwrap().replace("</Types>", &format!("{children}</Types>"));
+        let reports = validate_cd_permutations(&base, &[("[content_types].xml", twin.into_bytes())]);
+        let duplicates: Vec<_> = reports[0]
+            .findings
+            .iter()
+            .filter(|f| matches!(f.rule, "CT-DUP-DEFAULT" | "CT-DUP-OVERRIDE"))
+            .map(|f| (f.rule, f.message.as_str()))
+            .collect();
+        assert_eq!(duplicates, expected, "{children}");
+    }
+}
+
+#[test]
+fn fix2_collided_manifest_duplicates_survive_document_gates() {
+    let mut base = Doc::minimal();
+    base.set_document_raw("<other/>");
+    let twin = content_types_xml(&[("dat", "application/xml"); 2], &[]);
+    let reports = validate_cd_permutations(&base, &[("[content_types].xml", twin.clone())]);
+    assert!(reports[0].coverage_notes.iter().any(|n| n.contains("has root {}other; document checks require")));
+    assert!(reports[0].findings.iter().any(|f| f.rule == "CT-DUP-DEFAULT" && f.message.ends_with("extension dat")));
+    assert!(!reports[0].checks_run.contains(&"CT-UNDECLARED"));
+
+    let strict =
+        r#"<Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument" Target="word/document.xml"/>"#;
+    base.set("_rels/.rels", rels_xml(strict));
+    let reports = validate_cd_permutations(&base, &[("[content_types].xml", twin)]);
+    assert!(reports[0].coverage_notes.iter().any(|n| n.contains("Strict OOXML profile is unsupported")));
+    assert!(reports[0].findings.iter().any(|f| f.rule == "CT-DUP-DEFAULT" && f.message.ends_with("extension dat")));
+    assert!(!reports[0].checks_run.contains(&"CT-UNDECLARED"));
+}
+
+#[test]
+fn fix2_collided_manifest_duplicates_credit_each_rule_once() {
+    let base = Doc::minimal();
+    let twin = content_types_xml(&[("dat", "application/xml"); 2], &[("/word/q.dat", "application/xml"); 2]);
+    let reports = validate_cd_permutations(&base, &[("[content_types].xml", twin)]);
+    for rule in ["CT-DUP-DEFAULT", "CT-DUP-OVERRIDE"] {
+        assert!(reports[0].findings.iter().any(|f| f.rule == rule), "missing finding for {rule}");
+        assert_eq!(reports[0].checks_run.iter().filter(|&&r| r == rule).count(), 1, "missing or repeated checks_run credit for {rule}");
+    }
+}
+
+#[test]
+fn fix2_collided_manifest_duplicate_overflow_keeps_independent_coverage() {
+    let mut base = Doc::minimal();
+    let empty = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#;
+    let mut repeated = empty.replace("/>", ">");
+    for i in 0..10_000 {
+        let decl = format!(r#"<Default Extension="e{i}" ContentType="application/xml"/>"#);
+        repeated.push_str(&decl);
+        repeated.push_str(&decl);
+    }
+    repeated.push_str("</Types>");
+    base.set("[Content_Types].xml", repeated);
+    base.set("[content_types].xml", empty);
+    for unreadable_count in [0, 5_000] {
+        let mut records: Vec<_> = base.entries.iter().map(|(name, body)| (name.as_str(), 0, body.as_slice())).collect();
+        let unreadable: Vec<_> = (0..unreadable_count).map(|i| format!("unreadable{i}.dat")).collect();
+        records.extend(unreadable.iter().map(|name| (name.as_str(), 12, &b"x"[..])));
+        let report = validate_bytes(&build_with_cd_order_and_methods(&records, &(0..records.len()).collect::<Vec<_>>()));
+        assert_eq!(report.findings.iter().filter(|f| f.rule == "CT-DUP-DEFAULT").count(), 5_000);
+        let overflow = report.coverage_notes.iter().filter(|n| n.contains("CT-DUP-DEFAULT findings were found")).count();
+        assert_eq!(overflow, 1, "repeated overflow notes crowd out other coverage");
+        if unreadable_count > 0 {
+            assert!(report.coverage_notes.iter().any(|n| n.contains("PROP-DUP-NAME was not checked")));
+        }
+    }
+}
+
 /// CR 4903320488: when `_rels/.rels` twins case-collide, keep root identity ambiguous but evaluate
 /// entry-point profile evidence separately: unanimous complete Strict twins must still trigger the
 /// Strict unsupported gate and skip Transitional checks, while disagreeing or unavailable twins

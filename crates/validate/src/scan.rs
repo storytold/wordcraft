@@ -528,6 +528,11 @@ impl ParseGuard {
         self.unresolved
     }
 
+    /// Reset nesting for the next XML document while retaining the shared event budget.
+    pub(crate) fn start_document(&mut self) {
+        self.depth = 0;
+    }
+
     /// Count one event; returns `false` once a budget is spent, before another event is read.
     pub(crate) fn tick(&mut self) -> bool {
         if self.exhausted {

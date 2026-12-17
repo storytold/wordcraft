@@ -331,7 +331,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*7,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.Vec*6";
+        collections: "field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.HashSet*1,type.Vec*6";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -359,7 +359,12 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let (case_collisions, mut case_collided_names) = precheck_case_collisions(directory_disagreement, cd.as_ref());
     let reader_only_collisions = extend_reader_case_collisions(directory_disagreement, cd.as_ref(), &zip, limit, &mut case_collided_names);
     let has_case_collisions = !case_collided_names.is_empty();
-    let reader_collapsed = precheck_reader_collapsed(cd.as_ref(), &case_collided_names);
+    let ct_collided = has_case_collision(&case_collided_names, "[content_types].xml");
+    let (reader_collapsed, prefix_exact_repeats) = precheck_reader_collapsed(cd.as_ref(), &case_collided_names);
+    let manifest_proof_end = cd.as_ref().map(|dir| {
+        if !dir.truncated || dir.total.checked_sub(prefix_exact_repeats as u64) == Some(zip.len() as u64) { u64::MAX } else { dir.examined_end }
+    });
+    let mut stable_manifests = (ct_collided && manifest_proof_end != Some(u64::MAX)).then(HashSet::new);
     let read_schedule = build_read_schedule(&zip, limit, &case_collided_names);
     let mut entry_slots: Vec<Option<Entry>> = (0..limit).map(|_| None).collect();
     let mut pending_read_notes: Vec<PendingReadNote> = Vec::new();
@@ -413,6 +418,16 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                 continue;
             }
         };
+        // The reader retains the last central record for each exact decoded key. A survivor
+        // inside the examined prefix cannot hide a later repeat, and prefix repeats were blanked
+        // above. A suffix survivor needs the count to account for all repeats within the prefix.
+        if let Some(stable_manifests) = &mut stable_manifests
+            && let Some((name, slashes)) = name_parts
+            && name.eq_ignore_ascii_case("[Content_Types].xml")
+            && manifest_proof_end.is_some_and(|end| f.central_header_start() < end)
+        {
+            stable_manifests.insert(reader_key(&name, slashes));
+        }
         entry_slots[i] = Some(read_opened_entry(f, i, &mut total, has_case_collisions, &mut pending_read_notes, acc));
     }
     let mut entries: Vec<Entry> = entry_slots.into_iter().flatten().collect();
@@ -452,14 +467,13 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
             "the package has no [Content_Types].xml part, so part content types cannot be resolved".to_string(),
         );
     }
-    let ct_collided = has_case_collision(&case_collided_names, "[content_types].xml");
     let mut content_types = ContentTypes { incomplete: !content_types_present && entries_truncated, ..ContentTypes::default() };
     content_types.incomplete |= ct_collided;
     let mut ct_guard = ParseGuard::new(limits.events, limits.depth);
     if !ct_collided
         && let Some(e) = ct_at.and_then(|i| entries.get(i))
         && let Some(text) = &e.decoded
-        && parse_content_types(text, &mut content_types, limits.entries, &mut ct_guard).0
+        && parse_content_types(text, &mut content_types, limits.entries, &mut ct_guard, false).0
     {
         content_types.incomplete = true;
         acc.note(format!("[Content_Types].xml declares more than {} entries; later ones were not recorded", limits.entries));
@@ -491,7 +505,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let discovery_complete = discovery_complete && !package_rels_collided;
     let entries_complete = !entries_truncated && !unknown_unreadable;
     if ct_collided {
-        load_collided_content_types(&entries, &diagnostic_entry_order, &mut content_types, entries_complete, limits.entries, &mut ct_guard, acc);
+        load_collided_content_types(&entries, &diagnostic_entry_order, stable_manifests.as_ref(), &mut content_types, entries_complete, acc);
     }
     let xml_parts = classified_xml_parts(&entries, &content_types, &rels, discovery_complete);
     for e in entries.iter_mut().filter(|e| !e.is_dir) {
@@ -1387,6 +1401,8 @@ struct CentralDirectory<'a> {
     start: u64,
     /// The selected footer's disk and count fields are consistent.
     consistent: bool,
+    /// Exclusive end offset of the examined records.
+    examined_end: u64,
     /// The raw entry names examined, in stored order, including duplicate names.
     names: Vec<&'a [u8]>,
     /// Reader-equivalent decoded names, in the same bounded directory order.
@@ -1524,7 +1540,7 @@ fn central_directory<'a>(bytes: &'a [u8], limit: usize, selected: &EocdSelection
     // Only the declared count selects records: directory size and bytes before the
     // footer do not bound the reader's walk. A capped prefix keeps its duplicate policy.
     let consistent = directory.footer_consistent && (truncated || u64::try_from(names.len()).ok()? == count);
-    Some(CentralDirectory { start: cd_off, consistent, names, decoded_names, total: count, truncated })
+    Some(CentralDirectory { start: cd_off, consistent, examined_end: u64::try_from(i).ok()?, names, decoded_names, total: count, truncated })
 }
 
 /// A footer's count-driven directory selection. Size is not a reader selection parameter.
@@ -1998,11 +2014,12 @@ fn emit_pending_read_notes(mut pending: Vec<PendingReadNote>, acc: &mut Acc) {
 /// Return the exact untrimmed reader keys `(leading_slashes, trimmed_name)` that appeared more
 /// than once in the examined central directory, meaning `zip::ZipArchive` actually collapsed
 /// competing records onto one surviving entry (distinct from slash aliases like `a.xml` vs `/a.xml`,
-/// which the reader retains separately). Short-circuits to empty when there are no case collisions.
-fn precheck_reader_collapsed<'a>(dir: Option<&'a CentralDirectory<'_>>, case_collided_names: &HashSet<String>) -> HashSet<(usize, &'a str)> {
+/// which the reader retains separately). Also return the number of excess records these keys
+/// account for. Short-circuits when there are no case collisions.
+fn precheck_reader_collapsed<'a>(dir: Option<&'a CentralDirectory<'_>>, case_collided_names: &HashSet<String>) -> (HashSet<(usize, &'a str)>, usize) {
     observation_contract! {
         rules: "-";
-        collections: "field.decoded_names*1,type.HashMap*2,type.HashSet*4";
+        collections: "field.decoded_names*2,type.HashMap*2,type.HashSet*4";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2010,16 +2027,17 @@ fn precheck_reader_collapsed<'a>(dir: Option<&'a CentralDirectory<'_>>, case_col
     }
 
     let Some(dir) = dir else {
-        return HashSet::new();
+        return (HashSet::new(), 0);
     };
     if case_collided_names.is_empty() {
-        return HashSet::new();
+        return (HashSet::new(), 0);
     }
     let mut counts: HashMap<&'a str, usize> = HashMap::new();
     for raw in &dir.decoded_names {
         *counts.entry(raw.as_str()).or_default() += 1;
     }
-    counts
+    let repeats = dir.decoded_names.len() - counts.len();
+    let collapsed = counts
         .into_iter()
         .filter_map(|(raw, count)| {
             if count > 1 {
@@ -2029,7 +2047,8 @@ fn precheck_reader_collapsed<'a>(dir: Option<&'a CentralDirectory<'_>>, case_col
                 None
             }
         })
-        .collect()
+        .collect();
+    (collapsed, repeats)
 }
 
 /// Whether a non-directory entry was collapsed by the ZIP reader on its exact untrimmed decoded
@@ -2566,42 +2585,69 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
 /// shared parse guard and declaration budget, retaining unanimous `Default` and `Override`
 /// declarations without copying `Default` values per package entry. When any twin is unavailable
 /// or incomplete, or entry discovery is incomplete, no agreement is established.
-/// Duplicates found in each complete twin are retained as soon as that twin finishes parsing.
+/// Duplicates found in each complete, stable twin are retained as soon as that twin finishes parsing.
 /// `content_types.incomplete` always remains `true` so manifest-dependent absence stays unestablished.
 fn load_collided_content_types(
     entries: &[Entry],
     diagnostic_entry_order: &[usize],
+    stable_manifests: Option<&HashSet<String>>,
     content_types: &mut ContentTypes,
     entries_complete: bool,
-    cap: usize,
-    guard: &mut ParseGuard,
     acc: &mut Acc,
 ) {
     observation_contract! {
         rules: "-";
-        collections: "field.dup_defaults*2,field.dup_overrides*2,field.incomplete*1,parser.parse_content_types*1,type.Vec*2";
+        collections: "type.HashSet*1";
+        scope: "separate source-local duplicate proof from effective types when a retained manifest identity is unproven";
+        loss: "raw directory record cap or unavailable directory";
+        fallback: "keep the existing unanimity scan; only stable twins contribute to duplicate evidence and its shared parse budget";
+        package_loss: "independent";
+    }
+
+    let iter_len = if diagnostic_entry_order.is_empty() { entries.len() } else { diagnostic_entry_order.len() };
+    let manifests = (0..iter_len)
+        .map(|pos| &entries[diagnostic_entry_order.get(pos).copied().unwrap_or(pos)])
+        .filter(|e| !e.is_dir && e.name.eq_ignore_ascii_case("[Content_Types].xml"));
+    if let Some(stable_manifests) = stable_manifests {
+        // Preserve the existing type merge. An arbitrary surviving body must also be unable
+        // to consume the parse budget before a stable twin can establish its duplicates.
+        if entries_complete {
+            scan_collided_content_types(manifests.clone(), content_types, true, false, acc);
+        }
+        let stable = manifests.filter_map(|e| stable_manifests.get(&reader_key(&e.name, e.leading_slashes)).map(|_| e));
+        scan_collided_content_types(stable, content_types, false, true, acc);
+    } else {
+        scan_collided_content_types(manifests, content_types, entries_complete, true, acc);
+    }
+}
+
+fn scan_collided_content_types<'a>(
+    manifests: impl Iterator<Item = &'a Entry>,
+    content_types: &mut ContentTypes,
+    mut can_merge: bool,
+    collect_duplicates: bool,
+    acc: &mut Acc,
+) {
+    observation_contract! {
+        rules: "-";
+        collections: "field.dup_defaults*2,field.dup_overrides*2,field.entries*1,field.incomplete*1,parser.parse_content_types*1,type.Vec*2";
         scope: "source-local duplicate evidence and unanimous types across bounded competing manifests";
         loss: "unavailable, malformed, or budgeted manifest twin; truncated or incomplete entry discovery";
         fallback: "retain duplicates from complete twins and only unanimous effective types; leave content_types.incomplete true so manifest-dependent absence stays unestablished";
         package_loss: "independent";
     }
 
-    let mut can_merge = entries_complete;
     let mut parsed: Vec<ContentTypes> = Vec::new();
-    let mut remaining_cap = cap;
-    let iter_len = if diagnostic_entry_order.is_empty() { entries.len() } else { diagnostic_entry_order.len() };
-    for pos in 0..iter_len {
-        let idx = diagnostic_entry_order.get(pos).copied().unwrap_or(pos);
-        let e = &entries[idx];
-        if e.is_dir || !e.name.eq_ignore_ascii_case("[Content_Types].xml") {
-            continue;
-        }
+    let mut remaining_cap = acc.limits.entries;
+    let mut guard = ParseGuard::new(acc.limits.events, acc.limits.depth);
+    for e in manifests {
         let Some(text) = e.decoded.as_deref().filter(|_| !e.content_unavailable) else {
             can_merge = false;
             continue;
         };
         let mut twin = ContentTypes::default();
-        let (capped, consumed) = parse_content_types(text, &mut twin, remaining_cap, guard);
+        guard.start_document();
+        let (capped, consumed) = parse_content_types(text, &mut twin, remaining_cap, &mut guard, collect_duplicates);
         if guard.exhausted() {
             // Keep the existing coverage note when the unanimity scan itself hits the limit.
             if can_merge {
@@ -2618,8 +2664,10 @@ fn load_collided_content_types(
             can_merge = false;
             continue;
         }
-        content_types.dup_defaults.extend(std::mem::take(&mut twin.dup_defaults));
-        content_types.dup_overrides.extend(std::mem::take(&mut twin.dup_overrides));
+        if collect_duplicates {
+            content_types.dup_defaults.extend(std::mem::take(&mut twin.dup_defaults));
+            content_types.dup_overrides.extend(std::mem::take(&mut twin.dup_overrides));
+        }
         if can_merge {
             parsed.push(twin);
         }
@@ -2737,10 +2785,10 @@ fn is_unanimous_override(
 /// Parse `[Content_Types].xml`. Returns `(capped, consumed)` where `capped` is `true` when the
 /// declaration budget stopped parsing early and `consumed` is the number of `Default`/`Override`
 /// declarations consumed against `cap`.
-fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mut ParseGuard) -> (bool, usize) {
+fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mut ParseGuard, required_duplicate_keys: bool) -> (bool, usize) {
     observation_contract! {
         rules: "-";
-        collections: "field.incomplete*1,parser.parse_content_types*1,parser.parse_opc_children*1";
+        collections: "field.incomplete*1,parser.parse_content_types*1,parser.parse_opc_children*1,type.HashSet*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2749,6 +2797,7 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
 
     let mut count = 0usize;
     let mut capped = false;
+    let mut seen = required_duplicate_keys.then(HashSet::new);
     let (complete, _) = parse_opc_children(text, b"Types", b"http://schemas.openxmlformats.org/package/2006/content-types", guard, |e| {
         if !matches!(e.local_name().as_ref(), b"Default" | b"Override") {
             return true;
@@ -2756,7 +2805,7 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
         if count >= cap {
             capped = true;
         } else {
-            record_content_type(e, ct);
+            record_content_type(e, ct, seen.as_mut());
             count += 1;
         }
         !capped
@@ -3014,31 +3063,39 @@ fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
 }
 
 /// Extract and record an `Override` or `Default` content type declaration from an XML element.
-fn record_content_type(e: &BytesStart, ct: &mut ContentTypes) {
+fn record_content_type(e: &BytesStart, ct: &mut ContentTypes, seen: Option<&mut HashSet<(bool, String)>>) {
     observation_contract! {
         rules: "-";
-        collections: "field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.overrides*1";
+        collections: "field.defaults*1,field.dup_defaults*1,field.dup_overrides*1,field.overrides*1,type.HashSet*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    let local = e.local_name();
-    let l = local.as_ref();
-    if l != b"Override" && l != b"Default" {
-        return;
-    }
-    let key = attr_plain(e, b"PartName").or_else(|| attr_plain(e, b"Extension"));
+    let is_override = e.local_name().as_ref() == b"Override";
+    let part = attr_plain(e, b"PartName");
+    let extension = if part.is_none() || (seen.is_some() && !is_override) { attr_plain(e, b"Extension") } else { None };
+    let key = part.as_deref().or(extension.as_deref());
     let Some(key) = key else { return };
     let Some(value) = attr_plain(e, b"ContentType") else { return };
-    let key = key.trim_start_matches('/').to_ascii_lowercase();
-    if l == b"Override" {
-        if ct.overrides.insert(key.clone(), Some(value)).is_some() {
-            ct.dup_overrides.insert(key);
-        }
-    } else if ct.defaults.insert(key.clone(), value).is_some() {
-        ct.dup_defaults.insert(key);
+    let normalize = |key: &str| key.trim_start_matches('/').to_ascii_lowercase();
+    // Effective types retain their legacy attribute fallback. Proof from a collided twin
+    // uses only the attribute required by its own declaration kind.
+    let key = normalize(key);
+    let (replaced, duplicates) = if is_override {
+        (ct.overrides.insert(key.clone(), Some(value)).is_some(), &mut ct.dup_overrides)
+    } else {
+        (ct.defaults.insert(key.clone(), value).is_some(), &mut ct.dup_defaults)
+    };
+    let duplicate = if let Some(seen) = seen {
+        let required = if is_override { part } else { extension };
+        required.as_deref().map(normalize).filter(|required| !seen.insert((is_override, required.clone())))
+    } else {
+        replaced.then_some(key)
+    };
+    if let Some(duplicate) = duplicate {
+        duplicates.insert(duplicate);
     }
 }
 

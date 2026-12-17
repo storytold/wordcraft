@@ -213,6 +213,10 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
         return acc.finish();
     };
     check_doctypes(&pkg, &mut acc);
+    if package::is_case_collided_folded(&pkg, "[content_types].xml") {
+        // Completed manifest evidence is independent of the document's profile and owner root.
+        report_content_type_duplicates(&pkg, true, &mut acc);
+    }
     check_document(&pkg, &mut acc);
     acc.finish()
 }
@@ -653,12 +657,7 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
     if match package::content_unavailable(pkg, "[Content_Types].xml") {
         Resolution::One(unavailable) => unavailable,
         Resolution::Absent => false,
-        Resolution::Unknown(_) => true,
-        Resolution::Ambiguous(_) => {
-            // A duplicate proven in one complete twin remains valid with partial coverage.
-            report_content_type_duplicates(pkg, acc);
-            true
-        }
+        Resolution::Unknown(_) | Resolution::Ambiguous(_) => true,
     } {
         return;
     }
@@ -697,21 +696,25 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
     }
     acc.ran("CT-DUP-MAIN");
     check_dup_main(pkg, acc);
-    acc.ran("CT-DUP-DEFAULT");
-    acc.ran("CT-DUP-OVERRIDE");
-    report_content_type_duplicates(pkg, acc);
+    report_content_type_duplicates(pkg, false, acc);
 }
 
-fn report_content_type_duplicates(pkg: &Package, acc: &mut Acc) {
+fn report_content_type_duplicates(pkg: &Package, collided: bool, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-DUP-DEFAULT,CT-DUP-OVERRIDE";
-        collections: "field.content_types*2,field.dup_defaults*1,field.dup_overrides*1";
+        collections: "field.content_types*4,field.dup_defaults*2,field.dup_overrides*2";
         scope: "source-local duplicate declarations";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "report proven duplicates, including those from complete manifest twins";
         package_loss: "independent";
     }
 
+    if !collided || !pkg.content_types.dup_defaults.is_empty() {
+        acc.ran("CT-DUP-DEFAULT");
+    }
+    if !collided || !pkg.content_types.dup_overrides.is_empty() {
+        acc.ran("CT-DUP-OVERRIDE");
+    }
     for ext in &pkg.content_types.dup_defaults {
         acc.add(
             &CT_DUP_DEFAULT,
