@@ -21,9 +21,12 @@ fn h6_p12_decoder_matches_zip_file_name() {
     records.extend((0u8..=255).map(|b| Record::new([b], 0, b"")));
     for record in records {
         let bytes = build(std::slice::from_ref(&record));
-        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let start = archive.central_directory_start();
         let file = archive.by_index(0).unwrap();
-        assert_eq!(decode_zip_name(&record.name, record.flags & 0x800 != 0, &record.extra).unwrap(), file.name());
+        let central = central_record(&bytes, start as usize).unwrap();
+        let (_, _, name, utf8) = reader_accepts_central_record(&central, start).unwrap();
+        assert_eq!(decode_zip_name(name, utf8), file.name());
     }
     assert_eq!(name_crc32(b"123456789"), 0xcbf43926);
 }
@@ -33,8 +36,11 @@ fn unicode_path_rejects_bad_crc_and_utf8_like_zip() {
     let mut bad_crc = Record::new(b"a", 0, b"").unicode(1, b"a", b"b");
     bad_crc.extra[5] ^= 1;
     for r in [bad_crc, Record::new(b"a", 0, b"").unicode(1, b"a", b"\xff")] {
-        assert!(decode_zip_name(&r.name, false, &r.extra).is_none());
-        assert!(zip::ZipArchive::new(Cursor::new(build(&[r]))).is_err());
+        let bytes = build(&[r]);
+        let start = u32_at(&bytes, bytes.len() - 6).unwrap();
+        let central = central_record(&bytes, start as usize).unwrap();
+        assert!(reader_accepts_central_record(&central, u64::from(start)).is_none());
+        assert!(zip::ZipArchive::new(Cursor::new(bytes)).is_err());
     }
 }
 
