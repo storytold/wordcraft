@@ -212,6 +212,69 @@ fn in_front_of_text_goes_with_its_paragraph_when_a_row_splits() {
     assert!((r.y - anchor.top).abs() < 5.0, "at its paragraph: {r:?} {anchor:?}");
 }
 
+/// Two anchors in one paragraph can belong to different pages. Space before the
+/// paragraph applies once, even when the row splits more than once.
+#[test]
+fn late_cell_picture_follows_its_anchor_line_across_row_splits() {
+    let mut d = Document::from_text("Before\nAfter");
+    let text = "A coastal walk past the harbour and the lighthouse. ".repeat(150);
+    let mut para = wordcraft_doc::Paragraph::with_text(&text, Default::default());
+    para.props.space_before = Some(24.0);
+    let mut table = Table::new(1, 1, 360.0);
+    table.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(para)];
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(table)).unwrap();
+    let first = Pos::new(StoryRef::Body, Path(vec![1, 0, 0, 0]), 0);
+    // Draw the earlier anchor last to exercise the two groups in reverse order.
+    d.insert_object(&first, rect_shape(40.0, 20.0, Float { z: 20, ..in_front() }), &Default::default()).unwrap();
+    let late = Pos { off: text.len() - 10 + wordcraft_doc::para::OBJ.len_utf8(), ..first.clone() };
+    let picture = InlineObject::Image {
+        media: "coast".into(),
+        w: 80.0,
+        h: 35.0,
+        alt: String::new(),
+        float: Float { x: 70.0, y: 18.0, z: 10, ..in_front() },
+        crop: [0.0; 4],
+        ole: None,
+        fx: Default::default(),
+    };
+    d.insert_object(&late, picture, &Default::default()).unwrap();
+    let l = lay(&d);
+    let page = l.caret(&late).unwrap().page;
+    assert!(page >= 2);
+    assert_eq!(l.object(&first, 0).unwrap().page, 0);
+    let hit = l.object(&late, 0).unwrap();
+    assert_eq!(hit.page, page);
+    let top = first_line_top(&l.pages[page].items);
+    assert!((hit.origin.y - top).abs() < 0.1);
+    assert!((hit.rect.y - top - 18.0).abs() < 0.1);
+    assert_eq!(l.object_at(page, hit.rect.x + 5.0, hit.rect.y + 5.0, 0.0).unwrap().pos(), late);
+    for (i, p) in l.pages.iter().enumerate() {
+        let mut images = p.items.iter().filter_map(|it| if let Placed::Image { rect, .. } = it { Some(*rect) } else { None });
+        assert_eq!(images.next(), (i == page).then_some(hit.rect));
+        assert!(images.next().is_none());
+    }
+}
+
+#[test]
+fn late_cell_text_box_moves_with_its_contents_to_the_continuation() {
+    let mut d = Document::from_text("Before\nAfter");
+    let text = "A walk along the coast leads to the lighthouse and the beach. ".repeat(32);
+    let mut table = Table::new(1, 2, 468.0);
+    table.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&text, Default::default()))];
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(table)).unwrap();
+    let pos = Pos::new(StoryRef::Body, Path(vec![1, 0, 0, 0]), text.len() - 5);
+    let id = text_box_at(&mut d, &pos, "Label", 90.0, 40.0, Float { x: 60.0, y: 8.0, ..in_front() });
+    let l = lay(&d);
+    let page = l.caret(&pos).unwrap().page;
+    assert!(page > 0);
+    let hit = l.object(&pos, 0).unwrap();
+    assert_eq!(hit.page, page);
+    let inside = l.caret(&Pos::new(StoryRef::Part(id), Path::top(0), 0)).unwrap();
+    assert_eq!(inside.page, page);
+    assert!(hit.rect.contains(wordcraft_geom::Point::new(inside.x, inside.top)));
+    assert_eq!(l.story_at(page, hit.rect.x + 10.0, hit.rect.y + 10.0), Some(StoryRef::Part(id)));
+}
+
 /// #1993 review: a turned cell's paragraphs move on separately when its row splits; each In
 /// Front of Text object goes with its own paragraph, not with the cell's first.
 #[test]

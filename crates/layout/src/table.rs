@@ -1569,6 +1569,51 @@ pub fn split_row_keeping_cells(row: &RowLayout, cut: f32) -> Option<(RowLayout, 
     split_row_with(row, cut, true)
 }
 
+/// Where the paragraph preceding a cell's floating objects went at a row break.
+enum CellAnchor {
+    Stays,
+    Moves,
+    Split { start: usize, top: f32 },
+}
+
+impl CellAnchor {
+    /// Translation for the entire drawing, hit frame and text box, if they move.
+    fn translation(&self, object: &FrontObject, items: &[Placed], cell_start: usize, shift: f32) -> Option<f32> {
+        match *self {
+            Self::Stays => None,
+            Self::Moves => Some(-shift),
+            Self::Split { start, top } if object.off >= start => {
+                // Only In Front of Text can follow a late anchor without reflow:
+                // a wrapping object must stay with the space reserved for it.
+                // Measure from the continuation's first line, leaving the original
+                // paragraph's space before on its first page.
+                let range = object.items.start - cell_start..object.items.end - cell_start;
+                items.get(range)?.iter().find_map(|item| match item {
+                    Placed::Object { wrap: wordcraft_doc::para::Wrap::InFrontOfText, origin, .. } => Some(top - origin.y),
+                    _ => None,
+                })
+            }
+            Self::Split { .. } => None,
+        }
+    }
+}
+
+/// Split the lines and remember where to place the objects anchored in them.
+fn split_cell_lines(it: &Placed, split: usize, shift: f32, a: &mut Vec<Placed>, b: &mut Vec<Placed>) -> Option<CellAnchor> {
+    let Placed::Lines { story, path, para, l0, l1, x, y, turn } = it else { return None };
+    let part = |l0, l1, y| Placed::Lines { story: *story, path: path.clone(), para: para.clone(), l0, l1, x: *x, y, turn: *turn };
+    if split > *l0 {
+        a.push(part(*l0, split, *y));
+    }
+    if split == *l1 {
+        return Some(CellAnchor::Stays);
+    }
+    let line = para.lines.get(split)?;
+    let top = y + line.top - para.lines.get(*l0)?.top - shift;
+    b.push(part(split, *l1, top));
+    Some(if split == *l0 { CellAnchor::Moves } else { CellAnchor::Split { start: line.start, top } })
+}
+
 fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLayout, RowLayout)> {
     // Also rejects a NaN cut.
     if !(cut > 0.0 && cut < row.height) {
@@ -1730,14 +1775,16 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     let mut parts = Vec::with_capacity(cells.len());
     for ((((c, items), splits), &shift), end) in row.cells.iter().zip(&cells).zip(&splits).zip(&shifts).zip(&ends) {
         let start = b.len();
-        // A cell's floats follow the paragraph they were placed from. Its first line
-        // decides the page, even for a turned cell or a drawing offset across the cut.
-        let mut move_anchor = false;
+        let mut anchor = CellAnchor::Stays;
+        let mut move_by = None;
         let mut content = start..start;
         for (index, (it, &split)) in (c.items.start..).zip(items.iter().zip(splits)) {
             record_split_content_boundary(&c.content, &mut content, index, b.len());
             if let Some(f) = FrontObject::at(&row.front, index) {
-                f.split_item(index, it.clone(), move_anchor.then_some(-shift), (&mut a, &mut front_a), (&mut b, &mut front_b));
+                if index == f.items.start {
+                    move_by = anchor.translation(f, items, c.items.start, shift);
+                }
+                f.split_item(index, it.clone(), move_by, (&mut a, &mut front_a), (&mut b, &mut front_b));
                 continue;
             }
             // A background picture: the part above the cut stays, and the continuation's area
@@ -1758,45 +1805,18 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
             }
             if let Some(r) = it.turned_bounds() {
                 let mut it = it.clone();
-                move_anchor = !fits(r.bottom());
-                if !move_anchor {
+                if fits(r.bottom()) {
+                    anchor = CellAnchor::Stays;
                     a.push(it);
                 } else {
+                    anchor = CellAnchor::Moves;
                     it.translate(0.0, -shift);
                     b.push(it);
                 }
                 continue;
             }
             match it {
-                Placed::Lines { story, path, para, l0, l1, x, y, turn } => {
-                    move_anchor = split == *l0;
-                    let base = para.lines.get(*l0).map(|l| l.top).unwrap_or(0.0);
-                    if split > *l0 {
-                        a.push(Placed::Lines {
-                            story: *story,
-                            path: path.clone(),
-                            para: para.clone(),
-                            l0: *l0,
-                            l1: split,
-                            x: *x,
-                            y: *y,
-                            turn: *turn,
-                        });
-                    }
-                    if split < *l1 {
-                        let top = para.lines.get(split).map(|l| y + l.top - base).unwrap_or(*y);
-                        b.push(Placed::Lines {
-                            story: *story,
-                            path: path.clone(),
-                            para: para.clone(),
-                            l0: split,
-                            l1: *l1,
-                            x: *x,
-                            y: top - shift,
-                            turn: *turn,
-                        });
-                    }
-                }
+                Placed::Lines { .. } => anchor = split_cell_lines(it, split, shift, &mut a, &mut b)?,
                 Placed::Image { rect, .. }
                 | Placed::Shape { rect, .. }
                 | Placed::Graphic { rect, .. }
