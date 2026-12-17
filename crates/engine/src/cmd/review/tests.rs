@@ -2515,3 +2515,70 @@ fn new_comment_keeps_comments_pane_closed_when_balloons_show() {
     inline.run("review.newComment", &json!({})).unwrap();
     assert!(inline.view.comments_pane, "Inline mode opens the Comments pane so the comment has a box");
 }
+
+/// #10131 review 4907467508: rejecting an inserted heading at cell index 0 removes the block,
+/// leaving a nested table there. `Document::clamp` would then move the caret to the paragraph
+/// before the whole table, outside the cell. Both reject paths must pick a text boundary inside
+/// the cell. Nonzero indices keep the preceding-paragraph behaviour.
+#[test]
+fn rejected_cell_first_block_keeps_caret_inside_the_cell() {
+    use std::sync::Arc;
+    use wordcraft_doc::table::Table;
+    use wordcraft_doc::{Block, Paragraph, Path, Pos, Revision, RevisionKind, StoryRef};
+    let doc = || {
+        let mut d = Document::from_text("outside");
+        d.revisions.push(Revision::new(RevisionKind::Insert, "Ada", ""));
+        let mut nested = Table::new(1, 1, 120.0);
+        nested.rows[0].cells[0].blocks = vec![Arc::new(Block::Para(Paragraph::new()))];
+        let mut outer = Table::new(1, 1, 288.0);
+        let cell = &mut outer.rows[0].cells[0];
+        // First block is a tracked-inserted empty heading; a nested table follows, then text.
+        let mut head = Paragraph::new();
+        head.mark.ins = Some(0);
+        cell.blocks = vec![
+            Arc::new(Block::Para(head)),
+            Arc::new(Block::Table(nested)),
+            Arc::new(Block::Para(Paragraph::with_text("after", Default::default()))),
+        ];
+        d.body.insert(1, Arc::new(Block::Table(outer)));
+        Session::new(d)
+    };
+    for command in ["review.reject", "review.rejectAll"] {
+        let mut s = doc();
+        // Caret at the cell's first block (the inserted heading).
+        s.sel = crate::Selection::caret(Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 0 });
+        s.run(command, &json!({})).unwrap();
+        // The heading is gone and a nested table occupies index 0. The caret must land on a
+        // paragraph inside the cell ([1,0,0,1] "after" or deeper), not "outside" at [0].
+        let path = &s.sel.anchor.path;
+        assert!(path.0.first() == Some(&1) && path.0.len() >= 4, "{command}: caret left the cell: {path:?}");
+        assert_eq!(s.doc.para(StoryRef::Body, path).map(|p| p.plain_text()), Some("after".to_string()), "{command}: caret on the cell's text boundary");
+    }
+
+/// CodeRabbit on #10122: rejecting a tracked heading that sits right before a table removes the
+/// emptied heading whole. The caret must land at the end of the paragraph before it, not at the
+/// start of that paragraph.
+#[test]
+fn reject_of_a_removed_heading_before_a_table_puts_the_caret_at_the_end_of_the_previous_paragraph() {
+    use wordcraft_doc::{Block, CharProps, Paragraph, para_block};
+    let mut doc = Document::from_text("");
+    doc.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Insert, "Alice", ""));
+    let mut heading = Paragraph::with_text("H", CharProps { ins: Some(0), ..Default::default() });
+    heading.props.style = Some("Heading2".into());
+    heading.mark.ins = Some(0);
+    doc.body = vec![
+        para_block(Paragraph::with_text("long prefix", Default::default())),
+        para_block(heading),
+        std::sync::Arc::new(Block::Table(wordcraft_doc::table::Table::new(1, 1, 100.0))),
+        para_block(Paragraph::with_text("end", Default::default())),
+    ];
+    let mut s = Session::new(doc);
+    s.run("select.range", &json!({"anchor": wordcraft_doc::Pos::body(1, 0), "focus": wordcraft_doc::Pos::body(1, 0)})).unwrap();
+    for _ in 0..2 {
+        s.run("review.reject", &json!({})).unwrap();
+    }
+    assert!(matches!(*s.doc.body[1], Block::Table(_)), "the emptied heading is gone");
+    assert_eq!(s.sel, crate::Selection::caret(wordcraft_doc::Pos::body(0, "long prefix".len())));
+}
+
+}

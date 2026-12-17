@@ -5151,6 +5151,50 @@ fn selection_rects_cover_range() {
 }
 
 #[test]
+fn selection_rects_do_not_apply_a_cross_story_offset() {
+    // Body/[0]/0 and Part(header)/[0]/4 can share a path but are different paragraphs. The
+    // single-paragraph fast path must not treat them as one and paint the header offset onto the
+    // body; `paths_between` returns no paths for a cross-story range (#10127 finding 4899408504).
+    // Use DIFFERENT offsets so the old guard (path + paragraph exists, no story check) would take
+    // the fast path and highlight body text 0..4 - the assertion then distinguishes the corrected
+    // guard from that previous one (review nitpick).
+    crate::test_fonts();
+    let mut d = Document::from_text("Body paragraph");
+    let hp = wordcraft_doc::Paragraph::with_text("Header paragraph", Default::default());
+    let id = d.add_part(wordcraft_doc::PartKind::Header, vec![wordcraft_doc::para_block(hp)]);
+    d.last_section.headers.default = Some(id);
+    let l = lay(&d);
+    let a = Pos { story: StoryRef::Body, path: Path::top(0), off: 0 };
+    let b = Pos { story: StoryRef::Part(id), path: Path::top(0), off: 4 };
+    // Different stories share the path but still have no common paragraph range.
+    assert_eq!(d.paths_between(&a, &b), Vec::<Path>::new());
+    assert!(l.selection_rects(&d, &a, &b, 0).is_empty(),
+        "a cross-story range must not paint a highlight");
+}
+
+#[test]
+fn single_paragraph_selection_rects_keep_the_table_cell_highlight() {
+    // Both endpoints in one table-cell paragraph must still paint that paragraph's text
+    // highlight. The single-paragraph fast path in `selection_rects` skips `paths_between`
+    // (which would enumerate the whole table) but must return the same rectangles (#10127).
+    crate::test_fonts();
+    let mut d = Document::from_text("before\nafter");
+    let mut t = Table::new(2, 3, 468.0);
+    t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("cell text", Default::default()))];
+    d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(t)).unwrap();
+    let l = lay(&d);
+    let cell_path = Path(vec![1, 0, 1, 0]);
+    // Precondition: the whole cell segment is one paragraph (off 0 .. len), like selectAllTables.
+    assert!(d.para(StoryRef::Body, &cell_path).is_some());
+    let len = d.para(StoryRef::Body, &cell_path).unwrap().len();
+    let a = Pos { story: StoryRef::Body, path: cell_path.clone(), off: 0 };
+    let b = Pos { story: StoryRef::Body, path: cell_path, off: len };
+    let fast = l.selection_rects(&d, &a, &b, 0);
+    assert!(!fast.is_empty(), "the cell's own text is highlighted");
+    assert!(fast.iter().any(|(_, r)| r.w > 20.0), "a real text highlight is painted");
+}
+
+#[test]
 fn column_segments_take_the_same_x_range_on_every_line() {
     crate::test_fonts();
     let d = Document::from_text("abcdef\nabcdef\nab");

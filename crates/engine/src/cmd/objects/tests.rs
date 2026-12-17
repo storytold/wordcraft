@@ -363,6 +363,36 @@ fn moving_into_the_text_refuses_bad_targets() {
     assert!(s.run("arrange.bounds", &json!({"to": Pos::body(1, 0)})).is_err());
 }
 
+/// #10122 review: Ctrl+drag of an object that is the only content of a Heading paragraph copies
+/// inline into the destination. It must not take the structural-heading path, which would split
+/// a Normal destination into a heading and reformat its first half.
+#[test]
+fn copying_a_lone_heading_object_into_text_keeps_the_destination_paragraph() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    s.run("insert.picture", &json!({"data": data, "width": 40})).unwrap();
+    s.run("styles.apply", &json!({"style": "Heading 2"})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "target"})).unwrap();
+    assert_eq!(
+        s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style.as_deref(),
+        Some("Heading2"),
+        "the source paragraph is a heading holding only the object"
+    );
+    let pic = Pos::body(0, 0);
+    s.run("select.range", &json!({"anchor": pic, "focus": Pos { off: pic.off + wordcraft_doc::para::OBJ.len_utf8(), ..pic }})).unwrap();
+
+    s.run("arrange.copyTo", &json!({"to": Pos::body(1, 6)})).unwrap();
+
+    assert!(s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(2)).is_none(), "no destination split: still two paragraphs");
+    let dest = s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+    assert_ne!(dest.props.style.as_deref(), Some("Heading2"), "the destination is not reformatted to Heading2");
+    assert_eq!(dest.text.matches(wordcraft_doc::para::OBJ).count(), 1, "the copy is inline in the destination");
+    assert_eq!(body_text(&s), "▣\ntarget▣");
+    // The standalone source heading is untouched.
+    assert_eq!(s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style.as_deref(), Some("Heading2"));
+}
+
 /// Ctrl+drag of an inline picture into the text: a copy lands there, inline and selected; the
 /// original stays.
 #[test]
@@ -3108,4 +3138,121 @@ fn create_link_refuses_manual_breaks() {
         assert!(s.doc.text_box_chains().is_empty());
         assert_eq!(s.doc.plain_text(StoryRef::Part(target)), br_str);
     }
+}
+
+
+/// A one-cell table whose only content is one inline picture: Select All Tables sets endpoints
+/// spanning exactly the picture marker. That must not be read as a primary object pick — the
+/// table owns the selection. Ordinary picture selection is unchanged (#10127 review, finding
+/// 4901600264).
+#[test]
+fn select_all_tables_does_not_pick_the_only_picture_in_a_cell() {
+    use wordcraft_doc::{Block, Path, Pos, StoryRef, Table};
+
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let mut table = Table::new(1, 1, 100.0);
+    table.rows[0].cells[0] = wordcraft_doc::Cell::empty();
+    s.doc.body = vec![std::sync::Arc::new(Block::Table(table))];
+    let cell = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+    s.run("caret.set", &json!({"pos": cell.clone()})).unwrap();
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    s.run("insert.picture", &json!({"data": data, "width": 40})).unwrap();
+    // Mirror the exact endpoints Select All Tables will set: offset 0..OBJ over the single
+    // picture marker in the cell. With no table block these endpoints are a primary pick.
+    let pic = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+    s.sel = Selection {
+        anchor: pic.clone(),
+        focus: Pos { off: wordcraft_doc::para::OBJ.len_utf8(), ..pic },
+    };
+    assert!(object_selection(&s).is_some(), "the picture is a primary pick without a table block");
+
+    s.run("tools.selectAllTables", &json!({})).unwrap();
+    assert!(s.column.as_ref().is_some_and(|c| c.table_paragraphs));
+    assert!(object_selection(&s).is_none(), "the selected table, not the picture, owns the endpoints");
+}
+
+#[test]
+fn stale_table_block_does_not_suppress_a_later_canvas_pick() {
+    // `select.range` changes `s.sel` without clearing the column block. The object-pick guard
+    // must only suppress picks while the block still matches the live selection, otherwise an
+    // explicit canvas range stays disabled for `canvas.fit` (#10127 current-head review).
+    use wordcraft_doc::{Block, Path, Pos, StoryRef, Table};
+
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let mut table = Table::new(1, 1, 100.0);
+    table.rows[0].cells[0] = wordcraft_doc::Cell::empty();
+    s.doc.body = vec![std::sync::Arc::new(Block::Table(table))];
+    s.run("tools.selectAllTables", &json!({})).unwrap();
+    assert!(s.column.as_ref().is_some_and(|c| c.table_paragraphs));
+
+    let pic = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+    // Insert the picture first, then re-establish the table block and finally move only `s.sel`
+    // to the picture endpoints (what `select.range` does without clearing `column`).
+    s.sel = Selection { anchor: pic.clone(), focus: pic.clone() };
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    s.run("insert.picture", &json!({"data": data, "width": 40})).unwrap();
+    s.run("tools.selectAllTables", &json!({})).unwrap();
+    assert!(s.column.as_ref().is_some_and(|c| c.table_paragraphs), "table block must be active");
+    s.sel = Selection {
+        anchor: pic.clone(),
+        focus: Pos { off: wordcraft_doc::para::OBJ.len_utf8(), ..pic },
+    };
+    // `select.range` to a different canvas leaves the old block corners stored; emulate that
+    // mismatch directly so the stale flag is the only thing that could suppress the pick.
+    if let Some(c) = s.column.as_mut() {
+        c.sel = Selection { anchor: wordcraft_doc::Pos::body(0, 0), focus: wordcraft_doc::Pos::body(0, 0) };
+    }
+    assert!(object_selection(&s).is_some(), "the new object pick must not be suppressed");
+}
+
+#[test]
+fn explicit_picture_pick_leaves_table_paragraph_mode() {
+    // After Select All Tables selects a one-picture cell, clicking that picture explicitly must
+    // take the pick even though the endpoints are identical. Without clearing `table_paragraphs`
+    // the guard keeps suppressing the pick and repeated clicks never select the object
+    // (#10127 full-review finding 4901852865).
+    use wordcraft_doc::{Block, Path, Pos, StoryRef, Table};
+
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let mut table = Table::new(1, 1, 100.0);
+    table.rows[0].cells[0] = wordcraft_doc::Cell::empty();
+    s.doc.body = vec![std::sync::Arc::new(Block::Table(table))];
+    let cell = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+    s.run("caret.set", &json!({"pos": cell.clone()})).unwrap();
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    s.run("insert.picture", &json!({"data": data, "width": 40})).unwrap();
+    s.run("tools.selectAllTables", &json!({})).unwrap();
+    assert!(s.column.as_ref().is_some_and(|c| c.table_paragraphs));
+    assert!(object_selection(&s).is_none(), "the table owns the pick before the explicit click");
+
+    // Simulate the explicit click: it selects the object at the same cell offset.
+    let pic = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+    super::select_object(&mut s, &pic);
+    assert!(s.column.as_ref().is_none_or(|c| !c.table_paragraphs), "explicit pick leaves table-paragraph mode");
+    assert!(object_selection(&s).is_some(), "the picture is now a primary pick");
+}
+
+#[test]
+fn per_row_guard_follows_the_live_row_selection() {
+    // With two selected cells, the per-row guard kept the original full selection while the
+    // inner command ran on one cell. The live-selection equality check then disabled the guard,
+    // so Clear edited the text-box story instead of the cell paragraph (#10127 round-9 review).
+    use wordcraft_doc::{Block, Path, Pos, StoryRef, Table};
+
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let mut table = Table::new(1, 2, 100.0);
+    table.rows[0].cells[0] = wordcraft_doc::Cell::empty();
+    table.rows[0].cells[1] = wordcraft_doc::Cell::with_text("b");
+    s.doc.body = vec![std::sync::Arc::new(Block::Table(table))];
+    let cell = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+    s.run("caret.set", &json!({"pos": cell.clone()})).unwrap();
+    s.run("insert.textBox", &json!({"text": "inside"})).unwrap();
+    if let Ok(p) = s.doc.para_mut(StoryRef::Body, &Path(vec![0, 0, 0, 0])) {
+        p.mark.bold = Some(true);
+    }
+    s.run("tools.selectAllTables", &json!({})).unwrap();
+    assert!(s.column.as_ref().is_some_and(|c| c.table_paragraphs), "fixture needs a table block");
+    s.run("format.clear", &json!({})).unwrap();
+    let cell_para = s.doc.para(StoryRef::Body, &Path(vec![0, 0, 0, 0])).unwrap();
+    assert!(cell_para.mark.bold.is_none(), "Clear must act on the cell row, not the text-box story");
 }

@@ -218,7 +218,7 @@ impl Remote {
         loop {
             let token = (self.find_token)(&self.addr)?;
             let signed_in =
-                if self.challenge { ControlClient::connect_challenged(sa, &token.value) } else { ControlClient::connect(sa, &token.value) };
+                if self.challenge { ControlClient::connect(sa, &token.value) } else { ControlClient::connect(sa, &token.value) };
             match signed_in {
                 Ok(client) => return Ok(client),
                 Err(ConnectError::Refused(_)) if token.from_file && !refused_before => refused_before = true,

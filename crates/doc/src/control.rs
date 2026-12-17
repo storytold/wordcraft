@@ -376,6 +376,33 @@ pub struct ControlRange {
     pub end: Pos,
     /// Number of enclosing controls in the same block list.
     pub depth: usize,
+    /// True when an endpoint is a table boundary synthesized at offset 0, not a real marker in a
+    /// paragraph. Such a range is valid for lock *coverage* (indent/shading must refuse the
+    /// paragraphs past the table) but has no marker to address: `control_mut`, named lookup and
+    /// the forms walk are marker-only consumers and must skip it (#10123 round-6 review).
+    pub synthetic: bool,
+}
+
+/// Whether the lock coverage range `(content_start, end)` covers `path`. A control can close
+/// *after* a table: its end is then the table boundary `[table], off 0`, and the table's cell
+/// descendants (`[table, row, cell, ...]`) sort after that boundary. They are inside the control,
+/// while the paragraph following the table is not. The prefix test admits exactly those
+/// descendants; for an ordinary paragraph end it changes nothing (paragraphs have no descendant
+/// paths) (#10123 round-7 review, control.rs:431).
+pub fn control_covers_path(content_start: &Pos, end: &Pos, path: &Path) -> bool {
+    *path == content_start.path
+        || (content_start.path < *path
+            && (*path <= end.path || (path.0.starts_with(&end.path.0) && path.0.len() > end.path.0.len())))
+}
+
+/// Whether `path` is a descendant of a control's closing boundary `end`. A control can close
+/// *after* a table, storing the table boundary `[table], off 0` as `end`; cell paragraphs
+/// (`[table, row, cell, ...]`) sort after it and are missed by plain range-overlap tests, yet lie
+/// inside the lock. Use this for *text-range* checks only: the whole-paragraph coverage of
+/// [`control_covers_path`] would wrongly refuse an empty range anchored at `content_start`
+/// (#10123 round-7 review).
+pub fn control_covers_table_descendant(end: &Pos, path: &Path) -> bool {
+    path.0.starts_with(&end.path.0) && path.0.len() > end.path.0.len()
 }
 
 impl ControlRange {
@@ -403,7 +430,12 @@ fn scan(story: StoryRef, bl: &Blocks, prefix: &mut Vec<u32>, depth: usize, out: 
     if !events.is_empty() {
         let (pairs, _) = pair_events(&events);
         for (o, c, d) in pairs {
-            let (Some(ControlEvent::Open { block: ob, off: Some(oo), control }), Some(ControlEvent::Close { block: cb, off: Some(co) })) =
+            // A block control can begin before a table or end after one: those events have no byte
+            // offset (`off: None`). Dropping the pair loses the lock on the paragraphs past the
+            // table, so protect them from indent/shading. Use offset 0 at a table boundary — the
+            // path ordering ([table] < [following paragraph]) still makes the range cover what
+            // follows (#10123 round-5 review, control.rs:398).
+            let (Some(ControlEvent::Open { block: ob, off: oo, control }), Some(ControlEvent::Close { block: cb, off: co })) =
                 (events.get(o), events.get(c))
             else {
                 continue;
@@ -413,7 +445,13 @@ fn scan(story: StoryRef, bl: &Blocks, prefix: &mut Vec<u32>, depth: usize, out: 
                 path.push(u32::try_from(b).unwrap_or(u32::MAX));
                 Pos::new(story, Path(path), off)
             };
-            out.push(ControlRange { control: (*control).clone(), start: at(*ob, *oo), end: at(*cb, *co), depth: d });
+            out.push(ControlRange {
+                control: (*control).clone(),
+                start: at(*ob, oo.unwrap_or(0)),
+                end: at(*cb, co.unwrap_or(0)),
+                depth: d,
+                synthetic: oo.is_none() || co.is_none(),
+            });
         }
     }
     for (i, b) in bl.iter().enumerate() {
@@ -507,6 +545,10 @@ fn balance_list(bl: &mut Blocks) -> usize {
     removed
 }
 
+/// Cached lock state for one table: row wrappers and cell wrappers both follow active stacks,
+/// computed together for a bulk preflight (#10123 full review, control.rs:584/609).
+struct TableLocks { rows: Vec<bool>, cells: Vec<Vec<bool>> }
+
 impl Document {
     fn control_stories(&self) -> Vec<StoryRef> {
         std::iter::once(StoryRef::Body).chain(self.parts.keys().map(|k| StoryRef::Part(*k))).collect()
@@ -524,7 +566,122 @@ impl Document {
     /// How many content controls allow form filling (`w:lock` content editing) across every
     /// story; 0 means a `w:edit="forms"` document has nothing left editable.
     pub fn fillable_controls(&self) -> usize {
-        self.control_stories().into_iter().map(|story| self.control_ranges(story).iter().filter(|r| r.control.lock.can_edit()).count()).sum()
+        // Marker-only: a table-boundary range has no real start/end markers for the forms walk to
+        // open and close a fillable hole. Counting it would let the forms preflight permit an edit
+        // that the walk leaves outside every hole — typing in the protected text after the table
+        // (#10123 round-6 review, control.rs:536).
+        self.control_stories().into_iter().map(|story| self.control_ranges(story).iter()
+            .filter(|r| !r.synthetic && r.control.lock.can_edit()).count()).sum()
+    }
+
+    /// Row-control lock state for every row of one table, rebuilt in a single forward pass the
+    /// same way `Table::split_off` reconstructs its stack: a control opened earlier stays active
+    /// until a later row closes it, and a row's own opens cover that row before its closes apply
+    /// (#10123 R11 review, control.rs:587). Callers preflight many paragraphs in one table, so
+    /// computing this once per table keeps a 20,000-row selection linear instead of quadratic
+    /// (local R11 review, control.rs:579).
+    fn locked_row_prefix(table: &crate::Table) -> Vec<bool> {
+        let mut active: Vec<&ContentControl> = Vec::new();
+        let mut locked_count = 0usize;
+        let mut out = Vec::with_capacity(table.rows.len());
+        for row in &table.rows {
+            for control in &row.controls.open {
+                if !control.lock.can_edit() { locked_count += 1; }
+                active.push(control);
+            }
+            out.push(locked_count > 0);
+            // Update the count from the same controls the stack drops, instead of rescanning
+            // every still-active control on each row. A 20,000-row prefix stays linear in the
+            // number of wrapper events (#10123 full review, control.rs:584).
+            let close = usize::try_from(row.controls.close).unwrap_or(usize::MAX).min(active.len());
+            for control in &active[active.len() - close..] {
+                if !control.lock.can_edit() { locked_count -= 1; }
+            }
+            active.truncate(active.len() - close);
+        }
+        out
+    }
+
+    /// Per-row, per-cell lock state following the same active-stack rule as rows: a cell control
+    /// opened in an earlier cell stays active until a later cell closes it, and a cell's own opens
+    /// cover its content before its closes apply. Cell wrappers do not enter `control_ranges`, so
+    /// this is the only way to detect a lock opened before the selected cell (#10123 full review,
+    /// control.rs:609). Computed once per table alongside the row prefix.
+    fn locked_cell_prefixes(table: &crate::Table) -> Vec<Vec<bool>> {
+        table.rows.iter().map(|row| {
+            let mut active: Vec<&ContentControl> = Vec::new();
+            let mut locked_count = 0usize;
+            let mut out = Vec::with_capacity(row.cells.len());
+            for cell in &row.cells {
+                for control in &cell.controls.open {
+                    if !control.lock.can_edit() { locked_count += 1; }
+                    active.push(control);
+                }
+                out.push(locked_count > 0);
+                let close = usize::try_from(cell.controls.close).unwrap_or(usize::MAX).min(active.len());
+                for control in &active[active.len() - close..] {
+                    if !control.lock.can_edit() { locked_count -= 1; }
+                }
+                active.truncate(active.len() - close);
+            }
+            out
+        }).collect()
+    }
+
+
+    fn locked_wrapper_at_cached(
+        &self,
+        story: StoryRef,
+        path: &Path,
+        cache: &mut std::collections::HashMap<(StoryRef, Path), TableLocks>,
+    ) -> bool {
+        let Some(mut blocks) = self.story(story) else { return false };
+        let locked = |w: &ControlWrap| w.open.iter().any(|c| !c.lock.can_edit());
+        let mut i = 0;
+        while i + 2 < path.0.len() {
+            let Some(crate::Block::Table(t)) = blocks.get(path.0[i] as usize).map(|b| &**b) else { break };
+            let table_path = Path(path.0[..i + 1].to_vec());
+            let locks = cache.entry((story, table_path)).or_insert_with(|| TableLocks {
+                rows: Self::locked_row_prefix(t),
+                cells: Self::locked_cell_prefixes(t),
+            });
+            let target_row = path.0[i + 1] as usize;
+            let target_cell = path.0[i + 2] as usize;
+            let row = t.rows.get(target_row);
+            let cell = row.and_then(|r| r.cells.get(target_cell));
+            if locked(&t.controls)
+                || locks.rows.get(target_row).copied().unwrap_or(false)
+                || cell.is_some_and(|c| locked(&c.controls))
+                || locks.cells.get(target_row).and_then(|cs| cs.get(target_cell)).copied().unwrap_or(false)
+            {
+                return true;
+            }
+            let Some(next) = cell else { break };
+            blocks = &next.blocks;
+            i += 3;
+        }
+        false
+    }
+
+    /// Whether the paragraph at `path` is enclosed by a table, row or cell content control that
+    /// locks editing. `control_ranges()` cannot see these: table-boundary controls use the
+    /// separate [`ControlWrap`] representation and carry no paragraph offsets, and cell traversal
+    /// does not inherit an enclosing wrapper's lock (#10123 round-4 review). Walk every cell
+    /// ancestor so a paragraph in a nested table inherits an outer wrapper's lock too; row
+    /// wrappers follow the active stack across rows rather than looking only at the target row.
+    pub fn locked_wrapper_at(&self, story: StoryRef, path: &Path) -> bool {
+        let mut cache = std::collections::HashMap::new();
+        self.locked_wrapper_at_cached(story, path, &mut cache)
+    }
+
+    /// Bulk form for preflights that check many positions. The row-control prefix for a given
+    /// table is computed once and reused for every paragraph in it; results follow `positions`
+    /// in order (local R11 review, control.rs:579).
+    pub fn locked_wrappers_at(&self, positions: &[Pos]) -> Vec<bool> {
+        let mut cache = std::collections::HashMap::new();
+        positions.iter()
+            .map(|p| self.locked_wrapper_at_cached(p.story, &p.path, &mut cache))
+            .collect()
     }
 
     /// The innermost content control holding `p`.
@@ -538,7 +695,7 @@ impl Document {
         }
         self.control_ranges(p.story)
             .into_iter()
-            .filter(|r| r.contains(p))
+            .filter(|r| !r.synthetic && r.contains(p))
             .max_by(|a, b| (&a.start.path, a.start.off).cmp(&(&b.start.path, b.start.off)))
     }
 
@@ -655,8 +812,13 @@ impl Document {
             return out;
         }
         let inside = |p: &Path, off: usize| (p, off) >= (&a.path, a.off) && (p, off + OBJ.len_utf8()) <= (&b.path, b.off);
-        // Ranges whose markers are in paragraphs.
-        let ranges = self.control_ranges(a.story);
+        // Ranges whose markers are in paragraphs. Synthetic table-boundary ranges have no real
+        // markers: treating their table endpoints as deletable paragraph markers leaves an orphan
+        // close when the table is partly deleted. Keep them only for formatting-lock coverage;
+        // the table_paired_markers fallback below preserves the real partner (#10123 round-7
+        // review, control.rs:431).
+        let ranges: Vec<ControlRange> = self.control_ranges(a.story).into_iter()
+            .filter(|r| !r.synthetic).collect();
         for r in &ranges {
             let (s, e) = (inside(&r.start.path, r.start.off), inside(&r.end.path, r.end.off));
             if s && !e {
@@ -776,4 +938,128 @@ pub fn walk_controls(bl: &Blocks, f: &mut dyn FnMut(&ContentControl)) {
         }
     }
     go(bl, f, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Block, Paragraph, Table, table::{Cell, Row}};
+
+    fn locked() -> ContentControl {
+        ContentControl { tag: "frozen".into(), lock: ControlLock::SdtContentLocked, ..Default::default() }
+    }
+
+    #[test]
+    fn control_ranges_keep_a_lock_that_starts_at_a_table_and_ends_after_it() {
+        // A block control opened on a table and closed in the following paragraph used to be
+        // dropped because the table endpoint has no byte offset. The following paragraph must stay
+        // covered so indent/shading refuse it (#10123 round-5 review, control.rs:398).
+        let mut d = Document::new();
+        let table = Block::Table(Table {
+            controls: ControlWrap { open: vec![locked()], close: 0 },
+            rows: vec![Row { cells: vec![Cell { blocks: vec![std::sync::Arc::new(Block::Para(Paragraph::new()))], ..Default::default() }], ..Default::default() }],
+            ..Default::default()
+        });
+        d.body.push(std::sync::Arc::new(table));
+        d.body.push(std::sync::Arc::new(Block::Para(Paragraph::with_text("following", Default::default()))));
+        // Close the control at the end of the following paragraph.
+        let last = d.body.len() - 1;
+        let at = Pos::new(StoryRef::Body, Path::top(last), "following".len());
+        d.insert_object(&at, InlineObject::ControlEnd, &Default::default()).unwrap();
+        let ranges = d.control_ranges(StoryRef::Body);
+        let covering = ranges.iter().find(|r| !r.control.lock.can_edit());
+        let covering = covering.expect("the cross-table lock is kept");
+        assert!(covering.start.path <= Path::top(last) && covering.end.path >= Path::top(last),
+                "the following paragraph is inside the lock: {:?}..{:?}", covering.start, covering.end);
+        // An unlocked control with the same table boundary stays editable.
+        let mut d2 = Document::new();
+        let table2 = Block::Table(Table {
+            controls: ControlWrap { open: vec![ContentControl::default()], close: 0 },
+            rows: vec![Row { cells: vec![Cell { blocks: vec![std::sync::Arc::new(Block::Para(Paragraph::new()))], ..Default::default() }], ..Default::default() }],
+            ..Default::default()
+        });
+        d2.body.push(std::sync::Arc::new(table2));
+        d2.body.push(std::sync::Arc::new(Block::Para(Paragraph::with_text("following", Default::default()))));
+        let last2 = d2.body.len() - 1;
+        d2.insert_object(&Pos::new(StoryRef::Body, Path::top(last2), "following".len()), InlineObject::ControlEnd, &Default::default()).unwrap();
+        assert!(d2.control_ranges(StoryRef::Body).iter().all(|r| r.control.lock.can_edit()),
+                "an unlocked control with the same boundary stays editable");
+    }
+
+    #[test]
+    fn locked_wrapper_at_checks_table_row_cell_and_nesting() {
+        // A cell paragraph inherits a lock from the enclosing table, row or cell ControlWrap,
+        // which `control_ranges()` cannot see (#10123 round-4 review).
+        let cell_para = || vec![std::sync::Arc::new(Block::Para(Paragraph::new()))];
+        let build = |tw: ControlWrap, rw: ControlWrap, cw: ControlWrap| {
+            let mut d = Document::from_text("outer");
+            let table = Block::Table(Table {
+                controls: tw,
+                rows: vec![Row { controls: rw, cells: vec![Cell { controls: cw, blocks: cell_para(), ..Default::default() }], ..Default::default() }],
+                ..Default::default()
+            });
+            d.body.push(std::sync::Arc::new(table));
+            d
+        };
+        let path = Path(vec![1, 0, 0, 0]);
+        assert!(build(ControlWrap { open: vec![locked()], close: 0 }, Default::default(), Default::default())
+            .locked_wrapper_at(StoryRef::Body, &path), "table wrapper");
+        assert!(build(Default::default(), ControlWrap { open: vec![locked()], close: 0 }, Default::default())
+            .locked_wrapper_at(StoryRef::Body, &path), "row wrapper");
+        assert!(build(Default::default(), Default::default(), ControlWrap { open: vec![locked()], close: 0 })
+            .locked_wrapper_at(StoryRef::Body, &path), "cell wrapper");
+        assert!(!build(Default::default(), Default::default(), Default::default())
+            .locked_wrapper_at(StoryRef::Body, &path), "unlocked wrappers stay editable");
+        let plain = Document::from_text("one\ntwo");
+        assert!(!plain.locked_wrapper_at(StoryRef::Body, &Path::top(0)), "a body paragraph is not wrapper-locked");
+    }
+
+    #[test]
+    fn locked_wrapper_at_carries_a_row_control_into_later_rows() {
+        // A row control opened on row 0 and closed on row 1 also locks row 1's cells. Reading
+        // only row 1's own `open` let `styles.reapply` clear formatting in that locked row
+        // (#10123 R11 review, control.rs:587). Row 2 is editable after the close.
+        let cell_para = || vec![std::sync::Arc::new(Block::Para(Paragraph::new()))];
+        let cell = || Cell { blocks: cell_para(), ..Default::default() };
+        let row = |controls: ControlWrap| Row { controls, cells: vec![cell()], ..Default::default() };
+        let mut d = Document::from_text("outer");
+        d.body.push(std::sync::Arc::new(Block::Table(Table {
+            rows: vec![
+                row(ControlWrap { open: vec![locked()], close: 0 }),
+                row(ControlWrap { open: Vec::new(), close: 1 }),
+                row(ControlWrap::default()),
+            ],
+            ..Default::default()
+        })));
+        assert!(d.locked_wrapper_at(StoryRef::Body, &Path(vec![1, 0, 0, 0])), "open row");
+        assert!(d.locked_wrapper_at(StoryRef::Body, &Path(vec![1, 1, 0, 0])), "the next row still carries the lock");
+        assert!(!d.locked_wrapper_at(StoryRef::Body, &Path(vec![1, 2, 0, 0])), "the close releases later rows");
+    }
+
+    /// A control that closes after a table stores the table boundary as `end`. Cell descendants
+    /// of that table are inside the lock, but the paragraph following the table is not, and an
+    /// ordinary paragraph end has no descendants. Shared by paragraph/text/mark coverage
+    /// (#10123 round-7 review, control.rs:392).
+    #[test]
+    fn control_covers_table_descendant_excludes_the_following_paragraph() {
+        use super::{control_covers_path, control_covers_table_descendant};
+        let cs = Pos { story: StoryRef::Body, path: Path::top(0), off: 0 };
+        let end = Pos { story: StoryRef::Body, path: Path::top(1), off: 0 }; // table boundary
+        let cell = Path(vec![1, 0, 0, 0]);
+        let nested_cell = Path(vec![1, 0, 0, 0, 1, 0, 0, 0]);
+        let after = Path::top(2);
+        assert!(control_covers_table_descendant(&end, &cell), "a cell paragraph is covered");
+        assert!(control_covers_table_descendant(&end, &nested_cell), "a nested-table cell is covered");
+        assert!(!control_covers_table_descendant(&end, &end.path), "the boundary itself is not a descendant");
+        assert!(!control_covers_table_descendant(&end, &after), "the paragraph after the table stays editable");
+        // The paragraph-level helper agrees: it admits the cells and excludes the following
+        // paragraph, but it must not be used for text ranges anchored at content_start.
+        assert!(control_covers_path(&cs, &end, &cell));
+        assert!(!control_covers_path(&cs, &end, &after));
+        // Ordinary paragraph end: a following top-level paragraph is not a descendant, so an
+        // ordinary control captures nothing extra. (Real documents have no `[para, ...]` cell
+        // paths under a paragraph block — those exist only under a table block.)
+        let para_end = Pos { story: StoryRef::Body, path: Path::top(3), off: 5 };
+        assert!(!control_covers_table_descendant(&para_end, &Path::top(4)));
+    }
 }

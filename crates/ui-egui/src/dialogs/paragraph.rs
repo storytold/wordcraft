@@ -62,9 +62,14 @@ fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
 /// (the field starts empty and OK leaves it as each paragraph has it).
 pub(super) fn read(app: &WordApp) -> Option<ParagraphFormat> {
     let s = &app.session;
-    let story = s.sel.focus.story;
     let of = |props: &ParaProps| format_of(&s.doc.styles.resolve_para(props));
-    let mut each = wordcraft_engine::cmd::selected_paths(s).into_iter().filter_map(|path| s.doc.para(story, &path)).map(|p| of(&p.props));
+    // #10131 review 4907467460: a disjoint column can select body [0] and header [0] with
+    // different alignment. Resolve every target in its own story — the same paragraphs `para.set`
+    // writes — instead of projecting all paths into the focus story and showing one as shared.
+    let mut each = wordcraft_engine::cmd::selected_positions(s)
+        .into_iter()
+        .filter_map(|pos| s.doc.para(pos.story, &pos.path))
+        .map(|p| of(&p.props));
     let first = each.next().or_else(|| s.doc.para_at(&s.sel.focus).map(|p| of(&p.props)))?;
     Some(each.fold(first, |shared, other| intersect(shared, &other)))
 }

@@ -616,6 +616,29 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             });
         });
     });
+    // The four VBA-style tools get their own Home group in addition to the unchanged View → Macros
+    // menu. Explicit tooltips keep them one line: the command's registered location is still
+    // "View › Macros", which the menu rows need, but it must not repeat inside these tooltips.
+    row.group(ribbon_group("enhancedTools", "Enhanced Tools", "macros", None), |ui| {
+        two_rows(ui, |ui, at| {
+            for (label, icon, id) in [
+                ("Apply Heading Styles", "styles", "tools.applyHeadingStyles"),
+                ("Clean Manual Numbering", "numbering", "tools.cleanManualNumbering"),
+                ("Clean Unused Styles", "eraser", "tools.cleanUnusedStyles"),
+                ("Select All Tables", "table", "tools.selectAllTables"),
+            ]
+            .into_iter()
+            .skip(at * 2)
+            .take(2)
+            {
+                Button::command(CommandRef::new(id))
+                    .icon(crate::icons::spec(icon))
+                    .label(tl!(label).to_string())
+                    .tooltip(tl!(label).to_string())
+                    .show(ui);
+            }
+        });
+    });
     row.group(ribbon_group("voice", "Voice", "dictate", None), |ui| {
         Button::command(CommandRef::new("tools.dictate"))
             .icon(IconId::new("dictate"))
@@ -825,5 +848,47 @@ mod tests {
         h.step();
         assert_eq!(h.state().size, "17");
         assert_eq!(h.state().wheel_commits, vec![false], "wheel outside box must not start a wheel run");
+    }
+
+    /// The VBA-style tools now have a Home group as well as the unchanged View → Macros rows.
+    /// Their tooltips are one line: the command's registered location must not be appended.
+    #[test]
+    fn enhanced_tools_group_has_one_line_tooltips() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Sample")), crate::Services::default());
+        app.ui.language = "en".into();
+        app.run("ui.tab", json!({"tab": "Home"})).unwrap();
+        let mut h = crate::test_harness::builder().with_size(vec2(2560.0, 900.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        crate::test_harness::cjk_stand_in(&h.ctx);
+        crate::test_harness::frames(&mut h, 4);
+
+        for label in ["Apply Heading Styles", "Clean Manual Numbering", "Clean Unused Styles", "Select All Tables"] {
+            assert_eq!(
+                h.query_all(By::new().role(Role::Button).label(label)).count(),
+                1,
+                "{label} lives in the Home Enhanced Tools group"
+            );
+        }
+        h.query_all(By::new().role(Role::Button).label("Apply Heading Styles"))
+            .next()
+            .expect("the button")
+            .hover();
+        let frames = ((craft::ui::contract::tooltip::DELAY * 60.0).ceil() as usize) + 5;
+        crate::test_harness::frames(&mut h, frames);
+        assert!(
+            h.query_all_by_label("Apply Heading Styles").count() >= 2,
+            "the hovered button shows its explicit one-line tooltip"
+        );
+        assert_eq!(
+            h.query_all_by_label_contains("View › Macros").count(),
+            0,
+            "the macro location is not appended to the tooltip"
+        );
     }
 }

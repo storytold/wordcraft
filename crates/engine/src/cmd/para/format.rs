@@ -1,8 +1,28 @@
 use super::{Align, CmdError, CmdResult, LineSpacing, NumRef, ParaProps, Pos, Session, Value, json, p, sel_result};
+use wordcraft_doc::control::{control_covers_path, control_covers_table_descendant};
 
 /// Resolved paragraph props of the selection: those of the paragraph the caret is in, or of the
 /// last paragraph a selection covers when it ends at the next paragraph's start.
 pub fn cur(s: &Session) -> wordcraft_doc::resolve::ResolvedPara {
+    // A table-paragraph selection (CellRange / selectAllTables) stores its real targets in
+    // `column.segments`. Sampling through `para_paths_in` drops the final empty-cell paragraph at
+    // a stream endpoint, so the last covered path can be an ordinary paragraph *between* tables;
+    // an align toggle then reads that paragraph's state instead of the selected cell's (#10127
+    // review). Sample the actual segment targets so every selected cell paragraph, empty ones
+    // included, is eligible.
+    if s.cell_range().is_some() || s.column.as_ref().is_some_and(|c| c.table_paragraphs) {
+        if let Some(segs) = s.column_segments() {
+            let focus = &s.sel.focus;
+            let sample = segs.iter()
+                .find(|(a, b)| a.story == focus.story && a.path == focus.path && b.story == focus.story)
+                .or_else(|| segs.first())
+                .map(|(a, _)| (a.story, a.path.clone()));
+            if let Some((story, path)) = sample {
+                let props = s.doc.para(story, &path).map(|p| p.props.clone()).unwrap_or_default();
+                return s.doc.styles.resolve_para(&props);
+            }
+        }
+    }
     // A selection ending at the next paragraph's start doesn't format that paragraph (#418), so
     // its state comes from the last paragraph it does cover.
     let (a, b) = s.sel.ordered();
@@ -49,11 +69,194 @@ pub(super) fn cancel_line_spacing(s: &mut Session, before: bool, after: bool) ->
     sel_result(s)
 }
 
-pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
+/// Paragraph-property writes cover the paragraph mark as well as its text. A style column can
+/// reach paragraphs in every story, including ones inside a locked content control, so preflight
+/// all targets before the first mutation and refuse the whole command if any is locked
+/// (#10123 round-2 review). Reapply applies the same rule.
+pub(super) fn check_fmt_unlocked(s: &Session, targets: &[Pos]) -> Result<(), CmdError> {
+    let mut locked_by_story: std::collections::HashMap<wordcraft_doc::StoryRef, Vec<(Pos, Pos)>> =
+        std::collections::HashMap::new();
+    // One prefix walk per table, not one per paragraph: Select All over thousands of cells would
+    // otherwise re-scan every preceding row for each target (local R11 review, control.rs:579).
+    let wrappers = s.doc.locked_wrappers_at(targets);
+    for (at, wrapper_locked) in targets.iter().zip(wrappers) {
+        // A table, row or cell can itself be wrapped in a locked content control. Those wrappers
+        // use `ControlWrap`, which `control_ranges()` omits, so a cell paragraph must be refused
+        // as well (#10123 round-4 review). Unlocked wrappers stay editable.
+        if wrapper_locked {
+            return Err(CmdError::Disabled("paragraph formatting: a selected paragraph is inside a locked content control".into()));
+        }
+        let locked = locked_by_story.entry(at.story).or_insert_with(|| {
+            s.doc.control_ranges(at.story).into_iter()
+                .filter(|r| !r.control.lock.can_edit())
+                .map(|r| (r.content_start(), r.end.clone()))
+                .collect()
+        });
+        if locked.iter().any(|(cs, end)| control_covers_path(cs, end, &at.path)) {
+            return Err(CmdError::Disabled("paragraph formatting: a selected paragraph is inside a locked content control".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Shading a table writes whole cells using the selection's *rectangle* (`selected_cells`), not
+/// the paragraph stream `selected_positions` walks. Those two differ when a range starts inside
+/// one cell and ends inside another: the paragraph walk includes intermediate cells the writer
+/// skips, and can drop the endpoint cell the writer still shades. Preflight exactly the cells
+/// the writer will touch, so a locked cell is refused and an editable column is not blocked by an
+/// unrelated locked cell (#10123 round-8 review, para.rs:223).
+pub(super) fn check_shade_cells_unlocked(s: &Session) -> Result<(), CmdError> {
     let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
-        let para = s.doc.para_mut(story, &path)?;
+    let Some((table_path, _, _)) = s.sel.focus.path.cell() else { return Ok(()) };
+    let locked = s.doc.control_ranges(story).into_iter()
+        .filter(|r| !r.control.lock.can_edit())
+        .map(|r| (r.content_start(), r.end.clone()))
+        .collect::<Vec<_>>();
+    // Index the story's paragraphs by their cell prefix in one pass. Re-scanning every paragraph
+    // for each selected cell made a whole-table shade quadratic in cells × paragraphs (#10123
+    // local review, format.rs:78). The index also feeds the inline-control check below.
+    let mut paras_by_cell: std::collections::HashMap<Vec<u32>, Vec<wordcraft_doc::Path>> =
+        std::collections::HashMap::new();
+    for para in s.doc.para_paths(story) {
+        if para.0.len() >= 2 {
+            paras_by_cell.entry(para.0[..para.0.len() - 1].to_vec()).or_default().push(para);
+        }
+    }
+    let mut cell_positions: Vec<Pos> = Vec::new();
+    for (row, col) in crate::cmd::table::selected_cells(s) {
+        // Keep the complete table path: `Path::cell()` returns the full prefix for a nested
+        // table (e.g. [0,0,0,0] for a cell at [0,0,0,0,r,c,0]). Using only prefix[0] would
+        // preflight the outer cell and miss a lock on the nested cell the writer actually
+        // shades (#10123 full review, Eb9gZ).
+        let mut path = table_path.0.clone();
+        path.push(row as u32);
+        path.push(col as u32);
+        let cell_path = wordcraft_doc::Path(path);
+        // A non-editable inline control can open in a later paragraph of the cell. Shading writes
+        // cell properties, so any covered paragraph must refuse the whole cell — checking only
+        // paragraph 0 let a lock opened later slip through (#10123 full review, format.rs:80).
+        // Check inline-control coverage on each contained paragraph path, not just the cell
+        // prefix: an inline lock inside a cell is missed by the cell-path test (#10123 local
+        // review, format.rs:89).
+        let contained = paras_by_cell.get(&cell_path.0).cloned().unwrap_or_default();
+        if contained.is_empty() {
+            let mut p = cell_path.0.clone();
+            p.push(0);
+            cell_positions.push(Pos { story, path: wordcraft_doc::Path(p), off: 0 });
+        } else {
+            for para in &contained {
+                cell_positions.push(Pos { story, path: para.clone(), off: 0 });
+            }
+        }
+        if locked.iter().any(|(cs, end)| {
+            control_covers_path(cs, end, &cell_path)
+                || contained.iter().any(|para| control_covers_path(cs, end, para))
+        }) {
+            return Err(CmdError::Disabled("paragraph formatting: a selected cell is inside a locked content control".into()));
+        }
+    }
+    let wrappers = s.doc.locked_wrappers_at(&cell_positions);
+    if wrappers.into_iter().any(|locked| locked) {
+        return Err(CmdError::Disabled("paragraph formatting: a selected cell is inside a locked content control".into()));
+    }
+    Ok(())
+}
+
+/// Character-format ranges can come from a disjoint style column that reaches into every story,
+/// including a run inside a content-locked control. The character formatter writes each column
+/// range directly; a control's own `lock` does not activate the document-protection guard. Refuse
+/// the whole command if any range is locked, before the first write (#10123 round-4 review).
+pub(crate) fn check_ranges_unlocked(s: &Session) -> Result<(), CmdError> {
+    // The character formatter writes each non-empty column segment, clamped to its paragraph.
+    // Gather them directly (as `crate::cmd::format::column_rows` does) so a locked run anywhere
+    // in a disjoint style column is caught before the first write.
+    let rows: Vec<(Pos, Pos)> = s.column_segments()
+        .into_iter()
+        .flat_map(|segs| segs.iter())
+        .map(|(a, b)| (s.doc.clamp(a), s.doc.clamp(b)))
+        // Keep an empty column segment when it names a real paragraph: Select All Instances can
+        // match only the visible mark of an empty Heading1, which the writer still formats.
+        // Dropping it let Bold change a locked mark (or silently skip it beside an editable
+        // match) (#10123 full review, format.rs:266).
+        .filter(|(a, b)| {
+            let empty_mark = a == b && s.doc.para(a.story, &a.path).is_some();
+            (a != b || empty_mark || s.cell_range().is_some()) && a.path == b.path && a.story == b.story
+        })
+        .map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
+        .collect();
+    if rows.is_empty() {
+        return Ok(());
+    }
+    // Cache the non-editable control ranges once per story. A style column can hold thousands of
+    // segments; rescanning the whole story per segment is quadratic (#10123 round-5 review,
+    // format.rs:71). Every range is still checked before the first write.
+    let mut locked_by_story: std::collections::HashMap<wordcraft_doc::StoryRef, Vec<(Pos, Pos)>> =
+        std::collections::HashMap::new();
+    let wrapper_positions: Vec<Pos> = rows.iter().map(|(a, _)| a.clone()).collect();
+    let wrappers = s.doc.locked_wrappers_at(&wrapper_positions);
+    for ((a, b), wrapper_locked) in rows.into_iter().zip(wrappers) {
+        if wrapper_locked {
+            return Err(CmdError::Disabled("text formatting: selected text is inside a locked content control".into()));
+        }
+        let locked = locked_by_story.entry(a.story).or_insert_with(|| {
+            s.doc.control_ranges(a.story).into_iter()
+                .filter(|r| !r.control.lock.can_edit())
+                .map(|r| (r.content_start(), r.end.clone()))
+                .collect()
+        });
+        let refused = locked.iter().any(|(cs, end)| {
+            // A control can close after a table: a cell segment's path sorts after the table
+            // boundary, so the plain overlap test misses it. Only the descendant branch applies
+            // here — the whole-paragraph branch of `control_covers_path` would wrongly refuse an
+            // empty range anchored at content_start, bypassing the mark write below.
+            control_covers_table_descendant(end, &a.path)
+                || control_covers_table_descendant(end, &b.path)
+                || ((&a.path, a.off) < (&end.path, end.off) && (&b.path, b.off) > (&cs.path, cs.off))
+        });
+        if refused {
+            return Err(CmdError::Disabled("text formatting: selected text is inside a locked content control".into()));
+        }
+        // `format_range` also formats a fully selected paragraph's mark, not just its text. A row
+        // clamped to `[0, content_start]` of an empty paragraph in a locked control passes the
+        // text-overlap test above (its end equals content_start) yet still changes the mark, which
+        // is inside the control. Refuse such a mark write using the same distinction as Reapply
+        // (#10123 round-6 review, format.rs:83). Text-only rows keep working.
+        let mark_write = if a.story == b.story && a.path == b.path && a.off == 0 {
+            s.doc.para(a.story, &a.path)
+                .is_some_and(|para| b.off >= para.len())
+        } else {
+            false
+        };
+        if mark_write && locked.iter().any(|(cs, end)| control_covers_path(cs, end, &a.path)) {
+            return Err(CmdError::Disabled("text formatting: a selected paragraph mark is inside a locked content control".into()));
+        }
+    }
+    Ok(())
+}
+
+pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
+    let targets = crate::cmd::selected_positions(s);
+    check_fmt_unlocked(s, &targets)?;
+    for at in targets {
+        let para = s.doc.para_mut(at.story, &at.path)?;
         f(&mut para.props);
+        para.touch();
+    }
+    sel_result(s)
+}
+
+/// Like [`fmt`], but the callback also receives each target's *resolved* reading order. Alignment
+/// is visual, so a paragraph with no direct `bidi` must be interpreted in its own effective
+/// direction, not the focused paragraph's: a table-paragraph selection can span an LTR body cell
+/// and an RTL header cell, and using the focus direction for both aligns the body cell wrong
+/// (#10127 review).
+fn fmt_directional(s: &mut Session, f: &dyn Fn(&mut ParaProps, bool)) -> CmdResult {
+    for (story, path) in crate::cmd::selected_para_targets(s) {
+        let bidi = s.doc.para(story, &path)
+            .map(|p| s.doc.styles.resolve_para(&p.props).bidi)
+            .unwrap_or(false);
+        let para = s.doc.para_mut(story, &path)?;
+        f(&mut para.props, bidi);
         para.touch();
     }
     sel_result(s)
@@ -61,22 +264,37 @@ pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
 
 /// `a` is the alignment as seen on the page (the buttons): in a right-to-left paragraph
 /// Align Left is its end edge.
+/// Resolve each target paragraph's own direction before converting a page edge. A paragraph can
+/// inherit RTL from its style without a direct `bidi` value (a header, for instance); reusing the
+/// caret paragraph's direction would align it to the wrong visual side (#10123 post-push review).
+/// This mirrors `set_props`, which resolves direction per paragraph with `resolve_para`.
+fn align_in_each_direction(s: &mut Session, edge: impl Fn(&wordcraft_doc::resolve::ResolvedPara) -> Align) -> CmdResult {
+    let targets = crate::cmd::selected_positions(s);
+    check_fmt_unlocked(s, &targets)?;
+    for at in targets {
+        let Some(para) = s.doc.para(at.story, &at.path) else { continue };
+        let resolved = s.doc.styles.resolve_para(&para.props);
+        let logical = edge(&resolved);
+        let para = s.doc.para_mut(at.story, &at.path)?;
+        para.props.align = Some(logical);
+        para.touch();
+    }
+    sel_result(s)
+}
+
 pub(super) fn align(s: &mut Session, a: Align) -> CmdResult {
     let r = cur(s);
-    // Clicking the active alignment again returns to the start edge (Word).
+    // Clicking the active alignment again returns to the start edge (Word). The toggle decision
+    // is made at the caret; each selected paragraph still converts that choice in its own
+    // resolved direction below.
     let logical = a.visual(r.bidi);
     let target = if r.align == logical && logical != Align::Left { None } else { Some(a) };
-    let focus_rtl = r.bidi;
-    fmt(s, &|p| {
-        let rtl = p.bidi.unwrap_or(focus_rtl);
-        p.align = Some(target.map_or(Align::Left, |a| a.visual(rtl)));
-    })
+    align_in_each_direction(s, |p| target.map_or(Align::Left, |a| a.visual(p.bidi)))
 }
 
 /// Set the alignment as seen on the page in every selected paragraph, in its own direction.
 pub(super) fn set_align(s: &mut Session, a: Align) -> CmdResult {
-    let focus_rtl = cur(s).bidi;
-    fmt(s, &|p| p.align = Some(a.visual(p.bidi.unwrap_or(focus_rtl))))
+    align_in_each_direction(s, |p| a.visual(p.bidi))
 }
 
 /// Paragraph reading order (Word's Right-to-Left / Left-to-Right Text Direction buttons). Only
@@ -151,16 +369,18 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
     };
     let indent = |k: &str| p::f32(&page, k).map(|x| x.clamp(-1584.0, 1584.0));
     let (left, right) = (indent("left"), indent("right"));
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
-        let Some(para) = s.doc.para(story, &path) else { continue };
+    let targets = crate::cmd::selected_positions(s);
+    check_fmt_unlocked(s, &targets)?;
+    for at in targets {
+        let story = at.story;
+        let Some(para) = s.doc.para(story, &at.path) else { continue };
         let rtl = s.doc.styles.resolve_para(&para.props.clone().overlaid(&props)).bidi;
         let anchor_lock = props
             .frame
             .as_ref()
             .filter(|frame| frame.anchor_lock.is_none())
             .and_then(|_| para.props.frame.as_ref().and_then(|frame| frame.anchor_lock));
-        let para = s.doc.para_mut(story, &path)?;
+        let para = s.doc.para_mut(story, &at.path)?;
         para.props.overlay(&props);
         if let (Some(anchor_lock), Some(frame)) = (anchor_lock, para.props.frame.as_mut()) {
             frame.anchor_lock = Some(anchor_lock);
@@ -185,11 +405,11 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
             points(props.indent_right.is_some() || end.is_some(), props.indent_right_chars),
             points(props.indent_first.is_some(), props.indent_first_chars),
         ];
-        let Some(para) = s.doc.para(story, &path) else { continue };
+        let Some(para) = s.doc.para(story, &at.path) else { continue };
         let chars = s.doc.styles.resolve_para(&para.props).indent_chars;
         let [l, r, f] = [0, 1, 2].map(|i| set[i] && chars[i] != 0.0);
         if l || r || f {
-            s.doc.para_mut(story, &path)?.props.cancel_char_indents(l, r, f);
+            s.doc.para_mut(story, &at.path)?.props.cancel_char_indents(l, r, f);
         }
     }
     // The space given in points (the dialog's Before/After) wins over spacing in lines, unless
@@ -209,15 +429,15 @@ pub(in crate::cmd) fn drop_direct_indents(p: &mut ParaProps) {
 }
 
 pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
-    let a = s.sel.ordered().0;
-    let paths = crate::cmd::selected_paths(s);
     let tab = s.doc.settings.default_tab.max(1.0);
-    for path in paths {
+    let targets = crate::cmd::selected_positions(s);
+    check_fmt_unlocked(s, &targets)?;
+    for at in targets {
         let (num, left) = {
-            let Some(p) = s.doc.para(a.story, &path) else { continue };
+            let Some(p) = s.doc.para(at.story, &at.path) else { continue };
             (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)
         };
-        let para = s.doc.para_mut(a.story, &path)?;
+        let para = s.doc.para_mut(at.story, &at.path)?;
         match num {
             Some(n) => {
                 let level = n.level.saturating_add(1).min(8);
@@ -237,15 +457,15 @@ pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
 }
 
 pub fn outdent(s: &mut Session, _: &Value) -> CmdResult {
-    let a = s.sel.ordered().0;
-    let paths = crate::cmd::selected_paths(s);
     let tab = s.doc.settings.default_tab.max(1.0);
-    for path in paths {
+    let targets = crate::cmd::selected_positions(s);
+    check_fmt_unlocked(s, &targets)?;
+    for at in targets {
         let (num, left) = {
-            let Some(p) = s.doc.para(a.story, &path) else { continue };
+            let Some(p) = s.doc.para(at.story, &at.path) else { continue };
             (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)
         };
-        let para = s.doc.para_mut(a.story, &path)?;
+        let para = s.doc.para_mut(at.story, &at.path)?;
         match num {
             Some(n) => {
                 let level = n.level.saturating_sub(1);

@@ -131,62 +131,168 @@ pub(crate) fn ensure_builtin_style(s: &mut Session, id: &str) {
     }
 }
 
+/// The heading before `path` in its own story, for promoted body text.
+fn preceding_heading_level(s: &Session, story: wordcraft_doc::StoryRef, path: &wordcraft_doc::Path) -> u8 {
+    s.doc
+        .para_paths(story)
+        .into_iter()
+        .take_while(|p| p < path)
+        .filter_map(|p| s.doc.para(story, &p).and_then(|q| heading_level(s, &q.props)))
+        .last()
+        .unwrap_or(1)
+}
+
 /// Promote / Demote (Alt+Shift+Left/Right, ⌃⇧←/→ on macOS), Word's outline keys outside Outline
 /// view: a heading goes up or down one level (Heading 1 and Heading 9 are the ends); body text
 /// promoted becomes a heading at the level of the heading before it (Heading 1 when there is
 /// none) and can't be demoted further; a list item changes list level like Shift+Tab / Tab.
 pub(super) fn outline_step(s: &mut Session, promote: bool) -> CmdResult {
-    // Outline view: the headings hidden under a collapsed heading move a level with it.
-    let carried = crate::cmd::outline::hidden_subheadings(s);
+    let table_paragraphs = s.column.as_ref().is_some_and(|c| c.table_paragraphs);
+    // Outline view: the headings hidden under a collapsed heading move a level with it. A
+    // table-paragraph selection resolves to exact cross-story targets, so a carry computed from
+    // the merged selection would also move collapsed headings outside the selected tables. Skip
+    // the carry there; ordinary collapsed-heading selections keep it (#10127 review).
+    let carried = if table_paragraphs {
+        Vec::new()
+    } else {
+        crate::cmd::outline::hidden_subheadings(s)
+    };
     let (a, b) = s.sel.ordered();
-    let paths = if s.cell_range().is_some_and(|range| !range.stream) { crate::cmd::selected_paths(s) } else { s.doc.paths_between(&a, &b) };
-    // The heading before the selection, for promoted body text.
-    let before = s
-        .doc
-        .para_paths(a.story)
-        .into_iter()
-        .take_while(|p| *p < a.path)
-        .filter_map(|p| s.doc.para(a.story, &p).and_then(|q| heading_level(s, &q.props)))
-        .last()
-        .unwrap_or(1);
-    let mut changed = false;
-    for path in paths {
-        let Some(p) = s.doc.para(a.story, &path) else { continue };
+    // Styles › Select All Instances installs a disjoint column whose instances can sit in
+    // different stories. `selected_paths()` drops the story and `paths_between()` only reads
+    // the primary range, so either would promote/demote just the first instance while reporting
+    // success. Use the story-qualified targets whenever a column is active, and keep the old
+    // stream-range path for an ordinary contiguous selection (#10123 round-3 review).
+    let targets: Vec<(wordcraft_doc::StoryRef, wordcraft_doc::Path)> = if s.column_segments().is_some() {
+        crate::cmd::selected_positions(s).into_iter().map(|at| (at.story, at.path)).collect()
+    } else if s.cell_range().is_some_and(|range| !range.stream) {
+        crate::cmd::selected_paths(s).into_iter().map(|path| (a.story, path)).collect()
+    } else {
+        s.doc.paths_between(&a, &b).into_iter().map(|path| (a.story, path)).collect()
+    };
+    // The heading before the selection, for promoted body text. For an ordinary contiguous
+    // selection this is computed once from the primary range. A disjoint style column can match
+    // body instances in several stories (a Heading2 follower in the body and a Heading4 follower
+    // in a header); promoting each relative to the primary story's heading would make both
+    // Heading2. Determine each instance's own preceding heading *before* any mutation, so one
+    // promotion cannot become another's "before" (#10123 round-4 review).
+    // One ordered traversal per story builds every target's preceding heading in a single pass.
+    // Calling a per-target `before_of` rescans all preceding paragraphs each time — quadratic for
+    // a large style column (#10123 round-5 review, outline.rs:171). The snapshot is still taken
+    // before any mutation, so one promotion cannot become another's "before".
+    // A genuine table-cell selection is contiguous but not a style column: it must keep one
+    // shared preceding heading, or promoting the left column could borrow an unselected heading
+    // from the right column. Only disjoint style columns need per-target predecessors
+    // (#10123 full review, outline.rs:164).
+    let befores: Vec<u8> = if s.column_segments().is_some() && s.cell_range().is_none() {
+        let mut result = vec![1u8; targets.len()];
+        let mut by_story: std::collections::HashMap<wordcraft_doc::StoryRef, Vec<(usize, wordcraft_doc::Path)>> =
+            std::collections::HashMap::new();
+        for (i, (story, path)) in targets.iter().enumerate() {
+            by_story.entry(*story).or_default().push((i, path.clone()));
+        }
+        for (story, mut entries) in by_story {
+            entries.sort_by(|x, y| x.1.cmp(&y.1));
+            let mut level = 1u8;
+            let mut paths = s.doc.para_paths(story).into_iter();
+            let mut next = paths.next();
+            for (i, path) in entries {
+                while let Some(p) = &next {
+                    if *p >= path { break; }
+                    if let Some(q) = s.doc.para(story, p) {
+                        if let Some(h) = heading_level(s, &q.props) { level = h; }
+                    }
+                    next = paths.next();
+                }
+                result[i] = level;
+            }
+        }
+        result
+    } else {
+        let before = s.doc
+            .para_paths(a.story)
+            .into_iter()
+            .take_while(|p| p < &a.path)
+            .filter_map(|p| s.doc.para(a.story, &p).and_then(|q| heading_level(s, &q.props)))
+            .last()
+            .unwrap_or(1);
+        vec![before; targets.len()]
+    };
+    // Plan the actual writes first: a boundary heading with no promotion target, or a list level
+    // already at the end, is not written and must not make the whole command fail because it is
+    // locked. Only headings and list levels that will change are preflighted (#10123 full review,
+    // outline.rs:206). This keeps the all-or-nothing guarantee for writes that do happen.
+    enum Planned { Level(wordcraft_doc::Pos, NumRef), Heading(wordcraft_doc::Pos, u8) }
+    let mut plan: Vec<Planned> = Vec::new();
+    // `ensure_heading_style` mutates the sheet (adds missing built-in definitions). Calling it
+    // here, before the lock preflight, would leave those definitions behind when a later target
+    // is locked and the command fails. Plan only the level; resolve the id after preflight
+    // (#10123 local review, outline.rs:221/238).
+    let target_plan_start = plan.len();
+    for ((story, path), before) in targets.iter().zip(befores.iter()) {
+        let Some(p) = s.doc.para(*story, path) else { continue };
+        let at = wordcraft_doc::Pos { story: *story, path: path.clone(), off: 0 };
         let list = p.props.numbering.filter(|n| n.num != 0);
-        let target = match (list, heading_level(s, &p.props)) {
+        match (list, heading_level(s, &p.props)) {
             (Some(n), _) => {
                 let level = if promote { n.level.saturating_sub(1) } else { n.level.saturating_add(1).min(8) };
                 if level != n.level {
-                    let para = s.doc.para_mut(a.story, &path)?;
-                    para.props.numbering = Some(NumRef { num: n.num, level });
-                    // As Tab / Shift+Tab: the item takes the new level's indents (#8905).
-                    super::format::drop_direct_indents(&mut para.props);
-                    para.touch();
-                    changed = true;
+                    plan.push(Planned::Level(at, NumRef { num: n.num, level }));
                 }
-                continue;
             }
-            (None, Some(h)) if promote => h.checked_sub(1).filter(|l| *l >= 1),
-            (None, Some(h)) => Some(h + 1).filter(|l| *l <= 9),
-            (None, None) if promote => Some(before),
-            (None, None) => None,
-        };
-        let Some(n) = target else { continue };
-        let id = ensure_heading_style(s, n);
-        let para = s.doc.para_mut(a.story, &path)?;
-        para.props.style = Some(id);
-        para.props.outline_level = None;
-        para.touch();
+            (None, Some(h)) if promote => {
+                if let Some(n) = h.checked_sub(1).filter(|l| *l >= 1) {
+                    plan.push(Planned::Heading(at, n));
+                }
+            }
+            (None, Some(h)) => {
+                if let Some(n) = (h + 1 <= 9).then_some(h + 1) {
+                    plan.push(Planned::Heading(at, n));
+                }
+            }
+            (None, None) if promote => plan.push(Planned::Heading(at, *before)),
+            (None, None) => {}
+        }
+    }
+    // Hidden subheadings move *with* their collapsed parent. If the selected parent itself has no
+    // change (a Heading1 cannot promote), promoting its Heading2 child on its own would make them
+    // siblings while the parent stays put — nothing was actually promoted (#10123 local review,
+    // outline.rs:238). Only carry children when a selected target is really moving.
+    if plan.len() > target_plan_start {
+        for (j, h) in &carried {
+            let n = if promote { h.saturating_sub(1).max(1) } else { (h + 1).min(9) };
+            if n != *h {
+                plan.push(Planned::Heading(wordcraft_doc::Pos::body(*j, 0), n));
+            }
+        }
+    }
+    let locked_targets: Vec<wordcraft_doc::Pos> = plan.iter().map(|p| match p {
+        Planned::Level(at, _) | Planned::Heading(at, _) => at.clone(),
+    }).collect();
+    super::format::check_fmt_unlocked(s, &locked_targets)?;
+    let mut changed = false;
+    for step in plan {
+        match step {
+            Planned::Level(at, numbering) => {
+                let para = s.doc.para_mut(at.story, &at.path)?;
+                para.props.numbering = Some(numbering);
+                super::format::drop_direct_indents(&mut para.props);
+                para.touch();
+            }
+            Planned::Heading(at, level) => {
+                // Resolve the built-in definition only now that every target passed preflight, so
+                // a refused command leaves no orphan Heading definitions behind.
+                let id = ensure_heading_style(s, level);
+                let para = s.doc.para_mut(at.story, &at.path)?;
+                para.props.style = Some(id);
+                para.props.outline_level = None;
+                para.touch();
+            }
+        }
         changed = true;
     }
     if !changed {
         return Err(CmdError::Failed(if promote { "nothing to promote".into() } else { "nothing to demote".into() }));
-    }
-    for (j, h) in carried {
-        let n = if promote { h.saturating_sub(1).max(1) } else { (h + 1).min(9) };
-        if n != h {
-            set_heading(s, wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(j), Some(n))?;
-        }
     }
     sel_result(s)
 }

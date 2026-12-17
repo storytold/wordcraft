@@ -160,6 +160,25 @@ fn toggle_on_a_selected_table_column_follows_first_character() {
     assert_eq!(toggled(1), vec![true, true, true]);
 }
 
+/// A selected column shares one list even when a neighbouring column is already numbered: the
+/// bottom selected cell must not adopt the unselected right column's list (#10123 round-5 review,
+/// lists.rs:81).
+#[test]
+fn numbering_a_column_ignores_a_numbered_neighbour_column() {
+    let mut s = table_session(2, 2);
+    fill(&mut s);
+    s.sel = Selection::caret(cell_pos(&s, 0, 1));
+    s.run("para.numbering", &json!({})).unwrap();
+    let right_num = para(&s, 0, 1).props.numbering.unwrap().num;
+    s.sel = Selection::caret(cell_pos(&s, 0, 0));
+    s.run("table.selectColumn", &json!({})).unwrap();
+    s.run("para.numbering", &json!({})).unwrap();
+    let left: Vec<_> = (0..2).map(|r| para(&s, r, 0).props.numbering.map(|n| n.num)).collect();
+    assert!(left[0].is_some_and(|n| n != 0), "top-left numbered: {left:?}");
+    assert_eq!(left[0], left[1], "both selected column cells share one list");
+    assert_ne!(left[0], Some(right_num), "the selected column does not join the numbered neighbour");
+}
+
 /// Numbering a column numbers its cells as one list, like Word.
 #[test]
 fn numbering_a_column_makes_one_list() {

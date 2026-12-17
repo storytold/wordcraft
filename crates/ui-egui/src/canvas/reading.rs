@@ -55,3 +55,36 @@ pub(super) fn reading_page_start(layout: &DocLayout, page: usize) -> Option<Pos>
 pub(super) fn reading_anchor_page(layout: &DocLayout, anchor: &Pos) -> Option<usize> {
     layout.caret_on(anchor, 0).map(|c| c.page)
 }
+
+/// The columns Read Mode painted as pages this pass, for hit-testing a pointer when there is no
+/// `PageBody`: the same geometry `ReadingView::paint` uses, from the app's reading state.
+pub(super) fn reading_pages(
+    layout: &DocLayout,
+    columns: egui::Rect,
+    zoom: f32,
+    gap: f32,
+    column: usize,
+    rtl: bool,
+) -> Vec<craft::pages::ui::PlacedPage> {
+    use craft::pages::ui::reading::{ReadingView, reading_viewport};
+
+    let scale = ReadingView::screen_scale(zoom);
+    let width = layout.pages.first().map_or(72.0, |p| p.w) as f32 * scale;
+    let step = width + gap;
+    let viewport = reading_viewport(columns, width, gap, scale);
+    let offset = column as f32 * step;
+    let top = viewport.top() + gap;
+    layout
+        .pages
+        .iter()
+        .enumerate()
+        .filter_map(|(page, p)| {
+            let size = egui::vec2(p.w as f32, p.h as f32) * scale;
+            let along = gap + page as f32 * step - offset;
+            let x = if rtl { viewport.right() - along - size.x } else { viewport.left() + along };
+            let rect = egui::Rect::from_min_size(egui::pos2(x, top), size);
+            let band = (0.0, size.y);
+            (rect.intersect(viewport).width() > 0.0).then(|| craft::pages::ui::PlacedPage::new(page, rect, f64::from(scale), band))
+        })
+        .collect()
+}

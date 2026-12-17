@@ -108,6 +108,11 @@ pub struct ParaLayout {
     /// Byte ranges of the text laid out as nothing ([`left_out`]): hidden text that is not shown,
     /// tracked deletions in the final text. Resolved as laid out, table formatting included.
     pub left_out: Vec<std::ops::Range<usize>>,
+    /// Whether the paragraph mark is actually drawn (hidden marks with Show Hidden off, and
+    /// deleted marks in the final text, are not). Separate from `left_out`, which only records
+    /// text ranges, so callers deciding mark selectability use the layout's own decision
+    /// (#10123 round-7 review).
+    pub mark_visible: bool,
     /// The text drawn by clusters that stand for an object (field results, note numbers,
     /// equations) rather than for the paragraph's own text, by cluster index, sorted, with each of
     /// the cluster's glyphs' byte range in that text (a ligature's glyph spans its letters).

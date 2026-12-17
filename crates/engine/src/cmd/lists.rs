@@ -225,9 +225,15 @@ pub fn define_bullet(s: &mut Session, v: &Value) -> CmdResult {
     // paragraphs at level 2 without any of their own).
     let styles = s.doc.styles.clone();
     let level_of = |pp: &wordcraft_doc::props::ParaProps| styles.resolve_para(pp).numbering.filter(|n| n.num != 0).map_or(0, |n| n.level);
-    let story = s.sel.focus.story;
-    let used: std::collections::BTreeSet<u8> =
-        super::selected_paths(s).iter().filter_map(|p| s.doc.para(story, p)).map(|x| level_of(&x.props)).collect();
+    // Resolve each selected paragraph in its own story. A `tools.selectAllTables` selection spans
+    // body/header/footer tables with a merged `s.sel` range, so the focus story plus `selected_paths`
+    // yields no targets and the generated bullet definition would not match the paragraphs that
+    // actually receive the list (#10127 review, outside-diff).
+    let used: std::collections::BTreeSet<u8> = super::selected_para_targets(s)
+        .into_iter()
+        .filter_map(|(story, path)| s.doc.para(story, &path))
+        .map(|x| level_of(&x.props))
+        .collect();
     let mut levels = levels_for(ListKind::BulletChar(ch));
     for l in used {
         if let Some(lv) = levels.get_mut(usize::from(l)) {
@@ -734,5 +740,40 @@ mod tests {
         for n in 1..=9 {
             assert_eq!(s.doc.styles.get(&format!("Heading{n}")).and_then(|st| st.para.numbering), None, "Heading{n}");
         }
+    }
+
+    /// A style Select All column can bring a header paragraph at the same path as a body one.
+    /// Define New Bullet must read each instance's own level, not project paths into the focus
+    /// story and lose the header's level (#10123 review).
+    #[test]
+    fn define_bullet_reads_levels_from_each_selected_story() {
+        let mut s = Session::new(Document::from_text("Body item"));
+        let num = s.run("list.define", &json!({"levels": [{"text": "%1."}, {"text": "%2."}, {"text": "%3."}]})).unwrap()["num"]
+            .as_u64().unwrap() as u32;
+        s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.numbering =
+            Some(wordcraft_doc::props::NumRef { num, level: 1 });
+        s.run("insert.editHeader", &json!({})).unwrap();
+        let header = s.sel.focus.story;
+        assert!(matches!(header, wordcraft_doc::StoryRef::Part(_)));
+        s.doc.para_mut(header, &wordcraft_doc::Path::top(0)).unwrap().props.numbering =
+            Some(wordcraft_doc::props::NumRef { num, level: 2 });
+        s.touch();
+
+        let body = wordcraft_doc::Pos::body(0, 0);
+        let head = wordcraft_doc::Pos { story: header, path: wordcraft_doc::Path::top(0), off: 0 };
+        s.sel = crate::Selection::caret(body.clone());
+        s.column = Some(crate::ColumnBlock {
+            sel: s.sel.clone(),
+            anchor_x: -1.0,
+            focus_x: -1.0,
+            segments: vec![(body.clone(), body), (head.clone(), head)],
+            cells: None,
+            table_paragraphs: false,
+        });
+
+        s.run("para.defineBullet", &json!({"font": "Wingdings"})).unwrap();
+        let levels = s.run("list.get", &json!({})).unwrap()["levels"].clone();
+        assert_eq!(levels[1]["font"], json!("Wingdings"), "level 1 from the body: {levels}");
+        assert_eq!(levels[2]["font"], json!("Wingdings"), "level 2 from the header: {levels}");
     }
 }

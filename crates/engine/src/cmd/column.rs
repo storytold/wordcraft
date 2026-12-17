@@ -99,7 +99,7 @@ fn make(s: &mut Session, a: Pos, b: Pos, xa: f32, xb: f32) {
     let l = s.layout();
     let segments = l.column_segments(&s.doc, ColumnSelection { start: &a, end: &b, left, right, page_hint: s.page_hint, max_lines: MAX_LINES });
     s.sel = Selection { anchor: a, focus: b };
-    s.column = Some(ColumnBlock { sel: s.sel.clone(), anchor_x: xa, focus_x: xb, segments, cells: None });
+    s.column = Some(ColumnBlock { sel: s.sel.clone(), anchor_x: xa, focus_x: xb, segments, cells: None, table_paragraphs: false });
     s.pending = None;
 }
 
@@ -192,16 +192,34 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             Ok(r)
         }
         "text.delete" | "text.backspace" | "text.deleteWordBack" | "text.deleteWordForward" => {
+            // Column deletion cannot remove a selected paragraph mark: deleting the text would
+            // leave the marks and clear the selection. Refuse just as Cut does, until column
+            // deletion supports marks (#10123 round-7 review).
+            if super::edit::style_column_has_mark(s) {
+                return Err(CmdError::Disabled("the selected mark cannot be deleted; copy is still available".into()));
+            }
             delete(s, &segs)?;
             super::sel_result(s)
         }
-        "format.changeCase" | "format.clear" | "format.resetChar" => per_row(s, run, v, &segs),
-        _ if id.starts_with("format.") || id.starts_with("para.") || id == "select.column" => run(s, v),
+        "format.changeCase" => per_row(s, run, v, &segs, EmptyCellFormat::Skip),
+        "format.clear" => per_row(s, run, v, &segs, EmptyCellFormat::Clear),
+        "format.resetChar" => per_row(s, run, v, &segs, EmptyCellFormat::Reset),
+        // These ribbon delegates call a `para.*` command with `run_joined`, so they depend on the
+        // full table-paragraph selection and column state surviving into that delegate. The
+        // generic mutating fallback below would collapse to one segment and clear column, changing
+        // only the first cell. Keep the pass-through for them; unrelated mutating commands still
+        // collapse (#10127 review, outside-diff).
+        _ if id.starts_with("format.") || id.starts_with("para.") || id == "select.column"
+            || matches!(id, "outline.promote" | "outline.demote") => run(s, v),
         // Pasting formatting (the format painter) leaves the text alone.
         _ if mutates && (id.starts_with("text.") || (id.starts_with("edit.paste") && id != "edit.pasteFormat")) => {
             // A paste that replaces a block of words keeps what is around them, as it does for
             // an ordinary selection (#6931): the text is gone once deleted, so decide first.
             let replaces_word = id.starts_with("edit.paste") && super::paste::block_starts_with_word(s, &segs);
+            // A replacement first deletes the column; the same mark limitation applies.
+            if super::edit::style_column_has_mark(s) {
+                return Err(CmdError::Disabled("the selected mark cannot be replaced; copy is still available".into()));
+            }
             delete(s, &segs)?;
             let adjusts = s.prefs.paste_adjusts_spacing;
             s.prefs.paste_adjusts_spacing = adjusts && !replaces_word;
@@ -256,7 +274,10 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
     // The plain text is the fragment's own, so a paste that hands it back matches the saved
     // fragment and keeps its formatting and links.
     let text = f.clipboard_text();
-    super::edit::copy_result(s, f, text)
+    // A style-column copy is a real copy: record it in the Clipboard pane history just like
+    // ordinary Copy, so it can still be retrieved after a later copy replaces the clipboard
+    // (#10123 round-3 review).
+    super::edit::copy_result_with_history(s, f, text)
 }
 
 /// Delete each row's piece (bottom up, so earlier positions stay valid) and leave the caret at
@@ -282,21 +303,147 @@ fn delete(s: &mut Session, segs: &[(Pos, Pos)]) -> Result<(), CmdError> {
     Ok(())
 }
 
-/// Run a selection command once per non-empty row, then restore the block.
-fn per_row(s: &mut Session, run: fn(&mut Session, &Value) -> CmdResult, v: &Value, segs: &[(Pos, Pos)]) -> CmdResult {
-    let block = s.column.take();
-    for (a, b) in segs.iter().rev() {
-        let (a, b) = (s.doc.clamp(a), s.doc.clamp(b));
-        if a == b || a.path != b.path {
+/// How a per-row formatting command treats a collapsed table-cell paragraph. Its stored
+/// `Paragraph.mark` carries the cell's character formatting, which a collapsed selection's
+/// `format_range` never reaches, so it has to be handled here (#10127 review).
+#[derive(Clone, Copy)]
+enum EmptyCellFormat {
+    /// Change Case and ordinary column selections skip collapsed segments entirely.
+    Skip,
+    /// Clear All Formatting reaches the empty paragraph and clears its stored mark to default.
+    Clear,
+    /// Reset Character Formatting reaches the empty paragraph and clears its mark except for the
+    /// character style (mirroring `reset_char`).
+    Reset,
+}
+
+/// Run a selection command once per row, then restore the block. Only table-paragraph blocks
+/// visit collapsed cell segments, and only for Clear/Reset, which clear the stored paragraph mark
+/// that a collapsed `format_range` can't reach. The caret formatting waiting in `pending` is saved
+/// and restored: the temporary row selections would otherwise leave the last row's pending value
+/// behind for the Inspector (#10127 review).
+fn per_row(s: &mut Session, run: fn(&mut Session, &Value) -> CmdResult, v: &Value, segs: &[(Pos, Pos)], empty: EmptyCellFormat) -> CmdResult {
+    let mut block = s.column.take();
+    let table_paragraphs = block.as_ref().is_some_and(|c| c.table_paragraphs);
+    let visit_collapsed = !matches!(empty, EmptyCellFormat::Skip) && table_paragraphs;
+    // Every per-row route bypasses `apply_to`. Clear/Reset's `format_range` and Change Case's
+    // `paths_between` both stop at `PARA_WALK_DEPTH`, so a too-deep target is silently skipped
+    // while the command still reports success. Refuse it up front. Change Case keeps skipping
+    // collapsed segments (there is no text to convert there); only its noncollapsed targets are
+    // validated. Depth-16 behaviour is unchanged (#10127 round-9 + follow-up review).
+    for (a, b) in segs {
+        if a == b && !visit_collapsed {
             continue;
         }
-        s.sel = Selection { anchor: a, focus: b };
-        if let Err(e) = run(s, v) {
+        for pos in [a, b] {
+            let depth = pos.path.0.len().saturating_sub(1) / 3;
+            if depth > wordcraft_doc::PARA_WALK_DEPTH {
+                return Err(CmdError::Failed(format!(
+                    "selection contains a paragraph nested {depth} tables deep (limit {})",
+                    wordcraft_doc::PARA_WALK_DEPTH
+                )));
+            }
+        }
+    }
+    let pending_before = s.pending.clone();
+    // Change Case rewrites characters and maps each row's endpoint offsets (`format.rs` maps
+    // `s.sel` through the replacement spans), so a cached stale selection would leave trailing
+    // characters from a `İ` -> `i` expansion unformatted. Track the mapped endpoints and write
+    // them back to both the selection and the block/segments (#10127 full-review finding
+    // 4901852864). Clear/Reset keep length, so they restore the original corners instead.
+    let track_mapped = matches!(empty, EmptyCellFormat::Skip);
+    let mut mapped: Vec<(Pos, Pos)> = segs.to_vec();
+    let mut last_mapped_sel: Option<Selection> = None;
+    // Build the object-selection guard once with an empty segment vector. Cloning the whole block
+    // per row copied every selected segment (quadratic for large selections) only to clear them
+    // (#10127 full-review finding 4902428236).
+    // Change Case also needs the object-selection guard: with the table-paragraph route it sets
+    // track_mapped, but a selected cell holding only a text box must still act on the cell
+    // paragraph, not be redirected into the text-box story. The empty-segment guard is independent
+    // of endpoint mapping (which is tracked separately below), so apply it to every per-row route
+    // (#10127 review).
+    let guard_template = if table_paragraphs {
+        block.as_ref().map(|c| crate::ColumnBlock {
+            sel: c.sel.clone(), anchor_x: c.anchor_x, focus_x: c.focus_x,
+            segments: Vec::new(), cells: c.cells.clone(), table_paragraphs: true,
+        })
+    } else { None };
+    for (idx, (a, b)) in segs.iter().enumerate().rev() {
+        let (a, b) = (s.doc.clamp(a), s.doc.clamp(b));
+        if a.path != b.path || (a == b && !visit_collapsed) {
+            continue;
+        }
+        s.sel = Selection { anchor: a.clone(), focus: b.clone() };
+        // Clear/Reset on a cell holding only a text box must act on the cell paragraph, not the
+        // text-box text. `object_selection` suppresses the object pick only while a
+        // table-paragraph block is active; keep that guard during the inner command. An empty
+        // segment list stops `column_rows` from re-applying the command to every row
+        // (#10127 full-review finding 4901852860).
+        let mut guard = guard_template.clone();
+        if let Some(c) = guard.as_mut() {
+            // `object_selection` compares the block's corners with the live selection. After
+            // Select All Tables the template still holds the full multi-cell selection while
+            // this inner call runs on one row, which would disable the guard and let Clear or
+            // Change Case edit the text-box story (#10127 round-9 review). Segments stay empty.
+            c.sel = s.sel.clone();
+        }
+        s.column = guard;
+        let ran = run(s, v);
+        s.column = None;
+        if let Err(e) = ran {
+            s.pending = pending_before;
             s.column = block;
             return Err(e);
         }
+        if track_mapped {
+            let (x, y) = s.sel.ordered();
+            mapped[idx] = (x.clone(), y.clone());
+            last_mapped_sel = Some(s.sel.clone());
+        }
+        if a == b && visit_collapsed {
+            if let Ok(p) = s.doc.para_mut(a.story, &a.path) {
+                match empty {
+                    EmptyCellFormat::Clear => {
+                        let cleared = p.mark.cleared();
+                        p.mark = cleared;
+                    }
+                    EmptyCellFormat::Reset => {
+                        let style = p.mark.style.clone();
+                        let cleared = p.mark.cleared();
+                        p.mark = CharProps { style, ..cleared };
+                    }
+                    EmptyCellFormat::Skip => {}
+                }
+                p.touch();
+            }
+        }
     }
-    if let Some(c) = &block {
+    s.pending = pending_before;
+    if track_mapped {
+        // Keep the mapped per-row segments, but do NOT replace the whole block's corners with the
+        // last row's selection: an ordinary column selection spans several paragraphs, so that
+        // would narrow a following `para.indent` to one paragraph (#10127 full-review finding
+        // 4902428239). A table-paragraph selection's corners are the single cell range the
+        // inner command mapped, so there the mapped selection is the whole block.
+        if let Some(c) = block.as_mut() {
+            // A no-op per-cell command still collapses each row's live selection. Restore the
+            // block's corners from the first and last mapped segments so an unchanged Change Case
+            // over all tables does not look like a one-cell edit (#10127 current-head review).
+            let full_corners = if table_paragraphs {
+                mapped.iter().next().zip(mapped.iter().last())
+                    .map(|((a, _), (_, b))| Selection { anchor: a.clone(), focus: b.clone() })
+            } else { None };
+            c.segments = mapped;
+            if let Some(sel) = full_corners {
+                c.sel = sel;
+            } else if table_paragraphs {
+                if let Some(sel) = last_mapped_sel {
+                    c.sel = sel;
+                }
+            }
+            s.sel = c.sel.clone();
+        }
+    } else if let Some(c) = &block {
         s.sel = c.sel.clone();
     }
     s.column = block;

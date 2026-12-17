@@ -133,6 +133,18 @@ pub(super) fn has_any_shape(s: &Session) -> Option<&'static str> {
 /// The selection when it is exactly one picture, shape or text box (its U+FFFC), rather than
 /// text: what clicking an object selects.
 pub fn object_selection(s: &Session) -> Option<(Pos, &InlineObject)> {
+    // Select All Tables spans each table cell's paragraphs. A one-cell table whose only content
+    // is a single inline picture produces endpoints spanning exactly the picture's U+FFFC, which
+    // would otherwise be read as a primary object pick and make the canvas treat the picture as
+    // active. The table owns the selection there, so suppress the pick while its column block is
+    // active; ordinary picture selection (no table-paragraph block) is unchanged (#10127 review,
+    // finding 4901600264).
+    // `select.range` changes `s.sel` without clearing the table block. Only suppress the object
+    // pick while the block still belongs to the live selection; otherwise an explicit canvas
+    // range is wrongly treated as a table pick and `canvas.fit` stays disabled (#10127 review).
+    if s.column.as_ref().is_some_and(|c| c.table_paragraphs && c.sel == s.sel) {
+        return None;
+    }
     let (a, b) = s.sel.ordered();
     if a.story != b.story || a.path != b.path || b.off != a.off + wordcraft_doc::para::OBJ.len_utf8() {
         return None;
@@ -189,6 +201,14 @@ pub fn min_size(o: &InlineObject) -> f32 {
 /// Select the object whose character is at `pos`.
 pub(crate) fn select_object(s: &mut Session, pos: &Pos) {
     s.sel = Selection { anchor: pos.clone(), focus: Pos { off: pos.off + wordcraft_doc::para::OBJ.len_utf8(), ..pos.clone() } };
+    // A user explicitly picking a picture/shape takes ownership of the selection away from an
+    // active `selectAllTables` block — even when its endpoints are identical (a one-picture cell
+    // has the same span). Without this, the `table_paragraphs` guard in `object_selection` would
+    // keep suppressing the pick and repeated clicks could never select the object
+    // (#10127 full-review finding 4901852865). Ordinary (non-table) selections are unaffected.
+    if let Some(c) = s.column.as_mut() {
+        c.table_paragraphs = false;
+    }
 }
 
 pub(super) fn obj_size(o: &InlineObject) -> (f32, f32) {

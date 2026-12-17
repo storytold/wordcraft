@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
-default-members = ["crates/*", "apps/wordcraft", "apps/wordcraft-cli", "xtask"]
+default-members = ["crates/*", "apps/*", "xtask"]
 
 [workspace.metadata.cl]
 # Port build loop (craft-ui-port-kit): every member but xtask, so the baseline covers the
@@ -37,23 +37,23 @@ wordcraft-pdf = { path = "crates/pdf" }
 # reads the ca-valencia pack), #589 (French elision suggestions first), #497 (flag-based
 # compounding), #496 (review follow-ups, en-AU) and the merged #482–#490/#495 stack; the font
 # store's `language-pack` kind is #486 (CP4.1).
-wordcraft-proof = { package = "craft-proof", git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-font-store = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-font-catalog = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-ssip = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
+wordcraft-proof = { package = "craft-proof", path = "../../_deps/src/craft-libs/crates/proof", version = "=0.1.0" }
+craft-font-store = { path = "../../_deps/src/craft-libs/crates/font-store", version = "=0.1.0" }
+craft-font-catalog = { path = "../../_deps/src/craft-libs/crates/font-catalog", version = "=0.1.0" }
+craft-ssip = { path = "../../_deps/src/craft-libs/crates/ssip", version = "=0.1.0" }
 wordcraft-engine = { path = "crates/engine" }
 wordcraft-mcp = { path = "crates/mcp" }
 wordcraft-zotero = { path = "crates/zotero" }
 wordcraft-control-key = { path = "crates/control-key" }
 wordcraft-ui-egui = { path = "crates/ui-egui" }
 wordcraft-validate = { path = "crates/validate" }
-craft-codepage = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0", default-features = false }
-craft-ui-test-kit = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-testkit = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-metafile = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84" }
+craft-codepage = { path = "../../_deps/src/craft-libs/crates/codepage", version = "=0.1.0" }
+craft = { path = "../../_deps/src/craft-libs/crates/craft", version = "=0.1.0", default-features = false }
+craft-ui-test-kit = { path = "../../_deps/src/craft-libs/crates/ui-test-kit", version = "=0.1.0" }
+craft-testkit = { path = "../../_deps/src/craft-libs/crates/testkit", version = "=0.1.0" }
+craft-keymap = { path = "../../_deps/src/craft-libs/crates/keymap", version = "=0.1.0" }
+craft-metafile = { path = "../../_deps/src/craft-libs/crates/metafile", version = "=0.1.0" }
+craft-nightly = { path = "../../_deps/src/craft-libs/crates/nightly", version = "=0.1.0" }
 
 # foundation
 kurbo = { version = "0.13", features = ["serde"] }
@@ -86,29 +86,29 @@ wuff = "0.2.9"
 brotli-decompressor = "5"
 vello_cpu = "0.2"
 image = { version = "0.25", default-features = false }
-craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-tiff = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-cfb = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-pdf = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0", default-features = false, features = ["write"] }
+craft-image-codecs = { path = "../../_deps/src/craft-libs/crates/image-codecs", version = "=0.1.0" }
+craft-tiff = { path = "../../_deps/src/craft-libs/crates/tiff", version = "=0.1.0" }
+craft-cfb = { path = "../../_deps/src/craft-libs/crates/cfb", version = "=0.1.0" }
+craft-pdf = { path = "../../_deps/src/craft-libs/crates/pdf", version = "=0.1.0", default-features = false, features = ["write"] }
 
-craft-wordmodel = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-docx = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-rtf = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0", features = ["doc"] }
-craft-doc-binary = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-flow = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-odf = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0", features = ["text"] }
-craft-markdown = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-html = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0", features = ["flow"] }
-craft-latex = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-math = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-mime = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0", features = ["detect"] }
-craft-sheet = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-ods = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-xls = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-xlsx = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-xml = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
-craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
+craft-wordmodel = { path = "../../_deps/src/craft-libs/crates/wordmodel", version = "=0.1.0" }
+craft-docx = { path = "../../_deps/src/craft-libs/crates/docx", version = "=0.1.0" }
+craft-mcp-server = { path = "../../_deps/src/craft-libs/crates/mcp-server", version = "=0.1.0" }
+craft-rtf = { path = "../../_deps/src/craft-libs/crates/rtf", version = "=0.1.0", features = ["doc"] }
+craft-doc-binary = { path = "../../_deps/src/craft-libs/crates/doc-binary", version = "=0.1.0" }
+craft-flow = { path = "../../_deps/src/craft-libs/crates/flow", version = "=0.1.0" }
+craft-odf = { path = "../../_deps/src/craft-libs/crates/odf", version = "=0.1.0", features = ["text"] }
+craft-markdown = { path = "../../_deps/src/craft-libs/crates/markdown", version = "=0.1.0" }
+craft-html = { path = "../../_deps/src/craft-libs/crates/html", version = "=0.1.0", features = ["flow"] }
+craft-latex = { path = "../../_deps/src/craft-libs/crates/latex", version = "=0.1.0" }
+craft-math = { path = "../../_deps/src/craft-libs/crates/math", version = "=0.1.0" }
+craft-mime = { path = "../../_deps/src/craft-libs/crates/mime", version = "=0.1.0", features = ["detect"] }
+craft-sheet = { path = "../../_deps/src/craft-libs/crates/sheet", version = "=0.1.0" }
+craft-ods = { path = "../../_deps/src/craft-libs/crates/ods", version = "=0.1.0" }
+craft-xls = { path = "../../_deps/src/craft-libs/crates/xls", version = "=0.1.0" }
+craft-xlsx = { path = "../../_deps/src/craft-libs/crates/xlsx", version = "=0.1.0" }
+craft-xml = { path = "../../_deps/src/craft-libs/crates/xml", version = "=0.1.0" }
+craft-zip = { path = "../../_deps/src/craft-libs/crates/zip", version = "=0.1.0" }
 # zlib streams (compressed metafile pictures in `.doc` drawings); already in the lock as a dependency of other crates.
 miniz_oxide = "0.9"
 cfb = "0.15"
@@ -176,27 +176,27 @@ debug = 0
 # The framework's patches, which Cargo does not carry over to dependents: its vendored crates from craft-libs,
 # and the egui and winit forks it builds with.
 [patch.crates-io]
-krilla = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84" }
-hayro = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84" }
-hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84" }
-hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84" }
-hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84" }
-hayro-cmap = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84" }
-hayro-postscript = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84" }
-linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84" }
-ecolor = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
-emath = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
-epaint = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
-epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
-egui = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
-egui-winit = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
-egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
-egui_glow = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
-egui_extras = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
-egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
-egui_system_font_provider = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
-eframe = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
-egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
-egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
-winit = { git = "https://github.com/storytold/winit.git", rev = "60d49bec0ab21a0f085dd0f89587771d42fdeda4" }
+krilla = { path = "../../_deps/src/craft-libs/vendor/krilla" }
+hayro = { path = "../../_deps/src/craft-libs/vendor/hayro" }
+hayro-interpret = { path = "../../_deps/src/craft-libs/vendor/hayro-interpret" }
+hayro-syntax = { path = "../../_deps/src/craft-libs/vendor/hayro-syntax" }
+hayro-jbig2 = { path = "../../_deps/src/craft-libs/vendor/hayro-jbig2" }
+hayro-cmap = { path = "../../_deps/src/craft-libs/vendor/hayro-cmap" }
+hayro-postscript = { path = "../../_deps/src/craft-libs/vendor/hayro-postscript" }
+linesweeper = { path = "../../_deps/src/craft-libs/vendor/linesweeper" }
+ecolor = { path = "../../_deps/src/egui/crates/ecolor" }
+emath = { path = "../../_deps/src/egui/crates/emath" }
+epaint = { path = "../../_deps/src/egui/crates/epaint" }
+epaint_default_fonts = { path = "../../_deps/src/egui/crates/epaint_default_fonts" }
+egui = { path = "../../_deps/src/egui/crates/egui" }
+egui-winit = { path = "../../_deps/src/egui/crates/egui-winit" }
+egui-wgpu = { path = "../../_deps/src/egui/crates/egui-wgpu" }
+egui_glow = { path = "../../_deps/src/egui/crates/egui_glow" }
+egui_extras = { path = "../../_deps/src/egui/crates/egui_extras" }
+egui_kittest = { path = "../../_deps/src/egui/crates/egui_kittest" }
+egui_system_font_provider = { path = "../../_deps/src/egui/crates/egui_system_font_provider" }
+eframe = { path = "../../_deps/src/egui/crates/eframe" }
+egui_demo_lib = { path = "../../_deps/src/egui/crates/egui_demo_lib" }
+egui_inspection = { path = "../../_deps/src/egui/crates/egui_inspection" }
+winit = { path = "../../_deps/src/winit" }
 

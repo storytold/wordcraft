@@ -1,5 +1,5 @@
 use super::*;
-use crate::{StoryRef, Table};
+use crate::{StoryRef, Style, Table};
 
 fn doc(lines: &[&str]) -> Document {
     Document::from_text(&lines.join("\n"))
@@ -24,6 +24,54 @@ fn paths_between_matches_every_path_filtered() {
             assert_eq!(d.paths_between(&pa, &pb), want, "{a:?} {b:?}");
         }
     }
+}
+
+#[test]
+fn collapsed_cell_range_uses_the_direct_single_paragraph_path() {
+    // A collapsed range on one table cell paragraph must resolve to exactly that path. The direct
+    // index fast path skips walking every cell of the containing table, but must agree with the
+    // general walk for nested cells and reject stale indices (#10127 review).
+    let mut d = doc(&["x"]);
+    let inner = Table::new(2, 3, 100.0);
+    let mut outer = Table::new(1, 2, 200.0);
+    outer.rows[0].cells[0].blocks.push(Arc::new(Block::Table(inner)));
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(outer)).unwrap();
+    // A nested cell paragraph path: [outer block, row, cell, inner block, row, cell].
+    let all = d.para_paths(StoryRef::Body);
+    let target = all.iter().find(|p| p.0.len() == 7).cloned().expect("a nested cell para path");
+    let pos = Pos { story: StoryRef::Body, path: target.clone(), off: 0 };
+    assert_eq!(d.paths_between(&pos, &pos), vec![target.clone()]);
+    // A stale index falls back to the general walk and returns nothing rather than a wrong path.
+    let stale = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0, 9, 9]), off: 0 };
+    assert!(d.paths_between(&stale, &stale).is_empty());
+}
+
+#[test]
+fn collapsed_range_respects_the_paragraph_walk_depth_limit() {
+    // A paragraph inside 17 nested tables passes MAX_TABLE_DEPTH but exceeds PARA_WALK_DEPTH.
+    // The collapsed fast path must not make it targetable when the general walk omits it
+    // (#10127 current-head review).
+    let mut d = doc(&["x"]);
+    let mut current = Table::new(1, 1, 100.0);
+    current.rows[0].cells[0].blocks.push(crate::para_block(crate::Paragraph::new()));
+    for _ in 0..17 {
+        let mut outer = Table::new(1, 1, 100.0);
+        outer.rows[0].cells[0].blocks.push(Arc::new(Block::Table(current)));
+        current = outer;
+    }
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(current)).unwrap();
+    // Each cell starts with a default paragraph at block 0, so the nested table is block 1.
+    // Outer [0,0,0] + 16 x [1,0,0] + innermost paragraph [0] = 52 components, 17 table levels.
+    let mut components = vec![0, 0, 0];
+    for _ in 0..16 {
+        components.extend_from_slice(&[1, 0, 0]);
+    }
+    components.push(0);
+    let deep = Path(components);
+    let paths = d.para_paths(StoryRef::Body);
+    assert!(!paths.contains(&deep), "a walk past depth 16 must omit this paragraph");
+    let pos = Pos { story: StoryRef::Body, path: deep, off: 0 };
+    assert!(d.paths_between(&pos, &pos).is_empty(), "the depth limit must win over the shortcut");
 }
 
 #[test]
@@ -2077,6 +2125,21 @@ fn copy_range_preserves_table_between_paragraphs() {
     assert!(matches!(&frag.blocks[2], Block::Para(p) if p.text == "Outro"));
 }
 
+/// #10131 review finding 4902316877: ending at an empty cell of a retained whole table must
+/// not flag an endpoint paragraph that was never copied. Fitting can expand the table later and
+/// `insert_heading_fragment` would then delete a real cell paragraph as a placeholder.
+#[test]
+fn copy_range_ending_in_a_retained_tables_empty_cell_has_no_endpoint_placeholder() {
+    let mut d = Document::new();
+    d.body = vec![Arc::new(Block::Table(Table::new(1, 2, 200.0)))];
+    let a = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 0, 0]), off: 0 };
+    let b = Pos { story: StoryRef::Body, path: Path(vec![0, 0, 1, 0]), off: 0 };
+    let frag = d.copy_range(&a, &b);
+    assert_eq!(frag.blocks.len(), 1, "the whole table is retained as one block");
+    assert!(matches!(&frag.blocks[0], Block::Table(_)), "no endpoint paragraph was copied");
+    assert!(!frag.trailing_endpoint_is_placeholder, "an empty final cell is not a copied endpoint paragraph");
+}
+
 /// #5906: Copy range across cells inside a table preserves all traversed paragraphs in linear order.
 #[test]
 fn copy_range_linear_cross_cells_preserves_all_traversed_paragraphs() {
@@ -2151,4 +2214,1749 @@ fn copy_range_from_cell_into_para_after_table() {
         })
         .collect();
     assert_eq!(texts, vec!["orld", "Foo", "Bar", "Trail"]);
+}
+
+/// A heading fragment copied from the middle of its text keeps the run's heading style but not
+/// the paragraph mark; pasting it inline must not create a new heading paragraph.
+#[test]
+fn partial_heading_text_pastes_inline_without_a_paragraph_mark() {
+    let mut src = doc(&["Alpha Beta"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 6), &Pos::body(0, 10));
+    assert!(!frag.includes_paragraph_boundary, "selecting Beta ends at the text end, not the paragraph mark");
+
+    let mut d = doc(&["leftright"]);
+    d.insert_fragment(&Pos::body(0, 4), &frag).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "leftBetaright");
+    assert_eq!(
+        d.para(StoryRef::Body, &Path::top(0)).unwrap().props.style.as_deref(),
+        None,
+        "the destination paragraph keeps its own style"
+    );
+}
+
+/// A heading copied from its start through the paragraph mark remains a structural paste.
+#[test]
+fn whole_heading_copy_still_pastes_as_a_heading_paragraph() {
+    let mut src = doc(&["Alpha Beta"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(0, 10));
+    assert!(frag.includes_paragraph_boundary);
+
+    let mut d = doc(&["leftright"]);
+    d.insert_fragment(&Pos::body(0, 4), &frag).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "left\nAlpha Beta\nright");
+    assert_eq!(d.para(StoryRef::Body, &Path::top(1)).unwrap().props.style.as_deref(), Some("Heading2"));
+}
+
+/// A structural paste that ends in a table returns the paragraph after it, not a table path.
+#[test]
+fn heading_fragment_ending_in_a_table_returns_a_paragraph_position() {
+    let mut src = doc(&["Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = Fragment {
+        blocks: vec![
+            Block::Para(src.para(StoryRef::Body, &Path::top(0)).unwrap().clone()),
+            Block::Table(Table::new(1, 1, 100.0)),
+        ],
+        includes_paragraph_boundary: true,
+        ..Default::default()
+    };
+
+    let mut d = doc(&["left|right"]);
+    let end = d.insert_fragment(&Pos::body(0, 4), &frag).unwrap();
+    assert!(d.para(end.story, &end.path).is_some(), "the returned caret must be in a paragraph");
+    assert_ne!(end.path.last(), 0, "the caret must not point at the pasted table");
+}
+
+/// The boundary metadata must not depend on which end of the selection was dragged first.
+#[test]
+fn copy_range_backwards_matches_forwards() {
+    let mut src = doc(&["Alpha", "Beta"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let forward = src.copy_range(&Pos::body(0, 0), &Pos::body(1, 4));
+    let backward = src.copy_range(&Pos::body(1, 4), &Pos::body(0, 0));
+    assert!(forward.includes_paragraph_boundary);
+    assert_eq!(backward, forward);
+}
+
+/// Select Paragraph ends at offset 0 of the next paragraph: that includes the previous mark but
+/// not the next paragraph itself. The empty endpoint stays in the fragment so ordinary paste
+/// keeps the paragraph break, while structural heading paste drops it before inserting.
+#[test]
+fn select_paragraph_copy_ends_at_next_paragraph_start_without_extra_pasted_paragraph() {
+    let mut src = doc(&["Heading", "Next"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+    assert!(frag.includes_paragraph_boundary);
+    assert!(frag.trailing_endpoint_is_placeholder, "the next paragraph's start is only a marker");
+    assert_eq!(frag.blocks.len(), 2, "the endpoint block carries the paragraph mark for inline paste");
+
+    let mut d = doc(&["target"]);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Normal".into());
+    d.insert_fragment(&Pos::body(0, 3), &frag).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "tar\nHeading\nget");
+    assert_eq!(d.para(StoryRef::Body, &Path::top(1)).unwrap().props.style.as_deref(), Some("Heading2"));
+    assert_eq!(d.para(StoryRef::Body, &Path::top(2)).unwrap().props.style.as_deref(), Some("Normal"));
+}
+
+/// `nav.copy` on a section whose last heading is an empty numbered paragraph ends at that
+/// paragraph's offset 0. It is a selected block, not the endpoint marker of Select Paragraph,
+/// and must survive a structural paste.
+#[test]
+fn nav_style_copy_keeps_a_real_empty_numbered_heading() {
+    let mut src = doc(&["One", "", "Next"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading1".into());
+    let empty = src.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    empty.props.style = Some("Heading2".into());
+    empty.props.numbering = Some(crate::props::NumRef { num: 1, level: 1 });
+    src.para_mut(StoryRef::Body, &Path::top(2)).unwrap().props.style = Some("Heading1".into());
+
+    let frag = src.copy_range_keeping_endpoint(&Pos::body(0, 0), &Pos::body(1, 0));
+    assert!(frag.includes_paragraph_boundary);
+    assert!(!frag.trailing_endpoint_is_placeholder, "the empty heading is selected");
+    assert_eq!(frag.blocks.len(), 2);
+
+    let mut d = doc(&["target"]);
+    d.insert_fragment(&Pos::body(0, 3), &frag).unwrap();
+    assert_eq!(d.plain_text(StoryRef::Body), "tar\nOne\n\nget", "the empty heading is pasted");
+    let p = d.para(StoryRef::Body, &Path::top(2)).unwrap();
+    assert_eq!(p.props.style.as_deref(), Some("Heading2"));
+    assert_eq!(p.props.numbering, Some(crate::props::NumRef { num: 1, level: 1 }));
+}
+
+/// A tracked structural heading paste into the middle of a paragraph makes two new breaks; the
+/// destination's own mark stays past them so it is not marked as an insertion.
+#[test]
+fn tracked_heading_paste_marks_only_the_two_new_breaks() {
+    let mut src = doc(&["Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(0, 7));
+    assert!(frag.includes_paragraph_boundary);
+
+    let mut d = doc(&["leftright"]);
+    d.settings.track_changes = true;
+    let at = Pos::body(0, 4);
+    let end = d.insert_fragment(&at, &frag).unwrap();
+    // Mirror the engine's inserted-break marking (paste.rs `insert_as_is`).
+    for i in at.path.last()..end.path.last() {
+        if let Ok(p) = d.para_mut(at.story, &at.path.with_last(i)) {
+            p.mark.ins = Some(1);
+            p.mark.del = None;
+        }
+    }
+    assert_eq!(d.plain_text(StoryRef::Body), "left\nHeading\nright");
+    assert_eq!(d.para(StoryRef::Body, &Path::top(0)).unwrap().mark.ins, Some(1), "break before the heading");
+    assert_eq!(d.para(StoryRef::Body, &Path::top(1)).unwrap().mark.ins, Some(1), "break after the heading");
+    assert_eq!(d.para(StoryRef::Body, &Path::top(2)).unwrap().mark.ins, None, "the original mark stays untracked");
+}
+
+#[test]
+fn tracked_heading_paste_at_boundaries_tracks_the_new_break_only() {
+    let mut src = doc(&["Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(0, 7));
+    assert!(frag.includes_paragraph_boundary);
+
+    for at_start in [true, false] {
+        let mut d = doc(&["target"]);
+        d.settings.track_changes = true;
+        let at = Pos::body(0, if at_start { 0 } else { 6 });
+        let (end, breaks, structural, _caret) = d.insert_fragment_with_breaks(&at, &frag, false).unwrap();
+        assert!(structural, "the heading fragment is a structural paste");
+        let (from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
+        for i in from..to {
+            if let Ok(p) = d.para_mut(StoryRef::Body, &Path::top(i)) {
+                p.mark.ins = Some(1);
+                p.mark.del = None;
+            }
+        }
+        if at_start {
+            assert_eq!(d.plain_text(StoryRef::Body), "Heading\ntarget");
+            assert_eq!(d.para(StoryRef::Body, &Path::top(0)).unwrap().mark.ins, Some(1));
+            assert_eq!(d.para(StoryRef::Body, &Path::top(1)).unwrap().mark.ins, None, "original mark stays untracked");
+        } else {
+            assert_eq!(d.plain_text(StoryRef::Body), "target\nHeading");
+            assert_eq!(d.para(StoryRef::Body, &Path::top(0)).unwrap().mark.ins, None, "original mark stays untracked");
+            assert_eq!(d.para(StoryRef::Body, &Path::top(1)).unwrap().mark.ins, Some(1));
+        }
+        assert!(end.path.last() < 3);
+    }
+}
+
+/// A structural paste that ends in a table reports the paragraph after the table. When that
+/// paragraph is the destination's original paragraph, its mark must not be reported as inserted:
+/// Reject All would otherwise merge the original paragraph into the next one.
+#[test]
+fn tracked_heading_table_paste_at_start_keeps_the_original_mark_untracked() {
+    let mut src = doc(&["Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = Fragment {
+        blocks: vec![
+            Block::Para(src.para(StoryRef::Body, &Path::top(0)).unwrap().clone()),
+            Block::Table(Table::new(1, 1, 100.0)),
+        ],
+        includes_paragraph_boundary: true,
+        ..Default::default()
+    };
+
+    let mut d = doc(&["target", "next"]);
+    d.settings.track_changes = true;
+    let (end, breaks, structural, _caret) = d.insert_fragment_with_breaks(&Pos::body(0, 0), &frag, false).unwrap();
+    assert!(structural, "the heading-table fragment is a structural paste");
+    let (from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
+    assert_eq!((from, to), (0, 2), "only the pasted heading and table are new");
+    for i in from..to {
+        if let Ok(p) = d.para_mut(StoryRef::Body, &Path::top(i)) {
+            p.mark.ins = Some(1);
+            p.mark.del = None;
+        }
+    }
+    assert_eq!(d.para(StoryRef::Body, &Path::top(0)).unwrap().mark.ins, Some(1));
+    assert_eq!(d.para(StoryRef::Body, &Path::top(2)).unwrap().mark.ins, None, "original target mark stays untracked");
+    assert_eq!(end.path.last(), 2);
+}
+
+/// #10131 review finding 4901301185: an ordinary copy from a heading through a table to the next
+/// paragraph's offset 0 records an empty endpoint placeholder. `insert_heading_fragment` drops it
+/// and returns the caret in the original destination, so the table-ending bound must be derived
+/// from the effective blocks (placeholder removed) — not the raw tail, which still shows a Para.
+#[test]
+fn tracked_heading_table_with_endpoint_placeholder_keeps_the_original_mark_untracked() {
+    let mut src = doc(&["Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let mut frag = Fragment {
+        blocks: vec![
+            Block::Para(src.para(StoryRef::Body, &Path::top(0)).unwrap().clone()),
+            Block::Table(Table::new(1, 1, 100.0)),
+            Block::Para(Paragraph::new()),
+        ],
+        includes_paragraph_boundary: true,
+        ..Default::default()
+    };
+    frag.trailing_endpoint_is_placeholder = true;
+
+    let mut d = doc(&["target", "next"]);
+    d.settings.track_changes = true;
+    let (_end, breaks, structural, _caret) = d.insert_fragment_with_breaks(&Pos::body(0, 0), &frag, false).unwrap();
+    assert!(structural, "the heading-table fragment is structural even with a trailing placeholder");
+    let (_from, to) = breaks.expect("a structural paste under Track Changes must report its new breaks");
+    assert_eq!(to, 2, "the destination's original paragraph mark must stay out of the inserted bounds");
+}
+
+/// An empty heading copied as the endpoint of a normal range carries the paragraph break for an
+/// inline paste. It must not turn that paste into a three-paragraph structural insertion, and the
+/// right half of the destination must keep its own paragraph style.
+#[test]
+fn empty_heading_endpoint_does_not_split_an_inline_paste() {
+    let mut src = doc(&["Body", "Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.style = Some("Heading2".into());
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+
+    let mut d = doc(&["left|right"]);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Normal".into());
+    let end = d.insert_fragment(&Pos::body(0, 2), &frag).unwrap();
+
+    assert_eq!(d.story(StoryRef::Body).expect("body story").len(), 2, "no extra paragraph was inserted");
+    assert_eq!(d.plain_text(StoryRef::Body), "leBody\nft|right");
+    assert_eq!(end.path.last(), 1, "the caret stays in the right half after the split");
+    let right_style = d.para(StoryRef::Body, &Path::top(1)).unwrap().props.style.as_deref();
+    assert_ne!(right_style, Some("Heading2"), "the tail keeps the destination style");
+}
+
+/// #10131 review 6318723012: navigation recognizes TOC styles by display name as well as id.
+/// A localized TOC entry that kept a non-TOC id must not become a structural heading just because
+/// its style carries an outline level.
+#[test]
+fn toc_style_name_with_a_non_toc_id_is_not_a_heading() {
+    let mut d = doc(&["entry"]);
+    Arc::make_mut(&mut d.styles).upsert(Style {
+        id: "Sumrio3".into(),
+        name: "toc 3".into(),
+        kind: crate::StyleKind::Paragraph,
+        para: crate::ParaProps { outline_level: Some(2), ..Default::default() },
+        ..Default::default()
+    });
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Sumrio3".into());
+    let blocks: Vec<Block> = d.body.iter().map(|b| (**b).clone()).collect();
+    assert!(!fragment_has_heading(&d, &blocks), "the localized TOC name must exclude heading detection");
+
+/// A too-deep trailing table is fitted into paragraphs before insertion. The structural-heading
+/// decision for the reported break bounds must use those fitted blocks too: an empty Heading2
+/// that fitting exposes as the endpoint must not make the bounds cover an extra paragraph
+/// (#10122 review).
+#[test]
+fn structural_break_bounds_use_fitted_blocks_for_a_too_deep_table() {
+    let d = doc(&["Body", "target"]);
+    let mut heading = crate::Paragraph::new();
+    heading.props.style = Some("Heading2".into());
+    let mut table = Table::new(1, 1, 100.0);
+    table.rows[0].cells[0].blocks.push(Arc::new(Block::Para(heading)));
+    let mut frag =
+        Fragment { blocks: vec![Block::Para(crate::Paragraph::new()), Block::Table(table)], includes_paragraph_boundary: true, ..Default::default() };
+    frag.trailing_endpoint_is_placeholder = true;
+
+    // Raw blocks still see the heading inside the table, so the raw classification is structural.
+    assert!(super::structural_heading(&d, &frag.blocks, frag.trailing_endpoint_is_placeholder));
+
+    // At a depth where the table is fitted away, the exposed empty Heading2 is the endpoint
+    // placeholder and is excluded. The insertion path and the break-bounds path must agree.
+    let deep = Pos { story: StoryRef::Body, path: Path(vec![0; MAX_TABLE_DEPTH * 3 + 1]), off: 0 };
+    let fitted = super::fitted_fragment_blocks(&frag, &deep);
+    assert!(!super::structural_heading(&d, &fitted, frag.trailing_endpoint_is_placeholder), "fitted endpoint placeholder must not be structural");
+}
+
+/// Heading+table pasted at the end of the only paragraph creates the paragraph after the table;
+/// its mark is new, so the reported bounds must cover it. A pre-existing following paragraph
+/// stays outside (CodeRabbit on #10122).
+#[test]
+fn tracked_heading_table_paste_at_end_tracks_the_created_tail_paragraph() {
+    let mut src = doc(&["Heading"]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some("Heading2".into());
+    let frag = Fragment {
+        blocks: vec![Block::Para(src.para(StoryRef::Body, &Path::top(0)).unwrap().clone()), Block::Table(Table::new(1, 1, 100.0))],
+        includes_paragraph_boundary: true,
+        ..Default::default()
+    };
+
+    let mut only = doc(&["target"]);
+    only.settings.track_changes = true;
+    let (end, breaks, _, _) = only.insert_fragment_with_breaks(&Pos::body(0, 6), &frag, false).unwrap();
+    let (from, to) = breaks.unwrap();
+    assert!(to > end.path.last(), "the created tail paragraph is inside the new-break bounds");
+    assert_eq!(from, 1);
+
+    let mut with_next = doc(&["target", "next"]);
+    with_next.settings.track_changes = true;
+    let (end, breaks, _, _) = with_next.insert_fragment_with_breaks(&Pos::body(0, 6), &frag, false).unwrap();
+    let (_, to) = breaks.unwrap();
+    assert_eq!(to, end.path.last(), "an existing following paragraph stays untracked");
+}
+
+
+/// A history re-adoption must import only the styles the fragment references, and must not touch
+/// numbering definitions: a full `adopt_with` through an empty document remapped every nonzero
+/// numbering id to 0 (remove numbering) and imported the whole stylesheet (#10123 round-6 review).
+#[test]
+fn adopt_fragment_with_styles_preserves_numbering_and_imports_only_referenced_styles() {
+    use crate::props::NumRef;
+    use crate::numbering::{Numbering, ListKind};
+    let mut d = Document::new();
+    // Two numbering instances; the paragraph uses num 1.
+    let mut numbering = Numbering::default();
+    let n1 = numbering.try_add_list(ListKind::Bullet).unwrap();
+    let n2 = numbering.try_add_list(ListKind::Bullet).unwrap();
+    d.numbering = Arc::new(numbering);
+    let mut p = Paragraph::with_text("item", CharProps::default());
+    p.props.numbering = Some(NumRef { num: n1, level: 0 });
+    let mut frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    // Copy-time sheet has styles A and B; only A is referenced by the fragment.
+    let mut sheet = crate::styles::StyleSheet::empty();
+    sheet.upsert(crate::Style { id: "A".into(), name: "A".into(), ..Default::default() });
+    sheet.upsert(crate::Style { id: "B".into(), name: "B".into(), ..Default::default() });
+    // Reference A from the fragment so it must be imported.
+    if let Block::Para(p) = &mut frag.blocks[0] { p.props.style = Some("A".into()); }
+    let before = d.styles.styles.len();
+    let out = d.adopt_fragment_with_styles(&frag, &Arc::new(sheet));
+    // Numbering reference survives unchanged (not zeroed).
+    let num = match &out.blocks[0] { Block::Para(p) => p.props.numbering.unwrap().num, _ => unreachable!() };
+    assert_eq!(num, n1, "numbering id preserved");
+    assert_ne!(n1, n2, "setup: two distinct lists");
+    // Only A was imported; B was not.
+    assert!(d.styles.get("A").is_some(), "referenced style imported");
+    assert!(d.styles.get("B").is_none(), "unreferenced style not imported");
+    assert_eq!(d.styles.styles.len(), before + 1, "exactly one new style");
+}
+
+/// A root style can leave its font size unset and inherit it from document defaults. If the
+/// template default changed between copy and paste, comparing raw style definitions calls the
+/// two Normals equal and reuses the live one — which resolves to the *new* size. The adopted
+/// style must carry the copy-time default layer so the pasted text keeps its size, while a
+/// non-root style must stay untouched so table-style precedence and character inheritance still
+/// work (#10123 round-7 review, edit.rs:1912).
+#[test]
+fn adopt_fragment_with_styles_preserves_copy_time_document_defaults() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+
+    // Document with its default size changed to 20 by a template update. Its Normal is a root
+    // paragraph style that does not set its own size.
+    let mut live = doc(&["target"]);
+    {
+        let st = Arc::make_mut(&mut live.styles);
+        st.default_chr.size = Some(20.0);
+        st.upsert(Style {
+            id: "Normal".into(), name: "Normal".into(), kind: StyleKind::Paragraph,
+            based_on: None, default: true, ..Default::default()
+        });
+    }
+
+    // Snapshot taken when the default size was 10; Normal's raw definition is identical to the
+    // live one (size unset), so only the default layer distinguishes them.
+    let mut snap = StyleSheet::empty();
+    snap.default_chr.size = Some(10.0);
+    snap.upsert(Style {
+        id: "Normal".into(), name: "Normal".into(), kind: StyleKind::Paragraph,
+        based_on: None, default: true, ..Default::default()
+    });
+
+    let mut p = Paragraph::with_text("copied", CharProps::default());
+    p.props.style = Some("Normal".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+
+    let Block::Para(pasted) = &out.blocks[0] else { panic!("paragraph") };
+    let pasted_style = pasted.props.style.as_deref().expect("style retargeted");
+    assert_ne!(pasted_style, "Normal", "a root style with different defaults must be imported, not reused");
+    // Resolution must yield the copy-time size 10 even though the live default is 20.
+    let resolved = live.styles.resolve_char(Some(pasted_style), &CharProps::default());
+    assert_eq!(resolved.size, 10.0, "pasted text keeps the copy-time default font size");
+    // The live document's own default and Normal are untouched.
+    assert_eq!(live.styles.default_chr.size, Some(20.0));
+}
+
+/// A non-root style inherits defaults through its `based_on` chain. Injecting the snapshot's
+/// defaults into it would override a table style's precedence and a character style's
+/// inheritance, so only root styles carry the copied default layer (#10123 round-7 review).
+#[test]
+fn adopt_fragment_with_styles_does_not_inject_defaults_into_non_root_styles() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+
+    let mut live = doc(&["target"]);
+    let mut snap = StyleSheet::empty();
+    snap.default_chr.size = Some(10.0);
+    // Derived style based on Normal; it sets no size of its own.
+    snap.upsert(Style {
+        id: "Normal".into(), name: "Normal".into(), kind: StyleKind::Paragraph,
+        based_on: None, default: true, ..Default::default()
+    });
+    snap.upsert(Style {
+        id: "Body2".into(), name: "Body 2".into(), kind: StyleKind::Paragraph,
+        based_on: Some("Normal".into()), ..Default::default()
+    });
+    // Character style inheriting from the paragraph style.
+    snap.upsert(Style {
+        id: "CharA".into(), name: "Char A".into(), kind: StyleKind::Character,
+        based_on: Some("DefaultParagraphFont".into()), ..Default::default()
+    });
+
+    let mut p = Paragraph::with_text("copied", CharProps::default());
+    p.props.style = Some("Body2".into());
+    p.mark.style = Some("CharA".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+
+    let body = live.styles.get("Body2").expect("derived style imported");
+    assert_eq!(body.chr.size, None, "a non-root style keeps its size unset and inherits it");
+    let char = live.styles.get("CharA").expect("character style imported");
+    assert_eq!(char.chr.size, None, "a character style never receives document defaults");
+}
+
+/// A Normal Table must not be reused as the equivalent of an ordinary copied table style:
+/// resolution ignores a Normal Table's own parts, so the pasted fill/borders would vanish
+/// (#10123 round-8 review, edit.rs:1997).
+#[test]
+fn adopt_fragment_does_not_reuse_normal_table_for_an_ordinary_style() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let blue = crate::Rgb(0, 0, 0xFF);
+    let red = crate::Rgb(0xFF, 0, 0);
+    // Give the live Normal Table the SAME stored defaults adoption gives the imported style, so
+    // equivalence can only be prevented by the classification guard — not by a defaults mismatch
+    // (#10123 full review, Eb9gT). Its fill differs so a wrong reuse is observable.
+    let stored_defaults = Box::new(crate::ParaProps { space_after: Some(8.0), ..Default::default() });
+    let mut live = doc(&["target"]);
+    Arc::make_mut(&mut live.styles).upsert(Style {
+        id: "TableNormal".into(), name: "Normal Table".into(), kind: StyleKind::Table,
+        copied_default_para: Some(stored_defaults),
+        table: Some(crate::styles::TableStyleParts { fill: Some(blue), ..Default::default() }),
+        ..Default::default()
+    });
+    // Snapshot has an ordinary table style whose defaults fold to the same stored value.
+    let mut snap = StyleSheet::empty();
+    snap.default_para.space_after = Some(8.0);
+    snap.upsert(Style {
+        id: "Gridish".into(), name: "Gridish".into(), kind: StyleKind::Table,
+        table: Some(crate::styles::TableStyleParts { fill: Some(red), ..Default::default() }),
+        ..Default::default()
+    });
+    let mut p = Paragraph::with_text("cell", CharProps::default());
+    let mut t = Table::new(1, 1, 100.0);
+    t.props.style = Some("Gridish".into());
+    if let Some(cell) = t.rows[0].cells.get_mut(0) {
+        cell.blocks.push(crate::para_block(p));
+    }
+    let frag = Fragment::new(vec![Block::Table(t)], Default::default(), Default::default());
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    let Block::Table(pasted) = &out.blocks[0] else { panic!() };
+    let style_id = pasted.props.style.as_deref().expect("table keeps its ordinary style");
+    assert_eq!(style_id, "Gridish", "an ordinary table style must not be mapped to Normal Table");
+    let adopted = live.styles.get(style_id).expect("Gridish imported");
+    assert_eq!(adopted.table.as_ref().and_then(|t| t.fill), Some(red),
+        "the imported table style keeps its own nonempty fill");
+}
+
+/// An imported style must not become a second default of its kind; and clearing that
+/// destination-owned marker must still let a repeated paste reuse the import
+/// (#10123 round-8 review, edit.rs:2019).
+#[test]
+fn adopt_fragment_clears_default_marker_and_still_reuses_on_repeat() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    let mut snap = StyleSheet::empty();
+    snap.upsert(Style {
+        id: "Normal".into(), name: "Normal".into(), kind: StyleKind::Paragraph,
+        based_on: None, default: true, chr: CharProps { size: Some(10.0), ..Default::default() },
+        ..Default::default()
+    });
+    let mk = || {
+        let mut p = Paragraph::with_text("x", CharProps::default());
+        p.props.style = Some("Normal".into());
+        Fragment::new(vec![Block::Para(p)], Default::default(), Default::default())
+    };
+    let snap = Arc::new(snap);
+    let out1 = live.adopt_fragment_with_styles(&mk(), &snap);
+    let id1 = match &out1.blocks[0] { Block::Para(p) => p.props.style.clone().unwrap(), _ => unreachable!() };
+    assert_eq!(live.styles.get(&id1).unwrap().default, false, "imported style must not stay the default");
+    let count1 = live.styles.styles.len();
+    let out2 = live.adopt_fragment_with_styles(&mk(), &snap);
+    let id2 = match &out2.blocks[0] { Block::Para(p) => p.props.style.clone().unwrap(), _ => unreachable!() };
+    assert_eq!(id1, id2, "a repeated paste reuses the imported style");
+    assert_eq!(live.styles.styles.len(), count1, "no second style added on repeat");
+}
+
+/// A style's inherited formatting comes from its `based_on` ancestors. Adoption must import the
+/// transitive closure so an unchanged Child does not silently inherit the *live* Parent
+/// (#10123 round-8 review, edit.rs:1841).
+#[test]
+fn adopt_fragment_imports_inherited_style_ancestors() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    let mut snap = StyleSheet::empty();
+    snap.upsert(Style {
+        id: "Parent".into(), name: "Parent".into(), kind: StyleKind::Paragraph, based_on: None,
+        chr: CharProps { size: Some(10.0), ..Default::default() }, ..Default::default()
+    });
+    snap.upsert(Style {
+        id: "Child".into(), name: "Child".into(), kind: StyleKind::Paragraph,
+        based_on: Some("Parent".into()), ..Default::default()
+    });
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("Child".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    let child_id = pasted.props.style.as_deref().unwrap();
+    assert!(live.styles.get("Parent").is_some(), "the inherited Parent must be imported too");
+    // The copied Child still resolves to the copy-time inherited size 10.
+    assert_eq!(live.styles.resolve_char(Some(child_id), &CharProps::default()).size, 10.0);
+}
+
+/// Copy-time paragraph spacing must stay at the document-defaults layer, below the table style.
+/// Folding Normal's saved after-spacing into the imported style would override TableGrid's own
+/// spacing in cells; the copy-time font size (character layer) is still preserved
+/// (#10123 round-8 review, edit.rs:1832).
+#[test]
+fn adopt_fragment_keeps_table_style_spacing_below_copied_defaults() {
+    use crate::props::LineSpacing;
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    let mut snap = StyleSheet::empty();
+    snap.default_chr.size = Some(10.0);
+    snap.default_para.space_after = Some(8.0);
+    snap.default_para.line_spacing = Some(LineSpacing::Multiple(1.15));
+    snap.upsert(Style {
+        id: "Normal".into(), name: "Normal".into(), kind: StyleKind::Paragraph,
+        based_on: None, default: true, ..Default::default()
+    });
+    let mut p = Paragraph::with_text("cell", CharProps::default());
+    p.props.style = Some("Normal".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    // The imported Normal must NOT carry the copied spacing: resolution of a table cell then
+    // keeps the table style's spacing (defaults -> table style -> style chain).
+    let imported = live.styles.get(pasted.props.style.as_deref().unwrap()).unwrap();
+    assert_eq!(imported.para.space_after, None, "spacing stays out of the imported style");
+    // Font size is still carried on the character layer.
+    assert_eq!(live.styles.resolve_char(Some(&imported.id), &CharProps::default()).size, 10.0);
+    let table_para = crate::ParaProps { space_after: Some(0.0), line_spacing: Some(LineSpacing::Multiple(1.0)), ..Default::default() };
+    let resolved = live.styles.resolve_para_in(&pasted.props, Some(&table_para));
+    assert_eq!(resolved.space_after, 0.0, "the table style's spacing wins over copied defaults");
+}
+
+/// Local review: retarget reused children when an ancestor is renamed. Live `Child` matches the
+/// copied definition, but the copied `Parent` changed and is imported as `Parent1`. Reusing the
+/// live Child would keep `based_on = Parent` and inherit the *live* parent's formatting.
+#[test]
+fn adopt_fragment_retargets_a_reused_child_when_its_ancestor_is_renamed() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    {
+        let st = Arc::make_mut(&mut live.styles);
+        // Live Parent has a different definition from the copied one; live Child matches.
+        st.upsert(Style {
+            id: "Parent".into(), name: "Parent".into(), kind: StyleKind::Paragraph, based_on: None,
+            chr: CharProps { size: Some(20.0), ..Default::default() }, ..Default::default()
+        });
+        st.upsert(Style {
+            id: "Child".into(), name: "Child".into(), kind: StyleKind::Paragraph,
+            based_on: Some("Parent".into()), ..Default::default()
+        });
+    }
+    let mut snap = StyleSheet::empty();
+    snap.upsert(Style {
+        id: "Parent".into(), name: "Parent".into(), kind: StyleKind::Paragraph, based_on: None,
+        chr: CharProps { size: Some(10.0), ..Default::default() }, ..Default::default()
+    });
+    snap.upsert(Style {
+        id: "Child".into(), name: "Child".into(), kind: StyleKind::Paragraph,
+        based_on: Some("Parent".into()), ..Default::default()
+    });
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("Child".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let snap = Arc::new(snap);
+    let out = live.adopt_fragment_with_styles(&frag, &snap);
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    let child_id = pasted.props.style.as_deref().unwrap();
+    // The pasted Child must resolve to the copy-time inherited size 10, not the live 20.
+    assert_eq!(live.styles.resolve_char(Some(child_id), &CharProps::default()).size, 10.0,
+        "a reused child must follow the imported parent, not the live one");
+    // Round-4: pasting the same Parent/Child a second time must reuse the already imported
+    // Child (and its renamed Parent), not mint Child2 because `based_on` still says "Parent".
+    let child_id = child_id.to_string();
+    let count_after_first = live.styles.styles.len();
+    let out2 = live.adopt_fragment_with_styles(&frag, &snap);
+    let Block::Para(pasted2) = &out2.blocks[0] else { panic!() };
+    assert_eq!(pasted2.props.style.as_deref(), Some(child_id.as_str()),
+        "a second paste reuses the imported child instead of creating another");
+    assert_eq!(live.styles.styles.len(), count_after_first,
+        "a second paste adds no new styles");
+}
+
+/// Local review: apply the numbering remap before style equivalence. A copied ListStyle and the
+/// live one both reference list 7 but with different definitions; adoption imports the copied
+/// list under a fresh id, so reusing the live style would bind inherited numbering to the wrong
+/// destination list.
+#[test]
+fn adopt_fragment_full_does_not_reuse_a_style_whose_list_was_remapped() {
+    use crate::numbering::{AbstractNum, Num, Numbering};
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    use crate::props::NumRef;
+    let mut live = doc(&["target"]);
+    // Match the snapshot's document defaults to the destination so an equivalence mismatch can
+    // only come from the numbering remap — not from unrelated defaults (#10123 full review,
+    // Eck9a). Destination has list 7 with a DIFFERENT label format than the copy.
+    let (live_para, live_chr) = {
+        let s = &live.styles;
+        (s.default_para.clone(), s.default_chr.clone())
+    };
+    {
+        Arc::make_mut(&mut live.numbering).abstracts.push(AbstractNum {
+            id: 7, levels: vec![crate::numbering::Level { text: "%1)".into(), ..Default::default() }], ..Default::default()
+        });
+        Arc::make_mut(&mut live.numbering).nums.push(Num { id: 7, abstract_id: 7, ..Default::default() });
+        Arc::make_mut(&mut live.styles).upsert(Style {
+            id: "ListStyle".into(), name: "ListStyle".into(), kind: StyleKind::Paragraph, based_on: None,
+            para: crate::ParaProps { numbering: Some(NumRef { num: 7, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+    }
+    let mut snap = StyleSheet::empty();
+    snap.default_para = live_para;
+    snap.default_chr = live_chr;
+    snap.upsert(Style {
+        id: "ListStyle".into(), name: "ListStyle".into(), kind: StyleKind::Paragraph, based_on: None,
+        para: crate::ParaProps { numbering: Some(NumRef { num: 7, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    let mut snap_num = Numbering::default();
+    snap_num.abstracts.push(AbstractNum {
+        id: 7, levels: vec![crate::numbering::Level { text: "%1.".into(), ..Default::default() }], ..Default::default()
+    });
+    snap_num.nums.push(Num { id: 7, abstract_id: 7, ..Default::default() });
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("ListStyle".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let (out, map) = live.adopt_fragment_full(&frag, &Arc::new(snap), &Arc::new(snap_num));
+    let copied_id = map.get(&7).copied().expect("copied list 7 must be imported under a fresh id");
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    let sid = pasted.props.style.as_deref().unwrap();
+    // The style actually used by the pasted text must reference the imported list, so its label
+    // format is the copied one — not the live style's destination list 7.
+    let used = live.styles.get(sid).unwrap();
+    let used_num = used.para.numbering.as_ref().map(|n| n.num);
+    assert_eq!(used_num, Some(copied_id),
+        "an equivalent live style with the old list id must not be reused");
+    let abstract_id = live.numbering.nums.iter().find(|n| n.id == copied_id).map(|n| n.abstract_id);
+    let label = live.numbering.abstracts.iter().find(|a| Some(a.id) == abstract_id)
+        .and_then(|a| a.levels.first()).map(|l| l.text.as_str());
+    assert_eq!(label, Some("%1."), "the pasted list resolves through the imported label format");
+}
+
+/// R11: a copied num whose source abstract is missing must not bind to an unrelated destination
+/// abstract with the same raw id (#10123 R11 review, edit.rs:2394).
+#[test]
+fn adopt_fragment_full_maps_an_unresolved_abstract_to_no_list() {
+    use crate::numbering::{AbstractNum, ListKind, Num, Numbering};
+    use crate::props::NumRef;
+    use crate::styles::StyleSheet;
+    let mut live = doc(&["target"]);
+    // The destination happens to define abstract 42 (bullets) but has no num 7.
+    Arc::make_mut(&mut live.numbering).abstracts.push(AbstractNum {
+        id: 42, levels: crate::numbering::levels_for(ListKind::Bullet), ..Default::default()
+    });
+    let nums_before = live.numbering.nums.len();
+    let mut snap_num = Numbering::default();
+    snap_num.nums.push(Num { id: 7, abstract_id: 42, ..Default::default() });
+    // No source abstract 42: the source showed no label for num 7.
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.numbering = Some(NumRef { num: 7, level: 0 });
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let (out, map) = live.adopt_fragment_full(&frag, &Arc::new(StyleSheet::empty()), &Arc::new(snap_num));
+    assert_eq!(map.get(&7).copied(), Some(0), "an unresolved source list maps to no-list");
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    assert_eq!(pasted.props.numbering.map(|n| n.num), Some(0), "the pasted paragraph stays unnumbered");
+    assert_eq!(live.numbering.nums.len(), nums_before, "no fresh num binds the raw abstract id");
+    assert!(live.numbering.nums.iter().all(|n| n.abstract_id != 42));
+}
+
+/// Local review: collect inherited list IDs only from referenced styles. An unrelated style in
+/// the copy sheet that references a list must not cause that list to be imported.
+#[test]
+fn adopt_fragment_full_imports_only_referenced_styles_lists() {
+    use crate::numbering::{AbstractNum, ListKind, Num, Numbering};
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    use crate::props::NumRef;
+    let mut live = doc(&["target"]);
+    let mut snap = StyleSheet::empty();
+    snap.upsert(Style {
+        id: "Normal".into(), name: "Normal".into(), kind: StyleKind::Paragraph, based_on: None,
+        ..Default::default()
+    });
+    // An unrelated style references list 99; it must not be imported.
+    snap.upsert(Style {
+        id: "Unused".into(), name: "Unused".into(), kind: StyleKind::Paragraph, based_on: None,
+        para: crate::ParaProps { numbering: Some(NumRef { num: 99, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    let mut snap_num = Numbering::default();
+    for id in [7u32, 99] {
+        snap_num.abstracts.push(AbstractNum { id, levels: crate::numbering::levels_for(ListKind::Numbered), ..Default::default() });
+        snap_num.nums.push(Num { id, abstract_id: id, ..Default::default() });
+    }
+    // The fragment references only Normal with direct list 7.
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("Normal".into());
+    p.props.numbering = Some(NumRef { num: 7, level: 0 });
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let (_, map) = live.adopt_fragment_full(&frag, &Arc::new(snap), &Arc::new(snap_num));
+    assert!(map.contains_key(&7), "the referenced list 7 is imported");
+    assert!(!map.contains_key(&99), "a list referenced only by an unrelated style is not imported");
+}
+
+/// Local review: preserve copied spacing outside table-style overrides. Ordinary paragraphs must
+/// keep the copy-time default spacing, while a table cell still lets the table style win.
+#[test]
+fn adopt_fragment_keeps_copied_spacing_for_ordinary_paragraphs() {
+    use crate::props::LineSpacing;
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    // Destination defaults differ from the copy-time defaults, so the copied spacing is
+    // distinguishable from the destination's own.
+    Arc::make_mut(&mut live.styles).default_para.space_after = Some(0.0);
+    Arc::make_mut(&mut live.styles).default_para.line_spacing = Some(LineSpacing::Multiple(1.0));
+    let mut snap = StyleSheet::empty();
+    snap.default_para.space_after = Some(8.0);
+    snap.default_para.line_spacing = Some(LineSpacing::Multiple(1.15));
+    snap.upsert(Style {
+        id: "Normal".into(), name: "Normal".into(), kind: StyleKind::Paragraph,
+        based_on: None, default: true, ..Default::default()
+    });
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("Normal".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    // No table: the copied spacing survives at the defaults layer.
+    let plain = live.styles.resolve_para(&pasted.props);
+    assert_eq!(plain.space_after, 8.0, "ordinary paragraph keeps the copy-time spacing");
+    // With a table style: the table's spacing wins.
+    let table_para = crate::ParaProps { space_after: Some(0.0), line_spacing: Some(LineSpacing::Multiple(1.0)), ..Default::default() };
+    let in_table = live.styles.resolve_para_in(&pasted.props, Some(&table_para));
+    assert_eq!(in_table.space_after, 0.0, "table style still overrides copied spacing");
+}
+
+/// Local review round 2: remap an imported style's list id only once. `copy_effective` already
+/// holds the destination id; a second remap would chain it through an overlapping id.
+#[test]
+fn adopt_fragment_full_remaps_style_list_only_once() {
+    use crate::numbering::{AbstractNum, ListKind, Num, Numbering};
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    use crate::props::NumRef;
+    let mut live = doc(&["target"]);
+    // Destination owns num 1. Source owns lists 1 and 2, both referenced by the fragment, so
+    // allocation maps 1 -> 2 (free after 1) and 2 -> 3. The fixture MUST have key 2 in num_map:
+    // a style whose list was already remapped 1 -> 2 must not be chained again to 3.
+    { Arc::make_mut(&mut live.numbering).add_list(ListKind::Numbered); }
+    let mut snap = StyleSheet::empty();
+    snap.upsert(Style {
+        id: "S1".into(), name: "S1".into(), kind: StyleKind::Paragraph, based_on: None,
+        para: crate::ParaProps { numbering: Some(NumRef { num: 1, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    snap.upsert(Style {
+        id: "S2".into(), name: "S2".into(), kind: StyleKind::Paragraph, based_on: None,
+        para: crate::ParaProps { numbering: Some(NumRef { num: 2, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    let mut snap_num = Numbering::default();
+    for id in [1u32, 2] {
+        snap_num.abstracts.push(AbstractNum { id, levels: crate::numbering::levels_for(ListKind::Numbered), ..Default::default() });
+        snap_num.nums.push(Num { id, abstract_id: id, ..Default::default() });
+    }
+    let mut p1 = Paragraph::with_text("a", CharProps::default());
+    p1.props.style = Some("S1".into());
+    let mut p2 = Paragraph::with_text("b", CharProps::default());
+    p2.props.style = Some("S2".into());
+    let frag = Fragment::new(vec![Block::Para(p1), Block::Para(p2)], Default::default(), Default::default());
+    let (out, map) = live.adopt_fragment_full(&frag, &Arc::new(snap), &Arc::new(snap_num));
+    assert_eq!(map.get(&1).copied(), Some(2), "fixture: source list 1 allocated to 2");
+    assert_eq!(map.get(&2).copied(), Some(3), "fixture: key 2 must exist so a second remap can chain 2 -> 3");
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    let used = live.styles.get(pasted.props.style.as_deref().unwrap()).unwrap();
+    let got = used.para.numbering.as_ref().map(|n| n.num);
+    assert_eq!(got, map.get(&1).copied(), "style list id remapped exactly once (1->2), not chained to 3");
+}
+
+/// Local review round 2: collect `default_para.numbering` for a root style that inherits its
+/// list from the document defaults, so the imported root does not bind to an unrelated list.
+#[test]
+fn adopt_fragment_full_collects_default_para_numbering() {
+    use crate::numbering::{AbstractNum, ListKind, Num, Numbering};
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    let mut snap = StyleSheet::empty();
+    snap.default_para.numbering = Some(crate::props::NumRef { num: 7, level: 0 });
+    snap.upsert(Style {
+        id: "Normal".into(), name: "Normal".into(), kind: StyleKind::Paragraph, based_on: None,
+        ..Default::default()
+    });
+    let mut snap_num = Numbering::default();
+    snap_num.abstracts.push(AbstractNum { id: 7, levels: crate::numbering::levels_for(ListKind::Numbered), ..Default::default() });
+    snap_num.nums.push(Num { id: 7, abstract_id: 7, ..Default::default() });
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("Normal".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let (_, map) = live.adopt_fragment_full(&frag, &Arc::new(snap), &Arc::new(snap_num));
+    assert!(map.contains_key(&7), "a list inherited from default_para.numbering is imported");
+}
+
+/// Local review round 2: importing more than one list must allocate DISTINCT destination ids.
+/// A free_id call with a max captured before the loop hands out the same `max + 1` twice, so two
+/// source lists collapse onto one destination list and the second style binds to the wrong one.
+#[test]
+fn adopt_fragment_full_allocates_distinct_ids_for_multiple_lists() {
+    use crate::numbering::{AbstractNum, ListKind, Num, Numbering};
+    use crate::props::NumRef;
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    // Destination owns num 1 (and its abstract). Importing source lists 5 and 6 must not reuse
+    // a single id for both abstracts or both nums.
+    { Arc::make_mut(&mut live.numbering).add_list(ListKind::Numbered); }
+    let mut snap = StyleSheet::empty();
+    for (sid, num) in [("S5", 5u32), ("S6", 6u32)] {
+        snap.upsert(Style {
+            id: sid.into(), name: sid.into(), kind: StyleKind::Paragraph, based_on: None,
+            para: crate::ParaProps { numbering: Some(NumRef { num, level: 0 }), ..Default::default() },
+            ..Default::default()
+        });
+    }
+    let mut snap_num = Numbering::default();
+    for id in [5u32, 6] {
+        snap_num.abstracts.push(AbstractNum { id, levels: crate::numbering::levels_for(ListKind::Numbered), ..Default::default() });
+        snap_num.nums.push(Num { id, abstract_id: id, ..Default::default() });
+    }
+    let mut p5 = Paragraph::with_text("a", CharProps::default());
+    p5.props.style = Some("S5".into());
+    let mut p6 = Paragraph::with_text("b", CharProps::default());
+    p6.props.style = Some("S6".into());
+    let frag = Fragment::new(vec![Block::Para(p5), Block::Para(p6)], Default::default(), Default::default());
+    let (_, map) = live.adopt_fragment_full(&frag, &Arc::new(snap), &Arc::new(snap_num));
+    let a = map.get(&5).copied().expect("list 5 imported");
+    let b = map.get(&6).copied().expect("list 6 imported");
+    assert_ne!(a, b, "two source lists must get two distinct destination ids (got {a})");
+    let dest: std::collections::BTreeSet<u32> = live.numbering.nums.iter().map(|n| n.id).collect();
+    let dest_abs: std::collections::BTreeSet<u32> = live.numbering.abstracts.iter().map(|n| n.id).collect();
+    assert_eq!(dest.len(), live.numbering.nums.len(), "no duplicate num ids in destination");
+    assert_eq!(dest_abs.len(), live.numbering.abstracts.len(), "no duplicate abstract ids in destination");
+}
+
+/// Local review round 2: undefined paragraph styles must see copied defaults, like explicit
+/// Normal. A paragraph naming a style the sheet lacks falls back to Normal in resolution.
+#[test]
+fn undefined_style_uses_normal_copied_defaults() {
+    use crate::props::LineSpacing;
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    Arc::make_mut(&mut live.styles).default_para.space_after = Some(0.0);
+    Arc::make_mut(&mut live.styles).upsert(Style {
+        id: "Normal".into(), name: "Normal".into(), kind: StyleKind::Paragraph, based_on: None,
+        copied_default_para: Some(Box::new(crate::ParaProps {
+            space_after: Some(8.0), line_spacing: Some(LineSpacing::Multiple(1.15)), ..Default::default()
+        })),
+        ..Default::default()
+    });
+    let undefined = crate::ParaProps { style: Some("DoesNotExist".into()), ..Default::default() };
+    let explicit = crate::ParaProps { style: Some("Normal".into()), ..Default::default() };
+    assert_eq!(live.styles.resolve_para(&undefined).space_after,
+               live.styles.resolve_para(&explicit).space_after,
+               "an undefined style and explicit Normal resolve to the same copied spacing");
+}
+
+/// R11: when the copied sheet has no Normal at all, implicit and undefined paragraph styles must
+/// still follow the source document defaults rather than the destination's Normal
+/// (#10123 R11 review, edit.rs:1990).
+#[test]
+fn adopt_fragment_invents_copy_time_normal_from_source_defaults() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    {
+        let mut styles = Arc::make_mut(&mut live.styles);
+        styles.upsert(Style {
+            id: "Normal".into(), name: "Normal".into(), kind: StyleKind::Paragraph, based_on: None,
+            chr: CharProps { size: Some(9.0), ..Default::default() },
+            para: crate::ParaProps { space_after: Some(1.0), ..Default::default() },
+            ..Default::default()
+        });
+    }
+    let mut snap = StyleSheet::empty();
+    snap.default_chr.size = Some(15.0);
+    snap.default_para.space_after = Some(12.0);
+    // Deliberately no Normal definition in `snap`.
+    let implicit = Paragraph::with_text("implicit", CharProps::default());
+    let mut undefined = Paragraph::with_text("undefined", CharProps::default());
+    undefined.props.style = Some("Missing".into());
+    let frag = Fragment::new(vec![Block::Para(implicit), Block::Para(undefined)], Default::default(), Default::default());
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    for block in out.blocks {
+        let Block::Para(p) = block else { panic!() };
+        let id = p.props.style.as_deref().expect("both paragraphs get an explicit adopted style");
+        assert_ne!(id, "Normal", "the destination Normal must not supply the formatting: {id}");
+        assert_eq!(live.styles.resolve_char(Some(id), &CharProps::default()).size, 15.0);
+        assert_eq!(live.styles.resolve_para(&p.props).space_after, 12.0);
+    }
+}
+
+/// Local review round 3: adoption order must follow `based_on` links even when the chain is
+/// longer than `StyleSheet::chain`'s 32-level resolution cap. A root at depth 34 must be
+/// imported before its descendant so a renamed root stays visible to the child's reuse check.
+#[test]
+fn adopt_fragment_imports_root_beyond_resolution_chain_cap() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    let mut snap = StyleSheet::empty();
+    // S0 (root) -> S1 -> ... -> S34; fragment references the leaf S34.
+    snap.upsert(Style { id: "S0".into(), name: "S0".into(), kind: StyleKind::Paragraph, based_on: None,
+        chr: crate::CharProps { size: Some(99.0), ..Default::default() }, ..Default::default() });
+    for i in 1..=34u32 {
+        snap.upsert(Style { id: format!("S{i}"), name: format!("S{i}"), kind: StyleKind::Paragraph,
+            based_on: Some(format!("S{}", i - 1)), ..Default::default() });
+    }
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("S34".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    let leaf = live.styles.get(pasted.props.style.as_deref().unwrap()).expect("leaf imported");
+    // Walk the adopted parent links to the root; the copy-time root's 99pt must survive.
+    let mut cur = leaf;
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(parent) = cur.based_on.as_deref() {
+        if !seen.insert(parent) { break; }
+        match live.styles.get(parent) { Some(s) => cur = s, None => break }
+    }
+    assert_eq!(cur.chr.size, Some(99.0), "the root beyond 32 levels was imported with its copy-time size");
+}
+
+/// Local review round 4: numbering collection must use the same adoption closure as style
+/// import. A root imported at depth >32 that names a copy-time list must have that list imported
+/// and remapped even though the 32-level rendering walk never reaches the root.
+#[test]
+fn adopt_fragment_full_collects_numbering_from_deep_root() {
+    use crate::numbering::{AbstractNum, ListKind, Num, Numbering};
+    use crate::props::NumRef;
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    // Destination owns list 7 (a different definition); the deep copy-time root also uses 7.
+    { Arc::make_mut(&mut live.numbering).add_list(ListKind::Bullet); }
+    let mut snap = StyleSheet::empty();
+    snap.upsert(Style { id: "S0".into(), name: "S0".into(), kind: StyleKind::Paragraph, based_on: None,
+        para: crate::ParaProps { numbering: Some(NumRef { num: 7, level: 0 }), ..Default::default() },
+        ..Default::default() });
+    for i in 1..=34u32 {
+        snap.upsert(Style { id: format!("S{i}"), name: format!("S{i}"), kind: StyleKind::Paragraph,
+            based_on: Some(format!("S{}", i - 1)), ..Default::default() });
+    }
+    let mut snap_num = Numbering::default();
+    snap_num.abstracts.push(AbstractNum { id: 7, levels: crate::numbering::levels_for(ListKind::Numbered), ..Default::default() });
+    snap_num.nums.push(Num { id: 7, abstract_id: 7, ..Default::default() });
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("S34".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let (_, map) = live.adopt_fragment_full(&frag, &Arc::new(snap), &Arc::new(snap_num));
+    assert!(map.contains_key(&7), "a list named by a deep root must be imported and remapped");
+}
+
+/// Local review round 3: a TABLE root style inherits `default_para.numbering` in
+/// `style_with_defaults`, so the collector must import that list too (not just paragraph roots).
+#[test]
+fn adopt_fragment_full_collects_default_numbering_for_table_root() {
+    use crate::numbering::{AbstractNum, ListKind, Num, Numbering};
+    use crate::props::NumRef;
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    let mut snap = StyleSheet::empty();
+    snap.default_para.numbering = Some(NumRef { num: 9, level: 0 });
+    // A table style root with no list of its own; style_with_defaults folds in list 9.
+    snap.upsert(Style { id: "TableGrid".into(), name: "Table Grid".into(), kind: StyleKind::Table,
+        based_on: None, ..Default::default() });
+    let mut snap_num = Numbering::default();
+    snap_num.abstracts.push(AbstractNum { id: 9, levels: crate::numbering::levels_for(ListKind::Numbered), ..Default::default() });
+    snap_num.nums.push(Num { id: 9, abstract_id: 9, ..Default::default() });
+    let mut cell_p = Paragraph::with_text("x", CharProps::default());
+    cell_p.props.style = Some("TableGrid".into());
+    let mut table = crate::Table::new(1, 1, 100.0);
+    table.rows[0].cells[0].blocks = vec![Arc::new(crate::Block::Para(cell_p))];
+    let frag = Fragment::new(vec![Block::Table(table)], Default::default(), Default::default());
+    let (_, map) = live.adopt_fragment_full(&frag, &Arc::new(snap), &Arc::new(snap_num));
+    assert!(map.contains_key(&9), "a list inherited by a table root from default_para.numbering is imported");
+}
+
+/// Local review round 3: automatic-spacing flags must travel with their spacing amounts into
+/// the defaults layer, so a table style turning auto-spacing back on is not reversed by the
+/// imported paragraph style's copy-time auto flag.
+#[test]
+fn adopted_style_keeps_auto_spacing_in_defaults_layer() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    let mut snap = StyleSheet::empty();
+    snap.default_para.space_after = Some(4.0);
+    snap.default_para.space_after_auto = Some(true);
+    snap.upsert(Style { id: "Normal".into(), name: "Normal".into(), kind: StyleKind::Paragraph,
+        based_on: None, ..Default::default() });
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("Normal".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    let adopted = live.styles.get(pasted.props.style.as_deref().unwrap()).unwrap();
+    let defaults = adopted.copied_default_para.as_ref().expect("defaults layer present");
+    assert_eq!(defaults.space_after_auto, Some(true), "copy-time auto flag parked in defaults layer");
+    assert_eq!(adopted.para.space_after_auto, None, "auto flag cleared from the style so a table style can override");
+}
+
+/// Local review round 5: a copy-time FIXED spacing with no auto flag must not inherit the
+/// destination's automatic-spacing default. Store an explicit `false` in the defaults layer.
+#[test]
+fn adopted_fixed_spacing_does_not_inherit_destination_auto() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    // Destination defaults to automatic after-spacing (14pt).
+    Arc::make_mut(&mut live.styles).default_para.space_after_auto = Some(true);
+    let mut snap = StyleSheet::empty();
+    snap.default_para.space_after = Some(8.0); // fixed, no auto flag
+    snap.upsert(Style { id: "Normal".into(), name: "Normal".into(), kind: StyleKind::Paragraph,
+        based_on: None, ..Default::default() });
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("Normal".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    let adopted = live.styles.get(pasted.props.style.as_deref().unwrap()).unwrap();
+    let defaults = adopted.copied_default_para.as_ref().expect("defaults layer present");
+    assert_eq!(defaults.space_after_auto, Some(false), "unset copy-time auto stored as explicit false");
+    let resolved = live.styles.resolve_para(&pasted.props);
+    assert_eq!(resolved.space_after, 8.0, "fixed 8pt wins over destination's automatic spacing");
+}
+
+/// Local review R10: a copy-time undefined paragraph style resolves through Normal. Adoption
+/// must normalize it to the adopted Normal — even when Normal needs no rename — so it cannot
+/// bind to an unrelated destination style that happens to reuse the undefined id.
+#[test]
+fn adopt_fragment_normalizes_undefined_style_to_normal() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    // The destination happens to define `Missing` with a distinct size.
+    Arc::make_mut(&mut live.styles).upsert(Style {
+        id: "Missing".into(), name: "Missing".into(), kind: StyleKind::Paragraph, based_on: None,
+        chr: CharProps { size: Some(99.0), ..Default::default() }, ..Default::default()
+    });
+    // Copy-time Normal was edited to 10 pt; the copied paragraph names an undefined `Missing`.
+    let mut snap = StyleSheet::empty();
+    snap.upsert(Style {
+        id: "Normal".into(), name: "Normal".into(), kind: StyleKind::Paragraph, based_on: None,
+        chr: CharProps { size: Some(10.0), ..Default::default() }, ..Default::default()
+    });
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("Missing".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    let id = pasted.props.style.as_deref().unwrap();
+    assert_ne!(id, "Missing", "undefined style must not bind to the unrelated destination style");
+    assert_eq!(live.styles.resolve_char(Some(id), &CharProps::default()).size, 10.0,
+               "the undefined reference follows the copy-time Normal");
+}
+
+/// R11: a style referenced only by an imported numbering level must be adopted and remapped;
+/// otherwise the level binds to an unrelated destination style with the same raw id
+/// (#10123 R11 review, edit.rs:2084).
+#[test]
+fn adopt_fragment_full_imports_a_list_level_only_style() {
+    use crate::numbering::{AbstractNum, Level, Num, Numbering};
+    use crate::props::NumRef;
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    Arc::make_mut(&mut live.styles).upsert(Style {
+        id: "H".into(), name: "H".into(), kind: StyleKind::Paragraph, based_on: None,
+        chr: CharProps { size: Some(20.0), ..Default::default() }, ..Default::default()
+    });
+    let mut snap = StyleSheet::empty();
+    snap.upsert(Style {
+        id: "H".into(), name: "H".into(), kind: StyleKind::Paragraph, based_on: None,
+        chr: CharProps { size: Some(12.0), ..Default::default() }, ..Default::default()
+    });
+    let mut level = Level::default();
+    level.style = Some("H".into());
+    let mut snap_num = Numbering::default();
+    snap_num.abstracts.push(AbstractNum { id: 7, levels: vec![level], ..Default::default() });
+    snap_num.nums.push(Num { id: 7, abstract_id: 7, ..Default::default() });
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.numbering = Some(NumRef { num: 7, level: 0 });
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let (_, map) = live.adopt_fragment_full(&frag, &Arc::new(snap), &Arc::new(snap_num));
+    let num_id = map.get(&7).copied().expect("list 7 imported");
+    let abs_id = live.numbering.nums.iter().find(|n| n.id == num_id).unwrap().abstract_id;
+    let linked = live.numbering.abstracts.iter().find(|a| a.id == abs_id).unwrap()
+        .levels[0].style.clone().expect("the level keeps a style link");
+    assert_ne!(linked, "H", "the level must not bind to the unrelated destination H");
+    assert_eq!(live.styles.resolve_char(Some(&linked), &CharProps::default()).size, 12.0);
+    assert_eq!(live.styles.resolve_char(Some("H"), &CharProps::default()).size, 20.0,
+               "the destination style is untouched");
+}
+
+/// R11: `next` is a style dependency. A freshly imported A must not hand Enter at the end of the
+/// pasted paragraph to an unrelated destination B with the same id (#10123 R11 review,
+/// edit.rs:2096).
+#[test]
+fn adopt_fragment_imports_follow_on_next_style() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    Arc::make_mut(&mut live.styles).upsert(Style {
+        id: "B".into(), name: "B".into(), kind: StyleKind::Paragraph, based_on: None,
+        chr: CharProps { size: Some(20.0), ..Default::default() }, ..Default::default()
+    });
+    let mut snap = StyleSheet::empty();
+    snap.upsert(Style {
+        id: "A".into(), name: "A".into(), kind: StyleKind::Paragraph, based_on: None,
+        next: Some("B".into()), chr: CharProps { size: Some(10.0), ..Default::default() },
+        ..Default::default()
+    });
+    snap.upsert(Style {
+        id: "B".into(), name: "B".into(), kind: StyleKind::Paragraph, based_on: None,
+        chr: CharProps { size: Some(12.0), ..Default::default() }, ..Default::default()
+    });
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("A".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    let aid = pasted.props.style.as_deref().unwrap();
+    let next = live.styles.get(aid).unwrap().next.as_deref().expect("A keeps a follow-on style");
+    assert_ne!(next, "B", "the follow-on link must not point at the unrelated destination B");
+    assert_eq!(live.styles.resolve_char(Some(next), &CharProps::default()).size, 12.0);
+    assert_eq!(live.styles.resolve_char(Some("B"), &CharProps::default()).size, 20.0);
+}
+
+/// R11: an inline clipboard paste takes only the source runs, so the outer paragraph's numbering
+/// must not install an unused list definition (#10123 R11 review, edit.rs:2276).
+#[test]
+fn inline_adoption_does_not_import_the_outer_paragraph_list() {
+    use crate::numbering::{AbstractNum, ListKind, Num, Numbering};
+    use crate::props::NumRef;
+    use crate::styles::StyleSheet;
+    let mut live = doc(&["target"]);
+    let nums_before = live.numbering.nums.len();
+    let mut snap_num = Numbering::default();
+    snap_num.abstracts.push(AbstractNum {
+        id: 7, levels: crate::numbering::levels_for(ListKind::Numbered), ..Default::default()
+    });
+    snap_num.nums.push(Num { id: 7, abstract_id: 7, ..Default::default() });
+    let mut p = Paragraph::with_text("word", CharProps::default());
+    p.props.numbering = Some(NumRef { num: 7, level: 0 });
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let (_, map) = live.adopt_fragment_full_with_numbering(
+        &frag, &Arc::new(StyleSheet::empty()), &Arc::new(snap_num), false,
+    );
+    assert!(!map.contains_key(&7), "an inline-only paste does not adopt the outer list");
+    assert_eq!(live.numbering.nums.len(), nums_before, "no list definition is added");
+}
+
+/// Local R11 review: style and numbering dependencies must reach a fixed point. `A.next = B` and
+/// `B` uses list 7, but no copied paragraph names B or 7; both must still be adopted with a
+/// remapped list (#10123 local R11 review, edit.rs:2452).
+#[test]
+fn adoption_closes_next_style_and_numbering_dependencies_together() {
+    use crate::numbering::{AbstractNum, ListKind, Num, Numbering};
+    use crate::props::NumRef;
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    Arc::make_mut(&mut live.numbering).abstracts.push(AbstractNum {
+        id: 7, levels: crate::numbering::levels_for(ListKind::Bullet), ..Default::default()
+    });
+    Arc::make_mut(&mut live.numbering).nums.push(Num { id: 7, abstract_id: 7, ..Default::default() });
+    let mut snap = StyleSheet::empty();
+    snap.upsert(Style {
+        id: "A".into(), name: "A".into(), kind: StyleKind::Paragraph, based_on: None,
+        next: Some("B".into()), ..Default::default()
+    });
+    snap.upsert(Style {
+        id: "B".into(), name: "B".into(), kind: StyleKind::Paragraph, based_on: None,
+        para: crate::ParaProps { numbering: Some(NumRef { num: 7, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    let mut snap_num = Numbering::default();
+    snap_num.abstracts.push(AbstractNum {
+        id: 7, levels: crate::numbering::levels_for(ListKind::Numbered), ..Default::default()
+    });
+    snap_num.nums.push(Num { id: 7, abstract_id: 7, ..Default::default() });
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("A".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let (_, map) = live.adopt_fragment_full(&frag, &Arc::new(snap), &Arc::new(snap_num));
+    let list = map.get(&7).copied().expect("the follow-on style's list is imported");
+    assert_ne!(list, 7, "the copied list must not bind to the destination list 7");
+    let b = live.styles.get("B").expect("follow-on style imported");
+    assert_eq!(b.para.numbering.map(|n| n.num), Some(list), "B uses the adopted list");
+}
+
+/// Local R11 review: an otherwise equivalent style cannot be reused when its `next` target was
+/// imported under a different id (#10123 local R11 review, edit.rs:2140).
+#[test]
+fn adoption_does_not_reuse_a_style_with_a_remapped_next_target() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    {
+        let mut styles = Arc::make_mut(&mut live.styles);
+        styles.upsert(Style {
+            id: "A".into(), name: "A".into(), kind: StyleKind::Paragraph, based_on: None,
+            next: Some("B".into()), chr: CharProps { size: Some(10.0), ..Default::default() },
+            ..Default::default()
+        });
+        styles.upsert(Style {
+            id: "B".into(), name: "B".into(), kind: StyleKind::Paragraph, based_on: None,
+            chr: CharProps { size: Some(20.0), ..Default::default() }, ..Default::default()
+        });
+    }
+    let mut snap = StyleSheet::empty();
+    snap.upsert(Style {
+        id: "A".into(), name: "A".into(), kind: StyleKind::Paragraph, based_on: None,
+        next: Some("B".into()), chr: CharProps { size: Some(10.0), ..Default::default() },
+        ..Default::default()
+    });
+    snap.upsert(Style {
+        id: "B".into(), name: "B".into(), kind: StyleKind::Paragraph, based_on: None,
+        chr: CharProps { size: Some(12.0), ..Default::default() }, ..Default::default()
+    });
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("A".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    let aid = pasted.props.style.as_deref().unwrap();
+    assert_ne!(aid, "A", "reusing A would keep Enter on the destination B");
+    let next = live.styles.get(aid).unwrap().next.as_deref().unwrap();
+    assert_ne!(next, "B", "the follow-on style was remapped");
+    assert_eq!(live.styles.resolve_char(Some(next), &CharProps::default()).size, 12.0);
+}
+
+/// Local R11 review round2: a `based_on`/`next` cycle has no topological order. The first member
+/// must still be allocated before the other one's reuse decision, so a changed A is imported and
+/// its follow-on B inherits the copied A rather than the destination A
+/// (#10123 local R11 review, edit.rs:2218).
+#[test]
+fn adoption_resolves_a_based_on_next_style_cycle() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    {
+        let mut styles = Arc::make_mut(&mut live.styles);
+        styles.upsert(Style {
+            id: "A".into(), name: "A".into(), kind: StyleKind::Paragraph, based_on: None,
+            next: Some("B".into()), chr: CharProps { size: Some(20.0), ..Default::default() },
+            ..Default::default()
+        });
+        styles.upsert(Style {
+            id: "B".into(), name: "B".into(), kind: StyleKind::Paragraph,
+            based_on: Some("A".into()), ..Default::default()
+        });
+    }
+    let mut snap = StyleSheet::empty();
+    snap.upsert(Style {
+        id: "A".into(), name: "A".into(), kind: StyleKind::Paragraph, based_on: None,
+        next: Some("B".into()), chr: CharProps { size: Some(12.0), ..Default::default() },
+        ..Default::default()
+    });
+    snap.upsert(Style {
+        id: "B".into(), name: "B".into(), kind: StyleKind::Paragraph,
+        based_on: Some("A".into()), ..Default::default()
+    });
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("A".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    let aid = pasted.props.style.as_deref().unwrap();
+    assert_ne!(aid, "A", "the changed A must be imported rather than reused");
+    let next = live.styles.get(aid).unwrap().next.as_deref().unwrap();
+    assert_ne!(next, "B", "the follow-on must be imported too");
+    assert_eq!(live.styles.get(next).unwrap().based_on.as_deref(), Some(aid),
+               "the imported B inherits the imported A");
+    assert_eq!(live.styles.resolve_char(Some(next), &CharProps::default()).size, 12.0);
+    assert_eq!(live.styles.resolve_char(Some("B"), &CharProps::default()).size, 20.0,
+               "the destination cycle is untouched");
+}
+
+/// Local R11 review round3: a self-referential `next` link is also a cycle. A dependant style
+/// that matches the live copy must not be reused while its parent's destination id is unresolved
+/// (#10123 local R11 review, edit.rs:2227).
+#[test]
+fn adoption_resolves_a_self_next_parent_before_its_dependant() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    {
+        let mut styles = Arc::make_mut(&mut live.styles);
+        styles.upsert(Style {
+            id: "Normal".into(), name: "Normal".into(), kind: StyleKind::Paragraph, based_on: None,
+            next: Some("Normal".into()), chr: CharProps { size: Some(20.0), ..Default::default() },
+            ..Default::default()
+        });
+        styles.upsert(Style {
+            id: "A".into(), name: "A".into(), kind: StyleKind::Paragraph,
+            based_on: Some("Normal".into()), ..Default::default()
+        });
+    }
+    let mut snap = StyleSheet::empty();
+    snap.upsert(Style {
+        id: "Normal".into(), name: "Normal".into(), kind: StyleKind::Paragraph, based_on: None,
+        next: Some("Normal".into()), chr: CharProps { size: Some(12.0), ..Default::default() },
+        ..Default::default()
+    });
+    snap.upsert(Style {
+        id: "A".into(), name: "A".into(), kind: StyleKind::Paragraph,
+        based_on: Some("Normal".into()), ..Default::default()
+    });
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("A".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    let aid = pasted.props.style.as_deref().unwrap();
+    assert_ne!(aid, "A", "A must not inherit the destination Normal after Normal is renamed");
+    assert_eq!(live.styles.resolve_char(Some(aid), &CharProps::default()).size, 12.0);
+    assert_eq!(live.styles.resolve_char(Some("Normal"), &CharProps::default()).size, 20.0);
+}
+
+/// Local R11 review round5: a self-referential `next` style whose `based_on` was imported under a
+/// new id must not be reused as the live style — reused styles skip the link rewrite, so the paste
+/// would silently inherit the *changed* live base instead of the copied one (#10123).
+#[test]
+fn self_loop_reuse_applies_external_renames_before_comparison() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    {
+        let mut styles = Arc::make_mut(&mut live.styles);
+        styles.upsert(Style {
+            id: "Base".into(), name: "Base".into(), kind: StyleKind::Paragraph,
+            chr: CharProps { size: Some(20.0), ..Default::default() }, ..Default::default()
+        });
+        styles.upsert(Style {
+            id: "P".into(), name: "P".into(), kind: StyleKind::Paragraph,
+            based_on: Some("Base".into()), next: Some("P".into()), ..Default::default()
+        });
+    }
+    let mut snap = StyleSheet::empty();
+    snap.upsert(Style {
+        id: "Base".into(), name: "Base".into(), kind: StyleKind::Paragraph,
+        chr: CharProps { size: Some(12.0), ..Default::default() }, ..Default::default()
+    });
+    snap.upsert(Style {
+        id: "P".into(), name: "P".into(), kind: StyleKind::Paragraph,
+        based_on: Some("Base".into()), next: Some("P".into()), ..Default::default()
+    });
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("P".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    let pid = pasted.props.style.as_deref().unwrap();
+    assert_ne!(pid, "P", "reusing live P would inherit the changed live Base");
+    assert_eq!(live.styles.get(pid).unwrap().based_on.as_deref(), Some("Base1"));
+    assert_eq!(live.styles.get(pid).unwrap().next.as_deref(), Some(pid), "self link stays self");
+    assert_eq!(live.styles.resolve_char(Some(pid), &CharProps::default()).size, 12.0);
+    assert_eq!(live.styles.resolve_char(Some("P"), &CharProps::default()).size, 20.0);
+}
+
+/// Local R11 review round5: a reciprocal `linked` pair is one style component. When both live
+/// definitions already match the copy, repeated pastes must reuse that pair instead of minting
+/// P1/C1, P2/C2 (#10123).
+#[test]
+fn reciprocal_linked_component_is_reused_as_a_whole() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    {
+        let mut styles = Arc::make_mut(&mut live.styles);
+        styles.upsert(Style {
+            id: "P".into(), name: "P".into(), kind: StyleKind::Paragraph,
+            linked: Some("C".into()), ..Default::default()
+        });
+        styles.upsert(Style {
+            id: "C".into(), name: "C".into(), kind: StyleKind::Character,
+            linked: Some("P".into()), ..Default::default()
+        });
+    }
+    let mut snap = StyleSheet::empty();
+    snap.default_chr = live.styles.default_chr.clone();
+    snap.default_para = live.styles.default_para.clone();
+    snap.upsert(Style {
+        id: "P".into(), name: "P".into(), kind: StyleKind::Paragraph,
+        linked: Some("C".into()), ..Default::default()
+    });
+    snap.upsert(Style {
+        id: "C".into(), name: "C".into(), kind: StyleKind::Character,
+        linked: Some("P".into()), ..Default::default()
+    });
+    let mk = || {
+        let mut p = Paragraph::with_text("x", CharProps::default());
+        p.props.style = Some("P".into());
+        Fragment::new(vec![Block::Para(p)], Default::default(), Default::default())
+    };
+    let snap = Arc::new(snap);
+    let before = live.styles.styles.len();
+    let out1 = live.adopt_fragment_with_styles(&mk(), &snap);
+    let id1 = match &out1.blocks[0] { Block::Para(p) => p.props.style.clone().unwrap(), _ => unreachable!() };
+    assert_eq!(id1, "P", "the matching live pair is reused");
+    assert_eq!(live.styles.styles.len(), before, "no styles added for the first paste");
+    let out2 = live.adopt_fragment_with_styles(&mk(), &snap);
+    let id2 = match &out2.blocks[0] { Block::Para(p) => p.props.style.clone().unwrap(), _ => unreachable!() };
+    assert_eq!(id2, "P");
+    assert_eq!(live.styles.styles.len(), before, "no P1/C1 pair on a repeated paste");
+}
+
+/// Local R11 review round5: a self-referential ordinary table style must not be collapsed into a
+/// live Normal Table with the same normalized definition — resolution ignores Normal Table's own
+/// parts, so the copied fill would disappear (#10123).
+#[test]
+fn self_loop_table_style_is_not_reused_as_normal_table() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let blue = crate::Rgb(0, 0, 0xFF);
+    let mut live = doc(&["target"]);
+    Arc::make_mut(&mut live.styles).upsert(Style {
+        id: "TableNormal".into(), name: "Normal Table".into(), kind: StyleKind::Table,
+        next: Some("TableNormal".into()),
+        table: Some(crate::styles::TableStyleParts { fill: Some(blue), ..Default::default() }),
+        ..Default::default()
+    });
+    let mut snap = StyleSheet::empty();
+    snap.upsert(Style {
+        id: "Gridish".into(), name: "Gridish".into(), kind: StyleKind::Table,
+        next: Some("Gridish".into()),
+        table: Some(crate::styles::TableStyleParts { fill: Some(blue), ..Default::default() }),
+        ..Default::default()
+    });
+    let mut p = Paragraph::with_text("cell", CharProps::default());
+    let mut t = Table::new(1, 1, 100.0);
+    t.props.style = Some("Gridish".into());
+    if let Some(cell) = t.rows[0].cells.get_mut(0) { cell.blocks.push(crate::para_block(p)); }
+    let frag = Fragment::new(vec![Block::Table(t)], Default::default(), Default::default());
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    let Block::Table(pasted) = &out.blocks[0] else { panic!() };
+    let style_id = pasted.props.style.as_deref().unwrap();
+    assert_eq!(style_id, "Gridish", "an ordinary self-loop table style keeps its own id");
+    assert_eq!(live.styles.get(style_id).unwrap().table.as_ref().and_then(|t| t.fill), Some(blue));
+}
+
+/// Local R11 review round6: `@self` is a legal Word style ID. A copied self-link must not be
+/// mistaken for a live style whose id literally spells `@self`, even when the rest of the
+/// component matches — otherwise the reciprocal-pair reuse would keep the wrong inheritance
+/// graph (#10123).
+#[test]
+fn a_literal_self_style_id_is_not_a_self_link() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    {
+        let mut styles = Arc::make_mut(&mut live.styles);
+        styles.upsert(Style {
+            id: "@self".into(), name: "Literal".into(), kind: StyleKind::Paragraph,
+            chr: CharProps { size: Some(20.0), ..Default::default() }, ..Default::default()
+        });
+        styles.upsert(Style {
+            id: "P".into(), name: "P".into(), kind: StyleKind::Paragraph,
+            based_on: Some("@self".into()), linked: Some("C".into()),
+            chr: CharProps { size: Some(12.0), ..Default::default() }, ..Default::default()
+        });
+        styles.upsert(Style {
+            id: "C".into(), name: "C".into(), kind: StyleKind::Character,
+            linked: Some("P".into()), ..Default::default()
+        });
+    }
+    let mut snap = StyleSheet::empty();
+    snap.default_chr = live.styles.default_chr.clone();
+    snap.default_para = live.styles.default_para.clone();
+    snap.upsert(Style {
+        id: "P".into(), name: "P".into(), kind: StyleKind::Paragraph,
+        based_on: Some("P".into()), linked: Some("C".into()),
+        chr: CharProps { size: Some(12.0), ..Default::default() }, ..Default::default()
+    });
+    snap.upsert(Style {
+        id: "C".into(), name: "C".into(), kind: StyleKind::Character,
+        linked: Some("P".into()), ..Default::default()
+    });
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("P".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    let pid = pasted.props.style.as_deref().unwrap();
+    assert_ne!(pid, "P", "a live style based on the literal @self must not be reused");
+    assert_eq!(live.styles.get(pid).unwrap().based_on.as_deref(), Some(pid),
+               "the copied self-link is remapped to the imported style");
+}
+
+/// Local review F5/F6: a whole cyclic component reused as a set of prior imports (P1/C1) must be
+/// found even though the import ids differ from the source ids. The candidate key ignores links
+/// and validates them under the mapping, so the reciprocal back-links match. External dependency
+/// renames (Base -> Base1) must be applied in that validation too.
+#[test]
+fn adopt_fragment_reuses_a_renamed_cyclic_component_as_a_whole() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    // Live P changed, so the copied P/C component cannot reuse live P and is imported as P1/C1.
+    {
+        let st = Arc::make_mut(&mut live.styles);
+        st.default_chr = crate::CharProps { size: Some(11.0), ..Default::default() };
+        st.upsert(Style {
+            id: "P".into(), name: "P".into(), kind: StyleKind::Paragraph,
+            linked: Some("C".into()), chr: CharProps { size: Some(20.0), ..Default::default() },
+            ..Default::default()
+        });
+        st.upsert(Style {
+            id: "C".into(), name: "C".into(), kind: StyleKind::Character,
+            linked: Some("P".into()), ..Default::default()
+        });
+    }
+    let mut snap = StyleSheet::empty();
+    snap.default_chr = crate::CharProps { size: Some(11.0), ..Default::default() };
+    snap.upsert(Style {
+        id: "P".into(), name: "P".into(), kind: StyleKind::Paragraph,
+        linked: Some("C".into()), chr: CharProps { size: Some(12.0), ..Default::default() },
+        ..Default::default()
+    });
+    snap.upsert(Style {
+        id: "C".into(), name: "C".into(), kind: StyleKind::Character,
+        linked: Some("P".into()), ..Default::default()
+    });
+    let frag = || {
+        let mut p = Paragraph::with_text("x", CharProps::default());
+        p.props.style = Some("P".into());
+        Fragment::new(vec![Block::Para(p)], Default::default(), Default::default())
+    };
+    let snap = Arc::new(snap);
+    live.adopt_fragment_with_styles(&frag(), &snap);
+    let count1 = live.styles.styles.len();
+    let out2 = live.adopt_fragment_with_styles(&frag(), &snap);
+    let Block::Para(p2) = &out2.blocks[0] else { panic!() };
+    let pid2 = p2.props.style.as_deref().unwrap();
+    assert_eq!(live.styles.styles.len(), count1,
+        "a second paste must reuse the P1/C1 import as a whole, not add P2/C2 ({pid2})");
+    // The reused paragraph style keeps the copy-time 12pt, never the changed live 20pt.
+    assert_eq!(live.styles.resolve_char(Some(pid2), &CharProps::default()).size, 12.0,
+        "the whole component reused the prior import, not the live definition");
+}
+
+/// Local review F7: a singleton cyclic built-in style (P.next=P) imported once as P1 with
+/// `builtin=false` must be reused on the next paste. Comparing the source `builtin=true` against
+/// the alias used to mint P2 each time.
+#[test]
+fn adopt_fragment_reuses_builtin_self_next_alias() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    {
+        let st = Arc::make_mut(&mut live.styles);
+        st.upsert(Style {
+            id: "P".into(), name: "P".into(), kind: StyleKind::Paragraph,
+            next: Some("P".into()), builtin: true,
+            chr: CharProps { size: Some(30.0), ..Default::default() }, ..Default::default()
+        });
+    }
+    let mut snap = StyleSheet::empty();
+    snap.upsert(Style {
+        id: "P".into(), name: "P".into(), kind: StyleKind::Paragraph,
+        next: Some("P".into()), builtin: true,
+        chr: CharProps { size: Some(12.0), ..Default::default() }, ..Default::default()
+    });
+    let frag = || {
+        let mut p = Paragraph::with_text("x", CharProps::default());
+        p.props.style = Some("P".into());
+        Fragment::new(vec![Block::Para(p)], Default::default(), Default::default())
+    };
+    let snap = Arc::new(snap);
+    let out1 = live.adopt_fragment_with_styles(&frag(), &snap);
+    let Block::Para(p1) = &out1.blocks[0] else { panic!() };
+    let pid1 = p1.props.style.as_deref().unwrap().to_string();
+    assert_ne!(pid1, "P", "the changed live P forces an import");
+    let count1 = live.styles.styles.len();
+    let out2 = live.adopt_fragment_with_styles(&frag(), &snap);
+    let Block::Para(p2) = &out2.blocks[0] else { panic!() };
+    assert_eq!(p2.props.style.as_deref(), Some(pid1.as_str()),
+        "the built-in self-next alias must be reused, not copied again");
+    assert_eq!(live.styles.styles.len(), count1, "no P2 alias");
+}
+
+/// Local review F8: a style whose `next` names an id the source sheet never defined is normalized
+/// to copy-time Normal on install; a second paste must reuse that import instead of minting an
+/// alias because the comparison still reads the undefined target.
+#[test]
+fn adopt_fragment_reuses_style_with_undefined_next() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    {
+        Arc::make_mut(&mut live.styles).upsert(Style {
+            id: "A".into(), name: "A".into(), kind: StyleKind::Paragraph,
+            next: Some("Missing".into()), chr: CharProps { size: Some(30.0), ..Default::default() },
+            ..Default::default()
+        });
+    }
+    let mut snap = StyleSheet::empty();
+    snap.upsert(Style {
+        id: "A".into(), name: "A".into(), kind: StyleKind::Paragraph,
+        next: Some("Missing".into()), chr: CharProps { size: Some(12.0), ..Default::default() },
+        ..Default::default()
+    });
+    let frag = || {
+        let mut p = Paragraph::with_text("x", CharProps::default());
+        p.props.style = Some("A".into());
+        Fragment::new(vec![Block::Para(p)], Default::default(), Default::default())
+    };
+    let snap = Arc::new(snap);
+    let out1 = live.adopt_fragment_with_styles(&frag(), &snap);
+    let Block::Para(p1) = &out1.blocks[0] else { panic!() };
+    let aid1 = p1.props.style.as_deref().unwrap().to_string();
+    let count1 = live.styles.styles.len();
+    let out2 = live.adopt_fragment_with_styles(&frag(), &snap);
+    let Block::Para(p2) = &out2.blocks[0] else { panic!() };
+    assert_eq!(p2.props.style.as_deref(), Some(aid1.as_str()),
+        "the import with undefined next normalized to Normal must be reused");
+    assert_eq!(live.styles.styles.len(), count1, "no alias from the undefined-target mismatch");
+}
+
+/// Local review F10: a fully symmetric cyclic ring admits no injective mapping to a set of
+/// self-linked destinations. The bounded search must terminate and fall back to importing rather
+/// than enumerate every permutation.
+#[test]
+fn adopt_fragment_handles_a_symmetric_ring_without_blowing_up() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    let mut snap = StyleSheet::empty();
+    let n = 12usize;
+    for i in 0..n {
+        let id = format!("S{i}");
+        // Every source style is identical except for its id; `next` forms a ring. All share a
+        // defined parent so `style_with_defaults` does not fold document defaults into the key —
+        // otherwise the root-only `copied_default_para` would differ from the stored destination
+        // and every candidate list would be empty, so the search never ran (local review round3).
+        snap.upsert(Style {
+            id: id.clone(), name: id.clone(), kind: StyleKind::Paragraph,
+            based_on: Some("Root".into()), next: Some(format!("S{}", (i + 1) % n)),
+            chr: CharProps { size: Some(12.0), ..Default::default() }, ..Default::default()
+        });
+    }
+    let root = || Style {
+        id: "Root".into(), name: "Root".into(), kind: StyleKind::Paragraph, based_on: None,
+        chr: CharProps { size: Some(12.0), ..Default::default() }, ..Default::default()
+    };
+    snap.upsert(root());
+    // Live destinations use DIFFERENT ids (T0..T11) but matching non-link fields, so the candidate
+    // key matches and the search really runs. All self-link: no mapping satisfies the ring, so
+    // the bounded search must fall back to importing. Using a different size here would make the
+    // key comparison reject candidates before any link is checked and hide a broken budget.
+    {
+        let st = Arc::make_mut(&mut live.styles);
+        st.upsert(root());
+        for i in 0..n {
+            let id = format!("T{i}");
+            st.upsert(Style {
+                id: id.clone(), name: id.clone(), kind: StyleKind::Paragraph,
+                based_on: Some("Root".into()), next: Some(id.clone()),
+                chr: CharProps { size: Some(12.0), ..Default::default() },
+                ..Default::default()
+            });
+        }
+    }
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("S0".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    // Must complete (bounded search) and import the whole component with a valid ring of 12
+    // distinct ids — not collapse into the self-linked T styles.
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut cur_id = pasted.props.style.as_deref().unwrap().to_string();
+    for _ in 0..=n {
+        seen.insert(cur_id.clone());
+        let Some(next) = live.styles.get(&cur_id).expect("ring member imported").next.clone() else { break };
+        cur_id = next;
+    }
+    assert_eq!(seen.len(), n, "the full ring was imported under fresh ids, not reused as T styles");
+    assert!(!seen.iter().any(|id| id.starts_with('T')), "no self-linked T style was reused");
+}
+
+/// Local review round2 (edit.rs:2639): a style whose `based_on` names an undefined id falls back
+/// to copy-time Normal. That Normal must be adopted *before* the style's reuse check, or the style
+/// reuses the live version and keeps inheriting the live Normal's formatting instead of the
+/// copied one.
+#[test]
+fn adopt_fragment_undefined_parent_follows_copy_time_normal_not_live() {
+    use crate::styles::{Style, StyleKind, StyleSheet};
+    let mut live = doc(&["target"]);
+    {
+        let st = Arc::make_mut(&mut live.styles);
+        st.upsert(Style {
+            id: "Normal".into(), name: "Normal".into(), kind: StyleKind::Paragraph, based_on: None,
+            default: true, chr: CharProps { size: Some(20.0), ..Default::default() }, ..Default::default()
+        });
+        // Live A already points at Normal and is otherwise identical to the copy.
+        st.upsert(Style {
+            id: "A".into(), name: "A".into(), kind: StyleKind::Paragraph,
+            based_on: Some("Normal".into()), ..Default::default()
+        });
+    }
+    let mut snap = StyleSheet::empty();
+    snap.default_chr = CharProps { size: Some(12.0), ..Default::default() };
+    snap.upsert(Style {
+        id: "Normal".into(), name: "Normal".into(), kind: StyleKind::Paragraph, based_on: None,
+        default: true, chr: CharProps { size: Some(12.0), ..Default::default() }, ..Default::default()
+    });
+    snap.upsert(Style {
+        id: "A".into(), name: "A".into(), kind: StyleKind::Paragraph,
+        based_on: Some("Missing".into()), ..Default::default()
+    });
+    let mut p = Paragraph::with_text("x", CharProps::default());
+    p.props.style = Some("A".into());
+    let frag = Fragment::new(vec![Block::Para(p)], Default::default(), Default::default());
+    let out = live.adopt_fragment_with_styles(&frag, &Arc::new(snap));
+    let Block::Para(pasted) = &out.blocks[0] else { panic!() };
+    assert_eq!(live.styles.resolve_char(pasted.props.style.as_deref(), &CharProps::default()).size,
+               12.0, "A must inherit the copy-time Normal (12pt), not the live Normal (20pt)");
+}
+
 }

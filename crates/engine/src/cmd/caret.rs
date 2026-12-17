@@ -548,6 +548,18 @@ fn select_range(s: &mut Session, v: &Value) -> CmdResult {
     let a = v.get("anchor").and_then(parse_pos).ok_or_else(|| CmdError::Params("bad `anchor`".into()))?;
     let b = v.get("focus").and_then(parse_pos).ok_or_else(|| CmdError::Params("bad `focus`".into()))?;
     s.sel = Selection { anchor: s.doc.clamp(&a), focus: s.doc.clamp(&b) };
+    // An explicit range replaces whatever the caller had selected, including a style column.
+    // If the new endpoints equal the column's stored primary endpoints, the equality-based
+    // retention in `column_segments()` would keep the whole disjoint column alive, so the next
+    // paragraph command would still edit every instance (#10123 round-3 review). Clear it even
+    // when the endpoints coincide: an explicit range is never a column request.
+    s.column = None;
+    s.column_mode = false;
+    // An explicit range also drops a widening captured by an earlier table gesture. The widened
+    // snapshot is keyed to the old `sel`; leaving it behind makes the next Shift-extension start
+    // from the previous gesture's cells instead of the endpoints just requested (#10123 round-6
+    // review, caret.rs:554). A new table drag still records its own endpoints as before.
+    s.widened = None;
     s.pending = None;
     sel_result(s)
 }

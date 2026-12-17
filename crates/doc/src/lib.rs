@@ -59,7 +59,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-pub use control::{ContentControl, ControlKind, ControlLock, ControlRange, ControlWrap};
+pub use control::{ContentControl, ControlKind, ControlLock, ControlRange, ControlWrap, control_covers_path, control_covers_table_descendant};
 pub use fields::FieldRange;
 pub use numbering::{ListKind, Numbering};
 pub use para::{InlineObject, Paragraph, Run};

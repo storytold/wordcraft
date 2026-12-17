@@ -669,6 +669,7 @@ fn cancel(app: &mut WordApp, ctx: &egui::Context) {
     if app.canvas.context_menu_open {
         app.canvas.context_menu_open = false;
         app.canvas.context_menu_at = None;
+        app.canvas.clear_secondary_press();
         return;
     }
     if app.session.painter.is_some() {

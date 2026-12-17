@@ -268,6 +268,9 @@ impl Session {
             default_user_dict_path: _,
             clipboard: _,
             clipboard_styles: _,
+            clipboard_numbering: _,
+            numbering_import_cache: _,
+            clipboard_revisions: _,
             clipboard_text: _,
             clipboard_html: _,
             clipboard_rtf: _,
@@ -281,6 +284,8 @@ impl Session {
             windows: _,
             status: _,
             last_command: _,
+            replaying: _,
+            heading_applied: _,
             recording: _,
             macros: _,
             building_blocks: _,
@@ -300,6 +305,7 @@ impl Session {
             // Keyed by document id and revision, so one cache serves every document.
             protect_facts: _,
             format_state: _,
+            style_counts: _,
             // The input method talks to the window, whichever document it shows; the IME
             // context is keyed by `document_id`.
             ime_state_revision: _,
@@ -448,6 +454,11 @@ impl Session {
         let d = self.others.swap_remove(at);
         self.order.retain(|d| *d != id);
         self.forget_recovery_copy(&d);
+        // A permanently removed document's heading-map provenance cannot be replayed: fresh
+        // document ids prevent wrong reuse, but the record would otherwise accumulate for the
+        // lifetime of the session (#10126 full-review finding 4898989743). A document that is
+        // merely parked by `switch_to` keeps its entry.
+        self.heading_applied.remove(&id);
         true
     }
 
@@ -601,6 +612,9 @@ impl Session {
                 self.order = vec![fresh.document_id];
                 self.swap_doc(&mut fresh);
                 self.forget_recovery_copy(&fresh);
+                // Closing the last document discards this one for good; drop its provenance
+                // instead of carrying the record into the fresh blank document's session.
+                self.heading_applied.remove(&id);
             }
         }
         self.stop_reading_elsewhere();
@@ -697,7 +711,7 @@ impl Session {
     /// the command ended up in another document (it opened or made one) and left the first
     /// document's text as it was: opening a document is no edit to undo there.
     pub(super) fn put_back_parked(&mut self, id: u64, before: Option<super::RunSnapshot>) {
-        let Some((doc, sel, history, redo, typing_open, evicted, column)) = before else { return };
+        let Some((doc, sel, history, redo, typing_open, evicted, column, heading_applied)) = before else { return };
         if !self.is_open(id) {
             return;
         }
@@ -711,6 +725,11 @@ impl Session {
             s.typing_open = typing_open;
             s.undo_evicted = evicted;
             s.column = column;
+            if let Some(h) = heading_applied {
+                s.heading_applied.insert(id, h.clone());
+            } else {
+                s.heading_applied.remove(&id);
+            }
         });
     }
 }

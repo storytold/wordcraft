@@ -236,6 +236,120 @@ fn reject_all_keeps_an_empty_inserted_paragraph_between_tables() {
 }
 
 #[test]
+fn reject_all_removes_an_inserted_heading_immediately_before_a_table() {
+    // #10131 review finding 4902316883: structural heading paste inserts a paragraph right
+    // before an existing table. Once its text is rejected, both paragraph-removal helpers refuse
+    // because the next block is a table, so Reject All cleared the mark and left an empty heading.
+    use wordcraft_doc::{Block, Paragraph, para_block};
+    let mut doc = Document::from_text("");
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Alice", ""));
+    let table = || {
+        let mut t = wordcraft_doc::table::Table::new(1, 1, 100.0);
+        t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("cell", Default::default()))];
+        std::sync::Arc::new(Block::Table(t))
+    };
+    let mut heading = Paragraph::default();
+    heading.props.style = Some("Heading2".into());
+    heading.mark.ins = Some(0);
+    doc.body = vec![
+        para_block(Paragraph::with_text("target", Default::default())),
+        para_block(heading),
+        table(),
+        para_block(Paragraph::with_text("next", Default::default())),
+    ];
+    let mut s = Session::new(doc);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let kinds: Vec<bool> = s.doc.body.iter().map(|b| matches!(**b, Block::Table(_))).collect();
+    assert_eq!(kinds, [false, true, false], "the inserted heading before the table must be removed");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "target\ncell\nnext");
+}
+
+#[test]
+fn rejecting_an_inserted_heading_before_a_table_leaves_the_caret_on_text() {
+    // #10131 review 6318723012: removing the heading leaves a table at its path. A caret in the
+    // removed heading must move to the previous paragraph's end, not clamp back to its start.
+    use wordcraft_doc::{Block, Paragraph, para_block};
+    let fixture = || {
+        let mut doc = Document::from_text("");
+        doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Alice", ""));
+        let mut table = wordcraft_doc::table::Table::new(1, 1, 100.0);
+        table.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("cell", Default::default()))];
+        let mut heading = Paragraph::default();
+        heading.props.style = Some("Heading2".into());
+        heading.mark.ins = Some(0);
+        doc.body = vec![
+            para_block(Paragraph::with_text("target", Default::default())),
+            para_block(heading),
+            std::sync::Arc::new(Block::Table(table)),
+            para_block(Paragraph::with_text("next", Default::default())),
+        ];
+        let mut s = Session::new(doc);
+        s.sel = Selection::caret(wordcraft_doc::Pos::body(1, 0));
+        s
+    };
+    for command in ["review.rejectAll", "review.reject"] {
+        let mut s = fixture();
+        s.run(command, &json!({})).unwrap();
+        assert_eq!(s.sel.anchor.path, wordcraft_doc::Path::top(0), "{command} must leave the caret in text");
+        assert_eq!(s.sel.anchor.off, "target".len(), "{command} must leave the caret at the removal boundary");
+    }
+}
+
+#[test]
+fn reject_all_removes_an_inserted_heading_in_a_cell_before_a_nested_table() {
+    // #10131 review 4903013918: the structural-heading removal path must also work in a cell,
+    // where the next block is a nested table.
+    use wordcraft_doc::{Block, Paragraph, para_block};
+    let mut doc = Document::from_text("");
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Alice", ""));
+    let mut heading = Paragraph::default();
+    heading.props.style = Some("Heading2".into());
+    heading.mark.ins = Some(0);
+    let mut outer = wordcraft_doc::table::Table::new(1, 1, 100.0);
+    outer.rows[0].cells[0].blocks = vec![
+        para_block(Paragraph::with_text("target", Default::default())),
+        para_block(heading),
+        std::sync::Arc::new(Block::Table(wordcraft_doc::table::Table::new(1, 1, 50.0))),
+        para_block(Paragraph::with_text("after", Default::default())),
+    ];
+    doc.body = vec![std::sync::Arc::new(Block::Table(outer))];
+    let mut s = Session::new(doc);
+    s.run("review.rejectAll", &json!({})).unwrap();
+    let cell = &s.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks;
+    let kinds: Vec<bool> = cell.iter().map(|b| matches!(**b, Block::Table(_))).collect();
+    assert_eq!(kinds, [false, true, false], "the inserted heading in the cell must be removed");
+}
+
+#[test]
+fn reject_all_refuses_to_remove_a_heading_inside_a_content_locked_control() {
+    // #10131 review 4903013920: the inserted paragraph lies inside a control whose markers are
+    // in other paragraphs; removing it would edit content-locked content.
+    use wordcraft_doc::{Block, ContentControl, ControlKind, ControlLock, Paragraph, InlineObject, para_block};
+    let mut doc = Document::from_text("");
+    doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Alice", ""));
+    let mut control = ContentControl::new(ControlKind::RichText);
+    control.lock = ControlLock::SdtContentLocked;
+    let props = wordcraft_doc::props::CharProps::default();
+    let mut start = Paragraph::default();
+    start.insert_object(start.len(), InlineObject::ControlStart { control: Box::new(control) }, &props).unwrap();
+    let mut heading = Paragraph::default();
+    heading.mark.ins = Some(0);
+    let mut end = Paragraph::default();
+    end.insert_object(end.len(), InlineObject::ControlEnd, &props).unwrap();
+    doc.body = vec![
+        para_block(start),
+        para_block(heading),
+        std::sync::Arc::new(Block::Table(wordcraft_doc::table::Table::new(1, 1, 100.0))),
+        para_block(end),
+    ];
+    let mut s = Session::new(doc);
+    assert!(s.run("review.rejectAll", &json!({})).is_err(), "a content-locked control must not be edited");
+    assert!(matches!(&*s.doc.body[1], Block::Para(_)), "the paragraph inside the control survives");
+    let kept = s.doc.body[1].as_para().unwrap();
+    assert_eq!(kept.mark.ins, Some(0), "its insertion mark is still pending");
+}
+
+#[test]
 fn compare_pins_rejecting_an_inserted_section_keeps_the_next_paragraphs_style() {
     // Pins the fixed behaviour for rejecting an inserted paragraph that carries a section
     // break. This was a known limitation recorded on `mark_block` (compare.rs): `resolve`'s
@@ -2105,6 +2219,29 @@ fn macros_record_and_run() {
     s.run("tools.macros", &json!({"run": "hi"})).unwrap();
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Hi Hi ");
     s.run("edit.repeat", &json!({})).unwrap();
+}
+
+/// #10131 review 4907467470: nav.select is pure but must be recorded, or a macro replaying it
+/// applies the following format to the playback caret instead of the recorded section.
+#[test]
+fn macro_records_nav_select() {
+    let mut s = Session::new(Document::from_text("One\nTwo\nThree"));
+    // Two sections: a heading at block 0 and its body at block 1.
+    let at = crate::Selection::caret(wordcraft_doc::Pos::body(0, 0));
+    s.set_selection(at);
+    s.run("para.heading1", &json!({})).unwrap();
+    s.run("tools.recordMacro", &json!({"name": "centerSection"})).unwrap();
+    s.run("nav.select", &json!({"path": [0]})).unwrap();
+    s.run("para.alignCenter", &json!({})).unwrap();
+    s.run("tools.recordMacro", &json!({})).unwrap();
+    let macros = s.run("tools.macros", &json!({})).unwrap();
+    let cmds: Vec<_> = macros["centerSection"].as_array().unwrap().iter().map(|st| st["command"].as_str().unwrap()).collect();
+    assert_eq!(cmds, ["nav.select", "para.alignCenter"], "nav.select must be recorded: {macros}");
+    // Replay from a different paragraph. Without nav.select in the macro the selection would stay
+    // at the playback caret; with it, playback reselects the recorded section before formatting.
+    s.set_selection(crate::Selection::caret(wordcraft_doc::Pos::body(2, 0)));
+    s.run("tools.macros", &json!({"run": "centerSection"})).unwrap();
+    assert_eq!(s.sel.anchor.path, wordcraft_doc::Path::top(0), "playback reselects the recorded section");
 }
 
 #[test]

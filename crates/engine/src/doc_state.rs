@@ -46,6 +46,11 @@ pub struct ColumnBlock {
     /// Set when the block is whole table cells (Select Cell, Row, Column or Table, or the mouse in
     /// a table's selection areas): one segment per paragraph of the cells.
     pub cells: Option<CellRange>,
+    /// Set by `tools.selectAllTables`: the segments are whole table-cell paragraphs, possibly
+    /// spanning several tables and stories, rather than ordinary column lines. Empty cells keep
+    /// their collapsed segment so the paragraph mark is formatted, and the live stream selection
+    /// (which spans the body text between the tables) must never be used as a formatting target.
+    pub table_paragraphs: bool,
 }
 
 /// Whole table cells selected: rows `rows.0..=rows.1` and every cell of them that reaches into
@@ -238,6 +243,11 @@ pub(super) struct Undo {
     pub(super) edit_after: Option<Selection>,
     /// Whether this step replaced the whole body (`document.setText`).
     pub(super) replaces_body: bool,
+    /// The heading-map provenance of THIS document at the checkpoint. Undo restores the state
+    /// before the step (so Repeat re-applies an undone write); Redo restores the state after it
+    /// (so Repeat keeps the application). Only this document's entry travels with an undo step:
+    /// undo stacks are per document, while the provenance table is session-wide (#10126 review).
+    pub(super) heading_applied: Option<crate::session::SharedHeadingApplied>,
 }
 
 /// The number of edit locations Go Back cycles through (Word: four).

@@ -214,6 +214,9 @@ pub struct CanvasState {
     pub context_menu_open: bool,
     /// Where the open context menu is anchored: the framework keeps an anchor only for a context opening, and this menu opens by the app's one ask.
     pub(crate) context_menu_at: Option<Pos2>,
+    /// Whether that anchor came from a pointer right click, so the menu hangs at the framework's
+    /// pointer anchor instead of a screen point mapped into the opener's layer.
+    pub(crate) context_menu_pointer: bool,
     /// Screen rect of the selection's first line, for the floating mini toolbar.
     pub mini_anchor: Option<Rect>,
     /// The selection the mini toolbar was put away for by a click outside the document (the
@@ -292,6 +295,51 @@ pub struct CanvasState {
     pub(crate) paste_event_consumed_same_frame: bool,
     /// Mod+Shift+V was pressed in this frame, before `run_fired` runs in the next frame (#8547).
     pub(crate) mod_shift_v_pressed: bool,
+    /// Index, within the current frame's `input.events`, of the secondary release that opened or
+    /// moved the row context menu. Post-paint dismissal compares it with the outside primary
+    /// release so an earlier click in the same batch cannot close a menu opened later (#10132
+    /// review). Cleared at the start of each frame, set when a pointer ask shows the menu.
+    pub(crate) context_menu_touch: Option<usize>,
+    /// Screen point where the current secondary press began, with the frame time, kept across
+    /// frames until its release is consumed. The open-menu fallback rejects a drag that started
+    /// on a menu control, even if it ends over document text (#10132 review).
+    pub(crate) secondary_press_origin: Option<(Pos2, f64)>,
+    /// `secondary_press_origin` as it stood before this frame recorded a fresh press. Any
+    /// secondary release in this frame belongs to that earlier press, never to a press that
+    /// arrives alongside the release — a menu-row press from the previous frame dragged onto
+    /// the document, then released while a new document press starts, must stay rejected
+    /// (#10132 cross-frame finding 4897954041).
+    pub(crate) secondary_press_release_base: Option<(Pos2, f64)>,
+    /// Frame sequence at which `secondary_press_release_base` was captured; repeated layout
+    /// passes in one frame must not rotate the base again. A monotonic sequence is used instead
+    /// of the wall-clock time because browsers can report the same `performance.now()` for two
+    /// consecutive frames, which would keep a stale press as the release base (#10132 review,
+    /// finding 4901369386).
+    pub(crate) secondary_press_base_seq: Option<u64>,
+    /// Monotonic frame counter, advanced once per `track_secondary_press` call (one per frame).
+    pub(crate) secondary_press_seq: u64,
+    /// Whether a secondary press is still held (not yet released or cancelled). While pending,
+    /// its age must not expire: a long hold can still reposition the menu (#10132 review,
+    /// finding 4901369388).
+    pub(crate) secondary_press_pending: bool,
+    /// The held state a secondary release consumed in this pass. `track_secondary_press` clears
+    /// `secondary_press_pending` before the fallback reads it; keeping the consumed value lets a
+    /// long hold bypass the age check while a press that follows a release in the same batch does
+    /// not inherit it (#10132 review 6322943177).
+    pub(crate) secondary_press_release_pending: bool,
+    /// Largest distance from the secondary press origin seen while the button was held. Endpoint
+    /// distance alone misses an out-and-back drag (press A, move away, return to A, release):
+    /// both ends coincide but the gesture was a drag, so the menu must not retarget
+    /// (#10132 re-review).
+    pub(crate) secondary_press_max_drag: f32,
+    /// Maximum travel of the gesture whose release this frame's fallbacks will judge. Locked when
+    /// a secondary release is seen, so a new press later in the same batch cannot overwrite it
+    /// (#10132 re-review, release-then-press batch).
+    pub(crate) secondary_release_max_drag: f32,
+    /// Secondary presses in this event batch that began on another owner's popup. A popup may
+    /// close while the button is held, so a fallback must reject the gesture by its *press* point,
+    /// not merely because some other press in the batch hit a popup (#10132 re-review).
+    pub(crate) secondary_popup_presses: Vec<Pos2>,
 }
 
 type PreviewPage = (wordcraft_doc::Document, wordcraft_engine::Selection, Arc<DocLayout>);
@@ -318,6 +366,20 @@ impl CanvasState {
             std::rc::Rc::new(layout.pages.iter().map(|p| (f64::from(p.body.y), f64::from(p.body.bottom()))).collect());
         self.page_bodies = Some((Arc::downgrade(layout), std::rc::Rc::clone(&bodies)));
         bodies
+    }
+
+    /// Forget a secondary press that began on a menu row when that menu closes. Keeping it would
+    /// let a release over the document, after the button stayed down through Escape or another
+    /// close, pair with the old menu press and move the selection (#10132 review finding).
+    pub(crate) fn clear_secondary_press(&mut self) {
+        self.secondary_press_origin = None;
+        self.secondary_press_release_base = None;
+        self.secondary_press_base_seq = None;
+        self.secondary_press_pending = false;
+        self.secondary_press_release_pending = false;
+        self.secondary_press_max_drag = 0.0;
+        self.secondary_release_max_drag = 0.0;
+        self.secondary_popup_presses.clear();
     }
 
     /// Another document is shown in the window: everything about the page that was shown (drags,
@@ -502,6 +564,7 @@ impl Default for CanvasState {
             context_synonyms: None,
             context_menu_open: false,
             context_menu_at: None,
+            context_menu_pointer: false,
             mini_anchor: None,
             mini_dismissed: None,
             crop: None,
@@ -532,6 +595,16 @@ impl Default for CanvasState {
             paste_event_follows_chord: cfg!(target_arch = "wasm32"),
             paste_event_consumed_same_frame: false,
             mod_shift_v_pressed: false,
+            context_menu_touch: None,
+            secondary_press_origin: None,
+            secondary_press_release_base: None,
+            secondary_press_base_seq: None,
+            secondary_press_seq: 0,
+            secondary_press_pending: false,
+            secondary_press_release_pending: false,
+            secondary_press_max_drag: 0.0,
+            secondary_release_max_drag: 0.0,
+            secondary_popup_presses: Vec::new(),
         }
     }
 }
@@ -615,6 +688,95 @@ fn hold_scroll_for_preview(app: &mut WordApp, offset: &mut (f64, f64)) -> bool {
     true
 }
 
+/// A single empty table cell has identical selection endpoints, so the text-highlight path draws
+/// nothing. Paint the cell's own bounds from its disjoint segment instead (#10127 review).
+fn collapsed_table_cell_rects(
+    layout: &DocLayout,
+    doc: &wordcraft_doc::Document,
+    segments: &[(Pos, Pos)],
+    table_paragraphs: bool,
+    page_hint: usize,
+) -> Vec<(usize, wordcraft_geom::Rect)> {
+    let mut out = Vec::new();
+    // A collapsed caret inside a cell (plain column selection) has a segment here too, but no
+    // cell contents are selected: only `tools.selectAllTables` should paint full-cell geometry.
+    if !table_paragraphs {
+        return out;
+    }
+    // Index every placed cell once, keyed by its logical location, so each collapsed segment is
+    // a single lookup instead of rescanning every placed item on every paint. `tools.selectAllTables`
+    // can produce thousands of empty segments over a layout with thousands of items; the old
+    // nested scan was quadratic in the number of cells (#10127 review, finding 4897960761).
+    // Header/footer cells are placed in their own vectors, outside `page.items`.
+    type CellKey = (wordcraft_doc::StoryRef, wordcraft_doc::Path, usize, usize);
+    let mut by_cell: std::collections::HashMap<CellKey, Vec<(usize, wordcraft_geom::Rect)>> = std::collections::HashMap::new();
+    for (pi, page) in layout.pages.iter().enumerate() {
+        let mut index = |placed: &[Placed]| {
+            for item in placed {
+                if let Placed::Cell { rect, table, row, cell, story, covered: false, .. } = item {
+                    by_cell.entry((*story, table.clone(), *row, *cell)).or_default().push((pi, *rect));
+                }
+            }
+        };
+        index(&page.items);
+        index(&page.header);
+        index(&page.footer);
+    }
+    for (a, b) in segments {
+        if a != b {
+            continue;
+        }
+        let Some((table, row, cell)) = a.path.cell() else { continue };
+        let Some(t) = doc.table(a.story, &table) else { continue };
+        if t.rows.get(row).and_then(|r| r.cells.get(cell)).is_none() {
+            continue;
+        }
+        if let Some(rects) = by_cell.get(&(a.story, table, row, cell)) {
+            // A repeated header/footer is painted on every page, but the text path (part_pieces)
+            // selects only the hinted page: a complete repeated header paragraph is finished on
+            // that page. Use the same preferred-page policy for an empty cell so a two-page header
+            // table with one empty and one text cell does not show only the empty cell selected on
+            // the second page. Body cells spanning pages keep every placement (#10127 review).
+            let repeated = match a.story {
+                wordcraft_doc::StoryRef::Part(id) => doc.parts.get(&id)
+                    .is_some_and(|part| matches!(part.kind, wordcraft_doc::PartKind::Header | wordcraft_doc::PartKind::Footer)),
+                wordcraft_doc::StoryRef::Body => false,
+            };
+            if repeated && rects.iter().any(|(pi, _)| *pi == page_hint) {
+                out.extend(rects.iter().copied().filter(|(pi, _)| *pi == page_hint));
+            } else {
+                out.extend(rects.iter().copied());
+            }
+        }
+    }
+    out
+}
+
+/// Column-segment rectangles: text highlights plus whole-cell geometry for any empty (collapsed)
+/// segment. `selectAllTables` gives two empty cells different live endpoints, so the overall
+/// selection is noncollapsed even though each segment is empty (#10127 full-review finding
+/// 4897523221). Keep the `table_paragraphs` guard so ordinary column carets stay unpainted.
+fn column_segment_rects(
+    layout: &DocLayout,
+    doc: &wordcraft_doc::Document,
+    segments: &[(wordcraft_doc::Pos, wordcraft_doc::Pos)],
+    table_paragraphs: bool,
+    page_hint: usize,
+) -> Vec<(usize, wordcraft_geom::Rect)> {
+    // `selectAllTables` yields one collapsed segment per cell paragraph. Calling
+    // `selection_rects` on a collapsed segment routes `paths_between` -> `walk_between`, which
+    // enumerates every cell in the table just to locate one path: a 1000x63 empty table makes
+    // billions of iterations before any rectangle is drawn (#10127 full-review finding
+    // 4899000731). A collapsed segment renders no text highlight at all; its whole-cell
+    // geometry comes from the indexed `collapsed_table_cell_rects` pass below. Skip it here.
+    let mut out: Vec<(usize, wordcraft_geom::Rect)> = segments.iter()
+        .filter(|(a, b)| a != b)
+        .flat_map(|(a, b)| layout.selection_rects(doc, a, b, page_hint))
+        .collect();
+    out.extend(collapsed_table_cell_rects(layout, doc, segments, table_paragraphs, page_hint));
+    out
+}
+
 /// The selection's rects by page, in page points, from the layout `layout` is of (the preview's while one shows).
 fn selection_page_rects(app: &mut WordApp, layout: &DocLayout) -> Vec<(usize, wordcraft_geom::Rect)> {
     if let Some(sel) = preview_sel(app) {
@@ -626,12 +788,18 @@ fn selection_page_rects(app: &mut WordApp, layout: &DocLayout) -> Vec<(usize, wo
         wordcraft_engine::cmd::table_mouse::cell_rects(layout, &app.session.doc, range)
     } else if !app.session.sel.is_collapsed() {
         match app.session.column_segments() {
-            Some(segs) => segs.iter().flat_map(|(a, b)| layout.selection_rects(&app.session.doc, a, b, app.session.page_hint)).collect(),
+            Some(segs) => {
+                let table_paragraphs = app.session.column.as_ref().is_some_and(|c| c.table_paragraphs);
+                column_segment_rects(layout, &app.session.doc, segs, table_paragraphs, app.session.page_hint)
+            }
             None => {
                 let (a, b) = app.session.sel.ordered();
                 wordcraft_engine::cmd::table_mouse::selection_rects(layout, &app.session.doc, &a, &b, app.session.page_hint)
             }
         }
+    } else if let Some(segs) = app.session.column_segments() {
+        let table_paragraphs = app.session.column.as_ref().is_some_and(|c| c.table_paragraphs);
+        collapsed_table_cell_rects(layout, &app.session.doc, segs, table_paragraphs, app.session.page_hint)
     } else {
         Vec::new()
     }
@@ -647,12 +815,18 @@ fn live_selection_screen_rects(app: &mut WordApp, pages: &[PlacedPage]) -> Vec<R
         wordcraft_engine::cmd::table_mouse::cell_rects(&layout, &app.session.doc, range)
     } else if !app.session.sel.is_collapsed() {
         match app.session.column_segments() {
-            Some(segs) => segs.iter().flat_map(|(a, b)| layout.selection_rects(&app.session.doc, a, b, app.session.page_hint)).collect(),
+            Some(segs) => {
+                let table_paragraphs = app.session.column.as_ref().is_some_and(|c| c.table_paragraphs);
+                column_segment_rects(&layout, &app.session.doc, segs, table_paragraphs, app.session.page_hint)
+            }
             None => {
                 let (a, b) = app.session.sel.ordered();
                 wordcraft_engine::cmd::table_mouse::selection_rects(&layout, &app.session.doc, &a, &b, app.session.page_hint)
             }
         }
+    } else if let Some(segs) = app.session.column_segments() {
+        let table_paragraphs = app.session.column.as_ref().is_some_and(|c| c.table_paragraphs);
+        collapsed_table_cell_rects(&layout, &app.session.doc, segs, table_paragraphs, app.session.page_hint)
     } else {
         Vec::new()
     };
@@ -807,6 +981,231 @@ fn paper_color(app: &WordApp) -> Color32 {
     Color32::from_rgb(p.0, p.1, p.2)
 }
 
+/// Remember where a secondary press began, across passes: a press on a menu row dragged onto the
+/// document and released there spans frames, so the press is no longer in `i.events` when the
+/// fallback sees the release (#10132 review). Store it with its time so a later release can tell
+/// a fresh press from a stale one.
+///
+/// The press captured on entry is preserved as `secondary_press_release_base`: a release in this
+/// same batch belongs to that earlier press, while the fresh press found here is the origin for a
+/// *later* release. Without the split, a new document press arriving in the same frame as the
+/// menu-row release overwrites the origin before the fallback reads it, and the menu moves
+/// (#10132 cross-frame finding 4897954041).
+pub(crate) fn track_secondary_press(app: &mut WordApp, ctx: &egui::Context) {
+    let was_held = app.canvas.secondary_press_pending;
+    let origin_state_before = app.canvas.secondary_press_origin;
+    let origin_before = origin_state_before.map(|(p, _)| p);
+    // Read popup coverage before the input closure: overlay queries touch ctx state of their
+    // own, and re-entering `ctx.input` from inside it deadlocks the egui lock (#10132 re-review).
+    let secondary_presses: Vec<egui::Pos2> = ctx.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, .. } => Some(*pos),
+                _ => None,
+            })
+            .collect()
+    });
+    let popup_presses: Vec<egui::Pos2> = secondary_presses.into_iter().filter(|pos| app.popup_over_document_contains(ctx, *pos)).collect();
+    app.canvas.secondary_popup_presses = popup_presses.clone();
+    let (press, release, _time, held, consumed, max_drag, release_drag, eligible_pending, cancelled, release_completed) = ctx.input(|i| {
+        let time = i.time;
+        let mut press = None;
+        let mut release = false;
+        let mut held = was_held;
+        let mut consumed = false;
+        // A release already completed in this batch is a separate gesture from a later press that
+        // focus loss may cancel (#10132 local review).
+        let mut release_completed = false;
+        // Only a press that has survived to this frame may authorize a stored-base release. A
+        // focus loss before the release invalidates the press held from the previous frame even
+        // though `was_held` was true on entry (#10132 local review).
+        let mut eligible_pending = was_held;
+        // egui-winit sends WindowFocused(false) on focus loss but no synthetic button release.
+        // Without this, a press made before switching windows survives and a later release pairs
+        // with it to move the menu. Cancel the held press and its travel on focus loss
+        // (#10132 re-review).
+        let mut cancelled = false;
+        // The origin for this frame's movement is a fresh press if there is one, else the press
+        // held from an earlier frame. Track the farthest the pointer got from it while held, so
+        // an out-and-back drag (ends where it began) is still a drag (#10132 re-review).
+        let mut origin = origin_before;
+        // Carry the running maximum across frames: a long hold can leave the origin and return
+        // over several frames, and resetting here would lose that travel. A fresh press resets it.
+        let mut max_drag = app.canvas.secondary_press_max_drag;
+        // The release's travel is locked when the release is seen; a new press later in the same
+        // batch resets only `max_drag`, never this value (#10132 re-review).
+        let mut release_drag = 0.0;
+        for event in &i.events {
+            match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, .. } => {
+                    if *pressed {
+                        // A press that begins on another owner's popup belongs to that popup for
+                        // the whole gesture: closing the popup with Escape while the button is
+                        // held must not let the later release open the document menu underneath
+                        // (#10132 re-review).
+                        if popup_presses.contains(pos) {
+                            press = None;
+                            origin = None;
+                            held = false;
+                            eligible_pending = false;
+                            max_drag = 0.0;
+                            cancelled = true;
+                        } else {
+                            press = Some((*pos, time));
+                            origin = Some(*pos);
+                            held = true;
+                            max_drag = 0.0;
+                        }
+                    } else {
+                        release = true;
+                        if held {
+                            release_drag = max_drag;
+                            release_completed = true;
+                            consumed = true;
+                            held = false;
+                        }
+                    }
+                }
+                egui::Event::PointerMoved(pos) if held => {
+                    if let Some(o) = origin {
+                        max_drag = max_drag.max(o.distance(*pos));
+                    }
+                }
+                egui::Event::WindowFocused(false) if held => {
+                    // Cancel at the event's position, not after the loop: a fresh press later in
+                    // the same batch (after focus returns) must survive (#10132 local review).
+                    // A completed release earlier in the batch has no held press to cancel; its
+                    // locked travel must survive a later focus change.
+                    cancelled = true;
+                    origin = None;
+                    held = false;
+                    max_drag = 0.0;
+                    press = None;
+                    eligible_pending = false;
+                    // A release earlier in this batch has already locked its own travel and
+                    // eligibility. Cancelling this held press must not rewrite that gesture.
+                    if !release_completed {
+                        release = false;
+                        release_drag = 0.0;
+                        consumed = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (press, release, time, held, consumed, max_drag, release_drag, eligible_pending, cancelled, release_completed)
+    });
+    app.canvas.secondary_press_max_drag = max_drag;
+    if release {
+        app.canvas.secondary_release_max_drag = release_drag;
+    }
+    // Advance the frame sequence and capture the frame's starting origin once. A release in
+    // this frame is paired against that value; a press found now becomes the origin for a
+    // *later* release. Use a monotonic sequence instead of `time`: browsers can report the same
+    // `performance.now()` for two frames, and a wall-clock compare would keep a stale base
+    // (#10132 finding 4901369386). The sequence advances once per call (one call per frame), so
+    // repeated layout passes in one pass never rotate the base twice.
+    app.canvas.secondary_press_seq = app.canvas.secondary_press_seq.wrapping_add(1);
+    let seq = app.canvas.secondary_press_seq;
+    if cancelled {
+        // Focus loss invalidates the currently held press, at the cancellation point rather than
+        // after the batch: a later press in the same batch is a new gesture and must survive
+        // (#10132 local review).
+        app.canvas.secondary_press_origin = None;
+    }
+    if release_completed {
+        // The release belongs to the press that was held on entry, even if a later press in the
+        // batch was cancelled by focus loss. Keep that pairing base for this frame's fallback.
+        if app.canvas.secondary_press_base_seq != Some(seq) {
+            app.canvas.secondary_press_release_base = origin_state_before;
+            app.canvas.secondary_press_base_seq = Some(seq);
+        }
+    } else if cancelled {
+        app.canvas.secondary_press_release_base = None;
+    } else if app.canvas.secondary_press_base_seq != Some(seq) {
+        app.canvas.secondary_press_release_base = app.canvas.secondary_press_origin;
+        app.canvas.secondary_press_base_seq = Some(seq);
+    }
+    // Track whether the button is still held so a long hold does not expire its press. A release
+    // consumes the pending press; a focus loss invalidates it even when `was_held` was true on
+    // entry (#10132 local review). Keep the consumed value separate from the state after the frame:
+    // a release followed by a fresh press in the same batch must not let the old release clear the
+    // new press's pending flag, nor should the new press make a three-second hold look stale
+    // (#10132 review 6322943177).
+    app.canvas.secondary_press_release_pending = eligible_pending || consumed;
+    app.canvas.secondary_press_pending = held;
+    if let Some(press) = press {
+        app.canvas.secondary_press_origin = Some(press);
+    }
+}
+
+/// The secondary release of this pass in screen coordinates, paired with where its press began.
+/// The page tool normally reports a secondary click as a context request, but an already-open
+/// context menu can absorb the press and leave the tool without a request. The app still sees the
+/// release, which is enough to move the open menu. A release alone is not proof of a click: a
+/// press on a menu row dragged onto the document also produces one, so the caller checks the press
+/// origin against the menu controls before acting (#10132 review). A press in an earlier pass is
+/// used only while it is still held: an age check alone would reuse a released press for an unrelated
+/// web pointer-up and move the menu and selection (#10132 review finding 4907628712).
+
+fn secondary_release_at(ctx: &egui::Context, stored_press: Option<(Pos2, f64)>, press_pending: bool) -> Option<(Pos2, Pos2)> {
+    ctx.input(|i| {
+        // Pair the release with a press that came BEFORE it in this event batch. Searching for
+        // the last press independently can pair a release with a press that follows it in the
+        // same frame (a menu-row release over the document, then a new document press), which
+        // would let the fallback move the menu and selection (#10132 follow-up, finding
+        // 4897923491). Only when no earlier press is in the batch do we use the stored one.
+        let (release_idx, release) = i.events.iter().enumerate().rev().find_map(|(idx, event)| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: false, .. } => Some((idx, *pos)),
+            _ => None,
+        })?;
+        // A focus loss breaks the gesture: a later release must not pair with a press from
+        // before it, whether that press was in this batch or held from an earlier frame
+        // (#10132 local review). A press after focus returns is still eligible.
+        let after_focus_loss = i.events[..release_idx].iter().rposition(|e| matches!(e, egui::Event::WindowFocused(false))).map_or(0, |idx| idx + 1);
+        let press = i.events[after_focus_loss..release_idx]
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, .. } => Some(*pos),
+                _ => None,
+            })
+            .or_else(|| {
+                // Only an unconsumed press may authorize the release, and only when no focus
+                // loss came after it. `press_pending` is true for a press held across frames;
+                // an already-consumed press stays in the stored base for ordering checks but
+                // must never be paired again (#10132 finding 4907628712).
+                (after_focus_loss == 0).then_some(stored_press).flatten().and_then(|(p, _)| press_pending.then_some(p))
+            })?;
+        Some((release, press))
+    })
+}
+
+/// A secondary gesture that moved this far is a drag, not a click: it must not retarget the open
+/// menu or its selection. Both canvas fallbacks and the navigation fallback use this one check so
+/// an out-and-back drag cannot slip through on matching endpoints (#10132 re-review).
+/// Index of the batch's matched secondary release, for the menu's opening touch. Kept as a
+/// separate lookup so `secondary_release_at` keeps its two-point return used by the pairing tests:
+/// dismissal must compare against this release, not a later outside primary release in the batch
+/// (#10132 re-review).
+fn secondary_release_idx(ctx: &egui::Context) -> Option<usize> {
+    ctx.input(|i| {
+        i.events.iter().enumerate().rev().find_map(|(idx, event)| match event {
+            egui::Event::PointerButton { button: egui::PointerButton::Secondary, pressed: false, .. } => Some(idx),
+            _ => None,
+        })
+    })
+}
+
+const SECONDARY_CLICK_MAX_DRAG: f32 = 6.0;
+
+/// Whether a secondary gesture from `press` to `at` was a drag. Uses the largest movement while
+/// held, not just the endpoints, so a press–move-away–return–release is still rejected.
+pub(crate) fn secondary_drag_exceeded(app: &WordApp, at: Pos2, press: Pos2) -> bool {
+    app.canvas.secondary_release_max_drag > SECONDARY_CLICK_MAX_DRAG || at.distance(press) > SECONDARY_CLICK_MAX_DRAG
+}
+
 /// Read Mode: the reading columns, with the page-turn row under them.
 fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rect, metrics: &ReadingMetrics) {
     let zoom = app.session.view.read_zoom.clamp(0.75, 1.5);
@@ -844,6 +1243,41 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
         let r = &out.response;
         r.secondary_clicked().then(|| r.interact_pointer_pos()).flatten().map(ContextAsk::AtPointer)
     });
+    let ask = ask.or_else(|| {
+        // The reading response does not sense secondary clicks, so this raw gesture is the only
+        // way to open the menu from closed state. Keep the modal, popup, origin and drag checks
+        // below, but do not require an already-open menu (#10132 re-review).
+        if app.modal_open() {
+            return None;
+        }
+        let (at, press) = secondary_release_at(ui.ctx(), app.canvas.secondary_press_release_base, app.canvas.secondary_press_release_pending)?;
+        if app.canvas.secondary_popup_presses.contains(&press) {
+            return None;
+        }
+        if !out.response.rect.contains(at) || app.row_menu_body_contains(ui.ctx(), at) || app.popup_over_document_contains(ui.ctx(), at) {
+            return None;
+        }
+        // Both the press and the release must belong to the document surface: a gesture that
+        // starts on the ribbon and ends over the reading columns must not move the open menu
+        // (#10132 review 6322943177). A stationary document click keeps both points inside.
+        if !out.response.rect.contains(press) || app.row_menu_body_contains(ui.ctx(), press) || app.popup_over_document_contains(ui.ctx(), press) {
+            return None;
+        }
+        // A drag from one document position to another is not a click: it must not retarget the
+        // open menu. Stationary clicks and long stationary holds keep press == release (#10132
+        // re-review).
+        if crate::canvas::secondary_drag_exceeded(app, at, press) {
+            return None;
+        }
+        Some(ContextAsk::AtPointerTouched(at, secondary_release_idx(ui.ctx())?))
+    });
+    // Read Mode has no tool pass, so no `PageBody` sets the selection before the menu opens. Both
+    // a fresh right click and the fallback that moves the open menu must select the clicked text,
+    // or Copy and Lookup act on stale text. Hit-test the reading columns' own geometry.
+    if let Some(ContextAsk::AtPointer(at)) | Some(ContextAsk::AtPointerTouched(at, _)) = ask {
+        let pages = reading::reading_pages(layout, columns, zoom, metrics.column_gap, app.canvas.reading.column, crate::i18n::current().rtl());
+        input::select_secondary_text(app, layout, &pages, at);
+    }
     context_menu::show(app, ui, &out.response, ask);
     if nav.action {
         let _ = app.run("view.printLayout", json!({}));
@@ -852,6 +1286,8 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
 
 /// Render the document canvas for the current frame: the pages (or Read Mode's columns) and everything over them.
 pub fn show(app: &mut WordApp, ui: &mut Ui) {
+    // Secondary press tracking runs once at the top of `window_ui`, with this window's state
+    // installed, before the navigation pane and canvas fallbacks read it (#10132 review).
     let full = ui.available_rect_before_wrap();
     let Some(metrics) = reading_metrics::read(ui) else { return };
     let side = app.canvas.page_side.unwrap_or(0.0);
@@ -1147,6 +1583,35 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             ContextSource::Key => ContextAsk::AtCaret,
             _ => ContextAsk::AtPointer(request.at),
         })
+    });
+    let ask = ask.or_else(|| {
+        if !app.canvas.context_menu_open || app.modal_open() {
+            return None;
+        }
+        let (at, press) = secondary_release_at(ui.ctx(), app.canvas.secondary_press_release_base, app.canvas.secondary_press_release_pending)?;
+        if app.canvas.secondary_popup_presses.contains(&press) {
+            return None;
+        }
+        // A popup that opened during the hold must own the release: Read Mode already rejects a
+        // press/release under an overlay, so Page View must too (#10132 re-review).
+        if !out.canvas.response.rect.contains(at) || app.row_menu_body_contains(ui.ctx(), at) || app.popup_over_document_contains(ui.ctx(), at) {
+            return None;
+        }
+        // Both press and release must start on the document, not on the ribbon (#10132 review
+        // 6322943177). A stationary click on the document keeps both inside the canvas.
+        if !out.canvas.response.rect.contains(press) || app.row_menu_body_contains(ui.ctx(), press) || app.popup_over_document_contains(ui.ctx(), press) {
+            return None;
+        }
+        // A secondary drag must not retarget the menu; only a stationary click qualifies
+        // (#10132 re-review). Long stationary holds keep press == release and stay eligible.
+        if crate::canvas::secondary_drag_exceeded(app, at, press) {
+            return None;
+        }
+        // The tool path set the clicked text as the selection when the menu first opened. The
+        // fallback moves the menu on a second right click, so do the same here or menu commands
+        // would act on the first click's text.
+        input::select_secondary_text(app, &layout, &out.pages, at);
+        Some(ContextAsk::AtPointerTouched(at, secondary_release_idx(ui.ctx())?))
     });
     context_menu::show(app, ui, &out.canvas.response, ask);
 }

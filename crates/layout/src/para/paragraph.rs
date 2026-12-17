@@ -828,6 +828,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
         displays,
         ptabs,
         left_out: Vec::new(),
+        mark_visible: true,
         enclosures,
         auto_space,
         joined: env.joined,
@@ -841,6 +842,7 @@ pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
     // it, not even its list number, though the number is counted (#3982).
     let mark_left_out = env.hide_deleted.hides(doc, mark_rc.del) || (mark_rc.hidden && !env.show_hidden);
     let gone = mark_left_out && (p.text.is_empty() || left.first() == Some(&(0..p.text.len())));
+    pl.mark_visible = !mark_left_out;
     pl.left_out = left;
     keep_graphemes_whole(&mut pl);
     break_lines(&mut pl, env, mark_style, env.label.as_ref().map(|(_, l)| l));
