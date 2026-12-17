@@ -206,13 +206,17 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
         (None, Some(r)) => s.doc.copy_table_cells(r.story, &r.table, r.rows, r.cols),
         (None, None) => None,
     };
-    let f = match table {
-        Some(f) => f,
+    let (f, cells) = match table {
+        // A table's own copy is that table: it holds only what its cells hold.
+        Some(f) => {
+            let cells = vec![true; f.blocks.len()];
+            (f, cells)
+        }
         None if a == b => return Ok(json!({"text": ""})),
-        None => s.doc.copy_range(&a, &b),
+        None => s.doc.copy_range_marked(&a, &b),
     };
     let text = f.clipboard_text();
-    let bare = bare_blocks(s, &a, &b);
+    let bare = bare_blocks(s, &a, &b, cells);
     let r = copy_result(s, f, text, &bare)?;
     if let Some(f) = &s.clipboard {
         s.clip_history.push(f, &s.clipboard_text);
@@ -221,17 +225,13 @@ fn copy_with(s: &mut Session, whole: Option<&Path>) -> CmdResult {
 }
 
 /// For each block a copy of `a..b` gives, whether it goes out bare (`with_source_spacing`): a
-/// paragraph taken out of a table cell, or a piece of one paragraph.
-/// Its two branches mirror those of `Document::copy_blocks` (same parent: one block per
-/// container slot, else one per `paths_between` path), so change them together.
-fn bare_blocks(s: &Session, a: &Pos, b: &Pos) -> Vec<bool> {
+/// paragraph taken out of a table cell (`cells`, as the copy marks its blocks), or a piece of one
+/// paragraph.
+fn bare_blocks(s: &Session, a: &Pos, b: &Pos, cells: Vec<bool>) -> Vec<bool> {
     if a.path == b.path && (a.off > 0 || b.off < s.doc.para(a.story, &a.path).map_or(0, |p| p.len())) {
         return vec![true];
     }
-    if a.path.parent() == b.path.parent() {
-        return vec![a.path.0.len() > 1; b.path.last().saturating_sub(a.path.last()).saturating_add(1)];
-    }
-    s.doc.paths_between(a, b).iter().map(|p| p.0.len() > 1).collect()
+    cells
 }
 
 /// The copy as a document whose top-level paragraphs carry, as their own formatting, the space

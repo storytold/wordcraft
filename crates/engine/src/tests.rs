@@ -2062,6 +2062,26 @@ fn copying_from_a_cell_into_the_body_keeps_the_bodys_spacing() {
     assert!(body.contains("margin-top:4pt") && body.contains("margin-bottom:10pt") && body.contains("One"), "{html}");
 }
 
+/// #5537: a table the copy takes whole is one block of it, however many paragraphs its cells
+/// hold, so the body's paragraph after it keeps its spacing (review on #5600).
+#[test]
+fn copying_a_whole_table_of_two_cell_paragraphs_into_the_body_keeps_the_bodys_spacing() {
+    let mut s = normal_with_space_after();
+    run(&mut s, "document.setText", json!({"text": "One"}));
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    run(&mut s, "text.insert", json!({"text": "Cell"}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "text.insert", json!({"text": "Second"}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "select.all", json!({}));
+    let r = run(&mut s, "edit.copy", json!({}));
+    let html = r["html"].as_str().unwrap_or_default().to_string();
+    let (cell, body) = html.split_once("Second").unwrap_or_default();
+    assert!(cell.contains("Cell") && !cell.contains("margin-") && !body.contains("Cell"), "{html}");
+    assert!(body.contains("margin-top:4pt") && body.contains("margin-bottom:10pt") && body.contains("One"), "{html}");
+}
+
 /// #5537: a column selection copies one paragraph per line, so a paragraph's spacing doesn't fit
 /// those rows, and the rows it takes from a table between its corners get the table's rule too.
 #[test]

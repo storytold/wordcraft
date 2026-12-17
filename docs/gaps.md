@@ -204,7 +204,8 @@ The same gaps grouped the way the parity documents are, for agents working in on
   on the clipboard, so other programs keep the formatting (#1523), in the HTML the spacing and
   indents of plain paragraphs and headings included (#5537: not in the RTF, and not for list
   items, quotes, code, table cells, column selections or a piece of one paragraph, no indents
-  for right-to-left paragraphs or numbered headings), with equations as MathML
+  for right-to-left paragraphs or numbered headings, and spacing set in lines counted in 12 pt
+  lines, not in the line pitch of a section with a line grid), with equations as MathML
   (#816), and a lone equation also in the MathML clipboard formats on Windows and macOS (#1297;
   a sentence with an equation pastes into Word 365 with the equation in place; LibreOffice
   Writer pastes linear text, its formula editor imports the MathML); RTF is written on Windows, macOS and Wayland,
