@@ -1,25 +1,24 @@
 use craft::behavior::{EditEvent, IconId, keyed};
 use craft::menu::{CommandRef, RibbonGroup, RibbonRow};
+use craft::theme::Mode;
 use craft::theme::variant::Tone;
 use craft::theme::{Emphasis, Variant};
 use craft::ui::buttons::{Arrangement, Button, IconButton, SplitButton, SplitMenu, ToggleButton};
 use craft::ui::contract::{
     ActivateOn, Bind, BodyCx, CollectionEvent, Entry, Gap, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
 };
-use craft::ui::display::Divider;
+use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::menu::{Menu, MenuItem};
-use craft::ui::primitives::{HAlign, TextRun};
+use craft::ui::runtime::env::Env;
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
 use wordcraft_doc::props::Align;
 
 use super::common::{centred_two_rows, icon_only, menu_button, painted_ibeam_over, two_rows};
 use super::underline::underline_menu;
-use egui::vec2;
 use serde_json::Value;
 
-use super::insert::symbol_tip;
 use super::{Ui, WordApp, json};
 use crate::colors::{Remember, Target};
 
@@ -184,9 +183,6 @@ fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
     }
 }
 
-/// The bullets of the Bullet Library, in tile order.
-const BULLETS: [&str; 7] = ["•", "○", "▪", "◆", "➢", "✓", "–"];
-
 /// Change List Level › and Define New Bullet… at the foot of the Bullets drop-down (#2786).
 /// Change List Level is for a paragraph in a list of its own numbering, the one `para.listLevel`
 /// changes (a style's numbering it leaves alone).
@@ -204,44 +200,57 @@ fn bullet_list_items(ui: &mut Ui, app: &mut WordApp) {
 
 /// The Bullets drop-down: the Bullet Library as tiles, None, and the list-level rows.
 fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
+    use crate::bullet_library as library;
+    const REMOVE: u8 = 1;
     MenuItem::heading(tl!("Bullet Library").to_string()).show(ui);
-    let source = keyed(&BULLETS, |c| *c);
-    let out = TileGrid::new(tl!("Bullet Library").to_string())
-        .caption(CaptionPlace::None)
-        .select(SelectMode::None)
-        .activate(ActivateOn::Click)
-        .card_columns(BULLETS.len())
-        .thumb_size(ThumbSize::Small)
-        // One row, all shown; the menu's body is the one scroll.
-        .natural_height(true)
-        .show_items(ui, &source, &mut |c, _| {
-            let c: &'static str = c;
-            Tile::new(c).thumb(ThumbAspect::SQUARE, move |cx, r| paint_bullet(cx, r, c)).tooltip(symbol_tip(c, ""))
-        });
-    for event in &out.response.events {
-        if let CollectionEvent::Activate(c) = event {
-            let _ = app.run("para.bullets", json!({"kind": c}));
-            cx.request_close();
+    let defs = library::shown(&app.ui.bullet_library);
+    let key = |d: &crate::dialogs_bullet::DefineBulletForm| d.params().to_string();
+    if defs.is_empty() {
+        Text::new(tl!("The Bullet Library is empty")).shade(Shade::Muted).show(ui);
+    } else {
+        let dark = Env::of(ui).view().mode() == Mode::Dark;
+        let source = keyed(&defs, key);
+        let out = TileGrid::new(tl!("Bullet Library").to_string())
+            .caption(CaptionPlace::None)
+            .select(SelectMode::None)
+            .activate(ActivateOn::Click)
+            .card_columns(library::BUILTIN.len())
+            .thumb_size(ThumbSize::Small)
+            // The rows, all shown; the menu's body is the one scroll.
+            .natural_height(true)
+            .show_items(ui, &source, &mut |k, _| {
+                let Some(def) = defs.iter().find(|d| key(d) == *k).cloned() else { return Tile::new("") };
+                // The tile is named by its character, as the tiles always were; its tip and description say more.
+                let name = library::name(&def);
+                Tile::new(def.ch.clone()).thumb(ThumbAspect::SQUARE, move |cx, r| library::paint(cx, r, &def, dark)).tooltip(name)
+            });
+        let find = |k: &String| defs.iter().find(|d| key(d) == *k);
+        for event in &out.response.events {
+            if let CollectionEvent::Activate(k) = event
+                && let Some(def) = find(k)
+            {
+                let (id, params) = library::apply_command(def);
+                let _ = app.run(id, params);
+                cx.request_close();
+            }
+        }
+        // Right-click, the Menu key and Shift+F10 on a tile open its menu.
+        if let Some(def) = out.response.menu.as_ref().and_then(|m| find(&m.key)) {
+            let menu = Menu::context(tl!("Bullet"), &out.response.response).pick(ui, &[Entry::new(REMOVE, tl!("Remove"))]);
+            if menu.picked == Some(REMOVE) {
+                let mut params = def.params();
+                params["action"] = json!("remove");
+                let _ = app.run("ui.bulletLibrary", params);
+            }
         }
     }
     MenuItem::command(CommandRef::with_params("para.bullets", json!({"off": true}))).label(tl!("None").to_string()).show(ui);
-    bullet_list_items(ui, app);
-}
-
-/// One Bullet Library tile. The interface fonts have no ➢, so its tile draws the arrowhead, scaled from the tile.
-fn paint_bullet(cx: &craft::ui::primitives::ContentPainterCx<'_>, r: egui::Rect, c: &str) {
-    let ink = cx.ink();
-    if c == "➢" {
-        let m = r.center();
-        let s = r.height() * 0.2;
-        let pts = [(-0.8, -1.0), (1.0, 0.0), (-0.8, 1.0), (-0.3, 0.0)].map(|(x, y)| m + vec2(x * s, y * s));
-        cx.painter.add(egui::Shape::convex_polygon(vec![pts[0], pts[1], pts[3]], ink, egui::Stroke::NONE));
-        cx.painter.add(egui::Shape::convex_polygon(vec![pts[3], pts[1], pts[2]], ink, egui::Stroke::NONE));
-    } else {
-        cx.with_draw(|d| {
-            d.text(r, &TextRun::new(c).role(craft::theme::TypeRole::Body).align(HAlign::Center));
-        });
+    if app.ui.bullet_library.is_some() {
+        MenuItem::command(CommandRef::with_params("ui.bulletLibrary", json!({"action": "reset"})))
+            .label(tl!("Reset Bullet Library").to_string())
+            .show(ui);
     }
+    bullet_list_items(ui, app);
 }
 
 /// The Text Effects and Typography menu.
