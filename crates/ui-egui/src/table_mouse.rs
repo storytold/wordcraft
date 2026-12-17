@@ -245,13 +245,12 @@ impl<'a> TableMouse<'a> {
         // Word: a triple-click or Ctrl/Cmd+click beside a row selects the whole document, as in the body's
         // selection bar.
         if matches!(target.spot, Spot::Row(_)) && !mods.shift && (clicks >= 3 || mods.cmd) {
-            if story != target.geom.story
-                || crate::table_resize::table_reach(self.app, self.layout) == wordcraft_engine::cmd::table_resize::Reach::HeaderFooter
+            if (story != target.geom.story
+                || crate::table_resize::table_reach(self.app, self.layout) == wordcraft_engine::cmd::table_resize::Reach::HeaderFooter)
+                && let Err(e) = self.app.run_keep_view("table.selectAt", json!({"page": placed.page, "x": x, "y": y, "reach": reach}))
             {
-                if let Err(e) = self.app.run_keep_view("table.selectAt", json!({"page": placed.page, "x": x, "y": y, "reach": reach})) {
-                    self.app.status(e);
-                    return;
-                }
+                self.app.status(e);
+                return;
             }
             if let Err(e) = self.app.run("select.all", json!({"whole": true})) {
                 self.app.status(e);

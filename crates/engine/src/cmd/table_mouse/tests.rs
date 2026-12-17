@@ -900,10 +900,18 @@ fn copied_body_table_pastes_as_a_table_in_headers_and_footers() {
     let h = handle(&g);
     s.run("table.selectAt", &json!({"page": 0, "x": h.x + h.w / 2.0, "y": h.y + h.h / 2.0})).unwrap();
     s.run("edit.copy", &json!({})).unwrap();
-    for story in [header, footer] {
+    let parts: Vec<_> = [header, footer]
+        .into_iter()
+        .filter_map(|story| match story {
+            StoryRef::Part(id) => Some(id),
+            StoryRef::Body => None,
+        })
+        .collect();
+    assert_eq!(parts.len(), 2, "the fixture has both header and footer parts");
+    for id in parts {
+        let story = StoryRef::Part(id);
         s.sel = Selection::caret(Pos { story, path: Path::top(1), off: 0 });
         s.run("edit.paste", &json!({})).unwrap();
-        let StoryRef::Part(id) = story else { unreachable!() };
         let tables: Vec<_> = s.doc.parts[&id].blocks.iter().filter_map(|b| b.as_table()).collect();
         assert_eq!(tables.len(), 2);
         assert!(tables.iter().all(|t| t.rows.len() == 2 && t.cols() == 2));
