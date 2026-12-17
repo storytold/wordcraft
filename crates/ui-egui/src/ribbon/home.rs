@@ -113,6 +113,9 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
         },
         |picked: &Option<String>| picked.clone(),
     );
+    if !ui.is_sizing_pass() {
+        crate::keytips::note_control(ui.ctx(), edit.response.id, Some("ui.focusFont"));
+    }
     if let Some(f) = &picked {
         let _ = app.run("format.font", json!({"name": f}));
     }
@@ -141,6 +144,9 @@ fn font_size_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
         },
         |_: &()| None,
     );
+    if !ui.is_sizing_pass() {
+        crate::keytips::note_control(ui.ctx(), edit.response.id, Some("ui.focusFontSize"));
+    }
     if let Some(v) = edit.events.committed()
         && let Ok(x) = v.trim().parse::<f64>()
     {

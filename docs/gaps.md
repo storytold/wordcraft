@@ -4,6 +4,8 @@
 
 > **View windows update** · 2026-12-11 · Gap 27 now distinguishes monitor-edge wrapping from fitting above the taskbar (#8943).
 
+> **Keyboard navigation** · 2026-12-17 · Home’s Font and Font Size boxes now have [KeyTips](ui-parity.md) (#3092). Some other Home controls still lack a badge (#4496).
+
 > **Equation preservation update:** 2026-10-28 · The equation editor refuses newly excessive nesting before save (#3618), including typed build-up and build-up on caret movement. Empty and hidden arguments count toward a reader-safe budget, with room for native matrix/list containers and enclosing table cells. Existing deeper trees can be reduced. This does not change table/content-control import limits or readiness estimates.
 
 > **CLI path update:** 2026-11-04 · Options before a non-Unicode input filename no longer make the CLI reject that filename; text option values still require Unicode; `run --file` and `run --script` retain native paths. No ranked gap or readiness estimate changes.
@@ -246,6 +248,8 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 > 2026-12-12 · The floating formatting toolbar stays within reach when a size change would open a new sheet beside the selection (#10591).
 
 > 2026-12-12 · Font rescans invalidate fallback searches that started against an older catalog (#8934).
+> 2026-12-17 · Home KeyTips now reach the ribbon font controls with a selection active (#3092).
+
 > 2026-12-11 · Gap 4 narrowed. Chart and SmartArt labels now share the body text fallback for missing check boxes (#8506).
 
 > 2026-11-10 · Gap 1: the opt-in `cargo xtask docx-corpus` runner opens, renders, saves and reopens a local `.docx` directory and reports text and page-count differences; no corpus is checked in and no Word comparison exists, so the gap stays open and readiness is unchanged.

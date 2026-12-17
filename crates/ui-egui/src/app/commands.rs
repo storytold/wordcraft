@@ -837,6 +837,10 @@ impl WordApp {
                 self.ui.ribbon_collapsed = !self.ui.ribbon_collapsed;
                 json!({"collapsed": self.ui.ribbon_collapsed})
             }
+            "ui.focusFont" | "ui.focusFontSize" => {
+                self.chrome.font_focus = Some(craft::keymap::CommandRef::new(id));
+                json!({"pending": id})
+            }
             "ui.focusRibbon" => {
                 // Focus's "⋯" (#1678): `value` true drops the ribbon down over the page, false
                 // puts it away; no value toggles it. Outside Focus there is no ribbon to drop:

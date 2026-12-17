@@ -32,6 +32,8 @@ pub(crate) struct ChromeOpen {
     pub(crate) status_words: Option<(u64, u64, usize)>,
     /// Cached ribbon output for `keytips::show` when the ribbon slot replays via `MemoView`.
     pub(crate) last_ribbon: Option<craft::menu::RibbonOutput<String>>,
+    /// Home field to focus in this window's next ribbon pass, after KeyTips close.
+    pub(crate) font_focus: Option<craft::keymap::CommandRef>,
     /// True while a ribbon context menu is held open so `ribbon_slot_version` advances each frame
     /// (keeping `MemoView` mounted with the same `Id` while bypassing replay so `HeldMenu.frame` stays fresh).
     pub(crate) ribbon_context_menu: bool,
