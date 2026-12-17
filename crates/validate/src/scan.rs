@@ -577,16 +577,13 @@ impl ParseGuard {
     }
 }
 
-/// Track `mc:AlternateContent` nesting for an auxiliary parser so it skips skipped-branch content
-/// exactly as the main scan does (H3). Without this, a definition or reference inside a branch the
-/// main scan reported as skipped would still be collected, producing findings about content that is
-/// not read. Suppression is namespace-aware (J5): an open frame per element remembers whether that
-/// element was an `mc:AlternateContent`, so a foreign-namespace element merely *named*
-/// `AlternateContent` cannot unbalance the suppression depth on close.
+/// Auxiliary parsers skip the same AlternateContent subtrees as the main scan (H3/J5).
 struct AltSuppress {
+    /// Number of open elements in the skipped subtree, including its root.
     depth: usize,
-    /// One entry per open `Start` element: whether it was an `mc:AlternateContent` frame.
-    frames: Vec<bool>,
+    /// Declarations on each open element outside the skipped subtree. The nearest binding
+    /// distinguishes a declared but unresolved prefix from an undeclared one.
+    frames: Vec<Vec<String>>,
 }
 
 impl AltSuppress {
@@ -604,9 +601,8 @@ impl AltSuppress {
         AltSuppress { depth: 0, frames: Vec::new() }
     }
 
-    /// Handle an open tag. Returns `true` while inside a subtree that must be skipped; an
-    /// `mc:AlternateContent` open tag itself is skipped.
-    fn open(&mut self, id: &ElemId, empty: bool) -> bool {
+    /// Skip nested tags without inspecting their attributes or changing the enclosing scope.
+    fn open<'a>(&mut self, mut id: ElemId<'a>, e: &'a BytesStart<'_>, empty: bool) -> Option<AuxOpen<'a>> {
         observation_contract! {
             rules: "-";
             collections: "field.frames*2";
@@ -616,23 +612,23 @@ impl AltSuppress {
             package_loss: "independent";
         }
 
-        let is_alt = is_alternate_content(id);
-        if is_alt {
+        if self.depth == 0 && id.local == "AlternateContent" && id.unknown.is_some() {
+            id.unresolved = namespace_unresolved(&id, &self.frames, &own_declarations(e));
+        }
+        if self.depth > 0 || is_alternate_content(&id) {
             if !empty {
-                self.depth += 1;
-                self.frames.push(true);
+                self.depth = self.depth.saturating_add(1);
             }
-            return true;
+            return Some(AuxOpen::Skip);
         }
+        let attrs = attrs_of(e)?;
         if !empty {
-            self.frames.push(false);
+            self.frames.push(declarations(&attrs));
         }
-        self.depth > 0
+        Some(AuxOpen::Process(id, attrs))
     }
 
-    /// Handle a close tag. The close event carries no resolved namespace, so the matching is done
-    /// through the per-element frame pushed on open (J5): only an `mc:AlternateContent` frame
-    /// decrements the suppression depth.
+    /// Match each nonempty start, regardless of the closing tag's local name.
     fn close(&mut self, _local: &[u8]) {
         observation_contract! {
             rules: "-";
@@ -643,15 +639,17 @@ impl AltSuppress {
             package_loss: "independent";
         }
 
-        if self.frames.pop().unwrap_or(false) {
-            self.depth = self.depth.saturating_sub(1);
+        if self.depth > 0 {
+            self.depth -= 1;
+        } else {
+            self.frames.pop();
         }
     }
 }
 
-/// Check whether an element identifier corresponds to `mc:AlternateContent`.
+/// An unresolved namespace could be markup compatibility. A known foreign one cannot.
 fn is_alternate_content(id: &ElemId) -> bool {
-    id.ns == Some(NS_MC.as_bytes()) && id.local == "AlternateContent"
+    id.local == "AlternateContent" && (id.ns == Some(NS_MC.as_bytes()) || id.unresolved)
 }
 
 /// The last observed direct block child of a table cell.
@@ -1607,7 +1605,7 @@ fn enter_alt(state: &mut State, id: &ElemId, part: &str, acc: &mut Acc) -> bool 
     // An `AlternateContent` of unresolved namespace may be the markup-compatibility one: it is treated as that,
     // so its branches are skipped exactly as the literal spelling's are (nothing in them is established).
     let is_mc = id.ns == Some(NS_MC.as_bytes());
-    let is_alt = id.local == "AlternateContent" && (is_mc || id.unresolved);
+    let is_alt = is_alternate_content(id);
     if is_alt {
         state.alt_depth += 1;
         state.alt_seq += 1;
@@ -5338,13 +5336,10 @@ fn aux_open<'a>(
     if !empty && !guard.enter() {
         return Some(AuxOpen::Stop);
     }
-    let id = resolve_elem(res, e.name());
-    if alt.open(&id, empty) {
-        return Some(AuxOpen::Skip);
-    }
+    let opened = alt.open(resolve_elem(res, e.name()), e, empty)?;
+    let AuxOpen::Process(id, attrs) = &opened else { return Some(opened) };
     let watched = guard.watch.iter().any(|w| *w == id.local);
     guard.unresolved |= id.unknown.is_some() && watched;
-    let attrs = attrs_of(e)?;
     // The identifier of a definition is a join input: one this parse cannot read (an unresolved prefix, or a value
     // spelled through an entity) is an unknown definition, never an absent one.
     guard.unresolved |= watched
@@ -5353,7 +5348,7 @@ fn aux_open<'a>(
             a.key.as_namespace_binding().is_none()
                 && (matches!(res.resolve_attribute(a.key).0, ResolveResult::Unknown(_)) || crate::xml::attr_value_legacy(a).is_none())
         });
-    Some(AuxOpen::Process(id, attrs))
+    Some(opened)
 }
 
 /// Parse a numbering part. `None` when it does not parse. `guard.exhausted()` marks the result
@@ -6320,6 +6315,28 @@ mod tests {
         for bogus in ["gc", "wrap"] {
             assert!(!is_omml_name(bogus), "non-ECMA name {bogus} must not be recognised as OMML");
         }
+    }
+
+    #[test]
+    fn auxiliary_style_definitions_follow_the_nearest_alternate_content_binding() {
+        let xml = format!(
+            r#"<!DOCTYPE w:styles [<!ENTITY mc "{NS_MC}">]>
+            <w:styles xmlns:w="{NS_W}" xmlns="&mc;" xmlns:m="&mc;">
+                <AlternateContent><w:style w:styleId="default"/></AlternateContent>
+                <m:AlternateContent/>
+                <w:group xmlns:m="urn:other">
+                    <m:AlternateContent><w:style w:styleId="foreign"/></m:AlternateContent>
+                </w:group>
+                <m:AlternateContent>
+                    <w:group xmlns:m="urn:other"><m:AlternateContent/></w:group>
+                    <w:style w:styleId="hidden"/>
+                </m:AlternateContent>
+                <w:style w:styleId="after"/>
+            </w:styles>"#
+        );
+        let (ids, capped) = parse_style_ids(&xml, 20, &mut ParseGuard::new(100, 10)).unwrap();
+        assert!(!capped);
+        assert_eq!(ids, HashSet::from([StyleId::from("foreign".to_owned()), StyleId::from("after".to_owned())]));
     }
 
     #[test]

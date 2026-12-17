@@ -5344,6 +5344,46 @@ fn skipped_alternate_content_style_num_id_does_not_fire() {
 }
 
 #[test]
+fn alternate_content_in_styles_skips_the_same_numbering_references_for_unresolved_bindings() {
+    let mut d = Doc::minimal();
+    d.add_with_override("word/numbering.xml", CT_NUMBERING, format!(
+        r#"<w:numbering xmlns:w="{W_NS}"><w:abstractNum w:abstractNumId="0"/><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+    ));
+    d.set_doc_rels(concat!(
+        r#"<Relationship Id="rN" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>"#,
+        r#"<Relationship Id="rS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
+    ));
+    for (outer, inner, skip) in [
+        (MC_NS, "", true),
+        ("&mcns;", "", true),
+        ("urn:other", r#"xmlns:mc="&mcns;""#, true),
+        ("&mcns;", r#"xmlns:mc="urn:other""#, false),
+        ("urn:other", "", false),
+    ] {
+        d.add_with_override(
+            "word/styles.xml",
+            CT_STYLES,
+            format!(
+                r#"<!DOCTYPE w:styles [<!ENTITY mcns "{MC_NS}">]>
+            <w:styles xmlns:w="{W_NS}" xmlns:mc="{outer}">
+              <w:style w:type="paragraph" w:styleId="List"><w:pPr>
+                <mc:AlternateContent {inner}><mc:Choice Requires="w">
+                  <w:numPr><w:numId w:val="99"/></w:numPr>
+                </mc:Choice></mc:AlternateContent>
+                <w:numPr><w:numId w:val="98"/></w:numPr>
+              </w:pPr></w:style>
+            </w:styles>"#
+            ),
+        );
+        let report = validate(&d);
+        assert_finding(&report, "XML-DOCTYPE", Some("word/styles.xml"));
+        let refs: Vec<_> = report.findings.iter().filter(|f| f.rule == "NUM-DANGLING" && f.part.as_deref() == Some("word/styles.xml")).collect();
+        assert!(refs.iter().any(|f| f.message.contains("98")), "{outer} {inner}: {refs:?}");
+        assert_eq!(refs.iter().any(|f| f.message.contains("99")), !skip, "{outer} {inner}: {refs:?}");
+    }
+}
+
+#[test]
 fn blip_embed_to_external_image_relationship_fires() {
     let mut d = Doc::minimal();
     d.set_doc_rels(

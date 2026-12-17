@@ -49,6 +49,8 @@ Select Similar selects only the first matching run and returns every matching ra
 
 Recovery discovery no longer interrupts an explicitly created or opened document. Older copies remain in File › Recover, whose buttons use the interface palette. See [local recovery](recovery.md).
 
+> **DOCX validation** · 2026-12-16 · A skipped compatibility branch no longer supplies a spurious missing-numbering warning when the namespace binding uses an entity (#10787).
+
 > **Export folder update:** 2026-12-11 · Both File › Export choosers start PDF and other exports in the saved document’s folder (#7855).
 
 Group connectors (gap 10): re-routing preserves displayed rotated and flipped free endpoints after unit, uniform or nonuniform group scaling, including ends whose target shape or site cannot be resolved. Glued endpoints still use their existing connection-site path. Degenerate display scales that cannot be inverted, or fallback spans exceeding the renderer's 4000 pt child-size cap, leave connectors needing fallback endpoints unchanged; fully resolved connectors still reroute. Invalid child extents retain the renderer's unit-scale fallback. Model and engine regressions cover this geometry and guard against nonfinite coordinate writes and repeated shrinkage at the display cap; routing around shapes remains missing, with no new native Word comparison.
@@ -309,6 +311,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-18 | trivial | DOCX validation warns on an image signature mismatch when the image is unused or can be decoded in another raster format. Used, unusable images retain their error. |
 | 2026-12-16 | trivial | Track style and font checks independently across document and glossary parts. (#10721) |
 | 2026-11-18 | trivial | DOCX validation warns once per duplicated folded font name, including case variants. |
+| 2026-12-16 | trivial | Aligned the auxiliary XML readers with the main scan for unresolved compatibility namespaces (#10787). |
 | 2026-11-18 | trivial | DOCX validation reports unattached custom XML schemas in coverage notes. Inline custom XML inside revision or move wrappers still fails under `CUSTOMXML-SCHEMA`. |
 | 2026-11-15 | trivial | Balanced columns before a continuous break keep lines together from Word 2013's layout (compatibility mode 15): continued tails, short paragraphs at the top of the last page, kept paragraphs; mode 14 and keep with next on a continued paragraph's last lines still differ from Word (#6821, `layout::tests::balanced_tail`); no ranked gap closed, readiness estimates unchanged |
 | 2026-11-15 | trivial | #4: a missing font its publisher gives away (Microsoft's Aptos family, Cascadia Code and Mono) names the publisher's download page: `font.missing` reports it as `download`, and the app tells about it when such a document is opened (Get the Missing Fonts), so text set in Aptos can be shown in Aptos rather than a substitute that wraps differently |
