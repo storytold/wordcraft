@@ -424,7 +424,9 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                     if !same_objects(&doc.parts, ctx.opts, pa, pb) {
                         // Same text, but objects (text boxes, pictures…) differ: diffed, so the
                         // original's objects aren't lost.
-                        out.push(para_block(word_diff(doc, pa, pb, ctx)));
+                        let (p, break_para) = word_diff(doc, pa, pb, ctx);
+                        out.push(para_block(p));
+                        out.extend(break_para.map(para_block));
                         ctx.changes = ctx.changes.saturating_add(1);
                     } else {
                         let mut p = pb.clone();
@@ -459,7 +461,11 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 for x in 0..dels.max(inss) {
                     let (a, b) = (if x < dels { old.get(i + x) } else { None }, if x < inss { new.get(j + x) } else { None });
                     match (a.map(|x| &**x), b.map(|x| &**x)) {
-                        (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx))),
+                        (Some(Block::Para(pa)), Some(Block::Para(pb))) => {
+                            let (p, break_para) = word_diff(doc, pa, pb, ctx);
+                            out.push(para_block(p));
+                            out.extend(break_para.map(para_block));
+                        }
                         _ => {
                             if let Some(x) = a {
                                 out.push(Arc::new(mark_block(
@@ -2244,7 +2250,10 @@ fn para_mostly_cjk(p: &Paragraph) -> bool {
 /// [`MAX_CHAR_DIFF`] characters, falls back to word-level diff and increments `ctx.char_fallbacks`
 /// so callers can discover the fallback. Paired paragraphs that are both mostly CJK also use
 /// character-level diffing when within [`MAX_CHAR_DIFF`], unless word level was asked for.
-fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>) -> Paragraph {
+///
+/// The second paragraph, when there is one, follows the first: an empty paragraph with an
+/// inserted mark that carries a section break only the revised paragraph has.
+fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>) -> (Paragraph, Option<Paragraph>) {
     let chars = if ctx.opts.characters {
         if para_exceeds_char_limit(a, MAX_CHAR_DIFF) || para_exceeds_char_limit(b, MAX_CHAR_DIFF) {
             *ctx.char_fallbacks = ctx.char_fallbacks.saturating_add(1);
@@ -2284,6 +2293,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             ..b.mark.formatting()
         }
     };
+    let mut added_break = None;
     p.section = match (&a.section, &b.section) {
         (Some(sa), Some(sb)) if !ctx.plain_revised => {
             let mut sec = (**sb).clone();
@@ -2298,11 +2308,8 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
             sec.headers = Default::default();
             sec.footers = Default::default();
             sec.fmt_change = None;
-            // The break exists only in the revised file, but the paragraph mark it sits on exists
-            // in both: marking that mark inserted would make Reject All join this paragraph with
-            // the next one. The model has no separate insertion mark for a section break, so the
-            // break is kept untracked.
-            Some(Box::new(sec))
+            added_break = Some(Box::new(sec));
+            None
         }
         (Some(sa), None) if ctx.plain_revised => Some(sa.clone()),
         _ => None,
@@ -2360,5 +2367,20 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
         }
     }
     p.normalize();
-    p
+    // A section break only in the revised file sits on a paragraph mark both files have, and the
+    // model has no insertion mark for a break alone: marking that mark inserted would make Reject
+    // All join this paragraph with the next one. So the break is tracked the way inserting one
+    // would be: the paragraph's own mark is deleted and an empty paragraph with an inserted mark
+    // carries the break. Accept All joins the two, so the text ends at the break; Reject All
+    // removes the empty paragraph with its break and keeps the original mark.
+    let break_para = added_break.map(|sec| {
+        let mut q = Paragraph::new();
+        q.props = p.props.formatting();
+        q.mark = CharProps { ins: Some(ctx.ins), ..p.mark.formatting() };
+        q.section = Some(sec);
+        p.mark.del.get_or_insert(ctx.del);
+        p.touch();
+        q
+    });
+    (p, break_para)
 }

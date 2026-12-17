@@ -3747,8 +3747,8 @@ fn compare_revised_only_section_break_strips_foreign_fmt_change() {
     s.run("review.compare", &json!({"path": path.to_string_lossy()})).unwrap();
     let _ = std::fs::remove_file(&path);
 
-    let p = s.doc.body[0].as_para().unwrap();
-    assert!(p.section.as_ref().is_some_and(|sec| sec.fmt_change.is_none()));
+    let sec = s.doc.body.iter().filter_map(|b| b.as_para()).find_map(|p| p.section.as_ref()).expect("the revised-only section break is added");
+    assert!(sec.fmt_change.is_none());
 }
 
 /// Compare `orig` against `rev` (saved to a temp docx) and return the session.
@@ -3813,9 +3813,9 @@ fn compare_pending_deletion_is_dropped_where_revised_text_is_live() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "keep gone new");
 }
 
-/// A section break only in the revised file sits on a paragraph mark both files have, so it is
-/// not tracked as an inserted mark: Reject All must keep the paragraph boundary instead of
-/// joining the paragraph with the next one, and Accept All keeps the break.
+/// A section break only in the revised file, on a paragraph whose text changed too, is a tracked
+/// change: Reject All removes the break and keeps the paragraph boundary instead of joining the
+/// paragraph with the next one, and Accept All keeps the break.
 #[test]
 fn compare_revised_only_section_break_keeps_paragraph_boundary() {
     let orig = Document::from_text("keep old\nnext");
@@ -3825,6 +3825,10 @@ fn compare_revised_only_section_break_keeps_paragraph_boundary() {
     let mut rejected = compare_docs_for_revision_tests(orig.clone(), &rev, "sec-reject");
     rejected.run("review.rejectAll", &json!({})).unwrap();
     assert_eq!(rejected.doc.plain_text(StoryRef::Body), orig.plain_text(StoryRef::Body), "Reject All must not merge paragraphs");
+    assert!(
+        rejected.doc.body.iter().filter_map(|b| b.as_para()).all(|p| p.section.is_none()),
+        "Reject All removes the section break only the revised file has"
+    );
 
     let mut accepted = compare_docs_for_revision_tests(orig, &rev, "sec-accept");
     accepted.run("review.acceptAll", &json!({})).unwrap();
