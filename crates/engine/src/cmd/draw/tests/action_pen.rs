@@ -319,8 +319,9 @@ fn tracked_gestures_record_revisions() {
     let c = cells(&text_map(&mut s));
     let x = (c[1].right() + c[2].x) / 2.0;
     let split = down(x, c[0].y - 1.0, c[0].bottom() + 1.0);
-    s.run("draw.actionPenStroke", &json!({"page": 0, "points": split})).unwrap();
-    assert_eq!(s.doc.final_text(StoryRef::Body), " b eta gamma", "the tracked split inserts a space");
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": split})).unwrap();
+    assert_eq!(out["gesture"], json!("split"), "{out}");
+    assert_eq!(s.doc.final_text(StoryRef::Body), " b eta gamma", "the split's space reads as a tracked insertion");
     assert!(!s.doc.revisions.is_empty(), "the split's space is a revision");
     s.run("review.rejectAll", &json!({})).unwrap();
     assert_eq!(s.doc.final_text(StoryRef::Body), " beta gamma", "rejecting the split takes the space out");
@@ -384,4 +385,57 @@ fn the_gesture_map_keeps_only_the_lines_near_the_stroke() {
     // A stroke drawn far below every line reaches none of them.
     let below = full.rows.last().map_or(0.0, |r| r.bottom);
     assert!(action_pen::preview(&s, &layout, 0, &across(100.0, 200.0, below + 200.0)).is_none());
+}
+
+/// A word wrapping mid-word leaves its last visible character without a caret stop, so a strike
+/// through that character must still delete it — and nothing else.
+#[test]
+fn a_strike_through_the_last_visible_character_of_a_wrapped_line_deletes_it() {
+    let text = "a".repeat(240);
+    let mut s = session(&text);
+    s.run("select.all", &json!({})).unwrap();
+    s.run("format.size", &json!({"size": 40})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    let map = text_map(&mut s);
+    let (first, second) = (map.rows.first().expect("a first line"), map.rows.get(1).expect("a second line"));
+    let line_end = second.cells.first().expect("the second line has characters").pos.off;
+    let last = first.cells.last().expect("the first line has characters");
+    assert_eq!(
+        last.end,
+        line_end,
+        "the first line's last cell is its final grapheme: {:?}",
+        first.cells.iter().map(|c| (c.pos.off, c.end)).collect::<Vec<_>>()
+    );
+    let y = (first.top + first.bottom) / 2.0;
+    let pts = across(last.rect.x, last.rect.right(), y);
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("delete"), "{out}");
+    let mut expect = text.clone();
+    expect.remove(line_end - 1);
+    assert_eq!(s.doc.plain_text(StoryRef::Body), expect, "only the first line's last character goes");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), text, "one undo step");
+}
+
+/// A wrapped line holding one visible grapheme has no caret pair to map it, so the map adds it
+/// from the line's own clusters: striking it deletes that grapheme, never the text after it.
+#[test]
+fn a_strike_through_a_wrapped_line_of_one_character_deletes_only_that_character() {
+    let mut s = session("abcdef");
+    s.run("layout.margins", &json!({"left": 280.0, "right": 280.0})).unwrap();
+    s.run("select.all", &json!({})).unwrap();
+    s.run("format.size", &json!({"size": 150})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    let map = text_map(&mut s);
+    let (first, second) = (map.rows.first().expect("a first line"), map.rows.get(1).expect("a second line"));
+    assert_eq!(first.cells.len(), 1, "one grapheme on the first line: {:?}", first.cells.iter().map(|c| c.ch).collect::<Vec<_>>());
+    assert_eq!(second.cells.len(), 1, "one grapheme on the second line");
+    let c = first.cells[0].rect;
+    let y = (first.top + first.bottom) / 2.0;
+    let pts = across(c.x, c.right(), y);
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("delete"), "{out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "bcdef", "only the struck character goes, not the lines after it");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "abcdef", "one undo step");
 }

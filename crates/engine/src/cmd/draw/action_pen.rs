@@ -815,56 +815,38 @@ fn page_text_in(s: &Session, layout: &DocLayout, page: usize, band: Option<(f32,
             });
             cells += 1;
         }
-        // A wrapped line intentionally has no keyboard caret stop after its last grapheme.
-        // Still map that visible cluster for strike-through hit testing.
+        // A wrapped line intentionally has no keyboard caret stop after its last grapheme
+        // (`line_offsets` leaves the line's end off), so the caret pairs above leave it unmapped.
+        // Still map that final visible grapheme for strike-through hit testing: it runs from the
+        // line's last caret offset (the grapheme's start) to the end of the line's last cluster,
+        // and stays on this line — the line breaker refuses to break after a joined cluster, so a
+        // grapheme never runs on into the next line's clusters.
         if row.cells.len() < MAX_ROW_CELLS
             && cells < MAX_CELLS
             && let Some(placed_line) = line.para.lines.get(line.li)
             && placed_line.end == wordcraft_layout::LineEnd::Wrap
+            && placed_line.c1 > placed_line.c0
             && let Some(last_idx) = placed_line.c1.checked_sub(1)
-            && let Some(first_cluster) = line.para.clusters.get(last_idx)
+            && let Some(last_cluster) = line.para.clusters.get(last_idx)
+            && let Some(gstart) = carets.last().map(|(off, _)| *off)
+            && last_cluster.end > gstart
+            && let Some(seg) = para.text.get(gstart..last_cluster.end)
+            && let Some(ch) = seg.chars().next()
+            && let Some((left, right)) = line.para.x_spans(line.li, gstart, last_cluster.end).first().copied()
         {
-            // Map the whole final grapheme, not just its last drawing segment.
-            let mut gstart = first_cluster.start;
-            let mut gend = first_cluster.end;
-            let mut idx = last_idx;
-            while idx > placed_line.c0 {
-                let Some(prev) = line.para.clusters.get(idx - 1) else { break };
-                if prev.end == gstart {
-                    gstart = prev.start;
-                    idx -= 1;
-                } else {
-                    break;
-                }
-            }
-            let mut tail_idx = last_idx + 1;
-            while let Some(next) = line.para.clusters.get(tail_idx) {
-                if next.start == gend {
-                    gend = next.end;
-                    tail_idx += 1;
-                } else {
-                    break;
-                }
-            }
-            if gend > gstart
-                && let Some(seg) = para.text.get(gstart..gend)
-                && let Some(ch) = seg.chars().next()
-                && let Some((left, right)) = line.para.x_spans(line.li, gstart, gend).first().copied()
-            {
-                let rect = Rect::new(line.x + left.min(right), line.top, (right - left).abs(), (line.bottom - line.top).max(1.0));
-                if !row.cells.iter().any(|c| c.pos.off == gstart) {
-                    let start_x = line.para.x_of(line.li, gstart).map(|x| x + line.x).unwrap_or(line.x + left);
-                    let end_x = line.x + if (start_x - (line.x + left)).abs() < (start_x - (line.x + right)).abs() { right } else { left };
-                    row.cells.push(CharBox {
-                        pos: Pos { story: line.story, path: line.path.clone(), off: gstart },
-                        end: gend,
-                        rect,
-                        start_x,
-                        end_x,
-                        ch,
-                    });
-                    cells += 1;
-                }
+            let rect = Rect::new(line.x + left.min(right), line.top, (right - left).abs(), (line.bottom - line.top).max(1.0));
+            if !row.cells.iter().any(|c| c.pos.off == gstart) {
+                let start_x = line.para.x_of(line.li, gstart).map(|x| x + line.x).unwrap_or(line.x + left);
+                let end_x = line.x + if (start_x - (line.x + left)).abs() < (start_x - (line.x + right)).abs() { right } else { left };
+                row.cells.push(CharBox {
+                    pos: Pos { story: line.story, path: line.path.clone(), off: gstart },
+                    end: last_cluster.end,
+                    rect,
+                    start_x,
+                    end_x,
+                    ch,
+                });
+                cells += 1;
             }
         }
         if !row.cells.is_empty() {
