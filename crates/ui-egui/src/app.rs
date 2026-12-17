@@ -442,6 +442,7 @@ impl WordApp {
                 self.print_feedback();
             }
         }
+        crate::system_clipboard::poll(self, ctx);
         zotero::poll(self, ctx);
         read_aloud::poll(self, ctx);
         self.clear_stale_change_picture();
