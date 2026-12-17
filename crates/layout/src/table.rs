@@ -318,49 +318,20 @@ fn opened(it: &Placed, down: f32, areas: &[Rect], pictures: &[CellBackground]) -
     it
 }
 
-/// The pictures of a cell's background clipped to `from`, for the clip grown to `to` at its bottom. A clip that doesn't
-/// grow keeps them as they are. A background laid out over the whole of `from` is laid out again over `to` from the
-/// cell's `picture` (stretched, tiled or once, as it says). One split over pages keeps showing the rest of it: a
-/// stretched picture reaches down as far as the clip grows, tiles gain the rows that cover the rest, and a picture
-/// shown once stays. Without `picture` a stretched picture covers `to`, and tiles keep their grid and gain the rows
-/// that cover the rest, or stretch over it past the tiles drawn at most.
+/// The pictures of a cell's background clipped to `from`, for the cell's part `to` where its row opens a page (the
+/// clip grown at its bottom by the border opening the page). As LibreOffice Writer draws a cell split over pages, each
+/// part has the whole background on its own: laid out over `to` from the cell's `picture` (stretched, tiled or once,
+/// as it says), so a picture that isn't tiled stays one picture. Without `picture` a clip that doesn't grow keeps
+/// them as they are, a stretched picture covers `to`, and tiles keep their grid and gain the rows that cover the rest,
+/// or stretch over it past the tiles drawn at most.
 fn regrown(items: &[Placed], from: Rect, to: Rect, picture: Option<&wordcraft_doc::props::CellPicture>) -> Vec<Placed> {
-    use wordcraft_doc::props::PictureRepeat;
-    let grows = to.h - from.h;
-    if grows.abs() < 0.01 {
-        return items.to_vec();
-    }
     if let Some(picture) = picture
         && let Some(Placed::Image { story, path, .. }) = items.iter().find(|it| matches!(it, Placed::Image { .. }))
     {
-        let whole = cell_picture(picture, from, *story, &path.0);
-        let rects = |items: &[Placed]| -> Vec<Rect> {
-            items.iter().filter_map(|it| if let Placed::Image { rect, .. } = it { Some(*rect) } else { None }).collect()
-        };
-        let (laid, here) = (rects(&whole), rects(items));
-        let same = laid.len() == here.len()
-            && laid
-                .iter()
-                .zip(&here)
-                .all(|(a, b)| (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() < 0.01 && (a.w - b.w).abs() < 0.01 && (a.h - b.h).abs() < 0.01);
-        if same {
-            return cell_picture(picture, to, *story, &path.0);
-        }
-        // Split over pages. One picture not at the picture's size is stretched (tiles past those drawn at most too).
-        let stretched = matches!(picture.repeat, PictureRepeat::Stretch)
-            || matches!(here.as_slice(), [r] if (r.w - picture.size[0]).abs() > 0.01 || (r.h - picture.size[1]).abs() > 0.01);
-        if stretched {
-            let mut out = items.to_vec();
-            for it in &mut out {
-                if let Placed::Image { rect, .. } = it {
-                    rect.h += grows;
-                }
-            }
-            return out;
-        }
-        if !matches!(picture.repeat, PictureRepeat::Tile) {
-            return items.to_vec();
-        }
+        return cell_picture(picture, to, *story, &path.0);
+    }
+    if (to.h - from.h).abs() < 0.01 {
+        return items.to_vec();
     }
     if let [Placed::Image { rect, .. }] = items
         && *rect == from
