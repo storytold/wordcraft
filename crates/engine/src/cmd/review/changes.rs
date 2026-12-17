@@ -51,7 +51,7 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
 
 enum ParaScope {
     Selection,
-    Bulk { next_break: Option<usize> },
+    Bulk { next_break: Option<usize>, originally_at_body_end: bool },
 }
 
 /// The next surviving break is known in the bulk reverse walk. Absorb into it before joining
@@ -111,12 +111,13 @@ fn resolve_para(
         if story == StoryRef::Body && path.0.len() == 1 && para.section.is_some() {
             let empty = para.is_empty();
             match scope {
-                // A bulk-resolved section break goes even without a paragraph to join.
-                ParaScope::Bulk { next_break } => drop_bulk_section_break(s, path, next_break)?,
+                // Keep a break that ended the input body, as Compare does. A break whose
+                // follower was removed during this walk can still join its following section.
+                ParaScope::Bulk { next_break, originally_at_body_end: false } => drop_bulk_section_break(s, path, next_break)?,
                 ParaScope::Selection if empty && crate::cmd::has_next_para(s, story, path) => {
                     s.doc.remove_section_break(path.last());
                 }
-                ParaScope::Selection => {}
+                ParaScope::Bulk { .. } | ParaScope::Selection => {}
             }
         }
         if crate::cmd::remove_empty_para(s, story, path)? {
@@ -439,6 +440,7 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     s.sel.anchor.off = offsets[0];
     s.sel.focus.off = offsets[1];
     let hf_before = s.doc.header_footer_refs();
+    let original_body_end = s.doc.body.len().checked_sub(1);
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect();
     for st in stories {
         let mut next_break = None;
@@ -450,7 +452,9 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
             let trailing = is_last && s.doc.para(st, &path).is_some_and(|p| resolution.removes(p.mark.ins.is_some(), p.mark.del));
             let len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
             let top_level = st == StoryRef::Body && path.0.len() == 1;
-            let prefix_len = resolve_para(s, st, &path, (0, len), (true, true), resolution, ParaScope::Bulk { next_break })?;
+            let originally_at_body_end = top_level && original_body_end == Some(path.last());
+            let scope = ParaScope::Bulk { next_break, originally_at_body_end };
+            let prefix_len = resolve_para(s, st, &path, (0, len), (true, true), resolution, scope)?;
             if trailing && remove_trailing_para(s, st, &path, resolution)? {
                 // Selection ends in the removed paragraph go to the end of the one before it;
                 // keep that offset through any later remapping when earlier edits resolve.

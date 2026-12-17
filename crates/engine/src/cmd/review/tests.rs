@@ -2724,6 +2724,30 @@ fn ordinary_tracked_header_edit_preserves_slot_on_reject_and_accept_all() {
     }
 }
 
+#[test]
+fn bulk_review_keeps_a_section_break_at_the_original_body_end() {
+    use wordcraft_doc::section::SectionProps;
+    use wordcraft_doc::{CharProps, Paragraph, Path, Revision, RevisionKind, StoryRef};
+
+    for (command, kind, props) in [
+        ("review.acceptAll", RevisionKind::Delete, CharProps { del: Some(0), ..Default::default() }),
+        ("review.rejectAll", RevisionKind::Insert, CharProps { ins: Some(0), ..Default::default() }),
+    ] {
+        let mut doc = Document::from_text("Keep\nGone");
+        doc.revisions.push(Revision::new(kind, "Ada", ""));
+        let path = Path::top(1);
+        let para = doc.para_mut(StoryRef::Body, &path).unwrap();
+        *para = Paragraph::with_text("Gone", props);
+        para.section = Some(Box::new(SectionProps::default()));
+
+        let mut s = Session::new(doc);
+        s.run(command, &json!({})).unwrap();
+        let para = s.doc.para(StoryRef::Body, &path).expect("the section carrier remains");
+        assert!(para.section.is_some() && para.is_empty());
+        assert!(para.mark.ins.is_none() && para.mark.del.is_none());
+    }
+}
+
 /// The final break and the final section's text are deleted; the final section has its own header.
 fn deleted_final_break_doc() -> (Document, [u32; 4], u32) {
     use std::sync::Arc;
