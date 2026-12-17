@@ -4136,6 +4136,16 @@ fn a_vertical_merge_keeps_center_bottom_and_turned_text_in_first_page_body() {
                     _ => None,
                 })
                 .unwrap();
+            // The bottom of the last row placed on the first page: the merge's part there ends at it (#8529).
+            let rows_bottom = l.pages[0]
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Placed::Cell { rect, cell: 1, .. } => Some(rect.bottom()),
+                    _ => None,
+                })
+                .fold(f32::MIN, f32::max);
+            assert!(rows_bottom < body.bottom() - 1.0, "{valign:?} {direction:?}: the rows end above the body bottom: {rows_bottom}, body {body:?}");
             let item = l.pages[0].items.iter().find(|item| matches!(item, Placed::Lines { path, .. } if path.0 == [1, 0, 0, 0]));
             assert!(
                 item.is_some(),
@@ -4148,17 +4158,20 @@ fn a_vertical_merge_keeps_center_bottom_and_turned_text_in_first_page_body() {
             );
             if direction.is_turned() {
                 let bounds = item.and_then(Placed::turned_bounds).unwrap();
-                assert!(bounds.y >= restart_top && bounds.bottom() <= body.bottom(), "{valign:?} {direction:?}: {bounds:?}, body {body:?}");
+                assert!(
+                    bounds.y >= restart_top && bounds.bottom() <= rows_bottom + 0.01,
+                    "{valign:?} {direction:?}: {bounds:?}, rows end at {rows_bottom}"
+                );
             } else {
                 let Some(Placed::Lines { para, l0, l1, y: top, .. }) = item else {
                     continue;
                 };
                 let bottom = para.lines[*l1 - 1].top + para.lines[*l1 - 1].height;
                 let height = para.lines[*l0].height;
-                assert!(*top >= body.y && bottom <= body.bottom(), "{valign:?} {direction:?}: {top}..{bottom}, body {body:?}");
+                assert!(*top >= body.y && bottom <= rows_bottom + 0.01, "{valign:?} {direction:?}: {top}..{bottom}, rows end at {rows_bottom}");
                 let expected = match valign {
-                    VAlign::Center => restart_top + (body.bottom() - restart_top - height) / 2.0,
-                    VAlign::Bottom => body.bottom() - height,
+                    VAlign::Center => restart_top + (rows_bottom - restart_top - height) / 2.0,
+                    VAlign::Bottom => rows_bottom - height,
                     VAlign::Top => restart_top,
                 };
                 assert!((*top - expected).abs() < 1.0, "{valign:?} {direction:?}: top {top}, expected {expected}, body {body:?}");
@@ -4203,7 +4216,8 @@ fn grouped_vertical_merges_align_within_each_page_and_keep_neighbour_cells() {
                     }
                     let room = body.bottom() - rect.y;
                     let span_h = 200.0f32;
-                    let visible_h = span_h.min(room);
+                    // The merge's part on the page ends with its last row there, not the body bottom (#8529).
+                    let visible_h = span_h.min(rect.h);
                     let crosses = span_h > room + 0.01;
                     if crosses {
                         crossed += 1;
@@ -4400,7 +4414,8 @@ fn crossing_turned_merge_replays_lists_and_equations_without_advancing_outer_cou
         let (shared_item, cell_shared) = find_item(&[table_block as u32, row as u32, 0, 0]);
         if crosses {
             let b = shared_item.turned_bounds().unwrap();
-            assert!((b.bottom() - body.bottom()).abs() < 2.0, "group {g} Up bottom {} vs shortened frame bottom {}", b.bottom(), body.bottom());
+            // The merge's part on the page ends with its last row there (#8529), as its cell does.
+            assert!((b.bottom() - rect.bottom()).abs() < 2.0, "group {g} Up bottom {} vs shortened frame bottom {}", b.bottom(), rect.bottom());
         }
         let cell_local = find_para(&[table_block as u32, row as u32, 0, 1]);
         let cell_eq = find_para(&[table_block as u32, row as u32, 0, 2]);

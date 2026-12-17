@@ -547,6 +547,30 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     }
     // For the move-on rule, the table's own header rows at the top of a page leave it empty.
     let table_at_top = pb.at_top();
+    // The room a merge starting in row `ri` has on a page with `room` left: down to the bottom of
+    // the last of its rows placed there (#8529), or to the page's bottom where a row splits. The
+    // rows placed are those that fit whole and stay with the rows they are kept with, up to a row
+    // that can't start in the room left: that row moves on whole.
+    let merge_room = |doc: &wordcraft_doc::Document, ri: usize, room: f32, page_height: f32, (web, obstructed): (bool, bool)| {
+        let mut used = 0.0f32;
+        for (rj, r) in tl.rows.iter().enumerate().skip(ri) {
+            if used + r.height + r.edge <= room + 0.01 {
+                // A fitting row kept with rows that can't start below it moves on with them.
+                let defer_kept = used > 0.0
+                    && !web
+                    && rj.checked_sub(1).and_then(|prev| kept.get(prev)).is_none_or(|&(end, _)| end < rj)
+                    && kept_next_cannot_start(rj, room - used, page_height, obstructed);
+                if defer_kept {
+                    return used;
+                }
+                used += r.height;
+                continue;
+            }
+            let starts = t.rows.get(rj).is_some_and(|next| row_can_start(doc, next, r, room - used, page_height, obstructed));
+            return if !starts && used > 0.0 { used } else { room };
+        }
+        room
+    };
     for (ri, row) in tl.rows.iter().enumerate() {
         // Word never splits a row of an exact height: it moves on whole.
         let splittable = ri >= header_rows.len() && t.rows.get(ri).is_some_and(can_split_body_row);
@@ -568,7 +592,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let bottom = pb.bottom.min(fragment_bottom);
             let obstructed = bottom < pb.bottom;
             if rest.is_none() && has_merge {
-                aligned = align_merge(ctx, ri, bottom - pb.y);
+                let room = merge_room(ctx.doc, ri, (bottom - pb.y).max(0.0), pb.bottom - body_top - repeated_height, (pb.web, obstructed));
+                aligned = align_merge(ctx, ri, room);
             }
             let cur = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
             // Move the restart row with its content if only the row box fits above the drawing.
