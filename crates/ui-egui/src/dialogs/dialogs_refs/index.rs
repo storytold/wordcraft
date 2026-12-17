@@ -16,11 +16,12 @@ use craft::ui::text::{NumberField, TextField};
 use egui::Ui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use wordcraft_doc::props::TabLeader;
 use wordcraft_engine::cmd::references::FieldCode;
 
-use super::sample::{LEADERS, leader_char, sample_card};
+use super::sample::{LEADERS, sample_card};
 use crate::WordApp;
-use crate::dialogs::host::{Asks, Filed, WordForm, open_form};
+use crate::dialogs::host::{Asks, Filed, WordForm, captioned, labelled, open_form};
 
 /// The tab leaders as drop-down entries (value, translated label).
 pub(super) fn leaders() -> Vec<Entry<String>> {
@@ -54,13 +55,20 @@ pub(super) fn body_field(app: &WordApp, name: &str) -> Option<FieldCode> {
 
 impl IndexForm {
     /// The index in the document, or Word's defaults for a new one (two columns).
-    pub fn read(app: &WordApp) -> IndexForm {
-        match body_field(app, "INDEX") {
-            Some(f) => IndexForm {
+    pub fn read(app: &mut WordApp) -> IndexForm {
+        match wordcraft_engine::cmd::index::index_settings(&mut app.session) {
+            Some((f, leader)) => IndexForm {
                 kind: if f.has('r') { "runIn" } else { "indented" }.into(),
                 columns: f.arg('c').and_then(|c| c.trim().parse().ok()).unwrap_or(1).clamp(1, 4),
                 right_align: f.arg('e').is_some_and(|e| e.contains('\t')),
-                leader: "dot".into(),
+                leader: match leader.unwrap_or(TabLeader::Dot) {
+                    TabLeader::None => "none",
+                    TabLeader::Dot => "dot",
+                    TabLeader::Hyphen => "hyphen",
+                    TabLeader::Underscore => "underscore",
+                    TabLeader::MiddleDot => "middleDot",
+                }
+                .into(),
                 headings: f.has('h'),
             },
             None => IndexForm { kind: "indented".into(), columns: 2, right_align: false, leader: "dot".into(), headings: true },
@@ -103,24 +111,31 @@ impl WordForm for IndexForm {
     }
 
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, asks: &mut Vec<Asks>) -> bool {
-        sample_card(tl!("Preview"), self.sample_lines(), self.right_align, leader_char(&self.leader)).show(ui);
-        let kind = RadioGroup::new(Label::from(tl!("Type:").to_string()), Bind::given(self.kind.clone())).show(ui, |ui, _| {
-            Row::new().show(ui, |ui, _| {
-                Radio::new("indented".to_string()).label(Label::from(tl!("Indented").to_string())).show(ui);
-                Radio::new("runIn".to_string()).label(Label::from(tl!("Run-in").to_string())).show(ui);
-            });
+        let leader = wordcraft_engine::cmd::references::leader(&self.leader).char();
+        sample_card(tl!("Preview"), self.sample_lines(), self.right_align, leader).show(ui);
+        let kind = captioned(ui, Label::from(tl!("Type:").to_string()), |name, ui| {
+            RadioGroup::new(name, Bind::given(self.kind.clone())).show(ui, |ui, _| {
+                Row::new().show(ui, |ui, _| {
+                    Radio::new("indented".to_string()).label(Label::from(tl!("Indented").to_string())).show(ui);
+                    Radio::new("runIn".to_string()).label(Label::from(tl!("Run-in").to_string())).show(ui);
+                });
+            })
         });
-        if let Some(kind) = kind.output.value().cloned() {
+        if let Some(kind) = kind.and_then(|kind| kind.output.value().cloned()) {
             self.kind = kind;
         }
-        let columns =
-            NumberField::new(Label::from(tl!("Columns:").to_string()), Bind::given(Some(f64::from(self.columns)))).range(1.0..=4.0).show(ui);
-        if let Some(Some(n)) = columns.edit.value().cloned() {
+        let columns = labelled(ui, Label::from(tl!("Columns:").to_string()), |name, ui| {
+            NumberField::new(name, Bind::given(Some(f64::from(self.columns)))).range(1.0..=4.0).show(ui)
+        });
+        if let Some(Some(n)) = columns.and_then(|out| out.edit.value().cloned()) {
             self.columns = n.round().clamp(1.0, 4.0) as u32;
         }
         Checkbox::new(Bind::bound(&mut self.right_align)).label(Label::from(tl!("Page numbers at the right margin").to_string())).show(ui);
         let title = Label::from(tl!("Tab leader:").to_string());
-        let entries = leaders();
+        let mut entries = leaders();
+        if self.leader == "middleDot" {
+            entries.push(Entry::new("middleDot".to_string(), Label::from("········")));
+        }
         let leader = Field::new(title.clone())
             .show(ui, |ui, _| {
                 Select::new(title.clone(), Bind::given(Mixed::Same(self.leader.clone())), &entries)

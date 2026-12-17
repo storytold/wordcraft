@@ -250,10 +250,9 @@ fn latin_text_in_a_missing_latin_font_stays_in_its_substitute_beside_thai() {
         return;
     }
     // Word keeps Latin text in the Latin font's substitute; only the Thai (or Myanmar) letters
-    // fall back. A missing Latin family (and the default body font, Aptos, wherever it is
-    // missing) must not move "Hello" into a Thai face.
+    // fall back. A missing Latin family (and the default body font) must not move "Hello" into a Thai face.
     let myanmar = myanmar_face().is_some();
-    for font in [Some("No Such Latin Font 1549"), None] {
+    for font in [Some("No Such Latin Font 1549"), Some("Aptos"), None] {
         let requested = font.unwrap_or(wordcraft_doc::styles::BODY_FONT);
         let latin = wordcraft_fonts::word::resolve(requested, false, false).face;
         for text in ["Hello \u{0E2A}\u{0E27}\u{0E31}\u{0E2A}\u{0E14}\u{0E35}", "Hello \u{1019}\u{103C}\u{1014}\u{103A}\u{1019}\u{102C}"] {
@@ -354,4 +353,27 @@ fn khmer_ignores_the_ligature_setting() {
     let hd = Ligatures { historical: true, discretional: true, ..Default::default() };
     assert_eq!(gids(Some(hd)), gids(None));
     assert_eq!(gids(Ligatures::from_ooxml("none")), gids(None));
+}
+
+#[test]
+fn a_complex_script_run_is_drawn_in_its_script_font_lookup() {
+    crate::test_fonts();
+    // A missing complex-script font is looked up as a script font (#7064): it keeps its name,
+    // and neither the core font its name starts with nor Calibri draws it. The text it covers is
+    // shaped in that face, the one checked for coverage and reported as the substitute, not in
+    // the run font lookup's (Courier New for a missing `Courier Foo`).
+    let font = "Courier Foo 7064";
+    let mut d = Document::from_text("Hello");
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.runs[0].props.cs = Some(true);
+    p.runs[0].props.font_cs = Some(font.into());
+    let l = lay(&d);
+    let pl = para_layout(&l, 0);
+    let script = wordcraft_fonts::word::resolve(font, false, false).face;
+    let core = wordcraft_fonts::word::resolve("Courier New", false, false).face;
+    assert_ne!(script.id(), core.id(), "the two lookups differ on this machine");
+    assert!(script.covers('H'));
+    for c in &pl.clusters {
+        assert_eq!(pl.styles[c.style as usize].face.id(), script.id(), "{}", pl.styles[c.style as usize].face.family);
+    }
 }
