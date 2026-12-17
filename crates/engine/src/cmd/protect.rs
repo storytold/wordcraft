@@ -183,7 +183,7 @@ fn add_exception(s: &mut Session) -> Result<(), CmdError> {
 /// Remove the exceptions that touch the selection (or all of them).
 fn remove_exceptions(s: &mut Session, all: bool) -> Result<(), CmdError> {
     let (a, b) = s.sel.ordered();
-    let ids: Vec<u32> =
+    let ids: HashSet<u32> =
         s.doc.perm_ranges().iter().filter(|r| all || (r.start.story == a.story && r.start <= b && a <= r.end)).map(|r| r.id).collect();
     if ids.is_empty() {
         return Ok(());

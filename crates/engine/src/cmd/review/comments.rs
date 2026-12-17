@@ -321,9 +321,10 @@ pub fn comment_list(s: &Session) -> Vec<(u32, Option<Pos>)> {
             }
         }
     }
+    let anchored: std::collections::HashSet<u32> = found.iter().map(|(id, _)| *id).collect();
     let mut by_end = false;
     for id in s.doc.comments.keys() {
-        if !found.iter().any(|(x, _)| x == id) {
+        if !anchored.contains(id) {
             let at = ends.get(id).cloned();
             by_end |= at.is_some();
             found.push((*id, at));
