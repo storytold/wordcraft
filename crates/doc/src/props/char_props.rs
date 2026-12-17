@@ -329,6 +329,10 @@ pub struct CharProps {
     /// inherit, then `font`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_ea: Option<String>,
+    /// The theme font slot of the East Asian font (`w:rFonts/@w:eastAsiaTheme`: `minorEastAsia`,
+    /// `majorEastAsia`…), taking precedence over `font_ea` when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_ea_theme: Option<ThemeFont>,
     /// Complex-script size, points (`w:szCs`). `None` leaves the inherited value unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_cs: Option<f32>,
@@ -450,6 +454,62 @@ impl CombineBrackets {
     }
 }
 
+/// A theme font slot in `w:rFonts` (`ST_Theme`, ECMA-376 §17.18.96).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemeFont {
+    MajorEastAsia,
+    MajorBidi,
+    MajorAscii,
+    MajorHAnsi,
+    MinorEastAsia,
+    MinorBidi,
+    MinorAscii,
+    MinorHAnsi,
+}
+
+impl ThemeFont {
+    const ALL: [ThemeFont; 8] = [
+        ThemeFont::MajorEastAsia,
+        ThemeFont::MajorBidi,
+        ThemeFont::MajorAscii,
+        ThemeFont::MajorHAnsi,
+        ThemeFont::MinorEastAsia,
+        ThemeFont::MinorBidi,
+        ThemeFont::MinorAscii,
+        ThemeFont::MinorHAnsi,
+    ];
+
+    /// The OOXML `ST_Theme` value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeFont::MajorEastAsia => "majorEastAsia",
+            ThemeFont::MajorBidi => "majorBidi",
+            ThemeFont::MajorAscii => "majorAscii",
+            ThemeFont::MajorHAnsi => "majorHAnsi",
+            ThemeFont::MinorEastAsia => "minorEastAsia",
+            ThemeFont::MinorBidi => "minorBidi",
+            ThemeFont::MinorAscii => "minorAscii",
+            ThemeFont::MinorHAnsi => "minorHAnsi",
+        }
+    }
+
+    /// Parse an OOXML `ST_Theme` value (`None` for any value outside the schema).
+    pub fn parse(s: &str) -> Option<ThemeFont> {
+        ThemeFont::ALL.into_iter().find(|t| t.as_str() == s)
+    }
+
+    /// Whether this slot picks the theme's major (heading) font rather than minor (body).
+    pub fn is_major(self) -> bool {
+        matches!(self, ThemeFont::MajorEastAsia | ThemeFont::MajorBidi | ThemeFont::MajorAscii | ThemeFont::MajorHAnsi)
+    }
+
+    /// Whether this is one of the Latin theme slots (`ascii` / `hAnsi`).
+    pub fn is_latin(self) -> bool {
+        matches!(self, ThemeFont::MajorAscii | ThemeFont::MajorHAnsi | ThemeFont::MinorAscii | ThemeFont::MinorHAnsi)
+    }
+}
+
 /// A tracked formatting change (ECMA-376 §17.13.5: `w:rPrChange`, `w:pPrChange`,
 /// `w:tblPrChange`, `w:trPrChange`, `w:tcPrChange`, `w:sectPrChange`): the properties as they
 /// were before the change, and the revision (author, date) that made it.
@@ -509,7 +569,16 @@ impl CharProps {
     }
 
     fn minus_script_style(&mut self, base: &CharProps) {
-        drop_same_fields!(self, base; cs, font_cs, font_ea, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
+        // A theme slot stays while its named font does; a same font stays when its slot differs.
+        let keep = self.font_ea_theme;
+        let ea = self.font_ea.clone();
+        drop_same_fields!(self, base; cs, font_cs, font_ea, font_ea_theme, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
+        if self.font_ea.is_none() && keep != base.font_ea_theme {
+            self.font_ea = ea;
+        }
+        if self.font_ea.is_some() {
+            self.font_ea_theme = keep;
+        }
     }
 
     fn minus_document_marks(&mut self, base: &CharProps) {
@@ -540,7 +609,12 @@ impl CharProps {
     }
 
     fn overlay_script_style(&mut self, patch: &CharProps) {
-        overlay_fields!(self, patch; cs, font_cs, font_ea, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
+        // A named East Asian font without a theme slot replaces the slot too: Word gives the slot
+        // precedence over the named font, so keeping it would hide the font just chosen.
+        if patch.font_ea.is_some() && patch.font_ea_theme.is_none() {
+            self.font_ea_theme = None;
+        }
+        overlay_fields!(self, patch; cs, font_cs, font_ea, font_ea_theme, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
     }
 
     fn overlay_document_marks(&mut self, patch: &CharProps) {

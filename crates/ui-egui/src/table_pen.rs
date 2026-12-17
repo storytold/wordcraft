@@ -18,7 +18,7 @@ use crate::WordApp;
 use crate::ink::{page_under, page_xy, placed};
 
 /// Which table tool is on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TableTool {
     Draw,
     Erase,
