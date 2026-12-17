@@ -22,6 +22,8 @@ How WordCraft looks and feels next to Word: ribbon, dialogs, panes, keyboard, mo
 Typing behaviour has its own checklist ([`typing-parity.md`](typing-parity.md)). All assets are our
 own (`AGENTS.md`: no Microsoft iconography, ever).
 
+> **Mouse selection** · 2026-12-17 · A quick drag selects whole words across lines and paragraphs. A slow drag selects characters (#6319).
+
 > **Editing update:** 2026-12-11 · Picture Format distinguishes Corrections, Color and Transparency with dedicated icons (#9595). Table Layout › Cell Size applies wheel steps during the gesture and uses the field’s displayed precision to recognize an unchanged value (#9394, #9593). Accept follows the Reviewing Pane’s insertion label for doubly marked text, except at the source of a tracked move (#10076). Get the Missing Fonts tells readers to check their browser after Download (#10175).
 
 Document title opens Rename Document; the account badge opens Options › General for user name and initials. Saved documents retain their format and refuse conflicting names; desktop renaming requires a filesystem that supports hard links. Web renaming changes the next download name. An unsaved document's name is only the name Save suggests: its Title property is left alone.
@@ -220,6 +222,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-10-28 | trivial | Protected typing boundary lookup counts preceding objects once and indexes editable permission IDs (#3614); caret movement and enforcement policy are unchanged. |
 | 2026-11-01 | trivial | Rulers: the spaces between text columns are shaded on the horizontal ruler (Print Layout, in the main text outside tables, with the selection in one section); dragging an edge changes the spacing; equal columns stay equal, as in Word for Mac (#5197) |
 | 2026-10-31 | trivial | Behind a modal dialog the window still moves by its title bar, as in Word for Mac, where WordCraft draws the title bar itself; a drag on the dialog where it reaches over the title bar moves only the dialog (#5124) |
+| 2026-12-17 | minor | Slowing a drag returns to the original press, even after reversing direction. Pausing keeps the selection stable. Snapping leaves punctuation and spaces outside the range alone (#6319). |
 | 2026-12-11 | trivial | A selection drag remembers whether it began in the margin, so it keeps the arrow off the page even with Format Painter armed (#8434). |
 | 2026-11-04 | trivial | Ctrl/Cmd+Shift+V with no formatting picked up (by Ctrl/Cmd+Shift+C or the Format Painter) pastes the clipboard as Keep Text Only, as in Word for Windows; after either it pastes the formatting, again on every press until the next Ctrl/Cmd+Shift+C or Format Painter pick replaces it, and Ctrl/Cmd+Shift+C no longer arms the Format Painter brush (#1537, #4943) |
 | 2026-10-31 | trivial | Dialogs are modal (#3859): while one is open, clicks on the ribbon, File or the page, typing and shortcuts do nothing, as in Word. Find and Replace, Symbol, Mark Index Entry, Cross-reference and Insert Merge Field stay modeless, as in Word for Mac. A press beside a modal dialog shakes it a little, or flashes its border with animation effects off, so it is clear why nothing behind it reacts |

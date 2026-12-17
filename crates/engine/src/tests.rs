@@ -12430,6 +12430,21 @@ fn an_empty_file_opens_as_a_blank_document_saved_back_to_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn mouse_drag_words_leave_separators_and_exact_boundaries_alone() {
+    let mut s = s();
+    let text = "café,  don’t stop";
+    run(&mut s, "document.setText", json!({"text": text}));
+    let drag = |s: &mut Session, anchor: usize, focus: usize| {
+        run(s, "caret.set", json!({"extend": true, "dragAnchor": Pos::body(0, anchor), "pos": Pos::body(0, focus), "wholeWords": true}));
+        s.selected_text()
+    };
+    assert_eq!(drag(&mut s, 2, "café,  don".len()), "café,  don’t");
+    assert_eq!(drag(&mut s, "café,  ".len(), "café".len()), ",  ");
+    assert_eq!(drag(&mut s, "café, ".len(), "café,  ".len()), " ");
+    assert_eq!(drag(&mut s, 2, 2), "");
+}
+
 /// #549: after a double-click, dragging extends the selection by whole words; after a
 /// triple-click by whole paragraphs; after Ctrl/⌘+click by whole sentences. Forward drags keep
 /// the first unit's start as the anchor, backward drags its end.

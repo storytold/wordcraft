@@ -393,6 +393,43 @@ fn a_deletion_alone_opens_the_markup_area_when_revisions_go_in_balloons() {
     assert_eq!(markup_width(&a), 0.0, "deletions not shown at all");
 }
 
+#[test]
+fn mouse_drag_speed_selects_words_then_restores_the_exact_press() {
+    use crate::table_resize::tests::button;
+    use egui::Event;
+
+    let doc = wordcraft_doc::Document::from_text("Alpha beta delta\nNext, word gamma.");
+    let mut h = composing_harness(WordApp::new(wordcraft_engine::Session::new(doc), Default::default()));
+    let point = |h: &mut H, pos: Pos| {
+        let c = h.state_mut().session.layout().caret(&pos).unwrap();
+        screen(h, c.x + 0.5, c.top + c.height / 2.0)
+    };
+    let press = point(&mut h, Pos::body(0, 8));
+    let forward = point(&mut h, Pos::body(1, 13));
+    let back = point(&mut h, Pos::body(0, 2));
+    let fine = point(&mut h, Pos::body(0, 3));
+    h.event(Event::PointerMoved(press));
+    button(&h, press, true);
+    h.app_frame();
+    h.event(Event::PointerMoved(forward));
+    steps(&mut h, 5);
+    // Holding still must not undo the snap or add the period.
+    assert_eq!(h.state().session.sel.ordered(), (Pos::body(0, 6), Pos::body(1, 16)));
+    h.event(Event::PointerMoved(back));
+    h.app_frame();
+    assert_eq!(h.state().session.sel.anchor, Pos::body(0, 10));
+    assert_eq!(h.state().session.sel.focus, Pos::body(0, 0));
+    // Fine adjustment after reversing direction restores both partial words.
+    for i in 1..=12 {
+        h.event(Event::PointerMoved(back.lerp(fine, i as f32 / 12.0)));
+        h.app_frame();
+    }
+    button(&h, fine, false);
+    steps(&mut h, 2);
+    assert_eq!(h.state().session.sel.anchor, Pos::body(0, 8));
+    assert_eq!(h.state().session.sel.focus, Pos::body(0, 3));
+}
+
 /// #549: double-click a word and drag: the selection grows by whole words; triple-click and
 /// drag: by whole paragraphs (Word's behaviour).
 #[test]
