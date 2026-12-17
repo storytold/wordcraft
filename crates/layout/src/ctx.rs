@@ -233,6 +233,16 @@ impl Ctx<'_> {
         rp
     }
 
+    /// [`Self::resolve_spaced`] with ODF paragraph padding included in spacing, as paragraph
+    /// layout places it.
+    pub(crate) fn resolve_spaced_with_odf_padding(&self, props: &wordcraft_doc::props::ParaProps) -> wordcraft_doc::resolve::ResolvedPara {
+        let mut rp = self.resolve_spaced(props);
+        if self.doc.settings.odf.is_some() {
+            crate::para::odf_padding(&mut rp);
+        }
+        rp
+    }
+
     /// The outline Tight and Through wrapping follow around `o` drawn in a frame of `size` (see
     /// [`contour::wrap_outline`]); pictures' are worked out once per picture and crop.
     pub(crate) fn wrap_outline(&mut self, o: &InlineObject, size: (f32, f32)) -> Option<Arc<Vec<(f32, f32)>>> {
