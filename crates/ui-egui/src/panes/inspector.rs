@@ -213,7 +213,7 @@ fn describe(prop: &str, v: &Value) -> String {
             l @ 0..=8 => crate::i18n::fmt(tl!("Level {n}"), &[("n", &(l + 1).to_string())]),
             _ => tl!("Body Text").to_string(),
         },
-        ("font" | "fontCs" | "fontEa", Value::String(s)) => s.chars().take(64).collect(),
+        ("font" | "fontCs" | "fontEa" | "symFont" | "langEa" | "langBidi", Value::String(s)) => s.chars().take(64).collect(),
         ("dropCapFont", Value::String(s)) => s.clone(),
         ("kern", Value::Number(n)) => match n.as_f64().unwrap_or(0.0) {
             x if x > 0.0 => crate::i18n::fmt(tl!("{n} pt and above"), &[("n", &trim_num(x))]),
@@ -308,6 +308,13 @@ mod tests {
             {"prop": "fontEa", "value": "Noto Sans CJK JP"}
         ]));
         assert_eq!(labels, ["Font: Georgia", "Complex-script font: Noto Sans Arabic", "East Asian font: Noto Sans CJK JP"]);
+    }
+
+    #[test]
+    fn symbol_fonts_and_language_tags_are_shown_as_they_are() {
+        assert_eq!(one("symFont", json!("Segoe UI Symbol")), "Symbol font: Segoe UI Symbol");
+        assert_eq!(one("langEa", json!("ja-JP")), "East Asian language: ja-JP");
+        assert_eq!(one("langBidi", json!("ar-SA")), "Complex-script language: ar-SA");
     }
 
     fn one(prop: &str, value: Value) -> String {
