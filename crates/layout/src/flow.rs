@@ -8,7 +8,7 @@ use super::floats::{
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
 use super::page::{FrameColumn, PageBuilder, PageFrame, item_bottom};
 use super::placed::Placed;
-use super::table_flow::table_start_need;
+use super::table_flow::{PageRoom, table_start_need};
 use super::{
     Arc, Block, Counters, Document, HashMap, InlineObject, Level, LineEnd, Page, ParaLayout, Paragraph, Path, Rect, StoryRef, TextDirection,
     ViewMode, WrapText, outline, para,
@@ -699,8 +699,10 @@ impl<'a> Flow<'a> {
                 let prev = PrevGap::of(rp, self.label.is_some());
                 // The whole chain, not just its next eight paragraphs: one that fits on a page
                 // moves over whole rather than leaving its first paragraph at the bottom (#6593
-                // review).
-                next_first_line(ctx, self.block, self.laid_width, prev, pb.next_starts_page, &mut ctx.counters.clone(), room)
+                // review). `available` is the room left under this paragraph for a splittable first
+                // kept row.
+                let page_room = PageRoom { column_height: room, available: Some((pb.bottom + 0.01 - (pb.y + height)).max(0.0)) };
+                next_first_line(ctx, self.block, self.laid_width, prev, pb.next_starts_page, &mut ctx.counters.clone(), page_room)
             } else {
                 0.0
             };
@@ -895,7 +897,16 @@ impl<'a> Flow<'a> {
         let (Some(first), Some(last)) = (self.pl.lines.get(l0), self.pl.lines.last()) else { return fit.l1 };
         let tail = last.top + last.height - first.top + rooms.bottom;
         let prev = PrevGap::of(rp, self.label.is_some());
-        let need = tail + next_first_line(ctx, self.block, self.laid_width, prev, pb.next_starts_page, &mut ctx.counters.clone(), column);
+        let need = tail
+            + next_first_line(
+                ctx,
+                self.block,
+                self.laid_width,
+                prev,
+                pb.next_starts_page,
+                &mut ctx.counters.clone(),
+                PageRoom { column_height: column, available: None },
+            );
         // A need no column can hold is left alone, as `keep_together` leaves it.
         if pb.y + need <= pb.bottom + 0.01 || need > column + 0.01 {
             return fit.l1;
@@ -1624,7 +1635,7 @@ fn settle_gap(prev: &PrevGap, mut before: f32, rp: &wordcraft_doc::resolve::Reso
 /// The chain stops at a paragraph that starts a new page anyway: nothing after it needs room
 /// here (#6593). `new_page`: the next section starts on a new page, so the chain ends at the
 /// paragraph closing this one.
-fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, prev: PrevGap, new_page: bool, counters: &mut Counters, room: f32) -> f32 {
+fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, prev: PrevGap, new_page: bool, counters: &mut Counters, room: PageRoom) -> f32 {
     // Where the paragraph at `block` ends a section, the lists that start over after a section
     // break do before the next one counts, as when it is placed (#7382).
     if let Some(Block::Para(p)) = ctx.doc.body.get(block).map(|b| &**b)
@@ -1634,7 +1645,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, prev: PrevGap, new_p
     }
     match ctx.doc.body.get(block + 1).map(|b| &**b) {
         Some(Block::Para(p)) if !in_page_frame(ctx, p) && ctx.doc.styles.resolve_para(&p.props).page_break_before => 0.0,
-        _ => chain_room(ctx, block + 1, width, Some(prev), new_page, counters, room).unwrap_or(room),
+        _ => chain_room(ctx, block + 1, width, Some(prev), new_page, counters, room).unwrap_or(room.column_height),
     }
 }
 
@@ -1657,7 +1668,7 @@ fn chain_room(
     mut prev: Option<PrevGap>,
     new_page: bool,
     counters: &mut Counters,
-    limit: f32,
+    mut room: PageRoom,
 ) -> Option<f32> {
     let mut total = 0.0;
     let mut block = first;
@@ -1709,10 +1720,12 @@ fn chain_room(
                 let kept = keeps && (web_view(ctx) || !holds_break(&pl));
                 let bottom = if joined(ctx.doc, &ctx.doc.body, block, Some(block + 1), None) { 0.0 } else { own.bottom };
                 if kept && n < MAX_CHAIN {
-                    total += gap + top + pl.height + bottom;
-                    if total > limit {
+                    let own_need = gap + top + pl.height + bottom;
+                    total += own_need;
+                    if total > room.column_height {
                         return Some(total);
                     }
+                    room.available = room.available.map(|a| (a - own_need).max(0.0));
                     prev = Some(PrevGap::of(&pl.rp, listed));
                     if p.section.is_some() {
                         counters.section_break(&ctx.doc.numbering);
@@ -1759,12 +1772,16 @@ fn chain_room(
                     // its inputs stay the same (#6593 review).
                     let state = (ctx.eq_count, ctx.fields.page_key());
                     match &ctx.chain_table {
-                        Some((at, w, c, st, need)) if (*at, *w, st) == (block, width.to_bits(), &state) && c == &*counters => *need,
+                        Some((at, w, c, st, need))
+                            if room.available.is_none() && (*at, *w, st) == (block, width.to_bits(), &state) && c == &*counters =>
+                        {
+                            *need
+                        }
                         _ => {
                             // Measured with the look-ahead's counters (a list that started over
                             // at a section break), the live ones put back after.
                             let live = std::mem::replace(&mut ctx.counters, counters.clone());
-                            let need = table_start_need(ctx, t, block, width, limit);
+                            let need = table_start_need(ctx, t, block, width, room.column_height, room.available);
                             ctx.counters = live;
                             ctx.chain_table = Some((block, width.to_bits(), counters.clone(), (ctx.eq_count, ctx.fields.page_key()), need));
                             need
@@ -1794,7 +1811,8 @@ fn chain_overflows(ctx: &mut Ctx, block: usize, width: f32, new_page: bool, room
                 Some((at, counters)) if *at == start => counters.clone(),
                 _ => ctx.counters.clone(),
             };
-            return chain_room(ctx, start, width, None, new_page, &mut counters, room + 0.01).is_none_or(|h| h > room + 0.01);
+            return chain_room(ctx, start, width, None, new_page, &mut counters, PageRoom { column_height: room + 0.01, available: None })
+                .is_none_or(|h| h > room + 0.01);
         }
         start -= 1;
     }
@@ -1903,7 +1921,15 @@ mod tests {
             let mut reserved = None;
             crate::pass::with_flow_page(&doc, |ctx, pb| {
                 ctx.grid = crate::para::Grid::of(ctx.doc, &doc.last_section);
-                reserved = Some(next_first_line(ctx, 0, pb.col_w(), prev_of(ctx, 0), false, &mut ctx.counters.clone(), f32::INFINITY));
+                reserved = Some(next_first_line(
+                    ctx,
+                    0,
+                    pb.col_w(),
+                    prev_of(ctx, 0),
+                    false,
+                    &mut ctx.counters.clone(),
+                    PageRoom { column_height: f32::INFINITY, available: None },
+                ));
             });
             reserved.expect("the flow page was measured")
         };
@@ -1917,7 +1943,15 @@ mod tests {
         let room = |doc: &Document| {
             let mut reserved = None;
             crate::pass::with_flow_page(doc, |ctx, pb| {
-                reserved = Some(next_first_line(ctx, 0, pb.col_w(), prev_of(ctx, 0), false, &mut ctx.counters.clone(), f32::INFINITY));
+                reserved = Some(next_first_line(
+                    ctx,
+                    0,
+                    pb.col_w(),
+                    prev_of(ctx, 0),
+                    false,
+                    &mut ctx.counters.clone(),
+                    PageRoom { column_height: f32::INFINITY, available: None },
+                ));
             });
             reserved.expect("the flow page was measured")
         };
@@ -1966,13 +2000,13 @@ mod tests {
             ctx.next_label(doc.body[0].as_para().unwrap());
             let live = ctx.counters.values(&ctx.doc.numbering, num);
             let mut ahead = ctx.counters.clone();
-            next_first_line(ctx, 0, pb.col_w(), prev_of(ctx, 0), false, &mut ahead, f32::INFINITY);
+            next_first_line(ctx, 0, pb.col_w(), prev_of(ctx, 0), false, &mut ahead, PageRoom { column_height: f32::INFINITY, available: None });
             // "Two" counted again from 1 in the look-ahead.
             assert_eq!(ahead.values(&ctx.doc.numbering, num).unwrap()[0], 1);
             assert_eq!(ctx.counters.values(&ctx.doc.numbering, num), live, "the live counters are untouched");
             // From "Two", the table is measured with the look-ahead's counters and gives them back.
             let mut ahead = ctx.counters.clone();
-            next_first_line(ctx, 1, pb.col_w(), prev_of(ctx, 1), false, &mut ahead, f32::INFINITY);
+            next_first_line(ctx, 1, pb.col_w(), prev_of(ctx, 1), false, &mut ahead, PageRoom { column_height: f32::INFINITY, available: None });
             assert_eq!(ctx.counters.values(&ctx.doc.numbering, num), live, "the live counters are put back");
         });
     }
