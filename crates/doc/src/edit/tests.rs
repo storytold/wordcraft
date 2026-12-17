@@ -780,11 +780,17 @@ fn cut_boxes_keep_their_links_to_each_other_and_to_the_boxes_left() {
 
     // Only the linked-to box cut and pasted: the box left shows its overflow in the new box.
     for (linked, pruned) in [(true, false), (true, true), (false, false), (false, true)] {
-        let (mut d, a, _) = build();
+        let (mut d, a, b) = build();
         let f = d.copy_range(&Pos::body(1, 0), &Pos::body(2, 0));
         d.delete_range(&Pos::body(1, 0), &Pos::body(2, 0)).unwrap();
         if pruned {
             d.prune_text_boxes();
+        }
+        // The plain insert only does it while the old story is still here: the link from the box
+        // left keeps that story through the prune.
+        if !linked && pruned {
+            assert!(d.parts.contains_key(&b));
+            assert_eq!(d.parts[&a].body.next, Some(b));
         }
         if linked {
             d.insert_fragment_linked(&Pos::body(0, 0), &f).unwrap();
@@ -793,11 +799,6 @@ fn cut_boxes_keep_their_links_to_each_other_and_to_the_boxes_left() {
         }
         d.prune_text_boxes();
         let chains = d.text_box_chains();
-        // The plain insert only does it while the old story is still here.
-        if !linked && pruned {
-            assert!(chains.is_empty());
-            continue;
-        }
         let [chain] = &chains[..] else { panic!("one chain: {chains:?}") };
         assert_eq!(chain.len(), 2);
         assert_eq!(chain[0], a);
@@ -806,14 +807,16 @@ fn cut_boxes_keep_their_links_to_each_other_and_to_the_boxes_left() {
         d.insert_fragment_linked(&Pos::body(0, 0), &f).unwrap();
         assert_eq!(d.parts.values().filter(|p| p.body.next.is_some()).count(), before);
     }
-    // A box left that changed since (its text edited) isn't linked.
-    let (mut d, a, _) = build();
+    // A box left that changed since (its text edited) isn't linked to the pasted box: it keeps
+    // its link to the old story, which the prune kept.
+    let (mut d, a, b) = build();
     let f = d.copy_range(&Pos::body(1, 0), &Pos::body(2, 0));
     d.delete_range(&Pos::body(1, 0), &Pos::body(2, 0)).unwrap();
     d.prune_text_boxes();
     d.insert_text(&d.start_of(StoryRef::Part(a)), "More ", &CharProps::default()).unwrap();
     d.insert_fragment_linked(&Pos::body(0, 0), &f).unwrap();
-    assert!(d.text_box_chains().is_empty());
+    assert_eq!(d.text_box_chains(), vec![vec![a, b]]);
+    assert!(!d.shown_text_boxes().contains(&b));
 }
 
 /// #10051 review: a new box that took the cut box's freed id before the paste doesn't make the
