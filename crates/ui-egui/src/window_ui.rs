@@ -164,6 +164,7 @@ impl WordApp {
             // One primary selection for every window: a write in one supersedes another's retry.
             primary_published: _,
             printing: _,
+            pending_print_properties: _,
             print_feedback_seen: _,
             print_gen: _,
             font_generation: _,
