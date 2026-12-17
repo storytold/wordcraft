@@ -207,3 +207,158 @@ fn a_split_row_closes_under_its_last_line() {
     near(parts(Some(400.0)), [29.0 * 22.0, 400.0]);
     near(parts(Some(900.0)), [648.0, 648.0]);
 }
+
+/// The horizontal rules on `page`, top down: their `y` and border.
+fn page_rules(layout: &DocLayout, page: usize) -> Vec<(f32, Border)> {
+    let mut rules: Vec<(f32, Border)> = layout.pages[page]
+        .items
+        .iter()
+        .filter_map(|p| if let Placed::Rule { y0, y1, border, .. } = p { ((y0 - y1).abs() < 0.01).then_some((*y0, *border)) } else { None })
+        .collect();
+    rules.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rules
+}
+
+fn coloured(r: u8, g: u8, b: u8, width: f32) -> Border {
+    Border { color: Some(wordcraft_doc::Rgb(r, g, b)), width, style: wordcraft_doc::props::BorderStyle::Single, ..Default::default() }
+}
+
+/// A table without a style of `rows` 300 pt rows of `cols` cells that can't split, so each page holds two.
+fn tall_rows(rows: usize, cols: usize) -> Table {
+    let mut t = Table::new(rows, cols, 400.0);
+    t.props.style = None;
+    for row in &mut t.rows {
+        row.props.height = Some(300.0);
+        row.props.cant_split = true;
+    }
+    t
+}
+
+#[test]
+fn a_row_opening_a_page_keeps_its_cells_own_top_border_and_background_at_its_top() {
+    // A thick table top border opens page 2 and makes the row taller there. The cell with a top border of its own
+    // keeps it at the row's top, beside the table's, and a cell's stretched background picture still covers it.
+    use wordcraft_doc::props::{Borders, CellPicture, PictureRepeat};
+    let (top, own) = (coloured(255, 0, 0, 6.0), coloured(128, 0, 128, 1.5));
+    let mut d = Document::from_text("");
+    let media = d.add_media(vec![0u8; 8], "png");
+    let mut t = tall_rows(3, 2);
+    t.props.borders = Some(Borders { top: Some(top), ..Default::default() });
+    t.rows[2].cells[1].props.borders = Some(Borders { top: Some(own), ..Default::default() });
+    t.rows[2].cells[0].props.picture = Some(Box::new(CellPicture { media, size: [30.0, 6.0], repeat: PictureRepeat::Stretch, align: [0.0; 2] }));
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    let layout = lay(&d);
+    let rules = page_rules(&layout, 1);
+    let at = |b: Border| rules.iter().find(|r| r.1.color == b.color).map(|r| r.0);
+    assert_eq!(at(top), Some(rules[0].0), "{rules:?}");
+    assert_eq!(at(own), Some(rules[0].0), "the cell's own border stays at the top: {rules:?}");
+    let cells: Vec<Rect> =
+        layout.pages[1].items.iter().filter_map(|it| if let Placed::Cell { rect, .. } = it { Some(*rect) } else { None }).collect();
+    let (clip, image) = layout.pages[1]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Clip { rect, items, .. } => {
+                items.iter().find_map(|i| if let Placed::Image { rect: r, .. } = i { Some((*rect, *r)) } else { None })
+            }
+            _ => None,
+        })
+        .expect("the background picture");
+    assert!(cells.iter().any(|c| (c.y - clip.y).abs() < 0.01 && (c.h - clip.h).abs() < 0.01), "{clip:?} in {cells:?}");
+    assert_eq!(image, clip, "a stretched picture covers its cell");
+}
+
+#[test]
+fn a_merge_running_onto_a_page_is_shaded_down_the_whole_taller_row() {
+    // The merge in the first column runs from row 1 onto page 2, where the table's thick top border makes row 2
+    // taller: the merge's shading still reaches the row's bottom.
+    use wordcraft_doc::props::{Borders, VMerge};
+    let shade = wordcraft_doc::Rgb(200, 200, 255);
+    let mut d = Document::from_text("");
+    let mut t = tall_rows(3, 2);
+    t.props.borders = Some(Borders { top: Some(coloured(255, 0, 0, 6.0)), ..Default::default() });
+    t.rows[1].cells[0].props.vmerge = VMerge::Restart;
+    t.rows[1].cells[0].props.shading = Some(shade);
+    t.rows[2].cells[0].props.vmerge = VMerge::Continue;
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    let layout = lay(&d);
+    let page = &layout.pages[1].items;
+    let fill =
+        page.iter().find_map(|it| if let Placed::Fill { rect, color } = it { (*color == shade).then_some(*rect) } else { None }).expect("shading");
+    let other = page
+        .iter()
+        .filter_map(|it| if let Placed::Cell { rect, covered: false, .. } = it { (rect.x > fill.x + 1.0).then_some(*rect) } else { None })
+        .next()
+        .expect("the second cell");
+    assert!((fill.y - other.y).abs() < 0.01 && (fill.bottom() - other.bottom()).abs() < 0.01, "{fill:?} beside {other:?}");
+}
+
+#[test]
+fn under_a_repeated_header_a_merge_running_on_keeps_the_border_between_rows() {
+    use wordcraft_doc::props::{Borders, VMerge};
+    let (top, between) = (coloured(255, 0, 0, 1.5), coloured(0, 192, 0, 1.5));
+    let mut d = Document::from_text("");
+    let mut t = tall_rows(4, 2);
+    t.props.borders = Some(Borders { top: Some(top), between: Some(between), ..Default::default() });
+    t.rows[0].props.header = true;
+    t.rows[0].props.height = Some(50.0);
+    t.rows[1].cells[0].props.vmerge = VMerge::Restart;
+    t.rows[2].cells[0].props.vmerge = VMerge::Continue;
+    t.rows[3].cells[0].props.vmerge = VMerge::Continue;
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    let layout = lay(&d);
+    let rules = page_rules(&layout, 1);
+    let first = rules[0].0;
+    let red: Vec<f32> = rules.iter().filter(|r| r.1.color == top.color).map(|r| r.0).collect();
+    assert!(red.iter().all(|y| (y - first).abs() < 0.01), "only the repeated header opens with the table's top border: {rules:?}");
+    assert!(rules.iter().any(|r| r.1.color == between.color && r.0 > first + 1.0), "{rules:?}");
+}
+
+#[test]
+fn the_border_opening_a_page_counts_in_whether_the_rest_of_a_row_fits() {
+    // A row split over three pages: on page 2 its rest opens with a 12 pt top border and must still end on the page.
+    use wordcraft_doc::props::{Borders, LineSpacing};
+    let mut d = Document::from_text("");
+    let mut t = tall_rows(2, 1);
+    t.props.borders = Some(Borders { top: Some(coloured(255, 0, 0, 12.0)), ..Default::default() });
+    t.rows[1].props.cant_split = false;
+    t.rows[1].props.height = None;
+    t.rows[1].cells[0].blocks = (0..60)
+        .map(|i| {
+            let mut p = Paragraph::with_text(&format!("line {i}"), Default::default());
+            p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+            p.props.space_after = Some(0.0);
+            wordcraft_doc::para_block(p)
+        })
+        .collect();
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    let bottom = d.last_section.page_h - d.last_section.margin_bottom;
+    let layout = lay(&d);
+    assert!(layout.pages.len() >= 3);
+    for (n, page) in layout.pages.iter().enumerate() {
+        for it in &page.items {
+            if let Placed::Cell { rect, .. } = it {
+                assert!(rect.bottom() <= bottom + 0.01, "page {}: {rect:?} below {bottom}", n + 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_nested_tables_border_on_the_cells_edge_stays_where_the_row_opens_a_page() {
+    // No outer borders and no cell margins: the nested table's top border lies on its cell's top edge. Opening page
+    // 2 with the outer table's (missing) top border leaves it there.
+    use wordcraft_doc::props::Borders;
+    let cyan = coloured(0, 255, 255, 1.0);
+    let mut d = Document::from_text("");
+    let mut t = tall_rows(3, 1);
+    t.props.cell_margins = Some([0.0; 4]);
+    let mut nested = Table::new(1, 1, 400.0);
+    nested.props.style = None;
+    nested.props.cell_margins = Some([0.0; 4]);
+    nested.props.borders = Some(Borders { top: Some(cyan), ..Default::default() });
+    t.rows[2].cells[0].blocks = vec![std::sync::Arc::new(Block::Table(nested)), wordcraft_doc::para_block(Paragraph::new())];
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    let rules = page_rules(&lay(&d), 1);
+    assert!(rules.iter().any(|r| r.1.color == cyan.color), "{rules:?}");
+}
