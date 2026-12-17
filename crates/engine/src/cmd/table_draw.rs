@@ -27,7 +27,7 @@ const MIN_LINE: f32 = 6.0;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("table.draw", "Draw Table", "Insert › Tables", draw).params(
-            r#"{"page": n, "x0": pt, "y0": pt, "x1": pt, "y1": pt, "story"?: StoryRef} (a pen stroke in page points, 0-based page: a rectangle at least 12 pt each way outside any table inserts a one-cell table at the paragraph under its start in the supplied story or, by default, the caret story. A straight line inside a table splits the cells it crosses. Table stroke lookup uses the supplied story to select body or paired header/footer context and defaults to body. In the app the button turns the pen on.)"#,
+            r#"{"page": n, "x0": pt, "y0": pt, "x1": pt, "y1": pt, "story"?: StoryRef} (a pen stroke in page points, 0-based page: a rectangle at least 12 pt each way outside any table inserts a one-cell table of the rectangle's size, within existing bounds, at the paragraph under its start in the supplied story or, by default, the caret story. A straight vertical or horizontal line inside a table splits the cells it crosses. Table hit lookup uses the supplied story to select body or paired header/footer context and defaults to body. In the app the button turns the pen on.)"#,
         ),
         CommandSpec::new("table.eraser", "Eraser", "Table Layout › Draw", eraser).params(
             r#"{"page": n, "x": pt, "y": pt, "story"?: StoryRef} (an optional story selects the body or paired header/footer pointer context; omission targets the body. Removes the border between two cells within 4 pt of the point: cells that make one rectangle merge, including cells merged down the same rows; otherwise the border is hidden along the whole edge. In the app the button turns the eraser on.)"#,
