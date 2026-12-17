@@ -3109,3 +3109,54 @@ fn create_link_refuses_manual_breaks() {
         assert_eq!(s.doc.plain_text(StoryRef::Part(target)), br_str);
     }
 }
+
+/// Deleting a linked follower must leave the surviving predecessor usable for Create Link.
+#[test]
+fn deleting_linked_follower_allows_relink_and_undo() {
+    let (mut s, a, b) = create_link_fixture();
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("text.delete", &json!({})).unwrap();
+    assert!(s.doc.text_box_chains().is_empty());
+    assert!(!s.doc.parts.contains_key(&b));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("text.backspace", &json!({})).unwrap();
+    s.run("caret.set", &json!({"pos": Pos::body(0, wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+    s.run("insert.textBox", &json!({})).unwrap();
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    assert_eq!(s.doc.text_box_chains().len(), 1);
+}
+
+/// Removing a middle box keeps the rest of its chain flowing.
+#[test]
+fn deleting_middle_text_box_splices_chain() {
+    let (mut s, a, b) = create_link_fixture();
+    s.run("caret.set", &json!({"pos": Pos::body(0, 2 * wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+    let c = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.link", &json!({"target": 1})).unwrap();
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("shape.link", &json!({"target": 2})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b, c]]);
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("text.delete", &json!({})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, c]]);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.text_box_chains(), vec![vec![a, b, c]]);
+}
+
+/// An ordinary unlinked box can still be removed.
+#[test]
+fn deleting_unlinked_text_box() {
+    let (mut s, a, b) = create_link_fixture();
+    s.run("select.objects", &json!({"index": 1})).unwrap();
+    s.run("text.delete", &json!({})).unwrap();
+    assert!(s.doc.parts.contains_key(&a));
+    assert!(!s.doc.parts.contains_key(&b));
+    assert!(s.doc.text_box_chains().is_empty());
+}

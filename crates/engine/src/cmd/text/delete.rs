@@ -1,8 +1,45 @@
 use super::enter_tab::tab_indent_on;
 use super::{
-    Block, COLUMN_BREAK, CmdResult, NumRef, OBJ, PAGE_BREAK, Pos, Selection, Session, StoryRef, Value, delete_selection, delete_selection_effect,
-    sel_result,
+    Block, COLUMN_BREAK, CmdResult, NumRef, OBJ, PAGE_BREAK, Pos, Selection, Session, StoryRef, Value, delete_selection,
+    delete_selection_effect as delete_effect, sel_result,
 };
+
+/// Ordinary text deletion can remove a box anchor while its predecessor still links to it.
+/// Splice out removed followers before the session prunes stories. Cuts and tracked edits
+/// retain their existing behavior, since their anchors may return or remain in revisions.
+fn delete_text_selection_effect(s: &mut Session) -> Result<super::super::SelectionDelete, super::super::CmdError> {
+    if s.doc.settings.track_changes || !s.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox) {
+        return delete_effect(s);
+    }
+    let (a, b) = s.sel.ordered();
+    if a.story == b.story && a.path == b.path && s.doc.para_at(&a).and_then(|p| p.text.get(a.off..b.off)).is_some_and(|text| !text.contains(OBJ)) {
+        return delete_effect(s);
+    }
+    if !s.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox && p.body.next.is_some()) {
+        return delete_effect(s);
+    }
+    let before = s.doc.shown_text_boxes();
+    let effect = delete_effect(s)?;
+    let after = s.doc.shown_text_boxes();
+    for id in before.intersection(&after) {
+        let next = s.doc.parts.get(id).and_then(|p| p.body.next);
+        if let Some(next) = next.filter(|n| before.contains(n) && !after.contains(n)) {
+            let mut cursor = Some(next);
+            let mut visited = std::collections::BTreeSet::new();
+            while let Some(n) = cursor {
+                if !before.contains(&n) || after.contains(&n) || !visited.insert(n) {
+                    break;
+                }
+                cursor = s.doc.parts.get(&n).and_then(|p| p.body.next);
+            }
+            let successor = cursor.filter(|n| n != id && !visited.contains(n));
+            if let Some(part) = s.doc.parts.get_mut(id) {
+                part.body.next = successor;
+            }
+        }
+    }
+    Ok(effect)
+}
 
 pub(super) fn backspace(s: &mut Session, v: &Value) -> CmdResult {
     let r = backspace_inner(s, v)?;
@@ -64,7 +101,7 @@ fn backspace_inner(s: &mut Session, _: &Value) -> CmdResult {
     // Kept for a Backspace that changes nothing, which leaves Word's carried formatting alone.
     let kept = (s.pending.take(), s.pending_at.take());
     if !s.sel.is_collapsed() {
-        let effect = delete_selection_effect(s)?;
+        let effect = delete_text_selection_effect(s)?;
         s.set_ime_edit_outcome(crate::ImeEditOutcome {
             classified: true,
             content_changed: effect.content_changed,
@@ -109,7 +146,7 @@ fn backspace_inner(s: &mut Session, _: &Value) -> CmdResult {
                 c.note_backspace(&a, &f);
             }
             s.sel = Selection { anchor: a.clone(), focus: f };
-            let effect = delete_selection_effect(s)?;
+            let effect = delete_text_selection_effect(s)?;
             (effect.content_changed, effect.state_changed, false)
         };
         s.set_ime_edit_outcome(crate::ImeEditOutcome { classified: true, content_changed, state_changed, transformed, selection_changed: false });
@@ -199,7 +236,7 @@ fn delete_inner(s: &mut Session, _: &Value) -> CmdResult {
     s.goal_x = None;
     s.pending = None;
     if !s.sel.is_collapsed() {
-        let effect = delete_selection_effect(s)?;
+        let effect = delete_text_selection_effect(s)?;
         s.set_ime_edit_outcome(crate::ImeEditOutcome {
             classified: true,
             content_changed: effect.content_changed,
@@ -216,7 +253,7 @@ fn delete_inner(s: &mut Session, _: &Value) -> CmdResult {
         let b = Pos { off: para.next_boundary(f.off), ..f.clone() };
         let selected_bytes = b.off.saturating_sub(f.off);
         s.sel = Selection { anchor: f, focus: b };
-        let effect = delete_selection_effect(s)?;
+        let effect = delete_text_selection_effect(s)?;
         if s.doc.settings.track_changes
             && let Some(para) = s.doc.para_at(&effect.at)
         {
