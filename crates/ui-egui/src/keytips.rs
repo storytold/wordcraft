@@ -15,6 +15,7 @@ use craft::ui::contract::{Show as _, ShowContainer as _};
 use craft::ui::display::Text;
 use craft::ui::popover::Popover;
 use craft::ui::runtime::env::Label;
+use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::runtime::inspect::{self, Recorded};
 use egui::{Rect, Ui};
 
@@ -35,16 +36,15 @@ pub(crate) fn backstage_region() -> egui::Id {
     egui::Id::unique("wc_keytips_backstage_region")
 }
 
-/// Per-context map of ribbon `menu_button` widget ids to the command id each opens a menu for,
-/// so [`Keytips`] places badges on menu buttons without binding them to fire on pointer click.
-fn menu_buttons_id() -> egui::Id {
+/// Per-context map for ribbon menus and fields whose pointer action differs from their KeyTip.
+fn control_commands_id() -> egui::Id {
     egui::Id::unique("wc_keytips_menu_buttons")
 }
 
-/// Records (or clears) the command id associated with a ribbon `menu_button` widget id so
+/// Records (or clears) the command id associated with a ribbon widget so
 /// [`show`] can attach `CommandRef` to its inspected element for language-independent badge placement.
-pub(crate) fn note_menu_button(ctx: &egui::Context, widget_id: egui::Id, command_id: Option<&str>) {
-    let existing = ctx.data(|d| d.get_temp::<Arc<HashMap<egui::Id, CommandRef>>>(menu_buttons_id()));
+pub(crate) fn note_control(ctx: &egui::Context, widget_id: egui::Id, command_id: Option<&str>) {
+    let existing = ctx.data(|d| d.get_temp::<Arc<HashMap<egui::Id, CommandRef>>>(control_commands_id()));
     let unchanged = match (&existing, command_id) {
         (Some(map), Some(id)) => map.get(&widget_id).is_some_and(|cmd| cmd.id == id && cmd.params.is_null()),
         (Some(map), None) => !map.contains_key(&widget_id),
@@ -55,7 +55,7 @@ pub(crate) fn note_menu_button(ctx: &egui::Context, widget_id: egui::Id, command
         return;
     }
     ctx.data_mut(|d| {
-        let mut map = d.get_temp::<Arc<HashMap<egui::Id, CommandRef>>>(menu_buttons_id()).map(|a| (*a).clone()).unwrap_or_default();
+        let mut map = d.get_temp::<Arc<HashMap<egui::Id, CommandRef>>>(control_commands_id()).map(|a| (*a).clone()).unwrap_or_default();
         match command_id {
             Some(id) => {
                 map.insert(widget_id, CommandRef::new(id));
@@ -64,14 +64,13 @@ pub(crate) fn note_menu_button(ctx: &egui::Context, widget_id: egui::Id, command
                 map.remove(&widget_id);
             }
         }
-        d.insert_temp(menu_buttons_id(), Arc::new(map));
+        d.insert_temp(control_commands_id(), Arc::new(map));
     });
 }
 
-/// Attaches noted `menu_button` commands to uncommanded root elements of a ribbon `Recorded`
-/// snapshot so `craft::menu::Keytips` places badges on menu buttons regardless of translation.
-fn with_menu_commands(ctx: &egui::Context, recorded: Arc<Recorded>) -> Arc<Recorded> {
-    let Some(commands) = ctx.data(|d| d.get_temp::<Arc<HashMap<egui::Id, CommandRef>>>(menu_buttons_id())) else {
+/// Attaches the recorded commands to uncommanded roots so their badges work in every language.
+fn with_control_commands(ctx: &egui::Context, recorded: Arc<Recorded>) -> Arc<Recorded> {
+    let Some(commands) = ctx.data(|d| d.get_temp::<Arc<HashMap<egui::Id, CommandRef>>>(control_commands_id())) else {
         return recorded;
     };
     if commands.is_empty() || !recorded.elements.iter().any(|e| e.part.is_none() && e.command.is_none() && commands.contains_key(&e.id)) {
@@ -231,6 +230,8 @@ fn controls(tab: &str) -> Vec<Control> {
             c("Cut", "edit.cut"),
             c("Copy", "edit.copy"),
             c("Format Painter", "edit.formatPainter"),
+            c("Font", "ui.focusFont"),
+            c("Font Size", "ui.focusFontSize"),
             c("Bold", "format.bold"),
             c("Italic", "format.italic"),
             m("Underline", "format.underline"),
@@ -478,7 +479,11 @@ impl KeytipCache {
         let mut out: Vec<KeytipControl<'static>> = controls(tab)
             .into_iter()
             .map(|control| {
-                let letters = shortcut_letter(app, &control.command.id).and_then(ascii_upper_str);
+                let letters = match control.command.id.as_str() {
+                    "ui.focusFont" => Some("FF"),
+                    "ui.focusFontSize" => Some("FS"),
+                    id => shortcut_letter(app, id).and_then(ascii_upper_str),
+                };
                 KeytipControl::new(control.command, control.tip, letters)
             })
             .collect();
@@ -572,8 +577,15 @@ pub(crate) fn show(ui: &mut Ui, app: &mut WordApp, ribbon: &RibbonOutput<String>
     };
 
     let mut places: Vec<Arc<Recorded>> = Vec::new();
-    let patch_menu_places = enabled && (app.keytips_active || !ctx.input(|i| i.events.is_empty()));
-    places.extend(ribbon.controls.clone().map(|recorded| if patch_menu_places { with_menu_commands(&ctx, recorded) } else { recorded }));
+    let patch_control_places = app.chrome.font_focus.is_some() || (enabled && (app.keytips_active || !ctx.input(|i| i.events.is_empty())));
+    places.extend(ribbon.controls.clone().map(|recorded| if patch_control_places { with_control_commands(&ctx, recorded) } else { recorded }));
+    // Closing KeyTips remounts the ribbon in its memoised slot, so the badge's old widget id
+    // can be stale. Use this pass's ribbon record, never the selection toolbar's font fields.
+    if let Some(command) = app.chrome.font_focus.take()
+        && let Some(field) = places.iter().flat_map(|r| &r.elements).find(|e| e.command.as_ref() == Some(&command) && e.rect.is_positive())
+    {
+        focus::request(&ctx, FocusTarget::Id(field.id));
+    }
     places.extend(inspect::recorded(&ctx, qat_region()));
     places.extend(inspect::recorded(&ctx, search_region()));
     if app.ui.backstage {

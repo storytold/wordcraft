@@ -492,7 +492,7 @@ fn fast_backstage_harness(a: WordApp) -> egui_kittest::Harness<'static, WordApp>
     h
 }
 
-fn activate_and_file(h: &mut egui_kittest::Harness<'static, WordApp>, use_alt: bool) {
+fn activate(h: &mut egui_kittest::Harness<'static, WordApp>, use_alt: bool) {
     if use_alt && !cfg!(target_os = "macos") {
         let alt = egui::Modifiers { alt: true, ..Default::default() };
         h.input_mut().events.extend([key_event(egui::Key::AltLeft, true, egui::Modifiers::NONE), egui::Event::ModifiersChanged(alt)]);
@@ -504,7 +504,10 @@ fn activate_and_file(h: &mut egui_kittest::Harness<'static, WordApp>, use_alt: b
         crate::test_harness::frame(h);
     }
     assert!(h.state().keytips_active, "activating keytips shows tab badges");
+}
 
+fn activate_and_file(h: &mut egui_kittest::Harness<'static, WordApp>, use_alt: bool) {
+    activate(h, use_alt);
     h.input_mut().events.extend([key_event(egui::Key::F, true, egui::Modifiers::NONE), egui::Event::Text("f".into())]);
     crate::test_harness::frames(h, 2);
     assert!(h.state().ui.backstage, "F opens the Backstage");
@@ -826,6 +829,59 @@ fn keytips_option_persists() {
     assert!(b.ui.keytips_enabled, "older preferences retain enabled KeyTips");
 }
 
+fn press_keytip_seq(h: &mut egui_kittest::Harness<'static, WordApp>, seq: &str) {
+    for ch in seq.chars() {
+        let name = ch.to_ascii_uppercase().to_string();
+        let key = egui::Key::from_name(&name).unwrap();
+        let text = ch.to_ascii_lowercase().to_string();
+        h.input_mut().events.extend([key_event(key, true, egui::Modifiers::NONE), egui::Event::Text(text)]);
+        crate::test_harness::frame(h);
+    }
+}
+
+/// #3092: Alt, H shows badges on the Home font fields. Their letters go to KeyTips,
+/// then the focused box takes the edit without replacing the selected text.
+#[test]
+fn home_font_keytips_focus_the_boxes_and_format_the_selection() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{By, Queryable as _};
+    use serde_json::json;
+
+    let mut a = app();
+    a.font_catalog = Some(crate::test_harness::fixed_catalog());
+    a.run("text.insert", json!({"text": "Selected text"})).unwrap();
+    a.run("select.all", json!({})).unwrap();
+    let selection = a.session.sel.clone();
+    let mut h = harness(a);
+    for (badge, name, value) in [("FF", "Font", "Source Sans 3"), ("FS", "Font Size", "18")] {
+        activate(&mut h, badge == "FF");
+        press_keytip_seq(&mut h, "H");
+        crate::test_harness::frames(&mut h, 2);
+        let rect = h.get_by_role_and_label(Role::ComboBox, name).rect();
+        let painted = painted_text_rects(&h.output().shapes);
+        assert!(painted.iter().any(|(text, r)| text == badge && rect.expand(8.0).contains(r.center())), "{badge} over {name}");
+        press_keytip_seq(&mut h, badge);
+        crate::test_harness::frames(&mut h, 2);
+        // The mini toolbar may now show a second box with the same name.
+        assert!(
+            h.get_all(By::new().role(Role::ComboBox).label(name)).any(|n| rect.contains(n.rect().center()) && n.is_focused()),
+            "{name} on Home has the keyboard"
+        );
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        crate::test_harness::frames(&mut h, 2);
+        h.event(egui::Event::Text(value.into()));
+        crate::test_harness::frames(&mut h, 2);
+        h.key_press(egui::Key::Enter);
+        crate::test_harness::frames(&mut h, 3);
+        assert!(h.state().canvas.focused(&h.ctx));
+        assert_eq!(h.state().session.sel, selection);
+    }
+    let state = wordcraft_engine::cmd::format::cached_state(&h.state().session);
+    assert_eq!(state["font"], "Source Sans 3");
+    assert_eq!(state["size"].as_f64(), Some(18.0));
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Selected text");
+}
+
 /// After idle frames populate the keytip cache on Home, switching tabs updates the active tab's
 /// keytips so Insert badges run Insert commands and switching back to Home runs Home commands.
 #[test]
@@ -842,15 +898,6 @@ fn keytips_update_controls_when_switching_tabs() {
             .find(|(c, _)| c.command.id == command_id)
             .map(|(_, badge)| badge)
             .expect("command has a keytip badge on its tab")
-    };
-    let press_keytip_seq = |h: &mut egui_kittest::Harness<'static, WordApp>, seq: &str| {
-        for ch in seq.chars() {
-            let name = ch.to_ascii_uppercase().to_string();
-            let key = egui::Key::from_name(&name).unwrap();
-            let text = ch.to_ascii_lowercase().to_string();
-            h.input_mut().events.extend([key_event(key, true, egui::Modifiers::NONE), egui::Event::Text(text)]);
-            crate::test_harness::frame(h);
-        }
     };
 
     let mut h = harness(app());
