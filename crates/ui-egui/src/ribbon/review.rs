@@ -239,6 +239,13 @@ pub(super) fn help(row: &mut RibbonRow<'_>, _app: &mut WordApp) {
             .icon(IconId::new("update"))
             .arrangement(Arrangement::Stacked)
             .show(ui);
+        if _app.services.system_information {
+            Button::command(CommandRef::with_params("ui.dialog", json!({"name": "systemInformation"})))
+                .label(tl!("Copy System Information").to_string())
+                .icon(IconId::new("properties"))
+                .arrangement(Arrangement::Stacked)
+                .show(ui);
+        }
         Button::command(CommandRef::new("ui.discord"))
             .label(tl!("Community\nDiscord").to_string())
             .icon(IconId::new("discord"))

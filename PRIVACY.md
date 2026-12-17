@@ -22,6 +22,15 @@ Saved documents can contain author names and other information, for example in c
 
 ## Network requests and sharing
 
+On desktop, **Help → Copy System Information** opens a preview only when you
+select it. It gathers the app version and build identifier, OS and architecture,
+CPU and memory information where supported, and the active graphics adapter and
+backend when available. Unavailable fields are shown as Unknown. The preview
+does not read documents or logs or include user names, file paths, account
+details, or machine identifiers. Selecting **Copy** places the displayed report
+on the clipboard. Closing the preview leaves the clipboard unchanged. The
+preview does not send the report over the network.
+
 Stable desktop builds with update checks enabled check in the background at startup and from **Help → Check for Updates**. WordCraft 0.13.2 uses GitHub's releases API and may fall back to the public release page and checksum file on GitHub. Newer stable builds check the signed release catalog and its signature on `getartcraft.com` first, and can fall back to GitHub release information.
 
 These HTTPS requests can expose normal connection information, such as your IP address and an app-identifying user-agent, to the server they contact. They do not send document contents, recent file paths, author names or initials, dictionary entries, preferences, or local diagnostic logs. Choosing to download an update also makes a network request. See [GitHub's privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) for GitHub's handling of requests.
