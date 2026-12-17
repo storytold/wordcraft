@@ -220,3 +220,55 @@ fn a_joined_first_line_aligns_when_its_word_moves_below_the_shared_line() {
         }
     }
 }
+
+#[test]
+fn numbered_bidirectional_text_after_a_hidden_mark_keeps_its_label() {
+    use wordcraft_doc::props::NumRef;
+
+    for cell in [false, true] {
+        let path = |i: u32| if cell { Path(vec![0, 0, 0, i]) } else { Path::top(i as usize) };
+        let make = |text: &str, hidden: bool| {
+            let mut d = Document::from_text(&format!("Alpha\n{text}\nAfter"));
+            let num = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+            for i in 0..3 {
+                let p = d.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+                p.props.numbering = Some(NumRef { num, level: 0 });
+                p.props.bidi = Some(false);
+            }
+            d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark.hidden = Some(hidden);
+            if cell {
+                in_cell(&mut d);
+            }
+            lay(&d)
+        };
+        let label = |l: &DocLayout, i| {
+            l.pages
+                .iter()
+                .flat_map(|p| &p.items)
+                .find_map(|it| match it {
+                    Placed::Lines { story: StoryRef::Body, path: at, para, .. } if *at == path(i) => {
+                        Some(para.label.as_ref().map(|label| label.text.clone()))
+                    }
+                    _ => None,
+                })
+                .expect("paragraph is laid out")
+        };
+        let pos = |i| Pos::new(StoryRef::Body, path(i), 0);
+        for text in ["שלום עולם", "abc שלום"] {
+            let joined = make(text, true);
+            let separate = make(text, false);
+            let before = joined.caret(&pos(0)).unwrap();
+            let after = joined.caret(&pos(1)).unwrap();
+            assert!(after.top > before.top + 1.0, "bidirectional text stays on its own line (cell {cell})");
+            assert!(label(&joined, 1).is_some(), "the incoming number is visible (cell {cell})");
+            assert_eq!(label(&joined, 1), label(&separate, 1));
+            assert_eq!(label(&joined, 2), label(&separate, 2), "the following number is unchanged");
+        }
+        let ltr = make("Beta", true);
+        let before = ltr.caret(&pos(0)).unwrap();
+        let after = ltr.caret(&pos(1)).unwrap();
+        assert!((after.top - before.top).abs() < 1.0, "plain LTR text still shares the line (cell {cell})");
+        assert!(label(&ltr, 1).is_none(), "the shared line still suppresses its number");
+        assert_eq!(label(&ltr, 2), label(&make("Beta", false), 2));
+    }
+}
