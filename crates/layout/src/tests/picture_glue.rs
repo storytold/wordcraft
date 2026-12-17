@@ -140,22 +140,10 @@ fn clusters(pattern: &str) -> Vec<para::Cluster> {
                 '_' => (para::ClKind::Space, 3.0, 0.0),
                 _ => (para::ClKind::Text, 6.0, 0.0),
             };
-            para::Cluster {
-                start: i,
-                end: i + 1,
-                adv,
-                kind,
-                style: 0,
-                g0: 0,
-                g1: 0,
-                break_after: true,
-                obj_h,
-                obj_d: 0.0,
-                run_h: 0.0,
-                dot: false,
-                kern: 0.0,
-                font_notice: 0,
-            }
+            // `for_test` also sets the fields this module can't see (the Thai emergency break, off).
+            let mut c = para::Cluster::for_test(kind, adv, true);
+            (c.start, c.end, c.g1, c.obj_h) = (i, i + 1, 0, obj_h);
+            c
         })
         .collect()
 }
