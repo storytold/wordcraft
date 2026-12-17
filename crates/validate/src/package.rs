@@ -2904,9 +2904,7 @@ fn plan_twins<'a>(bytes: &'a [u8], zip: &zip::ZipArchive<Cursor<&[u8]>>, dir: &C
     // The singleton is shorter than the original, so the reader's footer search of its tail reaches
     // bytes the original's search did not (an embedded archive's footer). The singleton's directory
     // is undisputed only if that tail holds the one plain footer, as the original's did.
-    if plain_footer(&canonical_tail(bytes, dir, &groups, &order)?).is_none() {
-        return None;
-    }
+    plain_footer(&canonical_tail(bytes, dir, &groups, &order)?)?;
     let directory =
         CentralDirectory { start: dir.start, consistent: true, names, decoded_names, total: u64::try_from(zip.len()).ok()?, truncated: false };
     Some(TwinPlan { counts, read_order: order, directory })
