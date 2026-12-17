@@ -42,7 +42,29 @@ fn launcher_profile_flag(args: &[OsString]) -> bool {
 /// Run the CLI on its arguments (without the program name), writing results to `out` and diagnostics to `err`.
 /// Returns the process exit code: 0 on success, 1 when a command failed, 2 for a usage error. Help and the version go
 /// to `out`, exit 0.
+///
+/// This is the entry point for a host that runs the CLI in its own process. It leaves the process's shared state to the
+/// host: the language-pack store is not set up (see [`run_program`]), and `mcp` is refused, since an MCP server confines
+/// the whole process to its roots for good. Run it as `wordcraft-cli mcp` in a process of its own.
 pub fn run<I, T>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    execute(args, out, err, false)
+}
+
+/// The `wordcraft-cli` program, as [`run`] for the binary: this process is the CLI's own, so it sets up the CLI's
+/// language-pack store and may serve `mcp`, which confines the whole process to its roots.
+pub fn run_program<I, T>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    execute(args, out, err, true)
+}
+
+fn execute<I, T>(args: I, out: &mut dyn Write, err: &mut dyn Write, program: bool) -> i32
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
@@ -57,9 +79,10 @@ where
         Ok(cli) => cli,
         Err(e) => {
             let to: &mut dyn Write = if e.use_stderr() { err } else { out };
-            if let Err(write_error) = write!(to, "{}", e.render()) {
-                // Help and the version are the output itself: when they can't be written, that is a failure.
-                // A usage error keeps its status 2 whatever happens to stderr.
+            // Help and the version are the output itself: when they can't be written or flushed, that is a failure.
+            // A usage error keeps its status 2 whatever happens to stderr.
+            let written = write!(to, "{}", e.render()).and_then(|()| to.flush());
+            if let Err(write_error) = written {
                 if e.exit_code() == 0 && write_error.kind() != std::io::ErrorKind::BrokenPipe {
                     return 1;
                 }
@@ -67,12 +90,21 @@ where
             return e.exit_code();
         }
     };
+    if !program && matches!(cli.command, args::Command::Mcp(_)) {
+        let _ = writeln!(
+            err,
+            "error: mcp runs only as wordcraft-cli's own process (`wordcraft-cli mcp`): it confines the whole process to its roots, which a host's other work must not share"
+        );
+        return 2;
+    }
     let mut io = Io { out, err };
-    // Language packs installed in the suite's font store are used; `proof.installPack` installs
-    // only while the person has turned downloading on in the app.
-    wordcraft_engine::packs::use_font_store(false);
-    if let Some(source) = wordcraft_engine::packs::index_override() {
-        errln!(io, "Language packs come from a test source: {source}");
+    if program {
+        // Language packs installed in the suite's font store are used; `proof.installPack` installs
+        // only while the person has turned downloading on in the app.
+        wordcraft_engine::packs::use_font_store(false);
+        if let Some(source) = wordcraft_engine::packs::index_override() {
+            errln!(io, "Language packs come from a test source: {source}");
+        }
     }
     match commands::dispatch(cli.command, &mut io) {
         Ok(code) => i32::from(code),

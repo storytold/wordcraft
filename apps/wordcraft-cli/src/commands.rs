@@ -485,6 +485,10 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
     if a.strict && !to_png && !to_pdf {
         return Err(CliError::Usage("convert: --strict needs a .pdf or .png output".into()));
     }
+    // `--format` names a kind of .xml file only: any other output would ignore it or refuse it after the input was read.
+    if a.format.is_some() && !lower_output.ends_with(".xml") {
+        return Err(CliError::Usage("convert: --format needs an .xml output".into()));
+    }
     let password = password_from(&a.open)?;
     let mut s = open(&a.input, password.as_deref())?;
     if a.update_fields {
@@ -566,27 +570,41 @@ fn load_run_script(path: Option<&Path>) -> Result<Option<script::Script>> {
     path.map(|p| script::load(p).map_err(engine_error)).transpose()
 }
 
-/// Prints one command's result under `--print`. `Ok(false)` when stdout has closed: the run goes on, so its saves
-/// still happen, and nothing more is printed.
-fn print_result(io: &mut Io, id: &str, result: &Value) -> Result<bool> {
-    match write_stdout(io, |o| writeln!(o, "{id}: {result}")) {
-        Ok(()) => Ok(true),
-        Err(CliError::StdoutClosed) => Ok(false),
-        Err(e) => Err(e),
+/// What a `run` writes to stdout: its `--print` results and its save confirmations. Once stdout stops taking them they
+/// are dropped, and nothing more is written there. A closed stdout ends them quietly; another write failure is kept and
+/// returned after the run's saves, so stdout trouble never skips a save.
+#[derive(Default)]
+struct RunOutput {
+    stopped: bool,
+    failure: Option<CliError>,
+}
+
+impl RunOutput {
+    fn write(&mut self, io: &mut Io, write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>) {
+        if self.stopped {
+            return;
+        }
+        match write_stdout(io, write) {
+            Ok(()) => {}
+            Err(CliError::StdoutClosed) => self.stopped = true,
+            Err(e) => {
+                self.stopped = true;
+                self.failure.get_or_insert(e);
+            }
+        }
     }
 }
 
-/// A result under `--print` is printed while stdout is open (`printing` turns false once it closes; the commands and
-/// saves still run). Without `--print`, a command's `warning` goes to stderr.
-fn report_run_result(io: &mut Io, printing: &mut bool, id: &str, result: &Value, print: bool) -> Result<()> {
+/// A command's result under `--print` goes to stdout while it is open. Without `--print`, a command's `warning` goes to
+/// stderr.
+fn report_run_result(io: &mut Io, out: &mut RunOutput, id: &str, result: &Value, print: bool) {
     if !print {
         if let Some(warning) = result.get("warning").and_then(Value::as_str) {
             errln!(io, "wordcraft-cli: warning: {}", escape_text(warning, false));
         }
-    } else if *printing {
-        *printing = print_result(io, id, result)?;
+    } else {
+        out.write(io, |o| writeln!(o, "{id}: {result}"));
     }
-    Ok(())
 }
 
 fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
@@ -596,7 +614,6 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
         return Err(CliError::Usage("run: --save requires a path".into()));
     }
     let cli_saves = a.save.iter().map(|p| unicode(p).map(str::to_owned)).collect::<Result<Vec<String>>>()?;
-    let password = password_from(&a.open)?;
     let script = load_run_script(a.script.as_deref())?;
     // A source named on the command line wins over both of the script's.
     let (mut from_file, mut from_template) = (a.file.clone(), a.template.clone());
@@ -605,7 +622,8 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
         from_template = script.as_ref().and_then(|loaded| loaded.template.clone());
     }
     let mut s = match (from_file, from_template) {
-        (Some(f), _) => open(&f, password.as_deref())?,
+        // The password is read only for a document that is opened: a template run never uses it.
+        (Some(f), _) => open(&f, password_from(&a.open)?.as_deref())?,
         // Both go through `file.new`, which puts a blank document on the region's paper (#3152).
         // `file.new` opens beside the session's first document, which is then closed: the
         // run starts with one open document.
@@ -621,21 +639,22 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     if let Some(name) = &a.author {
         set_author(&mut s, name).map_err(CliError::Failed)?;
     }
-    // Results are printed while stdout is open; once it closes, the commands and saves still run.
-    let mut printing = a.print;
+    // Results are printed while stdout is open; once it stops taking them, the commands and saves still run.
+    let mut stdout = RunOutput::default();
     for (n, (id, params)) in script.iter().flat_map(|c| c.commands.iter()).enumerate() {
         let r = s.run(id, params).map_err(|e| engine_error(format!("command {} ({id}): {e}", n + 1)))?;
-        report_run_result(io, &mut printing, id, &r, a.print)?;
+        report_run_result(io, &mut stdout, id, &r, a.print);
     }
     for args::Cmd { id, params } in &a.cmds {
         let r = s.run(id, params).map_err(|e| engine_error(format!("{id}: {e}")))?;
-        report_run_result(io, &mut printing, id, &r, a.print)?;
+        report_run_result(io, &mut stdout, id, &r, a.print);
     }
     // The script's saves come first, then the command line's, in the order given.
     let mut outputs: Vec<String> = script.iter().flat_map(|c| c.save.iter().cloned()).collect();
     outputs.extend(cli_saves);
-    // Each output's folder and type are checked before any save runs. A write can still fail after an earlier one
-    // has saved, so the outputs are not all-or-nothing: the error names the output, and earlier saves stay.
+    // Before any save runs, each output's folder and type are checked, and a non-PNG output is serialized once. That
+    // does not test that the folder is writable, so a save can still fail after an earlier output has been written. The
+    // error then names the output that failed; the saves that completed stay, and their confirmations are on stdout.
     for out in &outputs {
         let parent = Path::new(out).parent().filter(|p| !p.as_os_str().is_empty());
         if let Some(p) = parent.filter(|p| !p.is_dir()) {
@@ -661,14 +680,14 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
         } else {
             s.run("file.save", &json!({"path": out, "copy": plain_copy(&out)}))
         };
-        r.map_err(engine_error)?;
+        r.map_err(|e| engine_error(format!("{out}: {e}")))?;
         // The confirmation is a result, so it goes to stdout. A reader that hung up only loses it; the remaining saves run.
-        match write_stdout(io, |w| writeln!(w, "wrote {}", escape_output_path(&out))) {
-            Ok(()) | Err(CliError::StdoutClosed) => {}
-            Err(e) => return Err(e),
-        }
+        stdout.write(io, |w| writeln!(w, "wrote {}", escape_output_path(&out)));
     }
-    Ok(())
+    match stdout.failure {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 fn commands(a: JsonArgs, io: &mut Io) -> Result<()> {

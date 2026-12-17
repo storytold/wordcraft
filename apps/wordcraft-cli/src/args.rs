@@ -333,22 +333,31 @@ pub fn command() -> clap::Command {
 pub(crate) fn parse(args: &[OsString]) -> Result<Cli, clap::Error> {
     let matches = Cli::command().try_get_matches_from(std::iter::once(OsString::from("wordcraft-cli")).chain(args.iter().cloned()))?;
     let mut cli = Cli::from_arg_matches(&matches)?;
-    if let Some((name, sub)) = matches.subcommand() {
-        password_precedence(&mut cli.command, sub, name);
+    if let Some((_, sub)) = matches.subcommand() {
+        password_precedence(&mut cli.command, sub)?;
     }
     Ok(cli)
 }
 
 /// `--password`, `--password-file`, then `WORDCRAFT_PASSWORD`: a password file named on the command line beats the
-/// variable, which clap would otherwise read into `--password`.
-fn password_precedence(command: &mut Command, sub: &ArgMatches, _name: &str) {
+/// variable, which clap would otherwise read into `--password`. A password typed on the command line that isn't valid
+/// Unicode is a usage error here, before anything runs; the variable's value is only refused where it is used.
+fn password_precedence(command: &mut Command, sub: &ArgMatches) -> Result<(), clap::Error> {
     let open = match command {
         Command::Convert(a) => &mut a.open,
         Command::Info(a) | Command::Text(a) | Command::Inspect(a) => &mut a.open,
         Command::Render(a) => &mut a.open,
         Command::Run(a) => &mut a.open,
-        _ => return,
+        _ => return Ok(()),
     };
+    if sub.value_source("password") == Some(clap::parser::ValueSource::CommandLine) && open.password.as_deref().is_some_and(|p| p.to_str().is_none())
+    {
+        // Never names the value.
+        return Err(clap::Error::raw(
+            clap::error::ErrorKind::InvalidValue,
+            "--password: the password is not valid Unicode; use --password-file for it",
+        ));
+    }
     let from_env = sub.value_source("password") == Some(clap::parser::ValueSource::EnvVariable);
     if from_env && open.password_file.is_some() {
         open.password = None;
@@ -357,4 +366,5 @@ fn password_precedence(command: &mut Command, sub: &ArgMatches, _name: &str) {
     if from_env && open.password.as_deref().is_some_and(|p| p.is_empty()) {
         open.password = None;
     }
+    Ok(())
 }

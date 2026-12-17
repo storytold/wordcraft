@@ -20,7 +20,7 @@ impl std::fmt::Display for Fail {
 /// Run the whole CLI in this process, as the binary does.
 fn exec<S: AsRef<OsStr>>(args: &[S]) -> (i32, String, String) {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = crate::run(args.iter().map(|a| a.as_ref().to_owned()), &mut out, &mut err);
+    let code = crate::run_program(args.iter().map(|a| a.as_ref().to_owned()), &mut out, &mut err);
     (code, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
 }
 
@@ -317,6 +317,100 @@ fn a_closed_stdout_ends_quietly_and_other_write_errors_fail() {
     assert_eq!(crate::run(["--version"], &mut Closed(std::io::ErrorKind::PermissionDenied), &mut err), 1);
     assert_eq!(crate::run(["--version"], &mut Closed(std::io::ErrorKind::BrokenPipe), &mut err), 0);
     assert_eq!(crate::run(["frobnicate"], &mut Vec::new(), &mut Closed(std::io::ErrorKind::PermissionDenied)), 2);
+}
+
+/// Help and the version are flushed before the exit status is given: a buffered writer that accepts the text and then
+/// fails to flush it is a failure, not a success.
+#[test]
+fn help_and_version_that_fail_to_flush_are_failures() {
+    struct FlushFails(std::io::ErrorKind);
+    impl Write for FlushFails {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(self.0.into())
+        }
+    }
+    let mut err = Vec::new();
+    assert_eq!(crate::run(["--version"], &mut FlushFails(std::io::ErrorKind::PermissionDenied), &mut err), 1);
+    assert_eq!(crate::run(["--version"], &mut FlushFails(std::io::ErrorKind::BrokenPipe), &mut err), 0);
+    assert_eq!(crate::run(["frobnicate"], &mut FlushFails(std::io::ErrorKind::PermissionDenied), &mut err), 2);
+}
+
+/// A password typed on the command line that isn't valid Unicode is a usage error, before the document is opened.
+#[cfg(unix)]
+#[test]
+fn a_non_unicode_command_line_password_is_a_usage_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let password = OsStr::from_bytes(b"pass\xff");
+    let (code, out, err) = exec(&[OsStr::new("info"), OsStr::new("/nonexistent/doc.docx"), OsStr::new("--password"), password]);
+    assert_eq!((code, out.as_str()), (2, ""), "{err}");
+    assert!(err.starts_with("error: --password"), "{err}");
+    // The value's bytes never reach the diagnostic (it would print as U+FFFD here).
+    assert!(!err.contains('\u{fffd}'), "the password reached the diagnostic: {err}");
+}
+
+/// `--format` names a kind of .xml file: any other output is a usage error, before the input is opened (the input here
+/// does not exist, which would otherwise be a file error).
+#[test]
+fn convert_format_needs_an_xml_output() {
+    for output in ["out.pdf", "out.png", "out.docx"] {
+        let err = usage(&["convert", "/nonexistent/doc.docx", output, "--format", "flatopc"]);
+        assert!(err.contains("--format needs an .xml output"), "{output}: {err}");
+    }
+}
+
+/// The library entry point leaves MCP to its own process: an MCP server confines the whole process for good, so a host
+/// that calls `run` gets a usage error instead, and nothing is confined.
+#[test]
+fn the_embedded_entry_point_refuses_mcp() {
+    let scratch = Scratch::new("embedded-mcp");
+    let root = scratch.0.to_string_lossy().into_owned();
+    let mut err = Vec::new();
+    let code = crate::run(
+        ["mcp", "--headless", "--automation-read-root", root.as_str(), "--automation-write-root", root.as_str()],
+        &mut Vec::new(),
+        &mut err,
+    );
+    assert_eq!(code, 2, "{}", String::from_utf8_lossy(&err));
+    assert!(String::from_utf8_lossy(&err).contains("mcp runs only as wordcraft-cli's own process"));
+}
+
+/// A reader that hangs up on the first result still gets the saves: no later confirmation reaches the writer (which would
+/// fail here) and every output is written.
+#[test]
+fn run_print_saves_everything_after_stdout_closes_and_keeps_the_status() {
+    struct BrokenThenDenied(usize);
+    impl Write for BrokenThenDenied {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += 1;
+            if self.0 == 1 { Err(std::io::ErrorKind::BrokenPipe.into()) } else { Err(std::io::ErrorKind::PermissionDenied.into()) }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let dir = script_dir("print-closed-saves");
+    let input = dir.join("in.docx");
+    run(&args(&["run", "--template", "sample", "--save", &input.to_string_lossy()])).unwrap();
+    let (first, second) = (dir.join("first.docx"), dir.join("second.docx"));
+    let mut err = Vec::new();
+    let argv = args(&[
+        "run",
+        "--file",
+        &input.to_string_lossy(),
+        "--print",
+        "--cmd",
+        "caret.docEnd",
+        "--save",
+        &first.to_string_lossy(),
+        "--save",
+        &second.to_string_lossy(),
+    ]);
+    let code = crate::run(argv, &mut BrokenThenDenied(0), &mut err);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    assert!(first.is_file() && second.is_file(), "a save was skipped");
 }
 
 #[test]

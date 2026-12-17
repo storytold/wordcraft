@@ -29,3 +29,25 @@ fn the_password_variable_value_is_hidden_in_help() {
     assert!(stdout.contains("WORDCRAFT_PASSWORD"), "{stdout}");
     assert!(!stdout.contains("from-env"), "the variable's value reached the help: {stdout}");
 }
+
+/// A variable that isn't valid Unicode is refused only where a password is used: a run that opens no document never reads
+/// it, so it saves the blank document as it would with no variable.
+#[cfg(unix)]
+#[test]
+fn a_non_unicode_variable_is_read_only_when_a_document_is_opened() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = std::env::temp_dir().join(format!("wc-cli-password-env-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("blank.docx");
+    let blank = cli()
+        .args(["run", "--template", "blank", "--save"])
+        .arg(&out)
+        .env("WORDCRAFT_PASSWORD", std::ffi::OsStr::from_bytes(b"pass\xff"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&blank.stderr);
+    assert!(blank.status.success(), "status {:?}, stderr: {stderr}", blank.status);
+    assert!(out.is_file(), "{} was not saved: {stderr}", out.display());
+    let _ = std::fs::remove_dir_all(&dir);
+}
