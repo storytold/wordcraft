@@ -97,8 +97,8 @@ mod tests {
     use super::*;
     use crate::packs::{Backend, FixedBackend};
 
-    /// Tests that set the process-wide backend take turns.
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Tests that set the process-wide backend or packs directory share the dictionary test lock.
+    use crate::custom_dict::DICT_TEST_LOCK as LOCK;
 
     /// Puts the process back to no backend and no background thread when dropped, even when
     /// the test panicked.
