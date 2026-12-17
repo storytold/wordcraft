@@ -121,14 +121,140 @@ fn background_at_caret_follows_gradient_and_pattern_fills() {
     d.settings.page_gradient = None;
     d.settings.page_pattern =
         Some(wordcraft_doc::PagePattern { preset: "pct50".into(), fore: Rgb::BLACK, back: Rgb(0x33, 0x66, 0x99), transparency: 50.0 });
-    let p = background_at(&d, &page, &light, 72.0, 72.0);
+    // (79, 73.5) is inside an unmarked cell of the 8-point tile; (72, 72) sits on the tile's
+    // seam, where the nine samples straddle cells.
+    let p = background_at(&d, &page, &light, 79.0, 73.5);
     // The back colour at half transparency over white: each channel halfway to 255.
     assert_eq!(p, Rgb(0x99, 0xB3, 0xCC), "the pattern back over the paper: {p:?}");
+    // A marked cell takes the foreground: black at half transparency over white.
+    let f = background_at(&d, &page, &light, 3.0, 2.4);
+    assert_eq!(f, Rgb(0x80, 0x80, 0x80), "the pattern's marks are sampled too: {f:?}");
     // Read Mode's paper replaces the fill, so the caret contrasts against the reading paper.
     let reading = RenderOptions { read_paper: Some(SEPIA_PAPER), ..Default::default() };
     assert_eq!(background_at(&d, &page, &reading, 72.0, 72.0), SEPIA_PAPER, "Read Mode's paper hides the pattern");
     d.settings.page_pattern = None;
     assert_eq!(background_at(&d, &page, &light, 72.0, 72.0), Rgb(0x10, 0x10, 0x40), "clearing the fill shows the page colour");
+}
+
+/// A gradient the raster cannot draw (fewer than two finite-position stops) leaves the page
+/// colour showing, as the PDF leaves it, instead of dropping it to paper white.
+#[test]
+fn a_gradient_that_cannot_paint_leaves_the_page_colour() {
+    use wordcraft_doc::fill::{Gradient, GradientFlip, GradientKind};
+    use wordcraft_doc::wordart::GradStop;
+    let mut d = Document::from_text("Hello WordCraft");
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = l.pages[0].clone();
+    let opts = RenderOptions::default();
+    d.settings.page_color = Some(Rgb(255, 0, 0));
+    d.settings.page_gradient = Some(Gradient {
+        stops: vec![GradStop { pos: 0.0, color: Rgb(0, 0, 0), transparency: 0.0 }],
+        kind: GradientKind::Linear { angle: 90.0, scaled: false },
+        tile: None,
+        rot_with_shape: false,
+        flip: GradientFlip::None,
+    });
+    assert_eq!(opts.paper_of(&d), Rgb(255, 0, 0), "the page colour a gradient that paints nothing leaves");
+    assert_eq!(opts.visible_fill(&d), Rgb(255, 0, 0), "and what the reader sees");
+    assert_eq!(background_at(&d, &page, &opts, 5.0, 300.0), Rgb(255, 0, 0), "and what the caret sits on");
+    let img = render_page(&d, &page, 1.0, &opts);
+    let i = ((300 * img.width + 5) * 4) as usize;
+    assert_eq!([img.pixels[i], img.pixels[i + 1], img.pixels[i + 2]], [255, 0, 0], "the raster draws the page colour");
+    // A gradient that does paint covers the page colour as before.
+    if let Some(g) = d.settings.page_gradient.as_mut() {
+        g.stops.push(GradStop { pos: 100.0, color: Rgb(0, 0, 255), transparency: 0.0 });
+    }
+    assert_eq!(opts.paper_of(&d), Rgb::WHITE, "a gradient that paints covers the page colour");
+}
+
+/// A document that keeps both a gradient and a pattern (a `.json` file can) shows the pattern
+/// over the gradient, as the raster draws it: the fill a reader sees and the caret's colour
+/// evaluate the pattern instead of returning the gradient before the pattern is looked at.
+#[test]
+fn a_pattern_composites_over_a_gradient_in_the_sampled_fill() {
+    use wordcraft_doc::fill::{Gradient, GradientFlip, GradientKind};
+    use wordcraft_doc::wordart::GradStop;
+    let mut d = Document::from_text("Hello WordCraft");
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = l.pages[0].clone();
+    let opts = RenderOptions::default();
+    d.settings.page_gradient = Some(Gradient {
+        stops: vec![
+            GradStop { pos: 0.0, color: Rgb(0, 0, 0), transparency: 0.0 },
+            GradStop { pos: 100.0, color: Rgb(0, 0, 0), transparency: 0.0 },
+        ],
+        kind: GradientKind::Linear { angle: 90.0, scaled: false },
+        tile: None,
+        rot_with_shape: false,
+        flip: GradientFlip::None,
+    });
+    d.settings.page_pattern =
+        Some(wordcraft_doc::PagePattern { preset: "pct10".into(), fore: Rgb(0, 0, 0), back: Rgb(255, 255, 255), transparency: 0.0 });
+    // Opaque white pattern over the opaque black gradient: the page is white.
+    assert_eq!(opts.visible_fill(&d), Rgb(255, 255, 255), "the pattern's back covers the gradient");
+    assert_eq!(background_at(&d, &page, &opts, 79.0, 73.5), Rgb(255, 255, 255), "the caret sits on the pattern, not the gradient");
+    let img = render_page(&d, &page, 1.0, &opts);
+    let i = ((5 * img.width + 5) * 4) as usize;
+    assert_eq!([img.pixels[i], img.pixels[i + 1], img.pixels[i + 2]], [255, 255, 255], "the raster draws the pattern over the gradient");
+}
+
+/// The caret's gradient samples use the raster's premultiplied interpolation: a stop's colour
+/// counts by its opacity, so an opaque-black to 60%-white gradient at 30% matches the page the
+/// raster draws instead of a lighter blend that would pick the wrong caret colour.
+#[test]
+fn background_at_matches_the_rasters_premultiplied_gradient() {
+    use wordcraft_doc::fill::{Gradient, GradientFlip, GradientKind};
+    use wordcraft_doc::wordart::GradStop;
+    let mut d = Document::from_text("Hello WordCraft");
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = l.pages[0].clone();
+    let opts = RenderOptions::default();
+    d.settings.page_gradient = Some(Gradient {
+        stops: vec![
+            GradStop { pos: 0.0, color: Rgb(0, 0, 0), transparency: 0.0 },
+            GradStop { pos: 100.0, color: Rgb(255, 255, 255), transparency: 40.0 },
+        ],
+        kind: GradientKind::Linear { angle: 0.0, scaled: false },
+        tile: None,
+        rot_with_shape: false,
+        flip: GradientFlip::None,
+    });
+    let x = page.w * 0.3;
+    let y = 300.0;
+    let sampled = background_at(&d, &page, &opts, x, y);
+    let img = render_page(&d, &page, 1.0, &opts);
+    let i = ((y as u32 * img.width + x as u32) * 4) as usize;
+    let drawn = [img.pixels[i], img.pixels[i + 1], img.pixels[i + 2]];
+    assert!(drawn[0] > 60 && drawn[0] < 95, "the raster draws about 77 at 30%: {drawn:?}");
+    assert!(
+        sampled.0.abs_diff(drawn[0]) <= 6 && sampled.1.abs_diff(drawn[1]) <= 6 && sampled.2.abs_diff(drawn[2]) <= 6,
+        "the sampled fill matches the raster: {sampled:?} vs {drawn:?}"
+    );
+}
+
+/// The tile sampler counts the tile's wraps: a stroke that runs past the tile's edge continues
+/// in the neighbouring tile, as the PDF's repeated marks do, so a point near the seam on a
+/// `dkDnDiag` tile is inked by the neighbouring diagonal instead of left as a gap the PDF does
+/// not have.
+#[test]
+fn a_pattern_stroke_wraps_across_the_tile_seam() {
+    let mut d = Document::from_text("Hello WordCraft");
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let page = l.pages[0].clone();
+    let opts = RenderOptions::default();
+    d.settings.page_pattern =
+        Some(wordcraft_doc::PagePattern { preset: "dkDnDiag".into(), fore: Rgb(0, 0, 0), back: Rgb(255, 255, 255), transparency: 0.0 });
+    let pattern = d.settings.page_pattern.as_ref().expect("pattern");
+    // Tile-local (0.98, 0.01) in the second tile along each axis: only the wrapped diagonal of
+    // the neighbouring tile covers it.
+    let (x, y) = (8.0 + 8.0 * 0.98, 8.0 + 8.0 * 0.01);
+    let sampled = media::page_pattern_at(pattern, &page, x, y, |c| c).expect("a pattern sample");
+    assert_eq!(sampled, (Rgb(0, 0, 0), 1.0), "the wrapped stroke inks the seam point");
+    assert_eq!(background_at(&d, &page, &opts, x, y), Rgb(0, 0, 0), "and the caret sees the ink");
+    // The raster tile is marked there too (page point (16, 8) lies on the diagonal).
+    let img = render_page(&d, &page, 1.0, &opts);
+    let i = ((8 * img.width + 16) * 4) as usize;
+    assert!(img.pixels[i] < 128, "the raster tile is inked at the seam: {}", img.pixels[i]);
 }
 
 /// A gradient's colour is sampled where the caret sits, not averaged over the page: at the two

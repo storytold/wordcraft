@@ -59,8 +59,17 @@ impl Paint {
         let Some(a) = i.checked_sub(1).and_then(|j| stops.get(j)) else { return (first.1, first.2) };
         let b = &stops[i];
         let f = if b.0 > a.0 { (t - a.0) / (b.0 - a.0) } else { 0.0 };
-        let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * f).round().clamp(0.0, 255.0) as u8;
-        (Rgb(mix(a.1.0, b.1.0), mix(a.1.1, b.1.1), mix(a.1.2, b.1.2)), a.2 + (b.2 - a.2) * f)
+        // The raster interpolates premultiplied colour (peniko/vello): a stop's colour counts by
+        // its opacity along the way, so sampling straight RGB and alpha apart gives a lighter mix
+        // than the page draws. Stops of equal opacity come out as the straight blend they did.
+        let (aa, ba) = (a.2.clamp(0.0, 1.0), b.2.clamp(0.0, 1.0));
+        let alpha = (aa + (ba - aa) * f).clamp(0.0, 1.0);
+        let straight = |x: u8, y: u8| {
+            let premul = f32::from(x) * aa + (f32::from(y) * ba - f32::from(x) * aa) * f;
+            let mixed = if alpha > 1e-6 { premul / alpha } else { f32::from(x) + (f32::from(y) - f32::from(x)) * f };
+            mixed.round().clamp(0.0, 255.0) as u8
+        };
+        (Rgb(straight(a.1.0, b.1.0), straight(a.1.1, b.1.1), straight(a.1.2, b.1.2)), alpha)
     }
 }
 

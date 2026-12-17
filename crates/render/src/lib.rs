@@ -227,7 +227,11 @@ impl RenderOptions {
     /// fill stores its first stop or back colour in `page_color` for older readers; that is the
     /// fill, not the paper, so a translucent fill composites over the paper instead.
     pub fn paper_of(&self, doc: &Document) -> Rgb {
-        let base = if doc.settings.page_gradient.is_some() || doc.settings.page_pattern.is_some() { None } else { doc.settings.page_color };
+        // A fill that paints covers the paper; one that cannot (a gradient with fewer than two
+        // finite stops, for which the raster and the PDF draw nothing) leaves the page colour
+        // showing, as they leave it.
+        let painted = doc.settings.page_pattern.is_some() || doc.settings.page_gradient.as_ref().is_some_and(gradient_paints);
+        let base = if painted { None } else { doc.settings.page_color };
         if self.paper_mapped {
             return self.read_paper.or(base).unwrap_or(self.paper);
         }
@@ -248,10 +252,23 @@ impl RenderOptions {
         if self.read_paper.is_some() {
             return self.paper_of(doc);
         }
+        // The raster draws the gradient, then the pattern, over the paper (`draw_page_background`),
+        // so a document that keeps both shows the pattern's back colour over the gradient.
+        let under = self.under_pattern(doc);
+        if let Some(p) = &doc.settings.page_pattern {
+            let alpha = (1.0 - p.transparency.clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
+            let back = self.ink(p.back);
+            let mix = |over: u8, under: u8| (over as f32 * alpha + under as f32 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
+            return Rgb(mix(back.0, under.0), mix(back.1, under.1), mix(back.2, under.2));
+        }
+        under
+    }
+
+    /// The colour behind the page's pattern: the gradient's mean stop composited over the paper
+    /// when the raster draws the gradient, else [`RenderOptions::paper_of`].
+    fn under_pattern(&self, doc: &Document) -> Rgb {
         let paper = self.ink(self.paper);
-        if let Some(g) = &doc.settings.page_gradient
-            && gradient_paints(g)
-        {
+        if let Some(g) = doc.settings.page_gradient.as_ref().filter(|g| gradient_paints(g)) {
             let (mut r, mut gg, mut b, mut a) = (0.0f32, 0.0, 0.0, 0.0f32);
             for s in &g.stops {
                 let c = self.ink(s.color);
@@ -265,13 +282,48 @@ impl RenderOptions {
             let mix = |fill: f32, under: u8| (fill / n * alpha + under as f32 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
             return Rgb(mix(r, paper.0), mix(gg, paper.1), mix(b, paper.2));
         }
-        if let Some(p) = &doc.settings.page_pattern {
-            let alpha = (1.0 - p.transparency.clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
-            let back = self.ink(p.back);
-            let mix = |over: u8, under: u8| (over as f32 * alpha + under as f32 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
-            return Rgb(mix(back.0, paper.0), mix(back.1, paper.1), mix(back.2, paper.2));
-        }
         self.paper_of(doc)
+    }
+
+    /// Every colour the page's fill can show behind text: a gradient's stops composited over the
+    /// paper (the raster interpolates between them), a pattern's marks and gaps composited over
+    /// whatever lies under them, else the single colour [`RenderOptions::visible_fill`] gives. A
+    /// contrast check reads the worst of them, so text at the dark end of a gradient or under an
+    /// opaque pattern's marks is not passed on the fill's mean.
+    pub fn visible_fills(&self, doc: &Document) -> Vec<Rgb> {
+        if self.read_paper.is_some() {
+            return vec![self.paper_of(doc)];
+        }
+        let paper = self.ink(self.paper);
+        let composite = |over: Rgb, alpha: f32, under: Rgb| {
+            let alpha = alpha.clamp(0.0, 1.0);
+            let mix = |a: u8, b: u8| (f32::from(a) * alpha + f32::from(b) * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
+            Rgb(mix(over.0, under.0), mix(over.1, under.1), mix(over.2, under.2))
+        };
+        // What can lie under the pattern: the gradient's stops where it paints, else the paper.
+        let mut unders: Vec<Rgb> = Vec::new();
+        if let Some(g) = doc.settings.page_gradient.as_ref().filter(|g| gradient_paints(g)) {
+            for s in &g.stops {
+                let alpha = 1.0 - s.transparency.clamp(0.0, 100.0) / 100.0;
+                unders.push(composite(self.ink(s.color), alpha, paper));
+            }
+        }
+        if unders.is_empty() {
+            unders.push(self.paper_of(doc));
+        }
+        match &doc.settings.page_pattern {
+            Some(p) => {
+                let alpha = 1.0 - p.transparency.clamp(0.0, 100.0) / 100.0;
+                let (fore, back) = (self.ink(p.fore), self.ink(p.back));
+                let mut out = Vec::with_capacity(unders.len() * 2);
+                for u in &unders {
+                    out.push(composite(fore, alpha, *u));
+                    out.push(composite(back, alpha, *u));
+                }
+                out
+            }
+            None => unders,
+        }
     }
 
     /// [`RenderOptions::visible_fill`] at page point (`x`, `y`) of `page`: a gradient sampled
@@ -286,22 +338,28 @@ impl RenderOptions {
         if !rect.contains(kurbo::Point::new(f64::from(x), f64::from(y))) {
             return self.paper_of(doc);
         }
-        if let Some(paint) = doc.settings.page_gradient.as_ref().and_then(|g| media::page_gradient_paint(page, g, |c| self.ink(c))) {
-            let (colour, alpha) = paint.at(x, y);
-            let paper = self.ink(self.paper);
-            let mix = |over: u8, under: u8| (over as f32 * alpha + under as f32 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
-            return Rgb(mix(colour.0, paper.0), mix(colour.1, paper.1), mix(colour.2, paper.2));
-        }
+        let paper = self.ink(self.paper);
+        let mix = |over: u8, under: u8, alpha: f32| (f32::from(over) * alpha + f32::from(under) * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
+        let combine = |over: Rgb, under: Rgb, alpha: f32| {
+            Rgb(mix(over.0, under.0, alpha), mix(over.1, under.1, alpha), mix(over.2, under.2, alpha))
+        };
+        // The raster draws the gradient, then the pattern, over the paper: the colour at the
+        // point is what the pattern leaves of the gradient (or the paper) under it.
+        let under = match doc.settings.page_gradient.as_ref().and_then(|g| media::page_gradient_paint(page, g, |c| self.ink(c))) {
+            Some(paint) => {
+                let (colour, alpha) = paint.at(x, y);
+                combine(colour, paper, alpha)
+            }
+            None => self.paper_of(doc),
+        };
         // A pattern has no gradient line: its repeated tile is evaluated at the point itself, so
         // the caret contrasts with the foreground where it sits, over the gaps' back colour.
         if let Some(p) = &doc.settings.page_pattern
             && let Some((colour, alpha)) = media::page_pattern_at(p, page, x, y, |c| self.ink(c))
         {
-            let paper = self.ink(self.paper);
-            let mix = |over: u8, under: u8| (over as f32 * alpha + under as f32 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
-            return Rgb(mix(colour.0, paper.0), mix(colour.1, paper.1), mix(colour.2, paper.2));
+            return combine(colour, under, alpha);
         }
-        self.visible_fill(doc)
+        under
     }
 
     /// The on-screen color of paper with no page color: [`RenderOptions::read_paper`], else

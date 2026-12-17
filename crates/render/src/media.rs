@@ -726,7 +726,7 @@ fn pattern_pixmap(p: &wordcraft_doc::PagePattern) -> Option<Arc<Pixmap>> {
                 for sx in 0..SUB {
                     let fx = (x as f32 + (sx as f32 + 0.5) / SUB as f32) / side as f32;
                     let fy = (y as f32 + (sy as f32 + 0.5) / SUB as f32) / side as f32;
-                    if in_pattern_tile(&tile, fx, fy) {
+                    if in_wrapped_tile(&tile, fx, fy) {
                         hits += 1;
                     }
                 }
@@ -767,7 +767,7 @@ pub(crate) fn page_pattern_at(
             let fx = (x - rect.x0 as f32 + dx).rem_euclid(TILE) / TILE;
             let fy = (y - rect.y0 as f32 + dy).rem_euclid(TILE) / TILE;
             n += 1;
-            if in_pattern_tile(&tile, fx, fy) {
+            if in_wrapped_tile(&tile, fx, fy) {
                 hits += 1;
             }
         }
@@ -778,7 +778,21 @@ pub(crate) fn page_pattern_at(
     Some((Rgb(mix(fore.0, back.0), mix(fore.1, back.1), mix(fore.2, back.2)), alpha))
 }
 
-/// Whether the point (`x`, `y`) in a unit tile is inked.
+/// Whether the repeated pattern marks the unit point (`x`, `y`), counting the tile's wraps: a
+/// stroke that runs past the tile's edge continues in the neighbouring tile, as the PDF's
+/// repeated marks do, and sampling the tile's own copy alone left gaps at the seams.
+fn in_wrapped_tile(t: &wordcraft_doc::PatternTile, x: f32, y: f32) -> bool {
+    for oy in -1..=1 {
+        for ox in -1..=1 {
+            if in_pattern_tile(t, x + ox as f32, y + oy as f32) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether one copy of the tile marks the point (`x`, `y`).
 fn in_pattern_tile(t: &wordcraft_doc::PatternTile, x: f32, y: f32) -> bool {
     for [rx, ry, rw, rh] in &t.rects {
         if x >= *rx && x <= rx + rw && y >= *ry && y <= ry + rh {
