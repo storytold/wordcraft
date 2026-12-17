@@ -6,6 +6,11 @@ use super::snapshot_types::LayoutEntry;
 use super::view::DRAFT_WIDTH;
 use super::{Arc, DocLayout, Document, LayoutCache, LayoutOptions, Session, StoryRef, Value, ViewMode};
 
+#[cfg(feature = "test-support")]
+thread_local! {
+    static OUTPUT_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Session {
     /// The current layout (recomputed when the document or view changed).
     pub fn layout(&mut self) -> Arc<DocLayout> {
@@ -227,8 +232,16 @@ impl Session {
         self.output_layout_of(out.as_ref().unwrap_or(&self.doc), markup, final_text)
     }
 
+    /// Number of output layouts built on this test thread. Measure a single operation by subtraction.
+    #[cfg(feature = "test-support")]
+    pub fn output_layout_count() -> usize {
+        OUTPUT_LAYOUTS.get()
+    }
+
     /// [`Session::output_layout`] of `doc`, this document as it is output; `final_text` leaves tracked deletions out.
     pub(crate) fn output_layout_of(&self, doc: &Document, markup: bool, final_text: bool) -> Arc<DocLayout> {
+        #[cfg(feature = "test-support")]
+        OUTPUT_LAYOUTS.set(OUTPUT_LAYOUTS.get().saturating_add(1));
         let (fn_name, fn_path) = self.resolved_filenames();
         let opts = LayoutOptions {
             view: ViewMode::Print,

@@ -19,18 +19,32 @@ pub fn export(doc: &Document, opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
 pub fn export_and_layout(doc: &Document, opts: &PdfOptions) -> Result<(Vec<u8>, DocLayout), PdfError> {
     write::guard(|| {
         let lay = layout(doc, &mut LayoutCache::new(), &opts.layout_options());
-        let bytes = export_layout_inner(doc, &lay, opts)?;
-        Ok((bytes, lay))
+        let output = export_layout_inner(doc, &lay, opts)?;
+        Ok((output.bytes, lay))
     })
 }
 
 /// Write an existing layout of `doc` as PDF.
 pub fn export_layout(doc: &Document, lay: &DocLayout, opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
+    export_layout_with_sheet(doc, lay, opts).map(|output| output.bytes)
+}
+
+/// A finished PDF and the paper size a printer needs for its first physical sheet.
+#[derive(Debug)]
+pub struct RenderedPdf {
+    /// The complete PDF file.
+    pub bytes: Vec<u8>,
+    /// Width and height in points, after scaling, imposition and page-size limits.
+    pub first_sheet: (f32, f32),
+}
+
+/// Write a layout and keep the first sheet's dimensions for the spooler.
+pub fn export_layout_with_sheet(doc: &Document, lay: &DocLayout, opts: &PdfOptions) -> Result<RenderedPdf, PdfError> {
     write::guard(|| export_layout_inner(doc, lay, opts))
 }
 
 /// Validate selected pages and retry embedding failures with outlined fonts.
-fn export_layout_inner(doc: &Document, lay: &DocLayout, opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
+fn export_layout_inner(doc: &Document, lay: &DocLayout, opts: &PdfOptions) -> Result<RenderedPdf, PdfError> {
     let mut adjusted = opts.clone();
     adjusted.tagged &= adjusted.sheet_copies <= 1;
     let opts = &adjusted;
@@ -51,7 +65,7 @@ fn export_layout_inner(doc: &Document, lay: &DocLayout, opts: &PdfOptions) -> Re
     let mut outlined = HashSet::new();
     loop {
         match write_attempt(doc, lay, opts, &pages, &outlined)? {
-            Attempt::Done(bytes) => return Ok(bytes),
+            Attempt::Done(output) => return Ok(output),
             Attempt::BadFont(id, msg) if outlined.len() < MAX_OUTLINED_FONTS && outlined.insert(id) => {
                 log::warn!("PDF: {msg}; its text is drawn as outlines");
             }
@@ -65,7 +79,7 @@ const MAX_OUTLINED_FONTS: usize = 32;
 
 /// One try at writing the PDF.
 enum Attempt {
-    Done(Vec<u8>),
+    Done(RenderedPdf),
     /// The face with this id could not be embedded (and why).
     BadFont(u32, String),
 }
@@ -121,8 +135,11 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
     if let Some(o) = ex.outline(pages) {
         pdf.set_outline(o);
     }
+    let dimensions = |sheet: &imposition::Sheet| (clamp_side(sheet.width), clamp_side(sheet.height));
+    let first_sheet = dimensions(sheets.first().ok_or(PdfError::NoPages)?);
     for sheet in sheets {
-        let size = Size::from_wh(clamp_side(sheet.width), clamp_side(sheet.height)).ok_or(PdfError::NoPages)?;
+        let (width, height) = dimensions(sheet);
+        let size = Size::from_wh(width, height).ok_or(PdfError::NoPages)?;
         let mut kp = pdf.start_page_with(PageSettings::new(size));
         let mut annotations = Vec::new();
         let mut surface = kp.surface();
@@ -162,7 +179,7 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
         return Err(error);
     }
     match writer.finish() {
-        Ok(bytes) => Ok(Attempt::Done(bytes)),
+        Ok(bytes) => Ok(Attempt::Done(RenderedPdf { bytes, first_sheet })),
         Err(WriteError::Serialization(error)) => match *error {
             KrillaError::Font(font, msg) => {
                 let bad = ex.fonts.iter().find(|(_, (_, f))| f.as_ref() == Some(&font));

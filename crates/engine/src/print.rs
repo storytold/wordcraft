@@ -202,18 +202,23 @@ impl Session {
     /// distinct pages chosen and copies, as File › Print › Save these pages as PDF keeps it:
     /// links work. Does not touch the document.
     pub fn print_pdf(&self, v: &Value) -> Result<(Vec<u8>, PrintPlan), CmdError> {
-        self.print_pdf_with(v, true)
+        self.print_pdf_with(v, true).map(|(output, plan)| (output.bytes, plan))
     }
 
     /// The PDF sent to a printer for job `v`: [`Self::print_pdf`] without link annotations,
     /// which print nothing, and which a printer driver can't fit to the paper ("flatten page
     /// annotations before using shrink-to-fit", #4734).
     pub fn print_job_pdf(&self, v: &Value) -> Result<(Vec<u8>, PrintPlan), CmdError> {
+        self.print_job_with_sheet(v).map(|(output, plan)| (output.bytes, plan))
+    }
+
+    /// The annotation-free job with the first physical sheet's size from the PDF writer.
+    pub fn print_job_with_sheet(&self, v: &Value) -> Result<(wordcraft_pdf::RenderedPdf, PrintPlan), CmdError> {
         self.print_pdf_with(v, false)
     }
 
     /// Render a shared sheet plan for a saved PDF or an annotation-free printer job.
-    fn print_pdf_with(&self, v: &Value, links: bool) -> Result<(Vec<u8>, PrintPlan), CmdError> {
+    fn print_pdf_with(&self, v: &Value, links: bool) -> Result<(wordcraft_pdf::RenderedPdf, PrintPlan), CmdError> {
         if !v.is_object() {
             return Err(CmdError::Params("print settings must be an object".into()));
         }
@@ -243,8 +248,9 @@ impl Session {
             compress: p::bool(v, "compress").unwrap_or(true),
             ..Default::default()
         };
-        let bytes = wordcraft_pdf::export_layout(&crate::io_ext::pdf_document(doc), &lay, &opts).map_err(|e| CmdError::Failed(e.to_string()))?;
-        Ok((bytes, plan))
+        let output =
+            wordcraft_pdf::export_layout_with_sheet(&crate::io_ext::pdf_document(doc), &lay, &opts).map_err(|e| CmdError::Failed(e.to_string()))?;
+        Ok((output, plan))
     }
 }
 
