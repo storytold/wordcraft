@@ -167,6 +167,8 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 
 ## Progress log
 
+- 2026-11-23: Read Mode › View › Layout (#7634): Pages shows the document's pages as they print, fitted whole to the window, as many side by side as fit, turned like the columns, with their headers and footers as printed; Columns, the default on each entry, reflows the text as before. Column Width, Text Size and Line Spacing are off while the pages are shown. A page wider than the first (a landscape section after portrait pages) still fits the window's height but can overlap the page beside it, since the reading view spaces pages by the first one's width. Readiness estimates unchanged.
+
 - 2026-11-17: Layout: keep with next no longer moves a paragraph holding a page or column break to the next page, which left that page empty; a Google Docs export (page breaks in Heading 1 paragraphs) now paginates as in Word (#6919). Readiness unchanged.
 
 - 2026-11-16: Tables: a repeated header row is no longer left alone at the foot of a page when every row has keep with next and can't split (#6870, follow-up to #1704). The first row fitted under the header there, then moved on with the rows kept to it, leaving the header behind; now the whole table starts on the next page. Readiness unchanged.
@@ -1107,6 +1109,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-23 | trivial | Progress log: Read Mode › View › Layout shows the printed pages (#7634) |
 | 2026-11-18 | trivial | Progress log: line numbers after a closing page break |
 | 2026-10-31 | trivial | Progress log: an empty list paragraph closing a continuous section takes Word's height (#3976) |
 | 2026-10-28 | trivial | headless MCP uses the system region for blank documents and text/Markdown/HTML imports, #4728; readiness estimates unchanged |
