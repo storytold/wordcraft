@@ -117,7 +117,8 @@ pub(crate) fn at_page_top(row: &RowLayout) -> Option<RowLayout> {
         && row.cells.first().is_some_and(|c| c.items.start == 0)
         && row.cells.windows(2).all(|w| w[0].items.end == w[1].items.start)
         && row.cells.last().is_some_and(|c| c.items.end == n);
-    let groups: Vec<std::ops::Range<usize>> = if tiled { row.cells.iter().map(|c| c.items.clone()).collect() } else { vec![0..n] };
+    let groups: Vec<std::ops::Range<usize>> =
+        if tiled { row.cells.iter().map(|c| c.items.clone()).collect() } else { std::iter::once(0..n).collect() };
     let by_cell = tiled && edges.len() == row.cells.len();
     let mut items: Vec<Placed> = Vec::with_capacity(n + edges.len());
     // The index each item of the row has in the opened one.
@@ -244,7 +245,7 @@ fn regrown(items: &[Placed], from: Rect, to: Rect) -> Vec<Placed> {
     else {
         return out;
     };
-    if !(step > 0.1) {
+    if step.is_nan() || step <= 0.1 {
         return out;
     }
     let row: Vec<&Placed> = items.iter().filter(|it| matches!(it, Placed::Image { rect, .. } if (rect.y - last).abs() < 0.01)).collect();
