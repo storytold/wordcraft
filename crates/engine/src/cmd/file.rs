@@ -496,6 +496,8 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     let target = crate::io::DocumentSaveTarget { allow_in_place, recovery_root: recovery_root.as_deref() };
     #[cfg(not(target_arch = "wasm32"))]
+    let recovery_events_before = crate::io::recovery_record_events();
+    #[cfg(not(target_arch = "wasm32"))]
     let written = match &exact {
         Some(text) => crate::io::save_text_path_checked_for_document(&path, text, unchanged, target),
         None if p::bool(v, "metricFontNotices") == Some(true) && path.to_string_lossy().to_ascii_lowercase().ends_with(".pdf") => {
@@ -507,7 +509,8 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         None => crate::io::save_path_checked_for_document(&path, doc, password, &opts, unchanged, target),
     };
     #[cfg(not(target_arch = "wasm32"))]
-    if recovery_root.is_some() {
+    if recovery_root.is_some() && (written.is_err() || crate::io::recovery_record_events() != recovery_events_before) {
+        // Rescan only when the save kept or registered a recovery record, or failed.
         s.request_recovery_refresh();
     }
     #[cfg(target_arch = "wasm32")]

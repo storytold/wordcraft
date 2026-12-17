@@ -20,7 +20,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::recovery::{InPlaceBackupManifest, MAX_IN_PLACE_BACKUP_BYTES, in_place_dir, lock_in_place_registration, new_record_id};
+use crate::recovery::{
+    InPlaceBackupManifest, MAX_IN_PLACE_BACKUP_BYTES, in_place_dir, lock_in_place_registration, new_record_id, write_in_place_manifest,
+};
+
+/// Counts saves-side changes to recovery records (in-place backup created, retained backup
+/// registered, undeletable leftover recorded), so a caller can tell whether one save touched them.
+static RECOVERY_RECORD_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// The number of recovery record changes made by saves in this process so far.
+pub(crate) fn recovery_record_events() -> u64 {
+    RECOVERY_RECORD_EVENTS.load(Ordering::Relaxed)
+}
+
+fn note_recovery_record_event() {
+    RECOVERY_RECORD_EVENTS.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Maximum lifetime for retained sibling move-aside backup folders before automatic expiry.
 const RETAINED_BACKUP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
@@ -933,6 +948,7 @@ fn prune_retained_backup_dirs(destination: &Path, keep_dir: Option<&Path>, ops: 
 }
 
 fn record_undeletable_in_place_dest_with_dir(destination: &Path, leftover_temp: &Path, leftover_dir: Option<PathBuf>) {
+    note_recovery_record_event();
     let Ok(meta) = fs::symlink_metadata(destination) else {
         return;
     };
@@ -1086,7 +1102,7 @@ fn is_unix_network_volume(path: &Path) -> bool {
     let Ok(stat) = rustix::fs::fstatfs(&file) else {
         return false;
     };
-    let fs_type = stat.f_type as u64;
+    let fs_type = stat.f_type as u32 as u64;
     if matches!(
         fs_type,
         NFS_SUPER_MAGIC | SMB_SUPER_MAGIC | SMB2_SUPER_MAGIC | CIFS_SUPER_MAGIC | V9FS_MAGIC | AFS_SUPER_MAGIC | CEPH_SUPER_MAGIC | NCP_SUPER_MAGIC
@@ -1124,6 +1140,7 @@ fn is_linux_network_fuse_mount(dev_major: u64, dev_minor: u64, mountinfo: &str) 
         "fuse.s3fs",
         "fuse.gcsfuse",
         "fuse.fuse-smb",
+        "fuse.rclone",
     ];
     let target_dev = format!("{dev_major}:{dev_minor}");
     mountinfo.lines().any(|line| {
@@ -1298,7 +1315,6 @@ impl PrivateBackup {
             drop(backup_file);
 
             let manifest_path = record_dir.join("manifest.json");
-            let mut manifest_file = open_private_file_rw(&manifest_path, true)?;
             let name = destination.file_name().map_or_else(|| destination.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
             let canonical_dest = fs::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
             let manifest = InPlaceBackupManifest {
@@ -1312,18 +1328,16 @@ impl PrivateBackup {
                 routine_retention: false,
                 backup_fingerprint: None,
             };
-            let encoded = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
-            manifest_file.write_all(&encoded)?;
-            manifest_file.flush()?;
-            sync_file(&manifest_file)?;
-            drop(manifest_file);
-            let _ = sync_dir(&record_dir);
+            // Temp file, fsync, rename (also syncs the folder): a crash never leaves a torn manifest.
+            write_in_place_manifest(&record_dir, &manifest)?;
 
             let staged_path = record_dir.join("staged.bin");
             Ok(Self { record_dir: record_dir.clone(), backup_path, manifest_path, staged_path, lock_path, owner_lock: Some(owner_lock) })
         })();
         if result.is_err() {
             let _ = fs::remove_dir_all(&record_dir);
+        } else {
+            note_recovery_record_event();
         }
         result
     }
@@ -1339,18 +1353,39 @@ impl PrivateBackup {
     }
 
     fn cleanup(mut self, ops: &impl SaveOps) -> io::Result<()> {
-        // Remove manifest.json first so any remaining files after a transient delete error are
-        // treated as orphaned and swept on the next recovery scan.
-        for p in [&self.manifest_path, &self.backup_path, &self.staged_path] {
-            if p.exists() {
-                ops.remove_file(p)?;
+        // The manifest goes first. If it cannot be deleted, move it out of the way (the record folder is
+        // local, so plain `fs::rename`, not the destination's ops) as a pending
+        // temp manifest (`manifest-<id>.tmp`) so the next recovery scan sweeps the record instead
+        // of listing a finished save as interrupted. If that fails too, keep the whole record
+        // intact (backup included) and report the error.
+        let mut first_err: Option<io::Error> = None;
+        if self.manifest_path.exists()
+            && let Err(e) = ops.remove_file(&self.manifest_path)
+        {
+            let id = self.record_dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let pending = self.record_dir.join(format!("manifest-{id}.tmp"));
+            if fs::rename(&self.manifest_path, &pending).is_err() {
+                return Err(e);
+            }
+            first_err = Some(e);
+        }
+        for p in [&self.backup_path, &self.staged_path] {
+            if p.exists()
+                && let Err(e) = ops.remove_file(p)
+            {
+                first_err.get_or_insert(e);
             }
         }
         drop(self.owner_lock.take());
-        if self.lock_path.exists() {
-            ops.remove_file(&self.lock_path)?;
+        if self.lock_path.exists()
+            && let Err(e) = ops.remove_file(&self.lock_path)
+        {
+            first_err.get_or_insert(e);
         }
-        ops.remove_dir(&self.record_dir)
+        match ops.remove_dir(&self.record_dir) {
+            Ok(()) => first_err.map_or(Ok(()), Err),
+            Err(e) => Err(first_err.unwrap_or(e)),
+        }
     }
 
     fn preserve_for_recovery(mut self) -> PathBuf {
@@ -1382,8 +1417,6 @@ fn register_retained_move_aside_backup(
             owner_lock.try_lock().map_err(|e| io::Error::other(format!("cannot lock backup registration: {e}")))?;
             drop(reg_lock.take());
 
-            let manifest_path = record_dir.join("manifest.json");
-            let mut manifest_file = open_private_file_rw(&manifest_path, true)?;
             let name = destination.file_name().map_or_else(|| destination.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
             let canonical_dest = fs::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
             let canonical_backup = fs::canonicalize(backup_file).unwrap_or_else(|_| backup_file.to_path_buf());
@@ -1399,12 +1432,8 @@ fn register_retained_move_aside_backup(
                 routine_retention,
                 backup_fingerprint,
             };
-            let encoded = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
-            manifest_file.write_all(&encoded)?;
-            manifest_file.flush()?;
-            sync_file(&manifest_file)?;
-            drop(manifest_file);
-            let _ = sync_dir(&record_dir);
+            // Temp file, fsync, rename (also syncs the folder): a crash never leaves a torn manifest.
+            write_in_place_manifest(&record_dir, &manifest)?;
             let _ = sync_dir(&base);
             drop(owner_lock);
             Ok(())
@@ -1414,6 +1443,9 @@ fn register_retained_move_aside_backup(
         }
         result
     })();
+    if res.is_ok() {
+        note_recovery_record_event();
+    }
     if let Err(e) = res {
         log::warn!(
             "saved to {}, and retained backup at {}, but registering it with recovery failed ({e})",
@@ -3319,7 +3351,7 @@ mod tests {
 95 22 0:58 / /mnt/nas rw,relatime - cifs //nas/share rw\n";
         assert!(!is_linux_network_fuse_mount(8, 1, mountinfo));
         assert!(!is_linux_network_fuse_mount(0, 45, mountinfo));
-        assert!(!is_linux_network_fuse_mount(0, 46, mountinfo));
+        assert!(is_linux_network_fuse_mount(0, 46, mountinfo));
         assert!(is_linux_network_fuse_mount(0, 52, mountinfo));
         assert!(is_linux_network_fuse_mount(0, 58, mountinfo));
     }
@@ -3417,6 +3449,57 @@ mod tests {
             "manifest.json must be removed first so orphaned backup.bin is swept on recovery scan"
         );
         assert!(ip_entries[0].join("backup.bin").exists());
+    }
+
+    #[test]
+    fn failed_manifest_delete_moves_the_manifest_aside_so_the_record_is_swept() {
+        struct KeepManifestOps {
+            inner: NetworkShareInPlaceOps,
+        }
+        impl SaveOps for KeepManifestOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                self.inner.rename(from, to)
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                self.inner.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                if path.file_name().is_some_and(|n| n == "manifest.json") {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                self.inner.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                self.inner.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                self.inner.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                self.inner.restore_no_replace(from, to)
+            }
+            fn is_network_volume(&self, path: &Path) -> bool {
+                self.inner.is_network_volume(path)
+            }
+            fn verify_after_close(&self) -> bool {
+                false
+            }
+        }
+
+        let d = Scratch::new();
+        let rec = d.0.join("recovery");
+        let path = d.target();
+        fs::write(&path, b"Before save.").unwrap();
+        let save = SavePolicy { fallback: FallbackPolicy::AllowInPlace, conditional: false, recovery_root: Some(&rec) };
+        let mut ops = KeepManifestOps { inner: NetworkShareInPlaceOps { destination: path.clone(), fail_writes: false, verify_after_close: false } };
+        write_checked_with_ops(&path, b"After save.", save, |_| Ok(()), &mut ops).unwrap();
+        let ip_entries: Vec<PathBuf> = fs::read_dir(in_place_dir(&rec)).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(ip_entries.len(), 1);
+        assert!(!ip_entries[0].join("manifest.json").exists(), "a manifest that cannot be deleted must not stay listed as a record");
+        let pending =
+            fs::read_dir(&ip_entries[0]).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("manifest-")).count();
+        assert_eq!(pending, 1, "the manifest is moved to a pending name the recovery scan sweeps");
+        assert!(!ip_entries[0].join("backup.bin").exists(), "the remaining files are still deleted");
     }
 
     #[cfg(unix)]
@@ -3680,9 +3763,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("read-only"), "{err}");
 
-        let mut writable = fs::metadata(&path).unwrap().permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        writable.set_readonly(false);
+        let writable = std::os::unix::fs::PermissionsExt::from_mode(0o644);
         let _ = fs::set_permissions(&path, writable);
     }
 

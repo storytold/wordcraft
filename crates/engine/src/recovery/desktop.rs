@@ -272,7 +272,7 @@ fn write_in_place_manifest_with(
     result
 }
 
-fn write_in_place_manifest(dir: &Path, manifest: &InPlaceBackupManifest) -> io::Result<()> {
+pub(crate) fn write_in_place_manifest(dir: &Path, manifest: &InPlaceBackupManifest) -> io::Result<()> {
     write_in_place_manifest_with(dir, manifest, |file, encoded| {
         file.write_all(encoded)?;
         file.flush()?;

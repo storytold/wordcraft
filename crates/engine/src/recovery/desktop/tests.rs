@@ -1449,22 +1449,37 @@ fn manifest_persistence_is_atomic_and_propagates_errors() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // Make `ip_dir` read-only so persisting the manifest update fails when backup.orig changes.
+        // Restores the folder's mode even if an assertion panics, so the temp folder can be removed.
+        struct Restore(PathBuf, fs::Permissions);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, self.1.clone());
+            }
+        }
+
+        // The record's lock exists before the folder turns read-only, so the scan gets as far as
+        // updating the manifest (which needs a new temp file in the folder) and fails there.
+        private_file(&ip_dir.join("owner.lock"), false).unwrap();
         fs::write(&ext_orig, &late_bytes).unwrap();
-        let orig_perms = fs::metadata(&ip_dir).unwrap().permissions();
+        let _restore = Restore(ip_dir.clone(), fs::metadata(&ip_dir).unwrap().permissions());
         fs::set_permissions(&ip_dir, fs::Permissions::from_mode(0o500)).unwrap();
 
-        let mut store = Store::new(profile.0.clone()).unwrap();
-        let scan_err = store.scan().unwrap_err();
-        assert!(scan_err.contains("could not be read"), "{scan_err}");
-        let reclaim_err = store.discard_in_place_dir_checked(&id, &ip_dir, true, Some(&before_fp)).unwrap_err();
-        assert!(!reclaim_err.is_empty());
+        // Running as root, the folder isn't read-only to us and nothing fails: skip the check.
+        if fs::File::create(ip_dir.join("probe")).is_err() {
+            let mut store = Store::new(profile.0.clone()).unwrap();
+            let scan_err = store.scan().unwrap_err();
+            assert!(scan_err.contains("could not be read"), "{scan_err}");
+            let reclaim_err = store.discard_in_place_dir_checked(&id, &ip_dir, true, Some(&before_fp)).unwrap_err();
+            assert!(!reclaim_err.is_empty());
 
-        fs::set_permissions(&ip_dir, orig_perms).unwrap();
-        // Because the failed update did not truncate `manifest.json`, the next scan recovers and exposes it.
-        store.scan().unwrap();
-        assert_eq!(store.retained_backup_count(), 0);
-        assert_eq!(store.inventory().iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec![id.as_str()]);
+            drop(_restore);
+            // Because the failed update did not truncate `manifest.json`, the next scan recovers and exposes it.
+            store.scan().unwrap();
+            assert_eq!(store.retained_backup_count(), 0);
+            assert_eq!(store.inventory().iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec![id.as_str()]);
+        } else {
+            let _ = fs::remove_file(ip_dir.join("probe"));
+        }
     }
     let _ = late_bytes;
 }

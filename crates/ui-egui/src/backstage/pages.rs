@@ -61,7 +61,7 @@ pub(super) fn recovery(ui: &mut Ui, app: &mut WordApp) {
                     .show(ui),
             )
         {
-            let _ = app.run("file.recover", json!({"reclaimBackups": true}));
+            let _ = app.run("ui.recoveryReclaim", json!({}));
         }
     });
 }

@@ -71,7 +71,14 @@ Windows is therefore unverified.
 
 Limits are 256 MiB of encoded JSON per snapshot, 2 GiB of snapshot files per profile, 128 records
 and 16 generations per record during discovery. Ordinarily only two valid generations remain.
-Copies are retained until saved or explicitly discarded; there is no automatic age-based deletion.
+Recovery copies of open documents are retained until saved or explicitly discarded; they are not
+deleted by age. Retained save backups are the exception. When a folder or network share refuses
+a normal overwrite, a save may move the previous version aside (or keep a copy of it) beside the
+document, and register that previous version with recovery as a retained backup. A retained backup
+expires after 24 hours (`RETAINED_BACKUP_MAX_AGE`): the recovery scan deletes expired ones, and a
+save keeps at most two per folder. "Reclaim temporary save backups" in the Recover page deletes all
+retained backups at once. It asks for confirmation first, because the previous versions kept beside
+the documents are deleted permanently; the saved documents themselves are not touched.
 Over-limit writes report an error and retain the previous valid copy. A failure caused by the
 snapshot itself (the size limit, the folder or disk budget, a value the format cannot keep) is
 not retried until the document changes; other failures, such as a lock or I/O error, are tried
@@ -89,7 +96,8 @@ A restore asked for in an untouched blank document replaces it once that documen
 and is cancelled if the document changes or closes while the copy loads. Restores never open
 dialogs.
 `ui.recoveryDiscard={"id":"id"}` opens confirmation; `{"answer":"discard"}` or
-`{"answer":"cancel"}` answers it.
+`{"answer":"cancel"}` answers it. `ui.recoveryReclaim={}` opens the confirmation for reclaiming
+retained save backups; `{"answer":"reclaim"}` or `{"answer":"cancel"}` answers it.
 
 Focused tests are `cargo test -p wordcraft-engine recovery`,
 `cargo test -p wordcraft-engine --test it recovery_format::`, and
