@@ -57,12 +57,35 @@ pub(crate) fn thai_text_runs(text: &str) -> Vec<std::ops::Range<usize>> {
 /// Whether `off` is safe for line wrapping in the whole paragraph. Thai preposed vowels are
 /// encoded before their consonant and must stay with it; grapheme and shaping clusters stay whole.
 pub(crate) fn is_safe_line_break(text: &str, off: usize) -> bool {
-    if !wordcraft_doc::cluster::is_cluster_boundary(text, off) {
-        return false;
-    }
+    wordcraft_doc::cluster::is_cluster_boundary(text, off) && !splits_thai_prefix_vowel(text, off)
+}
+
+/// Whether `off` falls between a Thai preposed vowel and its consonant.
+fn splits_thai_prefix_vowel(text: &str, off: usize) -> bool {
     let prev = text.get(..off).and_then(|t| t.chars().next_back());
     let next = text.get(off..).and_then(|t| t.chars().next());
-    !matches!((prev, next), (Some(p), Some(n)) if is_thai_prefix_vowel(p) && is_thai_consonant(n))
+    matches!((prev, next), (Some(p), Some(n)) if is_thai_prefix_vowel(p) && is_thai_consonant(n))
+}
+
+/// [`is_safe_line_break`] for many offsets of one text. The cluster boundaries are found once, in
+/// one pass: a boundary check on its own starts a fresh grapheme cursor, which walks back over the
+/// whole run of regional indicators before the offset, so checking every cluster end of a long
+/// run of flags that way is quadratic.
+pub(crate) struct SafeBreaks<'t> {
+    text: &'t str,
+    starts: Vec<usize>,
+}
+
+impl<'t> SafeBreaks<'t> {
+    pub(crate) fn new(text: &'t str) -> Self {
+        SafeBreaks { text, starts: wordcraft_doc::cluster::cluster_starts(text) }
+    }
+
+    /// [`is_safe_line_break`]`(text, off)`.
+    pub(crate) fn contains(&self, off: usize) -> bool {
+        let boundary = off == 0 || off >= self.text.len() || self.starts.binary_search(&off).is_ok();
+        boundary && !splits_thai_prefix_vowel(self.text, off)
+    }
 }
 
 /// A boundary inside Thai text (rather than at its punctuation or a script transition).

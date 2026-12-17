@@ -239,6 +239,22 @@ fn thai_emergency_break_keeps_a_hidden_mark_with_its_base() {
     assert_eq!(pl.lines.last().map(|line| line.stop), Some(text.len()), "wrapping makes progress through the full paragraph");
 }
 
+/// A long run of flags (regional indicator pairs) in a paragraph with Thai: checking each cluster
+/// end for an emergency break started a fresh grapheme cursor that walked back over the whole run
+/// of indicators before it, so the layout was quadratic in the run's length. A cost ratio rather
+/// than a time limit, as in `a_long_unbreakable_word_lays_out_in_linear_time`: 8x the run costs
+/// ~8x when linear and ~64x when quadratic, whatever the machine's speed.
+const FLAGS: usize = 2_000;
+
+#[test]
+#[cfg_attr(coverage, ignore = "coverage instrumentation skews the time ratio")]
+fn thai_paragraph_with_a_long_run_of_flags_lays_out_in_linear_time() {
+    let doc = |n: usize| Document::from_text(&format!("{}ก", "\u{1F1F9}\u{1F1ED}".repeat(n)));
+    let (t1, tk, ratio) = super::layout_time_ratio(doc, FLAGS, &LayoutOptions::default());
+    eprintln!("t(n) {t1:.4} s, t(8n) {tk:.4} s, ratio {ratio:.1}");
+    assert!(ratio < 24.0, "8x the flags took {ratio:.1}x the time ({t1:.4} s → {tk:.4} s): not linear");
+}
+
 /// A face with Myanmar letters (an installed system font), or `None` to skip.
 fn myanmar_face() -> Option<wordcraft_fonts::FaceRef> {
     crate::test_fonts();

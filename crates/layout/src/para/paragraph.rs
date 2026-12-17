@@ -573,13 +573,13 @@ fn mark_break_opportunities(clusters: &mut [Cluster], bt: &BreakText, rp: &Resol
     let cs_slash = |i: usize| !cs_slashes.is_empty() && bt.to_para(i + 1).is_some_and(|end| cs_slashes.contains(&(end - 1)));
     let opps: std::collections::HashSet<usize> = break_positions(&bt.text, rp, &cs_slash).into_iter().filter_map(|i| bt.to_para(i)).collect();
     let has_thai = !crate::kinsoku::thai_text_runs(&bt.text).is_empty();
+    let safe_breaks = has_thai.then(|| crate::kinsoku::SafeBreaks::new(&bt.text));
     for c in clusters.iter_mut() {
         c.break_after = opps.contains(&c.end) || matches!(c.kind, ClKind::Object(_) | ClKind::Tab);
         // An inline object takes one too: glued to the Thai word after it, it would otherwise
         // leave that word's first cluster no place to wrap before and push it past the margin.
-        c.emergency_break_after = has_thai
-            && matches!(c.kind, ClKind::Text | ClKind::Space | ClKind::Object(_))
-            && bt.to_visible(c.end).is_some_and(|i| crate::kinsoku::is_safe_line_break(&bt.text, i));
+        c.emergency_break_after = matches!(c.kind, ClKind::Text | ClKind::Space | ClKind::Object(_))
+            && safe_breaks.as_ref().is_some_and(|safe| bt.to_visible(c.end).is_some_and(|i| safe.contains(i)));
     }
     glue_objects(clusters);
 }
