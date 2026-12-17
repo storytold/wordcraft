@@ -23142,6 +23142,52 @@ fn a_caption_kept_with_a_table_goes_over_with_the_start_of_its_first_row() {
     assert!(split_under_it, "the caption never stays above a first row that splits");
 }
 
+/// A caption kept with a table whose first row can split and keeps with the next stays with the
+/// split row's start when the room is shorter than that row, while the unsplittable following row
+/// carries the kept chain to the next page when it fits there.
+#[test]
+fn a_caption_kept_with_a_splittable_kept_first_row_stays_with_its_start() {
+    let mut split = false;
+    for fill in 20..40 {
+        let mut d = Document::from_text(&format!("{}Caption", "filler\n".repeat(fill)));
+        d.format_paragraphs(&Pos::body(fill, 0), &Pos::body(fill, 0), &|p| {
+            p.keep_next = Some(true);
+            p.space_after = Some(0.0);
+        })
+        .unwrap();
+        let mut t = Table::new(2, 1, 468.0);
+        let mut first = wordcraft_doc::Paragraph::with_text(&"first row words go on and on ".repeat(60), Default::default());
+        first.props.keep_next = Some(true);
+        t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(first)];
+        t.rows[1].props.cant_split = true;
+        let mut second = wordcraft_doc::Paragraph::with_text("second row", Default::default());
+        second.props.keep_next = Some(true);
+        t.rows[1].cells[0].blocks = vec![wordcraft_doc::para_block(second)];
+        d.insert_block(StoryRef::Body, &Path::top(fill + 1), wordcraft_doc::Block::Table(t)).unwrap();
+        let l = lay(&d);
+        let page = l
+            .pages
+            .iter()
+            .position(|p| p.items.iter().any(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if *path == Path::top(fill))))
+            .unwrap();
+        let first_row_lines = |pi: usize| -> usize {
+            l.pages.get(pi).map_or(0, |p| {
+                p.items
+                    .iter()
+                    .filter_map(|it| match it {
+                        Placed::Lines { path, l0, l1, .. } if path.0.len() > 1 && path.0.get(1) == Some(&0) => Some(l1 - l0),
+                        _ => None,
+                    })
+                    .sum()
+            })
+        };
+        let here = first_row_lines(page);
+        assert!(here >= 2, "{fill} filler lines: caption page {} holds {here} lines of the split first row", page + 1);
+        split |= first_row_lines(page + 1) > 0;
+    }
+    assert!(split, "the kept caption stays above a first row that splits under it");
+}
+
 /// Looking ahead at a table for keep with next lays it out once more: the list items in its cells
 /// are still counted once, where the table is placed.
 #[test]
