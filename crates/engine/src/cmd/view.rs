@@ -15,6 +15,19 @@ fn toggle(s: &mut Session, v: &Value, f: fn(&mut crate::ViewState) -> &mut bool)
     Ok(json!({"value": *f(&mut s.view)}))
 }
 
+/// The Format Background pane. Closing it is counted here, where the close happens, rather than
+/// where the pane is next drawn: a close and a reopen queued before one draw would otherwise look
+/// like the pane never closed, and the reopened pane would keep the unsaved draft — and take a
+/// picture pick started before the close.
+fn format_background_pane(s: &mut Session, v: &Value) -> CmdResult {
+    let was = s.view.format_background_pane;
+    let r = toggle(s, v, |x| &mut x.format_background_pane)?;
+    if was && !s.view.format_background_pane {
+        s.view.format_background_closes = s.view.format_background_closes.wrapping_add(1);
+    }
+    Ok(r)
+}
+
 /// Returns the command specifications for the View ribbon tab and window management commands.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -148,11 +161,9 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"value"?: bool}"#)
         .pure(),
-        CommandSpec::new("view.formatBackgroundPane", "Format Background Pane", "Draw › Edit", |s, v| {
-            toggle(s, v, |x| &mut x.format_background_pane)
-        })
-        .params(r#"{"value"?: bool}"#)
-        .pure(),
+        CommandSpec::new("view.formatBackgroundPane", "Format Background Pane", "Draw › Edit", format_background_pane)
+            .params(r#"{"value"?: bool}"#)
+            .pure(),
         CommandSpec::new("view.newWindow", "New Window", "View › Window", |s, _| {
             s.push_ui_request(json!({"open": "newWindow"}));
             sel_result(s)

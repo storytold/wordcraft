@@ -160,11 +160,11 @@ impl Checker<'_> {
             let t = doc.table(StoryRef::Body, &tp)?;
             t.rows.get(r).and_then(|row| row.cells.get(c)).and_then(|c| c.props.shading).or(t.props.shading)
         });
-        // What a reader sees behind the text: a gradient's mean stop or a pattern's back colour
-        // composited over the paper (with its transparency), else the page colour, else white.
-        // `page_color` alone is the fill's full-strength fallback, not what a translucent fill
-        // leaves visible.
-        let page = wordcraft_render::RenderOptions::default().visible_fill(doc);
+        // Every colour a reader can see behind the text, not the fill's mean: black text at the
+        // dark end of a gradient, or under an opaque pattern's marks, is unreadable where the
+        // mean of the fill is light enough. `page_color` alone is the fill's full-strength
+        // fallback, not what a translucent fill leaves visible, and it is not in this list.
+        let fills = wordcraft_render::RenderOptions::default().visible_fills(doc);
         let mut start = 0usize;
         for r in &p.runs {
             let text = p.text.get(start..start.saturating_add(r.len)).unwrap_or("");
@@ -174,8 +174,12 @@ impl Checker<'_> {
             }
             let rc = doc.styles.resolve_char(p.props.style.as_deref(), &r.props);
             let TextColor::Rgb(fg) = rc.color else { continue };
-            let bg = rc.highlight.or(rc.shading).or(para_shading).or(cell).unwrap_or(page);
-            let ratio = contrast_ratio(fg, bg);
+            // A highlight, a shading or a cell colour is what the text sits on; otherwise the
+            // page's fill decides, and the worst colour it shows is the one that counts.
+            let ratio = match rc.highlight.or(rc.shading).or(para_shading).or(cell) {
+                Some(bg) => contrast_ratio(fg, bg),
+                None => fills.iter().map(|bg| contrast_ratio(fg, *bg)).fold(f32::INFINITY, f32::min),
+            };
             let large = rc.size >= 18.0 || (rc.bold && rc.size >= 14.0);
             let need = if large { 3.0 } else { 4.5 };
             if ratio < need {

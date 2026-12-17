@@ -49,6 +49,11 @@ pub struct ViewState {
     /// The Format Background pane (Draw › Edit › Format Background): the page's fill.
     #[serde(default)]
     pub format_background_pane: bool,
+    /// How many times the Format Background pane has been closed. A close ends the pane's visit,
+    /// so a picture pick started before it can't land in the draft of a pane reopened before the
+    /// answer is polled — even when the close and the reopen both happen before a single draw.
+    #[serde(default)]
+    pub format_background_closes: u32,
     pub multi_page: bool,
     /// One Page or Page Width was chosen last: keep one page per row when a typed or wheel zoom replaces the fit mode.
     #[serde(default)]
@@ -198,6 +203,7 @@ impl Default for ViewState {
             alt_text_pane: false,
             format_shape_pane: false,
             format_background_pane: false,
+            format_background_closes: 0,
             multi_page: false,
             single_column: false,
             fit: String::new(),

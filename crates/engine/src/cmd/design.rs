@@ -84,11 +84,13 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"color": "RRGGBB" | null}"#),
         CommandSpec::new("design.pageFill", "Format Background", "Design › Page Background", page_fill).params(
-            r#"{"fill": "none|solid|gradient|picture|pattern", "color"?: "RRGGBB" (solid), "start"?: "RRGGBB", "end"?: "RRGGBB", "stops"?: [{"pos": 0-100, "color": "RRGGBB", "transparency"?: 0-100}], "angle"?: degrees, "preset"?: pattern name (see design.pageFills), "fore"?: "RRGGBB", "back"?: "RRGGBB", "media"?: picture media key | "path"?: image file path | "data"?: base64 image (picture fill: exactly one of media, path, data), "tile"?: bool, "type"?: "frame"|"tile"|"center" (picture placement; `type` names it, else `tile` decides), "transparency"?: 0-100}"#,
+            r#"{"fill": "none|solid|gradient|picture|pattern", "color"?: "RRGGBB" (solid), "start"?: "RRGGBB", "end"?: "RRGGBB", "stops"?: [{"pos": 0-100, "color": "RRGGBB", "transparency"?: 0-100}] (2-32), "angle"?: degrees, "preset"?: pattern name (see design.pageFills), "fore"?: "RRGGBB", "back"?: "RRGGBB", "media"?: picture media key | "path"?: image file path | "data"?: base64 image (picture fill: exactly one of media, path, data, a raster picture the page can draw), "tile"?: bool, "type"?: "frame"|"tile"|"center" (picture placement; `type` names it, else `tile` decides), "transparency"?: 0-100} (a field that is not this fill's own is refused; the machine-readable contract is design.pageFills' `pageFill`)"#,
         ),
         CommandSpec::new("design.pageFills", "Background Fills", "Design › Page Background", |_, _| {
             Ok(json!({
+                "schema": PAGE_FILL_SCHEMA,
                 "patterns": wordcraft_doc::PATTERN_PRESETS.iter().map(|p| json!({"name": p.name, "label": p.label})).collect::<Vec<_>>(),
+                "pageFill": page_fill_schema(),
             }))
         })
         .pure(),
@@ -279,6 +281,24 @@ fn scale_font_sizes(s: &mut Session, v: &Value) -> CmdResult {
 /// page's previous fill.
 fn page_fill(s: &mut Session, v: &Value) -> CmdResult {
     let kind = p::req_str(v, "fill")?;
+    // Each fill takes its own fields: one flat object for five variants left a contradictory
+    // request (`color` with `stops`, a picture's `media` beside its `data`) to the order the
+    // fields happened to be read in.
+    let fields: &[&str] = match kind {
+        "none" => &[],
+        "solid" => &["color"],
+        "gradient" => &["start", "end", "stops", "angle", "transparency"],
+        "picture" => &["media", "path", "data", "type", "tile", "transparency"],
+        "pattern" => &["preset", "fore", "back", "transparency"],
+        other => return Err(CmdError::Params(format!("unknown fill `{other}`"))),
+    };
+    if let Some(object) = v.as_object() {
+        for key in object.keys() {
+            if key != "fill" && !fields.contains(&key.as_str()) {
+                return Err(CmdError::Params(format!("`{key}` is not a field of a `{kind}` fill")));
+            }
+        }
+    }
     let transparency = transparency(v, 0.0)?;
     let set_color = |s: &mut Session| {
         s.doc.settings.page_picture = None;
@@ -377,7 +397,10 @@ fn gradient_stops(s: &Session, v: &Value) -> Result<Vec<GradStop>, CmdError> {
         let end = hex(v, "end").unwrap_or(Rgb::WHITE);
         return Ok(vec![GradStop { pos: 0.0, color: start, transparency: overall }, GradStop { pos: 100.0, color: end, transparency: overall }]);
     };
-    let list = list.as_array().filter(|a| (2..=8).contains(&a.len())).ok_or_else(|| CmdError::Params("`stops` needs 2 to 8 stops".into()))?;
+    let list = list
+        .as_array()
+        .filter(|a| (2..=MAX_GRADIENT_STOPS).contains(&a.len()))
+        .ok_or_else(|| CmdError::Params(format!("`stops` needs 2 to {MAX_GRADIENT_STOPS} stops")))?;
     let mut stops = Vec::with_capacity(list.len());
     for stop in list {
         let pos = stop.get("pos").and_then(Value::as_f64).ok_or_else(|| CmdError::Params("each stop needs a `pos`".into()))?;
@@ -405,16 +428,45 @@ fn gradient_stops(s: &Session, v: &Value) -> Result<Vec<GradStop>, CmdError> {
 /// decoded are refused before the whole input is held: the read stops past the limit, and the
 /// decode refuses past it (whitespace still ignored, padding optional).
 const MAX_PAGE_PICTURE_BYTES: u64 = 200 << 20;
+/// The most stops `design.pageFill` accepts. A file can carry more than the pane's own stop
+/// editor offers (a `.json` document keeps the stops it was saved with), and the pane sends
+/// every one of them back rather than trimming the page's gradient to two endpoints.
+pub const MAX_GRADIENT_STOPS: usize = 32;
+/// The version of the machine-readable `design.pageFill` contract `design.pageFills` returns.
+pub const PAGE_FILL_SCHEMA: u32 = 1;
 fn picture_media(s: &mut Session, v: &Value) -> Result<String, CmdError> {
-    // One check for a file, base64 data and an existing media entry: the renderer can only draw
-    // these, so an entry holding anything else (say a DOCX relationship's bytes) is refused
-    // before the fill replaces the previous one.
-    let supported = |bytes: &[u8]| wordcraft_geom::picture::probe(bytes).is_ok() || wordcraft_render::metafile_size(bytes).is_some();
+    // Exactly one source: with two of them, which one wins would be the caller's field order.
+    let sources = ["media", "data", "path"].iter().filter(|k| v.get(*k).is_some()).count();
+    if sources != 1 {
+        return Err(CmdError::Params("a picture fill takes exactly one of `media`, `path` or `data`".into()));
+    }
+    // One check for a file, base64 data and an existing media entry, by the rule the page raster
+    // draws by (`background_size`): a raster picture within the page background's pixel limit
+    // whose decode fits the budget. Anything else is refused before the fill replaces the
+    // previous one, because the page would then show no background at all: a metafile (the page
+    // raster draws rasters only, as strict PNG export says), a raster past the limit, or an
+    // entry holding something that is not a picture (a DOCX relationship's bytes).
+    let supported = |bytes: &[u8]| {
+        wordcraft_geom::picture::background_size(bytes).is_some()
+            && wordcraft_geom::picture::probe(bytes).is_ok_and(|p| p.fits(wordcraft_geom::MAX_DECODED_BYTES))
+    };
+    let refusal = |bytes: &[u8]| {
+        if wordcraft_render::metafile_size(bytes).is_some() {
+            CmdError::Failed("a metafile (WMF or EMF) can't be a page background: the page draws raster pictures only".into())
+        } else if let Some((w, h)) = wordcraft_geom::picture::dimensions(bytes) {
+            CmdError::Failed(format!(
+                "a {w}×{h} picture is past the page background's {} megapixel limit",
+                wordcraft_geom::picture::MAX_BACKGROUND_PIXELS / (1024 * 1024)
+            ))
+        } else {
+            CmdError::Failed("not a supported image (PNG, JPEG, GIF, WebP, BMP, TIFF)".into())
+        }
+    };
     if let Some(key) = p::str(v, "media") {
         return match s.doc.media.get(key) {
             Some(b) if b.is_empty() => Err(CmdError::Params("`media` is not a picture in this document".into())),
             Some(b) if supported(b) => Ok(key.to_string()),
-            Some(_) => Err(CmdError::Failed("not a supported image (PNG, JPEG, GIF, WebP, BMP, WMF, EMF)".into())),
+            Some(b) => Err(refusal(b)),
             None => Err(CmdError::Params("`media` is not a picture in this document".into())),
         };
     }
@@ -437,13 +489,57 @@ fn picture_media(s: &mut Session, v: &Value) -> Result<String, CmdError> {
         return Err(CmdError::Params("`path`, `data` or `media` is required for a picture fill".into()));
     };
     if !supported(&bytes) {
-        return Err(CmdError::Failed("not a supported image (PNG, JPEG, GIF, WebP, BMP, WMF, EMF)".into()));
+        return Err(refusal(&bytes));
     }
-    // A metafile's bytes probe as WMF or EMF, not as a raster image: the key carries the
-    // metafile's own extension (as `place_picture` does), so the media key names the bytes'
-    // actual format.
-    let ext = wordcraft_render::metafile_size(&bytes).map(|(_, _, ext)| ext).unwrap_or_else(|| super::insert::image_ext(&bytes));
+    let ext = super::insert::image_ext(&bytes);
     Ok(s.doc.add_media(bytes, ext))
+}
+
+/// The machine-readable contract of `design.pageFill` ([`PAGE_FILL_SCHEMA`]): what each `fill`
+/// value requires, what it takes and the bounds of every number, so a caller validates against
+/// this instead of reading the prose in the command's `params`. `transparency` is percent
+/// transparent (100 = invisible), the inverse of the DOCX VML `opacity` attribute the file
+/// formats write.
+fn page_fill_schema() -> Value {
+    json!({
+        "command": "design.pageFill",
+        "discriminator": "fill",
+        "variants": {
+            "none": {"required": [], "optional": []},
+            "solid": {"required": ["color"], "optional": []},
+            "gradient": {
+                "required": [],
+                "optional": ["start", "end", "stops", "angle"],
+                "stops": {
+                    "count": [2, MAX_GRADIENT_STOPS],
+                    "fields": {
+                        "pos": {"type": "number", "min": 0, "max": 100, "outOfRange": "clamped"},
+                        "color": {"type": "RRGGBB", "required": true},
+                        "transparency": {"type": "number", "min": 0, "max": 100, "outOfRange": "clamped"},
+                    },
+                    "order": "sorted by pos",
+                },
+                "angle": {"type": "number", "unit": "degrees", "outOfRange": "wrapped to 0..360"},
+            },
+            "picture": {
+                "required": [],
+                "exactlyOneOf": ["media", "path", "data"],
+                "optional": ["type", "tile", "transparency"],
+                "type": {"oneOf": ["frame", "tile", "center"]},
+                "formats": ["PNG", "JPEG", "GIF", "WebP", "BMP", "TIFF"],
+            },
+            "pattern": {
+                "required": [],
+                "optional": ["preset", "fore", "back", "transparency"],
+                "preset": {"oneOf": wordcraft_doc::PATTERN_PRESETS.iter().map(|p| p.name).collect::<Vec<_>>(), "default": "ltDnDiag"},
+            },
+        },
+        "transparency": {"type": "number", "min": 0, "max": 100, "outOfRange": "clamped", "meaning": "percent transparent (100 = invisible)"},
+        "errors": {
+            "Params": "the parameters are wrong (unknown `fill`, a missing required field, two picture sources, a stop without `pos` or `color`)",
+            "Failed": "the parameters are well formed but the fill can't be made (an unknown pattern preset, a picture that is not a supported raster, one past the pixel limit, or a metafile)",
+        },
+    })
 }
 /// `read_file_capped` reports a capped file as larger than N MB with the file's own wording;
 /// a page picture keeps the command's long-standing message.

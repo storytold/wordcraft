@@ -213,10 +213,10 @@ fn a_picture_fill_refuses_inputs_past_the_size_limit() {
     assert!(s.run("design.pageFill", &serde_json::json!({"fill": "picture", "data": "!!!not-base64"})).is_err());
 }
 
-/// A WMF picture fill keeps a `.wmf` media key: the key names the bytes' actual format (as
-/// `place_picture` does), not the raster fallback.
+/// A WMF picture fill is refused, and the previous fill kept: the page raster draws raster
+/// backgrounds only, so accepting one would report success and then show a blank page.
 #[test]
-fn a_metafile_picture_fill_keeps_a_metafile_media_key() {
+fn a_metafile_picture_fill_is_refused() {
     use serde_json::json;
     // One WMF record: size in words, function, parameters; a placeable header at 1440 per inch.
     let rec = |func: u16, params: &[i16]| {
@@ -243,8 +243,120 @@ fn a_metafile_picture_fill_keeps_a_metafile_media_key() {
     wmf.extend(body);
     assert!(wordcraft_render::metafile_size(&wmf).is_some(), "the fixture is a metafile");
     let mut s = s();
+    let before = s.doc.settings.clone();
     let data = crate::cmd::insert::base64_encode(&wmf);
-    run(&mut s, "design.pageFill", json!({"fill": "picture", "data": data}));
-    let pic = s.doc.settings.page_picture.as_ref().expect("metafile picture kept");
-    assert!(pic.media.ends_with(".wmf"), "the key names the metafile format: {}", pic.media);
+    let err = s.run("design.pageFill", &json!({"fill": "picture", "data": data})).expect_err("a metafile background is refused");
+    assert!(err.to_string().contains("metafile"), "{err}");
+    assert_eq!(s.doc.settings, before, "the previous fill is kept");
+    assert!(s.doc.media.is_empty(), "the refused metafile is not kept in the document either");
+}
+
+/// A raster past the page background's pixel limit is refused for the same reason: the page
+/// raster leaves such a background out (`background_size`), so Apply must not blank the page.
+#[test]
+fn a_picture_fill_refuses_a_raster_past_the_pixel_limit() {
+    let mut png = tiny_png();
+    png[16..20].copy_from_slice(&12_000u32.to_be_bytes());
+    png[20..24].copy_from_slice(&12_000u32.to_be_bytes());
+    // The IHDR CRC covers the chunk type and its data.
+    let crc = {
+        let mut c = 0xFFFF_FFFFu32;
+        for &b in &png[12..29] {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        !c
+    };
+    png[29..33].copy_from_slice(&crc.to_be_bytes());
+    assert_eq!(wordcraft_geom::picture::background_size(&png), None, "the fixture is past the page raster's limit");
+    let mut s = s();
+    let before = s.doc.settings.clone();
+    let err = s
+        .run("design.pageFill", &json!({"fill": "picture", "data": crate::cmd::insert::base64_encode(&png)}))
+        .expect_err("a 12000×12000 picture is refused");
+    assert!(err.to_string().contains("megapixel limit"), "{err}");
+    assert_eq!(s.doc.settings, before, "the previous fill is kept");
+}
+
+/// A picture fill takes exactly one source: two of them left which one won to the order the
+/// fields were read in, and the prose said "exactly one" without enforcing it.
+#[test]
+fn a_picture_fill_takes_exactly_one_source() {
+    let mut s = s();
+    s.doc.media.insert("real.png".into(), std::sync::Arc::new(tiny_png()));
+    let before = s.doc.settings.clone();
+    let png = crate::cmd::insert::base64_encode(&tiny_png());
+    for bad in [
+        json!({"fill": "picture", "media": "real.png", "data": png}),
+        json!({"fill": "picture", "media": "real.png", "path": "/tmp/paper.png"}),
+        json!({"fill": "picture", "data": png, "path": "/tmp/paper.png"}),
+        json!({"fill": "picture"}),
+    ] {
+        let err = s.run("design.pageFill", &bad).expect_err("two sources (or none) are refused");
+        assert!(err.to_string().contains("exactly one of"), "{bad}: {err}");
+        assert_eq!(s.doc.settings, before, "{bad} changed the document");
+    }
+    // One source is still taken.
+    run(&mut s, "design.pageFill", json!({"fill": "picture", "media": "real.png"}));
+    assert_eq!(s.doc.settings.page_picture.as_ref().map(|p| p.media.as_str()), Some("real.png"));
+}
+
+/// A field that belongs to another fill is refused rather than ignored: a request that names a
+/// solid colour and gradient stops has no meaning, and silently taking one of them is worse
+/// than saying so.
+#[test]
+fn a_field_that_is_not_the_fills_own_is_refused() {
+    let mut s = s();
+    let before = s.doc.settings.clone();
+    for bad in [
+        json!({"fill": "solid", "color": "123456", "stops": [{"pos": 0, "color": "FF0000"}, {"pos": 100, "color": "00FF00"}]}),
+        json!({"fill": "none", "color": "123456"}),
+        json!({"fill": "pattern", "preset": "pct20", "angle": 45}),
+        json!({"fill": "gradient", "start": "000000", "end": "FFFFFF", "preset": "pct20"}),
+        json!({"fill": "picture", "media": "real.png", "preset": "pct20"}),
+    ] {
+        let err = s.run("design.pageFill", &bad).expect_err("a foreign field is refused");
+        assert!(err.to_string().contains("is not a field of"), "{bad}: {err}");
+        assert_eq!(s.doc.settings, before, "{bad} changed the document");
+    }
+}
+
+/// `design.pageFills` publishes a versioned, machine-readable contract for `design.pageFill`:
+/// what each fill requires, the bounds of every number and which error a bad request gets, so a
+/// caller validates against that instead of reading the command's prose.
+#[test]
+fn page_fills_publishes_the_page_fill_contract() {
+    let mut s = s();
+    let v = run(&mut s, "design.pageFills", json!({}));
+    assert_eq!(v["schema"], json!(1), "the list is versioned");
+    assert!(v["patterns"].as_array().is_some_and(|a| a.iter().any(|p| p["name"] == "pct50")), "{v}");
+    let fill = &v["pageFill"];
+    assert_eq!(fill["command"], "design.pageFill");
+    assert_eq!(fill["discriminator"], "fill");
+    assert_eq!(fill["variants"]["solid"]["required"], json!(["color"]));
+    assert_eq!(fill["variants"]["picture"]["exactlyOneOf"], json!(["media", "path", "data"]));
+    assert_eq!(fill["variants"]["gradient"]["stops"]["count"], json!([2, 32]));
+    assert!(
+        fill["transparency"]["meaning"].as_str().is_some_and(|m| m.contains("100 = invisible")),
+        "the transparency/opacity inversion is stated: {fill}"
+    );
+    assert!(fill["errors"]["Params"].is_string() && fill["errors"]["Failed"].is_string(), "{fill}");
+}
+
+/// A document can hold more stops than the pane's own stop editor offers; Apply keeps every one
+/// of them instead of trimming the page's gradient to its two endpoints.
+#[test]
+fn a_gradient_of_more_than_eight_stops_is_kept() {
+    let mut s = s();
+    let stops: Vec<serde_json::Value> =
+        (0..9).map(|i| json!({"pos": i as f32 * 12.5, "color": format!("{i:02X}0000")})).collect();
+    run(&mut s, "design.pageFill", json!({"fill": "gradient", "stops": stops}));
+    let g = s.doc.settings.page_gradient.as_ref().expect("gradient");
+    assert_eq!(g.stops.len(), 9, "all nine stops are kept: {g:?}");
+    assert_eq!(g.stops[4].pos, 50.0);
+    // Past the command's own limit it is still refused.
+    let too_many: Vec<serde_json::Value> = (0..33).map(|i| json!({"pos": i as f32 * 3.0, "color": "FF0000"})).collect();
+    assert!(s.run("design.pageFill", &json!({"fill": "gradient", "stops": too_many})).is_err(), "33 stops are refused");
 }
