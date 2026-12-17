@@ -908,11 +908,15 @@ fn main() -> eframe::Result {
                 .lang(lang.craft_lang())
                 .build(),
         );
+        // The window's own display connection: on Wayland the clipboard reads and writes through it
+        // (`wl_data_device`) where the compositor has no `data-control` (KWin, Mutter, Niri, Flatpak,
+        // #10293). It ignores a handle that isn't Wayland's, so X11 is unchanged.
+        let wayland_display = cc.owned_display_handle().map(Arc::new);
         let shell = ShellInfo::current().backend(if x11 { Backend::X11 } else { Backend::from_env() });
         let mut spec = InstallSpec::new(shell, Arc::new(SystemWindows))
             .app_id(wordcraft_ui_egui::os_window::app_id())
             .system(SystemReader::start(wake))
-            .clipboard(Clipboard::new(SystemClipboard::new().decoder(decode_png)))
+            .clipboard(Clipboard::new(SystemClipboard::new().decoder(decode_png).with_wayland_display(wayland_display)))
             .placement(placement);
         // The runtime and eframe must agree on the root.
         if windowless_in_app.load(std::sync::atomic::Ordering::Relaxed) {
