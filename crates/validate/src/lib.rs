@@ -638,7 +638,7 @@ pub fn validate_path(path: &Path) -> std::io::Result<Report> {
 fn check_content_types(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "CT-DUP-DEFAULT,CT-DUP-MAIN,CT-DUP-OVERRIDE,CT-MAIN-TYPE,CT-UNDECLARED";
-        collections: "access.missing*1,field.bytes*1,field.content_types*7,field.dup_defaults*1,field.dup_overrides*1,field.incomplete*2,lookup.content_unavailable*1";
+        collections: "access.missing*1,field.bytes*1,field.content_types*5,field.incomplete*2,lookup.content_unavailable*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -654,7 +654,11 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
         Resolution::One(unavailable) => unavailable,
         Resolution::Absent => false,
         Resolution::Unknown(_) => true,
-        Resolution::Ambiguous(_) => true,
+        Resolution::Ambiguous(_) => {
+            // A duplicate proven in one complete twin remains valid with partial coverage.
+            report_content_type_duplicates(pkg, acc);
+            true
+        }
     } {
         return;
     }
@@ -694,6 +698,20 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
     acc.ran("CT-DUP-MAIN");
     check_dup_main(pkg, acc);
     acc.ran("CT-DUP-DEFAULT");
+    acc.ran("CT-DUP-OVERRIDE");
+    report_content_type_duplicates(pkg, acc);
+}
+
+fn report_content_type_duplicates(pkg: &Package, acc: &mut Acc) {
+    observation_contract! {
+        rules: "CT-DUP-DEFAULT,CT-DUP-OVERRIDE";
+        collections: "field.content_types*2,field.dup_defaults*1,field.dup_overrides*1";
+        scope: "source-local duplicate declarations";
+        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
+        fallback: "report proven duplicates, including those from complete manifest twins";
+        package_loss: "independent";
+    }
+
     for ext in &pkg.content_types.dup_defaults {
         acc.add(
             &CT_DUP_DEFAULT,
@@ -701,7 +719,6 @@ fn check_content_types(pkg: &Package, acc: &mut Acc) {
             format!("[Content_Types].xml declares two Default entries for extension {ext}"),
         );
     }
-    acc.ran("CT-DUP-OVERRIDE");
     for part in &pkg.content_types.dup_overrides {
         acc.add(
             &CT_DUP_OVERRIDE,

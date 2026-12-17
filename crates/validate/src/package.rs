@@ -2566,6 +2566,7 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
 /// shared parse guard and declaration budget, retaining unanimous `Default` and `Override`
 /// declarations without copying `Default` values per package entry. When any twin is unavailable
 /// or incomplete, or entry discovery is incomplete, no agreement is established.
+/// Duplicates found in each complete twin are retained as soon as that twin finishes parsing.
 /// `content_types.incomplete` always remains `true` so manifest-dependent absence stays unestablished.
 fn load_collided_content_types(
     entries: &[Entry],
@@ -2578,16 +2579,14 @@ fn load_collided_content_types(
 ) {
     observation_contract! {
         rules: "-";
-        collections: "field.incomplete*1,parser.parse_content_types*1,type.Vec*2";
-        scope: "unanimous content-type evidence across bounded competing manifests";
+        collections: "field.dup_defaults*2,field.dup_overrides*2,field.incomplete*1,parser.parse_content_types*1,type.Vec*2";
+        scope: "source-local duplicate evidence and unanimous types across bounded competing manifests";
         loss: "unavailable, malformed, or budgeted manifest twin; truncated or incomplete entry discovery";
-        fallback: "retain only unanimous effective types; leave content_types.incomplete true so manifest-dependent absence stays unestablished";
+        fallback: "retain duplicates from complete twins and only unanimous effective types; leave content_types.incomplete true so manifest-dependent absence stays unestablished";
         package_loss: "independent";
     }
 
-    if !entries_complete {
-        return;
-    }
+    let mut can_merge = entries_complete;
     let mut parsed: Vec<ContentTypes> = Vec::new();
     let mut remaining_cap = cap;
     let iter_len = if diagnostic_entry_order.is_empty() { entries.len() } else { diagnostic_entry_order.len() };
@@ -2597,29 +2596,37 @@ fn load_collided_content_types(
         if e.is_dir || !e.name.eq_ignore_ascii_case("[Content_Types].xml") {
             continue;
         }
-        if e.content_unavailable {
-            return;
-        }
-        let Some(text) = &e.decoded else {
-            return;
+        let Some(text) = e.decoded.as_deref().filter(|_| !e.content_unavailable) else {
+            can_merge = false;
+            continue;
         };
         let mut twin = ContentTypes::default();
         let (capped, consumed) = parse_content_types(text, &mut twin, remaining_cap, guard);
         if guard.exhausted() {
-            acc.note(format!("[Content_Types].xml exceeded the XML {} budget; later declarations were not recorded", guard.budget()));
-            acc.set_incomplete();
+            // Keep the existing coverage note when the unanimity scan itself hits the limit.
+            if can_merge {
+                acc.note(format!("[Content_Types].xml exceeded the XML {} budget; later declarations were not recorded", guard.budget()));
+                acc.set_incomplete();
+            }
             return;
         }
-        if capped || twin.incomplete {
+        if capped {
             return;
         }
         remaining_cap = remaining_cap.saturating_sub(consumed);
-        parsed.push(twin);
+        if twin.incomplete {
+            can_merge = false;
+            continue;
+        }
+        content_types.dup_defaults.extend(std::mem::take(&mut twin.dup_defaults));
+        content_types.dup_overrides.extend(std::mem::take(&mut twin.dup_overrides));
+        if can_merge {
+            parsed.push(twin);
+        }
     }
-    if parsed.len() < 2 {
-        return;
+    if can_merge && parsed.len() >= 2 {
+        merge_collided_content_types(&parsed, content_types);
     }
-    merge_collided_content_types(&parsed, content_types);
 }
 
 enum CollidedOverride<'a> {

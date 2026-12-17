@@ -1679,6 +1679,70 @@ fn cr5_4903320486_colliding_content_types_retains_unanimous_type_evidence() {
     }
 }
 
+#[test]
+fn collided_manifest_duplicates_survive_shared_declaration_cap() {
+    let mut base = Doc::minimal();
+    base.remove("[Content_Types].xml");
+    let manifest = content_types_xml(&[], &vec![("/word/Custom.dat", "application/xml"); 10_001]);
+    let reports = validate_cd_permutations(&base, &[("[Content_Types].xml", manifest.clone()), ("[content_types].xml", manifest)]);
+    assert_all_permutations_invariant(&reports, "identical manifests with repeated Overrides");
+    for report in &reports {
+        let duplicates: Vec<_> = report.findings.iter().filter(|f| f.rule == "CT-DUP-OVERRIDE").collect();
+        assert_eq!(duplicates.len(), 1, "expected one finding for the repeated Override: {duplicates:?}");
+        assert_eq!(duplicates[0].part.as_deref(), Some("[Content_Types].xml"));
+        assert_eq!(duplicates[0].message, "[Content_Types].xml declares two Override entries for part word/custom.dat");
+    }
+}
+
+#[test]
+fn collided_manifest_duplicates_survive_default_disagreement() {
+    let mut base = Doc::minimal();
+    base.remove("[Content_Types].xml");
+    base.set("word/custom.dat", "<broken>");
+    let xml = content_types_xml(&[("DAT", "application/xml"), ("dat", "application/xml")], &[]);
+    let binary = content_types_xml(&[("dat", "application/octet-stream")], &[]);
+    let reports = validate_cd_permutations(&base, &[("[Content_Types].xml", binary), ("[content_types].xml", xml)]);
+    assert_all_permutations_invariant(&reports, "one manifest with repeated Defaults");
+    for report in &reports {
+        let duplicates: Vec<_> = report.findings.iter().filter(|f| f.rule == "CT-DUP-DEFAULT").collect();
+        assert_eq!(duplicates.len(), 1, "expected one finding for the repeated Default: {duplicates:?}");
+        assert_eq!(duplicates[0].part.as_deref(), Some("[Content_Types].xml"));
+        assert_eq!(duplicates[0].message, "[Content_Types].xml declares two Default entries for extension dat");
+        assert!(!report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/custom.dat")));
+    }
+}
+
+#[test]
+fn collided_manifest_duplicates_require_the_proving_twin_to_parse_completely() {
+    let mut base = Doc::minimal();
+    base.remove("[Content_Types].xml");
+    let mut malformed = content_types_xml(&[("broken", "application/xml"); 2], &[]);
+    malformed.pop(); // Remove the final '>' from the closing Types tag.
+    let complete = content_types_xml(&[("dat", "application/xml"); 2], &[]);
+    let reports = validate_cd_permutations(&base, &[("[Content_Types].xml", malformed), ("[content_types].xml", complete)]);
+    assert_all_permutations_invariant(&reports, "malformed manifest followed by a complete one");
+    for report in &reports {
+        let duplicates: Vec<_> = report.findings.iter().filter(|f| f.rule == "CT-DUP-DEFAULT").map(|f| f.message.as_str()).collect();
+        assert_eq!(duplicates, ["[Content_Types].xml declares two Default entries for extension dat"]);
+    }
+}
+
+#[test]
+fn collided_manifest_disagreement_without_duplicates_stays_ambiguous() {
+    let mut base = Doc::minimal();
+    base.remove("[Content_Types].xml");
+    base.set("word/custom.dat", "<broken>");
+    let xml = content_types_xml(&[("dat", "application/xml")], &[]);
+    let binary = content_types_xml(&[("dat", "application/octet-stream")], &[]);
+    let reports = validate_cd_permutations(&base, &[("[Content_Types].xml", xml), ("[content_types].xml", binary)]);
+    assert_all_permutations_invariant(&reports, "disagreeing Defaults without duplicates");
+    for report in &reports {
+        assert!(!report.findings.iter().any(|f| f.rule.starts_with("CT-DUP") || f.rule == "CT-UNDECLARED"));
+        assert!(!report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/custom.dat")));
+        assert!(!report.checks_run.iter().any(|rule| rule.starts_with("CT-DUP")));
+    }
+}
+
 /// CR 4903320488: when `_rels/.rels` twins case-collide, keep root identity ambiguous but evaluate
 /// entry-point profile evidence separately: unanimous complete Strict twins must still trigger the
 /// Strict unsupported gate and skip Transitional checks, while disagreeing or unavailable twins
