@@ -640,10 +640,12 @@ impl WordApp {
             self.handle_request(&req);
         }
         self.user_origin = origin;
-        // The open document goes to the front of the recent list after every command. The recent
+        // A browser document has a display name but no path we can open again (#7338).
+        // On desktop the open document goes to the front of the list after every command. The recent
         // commands (`ui.recentRemove`, `ui.recentClear`) return from `ui_command` before this
         // runs, so taking a document off the list is never undone by the re-add (#2716).
-        if let Some(p) = self.session.path.as_ref().map(|p| p.to_string_lossy().to_string())
+        if !self.browser_saves()
+            && let Some(p) = self.session.path.as_ref().map(|p| p.to_string_lossy().to_string())
             && self.ui.recent.first() != Some(&p)
         {
             self.ui.recent.retain(|r| *r != p);
