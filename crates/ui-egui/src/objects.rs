@@ -593,7 +593,7 @@ impl ObjectGesture {
         if selected(app).is_none() {
             return Some(Self::inert());
         }
-        // Objects in table cells can be selected and resized, not moved; charts neither.
+        // Selection and resize can still work for an object that cannot be dragged.
         if fixed(app, &object) || !movable(app, &object) || size_only(app, &object) {
             return Some(Self::inert());
         }
@@ -981,11 +981,13 @@ fn grab_at(app: &WordApp, layout: &DocLayout, body: &PageBody, at: Pos2) -> Opti
     Some(member_at(app, &o, x, y, edge).unwrap_or(o))
 }
 
-/// Objects that can be dragged to a new place: those in the own paragraphs of the body or of a
-/// header/footer.
+/// A canvas member moves within its canvas. Body-cell pictures can also be dragged:
+/// inline pictures follow the text cursor, and floating pictures follow the page preview.
 fn movable(app: &WordApp, o: &ObjectHit) -> bool {
-    // A canvas member moves inside its canvas, wherever the canvas is.
-    (o.member.is_some() || o.path.depth() == 0) && selectable_story(app, o.story)
+    selectable_story(app, o.story)
+        && (o.member.is_some()
+            || o.path.depth() == 0
+            || hit_object(app, o).is_some_and(|obj| wordcraft_engine::cmd::objects::movable_cell_picture(&o.pos(), obj)))
 }
 
 /// Whether a Behind Text object of this kind is grabbed by pressing its body. Pictures, shapes and

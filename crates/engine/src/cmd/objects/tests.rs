@@ -36,6 +36,45 @@ fn a_shape_dropped_on_a_page_a_paragraph_continues_onto_stays_there() {
     assert_eq!((back.page, back.rect), (before.0.page, before.0.rect));
 }
 
+/// #7738: a floating picture dragged from a body cell to another page takes the
+/// normal text anchor there, keeps its wrapping, and returns to the cell on Undo.
+#[test]
+fn a_floating_cell_picture_can_move_to_another_page() {
+    use wordcraft_doc::{Block, Document, Path, Table};
+
+    let mut doc = Document::from_text("First page\nSecond page");
+    doc.body.insert(1, std::sync::Arc::new(Block::Table(Table::new(1, 1, 300.0))));
+    let mut s = Session::new(doc);
+    s.run("caret.set", &json!({"pos": Pos::body(2, 0)})).unwrap();
+    s.run("layout.break", &json!({"kind": "page"})).unwrap();
+    let source = Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, 0]), off: 0 };
+    s.run("caret.set", &json!({"pos": source})).unwrap();
+    let data = super::super::insert::base64_encode(&png(60, 40));
+    s.run("insert.picture", &json!({"data": data})).unwrap();
+    s.run("arrange.wrap", &json!({"wrap": "through"})).unwrap();
+    let before = s.layout().object(&source, 0).unwrap();
+    assert_eq!(before.page, 0);
+    let undo_depth = s.undo_depth();
+
+    s.run("arrange.bounds", &json!({"page": 1, "x": 150, "y": 230})).unwrap();
+    let (at, _) = selected(&s).unwrap();
+    let after = s.layout().object(&at, 1).unwrap();
+    assert_eq!(after.page, 1);
+    assert_eq!(after.wrap, Wrap::Through);
+    assert!(s.doc.para_at(&source).unwrap().objects.is_empty());
+    assert_eq!(s.undo_depth(), undo_depth + 1);
+
+    let saved = crate::io::save_bytes("cross-page-cell-picture.docx", &s.doc).unwrap();
+    let reopened = crate::io::open_bytes("cross-page-cell-picture.docx", &saved).unwrap();
+    let restored = Session::new(reopened).layout().object(&at, 1).unwrap();
+    assert_eq!((restored.page, restored.wrap), (1, Wrap::Through));
+    assert!((restored.rect.x - after.rect.x).abs() < 0.5 && (restored.rect.y - after.rect.y).abs() < 0.5);
+
+    s.run("edit.undo", &json!({})).unwrap();
+    let back = s.layout().object(&source, 0).unwrap();
+    assert_eq!((back.page, back.rect, back.wrap), (before.page, before.rect, Wrap::Through));
+}
+
 /// #4250: and dragged back onto the page the paragraph starts on, it stays there: its anchor
 /// goes back to the paragraph's start rather than staying on the later page's line.
 #[test]
