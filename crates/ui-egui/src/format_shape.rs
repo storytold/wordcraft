@@ -383,31 +383,19 @@ fn line_section(app: &mut WordApp, ui: &mut Ui, theme: &[Rgb], line: &CurrentLin
         });
 
         if !line.is_canvas {
-            const DASHES: [(&str, &str); 11] = [
-                ("Solid", "solid"),
-                ("Round Dot", "dot"),
-                ("Square Dot", "sysDot"),
-                ("Dash", "dash"),
-                ("Dash Dot", "dashDot"),
-                ("Long Dash", "lgDash"),
-                ("Long Dash Dot", "lgDashDot"),
-                ("Long Dash Dot Dot", "lgDashDotDot"),
-                ("System Dash", "sysDash"),
-                ("System Dash Dot", "sysDashDot"),
-                ("System Dash Dot Dot", "sysDashDotDot"),
-            ];
+            let dashes = &crate::ribbon::common::DASHES;
             let is_custom = !line.dash_mixed && matches!(line.dash, wordcraft_doc::line_dash::LineDash::Custom(_));
             let orig_dash_idx = if line.dash_mixed || is_custom {
                 None
             } else {
                 let current_dash_str = line.dash.ooxml().unwrap_or("solid");
-                DASHES.iter().position(|(_, k)| *k == current_dash_str).or(Some(0))
+                dashes.iter().position(|(_, k)| *k == current_dash_str).or(Some(0))
             };
             if let Some(dash) = preset_select(
                 ui,
                 tl!("Dash type"),
                 "format_shape.dash_type",
-                &DASHES,
+                dashes,
                 orig_dash_idx,
                 line.dash_mixed,
                 is_custom.then(|| tl!("Custom")),
