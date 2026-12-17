@@ -714,6 +714,28 @@ fn altgr_types_its_characters_without_keytips() {
     assert!(h.state().keytips_active, "a Left Alt tap still opens keytips");
 }
 
+/// #6750: on the page the Alt chord must reach Undo once, without an extra deletion
+/// from editor input or a KeyTips activation when Alt is released.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn alt_backspace_restores_a_word_deleted_with_ctrl_backspace() {
+    let mut h = alt_frame_app();
+    run(&mut h, "text.insert", json!({"text": "Keep this"}));
+    let caret = h.state().session.sel.clone();
+    let ctrl = mod_held();
+    mods_frame(&mut h, ctrl, vec![key_event(Key::Backspace, true, ctrl), key_event(Key::Backspace, false, ctrl)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![]);
+    assert_eq!(body(h.state()), "Keep ");
+
+    let alt = Modifiers { alt: true, ..Default::default() };
+    mods_frame(&mut h, alt, vec![key_event(Key::AltLeft, true, alt)]);
+    alt_frame(&mut h, vec![key_event(Key::Backspace, true, alt), key_event(Key::Backspace, false, alt)]);
+    alt_frame(&mut h, vec![key_event(Key::AltLeft, false, alt), egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    assert_eq!(body(h.state()), "Keep this");
+    assert_eq!(h.state().session.sel, caret);
+    assert!(!h.state().keytips_active);
+}
+
 /// Option+Shift+- types an em dash outside Outline view, where Word's Alt+Shift+- (Collapse)
 /// can't run, so its shortcut doesn't swallow the character (#1933).
 #[test]
