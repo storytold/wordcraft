@@ -111,6 +111,7 @@ impl App {
             embed::before_ui(ui.ctx(), frame);
         }
         self.app.ui(ui);
+        self.app.show_print_properties(ui.ctx());
         self.pump_file_panels(frame);
     }
 
@@ -374,6 +375,13 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
     let make_default_app: Option<MakeDefault> = None;
     Services {
         print: Some(spool),
+        #[cfg(any(windows, unix))]
+        print_papers: Some(wordcraft_ui_egui::native_print_papers),
+        #[cfg(windows)]
+        print_properties: Some(Box::new(|job, ctx, viewport| {
+            let owner = WindowHost::of(ctx).native_window_handle(viewport).ok_or("the print window has no native owner")?;
+            craft::print::driver_settings_dialog(job, Some(owner.get())).map_err(|error| error.to_string())
+        })),
         templates_dir: wordcraft_control_key::settings_dir().map(|d| d.join("Templates")),
         make_default_app,
         intake: Some(intake),
