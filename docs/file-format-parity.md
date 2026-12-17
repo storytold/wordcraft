@@ -46,6 +46,8 @@ The direct WPS payload takes precedence over picture blips inside its text. Text
 and floating-child paint require separate qualification. A shape's own picture fill retains
 its existing image fallback.
 
+> **DOCX validation** · 2026-12-16 · The [ownership queue probe](../crates/validate/queue-memory.md) measures pending entries and reserved capacity near the traversal limit. Validation behavior is unchanged (#10801).
+
 > **Comment command update:** 2026-10-14 · malformed explicit IDs rejected; synthetic refusal, undo/redo and DOCX save/reopen checks (#1690 finding 3). Readiness estimates unchanged.
 
 Comment commands reject explicit negative, floating-point and wrong-type IDs before editing or using the caret. Valid Delete, Resolve, Reply and Edit operations, including omitted caret IDs for Delete/Resolve, have undo/redo and two synthetic DOCX save/reopen checks preserving body and comment data (`crates/engine/tests/it/comment_ids.rs`). This does not extend the modern-comment format coverage listed below.
@@ -393,6 +395,7 @@ Headless MCP initializes the session region through the CLI's existing locale re
 | 2026-10-31 | trivial | A DrawingML locked canvas (lc:lockedCanvas, Word 2007 compatibility mode) is read as a group: shapes, pictures, lines, nested groups, and text with its run formatting and WordArt effects; a text warp bends a text box's text inside a group too (#5060) |
 | 2026-11-13 | trivial | A rounded rectangle without a corner size of its own (`roundRect` with an empty `a:avLst`) takes the preset's default `adj` of 16667, a sixth of its shorter side; it was drawn with 16%. Measured in Word for Windows: such a shape of 300 x 100 pt has corners of 16.67 pt, one of 300 x 40 pt of 6.67 pt and one of 60 x 150 pt of 10 pt (#6546) (`doc::connector::tests::corner_radius_follows_the_shorter_side`). |
 | 2026-11-12 | minor | #5875 round 18: package entry and availability lookups carry explicit absence/unknown states; the observation gate resolves bounded helper/accessor aliases and pins completeness predicates and reader derives. Qualified standard macros and four inert attributes are supported; named-field bindings and trait bodies remain closed grammar. Synthetic controls only; independent endpoint review remains required and readiness estimates are unchanged. |
+| 2026-12-16 | trivial | Recorded the queue bound and measured reserved bytes for single-source ownership walks (#10801). |
 | 2026-11-12 | minor | #5875 round 15: gate every owner root, report unresolved custom-property checks, suppress unused-comment absence on incomplete memberships, count unowned exclusions as out of scope, and harden the lexical contract gate; synthetic controls only, readiness estimates unchanged |
 | 2026-12-16 | trivial | The validator audit checks macro names before sharing templates across files (#10788). |
 | 2026-11-12 | minor | #5875 W6: generated observation contracts and access gate, per-part auxiliary completeness, explicit package-registry exception; independent endpoint review required, estimates unchanged |
