@@ -488,6 +488,32 @@ fn table_of_authorities_updates() {
     assert!(after.matches("Doe v. Roe").count() > t.matches("Doe v. Roe").count(), "{after}");
 }
 
+/// #3856: the table of figures and the table of authorities write each page as its footer shows
+/// it, in the section's number format; the authority cited on pages i and ii lists both.
+#[test]
+fn figures_and_authorities_follow_the_page_number_format() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Smith v. Jones held it.\nSmith v. Jones again."));
+    s.run("select.text", &json!({"text": "Smith v. Jones again"})).unwrap();
+    s.run("caret.home", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "page"})).unwrap();
+    s.run("references.caption", &json!({"label": "Figure", "text": "The court"})).unwrap();
+    for occurrence in [1, 2] {
+        s.run("select.text", &json!({"text": "Smith v. Jones", "occurrence": occurrence})).unwrap();
+        s.run("references.markCitation", &json!({})).unwrap();
+    }
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("layout.pageNumberFormat", &json!({"format": "lowerRoman", "start": 1})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("references.tableOfAuthorities", &json!({})).unwrap();
+    let t = s.doc.plain_text(StoryRef::Body);
+    assert!(t.contains("Figure 1: The court\tii"), "{t}");
+    assert!(t.contains("Smith v. Jones\ti, ii"), "{t}");
+}
+
 /// Field instructions and results in the body, in order.
 fn fields(s: &Session) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -569,6 +595,22 @@ fn editing_author_and_year_keeps_the_tag_and_updates_the_citation_text() {
     let f = fields(&s);
     assert_eq!(f[0].0, "CITATION Smi20");
     assert!(f[0].1.contains("Jones") && f[0].1.contains("2021"), "{:?}", f[0].1);
+}
+
+#[test]
+fn citing_an_edited_source_that_is_not_last_cites_that_source() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("references.sources", &json!({"add": src_of("Alice, Ann", "2000")})).unwrap();
+    s.run("references.sources", &json!({"add": src_of("Bob, Ben", "2001")})).unwrap();
+    let mut edited = src_of("Alice Edited, Ann", "2000");
+    edited["tag"] = json!("Ali00");
+    let r = s.run("references.citation", &json!({"source": edited})).unwrap();
+    assert_eq!(r["tag"], "Ali00");
+    let tags: Vec<_> = s.doc.sources.iter().map(|x| x.tag.as_str()).collect();
+    assert_eq!(tags, ["Ali00", "Bob01"]);
+    let f = fields(&s);
+    assert_eq!(f[0].0, "CITATION Ali00");
+    assert!(f[0].1.contains("Alice Edited") && f[0].1.contains("2000"), "{:?}", f[0].1);
 }
 
 #[test]
@@ -845,6 +887,7 @@ fn citation_source_lookups_keep_first_duplicates_case_and_style_order() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+#[cfg_attr(coverage, ignore = "coverage instrumentation skews the measured time")]
 fn citation_refresh_source_lookup_work_scales_with_document_size() {
     fn doc(n: usize) -> Session {
         let mut p = Paragraph::new();
@@ -899,4 +942,75 @@ fn citation_refresh_source_lookup_work_scales_with_document_size() {
     assert!(ratio < 32.0, "citation refresh: {a:.6}s -> {b:.6}s, {ratio:.1}x for {SCALE}x input");
     let p = big.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
     assert!(p.objects.iter().enumerate().all(|(i, o)| matches!(o, InlineObject::Field { result, .. } if result == &format!("[{}]", i + 1))));
+}
+
+/// A heading that starts with a page break and has a `_Ref` bookmark from before the break: the
+/// page cross-reference reuses it and reads the heading's page, and still does after Update Field.
+#[test]
+fn a_ref_bookmark_before_a_page_break_reads_the_heading_page() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Front\nPreface"));
+    s.run("select.text", &json!({"text": "Preface"})).unwrap();
+    s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    s.run("caret.home", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "page"})).unwrap();
+    let path =
+        s.doc.para_paths(StoryRef::Body).into_iter().find(|p| s.doc.para(StoryRef::Body, p).is_some_and(|p| p.text.contains("Preface"))).unwrap();
+    let len = s.doc.para(StoryRef::Body, &path).unwrap().len();
+    let props = CharProps::default();
+    s.doc
+        .insert_object(
+            &Pos { story: StoryRef::Body, path: path.clone(), off: len },
+            InlineObject::BookmarkEnd { name: "_Ref000000003".into() },
+            &props,
+        )
+        .unwrap();
+    s.doc.insert_object(&Pos { story: StoryRef::Body, path, off: 0 }, InlineObject::BookmarkStart { name: "_Ref000000003".into() }, &props).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.crossReference", &json!({"to": "heading", "target": "Preface", "show": "page"})).unwrap();
+    let pageref = |s: &Session| {
+        s.doc
+            .para_paths(StoryRef::Body)
+            .into_iter()
+            .flat_map(|p| s.doc.para(StoryRef::Body, &p).map(|p| p.objects.clone()).unwrap_or_default())
+            .find_map(|o| match o {
+                InlineObject::Field { instr, result, .. } if instr.starts_with("PAGEREF") => Some((instr, result)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(pageref(&s), ("PAGEREF _Ref000000003 \\h".to_string(), "2".to_string()));
+    crate::cmd::references::update_fields_in(&mut s, true).unwrap();
+    assert_eq!(pageref(&s).1, "2");
+}
+
+/// Update Field rebuilds the contents table first, which lays the document out; the table of
+/// figures then removes its old entries, and its captions' pages must be read from a layout
+/// made after that, not the one that still holds them (#9911).
+#[test]
+fn update_fields_keeps_a_table_of_figures_pages_beside_a_table_of_contents() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Front page"));
+    for page in 2..=5 {
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("text.pageBreak", &json!({})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text": format!("Heading on page {page}")})).unwrap();
+        s.run("para.style", &json!({"style": "Heading 1"})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        s.run("para.style", &json!({"style": "Normal"})).unwrap();
+        s.run("references.caption", &json!({"label": "Table", "text": format!("On page {page}")})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+    }
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    s.run("references.tableOfFigures", &json!({"label": "Table"})).unwrap();
+    let inserted = list_entries(&s);
+    assert_eq!(inserted.len(), 4, "{inserted:?}");
+    // Each caption is on its own page, 2 to 5: a page number that fell back to 1 would also stay
+    // the same through the update.
+    for (entry, page) in inserted.iter().zip(2..=5) {
+        assert!(entry.0.ends_with(&format!("\t{page}")), "{inserted:?}");
+    }
+    s.run("references.updateFields", &json!({"all": true})).unwrap();
+    assert_eq!(list_entries(&s), inserted);
 }

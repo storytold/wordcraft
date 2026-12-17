@@ -223,6 +223,22 @@ fn selecting_a_long_endnote_takes_linear_time() {
     assert_linear_steps("endnote selection", 20, laid, |(d, l, (a, b))| drop(std::hint::black_box(l.selection_rects(d, a, b, 0))));
 }
 
+/// One paragraph of `n` lines (a line break after each word), so it runs over many pages.
+fn many_lines(n: usize) -> Document {
+    let mut d = Document::from_text("");
+    d.body = vec![wordcraft_doc::para_block(Paragraph::with_text(&"x\n".repeat(n), CharProps::default()))];
+    d
+}
+
+/// The piece of a long paragraph on each page looked through every line of the paragraph for the
+/// pictures and shapes to draw with it (#6757).
+#[test]
+fn a_paragraph_over_many_pages_lays_out_in_linear_time() {
+    let pages = lay(&many_lines(SCALE * 400), &LayoutOptions::default()).pages.len();
+    assert!(pages > 40, "the paragraph runs over many pages: {pages}");
+    assert_layout_linear("a paragraph over many pages", 400, many_lines, &LayoutOptions::default());
+}
+
 /// A table of `n` rows of 60 cells, each row exactly half a point high, so every cell clips its
 /// (empty) paragraph and the whole table fits on the first page.
 fn clipped_table(n: usize) -> Document {
@@ -355,6 +371,46 @@ fn drawing_items_one_by_one_ranks_the_authors_once() {
     assert_eq!(laid(SCALE * 40).1.pages.len(), 1);
     let opts = display::DisplayOptions { markup: true, ..Default::default() };
     assert_linear_steps("items drawn one by one", 40, laid, |dl| draw_items(dl, &opts));
+}
+
+/// #5060 review: each line of a warped text box looked for the box's other lines on the whole
+/// page (lines x page items) when the PDF export drew it on its own. They are found once for
+/// the page.
+#[test]
+fn drawing_a_warped_boxs_lines_one_by_one_finds_them_once() {
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+    let laid = |n: usize| {
+        let mut d = Document::from_text("Under the box.");
+        let line = |_| {
+            let mut p = Paragraph::with_text("w", CharProps { size: Some(1.0), ..Default::default() });
+            p.mark.size = Some(1.0);
+            p.props.space_before = Some(0.0);
+            p.props.space_after = Some(0.0);
+            wordcraft_doc::para_block(p)
+        };
+        let id = d.add_part(wordcraft_doc::PartKind::TextBox, (0..n).map(line).collect());
+        let float = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, ..Default::default() };
+        let shape = InlineObject::Shape {
+            kind: ShapeKind::TextBox,
+            w: 200.0,
+            h: 600.0,
+            fill: None,
+            stroke: None,
+            stroke_width: 0.0,
+            float,
+            story: Some(id),
+            effects: Default::default(),
+            freeform: None,
+            extra: wordcraft_doc::connector::ShapeExtra { warp: wordcraft_doc::wordart::TextWarp::new("textChevron"), ..Default::default() },
+        };
+        d.insert_object(&Pos::body(0, 0), shape, &Default::default()).unwrap();
+        let l = lay(&d, &LayoutOptions::default());
+        (d, l)
+    };
+    let lines =
+        |(_, l): &(Document, DocLayout)| l.pages[0].items.iter().filter(|it| matches!(it, Placed::Lines { story: StoryRef::Part(_), .. })).count();
+    assert!(lines(&laid(SCALE * 30)) >= SCALE * 30, "the box's lines are all on the page");
+    assert_linear_steps("a warped box's lines drawn one by one", 30, laid, |dl| draw_items(dl, &display::DisplayOptions::default()));
 }
 
 /// #3866: the same for the clipped cells, which each item's `page_display` collected again
@@ -503,4 +559,39 @@ fn text_after_a_decimal_tab_is_looked_at_once() {
     let (Some(end), Some(start)) = (l.caret(&Pos::body(0, 5)), l.caret(&Pos::body(0, 0))) else { panic!("no carets") };
     assert!((end.x - start.x - 200.0).abs() < 1.0, "the text ends at the stop: {} from {}", end.x, start.x);
     assert_layout_linear("decimal tab", 2000, |n| after_decimal_tab(&format!("1{}", "\u{AD}".repeat(n))), &opts);
+}
+
+/// #8526: a table whose first column is vertically merged in groups of five rows laid out the
+/// whole table again for every merge that crossed a page break, taking quadratic time.
+#[test]
+fn grouped_vertical_merges_across_page_breaks_lay_out_in_linear_time() {
+    use wordcraft_doc::props::{TextDirection, VAlign, VMerge};
+    let opts = LayoutOptions::default();
+    let grouped = |n: usize, valign: VAlign, dir: TextDirection| {
+        let mut t = Table::new(n, 2, 468.0);
+        for (i, row) in t.rows.iter_mut().enumerate() {
+            row.props.height = Some(40.0);
+            row.props.height_rule = HeightRule::Exact;
+            let start = i % 5 == 0;
+            row.cells[0].props.vmerge = if start { VMerge::Restart } else { VMerge::Continue };
+            if start {
+                row.cells[0].props.valign = Some(valign);
+                row.cells[0].props.text_direction = dir;
+                row.cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Group", CharProps::default()))];
+            }
+            row.cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("item", CharProps::default()))];
+        }
+        let mut d = Document::from_text("before");
+        d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(t)).unwrap();
+        d
+    };
+    let pages = lay(&grouped(SCALE * 80, VAlign::Center, TextDirection::Horizontal), &opts).pages.len();
+    assert!(pages > 30, "the grouped table spans many pages: {pages}");
+    for (name, valign, dir) in [
+        ("grouped vertical merges (top)", VAlign::Top, TextDirection::Horizontal),
+        ("grouped vertical merges (center)", VAlign::Center, TextDirection::Horizontal),
+        ("grouped vertical merges (turned)", VAlign::Bottom, TextDirection::Up),
+    ] {
+        assert_layout_linear(name, 80, |n| grouped(n, valign, dir), &opts);
+    }
 }

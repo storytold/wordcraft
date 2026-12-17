@@ -4,6 +4,7 @@ use super::{
     Block, CmdError, CmdResult, InlineObject, Paragraph, Path, Pos, Selection, Session, SortKey, StoryRef, Table, Value, json, p, para_block,
     parse_number, sel_result, sort_key,
 };
+use wordcraft_doc::props::VMerge;
 
 /// Sort the table's rows by a column. Numbers are read in each cell's language (`1,5` is one and
 /// a half in Polish) and sort first, numerically; other text sorts in the column's language.
@@ -20,6 +21,10 @@ pub(super) fn sort_table(s: &mut Session, v: &Value) -> CmdResult {
         .ok()
         .filter(|&col| t.rows.iter().any(|row| col < row.cells.len()))
         .ok_or_else(|| CmdError::Params("`column` is outside the table".into()))?;
+    // Moving a continuation separately from its start would break the merged cell.
+    if t.rows.iter().flat_map(|row| &row.cells).any(|cell| cell.props.vmerge != VMerge::None) {
+        return Err(CmdError::Failed("a table with vertically merged cells cannot be sorted".into()));
+    }
     let skip = usize::from(header.unwrap_or(t.rows.first().is_some_and(|r| r.props.header))).min(t.rows.len());
     let column = || t.rows.iter().skip(skip).map(|r| r.cells.get(col));
     let lang = column().flatten().find_map(|c| cell_lang(&s.doc, c)).or_else(|| crate::cmd::default_lang(s));
@@ -65,7 +70,11 @@ pub(super) fn to_text(s: &mut Session, v: &Value) -> CmdResult {
         Some("other") => match p::str(v, "char").and_then(|c| c.chars().next()) {
             // U+FFFC marks an object in the text, so it cannot set the cells apart.
             Some(c) if c != '\n' && c != '\r' && c != wordcraft_doc::para::OBJ => Some(c),
-            _ => return Err(CmdError::Params("`char` (the separating character) is required with `other`".into())),
+            _ => {
+                return Err(CmdError::Params(
+                    "`char` with `other` must start with a character other than CR, LF or U+FFFC (the object marker); only the first character is used".into(),
+                ));
+            }
         },
         Some(x) => return Err(CmdError::Params(format!("unknown separator `{x}`"))),
     };
@@ -364,7 +373,11 @@ pub(super) fn from_text(s: &mut Session, v: &Value) -> CmdResult {
         Some("paragraph") => None,
         Some("other") => match p::str(v, "char").and_then(|c| c.chars().next()) {
             Some(c) if c != '\n' && c != '\r' => Some(c),
-            _ => return Err(CmdError::Params("`char` (the separating character) is required with `other`".into())),
+            _ => {
+                return Err(CmdError::Params(
+                    "`char` with `other` must start with a character other than CR or LF; only the first character is used".into(),
+                ));
+            }
         },
         Some(x) => return Err(CmdError::Params(format!("unknown separator `{x}`"))),
     };

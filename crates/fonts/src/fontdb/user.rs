@@ -56,6 +56,11 @@ pub enum UserFontError {
     TooMany,
     /// The family isn't one the user added (bundled and system fonts can't be removed).
     NotUserFont(String),
+    /// At least one file couldn't be deleted. `removed` contains only committed removals.
+    RemoveFailed {
+        removed: Vec<UserFont>,
+        warning: String,
+    },
 }
 
 impl std::fmt::Display for UserFontError {
@@ -63,7 +68,13 @@ impl std::fmt::Display for UserFontError {
         match self {
             UserFontError::Empty => write!(f, "the font file is empty"),
             UserFontError::TooLarge { bytes } => {
-                write!(f, "the font file is too large ({} MB; at most {} MB)", bytes.div_ceil(1 << 20), MAX_FONT_FILE_BYTES >> 20)
+                write!(
+                    f,
+                    "the font is too large ({} MB; file limit {} MB, unpacked limit {} MB)",
+                    bytes.div_ceil(1 << 20),
+                    MAX_FONT_FILE_BYTES >> 20,
+                    MAX_DECODED_BYTES >> 20
+                )
             }
             UserFontError::NotAFont => write!(f, "not a font file (TrueType, OpenType, TTC, WOFF or WOFF2)"),
             UserFontError::BadWebFont(e) => write!(f, "the web font couldn't be read: {e}"),
@@ -71,6 +82,7 @@ impl std::fmt::Display for UserFontError {
             UserFontError::AlreadyAvailable(families) => write!(f, "already available: {}", families.join(", ")),
             UserFontError::TooMany => write!(f, "too many added fonts (at most {MAX_USER_FONTS}); remove some first"),
             UserFontError::NotUserFont(family) => write!(f, "{family:?} isn't a font you added"),
+            UserFontError::RemoveFailed { warning, .. } => f.write_str(warning),
         }
     }
 }
@@ -78,7 +90,7 @@ impl std::fmt::Display for UserFontError {
 impl std::error::Error for UserFontError {}
 
 /// A font file the user added.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserFont {
     /// Its file name in the user font folder (unique among the user fonts), also the key the web
     /// shell stores it under.
@@ -407,8 +419,8 @@ fn stored_name(name: &str, sfnt: &[u8]) -> String {
 }
 
 impl FontDb {
-    /// A counter that changes whenever user fonts are added or removed: a UI caching the font
-    /// list or a layout redraws when it moves.
+    /// Changes when user fonts are added or removed, installed fonts are rescanned, or
+    /// system fallback is toggled. Font lists and layouts can refresh when it moves.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
@@ -475,6 +487,21 @@ impl FontDb {
         added
     }
 
+    /// Remove document fonts added for `families`: their faces leave the font list
+    /// and cached fallback choices are forgotten ([`FontDb::generation`]).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn remove_document_fonts(&self, families: &[&str]) {
+        let ids: Vec<u32> = {
+            let faces = self.read_faces();
+            faces.iter().filter(|f| families.iter().any(|name| f.named(name))).map(|f| f.id).collect()
+        };
+        if ids.is_empty() {
+            return;
+        }
+        self.faces.write().unwrap_or_else(|e| e.into_inner()).retain(|f| !ids.contains(&f.id));
+        self.fonts_changed();
+    }
+
     /// Check the faces in `sfnt` and add the new ones, recording them as a user font.
     fn add_user_faces(&self, name: &str, sfnt: Vec<u8>, path: Option<PathBuf>) -> Result<UserFont, UserFontError> {
         if self.read_user().fonts.len() >= MAX_USER_FONTS {
@@ -537,39 +564,53 @@ impl FontDb {
 
     /// Forget cached fallback choices and tell watchers ([`FontDb::generation`]).
     fn fonts_changed(&self) {
-        self.fallbacks.write().unwrap_or_else(|e| e.into_inner()).map.clear();
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.clear_fallback_caches();
     }
 
-    /// Remove the user fonts that added `family` (a typographic or legacy family name): their
-    /// faces leave the font list and their stored files are deleted. Text set in the family falls
-    /// back as for any font that isn't installed. Bundled and system fonts can't be removed.
+    /// Remove the user fonts that added `family` (a typographic or legacy family name).
+    /// A file that can't be deleted keeps all its faces and can be retried. An error can carry
+    /// removals that already succeeded. Bundled and system fonts can't be removed.
     pub fn remove_user_font(&self, family: &str) -> Result<Vec<UserFont>, UserFontError> {
+        self.remove_user_font_with(family, |path| std::fs::remove_file(path))
+    }
+
+    fn remove_user_font_with(&self, family: &str, mut remove_file: impl FnMut(&Path) -> std::io::Result<()>) -> Result<Vec<UserFont>, UserFontError> {
         let mut user = self.write_user();
         let ids: Vec<u32> = {
             let faces = self.read_faces();
             faces.iter().filter(|f| f.named(family)).map(|f| f.id).collect()
         };
-        let (gone, kept): (Vec<UserFont>, Vec<UserFont>) = std::mem::take(&mut user.fonts)
-            .into_iter()
-            .partition(|u| u.faces.iter().any(|(f, _)| f.eq_ignore_ascii_case(family)) || u.face_ids.iter().any(|i| ids.contains(i)));
-        user.fonts = kept;
-        drop(user);
-        if gone.is_empty() {
+        let mut gone = Vec::new();
+        let mut failed = Vec::new();
+        user.fonts.retain(|u| {
+            if !u.faces.iter().any(|(f, _)| f.eq_ignore_ascii_case(family)) && !u.face_ids.iter().any(|i| ids.contains(i)) {
+                return true;
+            }
+            if let Some(path) = &u.path
+                && let Err(error) = remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                failed.push(format!("{:?}: {error}", u.file));
+                return true;
+            }
+            gone.push(u.clone());
+            false
+        });
+        if gone.is_empty() && failed.is_empty() {
             return Err(UserFontError::NotUserFont(family.to_string()));
         }
-        let drop_ids: Vec<u32> = gone.iter().flat_map(|u| u.face_ids.iter().copied()).collect();
-        self.faces.write().unwrap_or_else(|e| e.into_inner()).retain(|f| !drop_ids.contains(&f.id));
-        for u in &gone {
-            if let Some(p) = &u.path
-                && let Err(e) = std::fs::remove_file(p)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                log::warn!("couldn't delete the font file {}: {e}", p.display());
-            }
+        if !gone.is_empty() {
+            let drop_ids: Vec<u32> = gone.iter().flat_map(|u| u.face_ids.iter().copied()).collect();
+            self.faces.write().unwrap_or_else(|e| e.into_inner()).retain(|f| !drop_ids.contains(&f.id));
+            drop(user);
+            self.fonts_changed();
         }
-        self.fonts_changed();
-        Ok(gone)
+        if failed.is_empty() {
+            Ok(gone)
+        } else {
+            Err(UserFontError::RemoveFailed { removed: gone, warning: format!("couldn't delete {}", failed.join("; ")) })
+        }
     }
 
     /// Use `dir` as the user font folder: load the fonts stored there (each checked like an added

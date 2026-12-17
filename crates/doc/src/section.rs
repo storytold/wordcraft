@@ -296,6 +296,7 @@ impl NumFormat {
         use crate::cjk_numbers as cjk;
         match self {
             NumFormat::DecimalZero => format!("{n:02}"),
+            NumFormat::Hex => format!("{n:X}"),
             NumFormat::ThaiNumbers => thai_digits(n),
             NumFormat::UpperRoman => roman(n).to_uppercase(),
             NumFormat::LowerRoman => roman(n),
@@ -341,7 +342,6 @@ impl NumFormat {
             NumFormat::Chosung => cjk::chosung(n),
             NumFormat::Decimal
             | NumFormat::DecimalHalfWidth
-            | NumFormat::Hex
             | NumFormat::VietnameseCounting
             | NumFormat::Hebrew1
             | NumFormat::Hebrew2
@@ -496,13 +496,21 @@ pub fn cardinal_text(n: u32) -> String {
                 let h = format!("{} hundred", words(n / 100));
                 if n.is_multiple_of(100) { h } else { format!("{h} {}", words(n % 100)) }
             }
-            _ => {
+            1_000..=999_999 => {
                 let th = format!("{} thousand", words(n / 1000));
                 if n.is_multiple_of(1000) { th } else { format!("{th} {}", words(n % 1000)) }
             }
+            1_000_000..=999_999_999 => {
+                let m = format!("{} million", words(n / 1_000_000));
+                if n.is_multiple_of(1_000_000) { m } else { format!("{m} {}", words(n % 1_000_000)) }
+            }
+            _ => {
+                let b = format!("{} billion", words(n / 1_000_000_000));
+                if n.is_multiple_of(1_000_000_000) { b } else { format!("{b} {}", words(n % 1_000_000_000)) }
+            }
         }
     }
-    capitalize(&words(n.min(999_999)))
+    capitalize(&words(n))
 }
 
 /// English ordinal words (`Twenty-First`).
@@ -765,6 +773,10 @@ pub struct SectionProps {
     pub page_w: f32,
     pub page_h: f32,
     pub landscape: bool,
+    /// Top and bottom margins, points. Negative is Word's exact margin (`w:pgMar` `w:top` /
+    /// `w:bottom` below zero, ECMA-376 §17.6.11; DOC `dyaTop` / `dyaBottom`): the text starts
+    /// (ends) at the absolute value from the page edge even when the header (footer) is taller,
+    /// and overlaps it.
     pub margin_top: f32,
     pub margin_bottom: f32,
     pub margin_left: f32,
@@ -904,17 +916,21 @@ impl SectionProps {
     pub fn text_width(&self) -> f32 {
         (self.page_w - self.margin_left - self.margin_right - self.gutter).max(18.0)
     }
+    /// Height of the text area between the margins, points (a negative, exact margin counts at
+    /// its size).
     pub fn text_height(&self) -> f32 {
-        (self.page_h - self.margin_top - self.margin_bottom).max(18.0)
+        (self.page_h - self.margin_top.abs() - self.margin_bottom.abs()).max(18.0)
     }
     /// Swap to landscape/portrait (keeps margins relative to the paper as Word does: rotates them).
+    /// An exact (negative) top or bottom turns into a side at its size, as in Word: only the top
+    /// and bottom can be exact.
     pub fn set_landscape(&mut self, on: bool) {
         if on == self.landscape {
             return;
         }
         self.landscape = on;
         std::mem::swap(&mut self.page_w, &mut self.page_h);
-        let (t, b, l, r) = (self.margin_top, self.margin_bottom, self.margin_left, self.margin_right);
+        let (t, b, l, r) = (self.margin_top.abs(), self.margin_bottom.abs(), self.margin_left, self.margin_right);
         if on {
             self.margin_top = l;
             self.margin_bottom = r;
@@ -1002,6 +1018,17 @@ mod tests {
             assert!(f == NumFormat::Bullet || f == NumFormat::None || !f.format(u32::MAX).is_empty(), "{f:?}");
         }
         assert_eq!(NumFormat::from_ooxml("klingon"), NumFormat::Decimal, "unknown formats are decimal");
+    }
+
+    #[test]
+    fn hex_and_large_number_text() {
+        assert_eq!(NumFormat::Hex.format(10), "A");
+        assert_eq!(NumFormat::Hex.format(15), "F");
+        assert_eq!(NumFormat::Hex.format(16), "10");
+        assert_eq!(NumFormat::Hex.format(255), "FF");
+        assert_eq!(NumFormat::CardinalText.format(1_000_000), "One Million");
+        assert_eq!(NumFormat::OrdinalText.format(1_000_000), "One Millionth");
+        assert_eq!(NumFormat::CardinalText.format(2_000_000_000), "Two Billion");
     }
 
     /// #5757: Thai numbers are the decimal number in Thai digits, every digit, at any length.
