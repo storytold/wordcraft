@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
 
 use craft::platform::diagnostics::{self, RuntimeDiagnostics, SystemDiagnostics};
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Show as _, ShowContainer as _};
+use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::display::Text;
 use craft::ui::runtime::access::{Politeness, announce};
