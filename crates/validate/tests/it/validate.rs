@@ -1320,6 +1320,24 @@ fn missing_percent_encoded_target_still_dangles() {
 }
 
 #[test]
+fn lossy_target_spelled_like_its_entry_does_not_dangle() {
+    // An escape that is not valid UTF-8, or that encodes a separator, still names the entry spelled the same.
+    for name in ["caf%E9.png", "a%2Fb.png", "a%5Cb.png"] {
+        let report = validate(&image_doc(&format!("word/media/{name}"), &format!("media/{name}")));
+        assert!(!has(&report, "REL-DANGLING"), "{name}: {:?}", report.findings);
+    }
+}
+
+#[test]
+fn missing_lossy_target_still_dangles() {
+    for (entry, target) in [("caf%E8.png", "caf%E9.png"), ("a%2Fc.png", "a%2Fb.png"), ("a%5Cc.png", "a%5Cb.png")] {
+        let report = validate(&image_doc(&format!("word/media/{entry}"), &format!("media/{target}")));
+        assert_eq!(report.verdict, Verdict::Fail, "{target}");
+        assert_finding(&report, "REL-DANGLING", Some("word/_rels/document.xml.rels"));
+    }
+}
+
+#[test]
 fn encoded_separator_in_entry_name_is_not_a_path_separator() {
     for entry in ["word/media%2Fimage1.png", "word/media%2fimage1.png", "word/media%5Cimage1.png", "word/media%5cimage1.png"] {
         let report = validate(&image_doc(entry, "media/image1.png"));
