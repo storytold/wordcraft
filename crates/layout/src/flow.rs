@@ -617,8 +617,12 @@ impl<'a> Flow<'a> {
         // A paragraph closing a section that the next one starts on a new page keeps with
         // nothing: what follows is not on this page (Word ignores Keep with next there; measured for a next-page break, odd and even by analogy).
         let closes_page = pb.next_starts_page && self.p.section.is_some();
-        // A table starts below the paragraph's space after.
-        let gap = if matches!(ctx.doc.body.get(self.block + 1).map(|b| &**b), Some(Block::Table(_))) { rp.space_after } else { 0.0 };
+        // A table starts below the paragraph's space after; paragraphs merge their spacing.
+        let gap = match ctx.doc.body.get(self.block + 1).map(|b| &**b) {
+            Some(Block::Table(_)) => rp.space_after,
+            Some(Block::Para(_)) => gap_after(ctx, self.block, rp, self.label.is_some()),
+            _ => 0.0,
+        };
         let page_room = PageRoom { column_height: pb.next_room(self.body_top), available: Some((pb.bottom + 0.01 - (pb.y + height + gap)).max(0.0)) };
         let need = height
             + if keep_next && !closes_page {
@@ -1461,6 +1465,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
             let rp = ctx.doc.styles.resolve_para(&p.props);
             let label =
                 p.props.numbering.or(rp.numbering).filter(|n| n.num != 0).and_then(|n| counters.next_label_indexed(&ctx.numbering, n.num, n.level));
+            let listed = label.is_some();
             let pl = match ctx.para_ahead(p, width, label.clone()) {
                 Some(pl) => pl,
                 None => {
@@ -1506,7 +1511,12 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
             // ends the chain: what follows starts after the break (#6919).
             let bottom = if joined(ctx.doc, &ctx.doc.body, block + 1, Some(block + 2), None) { 0.0 } else { own.bottom };
             if pl.rp.keep_next && !holds_break(&pl) && depth < 8 && !(new_page && p.section.is_some()) {
-                let own = space_before + top + pl.height + bottom + pl.rp.space_after;
+                let gap = if matches!(ctx.doc.body.get(block + 2).map(|b| &**b), Some(Block::Para(_))) {
+                    gap_after(ctx, block + 1, &pl.rp, listed)
+                } else {
+                    pl.rp.space_after
+                };
+                let own = space_before + top + pl.height + bottom + gap;
                 let next_room = PageRoom { column_height: page_room.column_height, available: page_room.available.map(|r| (r - own).max(0.0)) };
                 own + next_first_line(ctx, block + 1, width, depth + 1, new_page, counters, next_room)
             } else {
