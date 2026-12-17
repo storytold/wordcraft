@@ -521,6 +521,13 @@ fn place(s: &mut Session, layout: &DocLayout, obj: InlineObject, page: usize, (x
         float.y = y - origin.y;
     }
     para.touch();
+    if !on_page && let Some(offset) = super::objects::shifted_float_offset(s, &at, page, y, origin.y) {
+        super::objects::edit_obj(s, &at, |o| {
+            if let Some(float) = o.float_mut() {
+                float.y = offset;
+            }
+        })?;
+    }
     Ok(at)
 }
 
