@@ -362,3 +362,134 @@ fn a_nested_tables_border_on_the_cells_edge_stays_where_the_row_opens_a_page() {
     let rules = page_rules(&lay(&d), 1);
     assert!(rules.iter().any(|r| r.1.color == cyan.color), "{rules:?}");
 }
+
+#[test]
+fn a_split_row_of_an_exact_height_keeps_that_height_on_both_sides_of_the_cut() {
+    // Word never splits such a row (measured: one taller than the page moves to the next and is cut off at its
+    // end). Where `split_row` is asked to all the same, the part left fills the room to the cut and the rest runs on
+    // to the row's end, as before parts closed under their text: neither shrinks to its line.
+    use crate::table::{CellPart, MergeEdges, RowLayout, split_row};
+    let d = Document::from_text("Line");
+    let l = lay(&d);
+    let Some(Placed::Lines { story, path, para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })).cloned() else {
+        panic!("no line")
+    };
+    let line = |y: f32| Placed::Lines { story, path: path.clone(), para: para.clone(), l0: 0, l1: 1, x: 0.0, y, turn: TextDirection::Horizontal };
+    let row = RowLayout {
+        edge: 0.0,
+        height: 300.0,
+        items: vec![line(0.0), line(150.0)],
+        bottom: 0.0,
+        cells: vec![CellPart { top: 0.0, items: 0..2, content: 0..2, end: Some(170.0), align: None }],
+        merge: MergeEdges { exact: true, ..Default::default() },
+    };
+    let (first, rest) = split_row(&row, 100.0).expect("splits");
+    assert!((first.height - 100.0).abs() < 0.01, "{}", first.height);
+    assert!((rest.height - 150.0).abs() < 0.01, "{}", rest.height);
+}
+
+/// A table of three rows whose middle one holds `blocks` and splits over pages 1 and 2, its paragraphs' lines
+/// exactly 22 pt, with a 3 pt top and bottom border and a thin one between rows.
+fn split_middle_row(blocks: Vec<std::sync::Arc<Block>>) -> (Document, DocLayout) {
+    use wordcraft_doc::props::Borders;
+    let mut d = Document::from_text("");
+    let mut t = Table::new(3, 1, 400.0);
+    t.props.style = None;
+    t.props.borders = Some(Borders {
+        top: Some(coloured(255, 0, 0, 3.0)),
+        bottom: Some(coloured(0, 0, 255, 3.0)),
+        between: Some(coloured(0, 160, 0, 0.75)),
+        ..Default::default()
+    });
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(exact_line("row one"))];
+    t.rows[1].cells[0].blocks = blocks;
+    t.rows[2].cells[0].blocks = vec![wordcraft_doc::para_block(exact_line("row three"))];
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+    let l = lay(&d);
+    (d, l)
+}
+
+fn exact_line(text: &str) -> Paragraph {
+    let mut p = Paragraph::with_text(text, Default::default());
+    p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(22.0));
+    p.props.space_after = Some(0.0);
+    p.props.space_before = Some(0.0);
+    p
+}
+
+/// The bottom of the lowest line on `page` above `y`.
+fn lowest_line(l: &DocLayout, page: usize, y: f32) -> f32 {
+    l.pages[page]
+        .items
+        .iter()
+        .filter_map(|it| if let Placed::Lines { para, l0, l1, y, .. } = it { crate::item_bottom(*y, para, *l0, *l1) } else { None })
+        .filter(|bottom| *bottom <= y)
+        .fold(f32::MIN, f32::max)
+}
+
+#[test]
+fn the_border_closing_a_split_row_lies_below_its_last_line_as_at_the_tables_end() {
+    // Measured in Word for Windows: where the row splits, the table's 3 pt bottom border starts at the bottom of the
+    // last line left on the page, as it does under the last line of the table.
+    let (_, l) = split_middle_row((0..45).map(|i| wordcraft_doc::para_block(exact_line(&format!("line {i}")))).collect());
+    let blue = |page: usize| page_rules(&l, page).iter().rev().find(|r| r.1.color == Some(wordcraft_doc::Rgb(0, 0, 255))).map(|r| r.0).unwrap();
+    let (cut, end) = (blue(0) - lowest_line(&l, 0, blue(0)), blue(1) - lowest_line(&l, 1, blue(1)));
+    assert!((cut - end).abs() < 0.01, "below the line at the cut {cut}, at the table's end {end}");
+}
+
+#[test]
+fn a_nested_table_moving_on_whole_leaves_the_part_closed_under_the_last_line() {
+    // Measured in Word for Windows: twenty lines, then a nested table whose row can't split and doesn't fit under
+    // them. The part on page 1 closes under the twentieth line, not at the page's end.
+    use wordcraft_doc::props::HeightRule;
+    let mut nested = Table::new(1, 1, 200.0);
+    nested.rows[0].props.cant_split = true;
+    nested.rows[0].props.height = Some(400.0);
+    nested.rows[0].props.height_rule = HeightRule::AtLeast;
+    let mut blocks: Vec<_> = (0..20).map(|i| wordcraft_doc::para_block(exact_line(&format!("line {i}")))).collect();
+    blocks.push(std::sync::Arc::new(Block::Table(nested)));
+    blocks.push(wordcraft_doc::para_block(exact_line("after")));
+    let (_, l) = split_middle_row(blocks);
+    let blue = page_rules(&l, 0).iter().rev().find(|r| r.1.color == Some(wordcraft_doc::Rgb(0, 0, 255))).map(|r| r.0).unwrap();
+    let line = lowest_line(&l, 0, blue);
+    assert!(blue - line < 3.5, "the part closes at {blue}, its last line ends at {line}");
+}
+
+#[test]
+fn a_picture_left_on_the_page_stays_inside_the_part_of_the_row() {
+    // A picture the text wraps around stays above the cut beside a line that stays, while the next paragraph moves
+    // on: the part left on the page holds the picture, which ends far below the line.
+    use crate::table::{CellPart, RowLayout, split_row};
+    let d = Document::from_text("Line");
+    let l = lay(&d);
+    let Some(Placed::Lines { story, path, para, .. }) = l.pages[0].items.iter().find(|i| matches!(i, Placed::Lines { .. })).cloned() else {
+        panic!("no line")
+    };
+    let line = |y: f32| Placed::Lines { story, path: path.clone(), para: para.clone(), l0: 0, l1: 1, x: 0.0, y, turn: TextDirection::Horizontal };
+    let rect = Rect::new(200.0, 0.0, 100.0, 120.0);
+    let object = |wrap| Placed::Object {
+        rect,
+        spin: Default::default(),
+        story: StoryRef::Body,
+        path: Path::top(0),
+        off: 0,
+        text_box: None,
+        wrap,
+        origin: wordcraft_geom::Point::new(0.0, 0.0),
+        group_boxes: Vec::new(),
+    };
+    let part = |wrap| {
+        let row = RowLayout {
+            edge: 0.0,
+            height: 300.0,
+            items: vec![line(0.0), object(wrap), line(150.0)],
+            bottom: 0.0,
+            cells: vec![CellPart { top: 0.0, items: 0..3, content: 0..3, end: Some(170.0), align: None }],
+            merge: Default::default(),
+        };
+        split_row(&row, 140.0).expect("splits").0.height
+    };
+    assert!(part(Wrap::Square) >= rect.bottom() - 0.01, "{}", part(Wrap::Square));
+    // One behind the text doesn't hold the part open, as it doesn't the cell.
+    assert!(part(Wrap::BehindText) < rect.bottom() - 1.0, "{}", part(Wrap::BehindText));
+}
