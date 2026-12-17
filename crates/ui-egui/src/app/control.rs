@@ -36,6 +36,31 @@ impl WordApp {
         channel.finish_captures(finished, &mut |path, bytes| control::write_automation_file(path, bytes));
         channel.poll_input(&host);
         channel.poll_access_trees(ctx);
+        self.dispatch_requests(ctx, &mut channel);
+        // The library does not wake the window for a queued capture or an access-tree wait; both
+        // need passes to settle (`Captures` leaves the repainting to the app).
+        if channel.waiting() > 0 || channel.captures.any_pending() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        self.control = Some(channel);
+    }
+
+    /// Run the page's queue when the browser has suspended animation frames. Keep the usual
+    /// ordering with host opens and saves, but never signal that a pass delivered synthetic
+    /// input, painted a screenshot or updated the access tree.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn run_hidden_page_requests(&mut self, ctx: &egui::Context) {
+        self.settle_saves();
+        self.drain_inbox();
+        if let Some(mut channel) = self.control.take() {
+            self.dispatch_requests(ctx, &mut channel);
+            self.control = Some(channel);
+        }
+        self.sync_document();
+        self.report_dirty();
+    }
+
+    fn dispatch_requests(&mut self, ctx: &egui::Context, channel: &mut ControlChannel) {
         // A request run before the fonts are warm would see a layout with no usable atlas.
         if self.fonts_frames >= 2 {
             while let Some(mut req) = channel.next_request() {
@@ -47,12 +72,6 @@ impl WordApp {
                 channel.settle(req, reply, document, f64::from(ctx.global_style().animation_time) * 1000.0);
             }
         }
-        // The library does not wake the window for a queued capture or an access-tree wait; both
-        // need passes to settle (`Captures` leaves the repainting to the app).
-        if channel.waiting() > 0 || channel.captures.any_pending() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        }
-        self.control = Some(channel);
     }
 
     /// The control channel's UI phase: issues the due screenshots from a pass that drew the

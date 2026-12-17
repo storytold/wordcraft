@@ -52,7 +52,9 @@ pub fn start() {
         {
             create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
         }
-        let result = eframe::WebRunner::new()
+        let runner = eframe::WebRunner::new();
+        let page_runner = runner.clone();
+        let result = runner
             .start(
                 canvas,
                 options,
@@ -127,7 +129,13 @@ pub fn start() {
                     if let Some(bridge) = &app_bridge {
                         bridge.connect(&mut services, sender.clone());
                     }
-                    let requests = crate::api::install(ctx.clone());
+                    let requests = crate::api::install(ctx.clone(), move |ctx| {
+                        // PageApi calls us from a promise. If the runner is already
+                        // borrowed, the request stays queued for its normal frame.
+                        if let Some(mut shell) = page_runner.app_mut::<WebShell>() {
+                            shell.app.run_hidden_page_requests(ctx);
+                        }
+                    });
                     let mut app =
                         WordApp::new(session, services).with_host(host).with_settings(settings.clone()).with_control(ControlChannel::new(requests));
                     app.autosave = false;
@@ -206,6 +214,11 @@ struct WebShell {
 }
 
 impl eframe::App for WebShell {
+    // WebRunner::app_mut needs the concrete shell for hidden-page requests.
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     /// Runs one browser frame: forwards queued host messages to the status bar, advances the app,
     /// then ticks the settings store, which writes changed preferences to browser storage at once
     /// (a reload or closed tab never runs an exit path). The browser has no window-close path.

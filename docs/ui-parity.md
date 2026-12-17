@@ -14,6 +14,8 @@ Select Similar selects only the first matching run and returns every matching ra
 
 Recovery discovery no longer interrupts an explicitly created or opened document. Older copies remain in File › Recover, whose buttons use the interface palette. See [local recovery](recovery.md).
 
+> **Hidden web tabs** · 2026-12-16 · Once the initial font warm-up finishes, `window.wordcraft` can execute and inspect document edits while the tab is hidden. Input delivery and screenshots still depend on frames (#10856).
+
 > **Window placement update** · 2026-12-11 · New windows keep the previous window’s client size and include its frame when checking whether the next step fits on the monitor (#8943).
 
 > **Export folder update:** 2026-12-11 · Both File › Export choosers start PDF and other exports in the saved document’s folder (#7855).
@@ -503,6 +505,7 @@ labels unambiguous. Those extra-number assignments have not been compared with W
 | 2026-10-27 | trivial | File › Options › Proofing › AutoCorrect Options opens its dialog with no document open (Start screen); it did nothing there (#4585) |
 | 2026-10-19 | trivial | Empty window (#3126): with no document open (Esc on the Start screen, File › Close), the page area says no document is open and offers Blank document, Browse… and Home; Home goes back to the Start screen without making a document |
 | 2026-11-15 | trivial | Set As Default in the Font dialog asks "This document only?" / "All documents based on the Normal template?"; Modify Style offers New documents based on this template; Design › Set as Default saves for real; File › Options › Advanced › Reset… (#4237). Paragraph and Page Setup have no Set As Default button yet (framework widgets) |
+| 2026-12-16 | trivial | The web app processes queued page commands and reports unsaved changes in a hidden tab (#10856). |
 | 2026-10-28 | trivial | Web build: a Ctrl/Cmd-clicked document link opens in a new tab with `noopener,noreferrer`, so the linked page can't navigate WordCraft's tab (#3733) |
 
 ### Format Painter integration refresh, 2026-10-30
