@@ -74,6 +74,7 @@ pub struct Replay {
 struct ReplayStroke {
     page: usize,
     paths: Vec<Vec<[f32; 2]>>,
+    pencil: bool,
     color: Color32,
     width: f32,
     /// When it starts being drawn and how long it takes, seconds.
@@ -289,13 +290,7 @@ impl CanvasTool for InkCanvasTool<'_> {
         let set = self.app.session.view.draw.settings(d.tool);
         let alpha = (d.tool.alpha() * 255.0).round() as u8;
         let color = screen_ink(crate::canvas::dark_page(self.app), set.color, alpha);
-        let width = (set.width * pg.scale as f32).max(1.0);
-        let pts: Vec<Pos2> = d.pts.iter().map(|p| screen_of(pg, *p)).collect();
-        if let [only] = pts.as_slice() {
-            draw.data_fill(&PaintShape::Circle(*only, width / 2.0), DataColor::new(color));
-        } else {
-            draw.stroke(&PaintShape::Path(pts), DataStrokeWidth::Data(DataWidth::points(width)), StrokeColor::Data(DataColor::new(color)));
-        }
+        paint_ink(draw, pg, &d.pts, set.width, color, d.tool == InkTool::Pencil);
     }
 
     fn cursor(&self, _cx: &ToolContext<'_>) -> Cursor {
@@ -308,6 +303,26 @@ impl CanvasTool for InkCanvasTool<'_> {
 
     fn command_form(&self) -> ToolPath {
         ToolPath::Freehand("the draw.stroke, draw.erase and draw.lasso commands take the same points")
+    }
+}
+
+/// Draw the live or replayed stroke from the same page coordinates as the saved ink.
+fn paint_ink(draw: &Draw<'_>, pg: &PlacedPage, points: &[[f32; 2]], width: f32, color: Color32, pencil: bool) {
+    let scale = pg.scale as f32;
+    if !pencil && let [only] = points {
+        draw.data_fill(&PaintShape::Circle(screen_of(pg, *only), (width * scale).max(1.0) / 2.0), DataColor::new(color));
+        return;
+    }
+    let paint = |line: &[[f32; 2]], w: f32, opacity| {
+        let pts = line.iter().map(|&p| screen_of(pg, p)).collect();
+        let stroke = StrokeColor::Data(DataColor::new(color.gamma_multiply(opacity)));
+        let pixels = if pencil { w * scale } else { (w * scale).max(1.0) };
+        draw.stroke(&PaintShape::Path(pts), DataStrokeWidth::Data(DataWidth::points(pixels)), stroke);
+    };
+    if pencil {
+        wordcraft_layout::display::pencil_lines(points, width, paint);
+    } else {
+        paint(points, width, 1.0);
     }
 }
 
@@ -382,7 +397,8 @@ fn ensure_replay(app: &mut WordApp) -> bool {
             let alpha = (k.freeform.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
             let c = k.color.unwrap_or_default();
             let width = if k.width.is_finite() { k.width.clamp(0.25, 72.0) } else { 1.0 };
-            let st = ReplayStroke { page, paths, color: Color32::from_rgba_unmultiplied(c.0, c.1, c.2, alpha), width, start, dur };
+            let pencil = k.freeform.ink == Some(InkTool::Pencil);
+            let st = ReplayStroke { page, paths, pencil, color: Color32::from_rgba_unmultiplied(c.0, c.1, c.2, alpha), width, start, dur };
             start += dur + REPLAY_GAP;
             st
         })
@@ -588,33 +604,23 @@ fn paint_strokes(draw: &Draw<'_>, r: &Replay, pages: &[PlacedPage], t: f32, dark
         let [cr, cg, cb, ca] = k.color.to_srgba_unmultiplied();
         let color = screen_ink(dark, wordcraft_doc::Rgb(cr, cg, cb), ca);
         let mut left = total * frac;
-        let width = (k.width * pg.scale as f32).max(1.0);
         for path in &k.paths {
-            let mut pts: Vec<Pos2> = Vec::new();
+            let mut pts: Vec<_> = path.first().copied().into_iter().collect();
             for w in path.windows(2) {
                 let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
-                if pts.is_empty() {
-                    pts.push(screen_of(pg, *a));
-                }
                 let seg = (b[0] - a[0]).hypot(b[1] - a[1]);
                 if seg <= left {
-                    pts.push(screen_of(pg, *b));
+                    pts.push(*b);
                     left -= seg;
                 } else {
                     let f = if seg > 0.0 { left / seg } else { 0.0 };
-                    pts.push(screen_of(pg, [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]));
+                    pts.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]);
                     left = 0.0;
                     break;
                 }
             }
-            match (pts.as_slice(), path.as_slice()) {
-                (_, [only]) => {
-                    draw.data_fill(&PaintShape::Circle(screen_of(pg, *only), width / 2.0), DataColor::new(color));
-                }
-                ([], _) => {}
-                _ => {
-                    draw.stroke(&PaintShape::Path(pts), DataStrokeWidth::Data(DataWidth::points(width)), StrokeColor::Data(DataColor::new(color)));
-                }
+            if !pts.is_empty() {
+                paint_ink(draw, pg, &pts, k.width, color, k.pencil);
             }
             if left <= 0.0 {
                 break;

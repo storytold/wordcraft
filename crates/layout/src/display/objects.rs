@@ -208,20 +208,27 @@ pub(super) fn shape_draws(rect: Rect, look: &ShapeLook, opts: &DisplayOptions, o
         return;
     }
     let width = if stroke_width.is_finite() { stroke_width.clamp(0.0, 200.0) } else { 0.75 };
-    for (pts, closed) in f.placed(rect.x, rect.y, rect.w, rect.h) {
+    for (mut pts, closed) in f.placed(rect.x, rect.y, rect.w, rect.h) {
         if f.is_ink() || (!closed && fill.is_none()) {
             if let Some(color) = stroke {
-                let mut pts: Vec<(f32, f32)> = pts.iter().map(|[x, y]| (*x, *y)).collect();
+                let pairs = |line: &[[f32; 2]]| line.iter().map(|&[x, y]| (x, y)).collect::<Vec<_>>();
                 if closed && let Some(first) = pts.first().copied() {
                     pts.push(first);
                 }
                 if !closed
                     && extra.arrow_end
-                    && let Some(arrow) = path_arrowhead(&pts, color, width, extra.end_style)
+                    && let Some(arrow) = path_arrowhead(&pairs(&pts), color, width, extra.end_style)
                 {
                     out.push(arrow);
                 }
-                out.push(Draw::Ink { pts, color, width: width.max(0.25), alpha: f.alpha });
+                let mut paint = |line: &[[f32; 2]], width, opacity| {
+                    out.push(Draw::Ink { pts: pairs(line), color, width, alpha: f.alpha * opacity });
+                };
+                if f.ink == Some(wordcraft_doc::freeform::InkTool::Pencil) {
+                    super::pencil_lines(&pts, width.max(0.25), paint);
+                } else {
+                    paint(&pts, width.max(0.25), 1.0);
+                }
             }
             continue;
         }
