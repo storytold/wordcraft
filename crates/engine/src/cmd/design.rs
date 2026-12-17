@@ -450,7 +450,7 @@ fn picture_media(s: &mut Session, v: &Value) -> Result<String, CmdError> {
     // picture (a DOCX relationship's bytes).
     let supported = |bytes: &[u8]| {
         wordcraft_geom::picture::background_size(bytes).is_some()
-            && wordcraft_geom::picture::check_for_drawing(bytes, wordcraft_layout::strict::MAX_PNG_PICTURE_SIDE).is_ok()
+            && wordcraft_geom::picture::check_for_drawing(bytes, wordcraft_layout::MAX_PNG_PICTURE_SIDE).is_ok()
     };
     let refusal = |bytes: &[u8]| {
         if wordcraft_render::metafile_size(bytes).is_some() {
@@ -461,10 +461,10 @@ fn picture_media(s: &mut Session, v: &Value) -> Result<String, CmdError> {
                     "a {w}×{h} picture is past the page background's {} megapixel limit",
                     wordcraft_geom::picture::MAX_BACKGROUND_PIXELS / (1024 * 1024)
                 ))
-            } else if w.max(h) > wordcraft_layout::strict::MAX_PNG_PICTURE_SIDE {
+            } else if w.max(h) > wordcraft_layout::MAX_PNG_PICTURE_SIDE {
                 CmdError::Failed(format!(
                     "a {w}×{h} picture has a side past the page background's {} pixel limit",
-                    wordcraft_layout::strict::MAX_PNG_PICTURE_SIDE
+                    wordcraft_layout::MAX_PNG_PICTURE_SIDE
                 ))
             } else {
                 CmdError::Failed("not a supported image (PNG, JPEG, GIF, WebP, BMP, TIFF)".into())

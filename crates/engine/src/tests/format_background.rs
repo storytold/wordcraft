@@ -292,7 +292,7 @@ fn a_picture_fill_refuses_a_raster_past_the_pixel_limit() {
 fn a_picture_fill_refuses_a_side_past_the_raster_limit() {
     let png = png_of_size(65536, 1);
     assert_eq!(wordcraft_geom::picture::background_size(&png), Some((65536, 1)), "under the pixel limit");
-    assert!(wordcraft_geom::picture::check_for_drawing(&png, wordcraft_layout::strict::MAX_PNG_PICTURE_SIDE).is_err(), "over the side limit");
+    assert!(wordcraft_geom::picture::check_for_drawing(&png, wordcraft_layout::MAX_PNG_PICTURE_SIDE).is_err(), "over the side limit");
     let mut s = s();
     let before = s.doc.settings.clone();
     let err = s
