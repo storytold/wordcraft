@@ -8,10 +8,10 @@ use super::{
 use wordcraft_doc::para::OBJ;
 
 /// Parameters for `review.compare`.
-pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character, and each Han or kana character, which is a word of its own, unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}; pre-existing tracked deletions in both inputs are accepted before diffing"#;
+pub(super) const COMPARE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character, and each Han or kana character, which is a word of its own in paragraphs of up to 2000 characters, unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}; pre-existing tracked deletions in both inputs are accepted before diffing"#;
 
 /// Parameters for `review.combine`.
-pub(super) const COMBINE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character, and each Han or kana character, which is a word of its own, unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
+pub(super) const COMBINE_PARAMS: &str = r#"{"path"?: string (revised document), "text"?: string (revised text), "original"?: string (original document; default: this one), "author"?: string (label changes with), "caseChanges"?: bool, "whiteSpace"?: bool, "formatting"?: bool (default true: differences count), "level"?: "word|character" (default word, except a paragraph mostly made of CJK characters, which diffs by character, and each Han or kana character, which is a word of its own in paragraphs of up to 2000 characters, unless "word" is given explicitly; character: paragraphs over 2000 characters fall back to word; see characterFallback/notHonoured), "showIn"?: "original|revised|new" (revised/new: an untitled document), "moves"|"comments"|"tables"|"headersFooters"|"textBoxes"|"fields"?: bool (accepted; not honoured yet except tables, always compared), "footnotes"?: bool (default true: compare footnotes and endnotes)}"#;
 
 /// What Compare / Combine compares (the More >> settings of Word's dialog).
 struct CompareOptions {
@@ -2961,6 +2961,8 @@ struct WordBuilder<'a> {
     characters: bool,
     /// Each Han or kana character is a word of its own ([`wordcraft_doc::is_cjk_word`]).
     split_cjk: bool,
+    /// The open word is such a character, which the marks that go with it ([`joins_character`]) still join.
+    held: bool,
 }
 
 impl<'a> WordBuilder<'a> {
@@ -2975,6 +2977,7 @@ impl<'a> WordBuilder<'a> {
             cur_run_props: None,
             characters,
             split_cjk,
+            held: false,
         }
     }
 
@@ -2999,6 +3002,9 @@ impl<'a> WordBuilder<'a> {
     }
 
     fn push_source_char(&mut self, off: usize, c: char, props: &'a CharProps) {
+        if self.held && !joins_character(c) {
+            self.finish_word();
+        }
         let alone = self.alone(c);
         if alone {
             self.finish_word();
@@ -3020,12 +3026,17 @@ impl<'a> WordBuilder<'a> {
         } else {
             self.owned.push(c);
         }
-        if self.characters || c == ' ' || alone {
+        if self.characters || c == ' ' {
             self.finish_word();
+        } else if alone {
+            self.held = true;
         }
     }
 
     fn push_synthetic_char(&mut self, c: char, props: &'a CharProps) {
+        if self.held && !joins_character(c) {
+            self.finish_word();
+        }
         let alone = self.alone(c);
         if alone {
             self.finish_word();
@@ -3038,12 +3049,15 @@ impl<'a> WordBuilder<'a> {
             self.owned.push_str(s);
         }
         self.owned.push(c);
-        if self.characters || c == ' ' || alone {
+        if self.characters || c == ' ' {
             self.finish_word();
+        } else if alone {
+            self.held = true;
         }
     }
 
     fn finish_word(&mut self) {
+        self.held = false;
         let text = if !self.owned.is_empty() {
             self.span = None;
             Cow::Owned(std::mem::take(&mut self.owned))
@@ -3491,6 +3505,12 @@ fn tok_key<'a>(t: &'a Tok<'_>, parts: &BTreeMap<u32, wordcraft_doc::Part>, opts:
 /// digit. Han and kana are words of their own as Word counts them ([`wordcraft_doc::is_cjk_word`]),
 /// and Hangul, which Korean writes with spaces between words, and full-width Latin letters and
 /// digits stay in words.
+/// Whether `c` goes with the character before it: a voiced sound mark (half-width or combining) after
+/// kana, or a variation selector after Han (review on #11006).
+fn joins_character(c: char) -> bool {
+    matches!(c, '\u{FF9E}' | '\u{FF9F}' | '\u{3099}' | '\u{309A}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
+}
+
 fn cjk_mark(c: char) -> bool {
     wordcraft_fonts::is_cjk(c) && !c.is_alphanumeric()
 }

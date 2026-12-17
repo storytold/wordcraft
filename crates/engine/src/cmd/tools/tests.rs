@@ -3943,6 +3943,19 @@ fn compare_tokens_borrow_source_text_and_char_props_without_cloning() {
     assert!(compared.run_ranges().any(|(r, c)| c.ins.is_some() && compared.text[r].contains("other")));
 }
 
+/// A half-width voiced sound mark or a variation selector stays with the kana or Han character it
+/// follows, so a Latin word after it is a word of its own (review on #11006).
+#[test]
+fn compare_keeps_voiced_marks_and_variation_selectors_with_their_character() {
+    let p = Paragraph::with_text("\u{FF76}\u{FF9E}abc \u{FF8A}\u{FF9F}def \u{304B}\u{3099}ghi", CharProps::default());
+    assert_eq!(
+        super::token_texts(&p, true),
+        ["\u{FF76}\u{FF9E}", "abc ", "\u{FF8A}\u{FF9F}", "def ", "\u{304B}\u{3099}", "ghi"]
+    );
+    let p = Paragraph::with_text("\u{845B}\u{E0100}abc \u{8FBB}\u{FE00}def", CharProps::default());
+    assert_eq!(super::token_texts(&p, true), ["\u{845B}\u{E0100}", "abc ", "\u{8FBB}\u{FE00}", "def"]);
+}
+
 /// A field's text splits into Han characters as the paragraph's own text does (#10915).
 #[test]
 fn compare_splits_the_cjk_text_of_a_field_into_characters() {
