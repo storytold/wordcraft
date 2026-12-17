@@ -1332,9 +1332,13 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                     break;
                 }
             }
-            Ok(Event::CData(_)) if state.frames.is_empty() => {
-                out.malformed = Some("CDATA outside the document element".to_string());
-                break;
+            // CDATA outside the document element, or a declaration that is not the part's first event
+            // (like in the OPC walk, `parse_opc_children`), or one that is not well-formed.
+            Ok(ev @ (Event::CData(_) | Event::Decl(_))) => {
+                if let Some(msg) = misplaced_markup_problem(&ev, events, state.frames.is_empty()) {
+                    out.malformed = Some(msg.to_string());
+                    break;
+                }
             }
             Ok(_) => {}
         }
@@ -4625,6 +4629,17 @@ fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Why a CDATA section or XML declaration, seen as event number `event` (1-based) of a part, makes the part
+/// malformed, if it does. `outside_root` is whether the event is outside the document element.
+fn misplaced_markup_problem(ev: &Event<'_>, event: usize, outside_root: bool) -> Option<&'static str> {
+    match ev {
+        Event::CData(_) if outside_root => Some("CDATA outside the document element"),
+        Event::Decl(_) if event != 1 => Some("XML declaration not at the start of the part"),
+        Event::Decl(decl) if !crate::package::opc_xml_decl_valid(decl) => Some("malformed XML declaration"),
+        _ => None,
+    }
+}
+
 /// Check whether the text event consists entirely of XML whitespace characters.
 pub(crate) fn is_whitespace(e: &quick_xml::events::BytesText) -> bool {
     e.as_ref().iter().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
@@ -6204,6 +6219,27 @@ fn attrs_of<'a>(e: &'a BytesStart<'_>) -> Option<Vec<Attribute<'a>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_xml_declaration_marks_part_malformed() {
+        let malformed = [
+            r#"<?xml version="1.0" wrong="yes"?><r/>"#,
+            r#"<?xml version="1.0" standalone="maybe"?><r/>"#,
+            r#" <?xml version="1.0"?><r/>"#,
+            r#"<r/><?xml version="1.0"?>"#,
+        ];
+        for xml in malformed {
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            let scan = scan_part("word/extra.xml", xml, PartRole::Main, &mut acc);
+            assert!(scan.malformed.is_some(), "{xml}");
+        }
+        for decl in ["", r#"<?xml version="1.0" standalone="yes"?>"#, r#"<?xml version="1.0" encoding="UTF-8"?>"#] {
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            let xml = format!("{decl}<r/>");
+            let scan = scan_part("word/extra.xml", &xml, PartRole::Main, &mut acc);
+            assert!(scan.malformed.is_none(), "{decl}");
+        }
+    }
 
     #[test]
     fn paths_conflict_deep_paths_compare_linearly_and_branch_zero_conflicts() {

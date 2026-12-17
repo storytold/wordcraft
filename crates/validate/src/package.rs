@@ -2212,7 +2212,7 @@ fn opc_attributes_valid(res: &NamespaceResolver, element: &BytesStart, work: &mu
     raw.iter().all(xml_space)
 }
 
-fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
+pub(crate) fn opc_xml_decl_valid(decl: &BytesDecl) -> bool {
     let Ok(raw) = std::str::from_utf8(decl.as_ref()) else { return false };
     let declaration = BytesStart::from_content(raw, 3);
     let mut tail = declaration.attributes_raw();
