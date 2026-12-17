@@ -976,12 +976,15 @@ fn grab_at(app: &WordApp, layout: &DocLayout, body: &PageBody, at: Pos2) -> Opti
         .filter(|(_, obj)| behind_body_drag(obj))
         .and_then(|(pos, _)| layout.object(&pos, app.session.page_hint))
         .filter(|o| o.behind() && o.page == page && movable(app, o) && o.rect.expand(edge).contains(o.unspin(x, y)));
-    if selected_picture.is_some() {
-        return selected_picture;
-    }
     // Selectable: body objects (table cells too) or the header/footer's own objects;
     // notes' objects aren't yet. Inside a canvas, the member there.
-    let o = layout.object_at_in(page, x, y, edge, story)?;
+    let o = layout.object_at_in(page, x, y, edge, story);
+    // An object in front of the text or in line with it is drawn over every object behind the
+    // text, so it keeps its click over the selected picture.
+    if selected_picture.is_some() && o.as_ref().is_none_or(|o| o.behind()) {
+        return selected_picture;
+    }
+    let o = o?;
     Some(member_at(app, &o, x, y, edge).unwrap_or(o))
 }
 
