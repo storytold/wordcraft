@@ -12,6 +12,8 @@ pub enum Underline {
     Double,
     Thick,
     Dotted,
+    /// The shared model's heavy dashes (`dashedHeavy`) are drawn this way too.
+    #[serde(alias = "dashHeavy")]
     Dash,
     DotDash,
     DotDotDash,
@@ -223,6 +225,17 @@ impl Highlight {
     }
 }
 
+/// The floating objects a text-wrapping line break clears (`w:br/@w:clear`, ECMA-376
+/// §17.18.3 ST_BrClear): the line after the break starts below those on this side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BreakClear {
+    None,
+    Left,
+    Right,
+    All,
+}
+
 /// The text size, in points, of a run whose size no style or default sets.
 pub const DEFAULT_FONT_SIZE: f32 = 11.0;
 
@@ -363,6 +376,10 @@ pub struct CharProps {
     /// Tracked formatting change (`w:rPrChange`): the formatting before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fmt_change: Option<Box<PropChange<CharProps>>>,
+    /// The floats a text-wrapping line break in this run clears ([`BreakClear`]); read on line
+    /// breaks only, and not formatting: Clear Formatting keeps it, styles never set it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub break_clear: Option<BreakClear>,
 }
 
 /// East Asian typography settings of a run (ISO/IEC 29500-1 §17.3.2.10, `w:eastAsianLayout`):
@@ -582,7 +599,7 @@ impl CharProps {
     }
 
     fn minus_document_marks(&mut self, base: &CharProps) {
-        drop_same_fields!(self, base; link, ins, del, ligatures);
+        drop_same_fields!(self, base; link, ins, del, ligatures, break_clear);
     }
 
     /// Apply every `Some` field of `patch` on top of `self`.
@@ -618,7 +635,7 @@ impl CharProps {
     }
 
     fn overlay_document_marks(&mut self, patch: &CharProps) {
-        overlay_fields!(self, patch; link, ins, del, fmt_change, ligatures);
+        overlay_fields!(self, patch; link, ins, del, fmt_change, ligatures, break_clear);
     }
     pub fn overlaid(mut self, patch: &CharProps) -> CharProps {
         self.overlay(patch);
@@ -642,6 +659,7 @@ impl CharProps {
     /// is cleared too, as Word's Clear Formatting does).
     pub fn cleared(&self) -> CharProps {
         CharProps {
+            break_clear: self.break_clear,
             link: self.link.clone(),
             ins: self.ins,
             del: self.del,
@@ -651,8 +669,9 @@ impl CharProps {
             ..Default::default()
         }
     }
-    /// Just the formatting: without the link, revision marks and tracked formatting change.
+    /// Just the formatting: without the link, revision marks, tracked formatting change and
+    /// break clearing.
     pub fn formatting(&self) -> CharProps {
-        CharProps { link: None, ins: None, del: None, fmt_change: None, ..self.clone() }
+        CharProps { break_clear: None, link: None, ins: None, del: None, fmt_change: None, ..self.clone() }
     }
 }

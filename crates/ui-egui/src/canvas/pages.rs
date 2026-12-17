@@ -134,7 +134,8 @@ pub(crate) fn page_screen_scale(rect: Rect, page: &Page, fallback: f32) -> f32 {
 /// A preview runs on a copy. Clicking the control applies its command to the document.
 pub(super) fn shown_layout(app: &mut WordApp) -> std::sync::Arc<DocLayout> {
     let table = app.canvas.table_preview.take().map(|(rows, cols)| ("insert.table".to_string(), json!({"rows": rows, "cols": cols})));
-    let command = app.canvas.command_preview.take();
+    // A pass egui runs again may not draw the bar, which asks for its open list's preview in each pass.
+    let command = app.canvas.command_preview.take().or_else(|| app.canvas.list_preview.clone());
     app.canvas.command_previewed = command.clone().filter(|_| table.is_none());
     let Some((id, params)) = table.or(command) else {
         app.canvas.layout_preview = None;

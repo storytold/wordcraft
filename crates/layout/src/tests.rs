@@ -10,6 +10,7 @@ mod bidi;
 mod budget;
 mod cell_floats;
 mod cell_para_shading;
+mod clear_break;
 mod combining_marks;
 mod complex;
 mod float_top;

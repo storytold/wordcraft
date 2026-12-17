@@ -291,6 +291,7 @@ impl Session {
             }
             None => self.caret_props(),
         };
+        c.break_clear = None;
         c.rtl = None;
         c
     }
@@ -367,6 +368,8 @@ impl Session {
         if matches!(out.style.as_deref(), Some("FootnoteReference" | "EndnoteReference")) {
             out.style = None;
         }
+        // A break's float clearing belongs to that break, not to what is typed after it.
+        out.break_clear = None;
         out
     }
 

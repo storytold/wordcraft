@@ -4,7 +4,7 @@
 
 use serde_json::json;
 use std::sync::Arc;
-use wordcraft_doc::props::{BorderStyle, VertAlign};
+use wordcraft_doc::props::{BorderStyle, BreakClear, CharProps, VertAlign};
 use wordcraft_doc::{Pos, StoryRef};
 
 use crate::Session;
@@ -1532,6 +1532,50 @@ fn shift_enter_stays_inside_the_list_item() {
     assert_eq!(paras(&s), vec![para("Line one\ncont", Some(0)), para("two", Some(0))]);
 }
 
+/// A break's float clearing (`w:clear`) stays with that break: text typed after it, and the next
+/// Shift+Enter, don't take it, or their line would jump below a float.
+#[test]
+fn typing_after_a_clearing_break_does_not_copy_its_clear() {
+    let mut s = typed("One");
+    let path = Pos::body(0, 0).path;
+    let p = s.doc.para_mut(StoryRef::Body, &path).unwrap();
+    p.insert_text(p.len(), "\n", &CharProps { break_clear: Some(BreakClear::All), ..Default::default() }).unwrap();
+    s.sel = crate::Selection::caret(Pos::body(0, 4));
+    run(&mut s, "text.insert", json!({ "text": "x" }));
+    run(&mut s, "text.lineBreak", json!({}));
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.plain_text(), "One\nx\n");
+    let clears: Vec<_> = (0..p.len()).map(|i| p.props_of_char(i).break_clear).collect();
+    assert_eq!(clears, [None, None, None, Some(BreakClear::All), None, None]);
+}
+
+/// Nor does a break typed in place of the placeholder of a content control put before a clearing
+/// break, or the formatting Backspace carries over from a clearing break it deleted.
+#[test]
+fn a_clearing_breaks_clear_stays_off_a_placeholder_and_backspace() {
+    let doc = || {
+        let mut s = typed("X");
+        let path = Pos::body(0, 0).path;
+        let p = s.doc.para_mut(StoryRef::Body, &path).unwrap();
+        p.insert_text(1, "\n", &CharProps { break_clear: Some(BreakClear::All), ..Default::default() }).unwrap();
+        p.insert_text(2, "Y", &CharProps::default()).unwrap();
+        s
+    };
+    let mut s = doc();
+    s.sel = crate::Selection::caret(Pos::body(0, 1));
+    run(&mut s, "developer.richText", json!({}));
+    run(&mut s, "text.lineBreak", json!({}));
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    let clears: Vec<_> = p.text.char_indices().filter(|(_, c)| *c == '\n').map(|(i, _)| p.props_of_char(i).break_clear).collect();
+    assert_eq!(clears, [None, Some(BreakClear::All)], "{:?}", p.text);
+
+    let mut s = doc();
+    s.sel = crate::Selection::caret(Pos::body(0, 2));
+    run(&mut s, "text.backspace", json!({}));
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().plain_text(), "XY");
+    assert_eq!(s.caret_props().break_clear, None);
+}
+
 /// Body paragraph texts, lower-cased (AutoCorrect may capitalise a sentence start).
 fn texts(s: &Session) -> Vec<String> {
     paras(s).into_iter().map(|p| p.0.to_lowercase()).collect()
@@ -1714,7 +1758,12 @@ fn a_link_keeps_a_selection_it_cannot_retype() {
     let c = CharProps::default();
     let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
     let start = p.len();
-    p.insert_object(start, InlineObject::FieldStart { instr: "ADDIN ZOTERO_ITEM CSL_CITATION {}".into(), locked: false, dirty: false }, &c).unwrap();
+    p.insert_object(
+        start,
+        InlineObject::FieldStart { instr: "ADDIN ZOTERO_ITEM CSL_CITATION {}".into(), locked: false, dirty: false, form: String::new() },
+        &c,
+    )
+    .unwrap();
     let n = p.insert_text(p.len(), "(Smith 2020)", &c).unwrap();
     p.insert_object(start + 3 + n, InlineObject::FieldEnd, &c).unwrap();
     let mut s = Session::new(doc);
@@ -3134,7 +3183,12 @@ fn typing_after_a_citation_goes_outside_its_field() {
     let c = CharProps::default();
     let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
     let start = p.len();
-    p.insert_object(start, InlineObject::FieldStart { instr: "ADDIN ZOTERO_ITEM CSL_CITATION {}".into(), locked: false, dirty: false }, &c).unwrap();
+    p.insert_object(
+        start,
+        InlineObject::FieldStart { instr: "ADDIN ZOTERO_ITEM CSL_CITATION {}".into(), locked: false, dirty: false, form: String::new() },
+        &c,
+    )
+    .unwrap();
     let n = p.insert_text(p.len(), "(Smith 2020)", &c).unwrap();
     p.insert_object(start + 3 + n, InlineObject::FieldEnd, &c).unwrap();
     let mut s = Session::new(doc);
@@ -5722,7 +5776,7 @@ fn a_caret_after_a_field_result_checks_what_follows_the_field() {
         let mut doc = wordcraft_doc::Document::from_text("");
         let c = CharProps::default();
         let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
-        p.insert_object(0, InlineObject::FieldStart { instr: "ADDIN X".into(), locked: false, dirty: false }, &c).unwrap();
+        p.insert_object(0, InlineObject::FieldStart { instr: "ADDIN X".into(), locked: false, dirty: false, form: String::new() }, &c).unwrap();
         let n = p.insert_text(p.len(), "One.", &c).unwrap();
         let end = p.len();
         p.insert_object(end, InlineObject::FieldEnd, &c).unwrap();

@@ -218,8 +218,9 @@ impl Recorder<'_> {
 fn strip_table(t: &TableProps) -> TableProps {
     TableProps { fmt_change: None, ..t.clone() }
 }
+/// The table properties a row overrides have a change of their own (no command edits them).
 fn strip_row(r: &RowProps) -> RowProps {
-    RowProps { fmt_change: None, ..r.clone() }
+    RowProps { fmt_change: None, exceptions: None, ..r.clone() }
 }
 fn strip_cell(c: &CellProps) -> CellProps {
     CellProps { fmt_change: None, merge_change: None, span: 0, vmerge: VMerge::None, ..c.clone() }
@@ -399,7 +400,7 @@ fn words(s: &str) -> String {
 pub fn resolve_char(c: &mut CharProps, accept: bool) {
     let Some(ch) = c.fmt_change.take() else { return };
     if !accept {
-        *c = CharProps { link: c.link.take(), ins: c.ins, del: c.del, ..ch.old.formatting() };
+        *c = CharProps { link: c.link.take(), ins: c.ins, del: c.del, break_clear: c.break_clear, ..ch.old.formatting() };
     }
 }
 
@@ -523,10 +524,48 @@ pub fn resolve_table(t: &mut Table, accept: bool) {
     }
 }
 
-/// Accept or reject a row's change.
+/// Whether a row has a tracked change, of its own properties or of the table properties it overrides
+/// (`w:tblPrExChange`).
+pub fn row_changed(r: &RowProps) -> bool {
+    r.fmt_change.is_some() || r.exceptions.as_ref().is_some_and(|e| e.fmt_change.is_some())
+}
+
+/// Accept or reject a row's changes.
 pub fn resolve_row(r: &mut Row, accept: bool) {
+    resolve_row_table(r, accept);
+    resolve_row_own(r, accept);
+}
+
+/// The old table properties a row's own change brings back when rejected: native files saved before
+/// those had a change of their own hold them in the row's old properties. One they carry decides itself.
+fn held_overrides(r: &RowProps) -> Option<&TableProps> {
+    let old = r.fmt_change.as_ref()?.old.exceptions.as_deref()?;
+    let own = [Some(old), r.exceptions.as_deref()].into_iter().flatten().any(|x| x.fmt_change.is_some());
+    (!own).then_some(old)
+}
+
+/// Accept or reject the change to the table properties a row overrides. Empty ones override nothing.
+/// The row's own change no longer brings back older ones ([`held_overrides`]).
+pub fn resolve_row_table(r: &mut Row, accept: bool) {
+    let Some(ex) = r.props.exceptions.as_deref_mut() else { return };
+    let Some(ch) = ex.fmt_change.take() else { return };
+    if !accept {
+        *ex = TableProps { fmt_change: None, ..ch.old };
+    }
+    if *ex == TableProps::default() {
+        r.props.exceptions = None;
+    }
+    if let Some(row) = r.props.fmt_change.as_mut() {
+        row.old.exceptions = None;
+    }
+}
+
+/// Accept or reject the change to a row's own properties: the table properties the row overrides are
+/// not part of it ([`resolve_row_table`]), except in older files ([`held_overrides`]).
+pub fn resolve_row_own(r: &mut Row, accept: bool) {
+    let held = held_overrides(&r.props).cloned().map(Box::new);
     if let Some(ch) = r.props.fmt_change.take().filter(|_| !accept) {
-        r.props = RowProps { fmt_change: None, ..ch.old };
+        r.props = RowProps { fmt_change: None, exceptions: held.or(r.props.exceptions.take()), ..ch.old };
     }
 }
 
@@ -578,10 +617,11 @@ pub fn table_diff(t: &TableProps) -> Vec<Value> {
         .unwrap_or_default()
 }
 pub fn row_diff(r: &RowProps) -> Vec<Value> {
-    r.fmt_change
-        .as_ref()
-        .map(|ch| diff(&RowProps { fmt_change: None, ..ch.old.clone() }, &RowProps { fmt_change: None, ..r.clone() }))
-        .unwrap_or_default()
+    let mut props = r.fmt_change.as_ref().map(|ch| diff(&strip_row(&ch.old), &strip_row(r))).unwrap_or_default();
+    if let Some(old) = held_overrides(r) {
+        props.extend(diff(old, &r.exceptions.as_deref().cloned().unwrap_or_default()));
+    }
+    props
 }
 pub fn cell_diff(c: &CellProps) -> Vec<Value> {
     c.fmt_change
@@ -593,4 +633,153 @@ pub fn cell_diff(c: &CellProps) -> Vec<Value> {
             )
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wordcraft_doc::props::BreakClear;
+
+    /// A row's own table properties can carry a change (`w:tblPrExChange`): it is listed, and
+    /// Accept and Reject, all or at the caret, resolve it.
+    #[test]
+    fn a_change_to_a_rows_table_properties_is_listed_and_resolved() {
+        for (id, indent) in [("review.acceptAll", 20.0), ("review.rejectAll", 10.0), ("review.accept", 20.0), ("review.reject", 10.0)] {
+            let mut s = Session::new(Document::new());
+            s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+            s.doc.revisions.push(Revision::new(RevisionKind::Format, "Reviewer", ""));
+            let with = |indent| TableProps { indent: Some(indent), ..Default::default() };
+            let path = s.doc.para_paths(StoryRef::Body).into_iter().find_map(|p| p.cell().map(|(t, ..)| t)).unwrap();
+            let t = s.doc.table_mut(StoryRef::Body, &path).unwrap();
+            t.rows[0].props.exceptions = Some(Box::new(TableProps { fmt_change: PropChange::boxed(0, with(10.0)), ..with(20.0) }));
+            s.touch();
+            let listed = s.run("review.changes", &json!({})).unwrap();
+            assert_eq!(listed.to_string().matches("Reviewer").count(), 1, "{listed}");
+            s.run(id, &json!({})).unwrap();
+            let ex = s.doc.table(StoryRef::Body, &path).unwrap().rows[0].props.exceptions.clone().unwrap();
+            assert_eq!((ex.indent, ex.fmt_change.is_none()), (Some(indent), true), "{id}");
+            assert_eq!(s.run("review.changes", &json!({})).unwrap(), json!([]), "{id}");
+        }
+    }
+
+    /// A row's own change and one to the table properties it overrides are two entries, each with its
+    /// author, and Accept and Reject at Next Change resolve one and leave the other.
+    #[test]
+    fn a_rows_two_changes_are_listed_and_resolved_apart() {
+        for (first, left) in [("review.accept", (Some(40.0), Some(20.0))), ("review.reject", (None, Some(20.0)))] {
+            let mut s = Session::new(Document::new());
+            s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+            let rev = u32::try_from(s.doc.revisions.len()).unwrap();
+            s.doc.revisions.push(Revision::new(RevisionKind::Format, "Bob", ""));
+            s.doc.revisions.push(Revision::new(RevisionKind::Format, "Ann", ""));
+            let path = s.doc.para_paths(StoryRef::Body).into_iter().find_map(|p| p.cell().map(|(t, ..)| t)).unwrap();
+            let with = |indent| TableProps { indent: Some(indent), ..Default::default() };
+            let t = s.doc.table_mut(StoryRef::Body, &path).unwrap();
+            t.rows[0].props.fmt_change = PropChange::boxed(rev, RowProps::default());
+            t.rows[0].props.height = Some(40.0);
+            t.rows[0].props.exceptions = Some(Box::new(TableProps { fmt_change: PropChange::boxed(rev + 1, with(10.0)), ..with(20.0) }));
+            s.touch();
+            let authors = |s: &mut Session| -> Vec<String> {
+                let listed = s.run("review.changes", &json!({})).unwrap();
+                listed.as_array().unwrap().iter().map(|c| c["author"].as_str().unwrap().to_string()).collect()
+            };
+            assert_eq!(authors(&mut s), ["Bob", "Ann"]);
+            s.run("caret.docStart", &json!({})).unwrap();
+            s.run("review.nextChange", &json!({})).unwrap();
+            let first_author = authors(&mut s)[0].clone();
+            s.run(first, &json!({})).unwrap();
+            assert_eq!((first_author.as_str(), authors(&mut s)), ("Bob", vec!["Ann".to_string()]), "{first}");
+            let row = |s: &Session| s.doc.table(StoryRef::Body, &path).unwrap().rows[0].props.clone();
+            let props = row(&s);
+            assert_eq!((props.height, props.exceptions.as_ref().unwrap().indent), left, "{first}");
+            s.run("review.rejectAll", &json!({})).unwrap();
+            let props = row(&s);
+            assert_eq!((props.height, props.exceptions.unwrap().indent), (left.0, Some(10.0)), "{first}");
+            assert!(authors(&mut s).is_empty());
+        }
+    }
+
+    /// Rejecting a row's change leaves the table properties the row overrides, their own change rejected.
+    #[test]
+    fn rejecting_a_rows_change_keeps_its_table_properties() {
+        let with = |indent| TableProps { indent: Some(indent), ..Default::default() };
+        for change in [None, PropChange::boxed(0, with(10.0))] {
+            let indent = if change.is_some() { 10.0 } else { 20.0 };
+            let mut s = Session::new(Document::new());
+            s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+            s.doc.revisions.push(Revision::new(RevisionKind::Format, "Reviewer", ""));
+            let path = s.doc.para_paths(StoryRef::Body).into_iter().find_map(|p| p.cell().map(|(t, ..)| t)).unwrap();
+            let t = s.doc.table_mut(StoryRef::Body, &path).unwrap();
+            // As read from a file, the old row properties don't hold them.
+            t.rows[0].props.fmt_change = PropChange::boxed(0, RowProps::default());
+            t.rows[0].props.height = Some(40.0);
+            t.rows[0].props.exceptions = Some(Box::new(TableProps { fmt_change: change, ..with(20.0) }));
+            s.touch();
+            s.run("review.rejectAll", &json!({})).unwrap();
+            let row = &s.doc.table(StoryRef::Body, &path).unwrap().rows[0].props;
+            let ex = row.exceptions.as_ref().unwrap();
+            assert_eq!((ex.indent, ex.fmt_change.is_none(), row.height), (Some(indent), true, None));
+        }
+    }
+
+    /// A row change saved before the table properties a row overrides had a change of their own holds
+    /// the old ones: rejecting it, alone or with all others, brings them back. Where they carry a
+    /// change of their own, on either side, that one decides.
+    #[test]
+    fn rejecting_an_older_files_row_change_restores_its_table_properties() {
+        let with = |indent, change| Some(Box::new(TableProps { indent: Some(indent), fmt_change: change, ..Default::default() }));
+        let change = || PropChange::boxed(1, *with(5.0, None).unwrap());
+        for (old, new, own, all) in [
+            (with(10.0, None), with(20.0, None), 10.0, 10.0),
+            (with(10.0, None), with(20.0, change()), 20.0, 5.0),
+            (with(20.0, change()), with(20.0, None), 20.0, 20.0),
+            (None, with(20.0, None), 20.0, 20.0),
+        ] {
+            let mut row = wordcraft_doc::table::Table::new(1, 1, 100.0).rows.remove(0);
+            row.props = RowProps {
+                height: Some(40.0),
+                exceptions: new,
+                fmt_change: PropChange::boxed(0, RowProps { exceptions: old, ..Default::default() }),
+                ..Default::default()
+            };
+            let mut other = row.clone();
+            // Resolved first, their own change decides for the row's later rejection too.
+            let mut apart = row.clone();
+            resolve_row_table(&mut apart, true);
+            resolve_row_own(&mut apart, false);
+            let listed = row_diff(&row.props).iter().any(|p| p["prop"] == "indent");
+            resolve_row_own(&mut row, false);
+            resolve_row(&mut other, false);
+            let indent = |r: &Row| r.props.exceptions.as_ref().and_then(|x| x.indent);
+            assert_eq!((row.props.height, indent(&row)), (None, Some(own)));
+            assert_eq!((other.props.height, indent(&other)), (None, Some(all)));
+            assert_eq!((apart.props.height, indent(&apart)), (None, Some(own)));
+            // The row's entry names them where rejecting it changes them.
+            assert_eq!(listed, own == 10.0);
+        }
+    }
+
+    /// A command's row change doesn't take the table properties the row overrides along.
+    #[test]
+    fn a_tracked_row_height_leaves_out_the_rows_table_properties() {
+        let mut s = Session::new(Document::new());
+        s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+        let path = s.doc.para_paths(StoryRef::Body).into_iter().find_map(|p| p.cell().map(|(t, ..)| t)).unwrap();
+        let with = |indent| TableProps { indent: Some(indent), ..Default::default() };
+        s.doc.table_mut(StoryRef::Body, &path).unwrap().rows[0].props.exceptions = Some(Box::new(with(20.0)));
+        s.doc.settings.track_changes = true;
+        s.run("caret.docStart", &json!({})).unwrap();
+        s.run("table.rowHeight", &json!({"height": 40})).unwrap();
+        let row = &s.doc.table(StoryRef::Body, &path).unwrap().rows[0].props;
+        assert!(row.fmt_change.as_ref().unwrap().old.exceptions.is_none());
+        assert_eq!(row.exceptions.as_ref().unwrap().indent, Some(20.0));
+    }
+
+    #[test]
+    fn rejecting_a_formatting_change_keeps_a_breaks_clear() {
+        let old = CharProps { bold: Some(false), ..Default::default() };
+        let mut c = CharProps { bold: Some(true), break_clear: Some(BreakClear::Left), fmt_change: PropChange::boxed(0, old), ..Default::default() };
+        resolve_char(&mut c, false);
+        assert_eq!((c.bold, c.break_clear, c.fmt_change.is_none()), (Some(false), Some(BreakClear::Left), true));
+    }
 }
