@@ -213,9 +213,11 @@ fn by_drawing(cands: &mut [ObjectHit], lists: &[&[Placed]]) {
         let pos = o.pos();
         let area = listed.get(&pos).copied().unwrap_or_default();
         let at = drawn.get(&pos).copied().filter(|d| o.floating() && d.0 == area.0).unwrap_or(area);
-        let layer = if o.behind() || host_wrap(o) == Some(Wrap::BehindText) {
+        // An object in a text box, in line with its text too, takes its box's layer.
+        let wrap = host_wrap(o).unwrap_or(o.wrap);
+        let layer = if o.behind() || wrap == Wrap::BehindText {
             2
-        } else if o.floating() {
+        } else if wrap != Wrap::Inline {
             0
         } else {
             1

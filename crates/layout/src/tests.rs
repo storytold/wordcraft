@@ -24565,4 +24565,16 @@ fn a_click_picks_the_object_drawn_on_top() {
     let (x, y) = (shape.x + shape.w / 2.0, shape.y + shape.h / 2.0);
     assert!(rect(&pic).contains(wordcraft_geom::Point::new(x, y)), "the picture covers the shape: {:?} {shape:?}", rect(&pic));
     assert_eq!(l.object_at(0, x, y, 4.0).map(|o| o.pos()), Some(pic));
+    // A picture in line with the text of a text box in front of the text, or wrapped by it, is
+    // drawn over the box: a click on it picks it, not the box's text.
+    for wrap in [Wrap::InFrontOfText, Wrap::Square] {
+        let mut d = Document::from_text("A");
+        let id = text_box(&mut d, 1, "x", 400.0, 400.0, Float { wrap, ..page_float(100.0, 100.0) });
+        let held = Pos { story: StoryRef::Part(id), path: Path::top(0), off: 1 };
+        d.insert_object(&held, picture(50.0, 50.0, Float { wrap: Wrap::Inline, ..Default::default() }), &Default::default()).unwrap();
+        let l = lay(&d);
+        let r = l.object(&held, 0).map(|o| o.rect).expect("the picture is laid out");
+        let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        assert_eq!(l.object_at(0, x, y, 4.0).map(|o| o.pos()), Some(held), "box {wrap:?}");
+    }
 }
