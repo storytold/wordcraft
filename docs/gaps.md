@@ -22,6 +22,8 @@
 
 > **Page Setup update:** 2026-11-07 · Page Setup number boxes keep long input inside the field, including accepted margin values after focus leaves (#5650); accepted ranges and readiness estimates are unchanged.
 
+> **Vertical alignment** · 2026-12-17 · Home now centres text vertically in the active cell, text box or page. The existing controls still offer the other alignments (#6148).
+
 > **ODT table spacing:** 2026-12-11 · Keep with next counts the space above an in-flow table (#8395).
 > **Floating anchor row segments:** 2026-11-07 · A floating anchor after a manual page/column break counts visible content on the far side of the same wrapped row. Marker-only cover anchors retain their previous-page rule. Synthetic picture spacing, placement and history controls; no new native Word measurement. Readiness estimates unchanged.
 
@@ -249,6 +251,8 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 > 2026-12-11 · Gap 4 narrowed. Chart and SmartArt labels now share the body text fallback for missing check boxes (#8506).
 
 > 2026-11-10 · Gap 1: the opt-in `cargo xtask docx-corpus` runner opens, renders, saves and reopens a local `.docx` directory and reports text and page-count differences; no corpus is checked in and no Word comparison exists, so the gap stays open and readiness is unchanged.
+
+> 2026-12-17 · Added direct access to vertical centring beside Center on Home (#6148).
 
 > 2026-11-05 · Gap 16: Arabic letters join across a change of formatting and past hidden or deleted text (#4093); readiness unchanged.
 > 2026-12-06 · Gap 5: remapped tracked cell merge records in pasted formatting history (#9867).

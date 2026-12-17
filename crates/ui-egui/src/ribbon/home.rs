@@ -265,6 +265,19 @@ fn text_effects_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
     }
 }
 
+/// Like Layout › Text Direction, centre within the cell or text box before
+/// falling back to the section. Name the target so the scope is clear before a click.
+fn vertical_center_button(ui: &mut Ui, app: &WordApp) {
+    let (label, cmd) = if app.session.sel.focus.path.cell().is_some() {
+        (tl!("Center Vertically in Cell"), CommandRef::with_params("table.properties", json!({"valign": "center"})))
+    } else if wordcraft_engine::cmd::objects::text_box_target(&app.session).is_some() {
+        (tl!("Center Vertically in Text Box"), CommandRef::with_params("shape.alignText", json!({"anchor": "ctr"})))
+    } else {
+        (tl!("Center Vertically on Page"), CommandRef::with_params("layout.verticalAlign", json!({"value": "center"})))
+    };
+    IconButton::command(crate::icons::spec("alignText"), cmd).label(label.to_string()).tooltip(label.to_string()).show(ui);
+}
+
 fn format_font_size(s: f64) -> String {
     if s.fract() == 0.0 { format!("{s:.0}") } else { format!("{s}") }
 }
@@ -509,6 +522,9 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                             .selected(on)
                             .tooltip(tl!(tip).to_string())
                             .show(ui);
+                        if id == "para.alignCenter" {
+                            vertical_center_button(ui, app);
+                        }
                     }
                     let face = Button::new(tl!("Line and Paragraph Spacing").to_string())
                         .icon(IconId::new("lineSpacing"))
@@ -651,6 +667,7 @@ mod tests {
             &[
                 "Align Left",
                 "Center",
+                "Center Vertically on Page",
                 "Align Right",
                 "Justify",
                 "Left-to-Right Text Direction",

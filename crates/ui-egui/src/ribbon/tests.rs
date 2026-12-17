@@ -195,6 +195,47 @@ fn home_shows_the_paragraph_group_whole_in_a_1440_point_window() {
     assert!(shown("Borders"), "and its Borders button");
 }
 
+/// #6148: the Home button changes vertical placement in the current container,
+/// leaving paragraph alignment and (for cells and boxes) page alignment alone.
+#[test]
+fn home_centers_text_vertically_on_the_page_in_a_cell_or_in_a_text_box() {
+    use wordcraft_doc::props::{Align, VAlign};
+    use wordcraft_doc::section::PageVAlign;
+
+    let app = || WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    let mut page = app();
+    page.run("text.insert", json!({"text": "Title"})).unwrap();
+    page.run("para.alignRight", json!({})).unwrap();
+    let mut h = tab_harness(page, "Home");
+    click_button(&mut h, "Center Vertically on Page");
+    assert_eq!(h.state().session.doc.last_section.valign, PageVAlign::Center);
+    assert_eq!(wordcraft_engine::cmd::para::selection_para(&h.state().session).align, Align::Right);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.state().session.doc.last_section.valign, PageVAlign::Top);
+
+    let mut table = app();
+    table.run("insert.table", json!({"rows": 1, "cols": 2})).unwrap();
+    table.run("para.alignRight", json!({})).unwrap();
+    let mut h = tab_harness(table, "Home");
+    click_button(&mut h, "Center Vertically in Cell");
+    let s = &h.state().session;
+    let (path, row, col) = s.sel.focus.path.cell().unwrap();
+    let cells = &s.doc.table(s.sel.focus.story, &path).unwrap().rows[row].cells;
+    assert_eq!(cells[col].props.valign, Some(VAlign::Center));
+    assert_ne!(cells[1 - col].props.valign, Some(VAlign::Center));
+    assert_eq!(wordcraft_engine::cmd::para::selection_para(s).align, Align::Right);
+    assert_eq!(s.doc.last_section.valign, PageVAlign::Top);
+
+    let mut boxed = app();
+    let id = boxed.run("insert.textBox", json!({"text": "Label"})).unwrap()["story"].as_u64().unwrap() as u32;
+    boxed.run("shape.alignText", json!({"anchor": "b"})).unwrap();
+    let mut h = tab_harness(boxed, "Home");
+    click_button(&mut h, "Center Vertically in Text Box");
+    let doc = &h.state().session.doc;
+    assert_eq!(doc.parts[&id].body.anchor, VAlign::Center);
+    assert_eq!(doc.last_section.valign, PageVAlign::Top);
+}
+
 pub(super) fn png_data() -> String {
     let img = image::RgbaImage::from_fn(20, 10, |x, y| {
         if x > 2 && x < 17 && y > 2 && y < 7 { image::Rgba([200, 30, 30, 255]) } else { image::Rgba([255, 255, 255, 255]) }
