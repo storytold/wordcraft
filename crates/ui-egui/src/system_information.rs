@@ -1,18 +1,19 @@
 //! Desktop Help preview. Collection begins on request and copying requires a second gesture.
 
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
 
 use craft::platform::diagnostics::{self, RuntimeDiagnostics, SystemDiagnostics};
+use craft::ui::contract::ShowContainer as _;
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::runtime::access::{Politeness, announce};
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
 use craft::ui::sections::{DialogRole, FooterButton};
 
-use crate::{WordApp, tl};
+use crate::WordApp;
 
 #[derive(Default)]
 pub(crate) struct Preview {
-    current: Option<Arc<Mutex<Phase>>>,
+    pending: Vec<Weak<Mutex<Phase>>>,
 }
 
 #[derive(Default)]
@@ -31,16 +32,13 @@ fn lock(state: &Mutex<Phase>) -> MutexGuard<'_, Phase> {
 
 impl Preview {
     pub(crate) fn open(&mut self) -> PreviewDialog {
-        if let Some(previous) = self.current.take() {
-            *lock(&previous) = Phase::Closed;
-        }
         let state = Arc::new(Mutex::new(Phase::NeedsRuntime));
-        self.current = Some(state.clone());
+        self.pending.push(Arc::downgrade(&state));
         PreviewDialog { state, copied: None }
     }
 
     fn needs_runtime(&self) -> bool {
-        self.current.as_ref().is_some_and(|state| matches!(*lock(state), Phase::NeedsRuntime))
+        self.pending.iter().filter_map(Weak::upgrade).any(|state| matches!(*lock(&state), Phase::NeedsRuntime))
     }
 }
 
@@ -179,24 +177,26 @@ impl WordApp {
 
     /// Start one worker for the open preview. Closing drops its receiver.
     pub fn collect_system_information(&mut self, runtime: RuntimeDiagnostics) {
-        let Some(state) = &self.system_information.current else { return };
-        let mut state = lock(state);
-        if !matches!(*state, Phase::NeedsRuntime) {
-            return;
+        for state in self.system_information.pending.drain(..).filter_map(|state| state.upgrade()) {
+            let mut state = lock(&state);
+            if !matches!(*state, Phase::NeedsRuntime) {
+                continue;
+            }
+            let (tx, rx) = mpsc::channel();
+            let runtime = runtime.clone();
+            let worker = std::thread::Builder::new().spawn(move || {
+                let fallback = ReportFields {
+                    os: Some(std::env::consts::OS.into()),
+                    architecture: Some(std::env::consts::ARCH.into()),
+                    adapter: runtime.graphics_adapter.clone(),
+                    backend: runtime.graphics_backend.clone(),
+                    ..Default::default()
+                };
+                let report = diagnostics::collect(runtime).as_ref().map_or(fallback, ReportFields::from);
+                let _ = tx.send(report);
+            });
+            *state = if worker.is_ok() { Phase::Collecting(rx) } else { Phase::Unavailable };
         }
-        let (tx, rx) = mpsc::channel();
-        let worker = std::thread::Builder::new().spawn(move || {
-            let fallback = ReportFields {
-                os: Some(std::env::consts::OS.into()),
-                architecture: Some(std::env::consts::ARCH.into()),
-                adapter: runtime.graphics_adapter.clone(),
-                backend: runtime.graphics_backend.clone(),
-                ..Default::default()
-            };
-            let report = diagnostics::collect(runtime).as_ref().map_or(fallback, ReportFields::from);
-            let _ = tx.send(report);
-        });
-        *state = if worker.is_ok() { Phase::Collecting(rx) } else { Phase::Unavailable };
     }
 }
 
@@ -232,6 +232,39 @@ mod tests {
     }
 
     #[test]
+    fn system_information_requests_stay_with_their_window() {
+        let mut app = WordApp::new(
+            wordcraft_engine::Session::new(wordcraft_doc::Document::new()),
+            crate::Services { system_information: true, ..Default::default() },
+        );
+        let args = json!({"name": "systemInformation"});
+        let first_window = app.windows.shown();
+        assert!(app.run("ui.dialog", args.clone()).is_ok());
+        let Some(first) = app.dialog_host.get::<PreviewDialog>().map(|dialog| dialog.state.clone()) else {
+            panic!("first window has no preview");
+        };
+        app.new_window();
+        let second_window = app.windows.shown();
+        assert_ne!(first_window, second_window);
+        assert!(!app.dialog_host.is_open::<PreviewDialog>());
+        assert!(app.run("ui.dialog", args).is_ok());
+        let Some(second) = app.dialog_host.get::<PreviewDialog>().map(|dialog| dialog.state.clone()) else {
+            panic!("second window has no preview");
+        };
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(app.system_information.needs_runtime());
+        *lock(&second) = Phase::Ready("second report".into());
+        assert!(app.system_information.needs_runtime(), "the first request still awaits its worker");
+        assert!(app.enter_window(first_window));
+        assert!(app.dialog_host.get::<PreviewDialog>().is_some_and(|dialog| Arc::ptr_eq(&dialog.state, &first)));
+        *lock(&first) = Phase::Ready("first report".into());
+        assert!(!app.system_information.needs_runtime());
+        assert!(app.enter_window(second_window));
+        assert!(app.dialog_host.get::<PreviewDialog>().is_some_and(|dialog| Arc::ptr_eq(&dialog.state, &second)));
+        assert!(matches!(&*lock(&second), Phase::Ready(report) if report == "second report"));
+    }
+
+    #[test]
     fn preview_copies_only_on_explicit_click_and_reopens_cleanly() {
         let app = WordApp::new(
             wordcraft_engine::Session::new(wordcraft_doc::Document::new()),
@@ -263,16 +296,16 @@ mod tests {
             crate::test_harness::frame(&mut h);
         }
         let report = format_fields(&ReportFields { os: Some("Test OS".into()), ..Default::default() });
-        if let Some(state) = &h.state().system_information.current {
+        if let Some(state) = h.state().dialog_host.get::<PreviewDialog>().map(|dialog| &dialog.state) {
             *lock(state) = Phase::Ready(report.clone());
         }
         for _ in 0..3 {
             crate::test_harness::frame(&mut h);
         }
         assert_eq!(clip.read_text().ok().flatten().as_deref(), Some("original"));
-        let first = h.state().system_information.current.clone();
+        let first = h.state().dialog_host.get::<PreviewDialog>().map(|dialog| dialog.state.clone());
         assert!(h.state_mut().run("ui.dialog", args.clone()).is_ok());
-        assert!(first.as_ref().zip(h.state().system_information.current.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)));
+        assert!(first.as_ref().zip(h.state().dialog_host.get::<PreviewDialog>().map(|dialog| &dialog.state)).is_some_and(|(a, b)| Arc::ptr_eq(a, b)));
         h.get_by_label("Close").click();
         for _ in 0..3 {
             crate::test_harness::frame(&mut h);
@@ -282,7 +315,7 @@ mod tests {
         for _ in 0..3 {
             crate::test_harness::frame(&mut h);
         }
-        if let Some(state) = &h.state().system_information.current {
+        if let Some(state) = h.state().dialog_host.get::<PreviewDialog>().map(|dialog| &dialog.state) {
             *lock(state) = Phase::Ready(report.clone());
         }
         for _ in 0..3 {

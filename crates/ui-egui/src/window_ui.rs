@@ -160,6 +160,7 @@ impl WordApp {
             command_states_cache: _,
             keytip_cache: _,
             search_cache: _,
+            system_information: _,
             fonts_frames: _,
             // One primary selection for every window: a write in one supersedes another's retry.
             primary_published: _,
