@@ -476,7 +476,19 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
         }
         let properties = std::mem::take(&mut app.print.driver_properties);
         if app.ui.backstage && app.ui.backstage_page == "print" {
-            job.driver_settings = properties.take_for(app.session.document_id(), job.printer.as_deref());
+            if let Some(settings) = properties.take_for(app.session.document_id(), job.printer.as_deref()) {
+                // The driver's own two-sided and colour choices are this job's: the job's duplex and
+                // grayscale win over the dialog's, so they are set from the accepted settings here. Only
+                // this submission gets them; the draft's Duplex and Grayscale choices stay as they were.
+                let choices = settings.choices();
+                if let Some(duplex) = choices.duplex {
+                    job.duplex = Some(duplex);
+                }
+                if let Some(grey) = choices.grayscale {
+                    job.grayscale = grey;
+                }
+                job.driver_settings = Some(settings);
+            }
         }
         let receiver = spool.submit(bytes, job);
         app.printing.begin(receiver).map_err(|_| "A print job is already being submitted.".to_owned())?;

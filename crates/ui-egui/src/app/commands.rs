@@ -767,9 +767,16 @@ impl WordApp {
                 if pg == Some("close") && p.get("value").and_then(Value::as_bool) != Some(false) {
                     return Some(self.close_document(p));
                 }
+                let was_shown = self.ui.backstage;
+                let was_page = self.ui.backstage_page.clone();
                 self.ui.backstage = p.get("value").and_then(Value::as_bool).unwrap_or(!self.ui.backstage);
                 if let Some(pg) = pg.filter(|p| *p != "close") {
                     crate::backstage::go_to_page(self, pg);
+                }
+                // Entering Print (opening the Backstage on it, or moving to it) starts a new print draft:
+                // driver settings accepted on an earlier visit don't wait for the next paint to be dropped.
+                if self.ui.backstage && self.ui.backstage_page == "print" && (!was_shown || was_page != "print") {
+                    self.print.driver_properties.discard_accepted_settings();
                 }
                 if let Some(pane) = s("pane") {
                     self.ui.options_pane = pane.into();

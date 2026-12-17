@@ -663,6 +663,66 @@ fn printer_properties_failure_blocks_print_until_the_driver_returns_matching_set
     assert_eq!(rec.job_options.lock().unwrap()[0].driver_settings.as_ref().unwrap().printer(), "Test queue");
 }
 
+/// Driver settings from a dialog whose DEVMODE sets only the two-sided field (`dmDuplex`: 2 is long edge).
+fn two_sided_settings(queue: &str, duplex: i16) -> craft::print::DriverSettings {
+    let mut bytes = vec![0; 160];
+    bytes[68..70].copy_from_slice(&156u16.to_le_bytes());
+    bytes[72..76].copy_from_slice(&0x0000_1000u32.to_le_bytes());
+    bytes[94..96].copy_from_slice(&duplex.to_le_bytes());
+    craft::print::DriverSettings::new(queue, craft::print::rgb::DevMode::from_bytes(bytes).unwrap())
+}
+
+#[test]
+fn accepted_printer_properties_do_not_survive_reopening_print() {
+    let rec = Recorder::new(Reply::Sent).with_printers(["Test queue"]);
+    let mut h = print_page_harness(None, &rec);
+    h.state_mut().services.print_properties = Some(Box::new(|job, _, _| {
+        job.driver_settings = Some(two_sided_settings("Test queue", 2));
+        Ok(true)
+    }));
+    let ctx = h.ctx.clone();
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    crate::printing::request_properties(h.state_mut(), &ctx);
+    h.state_mut().show_print_properties(&ctx);
+    // Leave Print and open it again through the Backstage command, before the page draws.
+    h.state_mut().run("ui.backstage", json!({"value": false})).unwrap();
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "print"})).unwrap();
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    h.state_mut().poll_printing(&ctx);
+    let jobs = rec.job_options.lock().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].driver_settings.is_none(), "settings accepted before leaving Print don't reach a new draft");
+}
+
+#[test]
+fn accepted_two_sided_choice_applies_to_its_submission_over_the_draft_choice() {
+    let rec = Recorder::new(Reply::Sent).with_printers(["Test queue"]);
+    let mut h = print_page_harness(None, &rec);
+    h.state_mut().services.print_properties = Some(Box::new(|job, _, _| {
+        job.driver_settings = Some(two_sided_settings("Test queue", 2));
+        Ok(true)
+    }));
+    let ctx = h.ctx.clone();
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    h.state_mut().run("ui.printSettings", json!({"duplex": "off"})).unwrap();
+    crate::printing::request_properties(h.state_mut(), &ctx);
+    h.state_mut().show_print_properties(&ctx);
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    h.state_mut().poll_printing(&ctx);
+    h.state_mut().run("file.print", json!({})).unwrap();
+    h.run_steps(3);
+    h.state_mut().run("ui.printSubmit", json!({})).unwrap();
+    h.state_mut().poll_printing(&ctx);
+    let jobs = rec.job_options.lock().unwrap();
+    let [first, second] = jobs.as_slice() else { panic!("expected two jobs") };
+    assert_eq!(first.duplex, Some(craft::print::Duplex::LongEdge), "the accepted two-sided choice prints this job");
+    assert!(first.driver_settings.is_some());
+    assert_eq!(second.duplex, Some(craft::print::Duplex::Off), "the draft's choice stays for later jobs");
+    assert!(second.driver_settings.is_none());
+}
+
 /// A job message that arrives without the app's own `print_feedback` acting on it (a submitted job
 /// would close the Print page); what the window has said is set by the test.
 fn set_print_message(h: &mut egui_kittest::Harness<'_, WordApp>, message: Option<Feedback>) {
