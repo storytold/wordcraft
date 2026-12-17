@@ -3,6 +3,8 @@
 //!
 //! Sizes are in egui points.
 
+use craft::behavior::{Monitor, placement};
+
 /// The smallest window: the desktop app's minimum inner size. 600 pt wide (#5886): allows
 /// half-screen split window tiling on standard displays (e.g. 1280 pt or 1366 pt, such as under
 /// GNOME Wayland), and the widest dialogs that fitted 760 pt (Organizer, Define New Multilevel
@@ -27,25 +29,48 @@ pub fn requested_size(size: egui::Vec2, max_side: f32) -> Option<egui::Vec2> {
     Some(size.max(MIN_SIZE).min(max))
 }
 
-/// Where a window whose outer rect is `outer` goes so it fits the work area of a monitor whose
-/// rect is `monitor`: shrunk to the work area where it is larger, then moved the least that puts
-/// it wholly inside. `None` when it already fits, or when either rect is not a finite area.
-///
-/// egui reports the monitor's size but not its work area, so the work area is the monitor less
-/// [`TASKBAR`](craft::window::desktop::TASKBAR) at its bottom edge, as the framework's own
-/// fit check assumes (#11062).
-pub fn fit_on_screen(outer: egui::Rect, monitor: egui::Rect) -> Option<egui::Rect> {
-    let finite = |r: egui::Rect| r.is_finite() && r.width() > 0.0 && r.height() > 0.0;
-    if !finite(outer) || !finite(monitor) {
+/// Where the window whose outer rect is `outer` goes so its whole frame shows on the connected
+/// `monitors`, with `outer` in the window's points and `per_point` the desktop pixels per one of
+/// them. `None` when the work areas (each monitor less its taskbar) already show all of it, also
+/// across two monitors, or when no monitor or no finite area is known: a window that is fully
+/// visible is never moved. Otherwise it is shrunk to the work area of the monitor that shows most
+/// of it (else the nearest), then moved the least that puts it wholly inside (#11062).
+pub fn fit_on_monitors(outer: egui::Rect, monitors: &[Monitor], per_point: f32) -> Option<egui::Rect> {
+    if !finite(outer) || !per_point.is_finite() || per_point <= 0.0 {
         return None;
     }
-    let mut work = monitor;
-    work.max.y -= craft::window::desktop::TASKBAR.min(monitor.height() / 2.0);
-    // Rounding can collapse a tiny monitor's work area.
-    if !finite(work) {
+    let works: Vec<egui::Rect> = monitors.iter().map(|m| m.work_points_at(per_point)).filter(|w| finite(*w)).collect();
+    // Monitors don't overlap in desktop pixels, so the parts they show add up.
+    let shown: f32 = works.iter().map(|w| outer.intersect(*w)).filter(|r| r.is_positive()).map(|r| r.area()).sum();
+    // Within half a point along the frame's edges is all of it, whatever the rounding.
+    if works.is_empty() || shown >= outer.area() - 0.5 * (outer.width() + outer.height()) {
         return None;
     }
-    if work.contains_rect(outer) {
+    let window_px = egui::Rect::from_min_max(outer.min * per_point, outer.max * per_point);
+    let target = placement::monitor_of(monitors, window_px)?;
+    fit_into(outer, target.work_points_at(per_point))
+}
+
+/// The connected monitors with the work areas the taskbar leaves free, in desktop pixels, as the
+/// framework's monitor listing reads them on Windows; none elsewhere, or when a display changed
+/// while it was listed. Their scales are not read, so each is 1. For the main window's fit alone
+/// ([`Services::list_monitors`](crate::Services::list_monitors)): the app's window system lists no
+/// monitors, so nothing else changes (#11062).
+#[cfg(windows)]
+pub fn work_areas() -> Vec<Monitor> {
+    use craft::behavior::MonitorKey;
+    use craft::window::system::{ListingWindows, WindowSystem as _, displays_px};
+    let listing = ListingWindows::new(|| {
+        let displays = displays_px()?;
+        Some(displays.into_iter().map(|(_, name, pos, size)| Monitor::new(MonitorKey::new(name, size), pos, size, 1.0)).collect())
+    });
+    listing.monitors()
+}
+
+/// `outer` shrunk to `work` where it is larger, then moved the least that puts it wholly inside;
+/// `None` when it already fits or either rect is not a finite area.
+fn fit_into(outer: egui::Rect, work: egui::Rect) -> Option<egui::Rect> {
+    if !finite(outer) || !finite(work) || work.contains_rect(outer) {
         return None;
     }
     let size = outer.size().min(work.size());
@@ -56,54 +81,89 @@ pub fn fit_on_screen(outer: egui::Rect, monitor: egui::Rect) -> Option<egui::Rec
     (finite(fitted) && work.contains_rect(fitted)).then_some(fitted)
 }
 
+fn finite(r: egui::Rect) -> bool {
+    r.is_finite() && r.width() > 0.0 && r.height() > 0.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use craft::behavior::MonitorKey;
+    use egui::{Rect, pos2, vec2};
+
+    /// A monitor at `pos` of `size` desktop pixels at `scale`, with a 48 px taskbar at its bottom.
+    fn monitor(pos: [i32; 2], size: [u32; 2], scale: f32) -> Monitor {
+        Monitor::new(MonitorKey::new("m", size), pos, size, scale).with_work_px(pos, [size[0], size[1] - 48])
+    }
 
     /// #11062: a window reaching below a smaller screen comes wholly onto its work area; one that
     /// already fits a larger screen stays where it is.
     #[test]
     fn a_window_fits_a_smaller_work_area_and_stays_on_a_larger_one() {
-        let window = egui::Rect::from_min_size(egui::pos2(80.0, 60.0), egui::vec2(1440.0, 920.0));
-        // 1920 x 1080 px at 125 %: 1536 x 864 pt, less the taskbar.
-        let small = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1536.0, 864.0));
-        let fitted = fit_on_screen(window, small).expect("the window reaches below the screen");
-        let work = egui::Rect::from_min_max(small.min, egui::pos2(small.max.x, small.max.y - craft::window::desktop::TASKBAR));
+        let window = Rect::from_min_size(pos2(80.0, 60.0), vec2(1440.0, 920.0));
+        // 1920 x 1080 px at 125 %: 1536 x 864 pt.
+        let small = [monitor([0, 0], [1920, 1080], 1.25)];
+        let work = small[0].work_points_at(1.25);
+        let fitted = fit_on_monitors(window, &small, 1.25).expect("the window reaches below the screen");
         assert!(work.contains_rect(fitted), "{fitted:?} is not inside {work:?}");
         assert!(fitted.width() <= window.width() && fitted.height() < window.height(), "{fitted:?}");
         // On a monitor left of the primary one too.
-        let left = small.translate(egui::vec2(-1536.0, 0.0));
-        let fitted = fit_on_screen(window.translate(egui::vec2(-1536.0, 0.0)), left).expect("off the bottom");
-        assert!(left.contains_rect(fitted), "{fitted:?}");
+        let left = [monitor([-1920, 0], [1920, 1080], 1.25), small[0].clone()];
+        let fitted = fit_on_monitors(window.translate(vec2(-1536.0, 0.0)), &left, 1.25).expect("off the bottom");
+        assert!(left[0].work_points_at(1.25).contains_rect(fitted), "{fitted:?}");
 
-        let large = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2560.0, 1440.0));
-        assert_eq!(fit_on_screen(window, large), None);
+        let large = [monitor([0, 0], [2560, 1440], 1.0)];
+        assert_eq!(fit_on_monitors(window, &large, 1.0), None);
         // A window wholly off its monitor's right edge comes back onto it at its own size.
-        let off = window.translate(egui::vec2(3000.0, 0.0));
-        let back = fit_on_screen(off, large).expect("off screen");
-        assert!(large.contains_rect(back) && back.size() == off.size(), "{back:?}");
+        let off = window.translate(vec2(3000.0, 0.0));
+        let back = fit_on_monitors(off, &large, 1.0).expect("off screen");
+        assert!(large[0].work_points_at(1.0).contains_rect(back) && back.size() == off.size(), "{back:?}");
 
-        // Rounding at awkward coordinates: no zero-height result, no reversed clamp bounds.
-        let tiny = egui::Rect::from_min_max(egui::pos2(0.0, 1.0), egui::pos2(1.0, 1.000_000_1));
-        let outside = egui::Rect::from_min_max(egui::pos2(2.0, 0.0), egui::pos2(3.0, 1.0));
-        if let Some(r) = fit_on_screen(outside, tiny) {
+        // Nothing known, nothing moved.
+        assert_eq!(fit_on_monitors(window, &[], 1.25), None);
+        for bad in [Rect::NOTHING, Rect::from_min_size(pos2(0.0, 0.0), vec2(f32::NAN, 1.0))] {
+            assert_eq!(fit_on_monitors(bad, &large, 1.0), None);
+        }
+        assert_eq!(fit_on_monitors(window, &small, f32::NAN), None);
+    }
+
+    /// The review of #11146: on a desktop of several monitors a window that shows in full stays
+    /// where it is, even where a grid of same-size monitors would put it partly off one.
+    #[test]
+    fn a_fully_visible_window_on_several_monitors_stays_put() {
+        // A 1920 x 1080 laptop at 125 % is primary; a 2560 x 1440 monitor at 100 % is to its right.
+        let mixed = [monitor([0, 0], [1920, 1080], 1.25), monitor([1920, 0], [2560, 1440], 1.0)];
+        let on_external = Rect::from_min_max(pos2(2000.0, 100.0), pos2(4400.0, 1300.0));
+        assert_eq!(fit_on_monitors(on_external, &mixed, 1.0), None);
+        // Two monitors of the same size: a window across their seam.
+        let pair = [monitor([0, 0], [1920, 1080], 1.0), monitor([1920, 0], [1920, 1080], 1.0)];
+        let across = Rect::from_min_max(pos2(1500.0, 100.0), pos2(2500.0, 900.0));
+        assert_eq!(fit_on_monitors(across, &pair, 1.0), None);
+        // The same window reaching under the taskbar comes onto the monitor showing most of it.
+        let low = across.translate(vec2(100.0, 200.0));
+        let fitted = fit_on_monitors(low, &pair, 1.0).expect("under the taskbar");
+        assert!(pair[1].work_points_at(1.0).contains_rect(fitted), "{fitted:?}");
+    }
+
+    #[test]
+    fn fitting_survives_rounding() {
+        // No zero-height result, no reversed clamp bounds.
+        let tiny = Rect::from_min_max(pos2(0.0, 1.0), pos2(1.0, 1.000_000_1));
+        let outside = Rect::from_min_max(pos2(2.0, 0.0), pos2(3.0, 1.0));
+        if let Some(r) = fit_into(outside, tiny) {
             assert!(r.width() > 0.0 && r.height() > 0.0, "{r:?}");
         }
         // A side too thin to survive `min + size` at the work area's coordinates: no zero width.
-        let thin = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(0.000_001, 1.0));
-        let right = egui::Rect::from_min_max(egui::pos2(100.0, 0.0), egui::pos2(2020.0, 1080.0));
-        if let Some(r) = fit_on_screen(thin, right) {
+        let thin = Rect::from_min_max(pos2(0.0, 0.0), pos2(0.000_001, 1.0));
+        let right = Rect::from_min_max(pos2(100.0, 0.0), pos2(2020.0, 1080.0));
+        if let Some(r) = fit_into(thin, right) {
             assert!(r.width() > 0.0 && r.height() > 0.0 && right.contains_rect(r), "{r:?}");
         }
-        let offset = egui::Rect::from_min_max(egui::pos2(-0.1, 0.0), egui::pos2(2559.9, 1080.0));
-        let wide = egui::Rect::from_min_max(egui::pos2(-5000.0, 0.0), egui::pos2(1000.0, 600.0));
-        let fitted = fit_on_screen(wide, offset).expect("wider than the screen");
+        let offset = Rect::from_min_max(pos2(-0.1, 0.0), pos2(2559.9, 1080.0));
+        let wide = Rect::from_min_max(pos2(-5000.0, 0.0), pos2(1000.0, 600.0));
+        let fitted = fit_into(wide, offset).expect("wider than the screen");
         assert!(fitted.min.x >= offset.min.x && fitted.width() <= offset.width(), "{fitted:?}");
-
-        for bad in [egui::Rect::NOTHING, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(f32::NAN, 1.0))] {
-            assert_eq!(fit_on_screen(window, bad), None);
-            assert_eq!(fit_on_screen(bad, large), None);
-        }
     }
 
     #[test]

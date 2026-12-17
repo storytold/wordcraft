@@ -41,7 +41,7 @@ use serde_json::{Value, json};
 use wordcraft_engine::WindowView;
 use wordcraft_engine::cmd::view::OtherWindow;
 
-use crate::window_geometry::{MIN_SIZE, fit_on_screen};
+use crate::window_geometry::{MIN_SIZE, fit_on_monitors};
 use crate::{WordApp, documents, window_ui::WindowUi};
 
 pub(crate) mod arrange;
@@ -689,9 +689,12 @@ impl WordApp {
         self.after_windows();
     }
 
-    /// Once, when the main window first reports where it is: a normal window that reaches past its
-    /// monitor's work area, at the default place or a saved one, is moved and shrunk onto it, so its
-    /// whole frame shows at start (#11062). macOS keeps new windows on screen itself.
+    /// Once, when the main window first reports where it is: a normal window that the work areas
+    /// of the connected monitors don't show in full, at the default place or a saved one, is moved
+    /// and shrunk onto the monitor showing most of it, so its whole frame shows at start (#11062).
+    /// Only where the monitors are listed (the app lists them on Windows): egui alone tells
+    /// the monitor's size but not where it is, and a guess moves fully visible windows on a desktop
+    /// of several monitors. macOS keeps new windows on screen itself.
     fn fit_main_window(&mut self, ctx: &egui::Context, id: WindowId) {
         if self.windows.main_fitted || cfg!(target_os = "macos") {
             return;
@@ -699,13 +702,18 @@ impl WordApp {
         let Some(viewport) = self.windows.viewport_of(ctx, id) else { return };
         let host = WindowHost::of(ctx);
         let Some(facts) = host.facts(viewport) else { return };
-        let monitor = ctx.input_for(viewport, |i| arrange::monitor_area(i.viewport()));
-        let (Some(outer), Some(monitor)) = (facts.outer, monitor) else { return };
+        let (Some(outer), Some(scale)) = (facts.outer, facts.scale) else { return };
         self.windows.main_fitted = true;
         if facts.state != WindowState::Normal {
             return;
         }
-        if let Some(fitted) = fit_on_screen(outer, monitor) {
+        let listed = host.monitors();
+        let monitors = match &self.services.list_monitors {
+            Some(list) if listed.is_empty() => list(),
+            _ => listed,
+        };
+        // The window's points are desktop pixels over its scale and the interface zoom.
+        if let Some(fitted) = fit_on_monitors(outer, &monitors, scale * ctx.zoom_factor()) {
             host.set_outer(viewport, fitted);
         }
     }

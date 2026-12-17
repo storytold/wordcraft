@@ -379,6 +379,8 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
         intake: Some(intake),
         #[cfg(all(unix, not(target_os = "macos")))]
         set_primary_text: Some(Box::new(primary::set)),
+        #[cfg(windows)]
+        list_monitors: Some(Box::new(wordcraft_ui_egui::window_geometry::work_areas)),
         ..Default::default()
     }
 }
