@@ -495,14 +495,19 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         .tooltip(tl!("Show/Hide ¶").to_string())
                         .show(ui);
                 } else {
-                    for (icon, tip, id, on) in [
+                    let mut align_entries = [
                         ("alignLeft", "Align Left", "para.alignLeft", align == Align::Left),
                         ("alignCenter", "Center", "para.alignCenter", align == Align::Center),
                         ("alignRight", "Align Right", "para.alignRight", align == Align::Right),
                         ("justify", "Justify", "para.justify", align == Align::Justify),
+                    ];
+                    if craft::ui::runtime::env::Env::of(ui).direction.is_rtl() {
+                        align_entries[..3].reverse();
+                    }
+                    for (icon, tip, id, on) in align_entries.into_iter().chain([
                         ("textLtr", "Left-to-Right Text Direction", "para.ltr", !rtl),
                         ("textRtl", "Right-to-Left Text Direction", "para.rtl", rtl),
-                    ] {
+                    ]) {
                         ToggleButton::command(CommandRef::new(id))
                             .icon(crate::icons::spec(icon))
                             .icon_only()
@@ -660,6 +665,20 @@ mod tests {
                 "Borders",
             ],
         ];
+        const RTL_ROWS: [&[&str]; 2] = [
+            &["Show/Hide ¶", "Sort", "Increase Indent", "Decrease Indent", "Multilevel List", "Numbering", "Bullets"],
+            &[
+                "Borders",
+                "Shading",
+                "Line and Paragraph Spacing",
+                "Right-to-Left Text Direction",
+                "Left-to-Right Text Direction",
+                "Justify",
+                "Align Left",
+                "Center",
+                "Align Right",
+            ],
+        ];
         let mut original_sizes: Option<Vec<egui::Vec2>> = None;
         for (width, rtl, collapsed) in [(1440.0, false, false), (700.0, false, true), (1440.0, true, false), (700.0, true, true)] {
             let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
@@ -697,14 +716,25 @@ mod tests {
             } else {
                 original_sizes = Some(sizes);
             }
-            for (names, rects) in ROWS.iter().zip(&bounds) {
+            let expected = if rtl { RTL_ROWS } else { ROWS };
+            for (row_idx, (names, rects)) in ROWS.iter().zip(&bounds).enumerate() {
                 for (name, rect) in names.iter().zip(rects) {
                     assert!(rect.width() >= 23.5 && rect.height() >= 23.5, "{name}: the 24-point command target shrank: {rect:?}");
                 }
-                for pair in rects.windows(2) {
-                    assert!((pair[0].center().y - pair[1].center().y).abs() <= 0.5, "controls left their row: {pair:?}");
-                    let (left, right) = if rtl { (pair[1], pair[0]) } else { (pair[0], pair[1]) };
-                    assert!((left.right() - right.left()).abs() <= 0.5, "controls should remain adjacent, without overlaps or new gaps: {pair:?}");
+                let mut physical: Vec<(&str, egui::Rect)> = names.iter().copied().zip(rects.iter().copied()).collect();
+                physical.sort_by(|a, b| a.1.center().x.total_cmp(&b.1.center().x));
+                let actual: Vec<&str> = physical.iter().map(|(name, _)| *name).collect();
+                assert_eq!(
+                    actual.as_slice(),
+                    expected[row_idx],
+                    "width={width}, rtl={rtl}, collapsed={collapsed}, row={row_idx}: controls are in the wrong physical order"
+                );
+                for pair in physical.windows(2) {
+                    assert!((pair[0].1.center().y - pair[1].1.center().y).abs() <= 0.5, "controls left their row: {pair:?}");
+                    assert!(
+                        (pair[0].1.right() - pair[1].1.left()).abs() <= 0.5,
+                        "controls should remain adjacent, without overlaps or new gaps: {pair:?}"
+                    );
                 }
             }
             for name in ["Bullets", "Numbering", "Multilevel List", "Shading", "Borders"] {
