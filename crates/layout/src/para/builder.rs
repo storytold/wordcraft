@@ -924,7 +924,7 @@ fn pair_with_next(g: &wordcraft_fonts::ShapedGlyph, plain_advance: f64) -> f32 {
 /// Metric twins of Times New Roman (not Times New Roman itself: when the real font is installed
 /// there is no twin coverage gap).
 pub(crate) fn is_times_twin(family: &str) -> bool {
-    ["Liberation Serif", "Tinos"].iter().any(|f| family.eq_ignore_ascii_case(f))
+    !family.trim().eq_ignore_ascii_case("Times New Roman") && wordcraft_fonts::word::metric_compatible("Times New Roman", family)
 }
 
 /// Characters Times New Roman covers, so a character its metric twin lacks ("₽", "‒",
