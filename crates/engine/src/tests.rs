@@ -16085,17 +16085,134 @@ fn a_word_document_named_pdf_opens_as_the_word_document() {
 fn an_oversized_pdf_is_refused_before_it_is_read() {
     let dir = std::env::temp_dir().join(format!("wordcraft-pdf-limit-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    // Sparse: the size is past the import limit without writing 64 MiB.
+    // Sparse: past the 2 GB a document may be, without writing it. Read whole, it would be
+    // refused as too large a document; only the check of its first bytes names the PDF limit.
     for name in ["big.pdf", "big-renamed.txt"] {
         let path = dir.join(name);
         let file = std::fs::File::create(&path).unwrap();
         std::io::Write::write_all(&mut &file, b"%PDF-1.7\n").unwrap();
-        file.set_len(wordcraft_pdf::import::MAX_BYTES as u64 + 1).unwrap();
+        file.set_len((2u64 << 30) + 1).unwrap();
         let e = crate::io::open_path_report(&path, None).err().unwrap();
         assert!(e.contains("import limit"), "{name}: {e}");
         std::fs::remove_file(path).unwrap();
     }
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn a_large_file_named_pdf_whose_first_bytes_show_no_pdf_is_read_and_opened_as_what_it_is() {
+    // Word 2003 XML with more blank space before its root than the first-bytes check looks at,
+    // past the PDF import limit: the name alone must not refuse it.
+    let dir = scratch_dir("pdf-limit-word-xml");
+    let path = dir.join("report.pdf");
+    let mut xml = b"<?xml version=\"1.0\"?>".to_vec();
+    xml.extend(std::iter::repeat_n(b' ', 2048));
+    xml.extend_from_slice(br#"<w:wordDocument xmlns:w="http://schemas.microsoft.com/office/word/2003/wordml"><w:body><w:p><w:r><w:t>Large XML</w:t></w:r></w:p></w:body></w:wordDocument>"#);
+    xml.resize(wordcraft_pdf::import::MAX_BYTES + 1, b' ');
+    std::fs::write(&path, &xml).unwrap();
+    let opened = crate::io::open_path_report(&path, None).unwrap();
+    assert!(opened.pdf.is_none());
+    assert!(opened.doc.plain_text(StoryRef::Body).contains("Large XML"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_text_file_named_pdf_opens_as_text() {
+    // UTF-32 with its byte-order mark, as before PDFs opened: what the bytes are wins over the name.
+    let mut utf32 = vec![0xFF, 0xFE, 0, 0];
+    for c in "Plain words".chars() {
+        utf32.extend_from_slice(&(c as u32).to_le_bytes());
+    }
+    let mut session = s();
+    let result = run(&mut session, "file.open", json!({"path": "notes.pdf", "data": crate::cmd::insert::base64_encode(&utf32)}));
+    assert!(result.get("import").is_none(), "{result}");
+    assert!(text(&session).contains("Plain words"));
+}
+
+/// A PDF of text only, every byte ASCII, as a Markdown file's own text could be.
+fn ascii_pdf(words: &str) -> Vec<u8> {
+    let content = format!("BT /F1 12 Tf 72 720 Td ({words}) Tj ET");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Count 1 /Kids [4 0 R] >>".to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+    ];
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", i + 1).as_bytes());
+    }
+    let start = bytes.len();
+    bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes());
+    for offset in &offsets {
+        bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    bytes.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF", offsets.len() + 1).as_bytes());
+    bytes
+}
+
+#[test]
+fn a_pdf_named_markdown_has_no_markdown_source_to_keep() {
+    let bytes = ascii_pdf("Converted words");
+    assert!(bytes.is_ascii());
+    let dir = scratch_dir("pdf-named-md");
+    let mut session = s();
+    let result = run(&mut session, "file.open", json!({"path": "notes.md", "data": crate::cmd::insert::base64_encode(&bytes)}));
+    assert_eq!(result["import"]["format"], "pdf");
+    // Saved as Markdown with no edit: the document is written out, not "rewritten" over a source.
+    let out = dir.join("notes-copy.md");
+    let saved = run(&mut session, "file.saveAs", json!({"path": out.to_string_lossy(), "markup": true}));
+    assert_eq!(saved["rewritten"], false, "{saved}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_pdf_handed_over_as_a_template_opens_as_an_editable_copy_with_its_report() {
+    let bytes = wordcraft_pdf::export(&wordcraft_doc::Document::from_text("Not a template"), &Default::default()).unwrap();
+    let mut session = s();
+    let result = run(
+        &mut session,
+        "file.newFromTemplate",
+        json!({"path": "letterhead.dotx", "data": crate::cmd::insert::base64_encode(&bytes), "replaceBlank": true}),
+    );
+    assert_eq!(result["import"]["format"], "pdf", "{result}");
+    assert!(result["import"]["warnings"].as_array().is_some_and(|w| !w.is_empty()));
+    assert!(text(&session).contains("Not a template"));
+    assert!(session.doc.settings.attached_template.is_none(), "a PDF is no template to attach");
+    assert!(session.path.is_none() && session.dirty);
+    assert_eq!(session.file_name.as_deref(), Some("letterhead"));
+}
+
+#[test]
+fn an_unlocked_pdf_gets_no_plaintext_recovery_copy_until_it_is_saved() {
+    let protected: Vec<u8> = include!("../../pdf/src/import/protected_fixture.rs");
+    let wants_copy = |s: &Session| s.recovery_slots().next().is_some_and(|(wants, _, _)| wants);
+    let mut session = s();
+    run(&mut session, "file.open", json!({"path": "locked.pdf", "data": crate::cmd::insert::base64_encode(&protected), "password": "secret"}));
+    assert!(session.dirty && session.password.is_none(), "the PDF password is not a save password");
+    assert!(!wants_copy(&session), "the unlocked contents get no plaintext copy");
+    // Through a template's name too.
+    let mut other = s();
+    run(
+        &mut other,
+        "file.newFromTemplate",
+        json!({"path": "locked.dotx", "data": crate::cmd::insert::base64_encode(&protected), "password": "secret"}),
+    );
+    assert!(other.dirty && !wants_copy(&other));
+    // An unprotected PDF keeps the usual recovery.
+    let plain = wordcraft_pdf::export(&wordcraft_doc::Document::from_text("Open text"), &Default::default()).unwrap();
+    let mut open = s();
+    run(&mut open, "file.open", json!({"path": "open.pdf", "data": crate::cmd::insert::base64_encode(&plain)}));
+    assert!(wants_copy(&open));
+    // Saved where the user chose, it is their document: later edits are recovered as usual.
+    let dir = scratch_dir("pdf-protected-save");
+    run(&mut session, "file.saveAs", json!({"path": dir.join("unlocked.docx").to_string_lossy()}));
+    run(&mut session, "text.insert", json!({"text": "Edited "}));
+    assert!(wants_copy(&session));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

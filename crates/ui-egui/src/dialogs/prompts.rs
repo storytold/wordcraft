@@ -103,6 +103,32 @@ pub(crate) fn open_password(app: &mut WordApp, name: &str, then: &str, params: V
     open_prompt(app, None, Ask::Open { name: name.to_owned(), then: then.to_owned(), params }, None)
 }
 
+/// Run the open that asked for a password again, now with `password`. The user asked for it, so
+/// what it reports (a PDF's import report) is shown as after any open the user runs; a wrong
+/// password asks again.
+pub(crate) fn open_with_password(app: &mut WordApp, name: String, then: String, params: Value, password: &str) {
+    let mut p = params.clone();
+    if let Some(o) = p.as_object_mut() {
+        o.insert("password".into(), json!(password));
+    }
+    // `execute`, not `run`: Save Changes was asked when the open began. The command that
+    // asked runs again, so a protected template still starts a new document (#3433).
+    match app.execute(&then, p) {
+        Ok(result) => {
+            app.ui.backstage = false;
+            let _ = super::merge_dialogs::report(app, &then, &result);
+        }
+        Err(e) => {
+            let error = if wordcraft_engine::io::wrong_password(&e) {
+                tl!("That password isn't right. Check it (passwords are case-sensitive) and try again.").to_string()
+            } else {
+                e
+            };
+            open_prompt(app, None, Ask::Open { name, then, params }, Some(error));
+        }
+    }
+}
+
 fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
     let Some(result) = app.dialog_host.take_by_id::<PasswordPrompt>(id) else {
         return Settle::Keep;
@@ -111,25 +137,7 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
         return Settle::Done;
     };
     match ask {
-        Ask::Open { name, then, params } => {
-            let mut p = params.clone();
-            if let Some(o) = p.as_object_mut() {
-                o.insert("password".into(), json!(secret.expose()));
-            }
-            // `execute`, not `run`: Save Changes was asked when the open began. The command that
-            // asked runs again, so a protected template still starts a new document (#3433).
-            match app.execute(&then, p) {
-                Ok(_) => app.ui.backstage = false,
-                Err(e) => {
-                    let error = if wordcraft_engine::io::wrong_password(&e) {
-                        tl!("That password isn't right. Check it (passwords are case-sensitive) and try again.").to_string()
-                    } else {
-                        e
-                    };
-                    open_prompt(app, None, Ask::Open { name, then, params }, Some(error));
-                }
-            }
-        }
+        Ask::Open { name, then, params } => open_with_password(app, name, then, params, secret.expose()),
         Ask::Encrypt => {
             let cleared = secret.expose().is_empty();
             let password = if cleared { Value::Null } else { json!(secret.expose()) };

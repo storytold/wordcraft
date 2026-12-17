@@ -609,3 +609,20 @@ fn font_default_colour_goes_back_to_automatic() {
     run(&mut s, "format.setDefault", json!({"props": {"color": "Auto"}}));
     assert_eq!(colour(&store), wordcraft_doc::TextColor::Auto);
 }
+
+/// A PDF under a plain-text or Markdown name is no plain text: it keeps the formatting its import
+/// gave it, as the same PDF under its own name does, not the Normal template's.
+#[test]
+fn a_pdf_named_as_text_keeps_its_import_formatting() {
+    let store = MemoryStore::new();
+    let mut s = session(&store);
+    run(&mut s, "format.setDefault", json!({"props": {"font": "Georgia", "size": 14.0}}));
+    let bytes = wordcraft_pdf::export(&Document::from_text("Converted"), &Default::default()).unwrap();
+    let data = crate::cmd::insert::base64_encode(&bytes);
+    run(&mut s, "file.open", json!({"path": "scan.pdf", "data": data}));
+    let as_pdf = (body_font(&s.doc), s.doc.last_section.page_w, s.doc.last_section.margin_left);
+    for name in ["scan.txt", "scan.md"] {
+        run(&mut s, "file.open", json!({"path": name, "data": data}));
+        assert_eq!((body_font(&s.doc), s.doc.last_section.page_w, s.doc.last_section.margin_left), as_pdf, "{name}");
+    }
+}

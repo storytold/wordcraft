@@ -55,6 +55,9 @@ pub struct ImportSummary {
     pub text_characters: usize,
     pub images: usize,
     pub warnings: Vec<String>,
+    /// The PDF was encrypted and unlocked with a password, so its contents were protected: the
+    /// converted copy must not be written anywhere unprotected before the user chooses to save it.
+    pub password_protected: bool,
 }
 
 /// Refuse a picture whose compressed data declares more pixels than the import allows, before
@@ -96,10 +99,15 @@ fn check_codec_dimensions(pdf: &Pdf) -> Result<(), ImportError> {
         if let Some((w, h)) = size
             && u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS
         {
-            return Err(ImportError::Limit("picture size/count (16 MP each, 64 MP total, 1000 pictures)"));
+            return Err(picture_limit());
         }
     }
     Ok(())
+}
+
+/// The limit a picture's size or count went past.
+fn picture_limit() -> ImportError {
+    ImportError::Limit("picture size/count (16 MP each, 64 MP total, 1000 pictures)")
 }
 
 /// Width and height from a JPEG's start-of-frame marker, without decoding it.
@@ -137,10 +145,22 @@ fn open(bytes: &[u8], password: &str) -> Result<Pdf, LoadPdfError> {
     Pdf::new_with_password_and_limits(bytes.to_vec(), password, DecodeLimits::default().with_max_image_pixels(MAX_IMAGE_PIXELS))
 }
 
-/// Identify PDF content even when the filename has no extension or a misleading one.
+/// Identify PDF content even when the filename has no extension or a misleading one: a `%PDF-`
+/// header at the start, after a UTF-8 byte-order mark and blank space, or one at the start of a
+/// line after a short wrapper (a mail or transfer prefix) within the first 1024 bytes. The parser
+/// finds such a header too. A wrapped header must give a version (`%PDF-1.7`) and the file must
+/// end as a PDF does (`%%EOF` near its end), so text that only quotes a header stays text.
 pub fn is_pdf(bytes: &[u8]) -> bool {
-    // PDF readers commonly accept a header after a short leading wrapper.
-    bytes.get(..bytes.len().min(1024)).is_some_and(|b| b.trim_ascii_start().starts_with(b"%PDF-"))
+    let head = &bytes[..bytes.len().min(1024)];
+    let head = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    if head.trim_ascii_start().starts_with(b"%PDF-") {
+        return true;
+    }
+    let versioned = |at: &[u8]| {
+        at.starts_with(b"%PDF-") && at.get(5).is_some_and(u8::is_ascii_digit) && at.get(6) == Some(&b'.') && at.get(7).is_some_and(u8::is_ascii_digit)
+    };
+    let wrapped = (1..head.len()).any(|i| matches!(head[i - 1], b'\n' | b'\r') && versioned(&head[i..]));
+    wrapped && bytes[bytes.len().saturating_sub(1024)..].windows(5).any(|w| w == b"%%EOF")
 }
 
 /// Import without changing or writing the original PDF. No scripts or external resources run.
@@ -164,8 +184,9 @@ pub fn read(bytes: &[u8], password: Option<&str>) -> Result<(Document, ImportSum
     check_codec_dimensions(&pdf)?;
     let mut doc = Document::new();
     doc.body.clear();
-    let mut summary = ImportSummary { pages: pdf.pages().len(), ..Default::default() };
-    if password.is_some_and(|p| !p.is_empty()) {
+    let unlocked = pdf.is_encrypted() && password.is_some_and(|p| !p.is_empty());
+    let mut summary = ImportSummary { pages: pdf.pages().len(), password_protected: unlocked, ..Default::default() };
+    if unlocked {
         summary.warnings.push("To protect the converted document, set a password when saving it. The PDF password only unlocks the source.".into());
     }
     let mut pixels = 0;
@@ -277,12 +298,28 @@ struct Picture {
     bytes: Vec<u8>,
 }
 
+/// What makes a stroke the same glyph as a fill: its font, glyph and text, and the exact
+/// placement and size the interpreter drew it with. The stroke pass of a fill-and-stroke operation
+/// replays the fill pass, so each matches bit for bit; text stroked by a separate operation at
+/// another size or with another glyph does not.
+#[derive(PartialEq)]
+struct GlyphIdentity {
+    font: u128,
+    glyph: u32,
+    text: String,
+    transform: [u64; 6],
+}
+
 struct Collector {
     glyphs: Vec<TextGlyph>,
-    /// Each filled glyph's index by its text and position (hundredths of a point), so the
-    /// stroke pass of fill-and-stroke text finds it: the interpreter fills a whole
-    /// text-showing operation before stroking it.
-    filled: HashMap<(String, i64, i64), usize>,
+    /// The glyphs filled since the last stroke pass, in drawing order, with their index in
+    /// `glyphs`. The interpreter fills a whole fill-and-stroke text-showing operation, then strokes
+    /// the same glyphs again in the same order, so that operation's fills end this list.
+    fill_pass: Vec<(GlyphIdentity, usize)>,
+    /// The stroke pass under way: where its operation's fills start in `fill_pass` and how many
+    /// it has matched. A stroke that is not the next of them, by its identity
+    /// ([`GlyphIdentity`]), is stroke-only text.
+    stroke_pass: Option<(usize, usize)>,
     pictures: Vec<Picture>,
     fonts: HashMap<u128, Arc<CharProps>>,
     pixels: u64,
@@ -333,10 +370,34 @@ impl Collector {
         }
     }
 
+    /// The glyph a stroke repeats, when it is the stroke pass of fill-and-stroke text: the next
+    /// glyph of the pass under way, or the start of a pass over the latest fills that begin with
+    /// it (an operation's fills are the last ones drawn before its strokes). `None`: stroke-only
+    /// text, which ends any pass.
+    fn stroke_of_fill(&mut self, identity: &GlyphIdentity) -> Option<usize> {
+        let next = self.stroke_pass.and_then(|(start, done)| self.fill_pass.get(start + done)).filter(|(f, _)| f == identity);
+        if let (Some((_, i)), Some((_, done))) = (next, self.stroke_pass.as_mut()) {
+            *done += 1;
+            return Some(*i);
+        }
+        match self.fill_pass.iter().rposition(|(f, _)| f == identity) {
+            Some(start) => {
+                self.stroke_pass = Some((start, 1));
+                self.fill_pass.get(start).map(|(_, i)| *i)
+            }
+            None => {
+                self.fill_pass.clear();
+                self.stroke_pass = None;
+                None
+            }
+        }
+    }
+
     fn new(pixels: u64, previous_images: usize, max_text_bytes: usize) -> Self {
         Self {
             glyphs: Vec::new(),
-            filled: HashMap::new(),
+            fill_pass: Vec::new(),
+            stroke_pass: None,
             pictures: Vec::new(),
             fonts: HashMap::new(),
             pixels,
@@ -355,10 +416,6 @@ impl Collector {
 impl Device<'_> for Collector {
     fn draw_glyph(&mut self, glyph: &Glyph<'_>, transform: Affine, glyph_transform: Affine, paint: &Paint<'_>, mode: &GlyphDrawMode) {
         if self.error.is_some() {
-            return;
-        }
-        if self.glyphs.len() >= MAX_PAGE_GLYPHS {
-            self.error = Some(ImportError::Limit("100,000 glyphs per page"));
             return;
         }
         let t = transform * glyph_transform;
@@ -389,11 +446,24 @@ impl Device<'_> for Collector {
         }
         // Fill+stroke draws one glyph twice, the whole operation filled before it is stroked;
         // stroke-only text must still be editable.
-        let key = (text.clone(), (x * 100.0).round() as i64, (y * 100.0).round() as i64);
-        if matches!(mode, GlyphDrawMode::Stroke(_))
-            && let Some(filled) = self.filled.remove(&key).and_then(|i| self.glyphs.get_mut(i))
-        {
-            Arc::make_mut(&mut filled.font).bold = Some(true);
+        let (font_key, glyph_id) = match glyph {
+            Glyph::Outline(g) => (g.font_cache_key(), g.glyph_id().to_u32()),
+            Glyph::Type3(_) => (0, 0),
+        };
+        let identity = GlyphIdentity { font: font_key, glyph: glyph_id, text: text.clone(), transform: t.as_coeffs().map(f64::to_bits) };
+        if matches!(mode, GlyphDrawMode::Stroke(_)) {
+            if let Some(filled) = self.stroke_of_fill(&identity).and_then(|i| self.glyphs.get_mut(i)) {
+                Arc::make_mut(&mut filled.font).bold = Some(true);
+                return;
+            }
+        } else if self.stroke_pass.take().is_some() {
+            // A fill after a stroke pass starts the next operation.
+            self.fill_pass.clear();
+        }
+        // Only a glyph that adds to the page counts toward its limit: a stroke that matched its
+        // fill above adds nothing.
+        if self.glyphs.len() >= MAX_PAGE_GLYPHS {
+            self.error = Some(ImportError::Limit("100,000 glyphs per page"));
             return;
         }
         if self.text_bytes + text.len() > self.max_text_bytes {
@@ -425,7 +495,7 @@ impl Device<'_> for Collector {
         };
         let end = (t * Point::new(advance, 0.0)).x;
         if matches!(mode, GlyphDrawMode::Fill) {
-            self.filled.insert(key, self.glyphs.len());
+            self.fill_pass.push((identity, self.glyphs.len()));
         }
         self.glyphs.push(TextGlyph { text, x, y, end, size, font, color: text_color(paint) });
     }
@@ -439,25 +509,29 @@ impl Device<'_> for Collector {
             self.skipped_pictures = true;
             return;
         }
-        if count > MAX_IMAGE_PIXELS || self.pixels + count > MAX_TOTAL_PIXELS || self.previous_images + self.pictures.len() >= MAX_IMAGES {
-            self.error = Some(ImportError::Limit("picture size/count (16 MP each, 64 MP total, 1000 pictures)"));
-            return;
-        }
         let bounds = transform.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(image.width()), f64::from(image.height())));
         // A degenerate placement (a zero-scale `cm` for a hidden placeholder) or one too large for
-        // the document's f32 sizes leaves this picture out; the rest of the import carries on.
+        // the document's f32 sizes leaves this picture out, whatever its size, before anything
+        // decodes it or counts it against the picture limits; the rest of the import carries on.
         let (width, height) = (bounds.width() as f32, bounds.height() as f32);
         if !bounds.is_finite() || !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
             self.skipped_pictures = true;
             return;
         }
-        self.pixels += count;
+        if count > MAX_IMAGE_PIXELS || self.pixels + count > MAX_TOTAL_PIXELS || self.previous_images + self.pictures.len() >= MAX_IMAGES {
+            self.error = Some(picture_limit());
+            return;
+        }
         let mut decoded = None;
+        // The decoder may return more pixels than the picture's `/Width` and `/Height` (a JPEG
+        // 2000 or JBIG2 stream gives its own size): set when it returned more than one picture may have.
+        let mut too_large = false;
         match image {
             Image::Raster(image) => image.with_rgba(
                 |data, alpha| {
                     let (w, h) = (data.width(), data.height());
                     if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
+                        too_large = true;
                         return;
                     }
                     let mut rgba = match data {
@@ -466,6 +540,7 @@ impl Device<'_> for Collector {
                     };
                     if let (Some(rgba), Some(alpha)) = (&mut rgba, alpha) {
                         if u64::from(alpha.width) * u64::from(alpha.height) > MAX_IMAGE_PIXELS {
+                            too_large = true;
                             return;
                         }
                         let Some(alpha) = image::GrayImage::from_raw(alpha.width, alpha.height, alpha.data) else { return };
@@ -485,6 +560,7 @@ impl Device<'_> for Collector {
             Image::Stencil(image) => image.with_stencil(
                 |mask, paint| {
                     if u64::from(mask.width) * u64::from(mask.height) > MAX_IMAGE_PIXELS {
+                        too_large = true;
                         return;
                     }
                     let color = match text_color(paint) {
@@ -500,10 +576,22 @@ impl Device<'_> for Collector {
                 None,
             ),
         }
+        if too_large {
+            self.error = Some(picture_limit());
+            return;
+        }
         let Some(mut decoded) = decoded else {
             self.error = Some(ImportError::Image("unsupported or invalid image data".into()));
             return;
         };
+        // The total counts the pixels kept, the decoded picture's, when it is larger than its
+        // dictionary says.
+        let kept = count.max(u64::from(decoded.width()) * u64::from(decoded.height()));
+        if self.pixels + kept > MAX_TOTAL_PIXELS {
+            self.error = Some(picture_limit());
+            return;
+        }
+        self.pixels += kept;
         let [a, b, c, d, _, _] = transform.as_coeffs();
         // Preserve axis-aligned mirrors and quarter turns, including a page's /Rotate.
         if b.abs() < 1e-6 && c.abs() < 1e-6 {

@@ -488,14 +488,17 @@ fn without_launch_args(args: Vec<String>) -> Vec<String> {
 /// Open a file whose name isn't valid Unicode (#1440). `file.open` takes its path as text, so it
 /// gets the file's bytes under the lossy name, and the document then keeps the real path to save to.
 /// The bytes are read as `file.open` reads a path: only a regular file, and at most 2 GB. A Word
-/// template starts a new document instead ([`WordApp::open_from_platform`]), which has no path.
+/// template starts a new document instead ([`WordApp::open_from_platform`]), which has no path, and
+/// so does a PDF: its conversion is an editable copy that Save never writes over the PDF (#1532).
 fn open_non_unicode(app: &mut WordApp, path: &std::path::Path) {
     let name = path.to_string_lossy();
     let opened = wordcraft_engine::io::read_document(path)
         .and_then(|bytes| app.open_from_platform(&name, Some(&wordcraft_engine::cmd::insert::base64_encode(&bytes))));
     match opened {
         // Not when it waits for a password: that open names the document itself.
-        Ok(r) if r.get("pending").is_none() && !wordcraft_ui_egui::documents::is_word_template(&name) => app.session.path = Some(path.into()),
+        Ok(r) if r.get("pending").is_none() && r.get("import").is_none() && !wordcraft_ui_egui::documents::is_word_template(&name) => {
+            app.session.path = Some(path.into())
+        }
         Ok(_) => {}
         Err(e) => {
             app.report_open_failure(&name, &e);
@@ -1106,6 +1109,24 @@ mod tests {
         // A file that can't be read is a warning, as one that fails to open by name is.
         open_non_unicode(&mut app, &dir.join(std::ffi::OsString::from_vec(b"gon\xe9.txt".to_vec())));
         assert_eq!(app.session.path.as_deref(), Some(path.as_path()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pdf_whose_name_isnt_unicode_opens_as_a_copy_that_save_never_writes_over() {
+        let dir = std::env::temp_dir().join(format!("wc-app-non-utf8-pdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(std::ffi::OsString::from_vec(b"r\xe9sum\xe9.pdf".to_vec()));
+        let bytes = wordcraft_engine::io::save_bytes("source.pdf", &wordcraft_doc::Document::from_text("Converted")).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+        open_non_unicode(&mut app, &path);
+        assert!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Converted"));
+        assert_eq!(app.session.path, None, "the PDF is not the copy's file");
+        assert_eq!(app.execute("file.save", serde_json::json!({})).unwrap()["saved"], false);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the PDF is unchanged");
         let _ = std::fs::remove_dir_all(dir);
     }
 

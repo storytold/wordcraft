@@ -746,6 +746,31 @@ fn report_missing_metric_font(word: &str, used: &str) {
 }
 
 /// Show a successful command's result, or its warning when results aren't printed.
+/// A `file.save` or `file.saveAs` in a `run` that wrote nothing because the document has no
+/// file to save to, until a later save writes it. The run then fails rather than end as if the
+/// edits were saved.
+#[derive(Default)]
+struct UnsavedSave {
+    pending: bool,
+    command: String,
+}
+
+impl UnsavedSave {
+    fn note(&mut self, id: &str, result: &Value) {
+        if !matches!(id, "file.save" | "file.saveAs") {
+            return;
+        }
+        match result.get("saved").and_then(Value::as_bool) {
+            Some(false) => {
+                self.pending = true;
+                self.command = id.to_string();
+            }
+            Some(true) if result.get("copy").and_then(Value::as_bool) != Some(true) => self.pending = false,
+            _ => {}
+        }
+    }
+}
+
 fn report_run_result(id: &str, result: &Value, print: bool) -> Result<(), Failure> {
     if print {
         return write_stdout(|o| writeln!(o, "{id}: {result}"));
@@ -857,8 +882,10 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                 set_author(&mut s, &name)?;
             }
             let print = rest.iter().any(|a| a == "--print");
+            let mut unsaved = UnsavedSave::default();
             for (n, (id, params)) in script.iter().flat_map(|c| c.commands.iter()).enumerate() {
                 let r = s.run(id, params).map_err(|e| engine_error(format!("command {} ({id}): {e}", n + 1)))?;
+                unsaved.note(id, &r);
                 report_run_result(id, &r, print)?;
             }
             let mut i = 0;
@@ -872,6 +899,7 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                         None => (spec.clone(), json!({})),
                     };
                     let r = s.run(&id, &params).map_err(|e| engine_error(format!("{id}: {e}")))?;
+                    unsaved.note(&id, &r);
                     report_run_result(&id, &r, print)?;
                     i += 2;
                 } else {
@@ -879,6 +907,14 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Result<(), Failure> {
                 }
             }
             let outputs: Vec<String> = script.iter().flat_map(|c| c.save.iter().cloned()).chain(cli_outputs).collect();
+            // A Save that wrote nothing because the document has no file (a converted PDF) is
+            // unfinished unless an output written below saves the document.
+            if unsaved.pending && !outputs.iter().any(|out| !out.to_ascii_lowercase().ends_with(".png")) {
+                return Err(engine_error(format!(
+                    "{}: the document has no file to save to (a PDF opens as a new document); save it with --save PATH or a path",
+                    unsaved.command
+                )));
+            }
             // Check every output can be made before writing any, so a bad one leaves no half-done job.
             for out in &outputs {
                 let parent = Path::new(out).parent().filter(|p| !p.as_os_str().is_empty());
@@ -1342,6 +1378,25 @@ mod pdf_import_tests {
         assert_eq!(result["saved"], false);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_run_whose_save_wrote_nothing_fails_unless_an_output_saves_the_document() {
+        let dir = std::env::temp_dir().join(format!("wordcraft-cli-pdf-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("source.pdf");
+        let bytes = wordcraft_engine::io::save_bytes("sample.pdf", &wordcraft_doc::Document::from_text("CLI run")).unwrap();
+        std::fs::write(&pdf, &bytes).unwrap();
+        let pdf_arg = pdf.to_string_lossy().to_string();
+        let args =
+            |more: &[&str]| -> Vec<String> { ["run", "--file", &pdf_arg, "--cmd", "file.save"].iter().chain(more).map(|a| a.to_string()).collect() };
+        assert!(super::run(&args(&[])).is_err(), "a Save that wrote nothing is not a finished run");
+        assert_eq!(std::fs::read(&pdf).unwrap(), bytes);
+        let out = dir.join("out.docx").to_string_lossy().to_string();
+        assert!(super::run(&args(&["--save", &out])).is_ok(), "an output saves the document");
+        assert!(std::path::Path::new(&out).is_file());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

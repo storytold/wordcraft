@@ -651,9 +651,12 @@ pub fn open_path_report_in(path: &std::path::Path, password: Option<&str>, regio
 }
 
 /// Whether the file opens through the PDF importer: it holds a PDF, or it is named `.pdf` and
-/// holds no other format the app recognizes (a Word document misnamed `.pdf` opens as one).
+/// holds no other format the app recognizes. What the bytes are wins over the name: a Word
+/// document or a text file (a UTF-32 one by its byte-order mark too) misnamed `.pdf` opens as
+/// what it is, as it did before PDFs opened; one that starts with a PDF header is a PDF, and a
+/// damaged one says so.
 fn opens_as_pdf(name: &str, bytes: &[u8]) -> bool {
-    wordcraft_pdf::import::is_pdf(bytes) || (ext_of(name) == "pdf" && !other_document_signature(bytes))
+    wordcraft_pdf::import::is_pdf(bytes) || (ext_of(name) == "pdf" && !other_document_signature(bytes) && !wordcraft_formats::txt::is_text(bytes))
 }
 
 /// Does the file start like a document format other than PDF: a Word or OpenDocument package,
@@ -668,6 +671,9 @@ fn pdf_limit_error(path: &std::path::Path) -> String {
 }
 
 /// Refuse a PDF over the import limit from its size and first bytes, before reading it whole.
+/// Only first bytes that show a PDF refuse it: a `.pdf` name with first bytes that could start
+/// another format (a Word XML file with a long run of blank space first) is read and looked at
+/// whole, and refused after the read if it is a PDF.
 #[cfg(not(target_arch = "wasm32"))]
 fn refuse_oversized_pdf(path: &std::path::Path, name: &str) -> Result<(), String> {
     use std::io::Read;
@@ -679,7 +685,7 @@ fn refuse_oversized_pdf(path: &std::path::Path, name: &str) -> Result<(), String
     }
     let mut head = Vec::with_capacity(1024);
     let _ = file.take(1024).read_to_end(&mut head);
-    if opens_as_pdf(name, &head) { Err(pdf_limit_error(path)) } else { Ok(()) }
+    if wordcraft_pdf::import::is_pdf(&head) { Err(pdf_limit_error(path)) } else { Ok(()) }
 }
 
 /// Largest document file opened by path.

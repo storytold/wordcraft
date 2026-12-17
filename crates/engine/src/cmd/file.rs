@@ -270,19 +270,16 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
         // active, open them at 100% regardless of the previous page layout.
         super::view::restore_zoom(s, wordcraft_doc::Zoom { percent: 100, fit: None });
     }
-    // A reflowed PDF is a new editable document, never an implicit overwrite of the source.
-    s.path = if pdf.is_some() { None } else { Some(path.into()) };
-    // A reflowed PDF has no file of its own to watch for outside changes.
-    s.disk_stamp = if pdf.is_some() { None } else { disk_stamp };
-    if pdf.is_some() {
-        // Save As suggests the PDF's own name, as a Word document.
-        s.file_name = std::path::Path::new(path).file_stem().map(|n| n.to_string_lossy().to_string()).filter(|n| !n.is_empty());
-        s.dirty = true;
-        s.status = "PDF imported as an editable copy.".into();
-    }
-    // A Markdown file's own text, for the view to show and Save to write back as it is.
-    if super::md_source::is_markdown_file(std::path::Path::new(path)) {
-        s.md_file = markdown_file_text(path, v);
+    if let Some(summary) = &pdf {
+        adopt_pdf_import(s, path, summary);
+    } else {
+        s.path = Some(path.into());
+        s.disk_stamp = disk_stamp;
+        // A Markdown file's own text, for the view to show and Save to write back as it is. A PDF
+        // named `.md` has none: its bytes are not the document's source.
+        if super::md_source::is_markdown_file(std::path::Path::new(path)) {
+            s.md_file = markdown_file_text(path, v);
+        }
     }
     // Like Word, a document opened with a password is saved with it again.
     if encrypted {
@@ -290,9 +287,27 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     }
     let mut result = json!({"path": path, "paragraphs": s.doc.paragraph_count(), "words": s.doc.word_count(), "encrypted": encrypted, "alreadyOpen": false, "id": s.document_id()});
     if let Some(summary) = pdf {
-        result["import"] = json!({"format": "pdf", "pages": summary.pages, "textCharacters": summary.text_characters, "images": summary.images, "warnings": summary.warnings, "saveAsRequired": true});
+        result["import"] = pdf_import_report(&summary);
     }
     Ok(result)
+}
+
+/// A PDF converted on opening (#1532) is a new editable document, never an implicit overwrite of
+/// the source: it has no file of its own to save to or to watch for outside changes, Save As
+/// suggests the PDF's own name, and a PDF that was unlocked with a password keeps its contents
+/// out of plaintext recovery copies until the user saves the conversion somewhere.
+fn adopt_pdf_import(s: &mut Session, path: &str, summary: &wordcraft_pdf::import::ImportSummary) {
+    s.path = None;
+    s.disk_stamp = None;
+    s.file_name = std::path::Path::new(path).file_stem().map(|n| n.to_string_lossy().to_string()).filter(|n| !n.is_empty());
+    s.dirty = true;
+    s.source_protected = summary.password_protected;
+    s.status = "PDF imported as an editable copy.".into();
+}
+
+/// What a command that converted a PDF reports about it, for the import report.
+fn pdf_import_report(summary: &wordcraft_pdf::import::ImportSummary) -> Value {
+    json!({"format": "pdf", "pages": summary.pages, "textCharacters": summary.text_characters, "images": summary.images, "warnings": summary.warnings, "saveAsRequired": true})
 }
 
 /// A Markdown file's own text as `file.open` finds it: the bytes the caller hands over (base64 in
@@ -337,8 +352,9 @@ fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<crate::io::Op
         crate::io::open_path_report_in(std::path::Path::new(path), password, &s.region()).map_err(CmdError::Failed)?
     };
     let ext = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
-    // They also take the Normal template's formatting (#4237).
-    if matches!(ext.as_str(), "txt" | "text" | "md" | "markdown") {
+    // They also take the Normal template's formatting (#4237); a PDF under such a name keeps the
+    // page setup its import fitted the pictures to.
+    if opened.pdf.is_none() && matches!(ext.as_str(), "txt" | "text" | "md" | "markdown") {
         s.apply_normal_to_import(&mut opened.doc);
     }
     Ok(opened)
@@ -350,19 +366,28 @@ fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<crate::io::Op
 /// document gives way to it, as to a file `file.open` opens: that is how a template the platform
 /// hands the app starts (#3433). The template is only read; the new document has no file, so
 /// saving it asks where to write, and a protected template's password doesn't come along.
+/// A PDF under a template's name (the platform hands the app a `.dotx` by its name) is no
+/// template: it opens as `file.open` opens a PDF, an editable copy with its import report.
 pub(crate) fn new_from_template(s: &mut Session, v: &Value) -> CmdResult {
     let path = p::req_str(v, "path")?;
-    let mut doc = read_document(s, path, v)?.doc;
-    doc.settings.attached_template = Some(path.to_string());
-    // A new document: not created when the template was. Saving stamps its creation date.
-    doc.core.created.clear();
+    let crate::io::OpenedDocument { mut doc, pdf, .. } = read_document(s, path, v)?;
+    if pdf.is_none() {
+        doc.settings.attached_template = Some(path.to_string());
+        // A new document: not created when the template was. Saving stamps its creation date.
+        doc.core.created.clear();
+    }
     if p::bool(v, "replaceBlank") == Some(true) && s.used_because().is_none() {
         s.set_document(doc);
     } else {
         s.add_document(doc);
     }
     s.dirty = true;
-    sel_result(s)
+    let mut result = sel_result(s)?;
+    if let Some(summary) = pdf {
+        adopt_pdf_import(s, path, &summary);
+        result["import"] = pdf_import_report(&summary);
+    }
+    Ok(result)
 }
 
 /// Close a document with no window to ask about it (agents, headless sessions).
@@ -526,6 +551,8 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         // The file this save wrote, not whatever is there by the time it is looked at again.
         s.disk_stamp = Some(stamp);
         s.dirty = false;
+        // Saved where the user chose: a converted protected PDF is the user's document now.
+        s.source_protected = false;
         s.relayout();
         // What the file holds now.
         s.md_file = super::md_source::FileText::saved(exact.filter(|_| super::md_source::is_markdown_file(&path)));

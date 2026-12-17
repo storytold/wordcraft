@@ -121,32 +121,14 @@ fn standard_font_weight_and_slant_survive_without_embedded_font_data() {
 
 #[test]
 fn password_protected_pdf_uses_the_supplied_password() {
-    // Original synthetic one-line PDF, generated with pypdf AES-128 (password: secret).
-    // Stored as bytes in code so the test needs neither Python nor an external PDF fixture.
-    let bytes = [
-        b"%PDF-1.3\x0a%\xe2\xe3\xcf\xd3\x0a1 0 obj\x0a<<\x0a/Producer <7c8b3847363dadfaf69855f33147039e6".as_slice(),
-        b"8d90f94df082e67a8dd5bb0a9ef5c2a>\x0a>>\x0aendobj\x0a2 0 obj\x0a<<\x0a/Type /Pages\x0a/Co".as_slice(),
-        b"unt 1\x0a/Kids [ 4 0 R ]\x0a>>\x0aendobj\x0a3 0 obj\x0a<<\x0a/Type /Catalog\x0a/Pages 2 0 R".as_slice(),
-        b"\x0a>>\x0aendobj\x0a4 0 obj\x0a<<\x0a/Type /Page\x0a/Resources <<\x0a/Font <<\x0a/F1 5 0 R\x0a>>\x0a".as_slice(),
-        b">>\x0a/MediaBox [ 0.0 0.0 612 792 ]\x0a/Parent 2 0 R\x0a/Contents 6 0 R\x0a>>\x0aendo".as_slice(),
-        b"bj\x0a5 0 obj\x0a<<\x0a/Type /Font\x0a/Subtype /Type1\x0a/BaseFont /Helvetica\x0a>>\x0aendo".as_slice(),
-        b"bj\x0a6 0 obj\x0a<<\x0a/Length 80\x0a>>\x0astream\x0a3E\xc4\xaeDO\x94\xda1\x9b\x11\x16S\xe2\xc5\xb0\xa2\xf7\xe4O\xf4\x12\x08J\xa7I\xc0\xf5B\x1d\x0d\xbc\xa8\xa4\x8d".as_slice(),
-        b"\xcb\x0b\x04\x90\xa8e\xc7-{\xa9\xc5B\x223\xdcp&\xda\x98\xa5\xbc2\xc8\xce\x0cS\xdc\xfe\xbd\x11\xf8/\xc8\xf5\xd9\xb0\x12A\xf3\xae\x8at#\xc0\xd1\x0aendstream\x0aendobj\x0a7 0 obj".as_slice(),
-        b"\x0a<<\x0a/V 4\x0a/R 4\x0a/Length 128\x0a/P 4294967292\x0a/Filter /Standard\x0a/O <cae12a13".as_slice(),
-        b"706437b2a133a2021c2c7f1f1b0692d87066efdbef7b1b00e6c60758>\x0a/U <0e5f158e".as_slice(),
-        b"c104f5573a4c910906a6a7c328bf4e5e4e758a4164004e56fffa0108>\x0a/CF <<\x0a/StdC".as_slice(),
-        b"F <<\x0a/AuthEvent /DocOpen\x0a/CFM /AESV2\x0a/Length 16\x0a>>\x0a>>\x0a/StmF /StdCF\x0a/St".as_slice(),
-        b"rF /StdCF\x0a>>\x0aendobj\x0axref\x0a0 8\x0a0000000000 65535 f \x0a0000000015 00000 n \x0a0".as_slice(),
-        b"000000113 00000 n \x0a0000000172 00000 n \x0a0000000221 00000 n \x0a0000000353 ".as_slice(),
-        b"00000 n \x0a0000000423 00000 n \x0a0000000553 00000 n \x0atrailer\x0a<<\x0a/Size 8\x0a/R".as_slice(),
-        b"oot 3 0 R\x0a/Info 1 0 R\x0a/ID [ <38636631323837343234373839336537616164653".as_slice(),
-        b"13234316361323465366634> <38636631323837343234373839336537616164653132".as_slice(),
-        b"34316361323465366634> ]\x0a/Encrypt 7 0 R\x0a>>\x0astartxref\x0a860\x0a%%EOF\x0a".as_slice(),
-    ].concat();
+    let bytes: Vec<u8> = include!("protected_fixture.rs");
     assert!(matches!(read(&bytes, None), Err(ImportError::NeedsPassword)));
     assert!(matches!(read(&bytes, Some("wrong")), Err(ImportError::WrongPassword)));
-    let (doc, _) = read(&bytes, Some("secret")).unwrap();
+    let (doc, summary) = read(&bytes, Some("secret")).unwrap();
     assert!(doc.plain_text(StoryRef::Body).contains("Password protected text"));
+    assert!(summary.password_protected, "the unlocked contents are marked protected");
+    let (_, plain) = read(&pdf(&["BT /F1 12 Tf 72 720 Td (Open) Tj ET"], &[]), Some("unneeded")).unwrap();
+    assert!(!plain.password_protected, "a password for a PDF that has none protects nothing");
 }
 
 #[test]
@@ -242,4 +224,86 @@ fn codec_behind_another_filter_is_bounded_while_it_decodes() {
     };
     assert!(decoded(&Pdf::new(bytes.clone()).unwrap()), "the library's own limit admits 25 MP");
     assert!(!decoded(&open(&bytes, "").unwrap()), "the import's limit must refuse it");
+}
+
+#[test]
+fn a_header_after_a_byte_order_mark_or_a_wrapper_line_is_a_pdf_but_quoted_text_is_not() {
+    let body = pdf(&["BT /F1 12 Tf 72 720 Td (Wrapped text) Tj ET"], &[]);
+    let mut bom = b"\xEF\xBB\xBF".to_vec();
+    bom.extend_from_slice(&body);
+    assert!(is_pdf(&bom), "a byte-order mark before the header");
+    let (doc, _) = read(&bom, None).unwrap();
+    assert!(doc.plain_text(StoryRef::Body).contains("Wrapped text"));
+    let mut wrapped = b"Content-Type: application/pdf\r\n\r\n".to_vec();
+    wrapped.extend_from_slice(&body);
+    assert!(is_pdf(&wrapped), "a short wrapper before the header");
+    assert!(!is_pdf(b"Notes on the format:\n%PDF-1.7 is the line a file starts with.\n"), "text quoting a header");
+}
+
+#[test]
+fn fill_and_stroke_text_at_the_page_glyph_limit_still_imports() {
+    // Each glyph is filled, then stroked: the stroke adds no glyph, so it must not count.
+    let text = "a".repeat(MAX_PAGE_GLYPHS);
+    let at_limit = pdf(&[&format!("BT /F1 1 Tf 2 Tr 10 700 Td ({text}) Tj ET")], &[]);
+    let (_, summary) = read(&at_limit, None).expect("a full page of fill-and-stroke text imports");
+    assert!(summary.text_characters >= MAX_PAGE_GLYPHS);
+    let over = pdf(&[&format!("BT /F1 1 Tf 2 Tr 10 700 Td ({text}a) Tj ET")], &[]);
+    assert!(matches!(read(&over, None), Err(ImportError::Limit(_))), "a glyph past the limit is still refused");
+}
+
+#[test]
+fn a_separate_stroke_of_the_same_letter_at_another_size_is_not_taken_for_its_fill() {
+    let bytes = pdf(&["BT /F1 12 Tf 0 Tr 72 720 Td (A) Tj ET BT /F1 24 Tf 1 Tr 72 720 Td (A) Tj ET"], &[]);
+    let (doc, _) = read(&bytes, None).unwrap();
+    let runs: Vec<_> =
+        doc.body.iter().filter_map(|b| if let Block::Para(p) = b.as_ref() { Some(p) } else { None }).flat_map(|p| p.runs.iter()).collect();
+    let sized = |pt: f32| runs.iter().filter(move |r| r.props.size.is_some_and(|s| (s - pt).abs() < 0.2)).collect::<Vec<_>>();
+    assert!(!sized(24.0).is_empty(), "the stroked letter is kept: {runs:?}");
+    assert!(sized(12.0).iter().all(|r| r.props.bold != Some(true)), "the filled letter is not made bold: {runs:?}");
+}
+
+#[test]
+fn an_oversized_picture_drawn_at_zero_size_is_left_out_without_failing_the_import() {
+    let image =
+        "<< /Type /XObject /Subtype /Image /Width 5000 /Height 5000 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 1 >>\nstream\nx\nendstream";
+    let bytes = pdf(&["BT /F1 12 Tf 72 720 Td (Kept text) Tj ET q 0 0 0 0 72 500 cm /Im Do Q"], &[image]);
+    let (doc, summary) = read(&bytes, None).expect("a picture nobody sees must not abort the import");
+    assert!(doc.plain_text(StoryRef::Body).contains("Kept text"));
+    assert!(summary.warnings.iter().any(|w| w.contains("left out")), "{:?}", summary.warnings);
+}
+
+#[test]
+fn decoded_picture_sizes_count_toward_the_total_pixel_limit() {
+    // A 4000 x 4000 JBIG2 page (16 MP, within the per-picture limit) behind a 2 x 1 dictionary,
+    // drawn five times: 80 MP decoded, past the 64 MP total, though the dictionaries say 10 pixels.
+    let mut jbig2 = vec![0, 0, 0, 0, 0x30, 0x00, 0x01, 0, 0, 0, 19];
+    jbig2.extend_from_slice(&4000u32.to_be_bytes());
+    jbig2.extend_from_slice(&4000u32.to_be_bytes());
+    jbig2.extend_from_slice(&[0; 11]);
+    jbig2.extend_from_slice(&[0, 0, 0, 1, 0x31, 0x00, 0x01, 0, 0, 0, 0]);
+    let hex: String = jbig2.iter().map(|b| format!("{b:02X}")).collect::<String>() + ">";
+    let image = format!(
+        "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ImageMask true /Filter [/ASCIIHexDecode /JBIG2Decode] /Length {} >>\nstream\n{hex}\nendstream",
+        hex.len()
+    );
+    let draw = "q 10 0 0 10 72 500 cm /Im Do Q ";
+    let once = pdf(&[&format!("BT /F1 12 Tf 72 720 Td (Text) Tj ET {draw}")], &[&image]);
+    let (_, summary) = read(&once, None).expect("one such picture is within the limits");
+    assert_eq!(summary.images, 1);
+    let five = pdf(&[&format!("BT /F1 12 Tf 72 720 Td (Text) Tj ET {}", draw.repeat(5))], &[&image]);
+    assert!(matches!(read(&five, None), Err(ImportError::Limit(_))));
+}
+
+/// Fill-and-stroke text right after fill-only text: its stroke pass repeats its own fills, so
+/// nothing reads twice and only it is bold.
+#[test]
+fn fill_and_stroke_text_after_filled_text_reads_once() {
+    let bytes = pdf(&["BT /F1 12 Tf 0 Tr 72 720 Td (Plain ) Tj 2 Tr (Heavy) Tj ET"], &[]);
+    let (doc, _) = read(&bytes, None).unwrap();
+    let text = doc.plain_text(StoryRef::Body);
+    assert_eq!(text.matches("Heavy").count(), 1, "{text:?}");
+    assert!(!text.contains("HHeavy") && !text.contains("HeavyHeavy"), "{text:?}");
+    let runs: Vec<_> =
+        doc.body.iter().filter_map(|b| if let Block::Para(p) = b.as_ref() { Some(p) } else { None }).flat_map(|p| p.runs.iter()).collect();
+    assert!(runs.iter().any(|r| r.props.bold == Some(true)), "{runs:?}");
 }

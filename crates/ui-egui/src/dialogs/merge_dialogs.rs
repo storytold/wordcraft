@@ -481,7 +481,8 @@ pub(crate) fn report(app: &mut WordApp, id: &str, result: &Value) -> Option<Dial
         }
         // A PDF the user opened shows what its conversion left out. Only commands the user ran come here; a script or
         // agent gets the same warnings in the command's result.
-        "file.open" if result.pointer("/import/format").and_then(Value::as_str) == Some("pdf") => {
+        // A PDF the platform hands over under a template's name opens the same way.
+        "file.open" | "file.newFromTemplate" if result.pointer("/import/format").and_then(Value::as_str) == Some("pdf") => {
             let notes = result
                 .pointer("/import/warnings")
                 .and_then(Value::as_array)

@@ -325,6 +325,28 @@ fn a_script_opening_a_pdf_gets_the_warnings_without_a_dialog() {
     assert!(r["import"]["warnings"].as_array().is_some_and(|w| !w.is_empty()));
 }
 
+#[test]
+fn a_pdf_opened_after_its_password_prompt_shows_its_import_report() {
+    let protected: Vec<u8> = include!("../../../pdf/src/import/protected_fixture.rs");
+    let (mut app, _) = async_app();
+    let params = json!({"path": "locked.pdf", "data": wordcraft_engine::cmd::insert::base64_encode(&protected)});
+    assert_eq!(app.run("file.open", params.clone()).unwrap()["pending"], "password");
+    // The prompt settles: the open runs again with the password the user typed.
+    crate::dialogs::close_all(&mut app, &egui::Context::default());
+    crate::dialogs::prompts::open_with_password(&mut app, "locked.pdf".into(), "file.open".into(), params, "secret");
+    assert!(body_text(&app).contains("Password protected text"));
+    assert!(!app.dialog_host.is_empty(), "the import report opens after the retry too");
+}
+
+#[test]
+fn a_pdf_the_platform_hands_over_as_a_template_shows_its_import_report() {
+    let (mut app, _) = async_app();
+    let bytes = wordcraft_engine::io::save_bytes("letterhead.pdf", &wordcraft_doc::Document::from_text("Handed over")).unwrap();
+    app.run("file.newFromTemplate", json!({"path": "letterhead.dotx", "data": wordcraft_engine::cmd::insert::base64_encode(&bytes)})).unwrap();
+    assert!(body_text(&app).contains("Handed over"));
+    assert!(!app.dialog_host.is_empty(), "the import report opens");
+}
+
 fn typed(a: &mut WordApp) {
     a.run("text.insert", json!({"text": UNSAVED})).unwrap();
     assert!(a.session.dirty);
