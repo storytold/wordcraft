@@ -23162,6 +23162,45 @@ fn a_caption_kept_with_an_unsplittable_row_goes_over_at_the_exact_room() {
     }
 }
 
+/// A kept caption and an exact-height first row that together fill an empty page body exactly
+/// go over together: the check against the next page's room takes the same 0.01 pt of slack as
+/// the table's start need does, so the caption doesn't stay behind alone (#8449 CodeRabbit).
+#[test]
+fn a_caption_and_an_exact_row_that_fill_the_next_page_go_over_together() {
+    use wordcraft_doc::props::{HeightRule, LineSpacing};
+    let para = |text: &str, keep_next: bool| {
+        let mut p = wordcraft_doc::Paragraph::with_text(text, Default::default());
+        p.props.line_spacing = Some(LineSpacing::Exactly(20.0));
+        p.props.space_before = Some(0.0);
+        p.props.space_after = Some(0.0);
+        p.props.keep_next = Some(keep_next);
+        p
+    };
+    let mut d = Document::new();
+    d.last_section.margin_top = 36.0;
+    d.last_section.margin_bottom = 36.0;
+    d.last_section.page_h = 36.0 + 120.0 + 36.0;
+    let mut t = Table::new(1, 1, 300.0);
+    t.props.style = None;
+    let none = Some(Border { width: 0.0, style: BorderStyle::None, ..Default::default() });
+    t.props.borders = Some(Borders { top: none, bottom: none, left: none, right: none, between: none, inside_v: none });
+    t.props.cell_margins = Some([0.0; 4]);
+    t.rows[0].props.height = Some(100.0);
+    t.rows[0].props.height_rule = HeightRule::Exact;
+    t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(para("row", false))];
+    d.body = vec![
+        wordcraft_doc::para_block(para("Filler", false)),
+        wordcraft_doc::para_block(para("Caption", true)),
+        std::sync::Arc::new(Block::Table(t)),
+    ];
+    let l = lay(&d);
+    let page_of = |hit: &dyn Fn(&Placed) -> bool| l.pages.iter().position(|p| p.items.iter().any(hit)).unwrap();
+    let caption = page_of(&|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if *path == Path::top(1)));
+    let row = page_of(&|it| matches!(it, Placed::Cell { row: 0, .. }));
+    assert!(row > 0, "the row should move on: it doesn't fit under the caption");
+    assert_eq!(caption, row, "the caption stays on page {} alone", caption + 1);
+}
+
 /// A double-spaced caption kept with a table fits by itself where its text does, its last line's
 /// leading running into the bottom margin, and so it goes over with the table that doesn't fit
 /// under it. Measured in Word for Mac (Times New Roman 12 pt, double spacing, the caption's top
