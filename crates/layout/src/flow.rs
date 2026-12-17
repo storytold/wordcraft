@@ -434,6 +434,9 @@ struct Flow<'a> {
     /// The space before it at the top of the piece being placed (a paragraph starting with a page
     /// break has it on the new page): late floats there are positioned from above it.
     space_here: f32,
+    /// The page and column it started on, if nothing was above it there but its own space before:
+    /// moving its first line on from there would leave that page or column empty (#7468).
+    fresh_at: Option<(usize, usize)>,
 }
 
 impl<'a> Flow<'a> {
@@ -490,7 +493,15 @@ impl<'a> Flow<'a> {
             rechecked: false,
             forced: Vec::new(),
             space_here: 0.0,
+            fresh_at: None,
         }
+    }
+
+    /// Whether moving the paragraph on from here would leave nothing behind: at the top of a fresh
+    /// column, or, for its first line, below nothing but its own space before (#7468). Its first
+    /// line then stays and overflows, as in Word, instead of leaving a blank page.
+    fn fresh_start(&self, pb: &PageBuilder) -> bool {
+        self.fresh(pb) || (self.l0 == 0 && self.fresh_at == Some((pb.pages.len(), pb.col)))
     }
 
     fn n(&self) -> usize {
@@ -738,7 +749,7 @@ impl<'a> Flow<'a> {
             if over && fit.l1 > l0 && !split {
                 break;
             }
-            let kept_over = over && fit.l1 == l0 && !self.fresh(pb) && !split;
+            let kept_over = over && fit.l1 == l0 && !self.fresh_start(pb) && !split;
             if kept_over && !self.stays_at_bottom(pb, l) {
                 break;
             }
@@ -1232,6 +1243,7 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
         pb.new_page(block, body_top);
     }
     let before = f.gap_before(ctx, pb, broke_before);
+    f.fresh_at = f.fresh(pb).then(|| spot(pb));
     pb.y += before;
     let mut rooms = Rooms::of(ctx, block, &f.pl);
     let applied_before = f.keep_together(ctx, pb, rooms, before);
@@ -1263,7 +1275,7 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
         let kept_over = fit.l1 < settled;
         // On a fresh column an unfitting line can overflow. Strict widow control instead moves
         // the lines on without emitting anything and must release their late floats as well.
-        let overflow = fit.l1 == f.l0 && f.fresh(pb) && !widowed && !kept_over;
+        let overflow = fit.l1 == f.l0 && f.fresh_start(pb) && !widowed && !kept_over;
         if f.settle_late(pb, fit.l1, overflow) {
             continue;
         }
