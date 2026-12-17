@@ -121,7 +121,12 @@ fn open(path: &Path, password: Option<&str>) -> Result<Session, Failure> {
     // A file that gives no page size (HTML, Markdown, plain text) opens on the system region's
     // paper, as in the app: A4 in Italy, Letter in the US (#1381).
     let region = system_region();
-    let (doc, encrypted) = wordcraft_engine::io::open_path_in(path, password, &region).map_err(engine_error)?;
+    let mut warnings = Vec::new();
+    let (doc, encrypted) = wordcraft_engine::io::open_path_noting(path, password, &region, &mut warnings).map_err(engine_error)?;
+    // What the file names but couldn't be brought in, such as a picture an HTML file refers to.
+    for w in &warnings {
+        let _ = writeln!(std::io::stderr().lock(), "wordcraft-cli: warning: {}", escape_text(w, false));
+    }
     let mut s = session(doc);
     s.path = Some(path.into());
     if encrypted {
