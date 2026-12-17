@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use craft::behavior::IconId;
 use craft::ui::buttons::{Button, IconButton};
-use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Sizing, clicked};
+use craft::ui::contract::{Props as _, Scroll, Show as _, ShowContainer as _, Sizing, clicked};
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{PreviewPane, PreviewState, PreviewZoom};
@@ -235,7 +235,8 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
         } else {
             view.transform = pane.shown.transform;
         }
-        Row::new().show(ui, |ui, _| {
+        // The bar wraps to a second line when the pane is too narrow for it, so its zoom field is never cut off (#5396).
+        Row::new().wrap(true).show(ui, |ui, _| {
             // Production's sheet count between a back and a forward chevron, each named for the sheet it goes to.
             let previous = IconButton::new(IconId::new("chevronLeft"))
                 .label(tl!("Previous sheet"))
@@ -259,9 +260,12 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
             if clicked(&Button::new(tl!("One Page")).id_salt("one-page").show(ui)) {
                 view = PrintPage::fit_view();
             }
-            if let Some(zoomed) = PreviewZoom::new(&view).show(ui).view {
-                view = zoomed;
-            }
+            // The zoom group is one unit: in a pane narrower than it, it scrolls sideways on its line (#5396).
+            let _ = Stack::new().sizing(Sizing::FillWidth).scroll(Scroll::horizontal()).show(ui, |ui, _| {
+                if let Some(zoomed) = PreviewZoom::new(&view).show(ui).view {
+                    view = zoomed;
+                }
+            });
         });
     });
     app.print.view = view;

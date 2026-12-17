@@ -1328,3 +1328,168 @@ fn print_settings_buttons_stay_clear_of_the_bar_and_the_preview() {
         assert!(button.min.x >= column.min.x && button.max.x <= column.max.x - 4.0, "{name} leaves the bar's lane: {button:?} {column:?}");
     }
 }
+
+/// A right-to-left test language: only its code makes it right to left, so its catalog needs no Arabic text.
+fn right_to_left() -> crate::i18n::Lang {
+    crate::i18n::fixture_lang("ar", "\tHome\tHome\n")
+}
+
+/// A document whose paragraphs carry the proofing tags `tags`, so Options > Language > Your languages lists one row each.
+fn multilingual_doc(tags: &[&str]) -> wordcraft_doc::Document {
+    let text = vec!["Hello"; tags.len()].join("\n");
+    let mut doc = wordcraft_doc::Document::from_text(&text);
+    for (i, tag) in tags.iter().enumerate() {
+        let mut s = wordcraft_engine::Session::new(doc);
+        s.run("caret.set", &json!({"pos": {"block": i, "off": 0}})).unwrap();
+        s.run("select.paragraph", &json!({})).unwrap();
+        s.run("review.language", &json!({"lang": tag})).unwrap();
+        doc = s.doc;
+    }
+    doc
+}
+
+/// The File page `page` (Options on `pane`) of `doc` in the smallest window, 760 x 480, drawn left to right or right to left.
+fn narrow_page(doc: wordcraft_doc::Document, page: &str, pane: &str, rtl: bool) -> egui_kittest::Harness<'static, WordApp> {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(doc), Services::default());
+    a.run("ui.backstage", json!({"value": true, "page": page, "pane": pane})).unwrap();
+    let ar = right_to_left();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(760.0, 480.0)).build_ui_state(
+        move |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            if rtl {
+                crate::i18n::apply_language(ar);
+                ctx.global_style_mut(|s| s.right_to_left = true);
+                craft::ui::runtime::env::with_env(ui, |o| o.direction = Some(craft::i18n::Direction::Rtl), |ui| app.ui(ui));
+                ctx.global_style_mut(|s| s.right_to_left = false);
+                crate::i18n::apply_language(crate::i18n::Lang::EN);
+            } else {
+                app.ui(ui);
+            }
+        },
+        a,
+    );
+    h.run_steps(8);
+    h
+}
+
+/// Turns the wheel over the page by `(dx, dy)` points, with the pointer at `at`.
+fn wheel_at(h: &mut egui_kittest::Harness<'static, WordApp>, at: egui::Pos2, dx: f32, dy: f32) {
+    h.event(egui::Event::PointerMoved(at));
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(dx, dy),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: egui::MouseWheelSource::Unknown,
+    });
+    h.run_steps(6);
+}
+
+/// Turns the wheel over the middle of the page by `(dx, dy)` points.
+fn wheel_page(h: &mut egui_kittest::Harness<'static, WordApp>, dx: f32, dy: f32) {
+    wheel_at(h, egui::pos2(400.0, 300.0), dx, dy);
+}
+
+/// The rects of every control and text the page shows (the ones with room: what a scroll area clips away has none).
+fn shown_rects(h: &egui_kittest::Harness<'static, WordApp>) -> Vec<(String, egui::Rect)> {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT;
+    [Role::Button, Role::CheckBox, Role::Label, Role::TextInput, Role::ComboBox, Role::SpinButton, Role::Slider]
+        .into_iter()
+        .flat_map(|role| h.query_all_by_role(role).collect::<Vec<_>>())
+        .filter_map(|node| {
+            let rect = node.rect();
+            let name = node.accesskit_node().label().or_else(|| node.accesskit_node().value()).unwrap_or_default();
+            (rect.width() > 0.0 && rect.height() > 0.0 && rect.max.x < 5000.0).then_some((name, rect))
+        })
+        .collect()
+}
+
+/// Turns the wheel sideways by `step` over `at` until each of `targets` (role and label) has shown, at some scroll
+/// position, as wide as it gets inside the window. Returns that widest width per label (0 when it never shows).
+fn widest_reached<'a>(
+    h: &mut egui_kittest::Harness<'static, WordApp>,
+    at: egui::Pos2,
+    step: f32,
+    targets: &[(egui::accesskit::Role, &'a str)],
+) -> std::collections::HashMap<&'a str, f32> {
+    let mut best = std::collections::HashMap::new();
+    for _ in 0..30 {
+        for &(role, name) in targets {
+            for node in h.query_all_by_role_and_label(role, name) {
+                let rect = node.rect();
+                if rect.left() >= 7.5 && rect.right() <= 752.5 && rect.width() > best.get(name).copied().unwrap_or(0.0) {
+                    best.insert(name, rect.width());
+                }
+            }
+        }
+        wheel_at(h, at, step, 0.0);
+    }
+    best
+}
+
+/// #5396: Print in the smallest window shows the preview's zoom field and every other control inside the window,
+/// drawn left to right or right to left: nothing of the page lies beyond its edge where no scroll reaches it.
+#[test]
+fn print_has_no_control_outside_the_smallest_window() {
+    for rtl in [false, true] {
+        let h = narrow_page(wordcraft_doc::Document::from_text("Some text"), "print", "", rtl);
+        let rects = shown_rects(&h);
+        let (lo, hi) = rects.iter().fold((f32::MAX, f32::MIN), |(lo, hi), (_, r)| (lo.min(r.left()), hi.max(r.right())));
+        assert!(lo >= 7.5 && hi <= 752.5, "rtl={rtl}: every control is inside the window: x {lo}..{hi}");
+        // The zoom field by its label: its text carries the machine's decimal mark, so it can't be told by that.
+        let zoom = h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Zoom").rect();
+        assert!(zoom.width() > 0.0 && zoom.left() >= 7.5 && zoom.right() <= 752.5, "rtl={rtl}: the preview's zoom field is on the page: {zoom:?}");
+    }
+}
+
+/// #5396: every control of the Print preview's bar (the sheet buttons, One Page, Zoom out, the zoom field and Zoom in)
+/// has its width in the smallest window, as it has in a wide one: it shows whole inside the window, or a sideways
+/// scroll over the bar brings it there, in either direction. None is squeezed to nothing.
+#[test]
+fn print_preview_bar_controls_all_show_whole_in_the_smallest_window() {
+    use egui::accesskit::Role;
+    let targets = [
+        (Role::Button, "Previous sheet"),
+        (Role::Button, "Next sheet"),
+        (Role::Button, "One Page"),
+        (Role::Button, "Zoom out"),
+        (Role::SpinButton, "Zoom"),
+        (Role::Button, "Zoom in"),
+    ];
+    for (rtl, step) in [(false, -40.0), (true, 40.0)] {
+        let mut h = narrow_page(wordcraft_doc::Document::from_text("Some text"), "print", "", rtl);
+        let over_bar = h.get_by_role_and_label(Role::Button, "Zoom out").rect().center();
+        let best = widest_reached(&mut h, over_bar, step, &targets);
+        for (_, name) in targets {
+            let width = best.get(name).copied().unwrap_or(0.0);
+            assert!(width >= 20.0, "rtl={rtl}: {name} shows whole at some scroll position of the bar, widest {width}");
+        }
+    }
+}
+
+/// #5396: Options > Language > Your languages in the smallest window can be scrolled sideways until each of its
+/// columns shows whole, in either direction: Set as default has its width, as in a wide window (it is not squeezed to
+/// nothing), and lies inside the window.
+#[test]
+fn your_languages_can_be_scrolled_sideways_to_every_column_in_the_smallest_window() {
+    use egui::accesskit::Role;
+    for (rtl, step) in [(false, -60.0), (true, 60.0)] {
+        let mut h = narrow_page(multilingual_doc(&["en-US", "fr-FR", "pl-PL"]), "options", "language", rtl);
+        for _ in 0..12 {
+            if h.query_all_by_label("Set as default").next().is_some_and(|n| n.rect().height() > 0.0) {
+                break;
+            }
+            wheel_page(&mut h, 0.0, -120.0);
+        }
+        let over_table = h.get_by_role_and_label(Role::ColumnHeader, "Language").rect().center();
+        let targets =
+            [(Role::Button, "Set as default"), (Role::ColumnHeader, "Language"), (Role::ColumnHeader, "Status"), (Role::ColumnHeader, "Actions")];
+        let best = widest_reached(&mut h, over_table, step, &targets);
+        for (name, least) in [("Set as default", 100.0), ("Language", 40.0), ("Status", 40.0), ("Actions", 40.0)] {
+            let width = best.get(name).copied().unwrap_or(0.0);
+            assert!(width >= least, "rtl={rtl}: {name} shows whole at some scroll position, widest {width}");
+        }
+    }
+}
