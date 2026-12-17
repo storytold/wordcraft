@@ -407,6 +407,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     // The preceding fragment of a merge closes at its last row. Reset this when a gap
     // in the same column starts the next fragment, just as on a page or column break.
     let last_region = std::cell::Cell::new(None);
+    // The background pictures of the merged cells placed in this fragment, to lay out again where it ends.
+    let merge_pictures: std::cell::RefCell<Vec<KeptPicture>> = std::cell::RefCell::new(Vec::new());
     // Where the items of this table's current fragment start; none before a body row is placed.
     let page_from = std::cell::Cell::new(None::<usize>);
     let pending_end: std::cell::RefCell<Vec<Placed>> = std::cell::RefCell::new(Vec::new());
@@ -456,6 +458,10 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 {
                     rect.h = (limit - rect.y).max(0.0);
                 }
+                // Its background picture is laid out in the part of it on this page (as LibreOffice Writer draws it).
+                if is_merge {
+                    lay_merge_picture(&mut it, row, x, &mut merge_pictures.borrow_mut());
+                }
                 pg.items.push(it);
             }
         }
@@ -467,6 +473,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         let end = std::mem::take(&mut *pending_end.borrow_mut());
         let spans = std::mem::take(&mut *pending_spans.borrow_mut());
         let bottom = pb.y;
+        let kept = std::mem::take(&mut *merge_pictures.borrow_mut());
         if let Some(pg) = pb.page() {
             // Only merged cell areas end with the last row of this fragment (#9191).
             for it in pg.items.iter_mut().skip(page_from.get().unwrap_or(usize::MAX)) {
@@ -476,6 +483,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                     && rect.bottom() > bottom
                 {
                     rect.h = bottom - rect.y;
+                    refit_merge_picture(it, &kept);
                 }
             }
             pg.items.extend(end);
@@ -954,6 +962,30 @@ pub(crate) fn below(excl: &[WrapArea], mut y: f32, x0: f32, x1: f32) -> f32 {
         y = bottom;
     }
     y
+}
+
+/// A merged cell's background picture placed on a page: its column (`x` on the page and width) and
+/// the picture.
+type KeptPicture = (f32, f32, std::sync::Arc<wordcraft_doc::props::CellPicture>);
+
+/// Lay a merged cell's background clip placed at `x` out again from `row`'s picture for the cell, in
+/// the clip as placed (cut at the page's end), and keep the picture for where the fragment ends.
+fn lay_merge_picture(it: &mut Placed, row: &table::RowLayout, x: f32, kept: &mut Vec<KeptPicture>) {
+    if let Placed::Clip { rect, items, .. } = it
+        && let Some(picture) = table::cell_background(row, &Rect::new(rect.x - x, rect.y, rect.w, rect.h))
+    {
+        *items = table::fragment_background(Some(picture), items, *rect, *rect);
+        kept.push((rect.x, rect.w, picture.clone()));
+    }
+}
+
+/// Lay a merged cell's background clip cut where its fragment ends out again in what is left of it.
+fn refit_merge_picture(it: &mut Placed, kept: &[KeptPicture]) {
+    if let Placed::Clip { rect, items, .. } = it
+        && let Some((.., picture)) = kept.iter().find(|(kx, kw, _)| (rect.x - kx).abs() < 0.01 && (rect.w - kw).abs() < 0.01)
+    {
+        *items = table::fragment_background(Some(picture), items, *rect, *rect);
+    }
 }
 
 #[cfg(test)]

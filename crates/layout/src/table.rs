@@ -1881,20 +1881,21 @@ fn at_y(items: &[Placed], y: f32) -> Vec<Placed> {
         .collect()
 }
 
+/// The background picture of the cell of `row` in the column of `area` (`x` and width, relative to
+/// the row): its own, or a merge's for a cell the merge covers. A cell part's own area is its last
+/// item.
+pub(crate) fn cell_background<'a>(row: &'a RowLayout, area: &Rect) -> Option<&'a std::sync::Arc<wordcraft_doc::props::CellPicture>> {
+    let column = |rect: &Rect| (rect.x - area.x).abs() < 0.01 && (rect.w - area.w).abs() < 0.01;
+    row.cells
+        .iter()
+        .find(|c| matches!(c.items.end.checked_sub(1).and_then(|i| row.items.get(i)), Some(Placed::Cell { rect, .. }) if column(rect)))
+        .and_then(|c| c.picture.as_ref())
+}
+
 /// Shorten a merge's continuation backgrounds by the height removed from its first row. A
-/// background picture is laid out again in the shortened area (the picture is kept by the part of
-/// the cell the merge covers in `row`).
+/// background picture is laid out again in the shortened area.
 fn shorter(row: &RowLayout, by: f32) -> Vec<Placed> {
     let shorten = |rect: &Rect| Rect::new(rect.x, rect.y, rect.w, rect.h - by);
-    let covered = |area: &Rect| {
-        row.cells.iter().find(|c| {
-            row.items.get(c.items.clone()).is_some_and(|items| {
-                items.iter().any(
-                    |it| matches!(it, Placed::Cell { rect, covered: true, .. } if (rect.x - area.x).abs() < 0.01 && (rect.w - area.w).abs() < 0.01),
-                )
-            })
-        })
-    };
     row.merge
         .top
         .iter()
@@ -1905,7 +1906,7 @@ fn shorter(row: &RowLayout, by: f32) -> Vec<Placed> {
                 Placed::Clip {
                     rect: short,
                     spin: *spin,
-                    items: fragment_background(covered(rect).and_then(|c| c.picture.as_deref()), items, *rect, short),
+                    items: fragment_background(cell_background(row, rect).map(|p| p.as_ref()), items, *rect, short),
                 }
             }
             other => other.clone(),
@@ -2120,7 +2121,7 @@ fn split_rect(r: Rect, cut: f32, shift: f32) -> (Option<Rect>, Option<Rect>) {
 /// has the whole background on its own: `picture` laid out in the part, stretched over it, tiled
 /// from its top left or placed by its alignment. Without the picture, the pictures move with the
 /// part's top.
-fn fragment_background(picture: Option<&wordcraft_doc::props::CellPicture>, pictures: &[Placed], area: Rect, part: Rect) -> Vec<Placed> {
+pub(crate) fn fragment_background(picture: Option<&wordcraft_doc::props::CellPicture>, pictures: &[Placed], area: Rect, part: Rect) -> Vec<Placed> {
     let source = pictures.iter().find_map(|p| if let Placed::Image { story, path, .. } = p { Some((*story, &path.0)) } else { None });
     if let (Some(pic), Some((story, path))) = (picture, source) {
         return cell_picture(pic, part, story, path);

@@ -22962,6 +22962,93 @@ fn a_split_cells_picture_shown_once_as_big_as_the_cell_keeps_its_size() {
         assert!(near(image.y, clip.y) && near(image.w, whole.w) && near(image.h, whole.h), "page {n}: {image:?} in {clip:?}, cell {whole:?}");
     }
 }
+
+/// A vertically merged cell with `picture` (repeat, size, alignment) as its background, over two
+/// rows the second of which splits over two pages (`split`), or over many one-line rows that
+/// break between pages: the merged cell's background clip and its pictures on the first two pages.
+fn merged_cell_backgrounds(picture: (wordcraft_doc::props::PictureRepeat, [f32; 2], [f32; 2]), split: bool) -> Vec<(Rect, Vec<Rect>)> {
+    use wordcraft_doc::props::{Border, Borders, CellPicture, VMerge};
+    let (repeat, size, align) = picture;
+    let mut d = Document::new();
+    let rows = if split { 2 } else { 40 };
+    let mut t = wordcraft_doc::Table::new(rows, 2, 300.0);
+    t.props.style = None;
+    let media = d.add_media(vec![0u8; 8], "png");
+    let edge = Some(Border::single(3.0));
+    let line = |s: &str| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(s, Default::default()));
+    for (r, row) in t.rows.iter_mut().enumerate() {
+        for cell in &mut row.cells {
+            cell.props.margins = Some([12.0, 5.0, 12.0, 5.0]);
+            cell.props.borders = Some(Borders { top: edge, bottom: edge, left: edge, right: edge, ..Default::default() });
+        }
+        row.cells[0].props.vmerge = if r == 0 { VMerge::Restart } else { VMerge::Continue };
+        row.cells[1].blocks = if split && r == 1 { (0..35).map(|i| line(&format!("Line {i}"))).collect() } else { vec![line(&format!("Row {r}"))] };
+    }
+    t.rows[0].cells[0].props.picture = Some(Box::new(CellPicture { media, size, repeat, align }));
+    t.rows[0].cells[0].blocks = vec![line("Merged")];
+    d.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(t)), line("After")];
+    let l = lay(&d);
+    assert!(l.pages.len() >= 2, "the merged cell runs over two pages");
+    l.pages
+        .iter()
+        .take(2)
+        .map(|page| {
+            let clips: Vec<(Rect, Vec<Rect>)> = page
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    Placed::Clip { rect, items, .. } => {
+                        Some((*rect, items.iter().filter_map(|i| if let Placed::Image { rect, .. } = i { Some(*rect) } else { None }).collect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(clips.len(), 1, "{clips:?}");
+            clips[0].clone()
+        })
+        .collect()
+}
+
+/// A merged cell's stretched background picture is stretched over the cell's part on each page,
+/// where the page ends in a split row or between rows, as LibreOffice Writer 26.8 draws it (it
+/// used to be laid out over the whole merge and cut off at the page's end).
+#[test]
+fn a_merged_cells_stretched_picture_fills_its_part_on_each_page() {
+    use wordcraft_doc::props::PictureRepeat;
+    for split in [true, false] {
+        for (n, (clip, images)) in merged_cell_backgrounds((PictureRepeat::Stretch, [30.0, 6.0], [0.0, 0.0]), split).into_iter().enumerate() {
+            assert_eq!(images.len(), 1, "split={split} page {n}");
+            let image = images[0];
+            assert!(
+                near(image.x, clip.x) && near(image.y, clip.y) && near(image.w, clip.w) && near(image.h, clip.h),
+                "split={split} page {n}: {image:?} in {clip:?}"
+            );
+        }
+    }
+}
+
+/// A merged cell's tiles start at the top of its part on each page and reach its bottom, and a
+/// picture shown once at the bottom right is at the bottom right of each part, as LibreOffice
+/// Writer draws them.
+#[test]
+fn a_merged_cells_tiles_and_aligned_picture_are_laid_out_in_each_part() {
+    use wordcraft_doc::props::PictureRepeat;
+    let tile = [140.0, 10.0];
+    for split in [true, false] {
+        for (n, (clip, tiles)) in merged_cell_backgrounds((PictureRepeat::Tile, tile, [0.0, 0.0]), split).into_iter().enumerate() {
+            let top = tiles.iter().map(|r| r.y).fold(f32::MAX, f32::min);
+            let bottom = tiles.iter().map(|r| r.bottom()).fold(f32::MIN, f32::max);
+            assert!(tiles.iter().all(|r| near(r.h, tile[1])), "split={split} page {n}: {tiles:?}");
+            assert!(near(top, clip.y) && bottom >= clip.bottom() - 0.05, "split={split} page {n}: tiles {top}..{bottom} in {clip:?}");
+        }
+        for (n, (clip, images)) in merged_cell_backgrounds((PictureRepeat::None, [30.0, 20.0], [1.0, 1.0]), split).into_iter().enumerate() {
+            assert_eq!(images.len(), 1, "split={split} page {n}");
+            let image = images[0];
+            assert!(near(image.right(), clip.right()) && near(image.bottom(), clip.bottom()), "split={split} page {n}: {image:?} in {clip:?}");
+        }
+    }
+}
+
 /// #9192 and #9362: a vertically merged cell draws its clipped background picture behind
 /// the text and borders on the first page and on continuation pages.
 #[test]
