@@ -1215,6 +1215,54 @@ fn three_commented_words(s: &mut Session) -> [u64; 4] {
     [one, reply, two, three]
 }
 
+/// #6689: both filters must match the same message. A hit includes the discussion in reading order,
+/// with the same anchors and parent ids as the unfiltered list.
+#[test]
+fn comment_filters_keep_the_matching_discussion() {
+    let mut s = Session::new(Document::new());
+    s.author = "Ali".into();
+    let [one, reply, two, three] = three_commented_words(&mut s);
+    s.author = "Alice".into();
+    let nested = s.run("review.reply", &json!({"id": reply, "text": "Résumé"})).unwrap()["id"].as_u64().unwrap();
+    s.run("review.reply", &json!({"id": one, "text": "another branch"})).unwrap();
+    s.run("review.resolveComment", &json!({"id": one})).unwrap();
+    let before = s.run("review.comments", &json!({})).unwrap();
+    let depth = s.undo_depth();
+    let caret = s.sel.focus.clone();
+    let result = s.run("review.comments", &json!({"search": "ÉSU", "author": "Alice"})).unwrap();
+    let rows = result.as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    let expected: Vec<_> = before.as_array().unwrap().iter().filter(|r| r["id"] != two && r["id"] != three).cloned().collect();
+    assert_eq!(rows, &expected);
+    assert!(rows.iter().any(|r| r["id"] == nested && r["parent"] == reply));
+    assert_eq!(s.run("review.comments", &json!({"author": "Alice"})).unwrap(), result);
+    assert_eq!(s.run("review.comments", &json!({"search": "résumé", "author": "Ali"})).unwrap(), json!([]));
+    let only_two = s.run("review.comments", &json!({"search": "TWO"})).unwrap();
+    assert_eq!(only_two.as_array().unwrap().len(), 1);
+    assert_eq!(only_two[0]["id"], two);
+    assert_eq!(s.run("review.comments", &json!({})).unwrap(), before);
+    assert_eq!(s.sel.focus, caret);
+    assert_eq!(s.undo_depth(), depth);
+}
+
+/// #6689: a malformed parent chain must stop. Two missing parents with the same id do not
+/// establish a link between the orphaned replies.
+#[test]
+fn comment_filters_bound_cycles_and_keep_orphans_separate() {
+    let mut s = Session::new(Document::new());
+    let [one, reply, two, three] = three_commented_words(&mut s).map(|id| id as u32);
+    s.doc.comments.get_mut(&one).unwrap().parent = Some(reply);
+    for id in [two, three] {
+        s.doc.comments.get_mut(&id).unwrap().parent = Some(u32::MAX);
+    }
+    let cycle = s.run("review.comments", &json!({"search": "reply"})).unwrap();
+    assert_eq!(cycle.as_array().unwrap().len(), 2);
+    assert!(cycle.as_array().unwrap().iter().any(|row| row["id"] == one));
+    let orphan = s.run("review.comments", &json!({"search": "two"})).unwrap();
+    assert_eq!(orphan.as_array().unwrap().len(), 1);
+    assert_eq!(orphan[0]["id"], two);
+}
+
 /// #7818: Review › Delete › Delete All Resolved Comments deletes each resolved comment with its
 /// replies and their text, and keeps the open ones with their anchors; Undo brings them back.
 #[test]

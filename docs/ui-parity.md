@@ -6,6 +6,8 @@
 
 > **Page Setup update:** 2026-11-07 · Page Setup number boxes keep long input inside the field, including accepted margin values after focus leaves (#5650); accepted ranges and readiness estimates are unchanged.
 
+> **Comment search** · 2026-12-17 · Search comments and Author work together in the Comments pane. Clear filters restores the full list (#6689).
+
 > **Pointer update:** 2026-12-11 · Off the paper, a held Format Painter drag keeps the copy pointer and a selection-bar drag keeps the arrow (#8434).
 
 ## Select Similar safety (#4834)
@@ -158,6 +160,8 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 ## Revision history
 
 > 2026-12-11 · New document windows wrap on each axis independently, using the previous window’s outer dimensions (#8943).
+
+> 2026-12-17 · A matching reply keeps its discussion in view. Go to still reaches the comment’s anchor and the pane announces the number of messages shown (#6689).
 
 > 2026-12-11 · File › Print accepts a custom range directly from the Pages field (#8841).
 

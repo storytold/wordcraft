@@ -337,8 +337,37 @@ fn reading_order(rank: &BTreeMap<StoryRef, usize>, x: &Pos, y: &Pos) -> std::cmp
     (rank.get(&x.story), &x.path, x.off).cmp(&(rank.get(&y.story), &y.path, y.off))
 }
 
-pub(super) fn list_comments(s: &mut Session, _: &Value) -> CmdResult {
-    let list = comment_list(s);
+/// Find the messages that match both filters, then keep their whole discussions. Walk up each
+/// parent chain only as far as the first shared ancestor, including in files with cycles.
+fn matching_discussions(s: &Session, search: &str, author: Option<&str>) -> BTreeSet<u32> {
+    let query = search.to_lowercase();
+    let mut ancestors = BTreeSet::new();
+    for (&id, c) in &s.doc.comments {
+        if author.is_some_and(|name| c.author != name)
+            || (!query.is_empty() && !s.doc.plain_text(StoryRef::Part(c.part)).to_lowercase().contains(&query))
+        {
+            continue;
+        }
+        let mut at = id;
+        while ancestors.insert(at) {
+            let Some(parent) = s.doc.comments.get(&at).and_then(|c| c.parent).filter(|p| s.doc.comments.contains_key(p)) else {
+                break;
+            };
+            at = parent;
+        }
+    }
+    threads_of(s, ancestors).into_iter().collect()
+}
+
+pub(super) fn list_comments(s: &mut Session, v: &Value) -> CmdResult {
+    let field = |key| v.get(key).map(|_| p::req_str(v, key)).transpose();
+    let search = field("search")?.unwrap_or_default();
+    let author = field("author")?;
+    let mut list = comment_list(s);
+    if !search.is_empty() || author.is_some() {
+        let keep = matching_discussions(s, search, author);
+        list.retain(|(id, _)| keep.contains(id));
+    }
     Ok(Value::Array(
         list.iter()
             .filter_map(|(id, pos)| {

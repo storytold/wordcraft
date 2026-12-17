@@ -2,9 +2,10 @@ use craft::behavior::{EditEvent, IconId, Selection};
 use craft::review::ThreadId;
 use craft::review::ui::CommentsPanelState;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props, Show, ShowContainer, Sizing};
+use craft::ui::contract::{Bind, Entry, Props, Show, ShowContainer, Sizing};
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
+use craft::ui::pickers::Select;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::sections::GroupBox;
@@ -25,17 +26,70 @@ pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
     if Button::new(tl!("New Comment").to_owned()).icon(IconSpec::svg(IconId::new("newComment"))).show(ui).clicked() {
         let _ = app.run("review.newComment", json!({"text": ""}));
     }
-    let list = app.session.run("review.comments", &json!({})).unwrap_or_default();
     // Comment ids are the document's own; another window's document has the same ones.
     let document = app.session.document_id();
+    let list = filtered_comments(app, ui, document);
     let kept_draft = resolved_comment_draft(app);
     Stack::new().fill_width().show(ui, |ui, _| {
-        for c in list.as_array().cloned().unwrap_or_default() {
+        for c in &list {
             let id = c.get("id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).unwrap_or(0);
             let author = c.get("author").and_then(Value::as_str).unwrap_or("").to_owned();
-            GroupBox::new(author, None).show(ui, |ui, _| card(app, ui, &ctx, document, id, &c, kept_draft));
+            GroupBox::new(author, None).show(ui, |ui, _| card(app, ui, &ctx, document, id, c, kept_draft));
         }
     });
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct Filters {
+    search: String,
+    author: Option<String>,
+}
+
+/// Keep the pane's filters with this document only. A new comment needs its empty editor visible
+/// even if its text or author would be hidden by the current filters.
+fn filtered_comments(app: &mut WordApp, ui: &mut Ui, document: u64) -> Vec<Value> {
+    let key = egui::Id::unique(("comment_filters", document));
+    let previous = ui.data(|d| d.get_temp::<Filters>(key)).unwrap_or_default();
+    let mut filters = previous.clone();
+    if app.canvas.pending_comment_focus.is_some_and(|(doc, _)| doc == document) {
+        filters = Filters::default();
+    }
+    TextField::search(tl!("Search comments").to_owned(), Bind::bound(&mut filters.search))
+        .id(key.with("search"))
+        .placeholder(tl!("Search comments").to_owned())
+        .sizing(Sizing::FillWidth)
+        .show(ui);
+    // Keep an active author in the picker even if their last comment is deleted.
+    let names: std::collections::BTreeSet<_> =
+        app.session.doc.comments.values().map(|c| c.author.as_str()).chain(filters.author.as_deref()).collect();
+    let mut authors = vec![Entry::new(None, tl!("All authors").to_owned())];
+    for name in names {
+        let label = if name.is_empty() { tl!("No author").to_owned() } else { crate::i18n::fmt(tl!("Author: {name}"), &[("name", name)]) };
+        authors.push(Entry::new(Some(name.to_owned()), label));
+    }
+    Select::new(tl!("Author").to_owned(), Bind::bound(&mut filters.author), &authors).id(key.with("author")).sizing(Sizing::FillWidth).show(ui);
+    if Button::new(tl!("Clear filters").to_owned()).enabled(filters != Filters::default()).show(ui).clicked() {
+        filters = Filters::default();
+    }
+    let mut params = json!({"search": filters.search});
+    if let Some(author) = &filters.author {
+        params["author"] = json!(author);
+    }
+    let Ok(Value::Array(list)) = app.session.run("review.comments", &params) else { return Vec::new() };
+    let empty = list.is_empty() && filters != Filters::default();
+    if empty {
+        Text::new(tl!("No comments match these filters.").to_owned()).show(ui);
+    }
+    if filters != previous {
+        ui.data_mut(|d| d.insert_temp(key, filters));
+        let message = if empty {
+            tl!("No comments match these filters.").to_owned()
+        } else {
+            tl!("Comments shown: {count}").replace("{count}", &list.len().to_string())
+        };
+        crate::announce::say(app, message);
+    }
+    list
 }
 
 /// One comment's card: its time and state, its text, and its actions.
