@@ -47,6 +47,7 @@ pub use model::{CellText, ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, Lin
 #[cfg(test)]
 pub(crate) use paragraph::glue_objects;
 pub use paragraph::layout_para;
+pub(crate) use paragraph::odf_padding;
 #[cfg(test)]
 pub(crate) use paragraph::layout_para_in;
 #[cfg(test)]

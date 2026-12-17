@@ -701,7 +701,8 @@ impl<'a> Flow<'a> {
                 let gap = match ctx.doc.body.get(self.block + 1).map(|b| &**b) {
                     Some(Block::Table(_)) => rp.space_after,
                     Some(Block::Para(next)) => {
-                        let nrp = ctx.doc.styles.resolve_para(&next.props);
+                        // Its space before in lines is of the section's grid, as it will be placed, padding included.
+                        let nrp = ctx.resolve_spaced_with_odf_padding(&next.props);
                         let (after, before) = settle_gap(&prev, nrp.space_before, &nrp, false, ctx.doc.settings.sum_paragraph_spacing);
                         after + before
                     }
@@ -1591,6 +1592,7 @@ impl PrevGap {
     fn of(rp: &wordcraft_doc::resolve::ResolvedPara, listed: bool) -> Self {
         PrevGap { style: rp.style.clone(), contextual: rp.contextual_spacing, after: rp.space_after, after_auto: rp.after_auto, listed }
     }
+<<<<<<< HEAD
 }
 
 /// Settle the vertical spacing between `prev` and a following paragraph (`rp`, `listed`): returns
@@ -1938,6 +1940,24 @@ mod tests {
         };
         let (lines, points) = (room(true), room(false));
         assert!((lines - points).abs() < 0.01, "the room with the space before in lines is {lines}, not {points}");
+    }
+
+    #[test]
+    fn the_gap_after_merges_odf_padded_next_spacing() {
+        crate::test_fonts();
+        use wordcraft_doc::props::{Border, BorderStyle, Borders};
+        let mut doc = Document::from_text("Kept\nNext");
+        doc.settings.odf = Some(wordcraft_doc::OdfLayout::default());
+        doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.space_after = Some(20.0);
+        let next = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        next.props.space_before = Some(10.0);
+        let pad = Border { style: BorderStyle::None, width: 0.0, color: None, space: 20.0 };
+        next.props.borders = Some(Borders::box_(pad));
+        crate::pass::with_flow_page(&doc, |ctx, _| {
+            let rp = ctx.resolve_spaced(&doc.body[0].as_para().unwrap().props);
+            let gap = gap_after(ctx, 0, &rp, false);
+            assert!(gap.abs() < 0.01, "the next paragraph's 10 pt before plus 20 pt top padding covers the 20 pt after: {gap}");
+        });
     }
 
     #[test]

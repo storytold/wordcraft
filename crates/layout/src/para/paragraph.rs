@@ -138,7 +138,7 @@ fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
 
 /// ODF keeps a paragraph's padding on a side without a border (XSL's box model; Word drops it): the room
 /// it takes is added to the spacing above or below, or to the indent beside.
-fn odf_padding(rp: &mut ResolvedPara) {
+pub(crate) fn odf_padding(rp: &mut ResolvedPara) {
     let [top, left, bottom, right] = rp.padding;
     rp.space_before += top;
     rp.space_after += bottom;
