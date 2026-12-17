@@ -208,7 +208,7 @@ fn recent_rows(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) -> Vec<Start
     let (_, rect) = ui.allocate_space(egui::vec2(size.x.min(ui.available_width()), size.y));
     let _ = badge.show_at(ui, rect);
     if recent.is_empty() {
-        let empty = if app.ui.backstage_page == "open" { label("Documents you open will show up here.") } else { words.no_recent.clone() };
+        let empty = label("Documents you open will show up here.");
         let _ = Text::new(empty).shade(Shade::Muted).show(ui);
         return Vec::new();
     }
