@@ -1008,7 +1008,9 @@ fn thai_punctuation_breaks(text: &str, found: &mut Vec<usize>) {
     let space = |c: char| c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{2007}' | '\u{202f}');
     let mut drop = Vec::new();
     for (k, &(i, c)) in chars.iter().enumerate() {
-        if !c.is_ascii_punctuation() {
+        // A slash has its own measured rule (`break_positions`): with Thai only before it, a line
+        // ends after it only when the slash is in a `w:cs` run ("ปีงบประมาณ" + "/" + "2563" stays whole).
+        if !c.is_ascii_punctuation() || c == '/' {
             continue;
         }
         let prev = k.checked_sub(1).and_then(at);
