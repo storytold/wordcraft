@@ -268,6 +268,8 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-04 | trivial | #8836: the web build's font box lists the app's fonts, and the browser's stored, system and added ones, instead of waiting for a font-catalog scan that has no thread to run on there; the desktop build is unchanged; readiness estimates unchanged |
+| 2026-12-03 | trivial | #8597: the Equation tab's rarer symbols (∮ ∯ ∰ ∬ ∭, the letter-like symbols, the mathematical alphanumerics) draw from a bundled math symbol face, so the web build shows them instead of missing-glyph boxes; the desktop build no longer needs a system font for them; readiness estimates unchanged |
 | 2026-12-11 | trivial | #29 narrowed: a sentence holding an equation, copied from WordCraft and pasted into Word 365, keeps the equation as an equation in place (checked by hand, #1297); MathML on the clipboard is enough, no OMML needed. In LibreOffice 26.8 a Writer paste gives linear text (Writer makes no formula from MathML on the clipboard, whatever program put it there), and Import MathML from Clipboard in a formula gives the equation. Ink equations remain |
 | 2026-12-11 | trivial | Window placement checks the full frame at the right and bottom monitor edges (#8943). |
 | 2026-12-11 | trivial | Gap 19 narrowed. A kept caption moves with its ODT table when the top margin would push the first row onto the next page (#8395). |

@@ -18,6 +18,7 @@ fn fixed_fonts_exclude_system_and_optional_faces() {
         "Source Sans 3 Semibold",
         "Source Serif 4",
         "Source Serif 4 Semibold",
+        "WordCraft Math Symbols",
     ];
     assert_eq!(db.families(), families);
     assert_eq!(db.load_system_fonts(), 0);

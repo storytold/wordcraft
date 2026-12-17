@@ -458,6 +458,11 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>, pre
                     log::warn!("local font {name} skipped: {e}");
                 }
             }
+            // The font picker lists the framework's catalog, which knows no fonts of its own in
+            // the browser (#8836).
+            if let Err(e) = wordcraft_ui_egui::font_catalog::add_user_font(&bytes) {
+                log::warn!("local font {name} isn't listed: {e}");
+            }
         }
         skipped.warn();
         // "Already available" only when every listed font was looked at and was a duplicate.
