@@ -1119,11 +1119,30 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     let mut caret_mark = None;
     // A caret in a paragraph whose own formatting changed (and no tracked text around it).
     let mut caret_props = None;
+    // The revision of the paragraph mark's formatting that the caret's text shares as one change.
+    let mut caret_group: Option<u32> = None;
     let ranged = a != b;
     let (a, b) = if a == b {
         // The change at the caret: the run around it, else the paragraph mark right after it,
         // else the paragraph's formatting, else the table cell's.
         let found = s.doc.para_at(&a).and_then(|p| revision_span(p, a.off));
+        // The caret is in the text of a change that is listed together with its paragraph mark:
+        // that mark's formatting goes with it, not the mark's other changes.
+        if let Some(r) = &found
+            && let Some(rev) = s.doc.para_at(&a).and_then(|p| p.mark.fmt_change.as_ref().map(|ch| ch.rev))
+            && changes(s).iter().any(|c| {
+                c.with_mark
+                    && c.rev == Some(rev)
+                    && c.a.story == a.story
+                    && c.a.path == a.path
+                    && c.a.off <= a.off
+                    && c.a.off < c.b.off
+                    && r.start < c.b.off
+                    && r.end >= c.b.off
+            })
+        {
+            caret_group = Some(rev);
+        }
         let para_fmt = s.doc.para_at(&a).is_some_and(|p| p.props.fmt_change.is_some() || p.props.num_change.is_some());
         let mark_fmt = s.doc.para_at(&a).is_some_and(|p| a.off == p.len() && p.mark.fmt_change.is_some());
         match found {
@@ -1159,6 +1178,12 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), resolution)?;
         if ranged {
             resolve_cell(s, a.story, &path, accept)?;
+        }
+    }
+    if let Some(rev) = caret_group {
+        let p = s.doc.para_mut(a.story, &a.path)?;
+        if p.mark.fmt_change.as_ref().is_some_and(|ch| ch.rev == rev) {
+            fmt_revisions::resolve_char(&mut p.mark, accept);
         }
     }
     crate::cmd::moves::resolve(s, &moves, accept)?;

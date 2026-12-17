@@ -1048,6 +1048,34 @@ fn tracked_font_navigation_resolves_text_and_mark_without_joining_paragraphs() {
     }
 }
 
+/// Accept or Reject with the caret in text listed together with its paragraph mark resolves both,
+/// and leaves a tracked deletion of the break and the next paragraph alone.
+#[test]
+fn tracked_font_caret_resolves_text_and_mark_together() {
+    use wordcraft_doc::{Path, Pos, Revision, RevisionKind, StoryRef};
+
+    for (cmd, accept) in [("review.accept", true), ("review.reject", false)] {
+        let mut s = Session::new(Document::from_text("First\nSecond"));
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("select.all", &json!({})).unwrap();
+        s.run("format.font", &json!({"eastAsia": "SimSun"})).unwrap();
+        let deletion = s.doc.revisions.len() as u32;
+        s.doc.revisions.push(Revision::new(RevisionKind::Delete, "Editor", ""));
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark.del = Some(deletion);
+        s.sel = crate::Selection::caret(Pos::body(0, 2));
+        s.run(cmd, &json!({})).unwrap();
+        let p = body_para(&s);
+        for c in [p.props_of_char(0), &p.mark] {
+            assert!(c.fmt_change.is_none(), "{cmd}");
+            assert_eq!(c.font_ea.as_deref(), accept.then_some("SimSun"), "{cmd}");
+        }
+        assert_eq!(p.mark.del, Some(deletion), "{cmd}");
+        assert!(s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().mark.fmt_change.is_some(), "{cmd}");
+        let list = s.run("review.changes", &json!({})).unwrap();
+        assert!(list.as_array().unwrap().iter().all(|c| c["start"]["path"] != json!(Path::top(0)) || c["kind"] == "delete"), "{list}");
+    }
+}
+
 /// Equal displayed properties alone do not identify a revision, and one revision can set different properties.
 #[test]
 fn tracked_font_keeps_a_distinct_mark_change_separate() {
