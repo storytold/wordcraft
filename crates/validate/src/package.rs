@@ -2901,9 +2901,78 @@ fn plan_twins<'a>(bytes: &'a [u8], zip: &zip::ZipArchive<Cursor<&[u8]>>, dir: &C
         names.push(twin_record_at(bytes, groups.get(i)?.0, dir)?.1.name()?);
         decoded_names.push(zip.name_for_index(i)?.to_string());
     }
+    // The singleton is shorter than the original, so the reader's footer search of its tail reaches
+    // bytes the original's search did not (an embedded archive's footer). The singleton's directory
+    // is undisputed only if that tail holds the one plain footer, as the original's did.
+    if plain_footer(&canonical_tail(bytes, dir, &groups, &order)?).is_none() {
+        return None;
+    }
     let directory =
         CentralDirectory { start: dir.start, consistent: true, names, decoded_names, total: u64::try_from(zip.len()).ok()?, truncated: false };
     Some(TwinPlan { counts, read_order: order, directory })
+}
+
+/// The last bytes of the canonical singleton archive, enough for the reader's footer search: the
+/// local records in singleton order, then the central records with their offsets rewritten, then a
+/// plain end-of-directory record. Built from the end, so it never takes more than the window.
+fn canonical_tail(bytes: &[u8], dir: &CentralDirectory<'_>, groups: &[(usize, u64)], order: &[usize]) -> Option<Vec<u8>> {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*6";
+        scope: "source-local bounded extraction; no implicit document owner";
+        loss: "source unavailable or malformed";
+        fallback: "not an exact-twin package: the directory is read as before";
+        package_loss: "independent";
+    }
+
+    const OFFSET: std::ops::Range<usize> = 42..46;
+    let need = 22 + 0xFFFF + 76;
+    let mut records = Vec::with_capacity(order.len());
+    let (mut starts, mut cd_start, mut cd_size) = (Vec::with_capacity(order.len()), 0u64, 0u64);
+    for &i in order {
+        let (_, record, _) = twin_record_at(bytes, groups.get(i)?.0, dir)?;
+        starts.push(u32::try_from(cd_start).ok()?);
+        cd_start = cd_start.checked_add(u64::try_from(record.local.len() + record.payload.len()).ok()?)?;
+        cd_size = cd_size.checked_add(u64::try_from(record.central.len()).ok()?)?;
+        records.push(record);
+    }
+    let count = u16::try_from(order.len()).ok()?;
+    let mut footer = Vec::with_capacity(22);
+    footer.extend(0x0605_4B50u32.to_le_bytes());
+    footer.extend([0u8; 4]);
+    footer.extend(count.to_le_bytes());
+    footer.extend(count.to_le_bytes());
+    footer.extend(u32::try_from(cd_size).ok()?.to_le_bytes());
+    footer.extend(u32::try_from(cd_start).ok()?.to_le_bytes());
+    footer.extend([0u8; 2]);
+    // Chunks from the end backward, each cut to what the window still needs.
+    let mut chunks: Vec<Vec<u8>> = vec![footer];
+    let mut have = 22usize;
+    for (record, &start) in records.iter().zip(&starts).rev() {
+        if have >= need {
+            break;
+        }
+        let take = record.central.len().min(need - have);
+        let skip = record.central.len() - take;
+        let mut chunk = record.central.get(skip..)?.to_vec();
+        if skip <= OFFSET.start {
+            chunk.get_mut(OFFSET.start - skip..OFFSET.end - skip)?.copy_from_slice(&start.to_le_bytes());
+        }
+        have += take;
+        chunks.push(chunk);
+    }
+    for record in records.iter().rev() {
+        for part in [record.payload, record.local] {
+            if have >= need {
+                break;
+            }
+            let take = part.len().min(need - have);
+            chunks.push(part.get(part.len() - take..)?.to_vec());
+            have += take;
+        }
+    }
+    chunks.reverse();
+    Some(chunks.concat())
 }
 
 #[cfg(test)]

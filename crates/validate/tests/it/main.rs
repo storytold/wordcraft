@@ -2,6 +2,7 @@
 mod common;
 
 mod ambiguous_sources;
+mod directory_identity;
 mod entry_point_profiles;
 mod exact_twins;
 mod loader_notes;
