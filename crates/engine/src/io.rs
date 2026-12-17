@@ -368,9 +368,8 @@ pub(crate) fn read_docx(bytes: &[u8], password: Option<&str>) -> Result<Document
     wordcraft_docx::read_with(bytes, &wordcraft_docx::ReadOptions { password, chunks: Some(&import_chunk) })
 }
 
-/// An alternative format chunk in a format the docx reader leaves to the format importers, as a
-/// document: an MHT web archive, HTML, RTF or plain text, told by its content type, its part's
-/// extension or what it holds. Its pictures fit the text width, as when the file is opened.
+/// Read an alternative format chunk as a document. The content type, part extension or
+/// contents identify MHT, HTML, RTF, plain text and Word XML.
 fn import_chunk(c: &wordcraft_docx::AltChunk) -> Option<Document> {
     use wordcraft_formats::{html, mht, rtf, txt};
     let full = c.content_type.to_ascii_lowercase();
@@ -392,6 +391,9 @@ fn import_chunk(c: &wordcraft_docx::AltChunk) -> Option<Document> {
             .ok()?
     } else if ct == "text/plain" || ext == "txt" {
         txt::import(b)
+    } else if is_word_xml(b) {
+        // Word 2003 XML and Flat OPC specify their own picture sizes.
+        return wordcraft_docx::read_xml(b).map_err(|e| log::warn!("altChunk {}: the Word XML cannot be read: {e}", c.part)).ok();
     } else {
         log::warn!("altChunk {}: its type ({ct}) is not one WordCraft reads", c.part);
         return None;
