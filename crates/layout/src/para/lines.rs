@@ -739,13 +739,16 @@ impl<'e> Breaker<'e> {
         }
         // A line ending in a manual line break is stretched too, unless `doNotExpandShiftReturn` says not to.
         let stretch_end = sc.end == LineEnd::Wrap || (sc.end == LineEnd::LineBreak && self.expand_break);
-        let justify = display.is_none() && ((align == Align::Justify && stretch_end) || align == Align::Distribute);
+        let khmer_mode = matches!(align, Align::ThaiDistribute | Align::KhmerJustify);
+        let justify = display.is_none() && (((align == Align::Justify || khmer_mode) && stretch_end) || align == Align::Distribute);
         // A line that only fits with shrunk spaces is shrunk, the last line of the paragraph too,
         // unless its last tab is a non-left tab whose anchor was resolved with unshrunk widths.
         let can_shrink_tab = last_tab.is_none_or(|k| !sc.non_left_tabs.contains(&k));
         let shrink = display.is_none() && self.shrink_spaces && slack < 0.0 && can_shrink_tab;
         if shrink {
             shrink_line_spaces(pl, &mut sc.xs, (c0, align_from), c1, content_end, slack);
+        } else if justify && slack > 0.0 && khmer_mode {
+            stretch_clusters(pl, &mut sc.xs, (c0, c1, align_from), slack, align == Align::KhmerJustify);
         } else if justify && slack > 0.0 {
             justify_line(pl, &mut sc.xs, (c0, c1, align_from), (content_end, slack), align == Align::Distribute);
         }
@@ -899,6 +902,52 @@ fn content_end(pl: &ParaLayout, sc: &Scan, c1: usize) -> f32 {
         }
     }
     content_end
+}
+
+/// Thai Distributed and Khmer Justify: the line's slack goes between the clusters of Thai and
+/// Khmer text, which has no spaces to stretch: all alike (Thai Distributed) or by rank (Khmer
+/// Justify, `tiered`). Not after the line's last cluster, nor after a space that hangs past the
+/// edge, nor in the spaces that start the line.
+fn stretch_clusters(pl: &ParaLayout, xs: &mut [f32], (c0, c1, align_from): (usize, usize, usize), slack: f32, tiered: bool) {
+    use crate::khmer_just::{Mode, distribute};
+    use wordcraft_doc::khmer::Gap;
+    let mode = if tiered { Mode::Tiered } else { Mode::Even };
+    // The spaces before the first character (a Thai letter indents a paragraph with a run of
+    // them) keep their width, as in Word; so do anchors and empty objects around them, and the
+    // manual break a stretched line ends in (with the space before it).
+    let blank = |k: usize| {
+        pl.clusters.get(k).is_some_and(|c| {
+            matches!(c.kind, ClKind::Space | ClKind::Marker | ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak)
+                || (matches!(c.kind, ClKind::Object(_)) && c.adv == 0.0 && c.obj_h == 0.0)
+        })
+    };
+    let first = (align_from..c1).find(|k| !blank(*k)).unwrap_or(c1);
+    let last = (align_from..c1).rev().find(|k| !blank(*k));
+    let slots: Vec<usize> = match last {
+        Some(l) if l > first => (first..l).collect(),
+        _ => Vec::new(),
+    };
+    let gaps: Vec<(Gap, f32)> = slots
+        .iter()
+        .map(|&k| {
+            let em = pl.clusters.get(k).and_then(|c| pl.styles.get(c.style as usize)).map_or(12.0, |s| s.size);
+            (pl.gaps.get(k).copied().unwrap_or(Gap::None), em)
+        })
+        .collect();
+    let adds = distribute(mode, slack, &gaps);
+    let mut add = 0.0;
+    let mut it = slots.iter().zip(adds.iter()).peekable();
+    for k in align_from..c1 {
+        if let Some(v) = xs.get_mut(k - c0) {
+            *v += add;
+        }
+        if let Some((_, a)) = it.next_if(|(s, _)| **s == k) {
+            add += *a;
+        }
+    }
+    if let Some(v) = xs.last_mut() {
+        *v += add;
+    }
 }
 
 /// Stretch the line to its right edge: its spaces widen by `slack` between them, or all its

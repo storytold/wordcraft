@@ -35,7 +35,7 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
     let format = read(app)?;
     // Only pixel units read the resolution, and WordCraft never shows pixels.
     let unit = DocUnit::new(unit_kind(app.session.units()), 96.0);
-    let dialog = ParagraphDialog::new(format).word(true).tab(tab).unit(unit).held_ok();
+    let dialog = ParagraphDialog::new(format).word(true).script_aligns(true).tab(tab).unit(unit).held_ok();
     Some(open_with(app, parent, Keyed::new(key, dialog), DialogHooks { prepare: None, settle }))
 }
 
@@ -81,6 +81,8 @@ fn format_of(rp: &ResolvedPara) -> ParagraphFormat {
         Align::Right => ParagraphAlign::Right,
         Align::Justify => ParagraphAlign::Justify,
         Align::Distribute => ParagraphAlign::Distributed,
+        Align::ThaiDistribute => ParagraphAlign::ThaiDistributed,
+        Align::KhmerJustify => ParagraphAlign::KhmerJustify,
     });
     f.before_text = Some(left);
     f.after_text = Some(Some(right));
@@ -198,6 +200,8 @@ fn fields(f: &ParagraphFormat) -> Map<String, Value> {
                 ParagraphAlign::Center => Align::Center,
                 ParagraphAlign::Right => Align::Right,
                 ParagraphAlign::Distributed => Align::Distribute,
+                ParagraphAlign::ThaiDistributed => Align::ThaiDistribute,
+                ParagraphAlign::KhmerJustify => Align::KhmerJustify,
                 _ => Align::Justify,
             })
             .ok()

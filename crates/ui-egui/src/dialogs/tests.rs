@@ -575,6 +575,32 @@ fn merge_records_dialog_checks_the_range_before_merging() {
     assert!(body_of(h.state()).contains("unsaved"), "the unsaved document is still open");
 }
 
+/// Thai Distributed and Khmer Justify in the Paragraph dialog: both are in its Alignment list; picked there, OK sets
+/// that alignment, and the dialog opened again over the paragraph shows it.
+#[test]
+fn paragraph_dialog_offers_thai_distributed_and_khmer_justify() {
+    use craft::text::ui::character::ParagraphAlign;
+    for (label, picked, want) in [
+        ("Thai Distributed", ParagraphAlign::ThaiDistributed, wordcraft_doc::props::Align::ThaiDistribute),
+        ("Khmer Justify", ParagraphAlign::KhmerJustify, wordcraft_doc::props::Align::KhmerJustify),
+    ] {
+        let mut h = app_harness(app_with("Text"));
+        h.run_steps(2);
+        // Listed: the Alignment box opens on both.
+        let id = open_named(&mut h, "paragraph", json!({}));
+        h.get_by_label("Alignment").click();
+        h.run_steps(3);
+        assert!(h.query_by_label(label).is_some(), "{label} is in the Alignment list");
+        let ctx = h.ctx.clone();
+        h.state_mut().dialog_host.cancel_by_id(&ctx, id);
+        h.run_steps(2);
+        // Picked and OK: the paragraph has it, and the dialog shows it again.
+        apply_paragraph(&mut h, |f| f.align = Some(picked));
+        assert_eq!(para_props(h.state(), 0).align, Some(want), "{label}");
+        assert_eq!(shown_paragraph(&mut h).align, Some(picked), "reopened: {label}");
+    }
+}
+
 /// #10942: typing fractional record numbers into From or To in the Merge Records / Merge to
 /// Printer dialogs is refused instead of truncated to whole records.
 #[test]

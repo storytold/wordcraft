@@ -1055,6 +1055,7 @@ Imported Word 97–2003 `.doc`/`.dot` files now ask for a supported DOCX target 
 | 2026-10-23 | A recipient list over what it keeps is refused while it is read: 1,000 columns, 2 M cells (its records times its widest record) and 64 MiB of cell text, so a hostile file is never built and then cut. |
 
 Footer page-table height and body wrapping are corrected. Other pagination gaps remain open.
+- 2026-10-27: Thai Distributed (`w:jc="thaiDistribute"`) is its own alignment and survives DOCX and RTF (`\qt`) round trips (it was read as Distribute): a wrapped line's room is shared evenly between Thai and Khmer clusters, with a gap after the leading vowels as in Word, and the spaces before a line's first character keep their width. Khmer Justify is new for Khmer, which has no spaces: room goes to phrase spaces, then word boundaries (zero-width space, ។, script changes), then syllables, never inside a syllable or coeng stack; saved as `thaiDistribute` plus an ignorable `wc:khmer` mark. A zero-width space, word joiner or U+FEFF is invisible whatever the font draws (Khmer OS Battambang has no U+200B glyph). `para.thaiDistribute`, `para.khmerJustify`, the Paragraph dialog; see `docs/khmer-justify.md`
 
 Quoted field escapes are interpreted like Word, and body `PAGE` fields use their active section number format in paragraphs and tables. Synthetic regressions cover fields and section layout.
 

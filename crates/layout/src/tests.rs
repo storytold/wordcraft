@@ -18,6 +18,7 @@ mod header_legacy_float;
 mod inline_table_wrap;
 mod joined;
 mod keep_next_section;
+mod khmer;
 mod ligature;
 mod line_end_kern;
 pub(crate) mod linear;
