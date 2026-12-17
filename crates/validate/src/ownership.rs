@@ -133,6 +133,8 @@ impl PartGraph {
             let root_id = PartId::new(root);
             // Borrow canonical entry names: repeated edges must not multiply path-string allocations.
             let mut queue = vec![root];
+            #[cfg(test)]
+            tests::observe_queue(queue.len(), queue.capacity());
             let mut visited = BTreeSet::new();
             while let Some(part) = queue.pop() {
                 let Some(next) = remaining.checked_sub(1) else {
@@ -161,6 +163,8 @@ impl PartGraph {
                             && let Some(&name) = names.get(&PartId::new(target))
                         {
                             queue.push(name);
+                            #[cfg(test)]
+                            tests::observe_queue(queue.len(), queue.capacity());
                         }
                     }
                 }
@@ -310,5 +314,62 @@ mod tests {
         assert!(graph.unknown("word/orphan.xml"));
         assert!(graph.owners("word/orphan.xml").is_empty());
         assert!(PackageRegistryContext::new(&graph).contexts("word/orphan.xml").is_empty());
+    }
+
+    thread_local! {
+        static PEAK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    pub(super) fn observe_queue(len: usize, capacity: usize) {
+        PEAK.with(|peak| {
+            let (live, slots) = peak.get();
+            peak.set((live.max(len), slots.max(capacity)));
+        });
+    }
+
+    /// Exercise the actual traversal after loading, without measuring ZIP/XML buffers.
+    /// A hub's final edge leads to the next hub, so the LIFO walk defers the other targets.
+    #[test]
+    fn single_source_queue_peaks() {
+        use package::{Entry, Rel, RelationKind, RelsPart};
+
+        let run = |label: &str, widths: &[usize], leaves: usize, expected: usize, exhausted: bool| {
+            let mut pkg = package::load(&common::Doc::minimal().build(), &mut Acc::default()).unwrap();
+            pkg.rels.clear();
+            let name = |i| if i == 0 { "word/document.xml".to_owned() } else { format!("word/{i}.xml") };
+            for i in 1..widths.len() + leaves {
+                pkg.entries.push(Entry { name: name(i), is_dir: false, bytes: None, decoded: None, decode_error: None, content_unavailable: false });
+            }
+            for (i, &width) in widths.iter().enumerate() {
+                assert!(width <= crate::Limits::default().entries);
+                let rels = (0..width)
+                    .map(|j| {
+                        let advance = j + 1 == width && i + 1 < widths.len();
+                        let target = if advance { i + 1 } else { widths.len() + j % leaves };
+                        Rel {
+                            id: crate::scan::RelId::from(format!("r{j}")),
+                            kind: String::new(),
+                            role: RelationKind::Other,
+                            target_abs: Some(name(target)),
+                            target_spelled: None,
+                            target_lossless: true,
+                            external: false,
+                        }
+                    })
+                    .collect();
+                pkg.rels.push(RelsPart { name: package::rels_part_name(&name(i)), rels, incomplete: false, inventory_complete: true });
+            }
+            PEAK.with(|p| p.set((0, 0)));
+            let graph = PartGraph::new(&pkg);
+            let (live, slots) = PEAK.with(|p| p.get());
+            eprintln!("{label}: {live} pending, {slots} slots, {} bytes reserved", slots * std::mem::size_of::<&str>());
+            assert_eq!(live, expected, "{label}");
+            assert_eq!(graph.budget_exhausted(), exhausted, "{label}");
+        };
+        run("wide", &[16_384], 16_384, 16_384, false);
+        run("chain", &vec![1; 4_096], 1, 1, false);
+        run("hubs below budget", &[20_000, 20_000, 20_000, 20_000, 19_999], 1, 99_995, false);
+        run("hubs above budget", &[20_000; 5], 1, 99_996, true);
+        run("hubs at maximum width", &[20_000; 10], 1, 199_981, true);
     }
 }
