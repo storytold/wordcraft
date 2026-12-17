@@ -869,7 +869,10 @@ fn header_and_footer_table_pointer_controls_edit_their_own_story() {
 fn header_and_footer_pen_and_eraser_reach_the_edited_table() {
     use super::super::table_draw;
     let (mut s, header, footer) = header_table_session();
-    for story in [header, footer] {
+    let path = Path::top(0);
+    let body = s.doc.table(StoryRef::Body, &path).unwrap().clone();
+    for (story, other) in [(header, footer), (footer, header)] {
+        let opposite = s.doc.table(other, &path).unwrap().clone();
         s.sel = Selection::caret(s.doc.start_of(story));
         let a = story_cell(&mut s, story, 0, 0);
         let x = a.x + a.w / 2.0;
@@ -879,10 +882,12 @@ fn header_and_footer_pen_and_eraser_reach_the_edited_table() {
         s.run("table.draw", &json!({"page": 0, "x0": x, "y0": a.y + 1.0, "x1": x, "y1": a.bottom() - 1.0})).unwrap();
         let l = s.layout();
         let a = story_cell(&mut s, story, 0, 0);
-        let e = table_draw::erase_target_in(&l, 0, reach, a.right(), mid_y(a)).unwrap();
-        assert_eq!(e.story, story);
+        assert!(table_draw::erase_target_in(&l, 0, reach, a.right(), mid_y(a)).is_some());
+        assert_eq!(s.doc.table(story, &path).unwrap().rows[0].cells.len(), 3);
         s.run("table.eraser", &json!({"page": 0, "x": a.right(), "y": mid_y(a)})).unwrap();
-        assert_eq!(s.doc.table(story, &Path::top(0)).unwrap().rows[0].cells.len(), 2);
+        assert_eq!(s.doc.table(story, &path).unwrap().rows[0].cells.len(), 2);
+        assert_eq!(s.doc.table(other, &path).unwrap(), &opposite);
+        assert_eq!(s.doc.table(StoryRef::Body, &path).unwrap(), &body);
     }
 }
 
