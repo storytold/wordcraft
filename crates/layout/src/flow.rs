@@ -889,7 +889,10 @@ impl<'a> Flow<'a> {
             && pb.page_top > frame.margin_top.abs()
             && let Some(first) = self.pl.lines.get(l0)
         {
-            y = y.min((page.h - first.height).max(frame.margin_top.abs()));
+            let clamped = y.min((page.h - first.height).max(frame.margin_top.abs()));
+            // Floats and late floats are placed from the paragraph's top: move it up with the text.
+            self.anchor_y -= y - clamped;
+            y = clamped;
         }
         // Notes that no longer fit below the text (a long one, or the rest of one continued from
         // the page before) get what's left under it and continue on the next page.
