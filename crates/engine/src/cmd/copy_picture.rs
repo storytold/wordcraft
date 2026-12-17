@@ -55,7 +55,7 @@ pub(crate) fn pictures_for_drawings(s: &mut Session, d: &mut Document) -> usize 
     if summary.count == 0 {
         return 0;
     }
-    let png_budget = transfer_png_budget(d, summary.text_bytes);
+    let png_budget = transfer_png_budget(summary.media_bytes, summary.text_bytes);
     if png_budget == 0 {
         return 0;
     }
@@ -104,6 +104,7 @@ struct Summary {
     count: usize,
     has_rel_size: bool,
     text_bytes: usize,
+    media_bytes: usize,
     text_boxes: BTreeSet<u32>,
 }
 
@@ -111,6 +112,7 @@ fn scan_drawings(d: &Document) -> Summary {
     let mut count = 0usize;
     let mut has_rel_size = false;
     let mut text_bytes = 0usize;
+    let mut media_keys = BTreeSet::new();
     let mut text_boxes = BTreeSet::new();
     let mut todo: Vec<(&Block, usize)> = d.body.iter().map(|b| (&**b, 0)).collect();
     while let Some((b, depth)) = todo.pop() {
@@ -118,19 +120,31 @@ fn scan_drawings(d: &Document) -> Summary {
             Block::Para(p) => {
                 text_bytes = text_bytes.saturating_add(p.text.len());
                 for o in &p.objects {
-                    if !matches!(o, InlineObject::Shape { .. } | InlineObject::Group { .. }) {
-                        continue;
-                    }
-                    if let Some((_, _, f)) = o.frame() {
-                        if f.hidden {
-                            continue;
+                    match o {
+                        InlineObject::Image { media, .. } => {
+                            media_keys.insert(media.as_str());
                         }
-                        if f.rel_w.is_some() || f.rel_h.is_some() {
-                            has_rel_size = true;
+                        InlineObject::Graphic { graphic, .. } => {
+                            for item in &graphic.items {
+                                if let wordcraft_doc::graphic::GraphicItem::Image { media, .. } = item {
+                                    media_keys.insert(media.as_str());
+                                }
+                            }
                         }
+                        InlineObject::Shape { .. } | InlineObject::Group { .. } => {
+                            if let Some((_, _, f)) = o.frame() {
+                                if f.hidden {
+                                    continue;
+                                }
+                                if f.rel_w.is_some() || f.rel_h.is_some() {
+                                    has_rel_size = true;
+                                }
+                            }
+                            count += 1;
+                            text_boxes.extend(o.text_boxes());
+                        }
+                        _ => {}
                     }
-                    count += 1;
-                    text_boxes.extend(o.text_boxes());
                 }
             }
             Block::Table(t) if depth < MAX_DEPTH => {
@@ -145,16 +159,23 @@ fn scan_drawings(d: &Document) -> Summary {
             Block::Table(_) => {}
         }
     }
-    Summary { count, has_rel_size, text_bytes, text_boxes }
+    let media_bytes = media_keys.into_iter().filter_map(|k| d.media.get(k)).map(|v| v.len()).sum();
+    Summary { count, has_rel_size, text_bytes, media_bytes, text_boxes }
 }
 
-fn transfer_png_budget(d: &Document, text_bytes: usize) -> usize {
-    let existing_media_bytes: usize = d.media.values().map(|v| v.len()).sum();
-    // RTF hex-encodes every PNG byte (2x) and expands markup around text. Keep headroom below
-    // MAX_PASTE_BYTES so both RTF and HTML stay within the receiving window's limit.
+fn transfer_png_budget(existing_media_bytes: usize, text_bytes: usize) -> usize {
+    // RTF hex-encodes every PNG byte (2x) and expands markup around text. Prefer keeping both
+    // RTF and HTML within MAX_PASTE_BYTES; when RTF already exceeds it, budget against HTML's
+    // base64 headroom (4/3x) so an HTML-only paste in another window still keeps the drawings.
     let estimated_base_rtf = existing_media_bytes.saturating_mul(2).saturating_add(text_bytes.saturating_mul(4)).saturating_add(65_536);
     let rtf_room = crate::cmd::paste::MAX_PASTE_BYTES.saturating_sub(estimated_base_rtf);
-    MAX_TOTAL_PNG_BYTES.min(rtf_room / 2)
+    if rtf_room > 0 {
+        return MAX_TOTAL_PNG_BYTES.min(rtf_room / 2);
+    }
+    let base64_media = (existing_media_bytes / 3).saturating_mul(4).saturating_add(4);
+    let estimated_base_html = base64_media.saturating_add(text_bytes.saturating_mul(2)).saturating_add(65_536);
+    let html_room = crate::cmd::paste::MAX_PASTE_BYTES.saturating_sub(estimated_base_html);
+    MAX_TOTAL_PNG_BYTES.min((html_room / 4).saturating_mul(3))
 }
 
 /// Resolve layout frame sizes for drawings in `d` whose stored size uses `rel_w` or `rel_h`,
@@ -394,12 +415,13 @@ fn replace_drawings(
         // The picture's title and description are the drawing's own; its PNG already carries any
         // rotation, mirroring, shadows, glows, outlines, and resolved relative sizing.
         let alt = if float.alt.text.is_empty() { float.alt.title.clone() } else { float.alt.text.clone() };
+        let (spin_x, spin_y) = float.spin_pad(w, h);
         if float.wrap != Wrap::Inline {
             if float.h_align.is_none() {
-                float.x -= pad_l;
+                float.x -= pad_l + spin_x;
             }
             if float.v_align.is_none() {
-                float.y -= pad_t;
+                float.y -= pad_t + spin_y;
             }
         }
         float.rot = 0.0;

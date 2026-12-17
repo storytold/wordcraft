@@ -8199,6 +8199,108 @@ fn copied_many_drawings_respect_operation_and_transfer_budgets() {
     assert!(html.matches("data:image/png;base64,").count() <= 64);
 }
 
+/// An unrelated oversized image in the source document does not exhaust the drawing copy budget (#3146).
+#[test]
+fn copied_shape_ignores_unrelated_source_media_for_transfer_budget() {
+    let mut s = s();
+    s.doc.media.insert("unrelated.png".into(), Arc::new(vec![0u8; 9 << 20]));
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 60.0, "height": 30.0, "fill": "FF0000"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+
+    let r = run(&mut s, "edit.copy", json!({}));
+    let html = r["html"].as_str().unwrap();
+    assert!(html.contains("<img"), "shape should still render despite unrelated 9 MiB source media: {html}");
+}
+
+/// A rotated floating drawing shifts its replacement image offset by `spin_pad` plus `pad` when unaligned (#3146).
+#[test]
+fn copied_rotated_floating_shape_adjusts_placement_for_rotated_bounds() {
+    use wordcraft_doc::para::{Anchor, FloatAlign};
+    let mut s = s();
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 100.0, "height": 40.0, "fill": "FF0000", "stroke": "none"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)}));
+    run(&mut s, "arrange.wrap", json!({"wrap": "inFrontOfText"}));
+    run(&mut s, "arrange.rotation", json!({"degrees": 90.0}));
+    if let wordcraft_doc::Block::Para(p) = Arc::make_mut(&mut s.doc.body[0]) {
+        if let Some(wordcraft_doc::InlineObject::Shape { stroke, .. }) = p.objects.first_mut() {
+            *stroke = None;
+        }
+        if let Some(f) = p.objects[0].float_mut() {
+            f.h_rel = Anchor::Page;
+            f.v_rel = Anchor::Page;
+            f.h_align = None;
+            f.v_align = None;
+            f.x = 50.0;
+            f.y = 80.0;
+        }
+    }
+
+    let (a, b) = s.sel.ordered();
+    let frag = s.doc.copy_range(&a, &b);
+    let mut d = frag.to_document();
+    d.styles = s.doc.styles.clone();
+    d.numbering = s.doc.numbering.clone();
+    assert_eq!(crate::cmd::copy_picture::pictures_for_drawings(&mut s, &mut d), 1);
+
+    let wordcraft_doc::Block::Para(p) = &*d.body[0] else { panic!("expected para") };
+    let wordcraft_doc::InlineObject::Image { w, h, float, .. } = &p.objects[0] else { panic!("expected image") };
+    // 100x40 rotated 90 deg has spin_pad (-30, +30), preserving center at (100, 100) for the 40x100 PNG.
+    assert!((*w - 40.0).abs() < 0.01 && (*h - 100.0).abs() < 0.01, "got {w}x{h}");
+    assert!((float.x - 80.0).abs() < 0.01 && (float.y - 50.0).abs() < 0.01, "got ({}, {})", float.x, float.y);
+    assert_eq!(float.rot, 0.0);
+
+    // Aligned axes keep their original x/y offset untouched.
+    if let wordcraft_doc::Block::Para(p) = Arc::make_mut(&mut s.doc.body[0])
+        && let Some(f) = p.objects[0].float_mut()
+    {
+        f.h_align = Some(FloatAlign::Center);
+        f.v_align = Some(FloatAlign::Start);
+        f.x = 50.0;
+        f.y = 80.0;
+    }
+    let frag = s.doc.copy_range(&a, &b);
+    let mut d = frag.to_document();
+    d.styles = s.doc.styles.clone();
+    d.numbering = s.doc.numbering.clone();
+    assert_eq!(crate::cmd::copy_picture::pictures_for_drawings(&mut s, &mut d), 1);
+    let wordcraft_doc::Block::Para(p) = &*d.body[0] else { panic!("expected para") };
+    let wordcraft_doc::InlineObject::Image { float, .. } = &p.objects[0] else { panic!("expected image") };
+    assert_eq!((float.x, float.y), (50.0, 80.0));
+}
+
+/// Copying a drawing alongside media whose RTF exceeds 16 MiB while HTML fits still succeeds and updates the clipboard (#3146).
+#[test]
+fn copied_drawing_with_oversized_rtf_and_usable_html_succeeds() {
+    let mut s = s();
+    // 9 MiB image fits in HTML (~12 MiB base64 <= 16 MiB) while its RTF (~18 MiB hex) exceeds MAX_PASTE_BYTES.
+    let key = s.doc.add_media(vec![0x89, b'P', b'N', b'G'], "png");
+    *s.doc.media.get_mut(&key).unwrap() = Arc::new(vec![b'A'; 9 << 20]);
+    let pic = wordcraft_doc::InlineObject::Image {
+        media: key,
+        w: 20.0,
+        h: 20.0,
+        alt: String::new(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    if let wordcraft_doc::Block::Para(p) = Arc::make_mut(&mut s.doc.body[0]) {
+        p.insert_object(0, pic, &wordcraft_doc::CharProps::default()).unwrap();
+    }
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 40.0, "height": 20.0, "fill": "00AA00"}));
+    run(&mut s, "select.all", json!({}));
+
+    let r = run(&mut s, "edit.cut", json!({}));
+    assert!(s.clipboard.is_some(), "session clipboard should be updated");
+    let html = r["html"].as_str().unwrap();
+    let rtf = r["rtf"].as_str().unwrap();
+    assert!(html.len() <= crate::cmd::paste::MAX_PASTE_BYTES, "HTML fits: {}", html.len());
+    assert!(rtf.len() > crate::cmd::paste::MAX_PASTE_BYTES, "RTF alone exceeds cap: {}", rtf.len());
+    assert_eq!(html.matches("data:image/png;base64,").count(), 2, "both image and rendered drawing appear in HTML");
+}
+
 /// Cut and Copy with a bare caret beside an object (collapsed selection) change nothing (#5859).
 #[test]
 fn cut_and_copy_with_bare_caret_beside_object_change_nothing() {

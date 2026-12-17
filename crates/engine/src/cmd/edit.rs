@@ -241,7 +241,9 @@ pub(crate) fn copy_result(s: &mut Session, mut f: Fragment, text: String) -> Cmd
     let drawing_pngs = super::copy_picture::pictures_for_drawings(s, &mut d);
     let html = wordcraft_formats::html::export_fragment(&d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as HTML: {e}")))?;
     let rtf = wordcraft_formats::rtf::export(&d).map_err(|e| CmdError::Failed(format!("the copy cannot be exported as RTF: {e}")))?;
-    if drawing_pngs > 0 && (html.len() > super::paste::MAX_PASTE_BYTES || rtf.len() > super::paste::MAX_PASTE_BYTES) {
+    let html_fits = !html.is_empty() && html.len() <= super::paste::MAX_PASTE_BYTES;
+    let rtf_fits = !rtf.is_empty() && rtf.len() <= super::paste::MAX_PASTE_BYTES;
+    if drawing_pngs > 0 && !html_fits && !rtf_fits {
         return Err(CmdError::Failed("the copied drawings exceed the clipboard transfer limit".into()));
     }
     let mut r = json!({"text": text});
