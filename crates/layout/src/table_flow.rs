@@ -310,7 +310,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let bound = |remaining: f64| remaining as f32 + tl.rows.last().map_or(0.0, |r| r.edge);
     let (mut x, mut fragment_bottom) = if inline {
         let first = tl.rows.first().map_or((0.0, 0.0), |row| (row.height + row.edge, -merged_content_span(row, true).0));
-        inline_fragment(ctx, pb, &tl, bound(remaining), first)
+        inline_fragment(ctx, pb, (&tl, block), bound(remaining), first)
     } else {
         None
     }
@@ -372,7 +372,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             }
             let ((first, leading), header_bottom) = first_painted_row(row, headers);
             let top = boundary.max(pb.y);
-            let start = fit_inline_fragment(ctx, pb, &tl, (remaining + headers).max(first), (first, leading), (top, Some(x)))?;
+            let start = fit_inline_fragment(ctx, pb, (&tl, block), (remaining + headers).max(first), (first, leading), (top, Some(x)))?;
             let room = pb.bottom.min(start.bottom) - start.top - headers;
             // A band that reaches the page bottom still has to hold the painted content.
             (header_bottom <= headers + room + 0.01 && row_can_start(ctx.doc, t.rows.get(ri)?, row, room, pb.bottom - pb.top - headers, true))
@@ -386,7 +386,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             pb.advance(block, body_top);
             let top = pb.y;
             let ((first, leading), header_bottom) = first_painted_row(row, headers);
-            let (x, bottom) = if inline { inline_fragment(ctx, pb, &tl, (remaining + headers).max(first), (first, leading)) } else { None }
+            let (x, bottom) = if inline { inline_fragment(ctx, pb, (&tl, block), (remaining + headers).max(first), (first, leading)) } else { None }
                 .unwrap_or_else(|| (pb.col_x() + tl.x, f32::INFINITY));
             let room = pb.bottom.min(bottom) - pb.y - headers;
             // At an unobstructed region's top, retain the ordinary oversized-row fallback.
@@ -760,7 +760,13 @@ struct FragmentStart {
 
 /// Place a fragment beside body drawings, returning its x and a lower boundary if a later
 /// obstruction shortens it. All rows and repeated headers in the fragment share this x.
-fn inline_fragment(ctx: &mut Ctx, pb: &mut PageBuilder, table: &table::TableLayout, remaining: f32, first: (f32, f32)) -> Option<(f32, f32)> {
+fn inline_fragment(
+    ctx: &mut Ctx,
+    pb: &mut PageBuilder,
+    table: (&table::TableLayout, usize),
+    remaining: f32,
+    first: (f32, f32),
+) -> Option<(f32, f32)> {
     let start = fit_inline_fragment(ctx, pb, table, remaining, first, (pb.y, None))?;
     pb.y = start.top;
     Some((start.x, start.bottom))
@@ -770,7 +776,7 @@ fn inline_fragment(ctx: &mut Ctx, pb: &mut PageBuilder, table: &table::TableLayo
 fn fit_inline_fragment(
     ctx: &mut Ctx,
     pb: &PageBuilder,
-    table: &table::TableLayout,
+    (table, block): (&table::TableLayout, usize),
     remaining: f32,
     (first, leading): (f32, f32),
     (start_y, fixed_x): (f32, Option<f32>),
@@ -795,22 +801,39 @@ fn fit_inline_fragment(
     let reaches_column = |r: &Rect| r.right() > bounds.0 && r.x < bounds.1;
     let hits = |r: &Rect, y: f32, height: f32| reaches_column(r) && r.bottom() > y && r.y < y + height;
     let drawing = |kind: AreaKind| matches!(kind, AreaKind::Object | AreaKind::Tight);
-    if fixed_x.is_none() && !pb.excl.iter().any(|(r, _, _, _, kind)| drawing(*kind) && hits(r, y, height_at(y))) {
+    // A drawing anchored after the table, known early because it reaches above its anchor, only
+    // moves the table where it already covers the fragment's top. Cutting the table for it would
+    // push the anchor down, and the drawing with it.
+    let early = pb.early.get(&pb.pages.len().saturating_sub(1)).map_or(&[][..], Vec::as_slice);
+    let applies = |i: usize, r: &Rect, y: f32| i >= pb.seeded || r.y <= y + 0.01 || early.get(i).is_none_or(|(anchor, ..)| *anchor <= block);
+    if fixed_x.is_none() && !pb.excl.iter().enumerate().any(|(i, (r, _, _, _, kind))| drawing(*kind) && applies(i, r, y) && hits(r, y, height_at(y)))
+    {
         return None;
     }
 
-    let all = body_wraps(ctx, pb);
-    // Head and foot areas precede the builder's body exclusions. Keep the established downward
-    // fallback if a fixed exclusion obstructs the ordinary start, but subtract fixed areas from
-    // the side spans too: their near edge can block a position without blocking the entire span.
-    let (other, body) = all.split_at(all.len() - pb.excl.len());
-    let fixed = other.iter().chain(body.iter().filter(|(_, _, _, _, kind)| !drawing(*kind)));
+    let page_wraps = body_wraps(ctx, pb);
+    let fixed_count = page_wraps.len() - pb.excl.len();
+    let mut all: Vec<WrapArea> = Vec::new();
     let mut contour_edges = None;
     let (mut prefix_probes, mut resume_probes) = (MAX_CONTOUR_PROBES, MAX_CONTOUR_PROBES);
     for _ in 0..64 {
         if fixed_x.is_some() && y >= bottom {
             return None;
         }
+        // `y` only moves down, so areas only join the ones that apply.
+        let known = all.len();
+        all.clear();
+        all.extend(
+            page_wraps.iter().enumerate().filter(|(i, (r, ..))| i.checked_sub(fixed_count).is_none_or(|k| applies(k, r, y))).map(|(_, a)| a.clone()),
+        );
+        if all.len() != known {
+            contour_edges = None;
+        }
+        // Head and foot areas precede the builder's body exclusions. Keep the established downward
+        // fallback if a fixed exclusion obstructs the ordinary start, but subtract fixed areas from
+        // the side spans too: their near edge can block a position without blocking the entire span.
+        let (other, body) = all.split_at(fixed_count);
+        let fixed = other.iter().chain(body.iter().filter(|(_, _, _, _, kind)| !drawing(*kind)));
         let height = height_at(y);
         let row_top = y + clearance_at(y);
         let fixed_blocks = |height: f32| {

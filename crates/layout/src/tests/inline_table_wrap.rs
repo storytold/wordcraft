@@ -324,6 +324,34 @@ fn full_width_inline_table_keeps_rows_above_a_later_drawing() {
 }
 
 #[test]
+fn inline_table_is_not_cut_by_a_drawing_anchored_after_it() {
+    for (height, offset) in [(60.0, -10.0), (220.0, -40.0)] {
+        let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
+        let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { panic!("expected cover paragraph at body block 0") };
+        let mut picture = p.objects[0].clone();
+        let InlineObject::Image { w, h, float, .. } = &mut picture else { panic!("expected cover picture in the first inline object") };
+        (*w, *h) = (120.0, height);
+        float.v_rel = Anchor::Paragraph;
+        float.y = offset;
+        let mut anchor = text("Anchor");
+        anchor.insert_object(0, picture, &Default::default()).unwrap();
+        doc.body = vec![para_block(text("Before the table")), para_block(anchor)];
+        let width = doc.last_section.text_width();
+        for row in &mut table(&mut doc, width, 3).rows {
+            row.props.height = Some(20.0);
+            row.props.height_rule = HeightRule::Exact;
+        }
+
+        let l = lay(&doc);
+        assert_eq!(l.pages.len(), 1, "height={height}");
+        let rows = cells(&l, 0);
+        assert!(rows.iter().map(|(row, _)| *row).eq(0..3), "height={height}: {rows:?}");
+        assert!(rows.windows(2).all(|pair| (pair[0].1.bottom() - pair[1].1.y).abs() < 1.0), "height={height}: {rows:?}");
+        assert!(rows[0].1.y >= paragraph(&l, 0).2 && rows[0].1.y < l.pages[0].body.y + 40.0, "height={height}: {rows:?}");
+    }
+}
+
+#[test]
 fn inline_table_fits_the_remainder_of_a_side_span_beside_a_footer_table() {
     let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
     let mut anchored = Table::new(1, 1, 75.0);
