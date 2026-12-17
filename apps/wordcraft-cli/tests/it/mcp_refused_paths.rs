@@ -5,6 +5,8 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use crate::mcp_roots::Folders;
+
 fn tool_call(id: u32, name: &str, path: &str) -> String {
     serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": {"path": path}}}).to_string()
 }
@@ -18,7 +20,6 @@ fn shown(path: &std::path::Path) -> String {
 fn a_refused_path_is_logged_once_with_its_resolved_form() {
     let folders = Folders::new("refused");
     let base = &folders.0;
-    std::fs::write(base.join("outside/secret.txt"), "TOP SECRET").unwrap();
     let sep = std::path::MAIN_SEPARATOR;
     let given = format!("{}{sep}..{sep}outside{sep}secret.txt", base.join("in").display());
     let resolved = shown(&std::fs::canonicalize(base.join("outside/secret.txt")).unwrap());
@@ -46,27 +47,6 @@ fn a_refused_path_is_logged_once_with_its_resolved_form() {
     assert!(line.contains(&format!("(resolved: {resolved})")), "the path as resolved: {line}");
     if let Some((_, expected)) = &link {
         assert!(logged[1].contains("outside the write root") && logged[1].contains(expected), "the entry a write would replace: {}", logged[1]);
-    }
-}
-
-/// A fresh folder holding `in` (read root), `out` (write root) and `outside`, removed when the
-/// test ends, also when it fails.
-struct Folders(std::path::PathBuf);
-
-impl Folders {
-    fn new(name: &str) -> Self {
-        let base = std::env::temp_dir().join(format!("wc-cli-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        for d in ["in", "out", "outside"] {
-            std::fs::create_dir_all(base.join(d)).unwrap();
-        }
-        Self(base)
-    }
-}
-
-impl Drop for Folders {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
