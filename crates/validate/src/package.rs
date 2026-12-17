@@ -3797,4 +3797,24 @@ mod tests {
         let mut reader = ArchiveReader::Bytes(Cursor::new(&bytes[..]));
         assert!(central_directory(&mut reader, 1024, &selection(1)).unwrap().is_none(), "count > 0 keeps the offset bound");
     }
+
+    #[test]
+    fn positive_count_directory_offset_bound_is_checked_before_any_read() {
+        let bytes = [0u8; 64];
+        let selection_at = |start, count| EocdSelection {
+            directory: Some(DirectoryView { start, count, zip64: false, footer_consistent: true }),
+            exact_end: true,
+            disputed: false,
+        };
+        let selection = |count| selection_at(65, count);
+        let mut reader = ArchiveReader::Bytes(Cursor::new(&bytes[..]));
+
+        assert!(central_directory(&mut reader, 0, &selection(1)).unwrap().is_none(), "zero budget still enforces the offset bound");
+        assert_eq!(reader.stream_position().unwrap(), 0);
+
+        let dir = central_directory(&mut reader, 0, &selection_at(0, 1_000_000)).unwrap().expect("count at the cap parses a prefix");
+        assert!(dir.truncated);
+        assert!(dir.names.is_empty() && dir.decoded_names.is_empty());
+        assert!(central_directory(&mut reader, 0, &selection_at(0, 1_000_001)).unwrap().is_none(), "count above the cap is rejected");
+    }
 }
