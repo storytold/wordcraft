@@ -1329,6 +1329,12 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 out.malformed = Some("CDATA outside the document element".to_string());
                 break;
             }
+            // The declaration is valid only as the part's first event, like in the OPC walk (`parse_opc_children`).
+            Ok(Event::Decl(e)) if events != 1 || !crate::package::opc_xml_decl_valid(&e) => {
+                let msg = if events != 1 { "XML declaration not at the start of the part" } else { "malformed XML declaration" };
+                out.malformed = Some(msg.to_string());
+                break;
+            }
             Ok(_) => {}
         }
         buf.clear();
@@ -6080,6 +6086,27 @@ fn attrs_of<'a>(e: &'a BytesStart<'_>) -> Option<Vec<Attribute<'a>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_xml_declaration_marks_part_malformed() {
+        let malformed = [
+            r#"<?xml version="1.0" wrong="yes"?><r/>"#,
+            r#"<?xml version="1.0" standalone="maybe"?><r/>"#,
+            r#" <?xml version="1.0"?><r/>"#,
+            r#"<r/><?xml version="1.0"?>"#,
+        ];
+        for xml in malformed {
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            let scan = scan_part("word/extra.xml", xml, PartRole::Main, &mut acc);
+            assert!(scan.malformed.is_some(), "{xml}");
+        }
+        for decl in ["", r#"<?xml version="1.0" standalone="yes"?>"#, r#"<?xml version="1.0" encoding="UTF-8"?>"#] {
+            let mut acc = Acc::with_limits(crate::Limits::default());
+            let xml = format!("{decl}<r/>");
+            let scan = scan_part("word/extra.xml", &xml, PartRole::Main, &mut acc);
+            assert!(scan.malformed.is_none(), "{decl}");
+        }
+    }
 
     #[test]
     fn paths_conflict_deep_paths_compare_linearly_and_branch_zero_conflicts() {
