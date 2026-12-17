@@ -9635,7 +9635,7 @@ fn a_cells_text_stays_clear_of_a_side_border_wider_than_twice_its_margin() {
     crate::test_fonts();
     let inset = |mode: u32, width: f32, margin: f32| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let mut t = Table::new(1, 2, 200.0);
         t.props.cell_margins = Some([0.0, margin, 0.0, margin]);
         let b = Border { style: wordcraft_doc::props::BorderStyle::Single, width, color: None, space: 0.0 };
@@ -9694,7 +9694,7 @@ fn a_cells_text_insets_count_the_borders_painted_on_its_edges() {
     // and right insets.
     let lay_out = |mode: u32, rtl: bool, inside: f32, (right, left): (Option<f32>, Option<f32>), m0: Option<(f32, f32)>| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let mut t = Table::new(1, 2, 200.0);
         t.props.bidi_visual = rtl;
         t.props.cell_margins = Some([0.0, 0.75, 0.0, 0.75]);
@@ -9782,7 +9782,7 @@ fn a_cells_text_insets_count_the_borders_painted_on_its_edges() {
     // The first cell's border as it resolves it: here from its row's exceptions (`w:tblPrEx`).
     let exception = |mode: u32| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let mut t = Table::new(1, 2, 200.0);
         t.props.cell_margins = Some([0.0, 0.75, 0.0, 0.75]);
         let b = single(0.5);
@@ -9800,7 +9800,7 @@ fn a_cells_text_insets_count_the_borders_painted_on_its_edges() {
     assert!(near(exception(15), 78.0), "Word 2013, a row exception's 6 pt border: the text at {}", exception(15));
     let thick = |mode| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let mut t = Table::new(1, 1, 100.0);
         t.props.cell_margins = Some([0.0, 0.75, 0.0, 0.75]);
         let b = single(6.0);
@@ -9817,7 +9817,7 @@ fn a_cells_text_insets_count_the_borders_painted_on_its_edges() {
     // in from the right margin.
     let right_edge = |mode| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let mut t = Table::new(1, 2, 200.0);
         t.props.align = Some(Align::Right);
         let b = single(0.5);
@@ -9838,7 +9838,7 @@ fn autofit_counts_what_a_thick_side_border_keeps_clear() {
     crate::test_fonts();
     let need = |mode: u32, width: f32| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         let mut t = Table::new(1, 1, 100.0);
         t.props.cell_margins = Some([0.0, 0.75, 0.0, 0.75]);
         let b = Border { style: wordcraft_doc::props::BorderStyle::Single, width, color: None, space: 0.0 };
@@ -9870,7 +9870,7 @@ fn autofit_keeps_a_word_on_one_line_beside_thick_borders() {
         t.rows[0].cells[1].blocks = vec![text(&"A long cell that needs most of the width. ".repeat(12))];
         t.rows[0].cells.iter_mut().for_each(|c| c.props.width = None);
         let mut d = Document::from_text("After");
-        d.settings.compat_mode = mode;
+        d.settings.compat_mode = Some(mode);
         d.insert_block(StoryRef::Body, &Path::top(0), wordcraft_doc::Block::Table(t)).unwrap();
         let l = lay(&d);
         let [(_, _, n)] = para_at(&l, &[0, 0, 0, 0])[..] else { panic!("line missing") };
