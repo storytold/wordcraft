@@ -503,8 +503,19 @@ fn region_look(st: &TableStyleProps, region: Region) -> RegionLook {
 }
 
 /// A cell's borders from the table style's parts it is in ([`wordcraft_doc::styles::part_borders`]).
+/// A side away from the table's edge already holds the part's inside line there.
 fn region_borders(parts: &[(TablePart, Borders)], rows: (usize, usize), edges: (bool, bool)) -> Borders {
     wordcraft_doc::styles::part_borders(parts, rows, edges)
+}
+
+/// A cell's start (left) or `end` (right) border: its own, else the row's exceptions
+/// (`w:tblPrEx`), the table style's conditional parts (`region`, from [`region_borders`]), the
+/// table's. Each but the cell's and the style parts' gives its outer side on the table's edge and
+/// its inside line elsewhere.
+fn cell_side_border(own: &Borders, row: &Borders, region: &Borders, table: &Borders, outer: bool, end: bool) -> Option<Border> {
+    let side = |b: &Borders| if end { b.right } else { b.left };
+    let away = |b: &Borders| if outer { side(b) } else { b.inside_v };
+    side(own).or(away(row)).or(side(region)).or(away(table))
 }
 
 /// The table's outer and inside borders: the style's, overlaid by the table's own side by side.
@@ -579,18 +590,10 @@ fn resolved_cell_borders(
             tb.bottom,
             tb.between,
         ),
-        left: edge(
-            cb.left.or(if first_g { row_borders.left } else { row_borders.inside_v }).or(if first_g { rb.left } else { rb.inside_v }),
-            first_g,
-            tb.left,
-            tb.inside_v,
-        ),
-        right: edge(
-            cb.right.or(if last_g { row_borders.right } else { row_borders.inside_v }).or(if last_g { rb.right } else { rb.inside_v }),
-            last_g,
-            tb.right,
-            tb.inside_v,
-        ),
+        // The style parts' side away from the table's edge already holds their inside line
+        // ([`region_borders`]).
+        left: cell_side_border(&cb, &row_borders, &rb, &tb, first_g, false),
+        right: cell_side_border(&cb, &row_borders, &rb, &tb, last_g, true),
         between: None,
         inside_v: None,
     }
@@ -666,9 +669,33 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     } else {
         pct_base + (first_cell_left_margin_in(t, margins_def) + last_cell_right_margin_in(t, margins_def)).max(0.0)
     };
+    let tborders = table_borders(t, style);
+    // The borders of the first row's cell `ci` as the layout draws them ([`resolved_cell_borders`]).
+    let first_row_cell = |ci: usize| -> Borders {
+        let Some(row) = t.rows.first() else { return Borders::default() };
+        let Some(cell) = row.cells.get(ci) else { return Borders::default() };
+        let g = row.first_grid() + row.cells.iter().take(ci).map(|c| c.span()).sum::<usize>();
+        let span = cell.span();
+        let look = style.map(|st| region_look(st, region_of(t, Some(st), 0, g, span, ncols)));
+        resolved_cell_borders(t, 0, ci, (g, span, ncols), look.as_ref().map(|l| l.borders.as_slice()), tborders)
+    };
+    let last_ci = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
+    let (start_border, end_border) =
+        if !t.rows.is_empty() { (first_row_cell(0).left, first_row_cell(last_ci).right) } else { (tborders.left, tborders.right) };
+    // Half of a visible outer border: the part of it outside the edge it is centred on.
+    let outer_half = |b: Option<Border>| b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0) / 2.0);
+    let (start_half, end_half) = (outer_half(start_border), outer_half(end_border));
+    let new_borders = ctx.doc.settings.effective_compat_mode() >= 15;
     let target = match (t.props.width_pct, t.props.width) {
-        // Word keeps a percentage past 100%; the cap only bounds hostile input.
-        (Some(p), _) if p > 0.0 => Some(pct_base * (p / 100.0).min(MAX_WIDTH_SHARE)),
+        // Word keeps a percentage past 100%; the cap only bounds hostile input. From Word 2013
+        // (compatibility mode 15) the columns are that share of the room left after the halves
+        // of the outer borders standing outside the edges: 50% of 451.3pt with 6pt lines is
+        // 222.65pt. A width in points is the columns' own (measured in Word for Windows, 25% to
+        // 120%, equal and unequal lines).
+        (Some(p), _) if p > 0.0 => {
+            let room = if new_borders { (pct_base - start_half - end_half).max(0.0) } else { pct_base };
+            Some(room * (p / 100.0).min(MAX_WIDTH_SHARE))
+        }
         (_, Some(w)) if w > 0.0 => Some(w),
         _ => None,
     };
@@ -718,28 +745,24 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     }
     colx.push(acc);
     // Word 2013 and later (compatibility mode 15) put the table's border at the margin (plus its
-    // indent); earlier modes line the first cell's text up with it instead, outside cells.
-    let margins_def = default_margins(t, style);
+    // indent); earlier modes line the first cell's text up with it instead, outside cells, and
+    // the last cell's text with the other margin.
     let indent = t.props.indent.unwrap_or(0.0);
-    let tborders = table_borders(t, style);
     // A right-to-left table (`w:bidiVisual`) mirrors: its first column stands at the right, its
     // start alignment and indent are measured from the right margin, and each cell's start
     // (left) border is drawn on its right (cell margins stay on the sides they name).
     let rtl = t.props.bidi_visual;
-    // How far in from the start margin the table's edge sits when it is start-aligned.
     // Mode 15 puts every table's edge at the margin, and in every mode a table nested in a cell
     // keeps its edge at the cell's text, so its own margin insets its text (Word's PDFs of
     // documents in mode 12). Before mode 15 a table outside cells, or floating in one, moves out by
     // its margin.
-    let start_offset = if ctx.doc.settings.effective_compat_mode() >= 15 || (in_cell && t.props.float.is_none()) {
+    let modern = new_borders || (in_cell && t.props.float.is_none());
+    // How far in from the start margin the table's edge sits when it is start-aligned.
+    let start_offset = if modern {
         // The border is centred on the edge, so half of it sits outside: Word moves the table in
-        // by that half. Word moves a right-to-left table in by half its first row's last cell's
-        // `w:left` border too, drawn between that cell and the one before it (#8949, measured in
-        // Word for Windows). Word for Windows, Nov 2026: a nested table's 1.5pt left line sits
-        // 0.75pt right of its cell's text in mode 14 and in mode 15, whatever its own margins.
-        let last = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
-        let last_half = if rtl { first_row_left_border(t, &tborders, last) / 2.0 } else { 0.0 };
-        indent + first_row_left_border(t, &tborders, 0) / 2.0 + last_half
+        // by that half. Word for Windows, Nov 2026: a nested table's 1.5pt left line sits 0.75pt
+        // right of its cell's text in mode 14 and in mode 15, whatever its own margins.
+        indent + start_half
     } else {
         // A right-to-left table too, though its first cell's left margin is on the cell's far
         // side: with a left margin of 10 pt and a right one of 2 pt its text ends 8 pt past the
@@ -747,6 +770,26 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
         // moved ([`float_offset_shift`]).
         indent - legacy_outdent(t, style, margins_def)
     };
+    // Likewise at the right margin: Word 2013+ puts an end-aligned table's end border's outer edge
+    // on it, and earlier modes the last cell's text (measured in Word for Windows, tables of a
+    // percentage or a width in points). A right-to-left table aligned to the end (the left
+    // margin) keeps its edge on the margin whatever its borders in Word 2013+, and its last
+    // cell's text on it before (measured too). "Before" was measured in mode 14 only: Word
+    // 2003/2007 files (modes 11 and 12) take the same rule, not checked in Word.
+    let end_margin = last_cell_right_margin_in(t, margins_def);
+    let end_offset = if modern { end_half } else { -end_margin };
+    let rtl_end_offset = if modern { 0.0 } else { -end_margin };
+    // A right-to-left table aligned to the start (the right margin) stands further left in Word
+    // 2013+ by half the start (`w:left`) border of its first row's last cell: the line between
+    // the last two columns, or the table's start border in a one-column table (#8949, measured in
+    // Word for Windows, inside lines of 0 to 6pt, one to three columns, a percentage or a width in
+    // points, and lines from the table style's header row, last column and column bands).
+    // In a table cell that half moves to the other side: the start-aligned table keeps only its
+    // start border's outer half from the cell's right edge, and the end-aligned one stands that
+    // half in from the cell's left edge (measured too: inside lines of 0 to 6pt, one and two
+    // columns, outer tables with 1.5pt and 6pt lines).
+    let rtl_shift = if modern && rtl && !t.rows.is_empty() { outer_half(first_row_cell(last_ci).left) } else { 0.0 };
+    let (rtl_start_shift, rtl_end_shift) = if in_cell { (0.0, rtl_shift) } else { (rtl_shift, 0.0) };
     // The reading view fits the table into what the start offset leaves of the column, mirrored or not (#7988).
     // Keep at least half the fitted width so the position clamp can reduce an excessive indent (#8063).
     let room = (avail - start_offset.max(0.0)).max(acc.min(avail) / 2.0).max(1.0);
@@ -757,11 +800,17 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
         total = room;
     }
     let x = match (t.props.align, rtl) {
+        // Word 2013+ centres a table halfway between where it stands start- and end-aligned: for a
+        // left-to-right table that centres its outer edges, its borders' outer halves included
+        // (measured in Word for Windows, a percentage or a width in points, unequal lines, at the
+        // top level and in a cell).
+        (Some(Align::Center), false) if new_borders => (avail - total + start_half - end_half) / 2.0,
+        (Some(Align::Center), true) if new_borders => (avail - total - start_half - rtl_start_shift + rtl_end_shift) / 2.0,
         (Some(Align::Center), _) => (avail - total) / 2.0,
         // End alignment: the right margin, or the left one in a right-to-left table.
-        (Some(Align::Right), false) => avail - total,
-        (Some(Align::Right), true) => 0.0,
-        (_, true) => avail - total - start_offset,
+        (Some(Align::Right), false) => avail - total - end_offset,
+        (Some(Align::Right), true) => rtl_end_offset + rtl_end_shift,
+        (_, true) => avail - total - start_offset - rtl_start_shift,
         (_, false) => start_offset,
     };
     // The reading view has no margin to hang a negative indent into: keep the table inside the column (#8020).
