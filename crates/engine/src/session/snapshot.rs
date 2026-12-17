@@ -19,10 +19,13 @@ impl Session {
         self.doc.ensure_nonempty();
         self.password = None;
         self.file_name = None;
+        // The file the old document was read from or saved to is not this one's (file.open stamps its own).
+        self.disk_stamp = None;
         // The old document's equation is gone: its editing session cannot carry over.
         self.math = None;
         self.sel = Selection::caret(self.doc.start_of(StoryRef::Body));
         self.pending = None;
+        self.pending_at = None;
         self.typing = None;
         self.also_selected.clear();
         self.member = None;
@@ -32,6 +35,7 @@ impl Session {
         self.edit_marks.clear();
         self.new_header_parts.clear();
         self.hf_return = None;
+        self.hf_section = None;
         self.go_back_step = 0;
         self.view.outline.collapsed.clear();
         self.view.follow_prefs(&self.prefs);
@@ -51,7 +55,7 @@ impl Session {
     /// A snapshot to put back with [`Session::restore`], for a caller that runs a command and
     /// may want to take it back without a trace (cheap: the document's blocks are shared).
     ///
-    /// Covered: `doc`, `sel`, the undo stack (its length, and its oldest steps when it is near
+    /// Covered: `doc`, `sel`, `pending` with `pending_at`, the undo stack (its length, and its oldest steps when it is near
     /// the limit), `redo`, the open typing group, the pending `join_next_undo`,
     /// `join_next_equation_edit` and body replacement promises, whether the typing group has a
     /// step of its own, and `dirty`. `rev`,
@@ -71,21 +75,31 @@ impl Session {
             doc,
             sel,
             view: _,
-            pending: _,
+            pending,
+            pending_at,
             last_highlight: _,
             path: _,
+            // How the file looked when read or saved: like the file path, not an edit.
+            disk_stamp: _,
             file_name: _,
             // The custom dictionary file, like the file path: host wiring, not an edit.
             user_dict_path: _,
+            // Host wiring, like the dictionary file.
+            normal_store: _,
+            // Written or dropped before `run` returns.
+            pending_template: _,
+            run_depth: _,
+            default_user_dict_path: _,
             dirty,
             clipboard: _,
+            clipboard_styles: _,
             // Like the clipboard: what the next paste can make a move of.
             pending_move: _,
             clipboard_text: _,
             clipboard_html: _,
             clipboard_rtf: _,
             clip_history: _,
-            find: _,
+            find,
             goal_x: _,
             page_hint: _,
             registry: _,
@@ -97,8 +111,9 @@ impl Session {
             // Headers just created to edit: closing checks they still exist and are empty.
             new_header_parts: _,
             hf_return: _,
+            hf_section: _,
             // Which navigated style change Accept/Reject acts on: it checks the selection itself.
-            review_style: _,
+            review_target: _,
             history,
             undo_evicted,
             redo,
@@ -110,6 +125,7 @@ impl Session {
             autocap: _,
             rev: _,
             protect_facts: _,
+            format_state: _,
             cache: _,
             layout: _,
             // The word being typed, like `column`: valid only while `sel` is where typing left it.
@@ -151,15 +167,19 @@ impl Session {
             prefs: _,
             system_region: _,
             keymap: _,
+            // Derived from `document_id` and `rev`: rebuilt on the next read, not an edit.
+            findings: _,
             ribbon: _,
             // A preference for new documents, like `prefs`: not part of this document.
             editing_lang: _,
             // Equation editing mode, like `view`: not part of the document or its history.
             math: _,
+            math_left: _,
             math_latex: _,
             math_normal_text: _,
             // The save password, like the file path: not an edit to the document.
             password: _,
+            password_rev: _,
             #[cfg(not(target_arch = "wasm32"))]
                 recovery: _,
             #[cfg(not(target_arch = "wasm32"))]
@@ -174,14 +194,19 @@ impl Session {
             // Go Back's places, like the caret history: not part of the document.
             edit_marks: _,
             go_back_step: _,
+            edit_after: _,
         } = self;
         let head = if history.len() + SNAPSHOT_HEAD > MAX_UNDO { history.iter().take(SNAPSHOT_HEAD).cloned().collect() } else { Vec::new() };
+        let tail = history.last().cloned();
         EditSnapshot {
             doc: doc.clone(),
             sel: sel.clone(),
+            pending: pending.clone(),
+            pending_at: pending_at.clone(),
             history_len: history.len(),
             evicted: *undo_evicted,
             head,
+            tail,
             redo: redo.clone(),
             typing_open: *typing_open,
             join_next: *join_next,
@@ -190,19 +215,23 @@ impl Session {
             join_anchor: *join_anchor,
             dirty: *dirty,
             ime_body_epoch: *ime_body_epoch,
+            find: find.clone(),
         }
     }
 
     /// Put a snapshot back: the commands run since leave no trace in the document, the
-    /// selection or undo/redo (undo steps the limit pushed out meanwhile come back). The layout
+    /// selection, the formatting waiting at the caret or undo/redo (undo steps the limit pushed out meanwhile come back). The layout
     /// is recomputed.
     pub fn restore(&mut self, snap: EditSnapshot) {
         let EditSnapshot {
             doc,
             sel,
+            pending,
+            pending_at,
             history_len,
             evicted,
             head,
+            tail,
             redo,
             typing_open,
             join_next,
@@ -211,6 +240,7 @@ impl Session {
             join_anchor,
             dirty,
             ime_body_epoch,
+            find,
         } = snap;
         let gone = usize::try_from(self.undo_evicted.saturating_sub(evicted)).unwrap_or(usize::MAX);
         if gone > 0 {
@@ -221,15 +251,23 @@ impl Session {
         self.autocap = None;
         self.doc = doc;
         self.sel = sel;
+        self.pending = pending;
+        self.pending_at = pending_at;
         self.also_selected.clear();
         self.member = None;
         self.history.truncate(history_len);
+        if self.history.len() == history_len
+            && let (Some(last), Some(tail)) = (self.history.last_mut(), tail)
+        {
+            *last = tail;
+        }
         self.redo = redo;
         self.typing_open = typing_open;
         self.join_next = join_next;
         self.equation_join_next = equation_join_next;
         self.ime_text_join = ime_text_join;
         self.ime_body_epoch = ime_body_epoch;
+        self.find = find;
         self.join_anchor = join_anchor;
         self.touch();
         self.dirty = dirty;
@@ -269,6 +307,11 @@ impl Session {
     /// command cached at the revision it touched to is dropped: that number comes round again
     /// with the next edit, for a different document.
     pub(super) fn restore_rev(&mut self, rev: u64) {
+        // A rejected handler can cache matches before its edit commits a new revision.
+        // Restoring the document must invalidate those matches even when `rev` is unchanged.
+        if let Some((r, _)) = &mut self.find.results_revision {
+            *r = rev.wrapping_sub(1);
+        }
         if self.rev == rev {
             return;
         }
@@ -284,6 +327,10 @@ impl Session {
         let facts = self.protect_facts.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
         if facts.as_ref().is_some_and(|((_, r, _), _)| *r != rev) {
             *facts = None;
+        }
+        let format_state = self.format_state.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if format_state.as_ref().is_some_and(|c| c.rev() != rev) {
+            *format_state = None;
         }
     }
 
