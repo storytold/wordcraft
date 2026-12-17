@@ -25,6 +25,7 @@
 //! its own; a press in a text box member's text puts the caret there. The canvas itself is
 //! picked where no member is.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use craft::behavior::geometry::{BoxAllow, BoxRules, BoxState, ScaleRule, SnapKind, SnapOptions, SnapSuspend, SnapTarget};
@@ -70,9 +71,12 @@ struct Drop {
 
 /// The object drawn alone over its rotated bounds, made once a move starts.
 struct Preview {
-    /// The bits of the pixels-per-page-point it was drawn at, which with the object names its texture.
+    /// The pixels-per-page-point bits used by the turn preview cache.
     scale_bits: u32,
     image: Arc<egui::ColorImage>,
+    /// The drag's own texture, loaded on the first paint and freed with the gesture, so turned
+    /// objects (whose pixels differ at each start) leave nothing in the shared cache.
+    texture: RefCell<Option<egui::TextureHandle>>,
 }
 
 /// The object the frame's turn handle is turning: its pixels, drawn once, turned live by the box's angle.
@@ -564,7 +568,7 @@ impl ObjectGesture {
             || (mods.cmd && mods.shift && wordcraft_engine::cmd::objects::picked_objects(&app.session).contains(&object.pos()));
         let shift_only = mods.shift && !mods.cmd;
         if adding && selected(app).is_some() && (shift_only || !again) {
-            let _ = app.run("select.addObject", json!({"pos": object.pos()}));
+            let _ = app.run_keep_view("select.addObject", json!({"pos": object.pos()}));
             return Some(Self::inert());
         }
         // While editing a header/footer, a click on its Behind Text picture where no header/footer
@@ -582,7 +586,8 @@ impl ObjectGesture {
         }
         let pos = object.pos();
         let end = Pos { off: pos.off + OBJ.len_utf8(), ..pos.clone() };
-        let _ = app.run("select.range", json!({"anchor": pos, "focus": end}));
+        // Under the pointer, so in view: the selection is not followed like a caret (#5602).
+        let _ = app.run_keep_view("select.range", json!({"anchor": pos, "focus": end}));
         // A header/footer picture repeats on every page: select the copy clicked, as `select_at` does.
         app.session.page_hint = object.page;
         if selected(app).is_none() {
@@ -604,7 +609,7 @@ impl ObjectGesture {
         if self.pending_behind {
             let pos = object.pos();
             let end = Pos { off: pos.off + OBJ.len_utf8(), ..pos.clone() };
-            let _ = app.run("select.range", json!({"anchor": pos, "focus": end}));
+            let _ = app.run_keep_view("select.range", json!({"anchor": pos, "focus": end}));
             // The text click path has been tracking the pointer until it became a drag.
             app.canvas.cancel_text_drag();
             self.pending_behind = false;
@@ -704,7 +709,11 @@ impl ObjectGesture {
         if let (Some(pv), Some(ctx)) = (&self.preview, app.ctx.as_ref())
             && let Some(pp) = placed(body, self.to_page)
         {
-            let tex = TextureCache::texture(ctx, ("object-drag", object.pos(), pv.scale_bits), || (*pv.image).clone());
+            let tex = pv
+                .texture
+                .borrow_mut()
+                .get_or_insert_with(|| ctx.load_texture("object-drag", (*pv.image).clone(), egui::TextureOptions::LINEAR))
+                .id();
             // A turned object's pixels fill its rotated bounds, which move with it.
             let r = preview_bounds(object);
             let moved = wordcraft_geom::Rect::new(r.x + self.rect.x - self.start.x, r.y + self.rect.y - self.start.y, r.w, r.h);
@@ -729,7 +738,9 @@ impl ObjectGesture {
         let o = grab_at(app, layout, body, at)?;
         let (pp, x, y) = page_at(body, layout, at)?;
         let in_member_text = o.member.is_some() && in_text(&o, x, y, edge_of(pp));
-        let icon = if in_member_text && !fixed(app, &o) {
+        let icon = if mods.cmd && !mods.shift && object_link(app, &o).is_some() {
+            CursorIcon::PointingHand
+        } else if in_member_text && !fixed(app, &o) {
             CursorIcon::Text
         } else if fixed(app, &o) || size_only(app, &o) {
             CursorIcon::Default
@@ -758,8 +769,8 @@ fn press_member(app: &mut WordApp, layout: &DocLayout, body: &PageBody, at: Pos2
     }
     let pos = object.pos();
     let end = Pos { off: pos.off + OBJ.len_utf8(), ..pos.clone() };
-    let _ = app.run("select.range", json!({"anchor": pos, "focus": end}));
-    if app.run("select.member", json!({"index": index})).is_err() {
+    let _ = app.run_keep_view("select.range", json!({"anchor": pos, "focus": end}));
+    if app.run_keep_view("select.member", json!({"index": index})).is_err() {
         return Some(ObjectGesture::inert());
     }
     ObjectGesture::start(body, object, at)
@@ -911,7 +922,10 @@ pub fn select_at(app: &mut WordApp, layout: &DocLayout, body: &PageBody, at: Pos
     // Already selected (alone or among several picked for Group): keep the selection.
     if !wordcraft_engine::cmd::objects::picked_objects(&app.session).contains(&pos) {
         let end = Pos { off: pos.off + OBJ.len_utf8(), ..pos.clone() };
-        let _ = app.run("select.range", json!({"anchor": pos, "focus": end}));
+        // The object is under the pointer, so it is in view: following the new selection would
+        // scroll a picture taller than the window, or one partly off its edge, as it is clicked
+        // (#5602).
+        let _ = app.run_keep_view("select.range", json!({"anchor": pos, "focus": end}));
     }
     // A header/footer picture repeats on every page: its frame belongs on the page clicked, not
     // the one last edited.
@@ -1041,8 +1055,9 @@ fn preview(app: &WordApp, layout: &DocLayout, o: &ObjectHit, scale: f32, body: &
         return None;
     }
     let size = [img.width as usize, img.height as usize];
-    let image = egui::ColorImage::from_rgba_unmultiplied(size, &img.to_straight());
-    Some(Preview { scale_bits: px.to_bits(), image: Arc::new(image) })
+    let pixels = img.to_straight();
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
+    Some(Preview { scale_bits: px.to_bits(), image: Arc::new(image), texture: RefCell::new(None) })
 }
 
 /// Commit a finished move as one command.

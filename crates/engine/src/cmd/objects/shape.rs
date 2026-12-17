@@ -98,7 +98,8 @@ pub(super) fn link_text_box(s: &mut Session, v: &Value) -> CmdResult {
     if s.doc.text_box_chains().iter().any(|c| c.iter().skip(1).any(|id| *id == to)) {
         return Err(CmdError::Failed("another text box already links to that one".into()));
     }
-    if !s.doc.plain_text(StoryRef::Part(to)).trim().is_empty() {
+    // Linking hides the destination's own blocks while it shows overflow from the chain.
+    if !s.doc.story_is_empty(StoryRef::Part(to)) {
         return Err(CmdError::Failed("the text box to link to must be empty".into()));
     }
     if let Some(p) = s.doc.parts.get_mut(&from) {
