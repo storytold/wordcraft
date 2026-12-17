@@ -71,8 +71,8 @@ pub(crate) fn footer_table_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapAre
     areas
 }
 
-/// The room a table in the text needs to start on a page: its repeated header rows and the least
-/// room its first row can start in (whole, or the part of it that splits off). A paragraph kept
+/// The room a table in the text needs to start after a paragraph: its own space above, its repeated
+/// header rows and the room its first row can start in (whole, or the part that splits off). A paragraph kept
 /// with the table goes over with it when that much is not left, as in Word.
 /// Before Word 2013 layout (compatibility mode 15) the header rows may stay alone at the foot of a
 /// page, so the paragraph keeps with them only.
@@ -101,7 +101,8 @@ fn start_need_from_layout(
     headers: usize,
     legacy_headers_only: bool,
 ) -> f32 {
-    let head: f32 = tl.rows.iter().take(headers).map(|r| r.height).sum();
+    // The kept paragraph precedes the table, so the table isn't at the top of the page (#8395).
+    let head = table_space(t.props.space_before) + tl.rows.iter().take(headers).map(|r| r.height).sum::<f32>();
     if legacy_headers_only {
         // With the border below the last of them, as `place_table` places them.
         return head + tl.rows.get(headers - 1).map_or(0.0, |r| r.edge);
@@ -301,8 +302,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         tl.x = float_table_x(pb, tl.width, &f, legacy, ctx.mirror) - pb.col_x();
     }
     // Its own space above (ODT), not at the top of a page.
-    if let Some(s) = t.props.space_before.filter(|s| s.is_finite() && *s > 0.0 && !pb.at_top()) {
-        pb.y += s.min(MAX_TABLE_SPACE);
+    if !pb.at_top() {
+        pb.y += table_space(t.props.space_before);
     }
     let inline = t.props.float.is_none() && !pb.web;
     let mut remaining: f64 = tl.rows.iter().map(|r| f64::from(r.height)).sum();
@@ -394,6 +395,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let fits_band = || {
                 header_bottom <= headers + room + 0.01
                     && t.rows.get(ri).is_some_and(|r| row_can_start(ctx.doc, r, row, room, pb.bottom - top - headers, true))
+                    && !kept_next_cannot_start(ri, room, pb.bottom - top - headers, true)
             };
             if advances_left == 0 || unobstructed_top || fits_band() {
                 return (x, bottom);
@@ -488,8 +490,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     };
     let align_merge = |ctx: &mut Ctx, ri, room: f32| tl.align_row_in(ctx, t, &[block as u32], ri, room.max(0.0));
     // Like Word, repeated header rows don't stay alone at the bottom of a page: when the first row
-    // after them can't start under them there, the table starts on the next page. Before Word
-    // 2013 layout (compatibility mode 15) they do (measured in modes 12 and 14).
+    // after them can't start under them there, or starts there but moves on with the rows it is
+    // kept with (#6870), the table starts on the next page. Before Word 2013 layout
+    // (compatibility mode 15) they do (measured in modes 12 and 14).
     let first = header_rows.len();
     if !header_rows.is_empty()
         && ctx.doc.settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT
@@ -506,9 +509,16 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         };
         let row_cannot_start =
             row.height + row.edge > room + 0.01 && (short_of_min(first, room) || !(splittable && split_keeping_nested(ctx.doc, row, room).is_some()));
-        if merge_overflows || row_cannot_start {
+        let kept_rows_move_on = !pb.web
+            && row.height + row.edge <= room + 0.01
+            && kept_next_cannot_start(first, room, pb.bottom - body_top - repeated_height, fragment_bottom < pb.bottom);
+        if merge_overflows || row_cannot_start || kept_rows_move_on {
             let height = bound(remaining) - repeated_height;
-            if let Some(start) = resume_here(ctx, pb, (fragment_bottom, x), (first, row), height, repeated_height) {
+            let resumed = resume_here(ctx, pb, (fragment_bottom, x), (first, row), height, repeated_height).filter(|start| {
+                let room = pb.bottom.min(start.bottom) - start.top - repeated_height;
+                !kept_next_cannot_start(first, room, pb.bottom - body_top - repeated_height, true)
+            });
+            if let Some(start) = resumed {
                 pb.y = start.top;
                 fragment_bottom = start.bottom;
             } else {
@@ -616,14 +626,16 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         remaining -= f64::from(row.height);
     }
     // Its own space below (ODT).
-    if let Some(s) = t.props.space_after.filter(|s| s.is_finite() && *s > 0.0) {
-        pb.y += s.min(MAX_TABLE_SPACE);
-    }
+    pb.y += table_space(t.props.space_after);
 }
 
 /// The most space a table's own space above or below can add, points (22 inches, Word's
 /// largest paragraph spacing).
 const MAX_TABLE_SPACE: f32 = 1584.0;
+
+fn table_space(space: Option<f32>) -> f32 {
+    space.filter(|s| s.is_finite() && *s > 0.0).map_or(0.0, |s| s.min(MAX_TABLE_SPACE))
+}
 
 /// Place floating table `tl` (`w:tblpPr`): at its own position, which takes no room in the text
 /// flow; the text after it wraps around it.

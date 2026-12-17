@@ -174,9 +174,7 @@ pub(crate) fn delete_selection_effect(s: &mut Session) -> Result<SelectionDelete
     if a == b {
         return Ok(SelectionDelete { at: a, content_changed: false, state_changed: false });
     }
-    if canvas::selected_member(s).is_some() {
-        return Err(CmdError::Disabled("a shape inside a drawing canvas is selected".into()));
-    }
+    canvas::check_member_replacement(s)?;
     controls::check_delete(s, &a, &b)?;
     let effect = if s.doc.settings.track_changes {
         if !track_delete_would_change(s, &a, &b) {
@@ -360,6 +358,18 @@ pub(crate) struct InsertEffect {
 /// Insert typed text at the caret (replacing the selection), with pending formatting and track changes.
 pub fn type_text(s: &mut Session, text: &str) -> Result<(), CmdError> {
     insert_text(s, text, true, None, Pasting::default()).map(|_| ())
+}
+
+/// Type a page break. In the main text it gets a paragraph of its own, as in Word: the paragraph
+/// is split before and after it, and the caret goes on at the top of the next page. At the start
+/// of a paragraph there is nothing to split off before it. In a table cell, where a break starts
+/// no page, and in a one-line control, which refuses Enter, it stays inside the paragraph.
+pub fn type_page_break(s: &mut Session) -> Result<(), CmdError> {
+    let (at, _) = s.sel.ordered();
+    if at.story != StoryRef::Body || at.path.depth() != 0 || controls::refuses_paragraph(s) {
+        return type_text(s, "\u{000C}");
+    }
+    type_text(s, if at.off == 0 { "\u{000C}\r" } else { "\r\u{000C}\r" })
 }
 
 /// [`type_text`] with the effect the insertion had.

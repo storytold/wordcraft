@@ -221,9 +221,13 @@ fn system_region() -> wordcraft_engine::Region {
 }
 
 /// The body text for `text`: the plain-text export, so list items keep their bullet or number label.
+/// A page or column break prints as a line end, not as the control character a saved file holds.
 fn listed_text(doc: &wordcraft_doc::Document) -> Result<String, String> {
     let bytes = wordcraft_engine::io::save_bytes("out.txt", doc)?;
-    Ok(String::from_utf8_lossy(&bytes).replace("\r\n", "\n"))
+    let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+    // A form feed that starts a line follows a line end already (or starts the text), so it adds none.
+    let text = text.strip_prefix('\u{000C}').unwrap_or(&text).replace("\n\u{000C}", "\n");
+    Ok(text.replace(['\u{000C}', '\u{000E}'], "\n"))
 }
 
 /// `--author NAME`: the author recorded on tracked changes and comments (`file.setAuthor`).
@@ -240,6 +244,9 @@ fn headless_mcp(
     author: Option<&str>,
 ) -> Result<wordcraft_mcp::Headless, String> {
     let mut headless = wordcraft_mcp::Headless::default().with_automation_roots(Some(roots));
+    // The CLI's region, as every other headless session has it, so the first document and `file.new` share its paper (#4728).
+    headless.session.system_region = system_region();
+    headless.session.doc = headless.session.normal_document();
     if let Some(name) = author {
         set_author(&mut headless.session, name)?;
     }
@@ -1030,6 +1037,7 @@ fn run_mcp(rest: &[String]) -> Result<(), Failure> {
             config.bind_roots = !flag;
             config.when_closed = when_closed;
             config.author = author;
+            config.system_region = Some(system_region());
             config.launch = std::env::current_exe().ok().and_then(|exe| wordcraft_mcp::live::launcher(&exe));
             let while_on = if flag { "AI agents are on in ArtCraft Launcher" } else { "File › Options › Agents lets AI agents use it" };
             eprintln!(

@@ -734,6 +734,31 @@ fn an_armed_format_painter_changes_the_pointer() {
     h.state_mut().run("edit.formatPainter", json!({})).unwrap();
     let bar = cursor_after(&mut h, None, over_bar);
     assert!(matches!(bar, None | Some(Cursor::System(CursorIcon::Default))), "the selection bar keeps its arrow: {bar:?}");
+
+    // A held drag keeps the pointer it started with when it leaves the paper (#8434).
+    let beside = page_to_screen(h.state_mut(), c.page, -40.0, c.top + c.height / 2.0).expect("beside the page");
+    let drag_off = |h: &mut H, from: Pos2| {
+        use crate::table_resize::tests::button;
+        h.event(egui::Event::PointerMoved(from));
+        h.app_frame();
+        button(h, from, true);
+        h.app_frame();
+        let held = cursor_after(h, None, beside);
+        assert!(h.state().canvas.drag_selecting());
+        button(h, beside, false);
+        h.app_frame();
+        assert!(!h.state().canvas.drag_selecting());
+        held
+    };
+    assert_eq!(drag_off(&mut h, over_text), Some(Cursor::System(CursorIcon::Copy)));
+    for armed in [false, true] {
+        if armed {
+            h.state_mut().run("edit.formatPainter", json!({})).unwrap();
+        }
+        assert_eq!(h.state().session.painter.is_some(), armed);
+        let line = drag_off(&mut h, over_bar);
+        assert!(matches!(line, None | Some(Cursor::System(CursorIcon::Default))), "selection bar drag, armed={armed}: {line:?}");
+    }
 }
 
 /// The text pointer shows over the paper only: the grey beside a page keeps the arrow.
@@ -1476,9 +1501,9 @@ fn holding_command_over_a_link_shows_the_hand_cursor() {
 fn hiding_white_space_stacks_page_bands_and_keeps_hit_testing() {
     use egui::{Event, PointerButton};
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    // Page breaks inside one paragraph, as an opened file can have them; a typed one gets a paragraph of its own (#3403).
     for _ in 0..2 {
-        a.run("text.insert", json!({"text": "Page text"})).unwrap();
-        a.run("layout.break", json!({"kind": "page"})).unwrap();
+        a.run("text.insert", json!({"text": "Page text\u{000C}"})).unwrap();
     }
     a.run("text.insert", json!({"text": "Last page"})).unwrap();
     a.run("view.commentsPane", json!({"value": false})).unwrap();
