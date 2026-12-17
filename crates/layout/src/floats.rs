@@ -558,6 +558,12 @@ impl AnchoredFloat {
     pub(crate) fn new(rect: Rect) -> Self {
         Self { rect, pushed_origin: None }
     }
+
+    /// Move it up by `dy`, with the paragraph it was placed from.
+    pub(crate) fn lift(&mut self, dy: f32) {
+        self.rect.y -= dy;
+        self.pushed_origin = self.pushed_origin.map(|o| o - dy);
+    }
 }
 
 /// [`anchor_floats`], leaving out the floats in `late` (in order).

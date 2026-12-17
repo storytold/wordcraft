@@ -890,8 +890,17 @@ impl<'a> Flow<'a> {
             && let Some(first) = self.pl.lines.get(l0)
         {
             let clamped = y.min((page.h - first.height).max(frame.margin_top.abs()));
-            // Floats and late floats are placed from the paragraph's top: move it up with the text.
-            self.anchor_y -= y - clamped;
+            // Floats and late floats are placed from the paragraph's top: move it up with the text,
+            // and so the floats already placed from it (a paragraph's first piece) and their wrap
+            // areas, which `rel` and the lines were laid out relative to.
+            let lift = y - clamped;
+            self.anchor_y -= lift;
+            if l0 == 0 && lift > 0.0 {
+                self.float_rects.values_mut().for_each(|f| f.lift(lift));
+                for area in pb.excl.iter_mut().skip(self.excl_mark.max(pb.seeded)) {
+                    area.0.y -= lift;
+                }
+            }
             y = clamped;
         }
         // Notes that no longer fit below the text (a long one, or the rest of one continued from
