@@ -1808,7 +1808,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
 }
 
 /// Horizontal rules of a merge's edge moved to `y`.
-fn at_y(items: &[Placed], y: f32) -> Vec<Placed> {
+pub(crate) fn at_y(items: &[Placed], y: f32) -> Vec<Placed> {
     items
         .iter()
         .map(
@@ -1824,7 +1824,7 @@ fn at_y(items: &[Placed], y: f32) -> Vec<Placed> {
 }
 
 /// Shorten a merge's continuation backgrounds by the height removed from its first row.
-fn shorter(items: &[Placed], by: f32) -> Vec<Placed> {
+pub(crate) fn shorter(items: &[Placed], by: f32) -> Vec<Placed> {
     let shorten = |rect: &Rect| Rect::new(rect.x, rect.y, rect.w, rect.h - by);
     items
         .iter()
