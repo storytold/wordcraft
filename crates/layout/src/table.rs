@@ -1937,15 +1937,27 @@ fn rest_height(row: &RowLayout, cut: f32, ends: &[Option<f32>], moved: &[f32], s
     need.clamp(4.0, if merged { full } else { full.max(least) })
 }
 
-/// Moves what ends at `from` in a row's `items` (its cells, shading and borders) up to `to`.
-fn end_at(items: &mut [Placed], from: f32, to: f32) {
+/// Moves what ends at `from` in a row's `items` (its cells, shading and borders) up to `to`. A cell's background
+/// picture is laid out again in what is left of the cell from its picture in `pictures`, as LibreOffice Writer draws
+/// the part of a cell on a page.
+fn end_at(items: &mut [Placed], from: f32, to: f32, pictures: &[CellBackground]) {
     if to >= from {
         return;
     }
     let ends = |y: f32| (y - from).abs() < 0.01;
     for it in items {
         match it {
-            Placed::Fill { rect, .. } | Placed::Cell { rect, .. } | Placed::Clip { rect, .. } if ends(rect.bottom()) => {
+            Placed::Clip { rect, items: images, .. } if ends(rect.bottom()) => {
+                rect.h = (to - rect.y).max(0.0);
+                let source =
+                    images.iter().find_map(|p| if let Placed::Image { story, path, .. } = p { Some((*story, path.0.clone())) } else { None });
+                if let Some(background) = CellBackground::of(pictures, rect, false)
+                    && let Some((story, path)) = source
+                {
+                    *images = cell_picture(&background.picture, *rect, story, &path);
+                }
+            }
+            Placed::Fill { rect, .. } | Placed::Cell { rect, .. } if ends(rect.bottom()) => {
                 rect.h = (to - rect.y).max(0.0);
             }
             Placed::Rule { y0, y1, .. } => {
@@ -1973,7 +1985,7 @@ pub(crate) fn kept_to_page(row: &RowLayout, room: f32) -> Option<RowLayout> {
         return None;
     }
     let mut items = row.items.clone();
-    end_at(&mut items, row.height, to);
+    end_at(&mut items, row.height, to, &row.merge.pictures);
     Some(RowLayout {
         height: to,
         items,
@@ -2317,7 +2329,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
         parts.push(CellPart { top: c.top, items: start..b.len(), content, end: end.map(|e| e - shift), align: None });
     }
     // What ran to the cut ends with the part.
-    end_at(&mut a, cut, part);
+    end_at(&mut a, cut, part, &row.merge.pictures);
     // The part left on the page is placed and never split again.
     Some((
         RowLayout {

@@ -871,3 +871,45 @@ fn a_cells_picture_split_over_pages_is_laid_out_in_its_part_where_the_row_opens_
         );
     }
 }
+
+#[test]
+fn a_split_cells_picture_is_laid_out_in_the_part_left_on_the_page() {
+    // A cell with margins and borders splits over two pages; the part left on page 1 ends below its last line, above
+    // the page's bottom. As LibreOffice Writer 26.8 draws the part of a cell on a page, its background is laid out in
+    // the part: a stretched picture over all of it, a picture shown once at its bottom right at the part's bottom right.
+    use wordcraft_doc::props::{Border, Borders, CellPicture, PictureRepeat};
+    for (repeat, size, align) in [(PictureRepeat::Stretch, [30.0, 6.0], [0.0, 0.0]), (PictureRepeat::None, [30.0, 20.0], [1.0, 1.0])] {
+        let mut d = Document::from_text("");
+        let media = d.add_media(vec![0u8; 8], "png");
+        let mut t = Table::new(1, 1, 200.0);
+        t.props.style = None;
+        let cell = &mut t.rows[0].cells[0];
+        cell.props.margins = Some([12.0, 5.0, 12.0, 5.0]);
+        let edge = Some(Border::single(3.0));
+        cell.props.borders = Some(Borders { top: edge, bottom: edge, left: edge, right: edge, ..Default::default() });
+        cell.props.picture = Some(Box::new(CellPicture { media, size, repeat, align }));
+        cell.blocks = (0..35).map(|i| wordcraft_doc::para_block(Paragraph::with_text(&format!("Line {i}"), Default::default()))).collect();
+        d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+        let l = lay(&d);
+        assert!(l.pages.len() >= 2, "the row splits");
+        let (clip, images) = l.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Placed::Clip { rect, items, .. } => Some((
+                    *rect,
+                    items.iter().filter_map(|i| if let Placed::Image { rect, .. } = i { Some(*rect) } else { None }).collect::<Vec<_>>(),
+                )),
+                _ => None,
+            })
+            .expect("the picture");
+        assert_eq!(images.len(), 1, "{repeat:?}: {images:?}");
+        let image = images[0];
+        let (x, y) = (clip.x + (clip.w - size[0]) * align[0], clip.y + (clip.h - size[1]) * align[1]);
+        let (w, h) = if repeat == PictureRepeat::Stretch { (clip.w, clip.h) } else { (size[0], size[1]) };
+        assert!(
+            (image.x - x).abs() < 0.01 && (image.y - y).abs() < 0.01 && (image.w - w).abs() < 0.01 && (image.h - h).abs() < 0.01,
+            "{repeat:?}: {image:?} in {clip:?}"
+        );
+    }
+}
