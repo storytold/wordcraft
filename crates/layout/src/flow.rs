@@ -589,7 +589,7 @@ impl<'a> Flow<'a> {
 
     /// The space before the paragraph, after the one between it and the previous paragraph is
     /// settled: same-style contextual spacing removes it, or subtracts the previous paragraph's
-    /// after-space from the merged gap (ISO/IEC 29500-1 Â§17.3.1.9).
+    /// after-space from the merged gap (ISO/IEC 29500-1 Ã‚Â§17.3.1.9).
     fn gap_before(&self, ctx: &Ctx, pb: &mut PageBuilder, broke_before: bool) -> f32 {
         let mut before = self.pl.rp.space_before;
         let prev_para = pb.prev.clone();
@@ -1187,7 +1187,7 @@ impl<'a> Flow<'a> {
     }
 
     /// The first piece's lines end at `l1` on this page. Floats anchored past them, on the next
-    /// page, though [`anchor_floats`] thought they would fit here (footnotes, widow controlâ€¦),
+    /// page, though [`anchor_floats`] thought they would fit here (footnotes, widow controlÃ¢â‚¬Â¦),
     /// are held back after all, once; and those held back whose anchor came back once they were
     /// out of the way are placed here as before, with the text wrapping around them rather than
     /// over it (before the notes of these lines are kept: the wrap can push their references on).
@@ -1435,7 +1435,7 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
 }
 
 /// Whether `range` of `p`'s text holds nothing but zero-width markers (bookmarks, field and
-/// control boundariesâ€¦), or nothing at all: a line of them takes no room after a page break.
+/// control boundariesÃ¢â‚¬Â¦), or nothing at all: a line of them takes no room after a page break.
 pub(crate) fn only_markers(p: &Paragraph, range: std::ops::Range<usize>) -> bool {
     let Some(text) = p.text.get(range.clone()) else { return false };
     text.char_indices().all(|(i, c)| c == wordcraft_doc::para::OBJ && p.object_at(range.start + i).is_some_and(InlineObject::is_marker))
@@ -1592,11 +1592,10 @@ impl PrevGap {
     fn of(rp: &wordcraft_doc::resolve::ResolvedPara, listed: bool) -> Self {
         PrevGap { style: rp.style.clone(), contextual: rp.contextual_spacing, after: rp.space_after, after_auto: rp.after_auto, listed }
     }
-<<<<<<< HEAD
 }
 
 /// Settle the vertical spacing between `prev` and a following paragraph (`rp`, `listed`): returns
-/// `(after_kept, before_kept)` â€” how much of `prev.after` stays below the previous paragraph and
+/// `(after_kept, before_kept)` Ã¢â‚¬â€ how much of `prev.after` stays below the previous paragraph and
 /// how much of `before` is added before the next one.
 fn settle_gap(prev: &PrevGap, mut before: f32, rp: &wordcraft_doc::resolve::ResolvedPara, listed: bool, sum_spacing: bool) -> (f32, f32) {
     let mut after = prev.after;
@@ -1629,10 +1628,10 @@ fn settle_gap(prev: &PrevGap, mut before: f32, rp: &wordcraft_doc::resolve::Reso
 }
 
 /// The room the paragraphs after `block` need on the page for keep with next: enough of the
-/// next one to start there â€” its first line, two of its lines with widow/orphan control (it
+/// next one to start there Ã¢â‚¬â€ its first line, two of its lines with widow/orphan control (it
 /// doesn't leave a single line at the bottom of a page; it moves over whole instead), all three
 /// of a three-line one under that control (two would leave a widow), or all
-/// of it under keep lines together â€” or all of it and what it keeps with in turn when it is
+/// of it under keep lines together Ã¢â‚¬â€ or all of it and what it keeps with in turn when it is
 /// kept with the next too (a chain moves together in Word), to the end of the chain or `room`,
 /// whichever comes first: a chain taller than a page is not carried over (#6593). Word carries a
 /// kept heading over when the paragraph after it cannot start on the page (#966). `prev` is the
@@ -1957,6 +1956,26 @@ mod tests {
             let rp = ctx.resolve_spaced(&doc.body[0].as_para().unwrap().props);
             let gap = gap_after(ctx, 0, &rp, false);
             assert!(gap.abs() < 0.01, "the next paragraph's 10 pt before plus 20 pt top padding covers the 20 pt after: {gap}");
+        });
+    }
+
+    #[test]
+    fn the_gap_after_ignores_collapsed_hidden_padding() {
+        crate::test_fonts();
+        use wordcraft_doc::props::{Border, BorderStyle, Borders};
+        let mut doc = Document::from_text("Kept\nNext");
+        doc.settings.odf = Some(wordcraft_doc::OdfLayout::default());
+        doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.space_after = Some(20.0);
+        let next = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        next.text.clear();
+        next.runs.clear();
+        next.mark.hidden = Some(true);
+        let pad = Border { style: BorderStyle::None, width: 0.0, color: None, space: 20.0 };
+        next.props.borders = Some(Borders::box_(pad));
+        crate::pass::with_flow_page(&doc, |ctx, _| {
+            let rp = ctx.resolve_spaced(&doc.body[0].as_para().unwrap().props);
+            let gap = gap_after(ctx, 0, &rp, false);
+            assert!((gap - 20.0).abs() < 0.01, "hidden collapsed padding is not subtracted from the previous after: {gap}");
         });
     }
 
