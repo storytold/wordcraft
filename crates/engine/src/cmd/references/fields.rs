@@ -2,8 +2,8 @@ use crate::cmd::table_formula::{FormulaBookmarks, evaluate_field_with_bookmarks}
 
 use super::numbers::{body_bookmark_paths, para_numbers, ref_number};
 use super::properties::{
-    bookmark_ends_in_its_paragraph, bookmark_text, bookmark_text_at, count_text, date_picture, doc_property, doc_property_arg, new_property_value,
-    set_summary_property, summary_property, text_result,
+    all_bookmarks, bookmark_ends_in_its_paragraph, bookmark_spans_paragraphs_at, bookmark_text_at, count_text, date_picture, doc_property,
+    doc_property_arg, new_property_value, set_summary_property, summary_property, text_result,
 };
 use super::toc::{heading_style_level, update_toc};
 use super::{
@@ -302,7 +302,7 @@ pub const REFERENCE_NOT_FOUND: &str = "Error! Reference source not found.";
 fn ref_results(doc: &wordcraft_doc::Document, stored: &wordcraft_doc::Document, error: &str) -> Vec<FieldResult> {
     let mut out = Vec::new();
     let mut starts: std::collections::HashMap<String, Pos> = std::collections::HashMap::new();
-    for (name, start) in doc.bookmarks().into_iter().chain(part_bookmarks(doc)) {
+    for (name, start) in all_bookmarks(doc) {
         // The first of two bookmarks with one name, as `bookmark_text` takes.
         starts.entry(name).or_insert(start);
     }
@@ -329,24 +329,6 @@ fn ref_results(doc: &wordcraft_doc::Document, stored: &wordcraft_doc::Document, 
             });
             if let Some(r) = text.clone() {
                 out.push((StoryRef::Body, path.clone(), k, text_result(instr, r)));
-            }
-        }
-    }
-    out
-}
-
-/// The bookmarks outside the body (headers, footers, notes, comments and text boxes), in story
-/// order.
-fn part_bookmarks(doc: &wordcraft_doc::Document) -> Vec<(String, Pos)> {
-    let mut out = Vec::new();
-    for id in doc.parts.keys() {
-        let story = StoryRef::Part(*id);
-        for path in doc.para_paths(story) {
-            let Some(p) = doc.para(story, &path) else { continue };
-            for (off, o) in p.objects_with_offsets() {
-                if let InlineObject::BookmarkStart { name } = o {
-                    out.push((name.clone(), Pos { story, path: path.clone(), off }));
-                }
             }
         }
     }
@@ -464,6 +446,40 @@ fn bookmark_page_pos(doc: &wordcraft_doc::Document, name: &str, pos: Pos) -> Pos
     pos
 }
 
+/// The document's bookmarks as F9's REF and PAGEREF fields find them: the first of each name and
+/// the page it is on, looked up once for all the fields.
+struct BookmarkIndex {
+    starts: std::collections::HashMap<String, Pos>,
+    pages: std::collections::HashMap<String, (u32, NumFormat)>,
+}
+
+/// Every bookmark's start and page (the first of each name). A bookmark's page is measured where
+/// it is ([`bookmark_page_pos`]), or for a text box or note at its anchor in the body
+/// ([`body_anchors`]); a header, footer or comment's is page 1.
+fn bookmark_index(s: &mut Session) -> BookmarkIndex {
+    let formats = page_formats(s);
+    let anchors = body_anchors(&s.doc);
+    let mut index = BookmarkIndex { starts: Default::default(), pages: Default::default() };
+    let mut at: Vec<(String, Option<Pos>)> = Vec::new();
+    for (name, pos) in all_bookmarks(&s.doc) {
+        if index.starts.contains_key(&name) {
+            continue;
+        }
+        let page_pos = match pos.story {
+            StoryRef::Body => Some(bookmark_page_pos(&s.doc, &name, pos.clone())),
+            StoryRef::Part(id) => anchors.get(&id).cloned(),
+        };
+        index.starts.insert(name.clone(), pos);
+        at.push((name, page_pos));
+    }
+    let l = s.page_layout();
+    for (name, pos) in at {
+        let page = pos.and_then(|pos| page_at(&l, &formats, &pos)).map_or((1, NumFormat::Decimal), |(_, n, fmt)| (n, fmt));
+        index.pages.insert(name, page);
+    }
+    index
+}
+
 /// [`update_fields`], or with `all` the whole document: the body (with SEQ, citations and TOC) and
 /// every part story, wherever the caret is (what printing needs).
 pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
@@ -472,15 +488,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     if in_body {
         update_seq(s)?;
     }
-    let mut pages: std::collections::HashMap<String, (u32, NumFormat)> = Default::default();
-    let formats = page_formats(s);
-    let marks = s.doc.bookmarks();
-    for (name, pos) in marks {
-        let pos = bookmark_page_pos(&s.doc, &name, pos);
-        let l = s.page_layout();
-        let page_info = page_at(&l, &formats, &pos).map_or((1, NumFormat::Decimal), |(_, n, fmt)| (n, fmt));
-        pages.entry(name).or_insert(page_info);
-    }
+    let BookmarkIndex { starts, pages } = bookmark_index(s);
     let stories: Vec<StoryRef> =
         if all { std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k))).collect() } else { vec![caret_story] };
     // The document properties as the fields read and set them (`SUBJECT "New subject"`): a field
@@ -489,6 +497,9 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     // Build each body lookup once, only when a supported numeric REF needs it.
     let mut numbers = None;
     let mut bookmark_paths = None;
+    // Whether each REF target ends in a later paragraph, looked up once per bookmark: many REFs
+    // to one bookmark would otherwise walk its story each.
+    let mut spans: std::collections::HashMap<String, bool> = Default::default();
     let formula_bookmarks = FormulaBookmarks::default();
     let paths: Vec<(StoryRef, Path)> = stories.into_iter().flat_map(|st| s.doc.para_paths(st).into_iter().map(move |p| (st, p))).collect();
     // SET <name> "<text>" (ECMA-376 §17.16.5.58): the values it gives, which REF <name> shows; a
@@ -520,24 +531,9 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
             let name = wordcraft_layout::fields::field_name(instr);
             match name.as_str() {
                 "DATE" | "TIME" | "CREATEDATE" | "SAVEDATE" | "PRINTDATE" => {
-                    let lang = field_lang(&s.doc, p, k);
-                    let pic = date_picture(instr).unwrap_or_else(|| default_picture(&name, lang.as_deref()));
-                    let created = s.doc.core.created.trim();
-                    // CREATEDATE shows when the document was created (ECMA-376 §17.16.5.11). A new
-                    // document, never saved, has no creation date yet and saving stamps now. A
-                    // file opened without one, or with one that can't be read, keeps any result
-                    // it already has; when inserted with none, it shows today's date (the date
-                    // a save would stamp).
-                    let text = if name == "CREATEDATE"
-                        && let Some((unix, offset)) = created_at(created)
-                    {
-                        crate::cmd::insert::format_date_at_in(&pic, lang.as_deref(), unix, offset)
-                    } else if name != "CREATEDATE" || result.is_empty() || (created.is_empty() && s.path.is_none()) {
-                        crate::cmd::insert::format_date_in(&pic, lang.as_deref())
-                    } else {
-                        continue;
-                    };
-                    updates.push((k, text_result(instr, text)));
+                    if let Some(text) = date_field_result(s, p, k, &name, instr, result) {
+                        updates.push((k, text));
+                    }
                 }
                 "REF" | "PAGEREF" => {
                     let f = FieldCode::parse(instr);
@@ -553,11 +549,17 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
                             let from = (story == StoryRef::Body).then_some(&path);
                             let paths = bookmark_paths.get_or_insert_with(|| body_bookmark_paths(&s.doc));
                             paths.get(target).and_then(|tp| ref_number(numbers, tp, from, sw))
+                        } else if let Some(start) = starts.get(target) {
+                            // A bookmark ending in a later paragraph keeps the REF's result: Word
+                            // shows its paragraphs, which a one-paragraph result can't hold.
+                            if *spans.entry(target.to_string()).or_insert_with(|| bookmark_spans_paragraphs_at(&s.doc, target, start)) {
+                                None
+                            } else {
+                                bookmark_text_at(&s.doc, target, start)
+                            }
                         } else {
-                            bookmark_text(&s.doc, target).or_else(|| {
-                                let key = target.to_lowercase();
-                                set.get(&key).or_else(|| last_set.get(&key)).cloned()
-                            })
+                            let key = target.to_lowercase();
+                            set.get(&key).or_else(|| last_set.get(&key)).cloned()
                         }
                     } else if !has_switch(instr, 'p') {
                         pages.get(target).map(|(num, page_fmt)| {
@@ -642,6 +644,48 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     update_toc(s)
 }
 
+/// Where in the body each text box and note is anchored, for F9's PAGEREF (measured in Word for
+/// Windows): a text box's bookmarks are on the page of the box's anchor, a footnote's or
+/// endnote's on the page of its reference mark, a box or note inside another one taking the
+/// outer one's anchor. Headers, footers, comments and stories shown nowhere have none: Word's
+/// F9 puts page 1 for their bookmarks, even for a header first shown on a later page.
+fn body_anchors(doc: &wordcraft_doc::Document) -> std::collections::HashMap<u32, Pos> {
+    let mut out = std::collections::HashMap::new();
+    let mut todo: Vec<(u32, Pos)> = Vec::new();
+    let anchored = |o: &InlineObject| -> Vec<u32> {
+        let mut ids = o.text_boxes();
+        if let InlineObject::NoteRef { id, .. } = o {
+            ids.push(*id);
+        }
+        ids
+    };
+    for path in doc.para_paths(StoryRef::Body) {
+        let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
+        for (off, o) in p.objects_with_offsets() {
+            for id in anchored(o) {
+                todo.push((id, Pos { story: StoryRef::Body, path: path.clone(), off }));
+            }
+        }
+    }
+    // Breadth first, each story once: one shown twice, or inside itself, keeps its first anchor.
+    let mut k = 0;
+    while let Some((id, at)) = todo.get(k).cloned() {
+        k += 1;
+        if out.contains_key(&id) {
+            continue;
+        }
+        out.insert(id, at.clone());
+        let story = StoryRef::Part(id);
+        for path in doc.para_paths(story) {
+            let Some(p) = doc.para(story, &path) else { continue };
+            for o in &p.objects {
+                todo.extend(anchored(o).into_iter().map(|inner| (inner, at.clone())));
+            }
+        }
+    }
+    out
+}
+
 /// Refresh every unlocked `DATE` and `TIME` field to now, as Word does whenever it shows,
 /// prints or exports a document: a letter written from a template carries today's date, not the
 /// date the template was last saved (#1672).
@@ -705,6 +749,27 @@ fn created_at(stamp: &str) -> Option<(u64, i64)> {
     Some((u64::try_from(day.and_hms_opt(0, 0, 0)?.and_utc().timestamp()).ok()?, 0))
 }
 
+/// What F9 puts in the `DATE`, `TIME`, `CREATEDATE`, `SAVEDATE` or `PRINTDATE` field `name`
+/// at object `k` of `p` (its result now `result`); `None` keeps the result it has.
+fn date_field_result(s: &Session, p: &wordcraft_doc::Paragraph, k: usize, name: &str, instr: &str, result: &str) -> Option<String> {
+    let lang = field_lang(&s.doc, p, k);
+    let pic = date_picture(instr).unwrap_or_else(|| default_picture(name, lang.as_deref()));
+    let created = s.doc.core.created.trim();
+    // CREATEDATE shows when the document was created (ECMA-376 §17.16.5.11). A new document,
+    // never saved, has no creation date yet and saving stamps now. A file opened without one, or
+    // with one that can't be read, keeps any result it already has; when inserted with none, it
+    // shows today's date (the date a save would stamp).
+    let text = if name == "CREATEDATE"
+        && let Some((unix, offset)) = created_at(created)
+    {
+        crate::cmd::insert::format_date_at_in(&pic, lang.as_deref(), unix, offset)
+    } else if name != "CREATEDATE" || result.is_empty() || (created.is_empty() && s.path.is_none()) {
+        crate::cmd::insert::format_date_in(&pic, lang.as_deref())
+    } else {
+        return None;
+    };
+    Some(text_result(instr, text))
+}
 /// Word's default date or time picture when a field instruction carries no `\@` picture switch.
 fn default_picture(name: &str, lang: Option<&str>) -> String {
     if name == "TIME" { crate::cmd::insert::default_time_picture(lang).into() } else { crate::cmd::insert::default_date_picture(lang).into() }
