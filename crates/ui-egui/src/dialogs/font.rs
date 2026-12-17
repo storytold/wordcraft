@@ -506,7 +506,7 @@ impl WordForm for FontForm {
                     self.kern = Some(now);
                 }
                 Row::new().show(ui, |ui, _| {
-                    NumberField::new(Label::from(tl!("Points and above")), Bind::bound(&mut self.kern_at))
+                    NumberField::new(Label::from(crate::i18n::tc("kerningThreshold", "Points and above")), Bind::bound(&mut self.kern_at))
                         .unit_kind(UnitKind::Points)
                         .range(1.0..=1638.0)
                         .enabled(on)
