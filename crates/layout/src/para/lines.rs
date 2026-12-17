@@ -349,7 +349,31 @@ impl<'e> Breaker<'e> {
                     return (a, b.max(a + MIN_LINE_WIDTH), narrowed);
                 }
                 Err(below) if below > self.top && guard < 50 => {
-                    self.top = below;
+                    // With no room beside the object, square and top-and-bottom text starts at its
+                    // bottom, but tight and through text tries each line slot in turn (the grid of
+                    // lines above, one line pitch apart) and starts in the first that clears it or
+                    // fits (#6354). Any other object in the way (square, a table) keeps the jump
+                    // below. The pitch is `table_h`: the exact line height, else the estimated one.
+                    let pitch = self.table_h;
+                    let tight_only = pitch > 0.0
+                        && pitch.is_finite()
+                        && self
+                            .exclusions
+                            .iter()
+                            .filter(|e| e.intersects_row(self.top, self.est_h, self.table_h, lo, self.base_right))
+                            .all(|e| e.tight && !e.top_bottom && !e.table);
+                    if tight_only {
+                        // A tall object would need more steps than the guard allows: go straight
+                        // to the first slot at or below its bottom.
+                        let steps = ((below - self.top) / pitch - 1e-4).ceil().max(1.0);
+                        if steps > (50 - guard) as f32 {
+                            self.top += steps * pitch;
+                        } else {
+                            self.top += pitch;
+                        }
+                    } else {
+                        self.top = below;
+                    }
                     self.space_band = false;
                     guard += 1;
                 }

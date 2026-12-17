@@ -14703,6 +14703,44 @@ fn legacy_layout_ignores_the_distance_above_and_below_a_tight_object() {
     assert!(far.0 < near.0 && far.1 > near.1 + 10.0, "Square, mode 14: they do: {near:?} {far:?}");
 }
 
+/// #6354: with no room beside a column-wide object, Square text starts at its bottom, but Tight
+/// and Through text goes down the line grid above it, to the first slot at or below the bottom.
+#[test]
+fn tight_text_below_an_object_starts_on_a_line_slot() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Float, ShapeKind, Wrap};
+    // The tops of the lines of a column-wide rectangle `y` below the paragraph's top, `h` tall.
+    let tops = |wrap: Wrap, y: f32, h: f32| {
+        let float = Float { wrap, y, ..Default::default() };
+        let mut d = wrapped_shape_doc(ShapeKind::Rectangle, 468.0, h, float);
+        Arc::make_mut(&mut d.styles).default_chr.font = Some(WRAP_TEST_FONT.into());
+        d.settings.compat_mode = Some(15);
+        line_spans(&lay(&d)).iter().map(|l| l.0).collect::<Vec<_>>()
+    };
+    let y = 60.0;
+    let above = tops(Wrap::Square, y, 100.0).into_iter().filter(|t| *t < y).collect::<Vec<_>>();
+    assert!(above.len() >= 3, "{above:?}");
+    let pitch = above[2] - above[1];
+    let last = *above.last().unwrap();
+    for h in [100.0, 100.0 + pitch * 0.4, 100.0 + pitch * 0.9, 100.0 + pitch * 3.0 + 1.0] {
+        let bottom = y + h;
+        let first_below = |wrap| tops(wrap, y, h).into_iter().find(|t| *t >= last + pitch - 0.01 && *t > y).unwrap();
+        let square = first_below(Wrap::Square);
+        assert!((square - bottom).abs() < 0.5, "h {h}: square starts at the bottom {bottom}: {square}");
+        let slot = last + ((bottom - last) / pitch - 1e-3).ceil() * pitch;
+        for wrap in [Wrap::Tight, Wrap::Through] {
+            let tight = first_below(wrap);
+            assert!((tight - slot).abs() < 0.5, "h {h}, {wrap:?}: the first slot at or below {bottom} is {slot}: {tight}");
+        }
+    }
+    // An object taller than the stepping bound (50 lines) still ends on the grid.
+    let h = pitch * 70.0 + 3.0;
+    let bottom = y + h;
+    let tight = tops(Wrap::Tight, y, h).into_iter().find(|t| *t > y).unwrap();
+    let slot = last + ((bottom - last) / pitch - 1e-3).ceil() * pitch;
+    assert!((tight - slot).abs() < 0.5, "tall: the first slot below {bottom} is {slot}: {tight}");
+}
+
 #[test]
 fn tight_wrap_follows_an_ellipse() {
     crate::test_fonts();
