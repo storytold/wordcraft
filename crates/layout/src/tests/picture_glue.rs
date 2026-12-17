@@ -124,6 +124,18 @@ fn a_picture_with_only_a_height_is_glued_to_its_word() {
     assert_eq!(got, ["O_", "OTTTTT"], "{got:?}");
 }
 
+#[test]
+fn thai_after_a_full_width_picture_wraps_before_the_margin() {
+    // A picture as wide as the column, then Thai with no break after the picture (it is glued to
+    // the word): the Thai goes to the next line, as Latin text does, rather than past the margin.
+    assert_eq!(lines("ab", &[(0, 200.0, 20.0)], Some(200.0)), ["O", "TT"]);
+    let got = lines("กข", &[(0, 200.0, 20.0)], Some(200.0));
+    assert_eq!(got, ["O", "TT"], "{got:?}");
+    // When the picture and the Thai word fit together, they stay glued.
+    let got = lines(" กข", &[(0, 150.0, 20.0), (1, 40.0, 20.0)], Some(200.0));
+    assert_eq!(got, ["O_", "OTT"], "{got:?}");
+}
+
 /// Clusters from a pattern: `O` a 20x20 object, `w` a 20x0 one, `h` a 0x20 one, `z` a 0x0 one,
 /// `m` a marker, `T` text, `_` a space; every one a break opportunity to start with.
 fn clusters(pattern: &str) -> Vec<para::Cluster> {

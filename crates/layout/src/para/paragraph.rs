@@ -575,8 +575,10 @@ fn mark_break_opportunities(clusters: &mut [Cluster], bt: &BreakText, rp: &Resol
     let has_thai = !crate::kinsoku::thai_text_runs(&bt.text).is_empty();
     for c in clusters.iter_mut() {
         c.break_after = opps.contains(&c.end) || matches!(c.kind, ClKind::Object(_) | ClKind::Tab);
+        // An inline object takes one too: glued to the Thai word after it, it would otherwise
+        // leave that word's first cluster no place to wrap before and push it past the margin.
         c.emergency_break_after = has_thai
-            && matches!(c.kind, ClKind::Text | ClKind::Space)
+            && matches!(c.kind, ClKind::Text | ClKind::Space | ClKind::Object(_))
             && bt.to_visible(c.end).is_some_and(|i| crate::kinsoku::is_safe_line_break(&bt.text, i));
     }
     glue_objects(clusters);
