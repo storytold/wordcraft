@@ -192,7 +192,7 @@ config works across the suite) keep the agent to the folders you give it:
 - Every file a command reads must lie inside the **read root**: `open_document` and `file.open`,
   `file.newFromTemplate`, `insert.textFromFile` and `insert.object`, `insert.picture` and
   `picture.change` with a `path`, `mailings.recipients` with a `path` (csv, tsv, txt, xlsx, xlsm,
-  ods), `review.compare` (`path` and `original`, unless their bytes come as `data` and
+  ods), `review.compare` and `review.combine` (`path` and `original`, unless their bytes come as `data` and
   `originalData`, when they only name the documents and nothing is read), the templates and
   documents `tools.updateStyles`, `styles.organizer` and `styles.copyFrom` read, and the folders
   `file.options` takes (`dictionariesFolder`, `userTemplatesFolder`, `defaultFileLocation`). The
