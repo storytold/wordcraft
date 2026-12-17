@@ -803,3 +803,196 @@ fn a_click_below_a_floating_table_goes_to_the_text_not_its_cells() {
     s.run("caret.docEnd", &json!({})).unwrap();
     assert_eq!(s.sel.focus.path, after, "Ctrl+End");
 }
+/// A body table and separate header/footer tables share the same block path.
+fn header_table_session() -> (Session, StoryRef, StoryRef) {
+    use wordcraft_doc::{Block, Paragraph, PartKind, para_block};
+    let mut doc = Document::from_text("Body");
+    doc.insert_block(StoryRef::Body, &Path::top(0), Block::Table(Table::new(2, 2, 200.0))).unwrap();
+    let header = doc.add_part(
+        PartKind::Header,
+        vec![Block::Table(Table::new(2, 2, 200.0)).into(), para_block(Paragraph::with_text("Header end", Default::default()))],
+    );
+    let footer = doc.add_part(PartKind::Footer, vec![Block::Table(Table::new(2, 2, 200.0)).into()]);
+    doc.last_section.headers.default = Some(header);
+    doc.last_section.footers.default = Some(footer);
+    (Session::new(doc), StoryRef::Part(header), StoryRef::Part(footer))
+}
+
+fn story_cell(s: &mut Session, story: StoryRef, row: usize, cell: usize) -> Rect {
+    table_resize::story_cell_boxes(&s.layout(), 0, story).into_iter().find(|b| b.row == row && b.cell == cell).unwrap().rect
+}
+
+#[test]
+fn header_and_footer_table_pointer_controls_edit_their_own_story() {
+    let (mut s, header, footer) = header_table_session();
+    let path = Path::top(0);
+    let body = s.doc.table(StoryRef::Body, &path).unwrap().clone();
+    for story in [header, footer] {
+        s.sel = Selection::caret(s.doc.start_of(story));
+        let l = s.layout();
+        let reach = Reach::of(&l, &s.doc, story, 0);
+        assert_eq!(reach, Reach::HeaderFooter);
+        let (a, b) = (story_cell(&mut s, story, 0, 0), story_cell(&mut s, story, 0, 1));
+        let (x, y) = (b.x, mid_y(a));
+        let hit = table_resize::resize_target_in(&l, &s.doc, 0, x, y, REACH, reach).unwrap();
+        assert_eq!(hit.story, story);
+        assert_eq!(hit.edge, Edge::Column(1));
+        assert!(table_resize::resize_target_in(&l, &s.doc, 0, x, y, REACH, Reach::Body).is_none_or(|t| t.story != story));
+        assert!(
+            target_at(&l, &s.doc, story, 0, b.x + b.w / 2.0, b.y - 3.0, REACH).is_some_and(|t| t.geom.story == story && t.spot == Spot::Column(1))
+        );
+        assert!(target_at(&l, &s.doc, story, 0, b.x, b.y - 8.0, REACH).is_some_and(|t| t.geom.story == story && t.spot == Spot::InsertColumn(1)));
+        let h = handle(&hit);
+        assert_eq!(handle_table(&l, &s.doc, story, 0, h.x + h.w / 2.0, h.y + h.h / 2.0, REACH).unwrap().story, story);
+        let (m, z) = caret_handles(&l, &s.doc, story, &path, 0);
+        assert!(m.is_some() && z.is_some());
+        assert!(
+            cell_rects(&l, &s.doc, &CellRange { story, table: path.clone(), rows: (0, 0), cols: (0, 0), stream: true })
+                .iter()
+                .any(|(_, r)| r.x == a.x && r.y == a.y)
+        );
+        s.run("table.selectAt", &json!({"page": 0, "x": b.x + b.w / 2.0, "y": b.y - 3.0})).unwrap();
+        assert_eq!(s.sel.focus.story, story);
+        s.run("table.resizeDrag", &json!({"page": 0, "x": x, "y": y, "toX": x + 12.0, "toY": y})).unwrap();
+        assert_eq!(s.doc.table(StoryRef::Body, &path).unwrap(), &body);
+        let b = story_cell(&mut s, story, 0, 1);
+        assert!(b.x > x + 1.0, "the targeted story's border moved: {x} -> {}", b.x);
+        s.run("table.insertAt", &json!({"page": 0, "x": b.x, "y": b.y - 8.0})).unwrap();
+        assert_eq!(s.doc.table(story, &path).unwrap().cols(), 3);
+    }
+}
+
+#[test]
+fn header_and_footer_pen_and_eraser_reach_the_edited_table() {
+    use super::super::table_draw;
+    let (mut s, header, footer) = header_table_session();
+    for story in [header, footer] {
+        s.sel = Selection::caret(s.doc.start_of(story));
+        let a = story_cell(&mut s, story, 0, 0);
+        let x = a.x + a.w / 2.0;
+        let l = s.layout();
+        let reach = Reach::of(&l, &s.doc, story, 0);
+        assert!(matches!(table_draw::stroke_in(&l, 0, reach, x, a.y + 1.0, x, a.bottom() - 1.0), Some(table_draw::Stroke::Vertical { .. })));
+        s.run("table.draw", &json!({"page": 0, "x0": x, "y0": a.y + 1.0, "x1": x, "y1": a.bottom() - 1.0})).unwrap();
+        let l = s.layout();
+        let a = story_cell(&mut s, story, 0, 0);
+        let e = table_draw::erase_target_in(&l, 0, reach, a.right(), mid_y(a)).unwrap();
+        assert_eq!(e.story, story);
+        s.run("table.eraser", &json!({"page": 0, "x": a.right(), "y": mid_y(a)})).unwrap();
+        assert_eq!(s.doc.table(story, &Path::top(0)).unwrap().rows[0].cells.len(), 2);
+    }
+}
+
+#[test]
+fn copied_body_table_pastes_as_a_table_in_the_header() {
+    let (mut s, header, _) = header_table_session();
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    let l = s.layout();
+    let g = table_resize::tables_on(&l, &s.doc, 0).into_iter().find(|g| g.story == StoryRef::Body).unwrap();
+    let h = handle(&g);
+    s.run("table.selectAt", &json!({"page": 0, "x": h.x + h.w / 2.0, "y": h.y + h.h / 2.0})).unwrap();
+    s.run("edit.copy", &json!({})).unwrap();
+    s.sel = Selection::caret(Pos { story: header, path: Path::top(1), off: 0 });
+    s.run("edit.paste", &json!({})).unwrap();
+    let StoryRef::Part(id) = header else { unreachable!() };
+    let tables: Vec<_> = s.doc.parts[&id].blocks.iter().filter_map(|b| b.as_table()).collect();
+    assert_eq!(tables.len(), 2);
+    assert!(tables.iter().all(|t| t.rows.len() == 2 && t.cols() == 2));
+}
+
+#[test]
+fn grouped_text_boxes_follow_their_header_footer_or_body_host() {
+    use wordcraft_doc::PartKind;
+    use wordcraft_layout::{DocLayout, Page};
+    let mut doc = Document::new();
+    let header = doc.add_part(PartKind::Header, vec![]);
+    let footer = doc.add_part(PartKind::Footer, vec![]);
+    let boxes: Vec<_> = (0..3).map(|_| doc.add_part(PartKind::TextBox, vec![wordcraft_doc::Block::Table(Table::new(1, 2, 100.0)).into()])).collect();
+    let footnote = doc.add_part(PartKind::Footnote, vec![]);
+    let endnote = doc.add_part(PartKind::Endnote, vec![]);
+    let group = |story, part| Placed::Object {
+        rect: Rect::new(0.0, 0.0, 100.0, 60.0),
+        spin: Default::default(),
+        story,
+        path: Path::top(0),
+        off: 0,
+        text_box: None,
+        wrap: Default::default(),
+        origin: Default::default(),
+        group_boxes: vec![(Rect::new(0.0, 0.0, 100.0, 60.0), part)],
+    };
+    let cells = |part, y| {
+        (0..2).map(move |cell| Placed::Cell {
+            rect: Rect::new(10.0 + cell as f32 * 50.0, y, 50.0, 20.0),
+            covered: false,
+            table: Path::top(0),
+            row: 0,
+            cell,
+            story: StoryRef::Part(part),
+            clip: false,
+        })
+    };
+    let mut page = Page {
+        header: vec![group(StoryRef::Part(header), boxes[0])],
+        footer: vec![group(StoryRef::Part(footer), boxes[1])],
+        items: vec![group(StoryRef::Body, boxes[2])],
+        ..Default::default()
+    };
+    page.header.extend(cells(boxes[0], 10.0));
+    page.footer.extend(cells(boxes[1], 110.0));
+    page.items.extend(cells(boxes[2], 210.0));
+    let layout = DocLayout { pages: vec![page], ..Default::default() };
+    for (id, reach) in [
+        (header, Reach::HeaderFooter),
+        (footer, Reach::HeaderFooter),
+        (boxes[0], Reach::HeaderFooter),
+        (boxes[1], Reach::HeaderFooter),
+        (boxes[2], Reach::Body),
+        (footnote, Reach::Body),
+        (endnote, Reach::Body),
+    ] {
+        assert_eq!(Reach::of(&layout, &doc, StoryRef::Part(id), 0), reach);
+    }
+    assert_eq!(Reach::of(&layout, &doc, StoryRef::Body, 0), Reach::Body);
+    for (id, y, reach) in [(boxes[0], 20.0, Reach::HeaderFooter), (boxes[1], 120.0, Reach::HeaderFooter), (boxes[2], 220.0, Reach::Body)] {
+        let hit = table_resize::resize_target_in(&layout, &doc, 0, 60.0, y, REACH, reach).unwrap();
+        assert_eq!(hit.story, StoryRef::Part(id));
+    }
+}
+
+#[test]
+fn repeated_header_footer_tables_have_handles_on_each_page() {
+    let (mut s, header, footer) = header_table_session();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "Second page"})).unwrap();
+    let l = s.layout();
+    assert!(l.pages.len() >= 2);
+    for story in [header, footer] {
+        for page in 0..2 {
+            let (m, z) = caret_handles(&l, &s.doc, story, &Path::top(0), page);
+            assert!(m.is_some() && z.is_some(), "{story:?} on page {page}");
+        }
+    }
+}
+
+#[test]
+fn switching_repeated_footer_on_another_page_uses_its_own_row_anchor() {
+    let (mut s, header, footer) = header_table_session();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text": "Second page"})).unwrap();
+    s.sel = Selection::caret(s.doc.start_of(header));
+    s.set_page_hint(0);
+    let l = s.layout();
+    let cells = table_resize::story_cell_boxes(&l, 1, footer);
+    let a = cells.iter().find(|b| b.row == 0 && b.cell == 0).unwrap().rect;
+    let b = cells.iter().find(|b| b.row == 1 && b.cell == 0).unwrap().rect;
+    assert_eq!(anchor_row(&s, footer, &Path::top(0), 1), 1);
+    s.run("table.selectAt", &json!({"page": 1, "x": b.x - 10.0, "y": mid_y(b), "extend": true, "anchorRow": 0})).unwrap();
+    assert_eq!(s.sel.focus.story, footer);
+    assert_eq!(s.page_hint, 1);
+    assert_eq!(s.cell_range().unwrap().rows, (1, 1), "the header's anchor is ignored");
+    s.run("table.selectAt", &json!({"page": 1, "x": a.x - 10.0, "y": mid_y(a), "extend": true})).unwrap();
+    assert_eq!(s.cell_range().unwrap().rows, (0, 1), "same-story shift selection still extends");
+}
