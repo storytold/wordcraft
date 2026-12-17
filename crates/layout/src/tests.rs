@@ -12,6 +12,7 @@ mod cell_floats;
 mod cell_para_shading;
 mod combining_marks;
 mod complex;
+mod float_order;
 mod float_top;
 mod grid;
 mod header_legacy_float;
@@ -7706,6 +7707,7 @@ fn split_row_rejects_a_hostile_cut() {
     };
     let line = |y: f32| Placed::Lines { story, path: path.clone(), para: para.clone(), l0: 0, l1: 1, x: 0.0, y, turn: TextDirection::Horizontal };
     let row = |height: f32, bottom: f32| RowLayout {
+        front: Vec::new(),
         edge: 0.0,
         height,
         items: vec![line(0.0), line(150.0)],
@@ -11237,6 +11239,19 @@ fn floats_are_drawn_in_their_stacking_order() {
     }
     let xs: Vec<f32> = shapes(&lay(&d).pages[0].items).iter().map(|r| r.x).collect();
     assert_eq!(xs, [200.0, 100.0, 300.0], "no order after ordered ones: drawn last");
+    // Mixed wrap: a wrapped object with higher relativeHeight draws and hit-tests above an
+    // overlapping In Front of Text object with lower relativeHeight.
+    let square =
+        |x: f32, z: u32| rect_shape(50.0, 50.0, wordcraft_doc::para::Float { z, wrap: wordcraft_doc::para::Wrap::Square, ..page_float(x, 100.0) });
+    let mut d = Document::from_text("Text");
+    d.insert_object(&Pos::body(0, 4), square(100.0, 20), &Default::default()).unwrap();
+    let off2 = 4 + wordcraft_doc::para::OBJ.len_utf8();
+    d.insert_object(&Pos::body(0, off2), at(120.0, 10), &Default::default()).unwrap();
+    let l = lay(&d);
+    let xs: Vec<f32> = shapes(&l.pages[0].items).iter().map(|r| r.x).collect();
+    assert_eq!(xs, [120.0, 100.0], "mixed wrap: relativeHeight beats Wrap::InFrontOfText");
+    let hit = l.object_at(0, 135.0, 125.0, 0.0).expect("overlapping float hit");
+    assert_eq!(hit.pos(), Pos::body(0, 4), "hit testing matches top-drawn Square object");
 }
 
 #[test]
@@ -13964,6 +13979,7 @@ fn a_split_row_moves_shading_below_the_cut_with_it() {
     let fill = |y: f32, h: f32| Placed::Fill { rect: wordcraft_geom::Rect::new(0.0, y, 100.0, h), color: wordcraft_doc::props::Rgb(200, 0, 0) };
     // The row's own shading (from its top) and a nested cell's shading starting below the cut.
     let row = RowLayout {
+        front: Vec::new(),
         edge: 0.0,
         height: 200.0,
         items: vec![line_row(0.0), line_row(150.0), fill(0.0, 200.0), fill(150.0, 50.0)],
@@ -18845,6 +18861,7 @@ fn split_cell_moves_image_frame() {
         let mut kept = image.clone();
         kept.translate(0.0, top - 150.0);
         let row = RowLayout {
+            front: Vec::new(),
             height: 200.0,
             bottom: 4.0,
             edge: 0.0,

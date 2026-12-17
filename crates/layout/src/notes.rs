@@ -1,6 +1,6 @@
 use super::boxes::{BoxInput, BoxLayout, layout_box};
 use super::ctx::Ctx;
-use super::floats::left_out_objects;
+use super::floats::{FrontObject, left_out_objects};
 use super::page::PageBuilder;
 use super::placed::Placed;
 use super::{
@@ -166,6 +166,7 @@ pub(crate) const MAX_NOTE_PAGES: usize = 10_000;
 /// A footnote waiting for the bottom of a page: its items laid out from y = 0, and its height.
 #[derive(Clone)]
 pub(crate) struct NoteBox {
+    pub(crate) front: Vec<FrontObject>,
     pub(crate) id: u32,
     pub(crate) items: Vec<Placed>,
     pub(crate) h: f32,
@@ -189,8 +190,15 @@ impl NoteBox {
     /// Where the note may be split, ascending: the bottoms of its lines that have more lines
     /// below them and don't cut through a picture, table or other unsplittable item.
     pub(crate) fn cuts(&self) -> Vec<f32> {
-        let blocked: Vec<(f32, f32)> =
-            self.items.iter().filter(|it| !self.splittable(it) && !matches!(it, Placed::Fill { .. } | Placed::Rule { .. })).map(v_span).collect();
+        let blocked: Vec<(f32, f32)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(i, it)| {
+                !self.splittable(it) && !matches!(it, Placed::Fill { .. } | Placed::Rule { .. }) && FrontObject::at(&self.front, *i).is_none()
+            })
+            .map(|(_, it)| v_span(it))
+            .collect();
         let mut last_top = f32::MIN;
         let mut cuts = Vec::new();
         for it in &self.items {
@@ -267,8 +275,21 @@ impl NoteBox {
     /// start at 0 and marked as a continuation.
     pub(crate) fn split(self, cut: f32) -> (NoteBox, NoteBox) {
         let (mut head, mut tail) = (Vec::new(), Vec::new());
-        for it in self.items {
+        let (mut head_front, mut tail_front) = (Vec::new(), Vec::new());
+        // For floats following each paragraph, remember its first byte on the
+        // continuation and the shift of its origin to that line. A drawing's own
+        // offset can take it across the cut in either direction.
+        let mut continuation = None;
+        for (index, it) in self.items.into_iter().enumerate() {
+            if let Some(f) = FrontObject::at(&self.front, index) {
+                let moved = continuation.and_then(|(off, dy)| (f.off >= off).then_some(dy));
+                f.split_item(index, it, moved, (&mut head, &mut head_front), (&mut tail, &mut tail_front));
+                continue;
+            }
             let (top, bottom) = v_span(&it);
+            if matches!(it, Placed::Lines { .. }) {
+                continuation = (top >= cut - 0.01).then_some((0, 0.0));
+            }
             if bottom <= cut + 0.01 {
                 head.push(it);
                 continue;
@@ -288,6 +309,7 @@ impl NoteBox {
                         head.push(Placed::Lines { story, path: path.clone(), para: para.clone(), l0, l1: k, x, y, turn });
                     }
                     if k < l1 {
+                        continuation = para.lines.get(k).map(|line| (line.start, ky - y));
                         tail.push(Placed::Lines { story, path, para, l0: k, l1, x, y: ky, turn });
                     }
                 }
@@ -304,12 +326,18 @@ impl NoteBox {
             }
         }
         // The rest starts at its first line (the space between paragraphs goes with the break).
-        let start = tail.iter().filter(|it| matches!(it, Placed::Lines { .. })).map(|it| v_span(it).0).fold(f32::MAX, f32::min);
+        let start = tail
+            .iter()
+            .enumerate()
+            .filter(|(i, it)| matches!(it, Placed::Lines { .. }) && FrontObject::at(&tail_front, *i).is_none())
+            .map(|(_, it)| v_span(it).0)
+            .fold(f32::MAX, f32::min);
         let start = if start == f32::MAX { cut } else { start.max(cut) };
-        for it in &mut tail {
+        for (index, it) in tail.iter_mut().enumerate() {
             it.translate(0.0, -start);
             // Shading cut at the break starts at the rest's top.
             if let Placed::Fill { rect, .. } = it
+                && FrontObject::at(&tail_front, index).is_none()
                 && rect.y < 0.0
             {
                 rect.h = (rect.h + rect.y).max(0.0);
@@ -317,7 +345,10 @@ impl NoteBox {
             }
         }
         let rest = (self.h - start).max(0.0);
-        (NoteBox { id: self.id, items: head, h: cut, cont: self.cont }, NoteBox { id: self.id, items: tail, h: rest, cont: true })
+        (
+            NoteBox { id: self.id, items: head, front: head_front, h: cut, cont: self.cont },
+            NoteBox { id: self.id, items: tail, front: tail_front, h: rest, cont: true },
+        )
     }
 }
 
@@ -358,7 +389,7 @@ pub(crate) fn place_endnotes(ctx: &mut Ctx, pb: &mut PageBuilder, ids: Vec<u32>,
         // A note longer than the room left continues at a line break in the next column or on
         // a new page (Word). Each page takes at least a line, so this ends; the page cap is a
         // backstop (the rest then runs off the last page).
-        let mut note = NoteBox { id, items, h, cont: false };
+        let mut note = NoteBox { id, items, front: Vec::new(), h, cont: false };
         loop {
             let room = pb.bottom - pb.y;
             let cut = if note.h <= room + 0.01 || added >= MAX_NOTE_PAGES {
@@ -437,8 +468,8 @@ pub(crate) fn table_notes(ctx: &mut Ctx, pb: &mut PageBuilder, items: &[Placed])
     for id in ids {
         let Some(part) = ctx.doc.parts.get(&id).filter(|p| p.kind == wordcraft_doc::PartKind::Footnote) else { continue };
         let blocks = part.blocks.clone();
-        let BoxLayout { items, height: h, .. } = layout_box(ctx, BoxInput::other(StoryRef::Part(id), &blocks, pb.sect.text_width(), 0, None));
-        pb.notes.push(NoteBox { id, items, h, cont: false });
+        let BoxLayout { items, front, height: h, .. } = layout_box(ctx, BoxInput::other(StoryRef::Part(id), &blocks, pb.sect.text_width(), 0, None));
+        pb.notes.push(NoteBox { id, items, front, h, cont: false });
     }
     pb.bottom -= pb.notes_h() - before;
 }

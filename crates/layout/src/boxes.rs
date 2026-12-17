@@ -1,7 +1,7 @@
 use super::ctx::{Ctx, Joining, page_anchored};
 use super::floats::{
-    AnchoredFloat, AreaKind, ObjFrame, ObjectPlacement, WrapArea, align_in, drawn_size, float_rect, floating, left_out_objects, place_objects,
-    rel_exclusions, wrap_area,
+    AnchoredFloat, AreaKind, FrontObject, ObjFrame, ObjectPlacement, WrapArea, align_in, drawn_size, float_rect, floating, left_out_objects,
+    place_objects, rel_exclusions, wrap_area,
 };
 use super::flow::again;
 use super::page::{PageFrame, margin_y};
@@ -72,6 +72,7 @@ struct TableBlockContext<'ctx, 'state, 'doc> {
     depth: usize,
     y: &'state mut f32,
     items: &'state mut Vec<Placed>,
+    front: &'state mut Vec<FrontObject>,
     exclusions: &'state mut Vec<WrapArea>,
     float_tables: &'state mut Vec<Rect>,
     table_areas: &'state mut Vec<Rect>,
@@ -140,6 +141,7 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
         depth,
         y,
         items,
+        front,
         exclusions,
         float_tables,
         table_areas,
@@ -175,6 +177,7 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
     };
     let mut row_y = ty;
     for row in &layout.rows {
+        front.extend(row.front.iter().map(|f| f.shifted(items.len())));
         for item in &row.items {
             let mut item = item.clone();
             item.translate(tx, row_y);
@@ -232,8 +235,8 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let allow_same_style_space =
         in_cell && ctx.doc.settings.allow_space_of_same_style_in_table && matches!(ctx.doc.settings.effective_compat_mode(), 11 | 12 | 14);
     let mut items = Vec::new();
-    // Pictures behind the text go first; `behind` counts them.
-    let mut behind = 0;
+    let mut behind = Vec::new();
+    let mut front = Vec::new();
     // Wrap areas of the box's floating objects.
     let mut excl: Vec<WrapArea> = Vec::new();
     // Areas of the box's floating tables, which other floating tables may have to avoid.
@@ -403,7 +406,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                         pinned: Some(&pinned),
                         late: None,
                     };
-                    let (back, front) = place_objects(
+                    let (back, after, raised) = place_objects(
                         ctx,
                         &ObjectPlacement {
                             story,
@@ -417,17 +420,16 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                             depth,
                         },
                     );
-                    for placed in back.iter().chain(front.iter()) {
+                    for placed in back.iter().chain(after.iter()) {
                         if let Placed::Object { rect, spin, wrap, .. } = placed
                             && !matches!(wrap, Wrap::Inline | Wrap::BehindText | Wrap::InFrontOfText)
                         {
                             float_objects_bottom = float_objects_bottom.max(spin.bounds(*rect).bottom());
                         }
                     }
-                    let at = behind.min(items.len());
-                    behind += back.len();
-                    items.splice(at..at, back);
-                    items.extend(front);
+                    behind.extend(back);
+                    front.extend(raised.iter().map(|f| f.shifted(items.len())));
+                    items.extend(after);
                 }
                 // Automatic space after: none after the last paragraph of a cell or box. Nor
                 // contextual spacing after a cell's last paragraph in the default style (or an
@@ -455,6 +457,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     depth,
                     y: &mut y,
                     items: &mut items,
+                    front: &mut front,
                     exclusions: &mut excl,
                     float_tables: &mut float_tables,
                     table_areas: &mut table_areas,
@@ -471,7 +474,10 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
     ctx.joined = outer_joined;
-    BoxLayout { items, height: y.max(0.0), floats_bottom, last_top: last_top.max(0.0), table_areas, page_table_wraps }
+    // Prefix the behind-text items once, after all nested row ranges are known.
+    front.iter_mut().for_each(|f| *f = f.shifted(behind.len()));
+    items.splice(..0, behind);
+    BoxLayout { items, front, height: y.max(0.0), floats_bottom, last_top: last_top.max(0.0), table_areas, page_table_wraps }
 }
 
 /// The width a text frame without one takes: its widest line, with the paragraph's indents.
@@ -545,6 +551,7 @@ pub(crate) fn frame_float(fr: &wordcraft_doc::props::TextFrame) -> Float {
 /// floating tables end (a table cell grows to hold them) and where its last block starts (the
 /// height without it).
 pub(crate) struct BoxLayout {
+    pub(crate) front: Vec<FrontObject>,
     pub(crate) items: Vec<Placed>,
     pub(crate) table_areas: Vec<Rect>,
     pub(crate) page_table_wraps: Vec<WrapArea>,

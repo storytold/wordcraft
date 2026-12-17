@@ -432,15 +432,16 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 .collect();
             *pending_spans.borrow_mut() = row.merge.spans.iter().map(|&(mx, mw)| (x + mx, mw)).collect();
         }
+        let top = if starts_fragment { row.merge.top.as_slice() } else { &[] };
+        let is_background = |it: &&Placed| matches!(it, Placed::Fill { .. } | Placed::Clip { .. });
+        let backgrounds = top.iter().filter(is_background);
+        pb.record_front(&row.front, backgrounds.clone().count());
         if let Some(pg) = pb.page() {
             if starts_fragment {
                 page_from.set(Some(pg.items.len()));
             }
             // Continuing shading and pictures go under the row's content and borders.
             // The merge's opening border still goes above the row.
-            let top = if starts_fragment { row.merge.top.as_slice() } else { &[] };
-            let is_background = |it: &&Placed| matches!(it, Placed::Fill { .. } | Placed::Clip { .. });
-            let backgrounds = top.iter().filter(is_background);
             let rules = top.iter().filter(|it| !is_background(it));
             for it in backgrounds.chain(&row.items).chain(rules) {
                 let mut it = it.clone();
@@ -677,16 +678,19 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
             pb.advance(block, body_top);
             continue;
         }
-        if let Some(pg) = pb.page() {
-            let mut y = r.y;
-            for row in &tl.rows {
+        let mut y = r.y;
+        for row in &tl.rows {
+            pb.record_front(&row.front, 0);
+            if let Some(pg) = pb.page() {
                 for it in &row.items {
                     let mut it = it.clone();
                     it.translate(r.x, y);
                     pg.items.push(it);
                 }
-                y += row.height;
             }
+            y += row.height;
+        }
+        if let Some(pg) = pb.page() {
             pg.float_tables.push(Path::top(block));
         }
         let area = r.inset(-dl, -dt, -dr, -db);

@@ -1,6 +1,6 @@
 use super::boxes::{BoxInput, Joint, box_rules, layout_box};
 use super::ctx::{Ctx, with_pin};
-use super::floats::{EarlyFloats, WrapArea};
+use super::floats::{EarlyFloats, FrontObject, WrapArea};
 use super::notes::{NOTE_SEP, NOTE_SEP_W, NoteBox, NoteSeps, v_span};
 use super::placed::Placed;
 use super::{Block, Border, FloatAlign, Page, ParaLayout, Rect, SectionProps, StoryRef};
@@ -76,7 +76,7 @@ pub(crate) struct PageBuilder<'a> {
     /// Per page: the items of its floating objects that are not behind the text (indices counted
     /// after the items behind it), drawn over all of its text once it is laid out
     /// ([`PageBuilder::raise_front`]).
-    pub(crate) front: Vec<Vec<std::ops::Range<usize>>>,
+    pub(crate) front: Vec<Vec<FrontObject>>,
     /// The bottom of the tallest column on the current page before the current one.
     pub(crate) max_y: f32,
     /// The bottom of the lowest line or table row placed on the current page (without the space
@@ -250,6 +250,10 @@ impl PageBuilder<'_> {
                 }
             }
             for (n, ny) in placed {
+                if let Some(front) = self.front.last_mut() {
+                    let at = pg.items.len().saturating_sub(self.behind.last().copied().unwrap_or(0));
+                    front.extend(n.front.iter().map(|f| f.shifted(at)));
+                }
                 for mut it in n.items {
                     it.translate(x, ny);
                     pg.items.push(it);
@@ -350,8 +354,19 @@ impl PageBuilder<'_> {
         self.page_items_start = self.pages.last().map_or(0, |p| p.items.len());
         true
     }
+    /// Register the floats of a paragraph or row just before appending its items.
+    /// Later insertions behind the text don't change these offsets.
+    pub(crate) fn record_front(&mut self, objects: &[FrontObject], offset: usize) {
+        if !objects.is_empty()
+            && let (Some(page), Some(front), Some(behind)) = (self.pages.last(), self.front.last_mut(), self.behind.last())
+        {
+            let at = page.items.len().saturating_sub(*behind) + offset;
+            front.extend(objects.iter().map(|f| f.shifted(at)));
+        }
+    }
+
     /// Draw each page's floating objects that are not behind the text over all of its text, in
-    /// their own order: Word draws them on top, and the shading, borders and lines of the
+    /// relativeHeight order: Word draws them on top, and the shading, borders and lines of the
     /// paragraphs and tables after their anchor would otherwise cover them (#5534). Once all
     /// pages are laid out, so going back to a [`Snap`] still finds the items where they went.
     /// Their place in reading order stays in [`Page::reading`].
@@ -360,13 +375,29 @@ impl PageBuilder<'_> {
             if ranges.is_empty() {
                 continue;
             }
-            let mut raised = vec![false; pg.items.len()];
-            for r in ranges.drain(..) {
-                let (start, end) = (r.start.saturating_add(*behind), r.end.saturating_add(*behind));
-                raised.get_mut(start..end.min(pg.items.len())).into_iter().flatten().for_each(|f| *f = true);
+            // An object without an explicit order follows every float seen so far on
+            // this page. Stable sorting keeps equal orders (and the items of each object).
+            let mut floor = 0;
+            for object in ranges.iter_mut() {
+                floor = floor.max(object.z);
+                if object.z == 0 {
+                    object.z = floor;
+                }
             }
-            let (top, under): (Vec<_>, Vec<_>) = std::mem::take(&mut pg.items).into_iter().zip(raised).enumerate().partition(|(_, (_, up))| *up);
-            (pg.reading, pg.items) = under.into_iter().chain(top).map(|(at, (it, _))| (at, it)).unzip();
+            ranges.sort_by_key(|f| f.z);
+            // Take each group once. Keep the original index for tagged PDF reading order.
+            let mut items: Vec<_> = std::mem::take(&mut pg.items).into_iter().map(Some).collect();
+            let mut top = Vec::new();
+            for object in ranges.drain(..) {
+                for i in object.items {
+                    let at = i + *behind;
+                    if let Some(item) = items.get_mut(at).and_then(Option::take) {
+                        top.push((at, item));
+                    }
+                }
+            }
+            let under = items.into_iter().enumerate().filter_map(|(i, item)| item.map(|it| (i, it)));
+            (pg.reading, pg.items) = under.chain(top).unzip();
         }
     }
     /// Finish the current page: the lines between its columns, its vertical alignment and its

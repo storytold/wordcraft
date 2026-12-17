@@ -774,7 +774,7 @@ impl<'a> Snap<'a> {
         // The objects in front of the text that were added to the last page since go with them.
         let kept = self.items.saturating_sub(self.behind);
         if let Some(f) = front.last_mut() {
-            f.retain(|r| r.end <= kept);
+            f.retain(|r| r.items.end <= kept);
         }
         if let Some(pg) = pages.last_mut() {
             let k = behind.last().copied().unwrap_or(0).saturating_sub(self.behind).min(pg.items.len());

@@ -9,6 +9,7 @@ use wordcraft_doc::{Block, Blocks, Paragraph, Row, StoryRef, Table};
 use wordcraft_geom::Rect;
 
 use crate::boxes::BoxContext;
+use crate::floats::FrontObject;
 use crate::para::{CellText, ClKind, ParaLayout};
 use crate::{BoxInput, BoxLayout, Ctx, Placed, ViewMode, layout_box};
 
@@ -16,6 +17,7 @@ use crate::{BoxInput, BoxLayout, Ctx, Placed, ViewMode, layout_box};
 const MAX_WIDTH_SHARE: f32 = 10.0;
 
 pub struct RowLayout {
+    pub(crate) front: Vec<FrontObject>,
     pub height: f32,
     /// Items relative to the table's top-left (x) and the row's top (y).
     pub items: Vec<Placed>,
@@ -597,6 +599,7 @@ fn resolved_cell_borders(
 }
 
 struct CellBox {
+    front: Vec<FrontObject>,
     items: Vec<Placed>,
     h: f32,
     x: f32,
@@ -883,12 +886,21 @@ impl TableLayout {
                 part.end = part.end.map(|e| e + delta);
                 part.align = (new_dy > 0.0).then_some(CellAlign { valign: al.valign, dy: new_dy, height: al.height });
             }
-            return Some(RowLayout { height: row.height, items, bottom: row.bottom, edge: row.edge, cells, merge: row.merge.clone() });
+            return Some(RowLayout {
+                height: row.height,
+                items,
+                front: row.front.clone(),
+                bottom: row.bottom,
+                edge: row.edge,
+                cells,
+                merge: row.merge.clone(),
+            });
         }
 
         // At least one turned restart cell needs re-layout at the shorter line length; rebuild
         // the row's item list in one pass so cell ranges stay consistent.
         let mut items = Vec::with_capacity(row.items.len());
+        let mut front = Vec::new();
         let mut cells = Vec::with_capacity(row.cells.len());
         for (ci, part) in row.cells.iter().enumerate() {
             let first = items.len();
@@ -912,6 +924,7 @@ impl TableLayout {
                         let across = b.height.max(b.floats_bottom);
                         (ctx.counters, ctx.eq_count) = now;
                         place_turned(&mut b.items, tn.frame, new_len, across);
+                        front.extend(b.front.iter().map(|f| f.shifted(items.len())));
                         items.extend(b.items);
                         content_end = items.len();
                     }
@@ -923,6 +936,10 @@ impl TableLayout {
                 }
             }
             if let Some(slice) = row.items.get(part.items.clone()) {
+                let start = row.front.partition_point(|f| f.items.start < part.items.start);
+                for f in row.front.iter().skip(start).take_while(|f| f.items.start < part.items.end) {
+                    front.push(f.at_index(first + (f.items.start - part.items.start)));
+                }
                 items.extend(slice.iter().cloned());
             }
             let content = (first + part.content.start.saturating_sub(part.items.start))..(first + part.content.end.saturating_sub(part.items.start));
@@ -949,7 +966,7 @@ impl TableLayout {
             });
             cells.push(CellPart { top: part.top, items: first..items.len(), content, end, align });
         }
-        Some(RowLayout { height: row.height, items, bottom: row.bottom, edge: row.edge, cells, merge: row.merge.clone() })
+        Some(RowLayout { height: row.height, items, front, bottom: row.bottom, edge: row.edge, cells, merge: row.merge.clone() })
     }
 }
 
@@ -1047,8 +1064,8 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
             let insets = margins[0] + margins[2] + band_t + band_b;
             let turn = cell.props.text_direction;
             let mut turned = None;
-            let (items, h) = if cell.props.vmerge == VMerge::Continue {
-                (Vec::new(), 0.0)
+            let (items, front, h) = if cell.props.vmerge == VMerge::Continue {
+                (Vec::new(), Vec::new(), 0.0)
             } else if turn.is_turned() {
                 collapsed = false;
                 // Turned text: its lines run along the cell's height. An exact row height sets
@@ -1078,7 +1095,8 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                     }
                 };
                 let prev_nums = ctx.num_log.replace(Vec::new());
-                let BoxLayout { items, height, floats_bottom, .. } = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
+                let BoxLayout { items, front, height, floats_bottom, .. } =
+                    layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
                 let nums = ctx.num_log.take().unwrap_or_default();
                 ctx.num_log = prev_nums.map(|mut prev| {
                     for &num in &nums {
@@ -1091,9 +1109,9 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                 let across = height.max(floats_bottom);
                 let snap = (snap.0.subset(&ctx.numbering, &nums), snap.1);
                 turned = Some(Turned { turn, len, across, snap, region, ci, top: margins[0] + band_t });
-                (items, len)
+                (items, front, len)
             } else {
-                let BoxLayout { mut items, mut height, floats_bottom, last_top, table_areas, .. } = layout_box(
+                let BoxLayout { mut items, front, mut height, floats_bottom, last_top, table_areas, .. } = layout_box(
                     ctx,
                     BoxInput {
                         context: BoxContext::Cell { text, left: -margins[1], right: x1 - x0 - margins[1], clamp: true },
@@ -1114,7 +1132,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                     it.translate(x0 + margins[1], margins[0] + band_t);
                 }
                 // The cell grows to hold its floating tables.
-                (items, height.max(floats_bottom))
+                (items, front, height.max(floats_bottom))
             };
             let h = h + insets;
             let end = h - margins[2] - band_b;
@@ -1128,6 +1146,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
             }
             cells.push(CellBox {
                 items,
+                front,
                 h,
                 x: x0,
                 w: x1 - x0,
@@ -1336,6 +1355,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
         let rh = heights.get(ri).copied().unwrap_or(0.0);
         let exact = t.rows.get(ri).is_some_and(|r| r.props.height_rule == HeightRule::Exact && r.props.height.is_some_and(|h| h > 0.0));
         let mut items = Vec::new();
+        let mut front = Vec::new();
         let mut merge = MergeEdges::default();
         let mut parts = Vec::with_capacity(cells.len());
         let mut row_has_merge = false;
@@ -1383,6 +1403,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             let mut dy = valign_offset(c.valign, span_h, align_h);
             let end = (c.vmerge != VMerge::Continue && c.turned.is_none()).then_some(c.end + dy);
             let mut cell_items = c.items;
+            let mut cell_front = c.front;
             let mut turned_meta = None;
             if let Some(tn) = c.turned {
                 dy = 0.0;
@@ -1401,7 +1422,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     // Same list numbers as the first layout: lay it out from the same counters.
                     let now = (std::mem::replace(&mut ctx.counters, tn.snap.0), std::mem::replace(&mut ctx.eq_count, tn.snap.1));
                     let b = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, len, text, depth));
-                    (cell_items, across) = (b.items, b.height.max(b.floats_bottom));
+                    (cell_items, cell_front, across) = (b.items, b.front, b.height.max(b.floats_bottom));
                     (ctx.counters, ctx.eq_count) = now;
                     save
                 } else {
@@ -1417,6 +1438,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 }
             }
             let content = items.len();
+            front.extend(cell_front.iter().map(|f| f.shifted(content)));
             for mut it in cell_items {
                 it.translate(0.0, dy);
                 items.push(it);
@@ -1507,6 +1529,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             merges.push((ri, row_merges));
         }
         out.push(RowLayout {
+            front,
             height: rh,
             items,
             bottom: bottoms.get(ri).copied().unwrap_or(0.0),
@@ -1544,6 +1567,51 @@ pub fn split_row(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
 /// Tables). Content of a cell aligned below the cut doesn't count.
 pub fn split_row_keeping_cells(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
     split_row_with(row, cut, true)
+}
+
+/// Where the paragraph preceding a cell's floating objects went at a row break.
+enum CellAnchor {
+    Stays,
+    Moves,
+    Split { start: usize, top: f32 },
+}
+
+impl CellAnchor {
+    /// Translation for the entire drawing, hit frame and text box, if they move.
+    fn translation(&self, object: &FrontObject, items: &[Placed], cell_start: usize, shift: f32) -> Option<f32> {
+        match *self {
+            Self::Stays => None,
+            Self::Moves => Some(-shift),
+            Self::Split { start, top } if object.off >= start => {
+                // Only In Front of Text can follow a late anchor without reflow:
+                // a wrapping object must stay with the space reserved for it.
+                // Measure from the continuation's first line, leaving the original
+                // paragraph's space before on its first page.
+                let range = object.items.start - cell_start..object.items.end - cell_start;
+                items.get(range)?.iter().find_map(|item| match item {
+                    Placed::Object { wrap: wordcraft_doc::para::Wrap::InFrontOfText, origin, .. } => Some(top - origin.y),
+                    _ => None,
+                })
+            }
+            Self::Split { .. } => None,
+        }
+    }
+}
+
+/// Split the lines and remember where to place the objects anchored in them.
+fn split_cell_lines(it: &Placed, split: usize, shift: f32, a: &mut Vec<Placed>, b: &mut Vec<Placed>) -> Option<CellAnchor> {
+    let Placed::Lines { story, path, para, l0, l1, x, y, turn } = it else { return None };
+    let part = |l0, l1, y| Placed::Lines { story: *story, path: path.clone(), para: para.clone(), l0, l1, x: *x, y, turn: *turn };
+    if split > *l0 {
+        a.push(part(*l0, split, *y));
+    }
+    if split == *l1 {
+        return Some(CellAnchor::Stays);
+    }
+    let line = para.lines.get(split)?;
+    let top = y + line.top - para.lines.get(*l0)?.top - shift;
+    b.push(part(split, *l1, top));
+    Some(if split == *l0 { CellAnchor::Moves } else { CellAnchor::Split { start: line.start, top } })
 }
 
 fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLayout, RowLayout)> {
@@ -1622,11 +1690,17 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     // moves on starts above the cut but runs below it (its space after aside).
     let mut kept_cells = vec![false; cells.len()];
     let mut cut_through = vec![false; cells.len()];
-    for ((((items, splits), m), kept), through) in cells.iter().zip(&splits).zip(&mut moved).zip(&mut kept_cells).zip(&mut cut_through) {
-        for (it, &split) in items.iter().zip(splits) {
-            if background(it) {
-                continue;
-            }
+    let contents = row.cells.iter().zip(&cells).zip(&splits);
+    let progress = moved.iter_mut().zip(&mut kept_cells).zip(&mut cut_through);
+    for (((cell, items), splits), ((m, kept), through)) in contents.zip(progress) {
+        // Page breaks depend on the cell content, independent of any floating
+        // drawing or its text box reaching across the cut.
+        let flow = cell
+            .items
+            .clone()
+            .zip(items.iter().zip(splits))
+            .filter(|(index, (it, _))| !background(it) && FrontObject::at(&row.front, *index).is_none());
+        for (_, (it, &split)) in flow {
             let mut runs_over = |top: f32, bottom: f32| *through |= top < limit - 0.01 && bottom > limit + 0.01;
             let top = if let Some(r) = it.turned_bounds() {
                 // Turned text moves as a whole, like a picture.
@@ -1697,12 +1771,22 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     let rest = (row.height - height).max(0.0);
     let geo_shift = |bottom: f32, shift: f32| if bottom >= row.height - 0.01 { rest } else { shift };
     let (mut a, mut b) = (Vec::new(), Vec::new());
+    let (mut front_a, mut front_b) = (Vec::new(), Vec::new());
     let mut parts = Vec::with_capacity(cells.len());
     for ((((c, items), splits), &shift), end) in row.cells.iter().zip(&cells).zip(&splits).zip(&shifts).zip(&ends) {
         let start = b.len();
+        let mut anchor = CellAnchor::Stays;
+        let mut move_by = None;
         let mut content = start..start;
         for (index, (it, &split)) in (c.items.start..).zip(items.iter().zip(splits)) {
             record_split_content_boundary(&c.content, &mut content, index, b.len());
+            if let Some(f) = FrontObject::at(&row.front, index) {
+                if index == f.items.start {
+                    move_by = anchor.translation(f, items, c.items.start, shift);
+                }
+                f.split_item(index, it.clone(), move_by, (&mut a, &mut front_a), (&mut b, &mut front_b));
+                continue;
+            }
             // A background picture: the part above the cut stays, and the continuation's area
             // shows the rest of it, from the cut down.
             if let Placed::Clip { rect, spin, items: pictures } = it
@@ -1722,42 +1806,17 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
             if let Some(r) = it.turned_bounds() {
                 let mut it = it.clone();
                 if fits(r.bottom()) {
+                    anchor = CellAnchor::Stays;
                     a.push(it);
                 } else {
+                    anchor = CellAnchor::Moves;
                     it.translate(0.0, -shift);
                     b.push(it);
                 }
                 continue;
             }
             match it {
-                Placed::Lines { story, path, para, l0, l1, x, y, turn } => {
-                    let base = para.lines.get(*l0).map(|l| l.top).unwrap_or(0.0);
-                    if split > *l0 {
-                        a.push(Placed::Lines {
-                            story: *story,
-                            path: path.clone(),
-                            para: para.clone(),
-                            l0: *l0,
-                            l1: split,
-                            x: *x,
-                            y: *y,
-                            turn: *turn,
-                        });
-                    }
-                    if split < *l1 {
-                        let top = para.lines.get(split).map(|l| y + l.top - base).unwrap_or(*y);
-                        b.push(Placed::Lines {
-                            story: *story,
-                            path: path.clone(),
-                            para: para.clone(),
-                            l0: split,
-                            l1: *l1,
-                            x: *x,
-                            y: top - shift,
-                            turn: *turn,
-                        });
-                    }
-                }
+                Placed::Lines { .. } => anchor = split_cell_lines(it, split, shift, &mut a, &mut b)?,
                 Placed::Image { rect, .. }
                 | Placed::Shape { rect, .. }
                 | Placed::Graphic { rect, .. }
@@ -1820,6 +1879,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
         RowLayout {
             height: cut,
             items: a,
+            front: front_a,
             bottom: row.bottom,
             edge: 0.0,
             cells: Vec::new(),
@@ -1834,6 +1894,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
         RowLayout {
             height,
             items: b,
+            front: front_b,
             bottom: row.bottom,
             edge: row.edge,
             cells: parts,

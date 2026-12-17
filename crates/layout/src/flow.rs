@@ -175,7 +175,7 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     // Its pictures, shapes and text boxes go with it, in line with its text or floating from the
     // frame (a letterhead's logo in a frame, say, #8530).
     let at = ObjFrame { page: Some(page), col: (rect.x, width), para_y: rect.y, table_chr: None, pinned: None, late: None };
-    let (behind, front) = place_objects(
+    let (behind, front, raised) = place_objects(
         ctx,
         &ObjectPlacement {
             story: StoryRef::Body,
@@ -193,9 +193,9 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     // objects raised over the text of the page laid out later.
     let mut items = Vec::new();
     push_para(&mut items, (StoryRef::Body, &path), &pl, (0, pl.lines.len()), origin, width, Edges::own(&pl, 0, pl.lines.len()));
-    let raised = items.len()..items.len() + front.len();
+    pb.record_front(&raised, items.len());
     items.extend(front);
-    add_items(pb, behind, items, raised);
+    add_items(pb, behind, items);
     // The body text after the frame wraps around it as its wrap mode says, and around its
     // floating objects as theirs say.
     if let Some(area) = wrap_area(rect, &float, None) {
@@ -921,7 +921,7 @@ impl<'a> Flow<'a> {
             pinned: None,
             late: Some(&self.late),
         };
-        let (behind, front) = place_objects(
+        let (behind, front, raised) = place_objects(
             ctx,
             &ObjectPlacement {
                 story: StoryRef::Body,
@@ -936,13 +936,13 @@ impl<'a> Flow<'a> {
             },
         );
         self.late.drew();
-        let raised = items.len()..items.len() + front.len();
+        pb.record_front(&raised, items.len());
         items.extend(front);
         // A paragraph mark kept with a closing page break (`ends_page` took it along) is drawn
         // on the break's line in Word: its own line takes no number.
         let break_mark = (fit.mark_with_break && l1 == n).then(|| l1.saturating_sub(1));
         items.extend(line_numbers(ctx, pb, &self.pl, (l0, l1), y, break_mark));
-        add_items(pb, behind, items, raised);
+        add_items(pb, behind, items);
         if let (Some(f), Some(l)) = (self.pl.lines.get(l0), self.pl.lines.get(l1 - 1)) {
             pb.y = y + (l.top + l.height - f.top);
             pb.content_bottom = pb.content_bottom.max(pb.y);
@@ -1093,8 +1093,9 @@ fn notes_on_line(ctx: &mut Ctx, pb: &PageBuilder, l: &para::Line, notes: &[(usiz
             && let Some(part) = ctx.doc.parts.get(id).filter(|p| p.kind == wordcraft_doc::PartKind::Footnote)
         {
             let blocks = part.blocks.clone();
-            let BoxLayout { items, height: h, .. } = layout_box(ctx, BoxInput::other(StoryRef::Part(*id), &blocks, pb.sect.text_width(), 0, None));
-            out.push(NoteBox { id: *id, items, h, cont: false });
+            let BoxLayout { items, front, height: h, .. } =
+                layout_box(ctx, BoxInput::other(StoryRef::Part(*id), &blocks, pb.sect.text_width(), 0, None));
+            out.push(NoteBox { id: *id, items, front, h, cont: false });
         }
     }
     out
@@ -1186,17 +1187,10 @@ fn line_numbers(ctx: &mut Ctx, pb: &mut PageBuilder, pl: &ParaLayout, (l0, l1): 
     items
 }
 
-/// Add a piece's items to the last page: those `behind` the text at the front, the rest at the end,
-/// the `raised` ones among them (its floating objects) to be drawn over the page's text.
-fn add_items(pb: &mut PageBuilder, behind: Vec<Placed>, items: Vec<Placed>, raised: std::ops::Range<usize>) {
+/// Add a piece's items to the last page, inserting those behind the text at the front.
+fn add_items(pb: &mut PageBuilder, behind: Vec<Placed>, items: Vec<Placed>) {
     let n_behind = behind.len();
     if let Some(pg) = pb.pages.last_mut() {
-        let at = pg.items.len().saturating_sub(pb.behind.last().copied().unwrap_or(0));
-        if !raised.is_empty()
-            && let Some(f) = pb.front.last_mut()
-        {
-            f.push(at.saturating_add(raised.start)..at.saturating_add(raised.end));
-        }
         for (i, it) in behind.into_iter().enumerate() {
             pg.items.insert(i.min(pg.items.len()), it);
         }
@@ -1330,7 +1324,7 @@ pub(crate) fn place_outline_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragr
         pinned: None,
         late: None,
     };
-    let (behind, front) = place_objects(
+    let (behind, front, _) = place_objects(
         ctx,
         &ObjectPlacement {
             story: StoryRef::Body,
