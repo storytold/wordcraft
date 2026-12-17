@@ -45,6 +45,7 @@ pub struct DocState {
     pub(super) pending: Option<CharProps>,
     pub(super) pending_at: Option<Pos>,
     pub(super) path: Option<PathBuf>,
+    pub(super) disk_stamp: Option<crate::io::FileStamp>,
     pub(super) file_name: Option<String>,
     pub(super) dirty: bool,
     pub(super) pending_move: Option<crate::cmd::moves::PendingMove>,
@@ -67,6 +68,7 @@ pub struct DocState {
     pub(super) document_id: u64,
     pub(super) untitled: u32,
     pub(super) made_rev: u64,
+    pub(super) password_rev: u64,
     pub(super) ime_body_epoch: u64,
     pub(super) cache: LayoutCache,
     pub(super) layout: LayoutSlots,
@@ -103,6 +105,7 @@ impl DocState {
             pending: None,
             pending_at: None,
             path: None,
+            disk_stamp: None,
             file_name: None,
             dirty: false,
             pending_move: None,
@@ -125,6 +128,7 @@ impl DocState {
             document_id: next_document_id(),
             untitled,
             made_rev: 1,
+            password_rev: 0,
             ime_body_epoch: 0,
             cache: LayoutCache::new(),
             layout: Default::default(),
@@ -208,6 +212,7 @@ impl Session {
             pending: _,
             pending_at: _,
             path: _,
+            disk_stamp: _,
             file_name: _,
             dirty: _,
             pending_move: _,
@@ -230,6 +235,7 @@ impl Session {
             document_id: _,
             untitled: _,
             made_rev: _,
+            password_rev: _,
             ime_body_epoch: _,
             cache: _,
             layout: _,
@@ -254,10 +260,14 @@ impl Session {
             go_back_step: _,
             // Shared by every open document.
             // Names the document it belongs to, so it never applies to another one.
-            review_style: _,
+            review_target: _,
             user_dict_path: _,
+            normal_store: _,
+            pending_template: _,
+            run_depth: _,
             default_user_dict_path: _,
             clipboard: _,
+            clipboard_styles: _,
             clipboard_text: _,
             clipboard_html: _,
             clipboard_rtf: _,
@@ -301,6 +311,7 @@ impl Session {
             ime_origin: _,
             // A picked Drawing Canvas member is cleared by a switch, not kept per document.
             member: _,
+            edit_after: _,
             others: _,
             order: _,
             untitled_count: _,
@@ -314,6 +325,7 @@ impl Session {
             pending,
             pending_at,
             path,
+            disk_stamp,
             file_name,
             dirty,
             pending_move,
@@ -336,6 +348,7 @@ impl Session {
             document_id,
             untitled,
             made_rev,
+            password_rev,
             ime_body_epoch,
             cache,
             layout,
@@ -365,6 +378,7 @@ impl Session {
         swap(&mut self.pending, pending);
         swap(&mut self.pending_at, pending_at);
         swap(&mut self.path, path);
+        swap(&mut self.disk_stamp, disk_stamp);
         swap(&mut self.file_name, file_name);
         swap(&mut self.dirty, dirty);
         swap(&mut self.pending_move, pending_move);
@@ -387,6 +401,7 @@ impl Session {
         swap(&mut self.document_id, document_id);
         swap(&mut self.untitled, untitled);
         swap(&mut self.made_rev, made_rev);
+        swap(&mut self.password_rev, password_rev);
         swap(&mut self.ime_body_epoch, ime_body_epoch);
         swap(&mut self.cache, cache);
         swap(&mut self.layout, layout);
@@ -577,7 +592,7 @@ impl Session {
                 self.remove_parked(id);
             }
             None => {
-                let mut doc = crate::cmd::file::normal_document(self);
+                let mut doc = self.normal_document();
                 doc.ensure_nonempty();
                 self.untitled_count = self.untitled_count.saturating_add(1);
                 let mut view = self.view.clone();

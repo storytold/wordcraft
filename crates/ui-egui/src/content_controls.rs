@@ -565,9 +565,11 @@ mod tests {
             focus_page(&mut h);
             let story = wordcraft_doc::StoryRef::Body;
             let original = h.state().session.doc.plain_text(story);
+            let caret_before = h.state().session.sel.focus.clone();
             let button = h.get_by_label("Choose item").rect().center();
             click_at(&mut h, button);
             assert!(popup_open(h.state()), "the list is open");
+            assert_eq!(h.state().session.sel.focus, caret_before, "opening the list leaves the caret in place");
 
             if choose_item {
                 let row = h.get_by_role_and_label(egui::accesskit::Role::MenuItem, "B").rect().center();

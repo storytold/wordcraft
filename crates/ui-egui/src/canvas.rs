@@ -33,6 +33,8 @@ pub(crate) use empty::empty_state;
 mod balloons;
 mod caret;
 mod column_ruler;
+mod comment_mark;
+pub(crate) use comment_mark::{go_to_anchor, select_pane_comment};
 pub(crate) mod context_menu;
 #[cfg(test)]
 pub(crate) use context_menu::issue_heading;
@@ -40,6 +42,7 @@ mod cursor;
 mod equation_frame;
 mod geometry;
 mod gridlines;
+mod hf_boundary;
 mod input;
 mod links;
 mod navigation;
@@ -109,6 +112,9 @@ pub struct CanvasState {
     /// `want_focus` started on). Kept until a real run takes it, because a measuring run moves no focus
     /// (`focus::request` is `false` there).
     pub(crate) focus_pending: bool,
+    /// Whether the page had the keyboard when the window's last pass ended: another window's menu reads it, since egui's
+    /// focus is per viewport ([`WordApp::page_has_keys`]).
+    pub(crate) page_has_keys: bool,
     /// The page asks for the keyboard between this pass and the next ([`CanvasState::focus_page_after_pass`]): always
     /// (no ids), or only while focus is still on one of the ids.
     focus_after_pass: Option<Vec<egui::Id>>,
@@ -125,6 +131,11 @@ pub struct CanvasState {
     pub(crate) comments: craft::review::ui::CommentsPanelState,
     /// Document comment ID of the inline draft; the shared editor stores only its current ordinal.
     pub(crate) comment_draft_id: Option<u32>,
+    /// `(document_id, comment_id)` whose edit field in the Comments pane should receive focus (#10027).
+    pub(crate) pending_comment_focus: Option<(u64, u32)>,
+    /// `(document_id, comment_id)` picked in the Comments pane: its range is outlined on the page while the pane shows
+    /// (#10108). A click on the page drops it, as it does a selected balloon.
+    pub(crate) pane_comment: Option<(u64, u32)>,
     /// The one context-menu ask waiting for the pass (`ui.contextMenu`).
     pub(crate) context_request: Option<ContextAsk>,
     /// A press on a table's selection area or move handle is held (`table_mouse`).
@@ -262,11 +273,9 @@ pub struct CanvasState {
     /// The scroll offset held while a command preview is shown, so the page does not move as
     /// the previewed text reflows.
     pub(crate) preview_scroll: Option<(f64, f64)>,
-    /// The last previewed table's layout, the copy of the document it was laid out from and the
-    /// copy's selection, with what it was laid out for (command, params, document id, revision,
-    /// selection, and the document's own layout, which a view change replaces), so a still pointer
-    /// doesn't lay the document out every frame. Set only while the page shows the preview.
-    table_preview_layout: Option<(TablePreviewKey, wordcraft_doc::Document, wordcraft_engine::Selection, Arc<DocLayout>)>,
+    /// The table grid or formatting toolbar hover evaluated for this document, selection and view.
+    /// Keep a deferred preview too, so a stationary pointer only asks for one trial layout.
+    layout_preview: Option<LayoutPreview>,
     /// Snapshot of `session.doc` for `(document_id, rev)`, shared via `Arc::clone` across
     /// unchanged frames instead of cloning the full `Document` every pass.
     doc_snapshot: Option<((u64, u64), Arc<wordcraft_doc::Document>)>,
@@ -281,11 +290,23 @@ pub struct CanvasState {
     /// The paired browser paste arrived and was dropped in the same frame as Mod+Shift+V, before
     /// `run_fired` runs in the next frame.
     pub(crate) paste_event_consumed_same_frame: bool,
+    /// Mod+Shift+V was pressed in this frame, before `run_fired` runs in the next frame (#8547).
+    pub(crate) mod_shift_v_pressed: bool,
 }
 
-type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
+type PreviewPage = (wordcraft_doc::Document, wordcraft_engine::Selection, Arc<DocLayout>);
+
+struct LayoutPreview {
+    request: (String, serde_json::Value, u64, u64, wordcraft_engine::Selection),
+    live: Arc<DocLayout>,
+    shown: Option<PreviewPage>,
+}
 
 impl CanvasState {
+    fn shown_preview(&self) -> Option<&PreviewPage> {
+        self.layout_preview.as_ref()?.shown.as_ref()
+    }
+
     /// Returns cached `(body.y, body.bottom)` pairs for `layout`, rebuilding only when the layout changes.
     pub(crate) fn cached_page_bodies(&mut self, layout: &Arc<DocLayout>) -> std::rc::Rc<Vec<(f64, f64)>> {
         if let Some((weak, bodies)) = &self.page_bodies
@@ -337,6 +358,12 @@ impl CanvasState {
         let taken = self.shown.canvas.is_some_and(|id| focus::request(ctx, FocusTarget::Id(id)));
         self.focus_pending = !taken;
         taken
+    }
+
+    /// Clears any pending request to return keyboard focus to the page.
+    pub(crate) fn cancel_focus_page(&mut self) {
+        self.focus_pending = false;
+        self.focus_after_pass = None;
     }
 
     /// Asks for the page's keyboard focus once this pass is over, for a control whose press moves focus at the
@@ -430,12 +457,15 @@ impl Default for CanvasState {
             reading: ReadingState::default(),
             shown: ShownPages::default(),
             focus_pending: true,
+            page_has_keys: false,
             focus_after_pass: None,
             settled_pages: Vec::new(),
             resident_pictures: 0,
             glide: crate::caret_glide::CaretGlide::default(),
             comments: Default::default(),
             comment_draft_id: None,
+            pending_comment_focus: None,
+            pane_comment: None,
             context_request: None,
             ruler_gesture: None,
             control_popup: None,
@@ -495,12 +525,13 @@ impl Default for CanvasState {
             command_previewed: None,
             list_preview: None,
             preview_scroll: None,
-            table_preview_layout: None,
+            layout_preview: None,
             doc_snapshot: None,
             ignore_next_paste: false,
             paste_wait_since: None,
             paste_event_follows_chord: cfg!(target_arch = "wasm32"),
             paste_event_consumed_same_frame: false,
+            mod_shift_v_pressed: false,
         }
     }
 }
@@ -562,9 +593,13 @@ fn prepare_layout(app: &mut WordApp, full: Rect, metrics: &ReadingMetrics, side:
     layout
 }
 
-/// A click on the page leaves the selected comment balloon.
+/// A click on the page leaves the selected comment balloon, and the comment picked in the Comments pane.
 fn dismiss_balloon_on_canvas_click(app: &mut WordApp, out: &craft::pages::ui::PageViewOutput) {
-    if app.canvas.selected_balloon().is_some() && out.canvas.click_at().is_some() {
+    if out.canvas.click_at().is_none() {
+        return;
+    }
+    app.canvas.pane_comment = None;
+    if app.canvas.selected_balloon().is_some() {
         deselect_balloon(app);
     }
 }
@@ -652,8 +687,8 @@ pub(crate) fn mark_areas(app: &mut WordApp, layout: &DocLayout, selected: &[(usi
         // Highlight Navigation pane search results across all tabs while the pane is open (#9229, #9408).
         let found: Vec<(Pos, Pos)> = if app.session.find.highlight {
             app.session.find_highlights().iter().take(5000).cloned().collect()
-        } else if app.session.view.nav_pane && crate::panes::results_match(app) && !app.session.find.results.is_empty() {
-            app.session.find.results.iter().take(5000).cloned().collect()
+        } else if app.session.view.nav_pane && crate::panes::results_match(app) {
+            app.session.find_results().iter().take(5000).cloned().collect()
         } else {
             Vec::new()
         };
@@ -682,8 +717,10 @@ fn navigation_options(animations: bool) -> NavigationOptions {
     // Browsers report three lines per notch where native platforms report one.
     options.wheel_line = if cfg!(target_arch = "wasm32") { crate::scroll::NOTCH_PX / 3.0 } else { crate::scroll::NOTCH_PX };
     options.eased_wheel = animations;
-    // macOS, Windows and the web send their own touchpad momentum; elsewhere (Wayland, X11) the lift ends the scroll
-    // and the app glides on (#8855).
+    // macOS, Windows and the web supply momentum. Wayland supplies point deltas and a gesture
+    // end, so the canvas can glide after lift (#8855).
+    // On X11 winit reports both touchpads and wheels as line deltas with phase Moved. Enabling
+    // glide there has no effect until the backend can distinguish the gestures (#9115).
     options.touchpad_glide = !cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32"));
     options
 }
@@ -778,7 +815,8 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
     let footer = Rect::from_min_max(pos2(full.min.x, columns.max.y), full.max);
     let mut state = std::mem::take(&mut app.canvas.reading);
     // Read Mode sizes its columns itself: no view scale to rasterise at.
-    let source = source::WordPages::new(app, layout, false, None, None);
+    // Read Mode edits nothing, so no page is rendered in the pass.
+    let source = source::WordPages::new(app, layout, false, None, None, None);
     let out = ReadingView::new(tl!("Document"), &source, &mut state, paper).zoom(zoom).show_at(ui, columns);
     // The page-turn row sits at the bottom right, as in v0.19.1 (the far end, so the bottom left in a right-to-left UI),
     // the page view's side margin in from the edge.
@@ -867,7 +905,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     let options =
         LayoutOptions { markup: f64::from(markup_width(app)), min_columns: if app.session.view.multi_page { 2 } else { 1 }, ..LayoutOptions::WORD };
     let paper = DataColor::new(paper_color(app));
-    let source = source::WordPages::new(app, layout, dim_body, hidden, Some(scale as f32));
+    let source = source::WordPages::new(app, layout, dim_body, hidden, Some(scale as f32), caret.as_ref().map(|c| c.page));
     // The describer owns its snapshot, as the source does, so the page view can hold it while the body edits the app.
     let described = preview_sel(app).unwrap_or(app.session.sel_ends()).clone();
     let describer = crate::a11y::DocumentDescriber::new(source.doc(), layout.clone(), (described.anchor.clone(), described.focus.clone()));
@@ -895,6 +933,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         .bodies(&bodies)
         .navigation(navigation_options(animations))
         .editor(craft::ui::primitives::EditorPurpose::Text)
+        .keeps_tab(true)
         .inactive_edits(inactive_edits)
         .rulers(show_rulers)
         .snap(crate::objects::snap(app, layout))
@@ -905,7 +944,9 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             body_view = Some(body.view);
             // Canvas controls take their presses first, then the tool host runs, then the caret shows over them.
             TextMarks::over(body.pages).areas(&areas).show_at(ui, body.rect);
+            comment_mark::show(app, ui, layout, body);
             gridlines::show(app, ui, layout, body);
+            hf_boundary::show(app, ui, layout, body);
             crate::content_controls::show(app, ui, layout, body);
             strip_click = equation_frame::show(app, ui, layout, body);
             crate::crop::show(app, ui, layout, body);
@@ -1064,7 +1105,9 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     // The same places two passes running: the view is at rest, and these are the places pictures are made for.
     let placed = |pages: &[PlacedPage]| pages.iter().map(|p| (p.page, p.rect)).collect::<Vec<_>>();
     let now = placed(&out.pages);
-    if now == placed(&app.canvas.shown.pages) && now != app.canvas.settled_pages {
+    // A pass that placed no page (a key's edit pass) is not a rest: clearing the places would make the pictures
+    // that pass asks for the unsized ones, and the next pass's sized ones render all over again.
+    if !now.is_empty() && now == placed(&app.canvas.shown.pages) && now != app.canvas.settled_pages {
         app.canvas.settled_pages = now;
         // The pictures of the places just settled are made on the next pass.
         ui.ctx().request_repaint();

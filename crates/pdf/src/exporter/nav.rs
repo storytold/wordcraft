@@ -2,8 +2,8 @@ use wordcraft_doc::numbering::NumberingIndex;
 use wordcraft_doc::section::NumFormat;
 
 use super::{
-    Annotation, ClKind, DocPath, Exporter, Fit, HashMap, LineEnd, LinkAnnotation, LinkTag, Outline, OutlineNode, Placed, Point, StoryRef, Target,
-    XyzDestination, krilla, write,
+    Annotation, ClKind, DocPath, Draw, Exporter, Fit, HashMap, LineEnd, LinkAnnotation, LinkRect, LinkTag, Outline, OutlineNode, Placed, Point,
+    StoryRef, Target, XyzDestination, krilla, write,
 };
 
 /// The start of a link target naming a footnote or endnote story by its id (#7288): no bookmark or
@@ -94,6 +94,61 @@ impl Exporter<'_> {
         }
     }
 
+    /// Collect picture links from the same drawing and clips the PDF surface uses.
+    pub(super) fn picture_links(&mut self, draws: &[Draw], page_bounds: kurbo::Rect) {
+        self.picture_link_at.clear();
+        if self.opts.links {
+            self.picture_links_in(draws, kurbo::Affine::IDENTITY, page_bounds);
+        }
+    }
+
+    fn picture_links_in(&mut self, draws: &[Draw], transform: kurbo::Affine, clip: kurbo::Rect) {
+        let affine = |row: [f32; 6]| kurbo::Affine::new(row.map(f64::from));
+        let bounds = |r: &wordcraft_geom::Rect| {
+            let [x0, y0, x1, y1] = [r.x, r.y, r.right(), r.bottom()].map(f64::from);
+            transform.transform_rect_bbox(kurbo::Rect::new(x0, y0, x1, y1))
+        };
+        for draw in draws {
+            match draw {
+                Draw::Image { rect, link: Some(target), .. } => {
+                    let r = bounds(rect).intersect(clip);
+                    let [x0, y0, x1, y1] = [r.x0, r.y0, r.x1, r.y1].map(|v| v as f32);
+                    if self.links.len() < 10_000
+                        && [x0, y0, x1, y1].into_iter().all(super::ok)
+                        && x0 < x1
+                        && y0 < y1
+                        && self.link_target(target).is_some()
+                    {
+                        self.picture_link_at.insert(std::ptr::from_ref(draw).addr(), self.links.len());
+                        self.links.push(LinkRect {
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            quad: None,
+                            target: target.clone(),
+                            merge_horizontal: false,
+                            merge_turned: false,
+                            tag: None,
+                            at: self.at,
+                        });
+                    }
+                }
+                Draw::Clip { rect, items } => {
+                    let clipped = clip.intersect(bounds(rect));
+                    self.picture_links_in(items, transform, clipped);
+                }
+                Draw::Rotated { cx, cy, spin, items } => {
+                    self.picture_links_in(items, transform * affine(spin.matrix(*cx, *cy)), clip);
+                }
+                Draw::Turned { x, y, turn, items } => {
+                    self.picture_links_in(items, transform * affine(Draw::turn_matrix(*turn, *x, *y)), clip);
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn annotations(&self, fit: Fit) -> Vec<(Annotation, LinkTag)> {
         let mut v = Vec::new();
         for link in &self.links {
@@ -104,13 +159,22 @@ impl Exporter<'_> {
                 Some((para, child)) => LinkTag::Group { para, child, at: link.at },
                 None => LinkTag::Standalone(link.at),
             };
+            let annotation = if let Some(quad) = link.quad {
+                let quad = krilla::geom::Quadrilateral(quad.0.map(|point| {
+                    let (x, y) = fit.point(point.x, point.y);
+                    krilla::geom::Point::from_xy(x, y)
+                }));
+                LinkAnnotation::new_with_quad_points(vec![quad], t)
+            } else {
+                LinkAnnotation::new(rect, t)
+            };
             // A note's link says where it goes, not the target's internal name.
             let alt = match link.target.strip_prefix(NOTE_TARGET).and_then(|id| id.parse::<u32>().ok()) {
                 Some(id) if self.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Endnote) => "Go to endnote".to_string(),
                 Some(_) => "Go to footnote".to_string(),
                 None => link.target.clone(),
             };
-            v.push((Annotation::new_link(LinkAnnotation::new(rect, t), Some(alt)), tag));
+            v.push((Annotation::new_link(annotation, Some(alt)), tag));
         }
         v
     }
@@ -165,7 +229,18 @@ impl Exporter<'_> {
         }
         for (x0, y0, x1, y1, id, at) in found {
             if x1 > x0 && y1 > y0 && self.links.len() < 10_000 {
-                self.links.push(super::LinkRect { x0, y0, x1, y1, target: format!("{NOTE_TARGET}{id}"), tag: None, at });
+                self.links.push(LinkRect {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    quad: None,
+                    target: format!("{NOTE_TARGET}{id}"),
+                    merge_horizontal: false,
+                    merge_turned: false,
+                    tag: None,
+                    at,
+                });
             }
         }
     }

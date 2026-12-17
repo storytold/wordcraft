@@ -266,7 +266,7 @@ fn table_gridlines_skip_edges_a_border_draws() {
 fn a_bordered_table_shows_no_gridlines() {
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     a.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
-    assert!(a.session.view.table_gridlines, "View Gridlines is on by default");
+    a.run("table.viewGridlines", json!({"value": true})).unwrap();
     let segs = |a: &mut WordApp| gridline_segments(&a.session.layout().pages[0], true, None).len();
     assert_eq!(segs(&mut a), 0);
     a.run("table.borders", json!({"kind": "none"})).unwrap();
@@ -589,4 +589,30 @@ fn header_picture_click(footer: bool, x: f32, y: f32, band: Option<(f32, f32)>, 
     assert_eq!(picked(&h), selects.then(|| pos.clone()), "a right-click picks the picture only where a click does ({x}, {y})");
     h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
     h.app_frame();
+}
+
+/// Editing a header draws its boundaries (dropped by the craft port, #7101): on every page that
+/// shows it, the header's at the top of the body above the footer's at its bottom; none in the body.
+#[test]
+fn header_editing_draws_boundaries_on_the_pages_showing_it() {
+    use crate::canvas::hf_boundary::boundaries;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("insert.pageBreak", json!({})).unwrap();
+    let found = |a: &mut WordApp| {
+        let layout = a.session.layout();
+        (boundaries(a, &layout, 0..layout.pages.len()), layout)
+    };
+    assert!(found(&mut a).0.is_empty(), "no boundaries while the body is edited");
+    a.run("insert.editHeader", json!({})).unwrap();
+    let (on_pages, layout) = found(&mut a);
+    assert!(layout.pages.len() > 1);
+    for (page, shown) in layout.pages.iter().enumerate() {
+        let on: Vec<_> = on_pages.iter().filter(|b| b.page == page).collect();
+        let header = on.iter().find(|b| b.header).expect("a header boundary on every page");
+        let footer = on.iter().find(|b| !b.header).expect("a footer boundary on every page");
+        assert!(header.y < footer.y, "the header's boundary is above the footer's on page {page}");
+        assert!(header.y <= shown.body.y + 0.5 && footer.y >= shown.body.bottom() - 0.5, "the boundaries enclose the body on page {page}");
+    }
+    a.run("insert.closeHeader", json!({})).unwrap();
+    assert!(found(&mut a).0.is_empty(), "closing the header takes the boundaries away");
 }
