@@ -15,6 +15,7 @@
 //! `text` parameter), which is what the app's keyboard and IME already use.
 
 use serde_json::{Value, json};
+use wordcraft_doc::freeform::MAX_POINTS;
 use wordcraft_doc::{Path, Pos, StoryRef};
 use wordcraft_geom::Rect;
 use wordcraft_layout::DocLayout;
@@ -82,13 +83,14 @@ impl Gesture {
         }
     }
 
-    /// The range it selects, deletes or joins (a highlight while the stroke is drawn): for a
-    /// cross-out of several runs, the span from its first to its last.
-    pub fn range(&self) -> Option<(&Pos, &Pos)> {
+    /// Every range it covers, for a highlight while the stroke is drawn: each run of a cross-out
+    /// on its own, so the untouched text between two runs is never highlighted, and the one range
+    /// of a selection or a join. Empty for a point gesture.
+    pub fn ranges(&self) -> Vec<(&Pos, &Pos)> {
         match self {
-            Gesture::Select { a, b } | Gesture::Join { a, b } => Some((a, b)),
-            Gesture::Delete { ranges } => Some((&ranges.first()?.0, &ranges.last()?.1)),
-            _ => None,
+            Gesture::Select { a, b } | Gesture::Join { a, b } => vec![(a, b)],
+            Gesture::Delete { ranges } => ranges.iter().map(|(a, b)| (a, b)).collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -701,12 +703,51 @@ fn join_gap(p: &[[f32; 2]], text: &PageText) -> Option<(Pos, Pos)> {
     if a.off >= b.off {
         return None;
     }
-    let row = text.row_at(&a)?;
-    let between: Vec<&CharBox> = row.cells.iter().filter(|c| c.pos.off >= a.off && c.end <= b.off).collect();
+    // Every character between the two words, on every line the gap runs over: a gap that leaves
+    // the line takes the next line's words with it, which must not go.
+    let between: Vec<&CharBox> = text
+        .rows
+        .iter()
+        .filter(|r| r.story == a.story && r.path == a.path)
+        .flat_map(|r| r.cells.iter())
+        .filter(|c| c.pos.off >= a.off && c.end <= b.off)
+        .collect();
     if between.is_empty() || !between.iter().all(|c| c.ch.is_whitespace()) {
         return None;
     }
     Some((a, b))
+}
+
+/// Whether the document text between two words is nothing but whitespace: a join takes that gap
+/// and nothing else, so the slice is checked where the text lives, not only where the page map
+/// has it (a gap running past the mapped lines could hold text the map left out).
+fn gap_is_whitespace(s: &Session, a: &Pos, b: &Pos) -> bool {
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    if a.story != b.story || a.path != b.path || a.off >= b.off {
+        return false;
+    }
+    s.doc.para(a.story, &a.path).and_then(|p| p.text.get(a.off..b.off)).is_some_and(|t| !t.is_empty() && t.chars().all(char::is_whitespace))
+}
+
+/// [`classify`] read against the document as well: a join whose gap holds text the page map does
+/// not show is no join. The live preview and the command both use this, so what the stroke shows
+/// is what it does.
+fn classify_in(s: &Session, points: &[[f32; 2]], text: &PageText) -> Option<Gesture> {
+    match classify(points, text) {
+        Some(Gesture::Join { a, b }) if !gap_is_whitespace(s, &a, &b) => None,
+        other => other,
+    }
+}
+
+/// The visual extent (left, right) of the text `from..to` on line `li` of a laid-out paragraph:
+/// the layout's own cluster boxes, which on a bidirectional line are not the carets around them.
+/// `carets` stands in when the layout has no box for the range.
+fn visual_span(para: &wordcraft_layout::para::ParaLayout, li: usize, from: usize, to: usize, carets: (f32, f32)) -> (f32, f32) {
+    let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+    for (a, b) in para.x_spans(li, from, to) {
+        (left, right) = (left.min(a), right.max(b));
+    }
+    if left <= right { (left, right) } else { carets }
 }
 
 /// The runs of characters the stroke crosses: each from its first crossed character to its last,
@@ -835,7 +876,12 @@ fn page_text_in(s: &Session, layout: &DocLayout, page: usize, band: Option<(f32,
             }
             let Some(seg) = para.text.get(*off..*next) else { continue };
             let Some(ch) = seg.chars().next() else { continue };
-            let (left, right) = (x.min(*nx), x.max(*nx));
+            // The glyphs' own boxes, not the carets around them: where a right-to-left run is
+            // embedded in a left-to-right line the caret before the run sits at the run's far edge,
+            // so a box built from the carets would span text this character does not cover, and a
+            // stroke over that text could delete this one. The caret x's stay, for insertion hit
+            // testing.
+            let (left, right) = visual_span(line.para, line.li, *off, *next, (x.min(*nx), x.max(*nx)));
             let rect = Rect::new(line.x + left, line.top, right - left, (line.bottom - line.top).max(1.0));
             row.cells.push(CharBox {
                 pos: Pos { story: line.story, path: line.path.clone(), off: *off },
@@ -860,15 +906,17 @@ fn page_text_in(s: &Session, layout: &DocLayout, page: usize, band: Option<(f32,
             && let Some(ch) = para.text.get(last_off..next_off).and_then(|t| t.chars().next())
             && !ch.is_whitespace()
             && !ch.is_control()
-            // The cluster's own extent: its caret edge to the line's end x, which past a wrap is
-            // the far side of this very cluster (the xs carry it as their last entry), never the
-            // column's far edge.
-            && let Some(limit) = line.para.lines.get(line.li).and_then(|l| l.xs.last().copied())
-            && limit > last_x
         {
-            let rect = Rect::new(line.x + last_x, line.top, limit - last_x, (line.bottom - line.top).max(1.0));
+            // The cluster's own extent from the layout, in either direction: a right-to-left word
+            // wrapping mid-word ends in a cluster whose leading caret is on its right, so its
+            // caret edge is the box's right side and the box is not rejected for it. The caret x's
+            // keep the logical order of the cluster's edges.
+            let (left, right) = visual_span(line.para, line.li, last_off, next_off, (last_x, last_x));
+            let rtl = line.para.lines.get(line.li).is_some_and(|l| l.cl_rtl(l.c1.saturating_sub(1)));
+            let (start_x, end_x) = if rtl { (line.x + right, line.x + left) } else { (line.x + left, line.x + right) };
+            let rect = Rect::new(line.x + left, line.top, right - left, (line.bottom - line.top).max(1.0));
             let pos = Pos { story: line.story, path: line.path.clone(), off: last_off };
-            row.cells.push(CharBox { pos, end: next_off, rect, start_x: line.x + last_x, end_x: line.x + limit, ch });
+            row.cells.push(CharBox { pos, end: next_off, rect, start_x, end_x, ch });
             cells += 1;
         }
         if !row.cells.is_empty() {
@@ -912,7 +960,19 @@ pub fn preview(s: &Session, layout: &DocLayout, page: usize, points: &[[f32; 2]]
     let h = layout.pages.get(page).map_or(1.0, |p| p.h);
     band_of(points, h)?;
     let text = text_for_stroke(s, layout, page, points);
-    classify(points, &text)
+    classify_in(s, points, &text)
+}
+
+/// `v` with the points the ink fallback stores: a stroke longer than the ink's own limit is
+/// sampled along its whole length, both ends kept, so the stroke's end is not lost to the limit.
+fn ink_points(v: &Value, pts: &[[f32; 2]]) -> Value {
+    let mut v = v.clone();
+    if pts.len() > MAX_POINTS
+        && let Some(o) = v.as_object_mut()
+    {
+        o.insert("points".into(), json!(sample(pts, MAX_POINTS)));
+    }
+    v
 }
 
 /// `draw.actionPenStroke`: classify the stroke and carry the gesture out through the ordinary
@@ -927,10 +987,10 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
     // while the rest carries on would select on release and show nothing live.
     let pts = super::points_param(v, MAX_GESTURE_POINTS.saturating_mul(8), pw, ph)?;
     let text = text_for_stroke(s, &layout, page, &pts);
-    let Some(gesture) = classify(&pts, &text) else {
+    let Some(gesture) = classify_in(s, &pts, &text) else {
         // Unrecognised (or too small): it stays ink — ink only, so Ink to Shape can't turn the
         // fallback into a shape while the result says "ink". One undo step with the stroke.
-        let mut out = super::stroke_ink(s, v)?;
+        let mut out = super::stroke_ink(s, &ink_points(v, &pts))?;
         if let Some(o) = out.as_object_mut() {
             o.insert("gesture".into(), Value::from("ink"));
         }
@@ -997,6 +1057,18 @@ pub(super) fn perform(s: &mut Session, v: &Value) -> CmdResult {
         // A backwards L splits the paragraph at the point: the text after it starts a new line.
         Gesture::NewLine { at } => {
             s.sel = Selection::caret(at.clone());
+            // Enter's own rules, at the gesture's caret: a one-line control, a check box or a
+            // list takes no paragraph break (the control's closing marker stays where it is),
+            // and a caret beside a control that takes no typing moves out of it first.
+            if crate::cmd::controls::refuses_paragraph(s) {
+                let mut out = sel_result(s)?;
+                out["gesture"] = Value::from(name);
+                out["at"] = pos_json(&at);
+                out["refused"] = Value::from("this content control takes no paragraph breaks");
+                return Ok(out);
+            }
+            crate::cmd::controls::prepare_edit(s)?;
+            let at = s.sel.focus.clone();
             let new = split_para(s, &at)?;
             s.sel = Selection::caret(new.clone());
             let mut out = sel_result(s)?;

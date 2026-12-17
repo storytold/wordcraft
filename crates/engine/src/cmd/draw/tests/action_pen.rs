@@ -534,13 +534,20 @@ fn words_of(row: &action_pen::RowBox) -> Vec<(usize, usize, wordcraft_geom::Rect
 /// leaves the first line, the words of the next line lie in it and must stay.
 #[test]
 fn a_join_never_takes_the_words_between_the_two_it_touches() {
-    let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega alpha beta gamma delta";
-    let mut s = session(text);
+    let mut s = session("alpha beta gamma");
+    {
+        // A manual line break after "alpha ": the gap from alpha to gamma holds beta.
+        let p = s.doc.para_mut(StoryRef::Body, &Path::top(0)).expect("the paragraph");
+        p.text.insert(6, wordcraft_doc::para::LINE_BREAK);
+        p.runs.clear();
+        p.runs.push(wordcraft_doc::para::Run { len: p.text.len(), props: Default::default() });
+        p.touch();
+    }
     let before = s.doc.plain_text(StoryRef::Body);
     let map = text_map(&mut s);
-    assert!(map.rows.len() >= 2, "the paragraph wraps over {} lines", map.rows.len());
+    assert_eq!(map.rows.len(), 2, "the line break makes two lines");
     let (r0, r1) = (&map.rows[0], &map.rows[1]);
-    let (w0, w1) = (words_of(r0), words_of(r1));
+    let w1 = words_of(r1);
     assert!(w1.len() >= 2, "the second line has more than one word: {w1:?}");
     // From the right of the first line, round the margin, to the right of the second: the curve
     // touches the last word of each line and crosses no text.
@@ -548,7 +555,7 @@ fn a_join_never_takes_the_words_between_the_two_it_touches() {
     let (y0, y1) = (r0.top + 2.0, r1.bottom + 4.0);
     let pts = vec![[x0, y0], [x0 + 30.0, y0], [x0 + 30.0, y1], [r1.right + 6.0, y1]];
     let layout = s.layout();
-    assert_eq!(action_pen::preview(&s, &layout, 0, &pts), None, "the gap holds the second line's words: no join");
+    assert_eq!(action_pen::preview(&s, &layout, 0, &pts), None, "the gap holds beta: no join");
     let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
     assert_eq!(out["gesture"], json!("ink"), "{out}");
     assert_eq!(s.doc.plain_text(StoryRef::Body), before, "nothing was joined");
@@ -605,10 +612,10 @@ fn a_backwards_l_inside_a_one_line_control_breaks_no_paragraph() {
     let before = s.doc.plain_text(StoryRef::Body);
     let map = text_map(&mut s);
     let row = &map.rows[0];
-    let inside = row.cells.iter().find(|c| c.ch == 'l').expect("the control's text is mapped");
-    let x = inside.x + inside.w / 2.0;
-    let mut pts = down(x, inside.y - 6.0, inside.bottom() + 10.0);
-    pts.extend(across(x, x - 26.0, inside.bottom() + 10.0).into_iter().skip(1));
+    let r = row.cells.iter().find(|c| c.ch == 'l').expect("the control's text is mapped").rect;
+    let x = r.x + r.w / 2.0;
+    let mut pts = down(x, r.y - 6.0, r.bottom() + 10.0);
+    pts.extend(across(x, x - 26.0, r.bottom() + 10.0).into_iter().skip(1));
     let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
     assert_eq!(out["gesture"], json!("newLine"), "{out}");
     assert!(out["refused"].is_string(), "the control takes no paragraph break: {out}");
