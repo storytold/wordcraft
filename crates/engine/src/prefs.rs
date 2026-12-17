@@ -59,6 +59,9 @@ pub struct Prefs {
     /// The folder Open and Save As start in when nothing names a better one (File › Options ›
     /// Save › Default local file location, #6721). `None`: the system dialog's own choice.
     pub default_file_location: Option<String>,
+    /// The personal template (`.dotx`, `.dotm`) new blank documents are made from (File › Options ›
+    /// General › Template for new documents, #3813). `None`: the plain blank document.
+    pub new_document_template: Option<String>,
     /// Formatting marks shown even while Show/Hide ¶ is off.
     pub marks: wordcraft_layout::display::FormattingMarks,
     /// Mark grammar errors as you type (with Check spelling as you type on).
@@ -97,6 +100,7 @@ impl Default for Prefs {
             custom_dictionary: None,
             user_templates_folder: None,
             default_file_location: None,
+            new_document_template: None,
             marks: Default::default(),
             mark_grammar: true,
             check_spelling: true,

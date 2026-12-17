@@ -27,6 +27,7 @@ pub mod lists;
 pub mod mailings;
 pub mod md_source;
 pub mod moves;
+pub mod new_document;
 pub mod objects;
 pub mod options;
 pub mod outline;

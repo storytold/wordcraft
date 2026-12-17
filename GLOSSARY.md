@@ -55,6 +55,10 @@ _Avoid_: Custom dictionaries
 The saved defaults every new blank document starts from: styles, theme fonts and colours, and page setup. Changed with Set As Default ("all new documents"); cleared with Reset.
 _Avoid_: default template, global defaults, app defaults
 
+**Template for new documents**
+One of the user's own Word templates, chosen in File › Options, that new blank documents are copied from, text and all. WordCraft only reads it. Not the Normal template, which WordCraft writes and which holds formatting only.
+_Avoid_: default template
+
 **Document defaults**
 One document's own base formatting (the text and paragraph formatting every style in that document builds on). Changing them affects only that document.
 _Avoid_: default font (ambiguous: say which of the two is meant)

@@ -23,6 +23,8 @@ mod format_painter;
 mod home_borders_cells;
 mod ime_noop;
 mod linked_styles;
+#[cfg(not(target_arch = "wasm32"))]
+mod new_document;
 mod normal_template;
 mod page_number_formats_in_lists;
 mod para_tools;

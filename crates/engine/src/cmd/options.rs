@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("file.options", "Options", "File", options)
             .params(
-                r#"{"pane"?: "general|display|proofing|save|language|accessibility|advanced|agents", "author"?: string, "initials"?: string, "units"?: "inches|centimeters|millimeters|points|picas|auto" (auto: the region's), "region"?: string (a locale tag like pl-PL, saved: the paper File › New starts on, the default units and the decimal separator; auto: the system's), "typingReplacesSelection"?: bool, "pasteAdjustsSpacing"?: bool (paste adds the missing space after . , ; : ! ? before pasted words; default on), "insertKeyOvertype"?: bool, "overtype"?: bool, "marks"?: {"tabs"?: bool, "spaces"?: bool, "paragraphs"?: bool, "hidden"?: bool}, "checkSpelling"?: bool, "markGrammar"?: bool, "ignoreUppercase"?: bool, "ignoreNumbers"?: bool, "ignoreInternet"?: bool, "dictionariesFolder"?: string (a folder of Hunspell .aff/.dic files searched first, saved; auto: clear the configured folder), "customDictionary"?: string (a custom-word dictionary file like custom.dic, saved; auto: the default custom-dictionary.txt in the settings folder), "userTemplatesFolder"?: string (the folder File › New lists personal templates from, saved; auto: the app's own Templates folder; not a network folder), "defaultFileLocation"?: string (fallback folder for Open and Save As, saved; a remembered folder takes priority; auto: clear the fallback; local folder only), "addWords"?: [string], "removeWords"?: [string]} — with any setting it changes them and opens nothing; without, it opens File › Options (at `pane`). Returns the settings."#,
+                r#"{"pane"?: "general|display|proofing|save|language|accessibility|advanced|agents", "author"?: string, "initials"?: string, "units"?: "inches|centimeters|millimeters|points|picas|auto" (auto: the region's), "region"?: string (a locale tag like pl-PL, saved: the paper File › New starts on, the default units and the decimal separator; auto: the system's), "typingReplacesSelection"?: bool, "pasteAdjustsSpacing"?: bool (paste adds the missing space after . , ; : ! ? before pasted words; default on), "insertKeyOvertype"?: bool, "overtype"?: bool, "marks"?: {"tabs"?: bool, "spaces"?: bool, "paragraphs"?: bool, "hidden"?: bool}, "checkSpelling"?: bool, "markGrammar"?: bool, "ignoreUppercase"?: bool, "ignoreNumbers"?: bool, "ignoreInternet"?: bool, "dictionariesFolder"?: string (a folder of Hunspell .aff/.dic files searched first, saved; auto: clear the configured folder), "customDictionary"?: string (a custom-word dictionary file like custom.dic, saved; auto: the default custom-dictionary.txt in the settings folder), "userTemplatesFolder"?: string (the folder File › New lists personal templates from, saved; auto: the app's own Templates folder; not a network folder), "defaultFileLocation"?: string (fallback folder for Open and Save As, saved; a remembered folder takes priority; auto: clear the fallback; local folder only), "newDocumentTemplate"?: string (a .dotx or .dotm file File › New › Blank document and start-up make new documents from, saved; the template itself is only read; auto: a plain blank document; not on a network folder), "addWords"?: [string], "removeWords"?: [string]} — with any setting it changes them and opens nothing; without, it opens File › Options (at `pane`). Returns the settings."#,
             )
             .pure(),
         CommandSpec::new("text.overtype", "Overtype", "File › Options › Advanced", |s, v| {
@@ -148,6 +148,11 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
         Some(Value::String(f)) => Some(folder_setting("defaultFileLocation", f, true)?),
         Some(_) => return Err(CmdError::Params("`defaultFileLocation` must be a folder path, or auto".into())),
     };
+    let new_document_template = match v.get("newDocumentTemplate") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(f)) => Some(super::new_document::template_setting(s, f)?),
+        Some(_) => return Err(CmdError::Params("`newDocumentTemplate` must be a template's path, or auto".into())),
+    };
     let mut flag_values = Vec::new();
     for (k, f) in flags() {
         if let Some(b) = bool_param(v, k)? {
@@ -177,6 +182,7 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
         || folder.is_some()
         || custom_dictionary.is_some()
         || templates_folder.is_some()
+        || new_document_template.is_some()
         || default_location.is_some()
         || !flag_values.is_empty()
         || !mark_values.is_empty()
@@ -214,6 +220,9 @@ fn options(s: &mut Session, v: &Value) -> CmdResult {
     }
     if let Some(f) = default_location {
         s.prefs.default_file_location = f;
+    }
+    if let Some(f) = new_document_template {
+        s.prefs.new_document_template = f;
     }
     for (f, b) in flag_values {
         *f(&mut s.prefs) = b;
@@ -273,6 +282,7 @@ pub fn current(s: &Session) -> Value {
         "dictionariesFolder": pr.dictionaries_folder,
         "userTemplatesFolder": pr.user_templates_folder,
         "defaultFileLocation": pr.default_file_location,
+        "newDocumentTemplate": pr.new_document_template,
         "dictionaries": wordcraft_proof::installed_dictionaries()
             .into_iter()
             .map(|(lang, dic)| json!({"language": lang.tag(), "file": dic.map(|d| d.to_string_lossy().into_owned())}))
@@ -303,7 +313,7 @@ fn prepare_custom_dictionary(s: &Session, setting: Option<&str>) -> Result<(Opti
 
 /// The user's home folder: `USERPROFILE` first on Windows, `HOME` first elsewhere, skipping
 /// empty values. The recent list reads it in the same order (#8865), so `~/…` means one folder.
-fn home_dir() -> Option<std::path::PathBuf> {
+pub(super) fn home_dir() -> Option<std::path::PathBuf> {
     home_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
 }
 
@@ -316,7 +326,7 @@ fn home_from(home: Option<std::ffi::OsString>, userprofile: Option<std::ffi::OsS
 }
 
 /// Expand a file or folder path under the home folder with the saved settings' platform-specific prefix.
-fn expand_home(key: &str, f: &str, home: Option<&std::path::Path>) -> Result<std::path::PathBuf, CmdError> {
+pub(super) fn expand_home(key: &str, f: &str, home: Option<&std::path::Path>) -> Result<std::path::PathBuf, CmdError> {
     let prefix = if cfg!(windows) && f.starts_with("~\\") { "~\\" } else { "~/" };
     let Some(rest) = f.strip_prefix(prefix) else { return Ok(std::path::PathBuf::from(f)) };
     let Some(home) = home else {
