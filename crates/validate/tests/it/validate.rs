@@ -1630,6 +1630,114 @@ fn notes_embedded_altchunk_package_with_a_non_main_xml_content_type() {
     assert!(report.coverage_notes.iter().any(|n| n.contains("word/afchunk.bin") && n.contains("not examined")), "{report:?}");
 }
 
+/// A document whose only aFChunk relationship lives in an orphan relationships part (its owner
+/// part `word/ghost.xml` does not exist) targeting a ZIP part named `word/blob.rels`. The ZIP's
+/// `.rels` suffix would otherwise XML-classify it, so the loader excludes it from XML
+/// examination; that exclusion does not depend on the manifest.
+fn orphan_altchunk_blob_doc() -> Doc {
+    orphan_altchunk_blob_doc_with_target("blob.rels")
+}
+
+/// As `orphan_altchunk_blob_doc`, but with the aFChunk relationship's target spelled `target`.
+fn orphan_altchunk_blob_doc_with_target(target: &str) -> Doc {
+    let rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut d = Doc::minimal();
+    d.set("word/blob.rels", Doc::minimal().build());
+    d.set("word/_rels/ghost.xml.rels", rels_xml(&format!(r#"<Relationship Id="rChunk" Type="{rel_ns}/aFChunk" Target="{target}"/>"#)));
+    d
+}
+
+/// The altChunk exclusion note is recorded even when `[Content_Types].xml` is missing:
+/// `check_content_types` bails before `CT-DUP-MAIN`, but the loader exclusion that the note
+/// reports never depended on the manifest.
+#[test]
+fn altchunk_embedded_note_present_when_manifest_is_missing() {
+    let mut d = orphan_altchunk_blob_doc();
+    d.remove("[Content_Types].xml");
+    let report = validate(&d);
+    assert_finding(&report, "PKG-NO-CONTENT-TYPES", None);
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n == "word/blob.rels is a package embedded through an altChunk relationship; its contents were not examined"),
+        "{report:?}"
+    );
+    assert!(!report.checks_run.contains(&"CT-DUP-MAIN"), "the note is a coverage note, not a check result: {:?}", report.checks_run);
+}
+
+/// The altChunk exclusion note is recorded even when `[Content_Types].xml` is present but its
+/// content cannot be read, the other manifest bail path in `check_content_types`.
+#[test]
+fn altchunk_embedded_note_present_when_manifest_is_undecodable() {
+    let d = orphan_altchunk_blob_doc();
+    // Claim an unsupported compression method for the manifest, the established way to make its
+    // content unavailable (see `unreadable_content_types_does_not_fire_undeclared`).
+    let zip = claim_entry_method(&d.build(), "[Content_Types].xml", 12);
+    let report = validate_bytes(&zip);
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n == "word/blob.rels is a package embedded through an altChunk relationship; its contents were not examined"),
+        "{report:?}"
+    );
+    assert!(!report.checks_run.contains(&"CT-DUP-MAIN"), "the note is a coverage note, not a check result: {:?}", report.checks_run);
+}
+
+/// Control: with a readable manifest the same package emits the same note through the normal
+/// `CT-DUP-MAIN` path, even with the ZIP typed `application/octet-stream` (the note reaches it
+/// through its `.rels` suffix, not an XML content type).
+#[test]
+fn altchunk_embedded_note_present_with_readable_manifest() {
+    let mut d = orphan_altchunk_blob_doc();
+    d.add_with_override("word/blob.rels", "application/octet-stream", Doc::minimal().build());
+    let report = validate(&d);
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n == "word/blob.rels is a package embedded through an altChunk relationship; its contents were not examined"),
+        "{report:?}"
+    );
+    assert!(report.checks_run.contains(&"CT-DUP-MAIN"), "{report:?}");
+}
+
+/// The encoded spelling `/%2Fword/blob.rels` segment-decodes to `/word/blob.rels`; the loader
+/// trims leading slashes before comparing, so it still excludes `word/blob.rels`, and the note
+/// must follow on the missing-manifest bail path too.
+#[test]
+fn altchunk_embedded_note_present_for_encoded_target_when_manifest_is_missing() {
+    let mut d = orphan_altchunk_blob_doc_with_target("/%2Fword/blob.rels");
+    d.remove("[Content_Types].xml");
+    let report = validate(&d);
+    assert_finding(&report, "PKG-NO-CONTENT-TYPES", None);
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n == "word/blob.rels is a package embedded through an altChunk relationship; its contents were not examined"),
+        "{report:?}"
+    );
+    assert!(!report.checks_run.contains(&"CT-DUP-MAIN"), "the note is a coverage note, not a check result: {:?}", report.checks_run);
+}
+
+/// The same encoded-target exclusion is noted on the normal path with a readable manifest.
+#[test]
+fn altchunk_embedded_note_present_for_encoded_target_with_readable_manifest() {
+    let mut d = orphan_altchunk_blob_doc_with_target("/%2Fword/blob.rels");
+    d.add_with_override("word/blob.rels", "application/octet-stream", Doc::minimal().build());
+    let report = validate(&d);
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|n| n == "word/blob.rels is a package embedded through an altChunk relationship; its contents were not examined"),
+        "{report:?}"
+    );
+    assert!(report.checks_run.contains(&"CT-DUP-MAIN"), "{report:?}");
+}
+
 /// When a relationships part is unreadable, XML-role membership is unknown, so a zip in an
 /// aFChunk-targeted XML-typed part is still reported as malformed XML rather than skipped.
 #[test]
