@@ -570,6 +570,24 @@ mod comment_wrapping {
     }
 
     #[test]
+    fn resolve_all_comments_from_the_keyboard_keeps_the_comments() {
+        use egui_kittest::kittest::NodeT;
+
+        let mut h = pane(&["First comment.".to_owned(), "Second comment.".to_owned()]);
+        let label = "Resolve All Comments";
+        h.get_by_role_and_label(Role::Button, label).focus();
+        crate::test_harness::frames(&mut h, 2);
+        assert!(h.get_by_role_and_label(Role::Button, label).is_focused());
+        press_key(&mut h, egui::Key::Enter);
+        assert_eq!(h.query_all_by_role_and_label(Role::Button, "Reopen").count(), 2);
+        assert!(h.get_by_role_and_label(Role::Button, label).accesskit_node().is_disabled());
+        assert!(
+            h.query_all_by(|n| n.data().live() == Some(egui::accesskit::Live::Polite))
+                .any(|n| n.accesskit_node().value().as_deref() == Some("All comments resolved."))
+        );
+    }
+
+    #[test]
     fn a_resolved_comment_card_stays_read_only_until_reopened() {
         use serde_json::json;
         use wordcraft_doc::StoryRef;

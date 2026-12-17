@@ -22,3 +22,11 @@ and its command locations. It does not ban public Rust types, command IDs, docum
 content or the external-format parity catalog. The companion catalog regression
 checks all renamed translations and pins the 17 shared GridCraft language/script
 variants. Missing translations continue to fall back to English.
+
+## Resolve All Comments
+
+2026-12-16 · The Comments pane uses this description for the document-wide form of Resolve (#8295).
+[ONLYOFFICE](https://helpcenter.onlyoffice.com/docs/userguides/document-editor/collaboration/commenting)
+and [ReqView](https://www.reqview.com/doc/change-management/) describe the same action in these words.
+[CCH iFirm](https://support.cchifirm.ca/en/content/cch_ifirm/releasenotes/tax_-_rn_tech_taxprep.htm)
+uses Resolve All in its comments menu. The label combines the existing Resolve action with the scope All Comments.

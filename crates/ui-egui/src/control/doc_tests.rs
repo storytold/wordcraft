@@ -117,6 +117,52 @@ fn resolving_an_addressed_comment_saves_its_parked_drafts() {
     assert!(!a.document_has_comment_drafts(first));
 }
 
+/// Resolve All must save both drafts, even when they belong to different discussions (#8295).
+#[test]
+fn resolve_all_comments_saves_edits_and_replies_in_shown_and_parked_documents() {
+    for parked in [false, true] {
+        let mut a = app();
+        let (first, second) = two_documents(&mut a);
+        let edited = exec(&mut a, "review.newComment", json!({"text": "Original"}))["result"]["id"].as_u64().unwrap();
+        let parent = exec(&mut a, "review.newComment", json!({"text": "Another"}))["result"]["id"].as_u64().unwrap();
+        crate::panes::set_comment_draft(&mut a, edited.try_into().unwrap(), "Edited".into());
+        a.canvas.comments.selected = Selection::single(ThreadId(parent));
+        a.canvas.comments.reply = "Reply".into();
+        if parked {
+            assert_eq!(exec(&mut a, "view.switchWindows", json!({"id": first}))["ok"], true);
+        }
+        let result = send(&mut a, "engine.execute", json!({"command": "review.resolveAllComments", "doc": second}));
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(!a.document_has_comment_drafts(second));
+        let result = send(&mut a, "engine.execute", json!({"command": "review.comments", "doc": second}));
+        let comments = result["result"].as_array().unwrap();
+        assert!(comments.iter().any(|c| c["id"] == edited && c["text"] == "Edited"));
+        assert!(comments.iter().any(|c| c["parent"] == parent && c["text"] == "Reply"));
+        assert!(comments.iter().all(|c| c["resolved"] == true));
+    }
+}
+
+#[test]
+fn resolve_all_comments_stops_if_a_draft_cannot_be_saved() {
+    for parked in [false, true] {
+        let mut a = app();
+        let (first, second) = two_documents(&mut a);
+        let id = exec(&mut a, "review.newComment", json!({"text": "Original"}))["result"]["id"].as_u64().unwrap();
+        // More than the editComment paragraph limit.
+        crate::panes::set_comment_draft(&mut a, id.try_into().unwrap(), "line\n".repeat(10_001));
+        if parked {
+            assert_eq!(exec(&mut a, "view.switchWindows", json!({"id": first}))["ok"], true);
+        }
+        let result = send(&mut a, "engine.execute", json!({"command": "review.resolveAllComments", "doc": second}));
+        assert_eq!(result["ok"], false, "{result}");
+        assert!(result["error"].as_str().unwrap().contains("paragraphs"), "{result}");
+        assert!(a.document_has_comment_drafts(second));
+        let result = send(&mut a, "engine.execute", json!({"command": "review.comments", "doc": second}));
+        assert_eq!(result["result"][0]["resolved"], false);
+        assert_eq!(result["result"][0]["text"], "Original");
+    }
+}
+
 /// Both hosts retire an unchanged edit and a blank reply without adding undo steps (#9400).
 #[test]
 fn resolving_discards_no_op_drafts_in_shown_and_parked_documents() {

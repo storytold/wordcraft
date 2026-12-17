@@ -1215,6 +1215,39 @@ fn three_commented_words(s: &mut Session) -> [u64; 4] {
     [one, reply, two, three]
 }
 
+/// #8295: Resolve All keeps the discussion text and anchors, even in a document with mixed states.
+#[test]
+fn resolve_all_comments_preserves_discussions_and_undo_restores_each_state() {
+    let mut s = Session::new(Document::new());
+    assert!(s.why_disabled("review.resolveAllComments").is_some());
+    let [_, reply, two, _] = three_commented_words(&mut s);
+    s.run("review.reply", &json!({"id": reply, "text": "nested"})).unwrap();
+    s.run("review.resolveComment", &json!({"id": two})).unwrap();
+    let before = s.doc.comments.clone();
+    let body = s.doc.body.clone();
+    let parts = s.doc.parts.clone();
+    let depth = s.undo_depth();
+    let mut resolved = before.clone();
+    for comment in resolved.values_mut() {
+        comment.resolved = true;
+    }
+
+    s.doc.settings.protection = Some("readOnly".into());
+    assert!(s.run("review.resolveAllComments", &json!({})).is_err());
+    assert_eq!(s.doc.comments, before);
+    s.doc.settings.protection = Some("comments".into());
+    s.run("review.resolveAllComments", &json!({})).unwrap();
+    assert_eq!(s.doc.comments, resolved);
+    assert_eq!(s.doc.body, body);
+    assert_eq!(s.doc.parts, parts);
+    assert!(s.why_disabled("review.resolveAllComments").is_some());
+    assert_eq!(s.undo_depth(), depth + 1);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.comments, before);
+    s.run("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc.comments, resolved);
+}
+
 /// #7818: Review › Delete › Delete All Resolved Comments deletes each resolved comment with its
 /// replies and their text, and keeps the open ones with their anchors; Undo brings them back.
 #[test]

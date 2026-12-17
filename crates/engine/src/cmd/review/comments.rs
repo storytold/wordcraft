@@ -257,6 +257,14 @@ pub(super) fn resolve_comment(s: &mut Session, v: &Value) -> CmdResult {
     sel_result(s)
 }
 
+/// Visit each message once, including replies in mixed-state threads and those missing a parent.
+pub(super) fn resolve_all_comments(s: &mut Session, _: &Value) -> CmdResult {
+    for comment in s.doc.comments.values_mut() {
+        comment.resolved = true;
+    }
+    sel_result(s)
+}
+
 pub(super) fn delete_comment(s: &mut Session, v: &Value) -> CmdResult {
     validate_comment_id(v)?;
     let ids: Vec<u32> = if p::bool(v, "resolved").unwrap_or(false) {

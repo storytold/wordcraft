@@ -1,5 +1,7 @@
 # Where WordCraft falls short of Word
 
+> **Comments update** · 2026-12-16 · Resolve All Comments keeps the discussions and their anchors. Delete All Comments remains available under Review › Delete (#8295).
+
 > **Selection toolbar update** · 2026-12-12 · A hover that would add or remove a page waits for a click before reflowing the document (#10591).
 
 > **View windows update** · 2026-12-11 · Gap 27 now distinguishes monitor-edge wrapping from fitting above the taskbar (#8943).
@@ -242,6 +244,8 @@ Table rows and cells inside `mc:AlternateContent` use the same selected-branch p
 Page Setup's margin, paper-size and document-grid number boxes scroll long text inside the field instead of enlarging the dialog (#5650). Readiness estimates unchanged. Accepted long margin values also stay inside the field after focus leaves; their accepted range, units and parsing are unchanged.
 
 ## Revision history
+
+> 2026-12-16 · Reviewers can resolve every discussion in one step and undo the change (#8295).
 
 > 2026-12-12 · The floating formatting toolbar stays within reach when a size change would open a new sheet beside the selection (#10591).
 

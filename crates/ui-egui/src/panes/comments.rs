@@ -22,9 +22,15 @@ use crate::documents::Parked;
 /// reopen, and delete actions.
 pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
-    if Button::new(tl!("New Comment").to_owned()).icon(IconSpec::svg(IconId::new("newComment"))).show(ui).clicked() {
-        let _ = app.run("review.newComment", json!({"text": ""}));
-    }
+    Row::new().wrap(true).show(ui, |ui, _| {
+        if Button::new(tl!("New Comment").to_owned()).icon(IconSpec::svg(IconId::new("newComment"))).show(ui).clicked() {
+            let _ = app.run("review.newComment", json!({"text": ""}));
+        }
+        let enabled = crate::app::command_board::command_enabled(app, "review.resolveAllComments");
+        if Button::new(tl!("Resolve All Comments").to_owned()).enabled(enabled).show(ui).clicked() {
+            let _ = app.run("review.resolveAllComments", json!({}));
+        }
+    });
     let list = app.session.run("review.comments", &json!({})).unwrap_or_default();
     // Comment ids are the document's own; another window's document has the same ones.
     let document = app.session.document_id();
@@ -169,6 +175,11 @@ pub(crate) fn after_comment_command(app: &mut WordApp, command: &str, succeeded:
         app.canvas.pending_comment_focus = None;
     }
     reconcile_active_comment_draft(app);
+    if command == "review.resolveAllComments" {
+        let message = tl!("All comments resolved.").to_owned();
+        app.status(message.clone());
+        crate::announce::say(app, message);
+    }
     if matches!(command, "edit.undo" | "edit.undoTo" | "edit.redo")
         && let Some(comment) = resolved_comment_draft(app)
     {
@@ -459,9 +470,8 @@ pub(crate) fn flush_resolved_reply_draft(app: &mut WordApp, target: u32) -> Resu
     DraftHost::Window(app).flush_reply(Some(target))
 }
 
-/// Write a parked document's drafts in the discussion of comment `target` before the control channel
-/// resolves it. Like a resolve in the window, try both drafts, keep any the document refuses and
-/// leave other threads' drafts alone (#9390).
-pub(crate) fn flush_parked_comment_drafts(session: &mut Session, parked: &mut Parked, target: u32) {
-    let _ = DraftHost::Parked(session, parked).flush(Some(target));
+/// Write a parked document's drafts in the target discussion (#9390), or across all discussions
+/// for Resolve All. Refused drafts stay available for editing.
+pub(crate) fn flush_parked_comment_drafts(session: &mut Session, parked: &mut Parked, target: Option<u32>) -> Result<(), String> {
+    DraftHost::Parked(session, parked).flush(target)
 }
