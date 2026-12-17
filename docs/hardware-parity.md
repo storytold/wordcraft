@@ -29,7 +29,7 @@ File > Print offers 2, 4, 6, 9 or 16 logical pages per physical sheet side and l
 | Date | Change | Summary |
 |---|---|---|
 | 2026-12-04 | trivial | Windows: a document window maximizes (button, Win+Up, snap to the top) and goes full screen again (#8838, #8861); since v0.20.0 the window was sent back to its normal place after the system maximized it. Fixed in craft-libs#5339, repinned. |
-| 2026-11-08 | trivial | Pen / stylus row: the Action Pen reads natural gestures (loop select, cross-out delete, join, split, caret insert, backwards-L new line) from stroke geometry with live feedback and tracked revisions (#5984); pressure and Ink to Math remain missing |
+| 2026-11-08 | trivial | Pen / stylus row: the Action Pen reads natural gestures (loop select, cross-out delete, join, split, caret insert, backwards-L new line) from stroke geometry with live feedback and tracked revisions for its text edits (#5984); pressure and Ink to Math remain missing |
 | 2026-11-09 | trivial | Touchpad and mouse-wheel scroll speed preferences (Slow, Normal, Fast): scales Wayland touchpad point input by default (4×) so swiping matches desktop speed, and scales mouse wheel line distance; File › Options › Advanced › Scrolling (#6146) |
 | 2026-11-07 | trivial | Newly opened secondary windows constrain their initial viewport dimensions to the monitor's usable area, preventing windows from exceeding screen width on scaled displays (#5871) |
 | 2026-11-06 | trivial | Print helpers remove loaded PDF/settings files before driver work, tolerate prior removal and report cleanup errors; a held-driver regression checks the files are already absent (#5710) |
