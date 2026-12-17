@@ -65,8 +65,9 @@ fn done(s: &Session, v: &Value) -> CmdResult {
 }
 
 /// A change waiting for the Normal template. A Set As Default queues it; [`Session::run`] writes
-/// the queue once the command has succeeded and passed Restrict Editing's post-check, so a
-/// refused or failed command never leaves its change in the template (#4237 review).
+/// the queue once the command has succeeded, passed Restrict Editing's post-check and finished its
+/// after-command hooks, so a refused or failed command never leaves its change in the template
+/// (#4237 review, #3721).
 pub(crate) enum TemplateEdit {
     Char(CharProps),
     Para(ParaProps),

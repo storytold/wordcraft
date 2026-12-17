@@ -324,6 +324,9 @@ impl Session {
         if self.find.highlights.as_ref().is_some_and(|(r, _)| *r != rev) {
             self.find.highlights = None;
         }
+        if self.findings.as_ref().is_some_and(|((_, r), _)| *r != rev) {
+            self.findings = None;
+        }
         let facts = self.protect_facts.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
         if facts.as_ref().is_some_and(|((_, r, _), _)| *r != rev) {
             *facts = None;

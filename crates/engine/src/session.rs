@@ -22,6 +22,8 @@ mod lifecycle;
 mod query;
 mod run;
 mod snapshot;
+#[cfg(test)]
+pub(crate) use run::{PANIC_AFTER_COMMAND, PANIC_SETTLING_ELSEWHERE, PANICS_CAUGHT};
 
 use crate::doc_state;
 use crate::ime as ime_state;
@@ -207,15 +209,16 @@ pub struct Session {
     layout: LayoutSlots,
     /// The word being typed, left without a spelling squiggle ([`TypedWord`]).
     typing: Option<TypedWord>,
-    /// Picture edits: edited media key → original media key (Reset Picture).
-    pub originals: std::collections::HashMap<String, String>,
+    /// Picture edits: edited media key → original media key (Reset Picture). Shared: every command
+    /// keeps a copy of it and of `picture_looks` in case it fails.
+    pub originals: std::sync::Arc<std::collections::HashMap<String, String>>,
     /// View › Markdown Source: its text, while it is open.
     pub md_source: Option<crate::cmd::md_source::MdSource>,
     /// A Markdown file's own text, so Save can write it unchanged.
     pub md_file: crate::cmd::md_source::FileText,
     /// Picture effects, styles and borders: drawn media key → what was drawn on which bitmap,
     /// so the next one replaces them instead of drawing over them (#2052).
-    pub picture_looks: std::collections::HashMap<String, crate::cmd::objects::PictureLook>,
+    pub picture_looks: std::sync::Arc<std::collections::HashMap<String, crate::cmd::objects::PictureLook>>,
     /// Last mutating command (Repeat).
     pub last_command: Option<(String, Value)>,
     /// Macro being recorded: (name, steps).
