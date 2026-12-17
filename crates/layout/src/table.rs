@@ -680,7 +680,7 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     };
     let last_ci = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
     let (start_border, end_border) =
-        if t.rows.first().is_some() { (first_row_cell(0).left, first_row_cell(last_ci).right) } else { (tborders.left, tborders.right) };
+        if !t.rows.is_empty() { (first_row_cell(0).left, first_row_cell(last_ci).right) } else { (tborders.left, tborders.right) };
     // Half of a visible outer border: the part of it outside the edge it is centred on.
     let outer_half = |b: Option<Border>| b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0) / 2.0);
     let (start_half, end_half) = (outer_half(start_border), outer_half(end_border));

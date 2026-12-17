@@ -11745,7 +11745,7 @@ fn a_percentage_table_from_word_2013_ends_its_outer_borders_at_its_width() {
     // The cells' left and right edges, for border width `w` and a table 100% or 400pt wide.
     let cells = |w: f32, pct: bool| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let style = if w > 0.0 { BorderStyle::Single } else { BorderStyle::None };
         let line = Some(Border { style, width: w, color: None, space: 0.0 });
         let mut t = Table::new(1, 2, 200.0);
@@ -11780,7 +11780,7 @@ fn a_short_first_row_ends_at_the_line_its_last_cell_draws() {
     use wordcraft_doc::props::{Border, BorderStyle, Borders};
     let cells = |right: f32| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let line = |w: f32| Some(Border { style: BorderStyle::Single, width: w, color: None, space: 0.0 });
         let mut t = Table::new(2, 3, 300.0);
         t.props.width_pct = Some(100.0);
@@ -11810,7 +11810,7 @@ fn a_table_from_word_2013_ends_at_the_borders_its_cells_draw() {
     let all = |b: Option<Border>| Borders { top: b, left: b, bottom: b, right: b, between: b, inside_v: b };
     let cells = |borders: Borders, pct: bool, right: bool, row_off: bool| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut t = Table::new(1, 2, 200.0);
         if pct {
             t.props.width_pct = Some(100.0);
@@ -11842,7 +11842,8 @@ fn a_table_from_word_2013_ends_at_the_borders_its_cells_draw() {
 }
 
 /// Measured in Word for Windows (two columns, 100% wide unless said):
-/// - compatibility mode 14 keeps the whole width for the columns, whatever the borders;
+/// - compatibility mode 14 gives none of the width up to the borders (its first cell's start
+///   margin stands outside the margin);
 /// - in mode 15, cells turning the table's 6pt outer borders off (`w:tcBorders` nil) leave the
 ///   whole width too;
 /// - unequal outer borders (6pt start, 0.75pt end, and the other way round) take each one's
@@ -11868,7 +11869,7 @@ fn a_table_from_word_2013_ends_its_borders_by_mode_cell_side_and_direction() {
     let base = Case { mode: 15, start: 6.0, end: 6.0, pct: true, align: None, rtl: false, cells_off: false };
     let cells = |c: &Case| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = c.mode;
+        d.settings.compat_mode = Some(c.mode);
         let mut t = Table::new(1, 2, 200.0);
         if c.pct {
             t.props.width_pct = Some(100.0);
@@ -11892,7 +11893,12 @@ fn a_table_from_word_2013_ends_its_borders_by_mode_cell_side_and_direction() {
     let plain = cells(&Case { start: 0.0, end: 0.0, ..base });
     let (left, right) = (plain[0].0, plain[1].1);
     let c14 = cells(&Case { mode: 14, ..base });
-    assert!(near(c14[0].1 - c14[0].0 + c14[1].1 - c14[1].0, right - left), "mode 14 keeps the whole width {c14:?}, plain {plain:?}");
+    // Main measured that mode 14 adds the outer cell margins to a percentage (#5176), so the
+    // table is at least as wide as the text and its first cell's margin stands outside it.
+    assert!(
+        c14[1].1 - c14[0].0 >= right - left - 0.01 && c14[0].0 < left,
+        "mode 14 gives no border up, its first cell's margin outside {c14:?}, plain {plain:?}"
+    );
     let off = cells(&Case { cells_off: true, ..base });
     assert!(near(off[0].0, left) && near(off[1].1, right), "cells turn the outer borders off {off:?}, plain {plain:?}");
     for (start, end) in [(6.0, 0.75), (0.75, 6.0)] {
@@ -11922,7 +11928,7 @@ fn a_percentage_table_from_word_2013_takes_its_share_after_its_outer_borders() {
     for pct in [25.0, 50.0, 75.0, 100.0, 120.0] {
         for (start, end) in [(1.5, 1.5), (6.0, 6.0), (6.0, 0.75), (0.75, 6.0)] {
             let mut d = Document::from_text("");
-            d.settings.compat_mode = 15;
+            d.settings.compat_mode = Some(15);
             let text_width = d.sections().first().map_or(0.0, |(_, s)| s.text_width());
             let mut t = Table::new(1, 2, 200.0);
             t.props.width_pct = Some(pct);
@@ -11947,7 +11953,7 @@ fn a_centred_table_from_word_2013_centres_its_outer_edges() {
     let line = |w: f32| Some(Border { style: if w > 0.0 { BorderStyle::Single } else { BorderStyle::None }, width: w, color: None, space: 0.0 });
     let edges = |pct: bool, start: f32, end: f32, align: Option<Align>| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut t = Table::new(1, 2, 200.0);
         if pct {
             t.props.width_pct = Some(50.0);
@@ -11984,7 +11990,7 @@ fn a_table_from_word_2013_takes_its_outer_borders_from_its_style_s_parts() {
     let none = Some(Border { style: BorderStyle::None, width: 0.0, color: None, space: 0.0 });
     let cells = |style: bool, header_row: bool| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut st = Style {
             id: "Cond".into(),
             name: "Cond".into(),
