@@ -11756,7 +11756,7 @@ fn a_percentage_table_from_word_2013_ends_its_outer_borders_at_its_width() {
     // The cells' left and right edges, for border width `w` and a table 100% or 400pt wide.
     let cells = |w: f32, pct: bool| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let style = if w > 0.0 { BorderStyle::Single } else { BorderStyle::None };
         let line = Some(Border { style, width: w, color: None, space: 0.0 });
         let mut t = Table::new(1, 2, 200.0);
@@ -11796,7 +11796,7 @@ fn a_table_from_word_2013_ends_at_the_borders_its_cells_draw() {
     let all = |b: Option<Border>| Borders { top: b, left: b, bottom: b, right: b, between: b, inside_v: b };
     let cells = |borders: Borders, pct: bool, right: bool, row_off: bool| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut t = Table::new(1, 2, 200.0);
         if pct {
             t.props.width_pct = Some(100.0);
@@ -11855,7 +11855,7 @@ fn a_table_from_word_2013_ends_its_borders_by_mode_cell_side_and_direction() {
     let base = Case { mode: 15, start: 6.0, end: 6.0, pct: true, align: None, rtl: false, cells_off: false };
     let cells = |c: &Case| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = c.mode;
+        d.settings.compat_mode = Some(c.mode);
         let mut t = Table::new(1, 2, 200.0);
         if c.pct {
             t.props.width_pct = Some(100.0);
@@ -11930,7 +11930,7 @@ fn table_edges_by_direction_and_compatibility_mode() {
     // The cells' left and right edges, first cell first.
     let cells = |c: &Case| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = c.mode;
+        d.settings.compat_mode = Some(c.mode);
         let mut t = Table::new(1, c.cols, 400.0 / c.cols as f32);
         if c.pct {
             t.props.width_pct = Some(100.0);
@@ -11991,7 +11991,7 @@ fn a_right_to_left_table_centred_or_in_a_cell_stands_where_word_puts_it() {
     // right) of the text room of the cell it is in.
     let edges = |align: Option<Align>, start: f32, inside: f32, nested: bool| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let b = line(1.5);
         let mut t = Table::new(1, 2, 300.0);
         t.props.width = Some(300.0);
@@ -12057,7 +12057,7 @@ fn a_table_style_s_parts_draw_the_lines_between_columns() {
     // The vertical lines left to right: where each is and the widest drawn there.
     let lines = |part: Option<(TablePart, Borders)>, rtl: bool| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut st = Style {
             id: "Parts".into(),
             name: "Parts".into(),
@@ -12126,7 +12126,7 @@ fn a_percentage_table_from_word_2013_takes_its_share_after_its_outer_borders() {
     for pct in [25.0, 50.0, 75.0, 100.0, 120.0] {
         for (start, end) in [(1.5, 1.5), (6.0, 6.0), (6.0, 0.75), (0.75, 6.0)] {
             let mut d = Document::from_text("");
-            d.settings.compat_mode = 15;
+            d.settings.compat_mode = Some(15);
             let text_width = d.sections().first().map_or(0.0, |(_, s)| s.text_width());
             let mut t = Table::new(1, 2, 200.0);
             t.props.width_pct = Some(pct);
@@ -12151,7 +12151,7 @@ fn a_centred_table_from_word_2013_centres_its_outer_edges() {
     let line = |w: f32| Some(Border { style: if w > 0.0 { BorderStyle::Single } else { BorderStyle::None }, width: w, color: None, space: 0.0 });
     let edges = |pct: bool, start: f32, end: f32, align: Option<Align>| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut t = Table::new(1, 2, 200.0);
         if pct {
             t.props.width_pct = Some(50.0);
@@ -12188,7 +12188,7 @@ fn a_table_from_word_2013_takes_its_outer_borders_from_its_style_s_parts() {
     let none = Some(Border { style: BorderStyle::None, width: 0.0, color: None, space: 0.0 });
     let cells = |style: bool, header_row: bool| {
         let mut d = Document::from_text("");
-        d.settings.compat_mode = 15;
+        d.settings.compat_mode = Some(15);
         let mut st = Style {
             id: "Cond".into(),
             name: "Cond".into(),

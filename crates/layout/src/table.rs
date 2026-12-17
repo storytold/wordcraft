@@ -681,7 +681,7 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     };
     let last_ci = t.rows.first().map_or(0, |r| r.cells.len().saturating_sub(1));
     let (start_border, end_border) =
-        if t.rows.first().is_some() { (first_row_cell(0).left, first_row_cell(last_ci).right) } else { (tborders.left, tborders.right) };
+        if !t.rows.is_empty() { (first_row_cell(0).left, first_row_cell(last_ci).right) } else { (tborders.left, tborders.right) };
     // Half of a visible outer border: the part of it outside the edge it is centred on.
     let outer_half = |b: Option<Border>| b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0) / 2.0);
     let (start_half, end_half) = (outer_half(start_border), outer_half(end_border));
@@ -788,7 +788,7 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     // start border's outer half from the cell's right edge, and the end-aligned one stands that
     // half in from the cell's left edge (measured too: inside lines of 0 to 6pt, one and two
     // columns, outer tables with 1.5pt and 6pt lines).
-    let rtl_shift = if modern && rtl && t.rows.first().is_some() { outer_half(first_row_cell(last_ci).left) } else { 0.0 };
+    let rtl_shift = if modern && rtl && !t.rows.is_empty() { outer_half(first_row_cell(last_ci).left) } else { 0.0 };
     let (rtl_start_shift, rtl_end_shift) = if in_cell { (0.0, rtl_shift) } else { (rtl_shift, 0.0) };
     // The reading view fits the table into what the start offset leaves of the column, mirrored or not (#7988).
     // Keep at least half the fitted width so the position clamp can reduce an excessive indent (#8063).
