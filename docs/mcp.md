@@ -223,7 +223,9 @@ config works across the suite) keep the agent to the folders you give it:
   The server also writes it to standard error, which MCP clients keep as the server's log, with
   the path as resolved, so you can review what the agent tried to reach (#4396):
   `wordcraft-cli: automation path rejected: outside the read root /work/project: /work/project/../secret.txt (resolved: /work/secret.txt)`.
-  A refused write through a link also names the entry it would replace (`…, entry /elsewhere/link.docx`).
+  A refused write through a link outside the write root that leads into it also names the entry
+  it would replace (`…, entry /elsewhere/link.docx`); when the link leads out of the root, the
+  path it leads to is what the log names.
   A refusal for a missing root (no write root, say), or for a path that can't be resolved (a link
   that leads nowhere), shows the path as given only: the log doesn't look it up any further.
   A call the open WordCraft window serves is checked in the app, so its refusal goes to the app's

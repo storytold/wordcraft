@@ -16,11 +16,8 @@ fn shown(path: &std::path::Path) -> String {
 
 #[test]
 fn a_refused_path_is_logged_once_with_its_resolved_form() {
-    let base = std::env::temp_dir().join(format!("wc-cli-refused-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    for d in ["in", "out", "outside"] {
-        std::fs::create_dir_all(base.join(d)).unwrap();
-    }
+    let folders = Folders::new("refused");
+    let base = &folders.0;
     std::fs::write(base.join("outside/secret.txt"), "TOP SECRET").unwrap();
     let sep = std::path::MAIN_SEPARATOR;
     let given = format!("{}{sep}..{sep}outside{sep}secret.txt", base.join("in").display());
@@ -50,7 +47,27 @@ fn a_refused_path_is_logged_once_with_its_resolved_form() {
     if let Some((_, expected)) = &link {
         assert!(logged[1].contains("outside the write root") && logged[1].contains(expected), "the entry a write would replace: {}", logged[1]);
     }
-    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A fresh folder holding `in` (read root), `out` (write root) and `outside`, removed when the
+/// test ends, also when it fails.
+struct Folders(std::path::PathBuf);
+
+impl Folders {
+    fn new(name: &str) -> Self {
+        let base = std::env::temp_dir().join(format!("wc-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for d in ["in", "out", "outside"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        Self(base)
+    }
+}
+
+impl Drop for Folders {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// The refusal lines in `stderr`.
@@ -62,11 +79,8 @@ fn refusals(stderr: &str) -> Vec<&str> {
 /// an allowed save logs nothing, and one outside both roots logs its write refusal only.
 #[test]
 fn a_save_probe_logs_nothing() {
-    let base = std::env::temp_dir().join(format!("wc-cli-refused-save-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    for d in ["in", "out", "outside"] {
-        std::fs::create_dir_all(base.join(d)).unwrap();
-    }
+    let folders = Folders::new("refused-save");
+    let base = &folders.0;
     let calls = [
         tool_call(1, "save_document", &base.join("out/report.xml").to_string_lossy()),
         tool_call(2, "save_document", &base.join("outside/report.xml").to_string_lossy()),
@@ -76,26 +90,22 @@ fn a_save_probe_logs_nothing() {
     let logged = refusals(&stderr);
     assert_eq!(logged.len(), 1, "only the refused save, once: {stderr}");
     assert!(logged[0].contains("outside the write root"), "{}", logged[0]);
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// #4649 review: an HTML file whose pictures point outside the read root is opened without them,
 /// and its pictures log nothing: one open never logs a line per picture.
 #[test]
 fn pictures_outside_the_root_log_nothing() {
-    let base = std::env::temp_dir().join(format!("wc-cli-refused-img-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    for d in ["in", "out", "outside"] {
-        std::fs::create_dir_all(base.join(d)).unwrap();
-    }
+    let folders = Folders::new("refused-img");
+    let base = &folders.0;
     std::fs::write(base.join("outside/pic.png"), "not really a picture").unwrap();
     let html = format!("<html><body><p>Hello</p>{}</body></html>", "<img src=\"../outside/pic.png\">".repeat(20));
     std::fs::write(base.join("in/page.html"), html).unwrap();
     let calls = [tool_call(1, "open_document", &base.join("in/page.html").to_string_lossy())];
     let (stdout, stderr) = serve(&[("--automation-read-root", &base.join("in")), ("--automation-write-root", &base.join("out"))], &calls);
-    assert!(!stdout.contains("isError\":true"), "the page opens: {stdout}");
+    let reply = stdout.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| v["id"] == 1);
+    assert!(reply.is_some_and(|v| v["result"].is_object() && v["result"]["isError"] != true), "the page opens: {stdout}");
     assert_eq!(refusals(&stderr), Vec::<&str>::new(), "{stderr}");
-    let _ = std::fs::remove_dir_all(base);
 }
 
 /// Runs `wordcraft-cli mcp` with `roots`, without the suite's AI-MCP flag (an open window would
@@ -113,5 +123,6 @@ fn serve(roots: &[(&str, &std::path::Path)], calls: &[String]) -> (String, Strin
     }
     drop(stdin);
     let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "the server ends cleanly: {}", String::from_utf8_lossy(&out.stderr));
     (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
