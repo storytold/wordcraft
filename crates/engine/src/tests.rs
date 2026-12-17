@@ -18520,3 +18520,18 @@ fn a_copied_picture_pastes_into_another_session_from_the_copy_html() {
     });
     assert!(found, "a paragraph shows the pasted picture");
 }
+
+#[test]
+fn failed_mutation_restores_page_and_header_routing_hints() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Ordinary text"));
+    s.page_hint = 3;
+    s.hf_section = Some(2);
+    let fail = crate::CommandSpec::new("test.fail", "Fail", "", |s, _| {
+        s.page_hint = 8;
+        s.hf_section = None;
+        Err(crate::CmdError::Failed("synthetic failure".into()))
+    });
+    s.registry = Arc::new(crate::Registry::new(vec![fail]));
+    assert!(s.run("test.fail", &json!({})).is_err());
+    assert_eq!((s.page_hint, s.hf_section), (3, Some(2)));
+}

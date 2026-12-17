@@ -163,6 +163,7 @@ impl Session {
         let ime_epoch_before = spec.mutates.then_some(self.ime_body_epoch);
         // A header or footer edit can take its saved body selection before the protection check.
         let hf_return_before = spec.mutates.then(|| self.hf_return.clone()).flatten();
+        let routing_before = spec.mutates.then_some((self.page_hint, self.hf_section));
         let mut before_doc: Option<RunSnapshot> = if spec.mutates {
             Some((
                 self.doc.clone(),
@@ -342,6 +343,10 @@ impl Session {
                     self.doc = d;
                     self.sel = s;
                     self.hf_return = hf_return_before;
+                    if let Some((page_hint, hf_section)) = routing_before {
+                        self.page_hint = page_hint;
+                        self.hf_section = hf_section;
+                    }
                     self.history = h;
                     self.redo = r;
                     self.typing_open = t;

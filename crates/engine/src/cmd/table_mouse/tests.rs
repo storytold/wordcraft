@@ -1114,3 +1114,23 @@ fn whole_story_selection_after_opposite_footer_row_click_uses_footer() {
     assert_eq!(s.sel.anchor, s.doc.start_of(footer));
     assert_eq!(s.sel.focus, s.doc.end_of(footer));
 }
+
+#[test]
+fn rectangle_without_story_places_table_in_caret_header() {
+    use wordcraft_doc::{Paragraph, PartKind, para_block};
+    let mut doc = Document::from_text("Body text");
+    let header = doc.add_part(PartKind::Header, vec![para_block(Paragraph::with_text("Header text", Default::default()))]);
+    doc.last_section.headers.default = Some(header);
+    let mut s = Session::new(doc);
+    let story = StoryRef::Part(header);
+    s.sel = Selection::caret(s.doc.start_of(story));
+    let l = s.layout();
+    let caret = l.caret_on(&s.sel.focus, 0).expect("header paragraph is laid out");
+    let (x, y) = (caret.x + 1.0, caret.top + caret.height * 0.5);
+    let body = s.doc.body.clone();
+    s.run("table.draw", &json!({"page": 0, "x0": x, "y0": y, "x1": x + 100.0, "y1": y + 25.0})).unwrap();
+    assert_eq!(s.sel.focus.story, story);
+    assert_eq!(s.doc.body, body);
+    let tables = s.doc.parts[&header].blocks.iter().filter(|b| b.as_table().is_some()).count();
+    assert_eq!(tables, 1);
+}
