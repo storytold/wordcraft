@@ -221,14 +221,32 @@ fn has_copied_content(r: &Value) -> bool {
 /// the system clipboard is unreachable (e.g. Linux Wayland/Flatpak without `data-control` or X11
 /// access, #10254). Returns whether native clipboard ownership was published.
 pub(crate) fn offer_or_copy_text(ctx: &egui::Context, items: &[ClipItem], plain_text: &str) -> bool {
+    matches!(offer_with_text_fallback(ctx, items, plain_text, |e| log::warn!("clipboard: {e}")), ClipboardOffer::Native)
+}
+
+/// A fallback is submitted to egui without a receipt from the operating system.
+#[derive(Clone, Copy)]
+pub(crate) enum ClipboardOffer {
+    Native,
+    Submitted,
+    Failed,
+}
+
+pub(crate) fn offer_with_text_fallback(
+    ctx: &egui::Context,
+    items: &[ClipItem],
+    plain_text: &str,
+    on_error: impl FnOnce(&ClipboardError),
+) -> ClipboardOffer {
     let result = ClipboardHandle::of(ctx).offer(items);
     if let Err(e) = &result {
-        log::warn!("clipboard: {e}");
+        on_error(e);
     }
     if matches!(result, Err(ClipboardError::Unavailable)) && !plain_text.is_empty() {
         ctx.copy_text(plain_text.to_owned());
+        return ClipboardOffer::Submitted;
     }
-    matches!(result, Ok(Written::Written))
+    if matches!(result, Ok(Written::Written)) { ClipboardOffer::Native } else { ClipboardOffer::Failed }
 }
 
 /// Put what Copy or Cut returned on the system clipboard: a lone picture as an image with its
@@ -570,7 +588,7 @@ pub(crate) mod testing {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::testing::{app_holding, rgba8};
     use super::*;
     use crate::Services;
@@ -1203,7 +1221,7 @@ mod tests {
         assert_eq!(urls("a.png 1x, b.png 2x"), ["a.png", "b.png"]);
     }
 
-    struct WriteErrorClipboard(fn() -> ClipboardError);
+    pub(crate) struct WriteErrorClipboard(pub(crate) fn() -> ClipboardError);
 
     impl craft::platform::clipboard::ClipboardBackend for WriteErrorClipboard {
         fn write(&mut self, _flavors: &[Flavor]) -> Result<usize, ClipboardError> {

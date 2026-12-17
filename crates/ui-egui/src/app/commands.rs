@@ -804,14 +804,7 @@ impl WordApp {
                 json!({"dialog": "colors"})
             }
             "ui.dialog" if s("name") == Some("systemInformation") => {
-                if !self.user_origin || !self.services.system_information {
-                    return Some(Err("System information is available only from the desktop Help menu".into()));
-                }
-                if !self.dialog_host.is_open::<crate::system_information::PreviewDialog>() {
-                    let _ = self.dialog_host.take::<crate::system_information::PreviewDialog>();
-                    self.dialog_host.open(self.system_information.open());
-                }
-                json!({})
+                return Some(Err("System information is available only from the desktop Help menu".into()));
             }
             "ui.dialog" => {
                 let name = s("name").unwrap_or("");

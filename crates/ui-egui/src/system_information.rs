@@ -6,10 +6,14 @@ use craft::platform::diagnostics::{self, RuntimeDiagnostics, SystemDiagnostics};
 use craft::ui::contract::ShowContainer as _;
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::runtime::access::{Politeness, announce};
-use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+use craft::ui::runtime::commands::ClipItem;
+use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::{DialogRole, FooterButton};
 
-use crate::WordApp;
+use crate::{
+    WordApp,
+    system_clipboard::{ClipboardOffer, offer_with_text_fallback},
+};
 
 #[derive(Default)]
 pub(crate) struct Preview {
@@ -44,7 +48,7 @@ impl Preview {
 
 pub(crate) struct PreviewDialog {
     state: Arc<Mutex<Phase>>,
-    copied: Option<bool>,
+    copied: Option<ClipboardOffer>,
 }
 
 impl Drop for PreviewDialog {
@@ -82,20 +86,14 @@ impl StackDialog for PreviewDialog {
                 ui.label(tl!("Review this information before copying it. No documents or logs are included."));
                 match &*state {
                     Phase::Ready(text) => {
-                        ui.add(egui::Label::new(text.as_str()).selectable(true));
-                        if ui.button(tl!("Copy")).clicked() {
-                            let copied = ClipboardHandle::of(ui.ctx())
-                                .offer(&[ClipItem::Text(text.as_str().into())])
-                                .is_ok_and(|r| matches!(r, craft::platform::clipboard::Written::Written));
-                            self.copied = Some(copied);
-                            announce(
-                                ui.ctx(),
-                                if copied { tl!("System information copied") } else { tl!("Could not copy system information") },
-                                Politeness::Polite,
-                            );
+                        ui.add(egui::Label::new(text.as_str()).selectable(false));
+                        if ui.button(tl!("Copy")).clicked() && !WindowHost::of(ui.ctx()).injected_pass() {
+                            let result = offer_with_text_fallback(ui.ctx(), &[ClipItem::Text(text.as_str().into())], text, |_| {});
+                            self.copied = Some(result);
+                            announce(ui.ctx(), feedback(result), Politeness::Polite);
                         }
-                        if let Some(copied) = self.copied {
-                            ui.label(if copied { tl!("System information copied") } else { tl!("Could not copy system information") });
+                        if let Some(result) = self.copied {
+                            ui.label(feedback(result));
                         }
                     }
                     Phase::Unavailable => {
@@ -111,17 +109,47 @@ impl StackDialog for PreviewDialog {
     }
 }
 
+fn feedback(result: ClipboardOffer) -> &'static str {
+    match result {
+        ClipboardOffer::Native => tl!("System information copied"),
+        ClipboardOffer::Submitted => tl!("System information submitted to the clipboard"),
+        ClipboardOffer::Failed => tl!("Could not copy system information"),
+    }
+}
+
 /// Reject multiline, path-like and address-like values, and bound each displayed field.
 fn field(value: Option<&str>) -> String {
-    let Some(value) = value.map(str::trim).filter(|s| !s.is_empty() && s.chars().count() <= 160) else {
+    let Some(value) = value.filter(|s| s.chars().count() <= 160 && !s.chars().any(char::is_control)).map(str::trim).filter(|s| !s.is_empty()) else {
         return "Unknown".into();
     };
     if !value.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '(' | ')' | '+' | ','))
         || value.split(|c: char| !c.is_ascii_digit() && c != '.').any(|s| s.parse::<std::net::Ipv4Addr>().is_ok())
+        || value.split_whitespace().any(|word| {
+            word.rsplit_once('.')
+                .is_some_and(|(name, suffix)| !name.is_empty() && suffix.len() >= 2 && suffix.bytes().all(|b| b.is_ascii_alphabetic()))
+        })
     {
         return "Unknown".into();
     }
     value.to_owned()
+}
+
+/// Preserve the conventional CPU frequency suffix only when it is a bounded number and unit.
+fn cpu_field(value: Option<&str>) -> String {
+    let Some(value) = value.filter(|s| s.chars().count() <= 160 && !s.chars().any(char::is_control)) else {
+        return "Unknown".into();
+    };
+    let Some((model, frequency)) = value.split_once(" @ ") else { return field(Some(value)) };
+    let Some(number) = ["GHz", "MHz", "kHz", "Hz"].iter().find_map(|unit| frequency.strip_suffix(unit)) else {
+        return "Unknown".into();
+    };
+    let mut parts = number.split('.');
+    let valid_number = |part: &str| !part.is_empty() && part.len() <= 5 && part.bytes().all(|b| b.is_ascii_digit());
+    if !parts.next().is_some_and(valid_number) || parts.next().is_some_and(|part| !valid_number(part)) || parts.next().is_some() {
+        return "Unknown".into();
+    }
+    let model = field(Some(model));
+    if model == "Unknown" { "Unknown".into() } else { format!("{model} @ {frequency}") }
 }
 
 #[derive(Default)]
@@ -159,7 +187,7 @@ fn format_fields(info: &ReportFields) -> String {
         format!("OS: {}", field(info.os.as_deref())),
         format!("OS version: {}", field(info.os_version.as_deref())),
         format!("Architecture: {}", field(info.architecture.as_deref())),
-        format!("CPU: {}", field(info.cpu.as_deref())),
+        format!("CPU: {}", cpu_field(info.cpu.as_deref())),
         format!("Logical CPUs: {}", info.logical_cpus.map_or_else(|| "Unknown".into(), |v| v.to_string())),
         format!("Memory (GiB): {}", info.memory_gib.map_or_else(|| "Unknown".into(), |v| v.to_string())),
         format!("Graphics adapter: {}", field(info.adapter.as_deref())),
@@ -170,6 +198,14 @@ fn format_fields(info: &ReportFields) -> String {
 }
 
 impl WordApp {
+    /// Open from the desktop Help widget after its input provenance has been checked.
+    pub(crate) fn open_system_information(&mut self) {
+        if self.services.system_information && !self.dialog_host.is_open::<PreviewDialog>() {
+            let _ = self.dialog_host.take::<PreviewDialog>();
+            self.dialog_host.open(self.system_information.open());
+        }
+    }
+
     /// The desktop host takes its existing renderer snapshot only after Help requests a preview.
     pub fn system_information_needs_runtime(&self) -> bool {
         self.system_information.needs_runtime()
@@ -202,6 +238,7 @@ impl WordApp {
 
 #[cfg(test)]
 mod tests {
+    use craft::ui::runtime::commands::ClipboardHandle;
     use egui_kittest::kittest::Queryable;
     use serde_json::json;
 
@@ -229,6 +266,10 @@ mod tests {
         }
         assert_eq!(field(Some(&"x".repeat(161))), "Unknown");
         assert_eq!(field(None), "Unknown");
+        assert_eq!(cpu_field(Some("Example CPU @ 2.60GHz")), "Example CPU @ 2.60GHz");
+        for private in ["Example @ name", "Example @ 1.2.3.4GHz", "Example @ /tmp", "Example@2GHz", "Example @ 2GHz\n", "example.com"] {
+            assert_eq!(cpu_field(Some(private)), "Unknown");
+        }
     }
 
     #[test]
@@ -237,9 +278,8 @@ mod tests {
             wordcraft_engine::Session::new(wordcraft_doc::Document::new()),
             crate::Services { system_information: true, ..Default::default() },
         );
-        let args = json!({"name": "systemInformation"});
         let first_window = app.windows.shown();
-        assert!(app.run("ui.dialog", args.clone()).is_ok());
+        app.open_system_information();
         let Some(first) = app.dialog_host.get::<PreviewDialog>().map(|dialog| dialog.state.clone()) else {
             panic!("first window has no preview");
         };
@@ -247,7 +287,7 @@ mod tests {
         let second_window = app.windows.shown();
         assert_ne!(first_window, second_window);
         assert!(!app.dialog_host.is_open::<PreviewDialog>());
-        assert!(app.run("ui.dialog", args).is_ok());
+        app.open_system_information();
         let Some(second) = app.dialog_host.get::<PreviewDialog>().map(|dialog| dialog.state.clone()) else {
             panic!("second window has no preview");
         };
@@ -304,7 +344,8 @@ mod tests {
         }
         assert_eq!(clip.read_text().ok().flatten().as_deref(), Some("original"));
         let first = h.state().dialog_host.get::<PreviewDialog>().map(|dialog| dialog.state.clone());
-        assert!(h.state_mut().run("ui.dialog", args.clone()).is_ok());
+        assert!(h.state_mut().run("ui.dialog", args.clone()).is_err());
+        h.state_mut().open_system_information();
         assert!(first.as_ref().zip(h.state().dialog_host.get::<PreviewDialog>().map(|dialog| &dialog.state)).is_some_and(|(a, b)| Arc::ptr_eq(a, b)));
         h.get_by_label("Close").click();
         for _ in 0..3 {
@@ -331,8 +372,73 @@ mod tests {
             crate::test_harness::frame(&mut h);
         }
         assert!(!h.state().dialog_host.is_open::<PreviewDialog>());
-        assert!(h.state_mut().run("ui.dialog", args).is_ok());
+        assert!(h.state_mut().run("ui.dialog", args).is_err());
+        h.state_mut().open_system_information();
         assert!(h.state().system_information.needs_runtime());
         assert_eq!(clip.read_text().ok().flatten().as_deref(), Some(report.as_str()));
+    }
+
+    #[test]
+    fn unavailable_clipboard_submits_only_the_explicit_preview_copy() {
+        let app = WordApp::new(
+            wordcraft_engine::Session::new(wordcraft_doc::Document::new()),
+            crate::Services { system_information: true, ..Default::default() },
+        );
+        let mut h = crate::test_harness::builder_with(|| {
+            use craft::platform::clipboard::{Clipboard, ClipboardError};
+            let error = crate::system_clipboard::tests::WriteErrorClipboard(|| ClipboardError::Unavailable);
+            crate::test_harness::install_spec().clipboard(Clipboard::new(error))
+        })
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_ui_state(
+            |ui, app: &mut WordApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        let outputs = |output: &egui::FullOutput| {
+            output
+                .platform_output
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        crate::test_harness::frame(&mut h);
+        assert!(outputs(h.output()).is_empty());
+        h.state_mut().open_system_information();
+        let report = format_fields(&ReportFields { os: Some("Test OS".into()), ..Default::default() });
+        if let Some(state) = h.state().dialog_host.get::<PreviewDialog>().map(|dialog| &dialog.state) {
+            *lock(state) = Phase::Ready(report.clone());
+        }
+        for _ in 0..3 {
+            crate::test_harness::frame(&mut h);
+            assert!(outputs(h.output()).is_empty());
+        }
+        h.get_by_label("Close").click();
+        for _ in 0..3 {
+            crate::test_harness::frame(&mut h);
+            assert!(outputs(h.output()).is_empty());
+        }
+        h.state_mut().open_system_information();
+        if let Some(state) = h.state().dialog_host.get::<PreviewDialog>().map(|dialog| &dialog.state) {
+            *lock(state) = Phase::Ready(report.clone());
+        }
+        for _ in 0..3 {
+            crate::test_harness::frame(&mut h);
+            assert!(outputs(h.output()).is_empty());
+        }
+        h.get_by_label("Copy").click();
+        let mut copied = Vec::new();
+        for _ in 0..3 {
+            crate::test_harness::frame(&mut h);
+            copied.extend(outputs(h.output()));
+        }
+        assert_eq!(copied, [report]);
+        assert!(h.query_by_label("System information submitted to the clipboard").is_some());
     }
 }
