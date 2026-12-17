@@ -88,7 +88,7 @@ impl Case {
 fn build(c: &Case) -> (Document, usize, Option<usize>, Vec<usize>) {
     crate::test_fonts();
     let mut d = Document::new();
-    d.settings.compat_mode = c.compat;
+    d.settings.compat_mode = Some(c.compat);
     let mut s = SectionProps { start: SectionStart::Continuous, ..Default::default() };
     s.columns.count = c.cols;
     if let Some(n) = c.page_lines {

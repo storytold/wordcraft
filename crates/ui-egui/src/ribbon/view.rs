@@ -8,7 +8,7 @@ use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::MenuItem;
 use craft::ui::pickers::Select;
 
-use super::common::menu_button;
+use super::common::{labelled, menu_button};
 use super::{Ui, WordApp, json};
 
 /// The View tab's Views, Immersive, Page Movement, Show, Zoom, Dark Mode, Window, Macros and Templates
@@ -17,30 +17,32 @@ pub(super) fn view(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     let v = app.session.view.clone();
     let v_source = app.session.md_source.is_some();
     row.group(RibbonGroup::new("view.views", tl!("Views").to_string(), IconId::new("printLayout").into()), |ui| {
-        Button::command(CommandRef::new("view.readMode"))
-            .label(tl!("Read\nMode").to_string())
-            .icon(IconId::new("readMode"))
-            .arrangement(Arrangement::Stacked)
-            .show(ui);
-        Button::command(CommandRef::new("view.printLayout"))
-            .label(tl!("Print\nLayout").to_string())
-            .icon(IconId::new("printLayout"))
-            .arrangement(Arrangement::Stacked)
-            .show(ui);
-        Button::command(CommandRef::new("view.webLayout"))
-            .label(tl!("Web\nLayout").to_string())
-            .icon(IconId::new("webLayout"))
-            .arrangement(Arrangement::Stacked)
-            .show(ui);
-        Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-            Button::command(CommandRef::new("view.outline")).label(tl!("Outline").to_string()).icon(IconId::new("outline")).show(ui);
-            Button::command(CommandRef::new("view.draft")).label(tl!("Draft").to_string()).icon(IconId::new("draft")).show(ui);
-            ToggleButton::command(CommandRef::new("view.markdownSource"))
-                .label(tl!("Markdown").to_string())
-                .tooltip(tl!("Markdown Source").to_string())
-                .icon(IconId::new("markdownSource"))
-                .selected(v_source)
+        labelled(ui, |ui| {
+            Button::command(CommandRef::new("view.readMode"))
+                .label(tl!("Read\nMode").to_string())
+                .icon(IconId::new("readMode"))
+                .arrangement(Arrangement::Stacked)
                 .show(ui);
+            Button::command(CommandRef::new("view.printLayout"))
+                .label(tl!("Print\nLayout").to_string())
+                .icon(IconId::new("printLayout"))
+                .arrangement(Arrangement::Stacked)
+                .show(ui);
+            Button::command(CommandRef::new("view.webLayout"))
+                .label(tl!("Web\nLayout").to_string())
+                .icon(IconId::new("webLayout"))
+                .arrangement(Arrangement::Stacked)
+                .show(ui);
+            Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+                Button::command(CommandRef::new("view.outline")).label(tl!("Outline").to_string()).icon(IconId::new("outline")).show(ui);
+                Button::command(CommandRef::new("view.draft")).label(tl!("Draft").to_string()).icon(IconId::new("draft")).show(ui);
+                ToggleButton::command(CommandRef::new("view.markdownSource"))
+                    .label(tl!("Markdown").to_string())
+                    .tooltip(tl!("Markdown Source").to_string())
+                    .icon(IconId::new("markdownSource"))
+                    .selected(v_source)
+                    .show(ui);
+            });
         });
     });
     row.group(RibbonGroup::new("view.immersive", tl!("Immersive").to_string(), IconId::new("immersive").into()), |ui| {
@@ -79,37 +81,39 @@ pub(super) fn view(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         });
     });
     row.group(RibbonGroup::new("view.zoom", tl!("Zoom").to_string(), IconId::new("zoom").into()), |ui| {
-        Button::command(CommandRef::with_params("ui.dialog", json!({"name": "zoom"})))
-            .label(tl!("Zoom").to_string())
-            .icon(IconId::new("zoom"))
-            .arrangement(Arrangement::Stacked)
-            .show(ui);
-        Button::command(CommandRef::new("view.zoom100"))
-            .label(tl!("100%").to_string())
-            .icon(crate::icons::spec("zoom100"))
-            .arrangement(Arrangement::Stacked)
-            .show(ui);
-        // Step the zoom up and down by 10% (issue #67), from whatever the page shows now.
-        Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-            Button::command(CommandRef::new("view.zoomIn")).label(tl!("Zoom In").to_string()).icon(IconId::new("zoomIn")).show(ui);
-            Button::command(CommandRef::new("view.zoomOut")).label(tl!("Zoom Out").to_string()).icon(IconId::new("zoomOut")).show(ui);
-        });
-        Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-            ToggleButton::command(CommandRef::new("view.onePage"))
-                .label(tl!("One Page").to_string())
-                .icon(IconId::new("onePage"))
-                .selected(v.fit == "onePage")
+        labelled(ui, |ui| {
+            Button::command(CommandRef::with_params("ui.dialog", json!({"name": "zoom"})))
+                .label(tl!("Zoom").to_string())
+                .icon(IconId::new("zoom"))
+                .arrangement(Arrangement::Stacked)
                 .show(ui);
-            ToggleButton::command(CommandRef::new("view.multiplePages"))
-                .label(tl!("Multiple Pages").to_string())
-                .icon(IconId::new("multiplePages"))
-                .selected(v.multi_page)
+            Button::command(CommandRef::new("view.zoom100"))
+                .label(tl!("100%").to_string())
+                .icon(crate::icons::spec("zoom100"))
+                .arrangement(Arrangement::Stacked)
                 .show(ui);
-            ToggleButton::command(CommandRef::new("view.pageWidth"))
-                .label(tl!("Page Width").to_string())
-                .icon(IconId::new("pageWidth"))
-                .selected(v.fit == "pageWidth")
-                .show(ui);
+            // Step the zoom up and down by 10% (issue #67), from whatever the page shows now.
+            Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+                Button::command(CommandRef::new("view.zoomIn")).label(tl!("Zoom In").to_string()).icon(IconId::new("zoomIn")).show(ui);
+                Button::command(CommandRef::new("view.zoomOut")).label(tl!("Zoom Out").to_string()).icon(IconId::new("zoomOut")).show(ui);
+            });
+            Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+                ToggleButton::command(CommandRef::new("view.onePage"))
+                    .label(tl!("One Page").to_string())
+                    .icon(IconId::new("onePage"))
+                    .selected(v.fit == "onePage")
+                    .show(ui);
+                ToggleButton::command(CommandRef::new("view.multiplePages"))
+                    .label(tl!("Multiple Pages").to_string())
+                    .icon(IconId::new("multiplePages"))
+                    .selected(v.multi_page)
+                    .show(ui);
+                ToggleButton::command(CommandRef::new("view.pageWidth"))
+                    .label(tl!("Page Width").to_string())
+                    .icon(IconId::new("pageWidth"))
+                    .selected(v.fit == "pageWidth")
+                    .show(ui);
+            });
         });
     });
     row.group(RibbonGroup::new("view.darkMode", tl!("Dark Mode").to_string(), IconId::new("darkMode").into()), |ui| {
