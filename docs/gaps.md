@@ -57,6 +57,8 @@ Group connectors (gap 10): re-routing preserves displayed rotated and flipped fr
 
 Table Sort rejects invalid explicit column selectors instead of silently sorting another column (#5531). This command-boundary correction leaves the ranked gaps and readiness estimates unchanged.
 
+> **Empty Recent list** · 2026-12-16 · File › Home uses the existing Swedish translation for an empty Recent list. Other untranslated interface text remains out of scope (#10815).
+
 > **Selection update:** 2026-12-11 · Drags from the selection bar and Format Painter keep their pointers beyond the page edge (#8434).
 
 Caret formatting: clicking where the collapsed caret already rests or navigating without moving preserves pending font and size waiting for typing (#5580); ribbon font and size combo boxes return focus to the document. This typing-parity correction leaves ranked gaps and readiness estimates unchanged.
@@ -475,6 +477,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-10-25 | trivial | Recipient CSV delimiter detection reads the first complete record, including quoted line breaks and doubled quotes; separator ties and cell parsing remain unchanged. Original parser and CLI import/save/reopen checks; readiness estimates unchanged. |
 | 2026-10-29 | trivial | Select Similar first-match safety, explicit original-document ranges and reverse-order destructive-edit guidance (#4834); readiness estimates unchanged |
 | 2026-10-19 | minor | Reject complete percentage rows above 100% beyond float roundoff before solving cell boundaries. |
+| 2026-12-16 | trivial | Fixed the English fallback under Senaste on File › Home without changing the catalog pin or gap ranking (#10815). |
 | 2026-10-25 | trivial | egui 0.37 migration: interface catalogs remain pinned by `craft-i18n.rev` (`9205108…`; 27 languages, English fallback); IME surrounding deletions and composition resets are implemented with regressions, but managed CI passed; native IME acceptance and native-speaker catalog review remain open; no gap or readiness change |
 | 2026-10-25 | trivial | Small follow-ups from the field, table and AutoFormat batch (#4232) |
 | 2026-10-25 | trivial | Highlight decisions include fully selected paragraph marks in whole cells and ordinary ranges, including empty paragraphs; partial text columns exclude unselected marks (#4085). |
