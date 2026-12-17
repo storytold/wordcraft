@@ -1330,9 +1330,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
                 break;
             }
             // The declaration is valid only as the part's first event, like in the OPC walk (`parse_opc_children`).
-            Ok(Event::Decl(e)) if events != 1 || !crate::package::opc_xml_decl_valid(&e) => {
-                let msg = if events != 1 { "XML declaration not at the start of the part" } else { "malformed XML declaration" };
-                out.malformed = Some(msg.to_string());
+            Ok(Event::Decl(e)) if xml_decl_problem(events, &e).is_some() => {
+                out.malformed = xml_decl_problem(events, &e).map(str::to_string);
                 break;
             }
             Ok(_) => {}
@@ -4508,6 +4507,17 @@ pub(crate) fn attr_plain_legacy(attrs: &[Attribute], name: &[u8]) -> Option<Stri
 /// Convert a byte slice to a UTF-8 String, replacing invalid sequences lossily.
 fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Why an XML declaration seen as event number `event` (1-based) of a part is malformed, if it is.
+fn xml_decl_problem(event: usize, decl: &quick_xml::events::BytesDecl) -> Option<&'static str> {
+    if event != 1 {
+        Some("XML declaration not at the start of the part")
+    } else if !crate::package::opc_xml_decl_valid(decl) {
+        Some("malformed XML declaration")
+    } else {
+        None
+    }
 }
 
 /// Check whether the text event consists entirely of XML whitespace characters.
