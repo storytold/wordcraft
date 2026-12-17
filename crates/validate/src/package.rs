@@ -331,7 +331,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {
         rules: "PKG-NO-CONTENT-TYPES,PKG-NO-MAIN,PKG-NOT-ZIP";
-        collections: "field.bytes*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.HashSet*1,type.Vec*6";
+        collections: "field.bytes*1,field.decoded_names*1,field.entries*6,field.incomplete*6,field.rels*1,parser.parse_content_types*1,type.HashSet*1,type.Vec*7";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -360,11 +360,13 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     let reader_only_collisions = extend_reader_case_collisions(directory_disagreement, cd.as_ref(), &zip, limit, &mut case_collided_names);
     let has_case_collisions = !case_collided_names.is_empty();
     let ct_collided = has_case_collision(&case_collided_names, "[content_types].xml");
-    let (reader_collapsed, prefix_exact_repeats) = precheck_reader_collapsed(cd.as_ref(), &case_collided_names);
-    let manifest_proof_end = cd.as_ref().map(|dir| {
-        if !dir.truncated || dir.total.checked_sub(prefix_exact_repeats as u64) == Some(zip.len() as u64) { u64::MAX } else { dir.examined_end }
+    let prefix_counts = reader_prefix_counts(cd.as_ref().filter(|_| has_case_collisions));
+    let mut manifest_proof = cd.as_ref().filter(|dir| ct_collided && dir.truncated).and_then(|dir| {
+        let prefix_repeats = (dir.decoded_names.len() - prefix_counts.len()) as u64;
+        let remaining_repeats = dir.total.checked_sub(zip.len() as u64).and_then(|excess| excess.checked_sub(prefix_repeats));
+        (remaining_repeats != Some(0)).then(|| (dir.examined_end, remaining_repeats, HashSet::new()))
     });
-    let mut stable_manifests = (ct_collided && manifest_proof_end != Some(u64::MAX)).then(HashSet::new);
+    let mut suffix_manifests = Vec::new();
     let read_schedule = build_read_schedule(&zip, limit, &case_collided_names);
     let mut entry_slots: Vec<Option<Entry>> = (0..limit).map(|_| None).collect();
     let mut pending_read_notes: Vec<PendingReadNote> = Vec::new();
@@ -377,9 +379,13 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
         // The identity is read before opening: `by_index` holds a mutable borrow of the archive for
         // the whole match, so the name must be cloned first. Both come from the same table, keyed by
         // the same index, so the recovered name can never disagree with the entry that failed.
-        let name_parts = zip.name_for_index(i).map(split_leading_slashes);
+        let reader_name = zip.name_for_index(i);
+        let prefix_count = reader_name.and_then(|name| prefix_counts.get(name)).copied().unwrap_or(0);
+        let name_parts = reader_name.map(split_leading_slashes);
         if let Some((ref n, slashes)) = name_parts
-            && is_exact_case_collapsed(&reader_collapsed, &case_collided_names, slashes, n)
+            && prefix_count > 1
+            && !n.ends_with('/')
+            && has_case_collision_name(&case_collided_names, n)
         {
             // Blank exact-duplicate case-colliding survivors before calling `by_index` so neither
             // body bytes nor survivor-specific open/decompress/size errors can leak archive order.
@@ -418,18 +424,35 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
                 continue;
             }
         };
-        // The reader retains the last central record for each exact decoded key. A survivor
-        // inside the examined prefix cannot hide a later repeat, and prefix repeats were blanked
-        // above. A suffix survivor needs the count to account for all repeats within the prefix.
-        if let Some(stable_manifests) = &mut stable_manifests
+        // The reader retains one record per exact key, at its last central offset.
+        if let Some((prefix_end, remaining_repeats, stable_manifests)) = &mut manifest_proof
             && let Some((name, slashes)) = name_parts
-            && name.eq_ignore_ascii_case("[Content_Types].xml")
-            && manifest_proof_end.is_some_and(|end| f.central_header_start() < end)
         {
-            stable_manifests.insert(reader_key(&name, slashes));
+            let offset = f.central_header_start();
+            if offset >= *prefix_end && prefix_count > 0 {
+                // A distinct prefix key surviving in the suffix accounts for one more collapse.
+                *remaining_repeats = remaining_repeats.and_then(|excess| excess.checked_sub(1));
+            } else if name.eq_ignore_ascii_case("[Content_Types].xml") {
+                let key = reader_key(&name, slashes);
+                // Prefix repeats were blanked above. At the first suffix record, a key absent
+                // from the prefix also has no earlier occurrence.
+                if offset <= *prefix_end {
+                    stable_manifests.insert(key);
+                } else {
+                    suffix_manifests.push(key);
+                }
+            }
         }
         entry_slots[i] = Some(read_opened_entry(f, i, &mut total, has_case_collisions, &mut pending_read_notes, acc));
     }
+    let stable_manifests = manifest_proof.map(|(_, remaining_repeats, mut stable_manifests)| {
+        // These keys are absent from the prefix. An earlier suffix occurrence would need an
+        // additional collapse beyond those already accounted for by the opened records.
+        if remaining_repeats == Some(0) {
+            stable_manifests.extend(suffix_manifests);
+        }
+        stable_manifests
+    });
     let mut entries: Vec<Entry> = entry_slots.into_iter().flatten().collect();
 
     unknown_unreadable |= directory_disagreement;
@@ -2011,67 +2034,23 @@ fn emit_pending_read_notes(mut pending: Vec<PendingReadNote>, acc: &mut Acc) {
     }
 }
 
-/// Return the exact untrimmed reader keys `(leading_slashes, trimmed_name)` that appeared more
-/// than once in the examined central directory, meaning `zip::ZipArchive` actually collapsed
-/// competing records onto one surviving entry (distinct from slash aliases like `a.xml` vs `/a.xml`,
-/// which the reader retains separately). Also return the number of excess records these keys
-/// account for. Short-circuits when there are no case collisions.
-fn precheck_reader_collapsed<'a>(dir: Option<&'a CentralDirectory<'_>>, case_collided_names: &HashSet<String>) -> (HashSet<(usize, &'a str)>, usize) {
+/// Count occurrences of each exact, untrimmed reader key in the examined prefix. The ZIP reader
+/// collapses repeats of a key and retains slash aliases like `a.xml` and `/a.xml` separately.
+fn reader_prefix_counts<'a>(dir: Option<&'a CentralDirectory<'_>>) -> HashMap<&'a str, usize> {
     observation_contract! {
         rules: "-";
-        collections: "field.decoded_names*2,type.HashMap*2,type.HashSet*4";
+        collections: "field.decoded_names*1,type.HashMap*2";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
         package_loss: "independent";
     }
 
-    let Some(dir) = dir else {
-        return (HashSet::new(), 0);
-    };
-    if case_collided_names.is_empty() {
-        return (HashSet::new(), 0);
-    }
-    let mut counts: HashMap<&'a str, usize> = HashMap::new();
-    for raw in &dir.decoded_names {
+    let mut counts = HashMap::new();
+    for raw in dir.into_iter().flat_map(|dir| &dir.decoded_names) {
         *counts.entry(raw.as_str()).or_default() += 1;
     }
-    let repeats = dir.decoded_names.len() - counts.len();
-    let collapsed = counts
-        .into_iter()
-        .filter_map(|(raw, count)| {
-            if count > 1 {
-                let trimmed = raw.trim_start_matches('/');
-                Some((raw.len() - trimmed.len(), trimmed))
-            } else {
-                None
-            }
-        })
-        .collect();
-    (collapsed, repeats)
-}
-
-/// Whether a non-directory entry was collapsed by the ZIP reader on its exact untrimmed decoded
-/// key and belongs to a case-colliding group.
-fn is_exact_case_collapsed(
-    reader_collapsed: &HashSet<(usize, &str)>,
-    case_collided_names: &HashSet<String>,
-    leading_slashes: usize,
-    name: &str,
-) -> bool {
-    observation_contract! {
-        rules: "-";
-        collections: "type.HashSet*2";
-        scope: "source-local bounded extraction; no implicit document owner";
-        loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
-        fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
-        package_loss: "independent";
-    }
-
-    !reader_collapsed.is_empty()
-        && !name.ends_with('/')
-        && reader_collapsed.contains(&(leading_slashes, name))
-        && has_case_collision_name(case_collided_names, name)
+    counts
 }
 
 /// Emit sorted coverage notes for exact-duplicate case-colliding entries whose arbitrary
@@ -3079,18 +3058,17 @@ fn record_content_type(e: &BytesStart, ct: &mut ContentTypes, seen: Option<&mut 
     let key = part.as_deref().or(extension.as_deref());
     let Some(key) = key else { return };
     let Some(value) = attr_plain(e, b"ContentType") else { return };
-    let normalize = |key: &str| key.trim_start_matches('/').to_ascii_lowercase();
     // Effective types retain their legacy attribute fallback. Proof from a collided twin
-    // uses only the attribute required by its own declaration kind.
-    let key = normalize(key);
+    // uses the attribute and normalization required by its own declaration kind.
+    let key = key.trim_start_matches('/').to_ascii_lowercase();
     let (replaced, duplicates) = if is_override {
         (ct.overrides.insert(key.clone(), Some(value)).is_some(), &mut ct.dup_overrides)
     } else {
         (ct.defaults.insert(key.clone(), value).is_some(), &mut ct.dup_defaults)
     };
     let duplicate = if let Some(seen) = seen {
-        let required = if is_override { part } else { extension };
-        required.as_deref().map(normalize).filter(|required| !seen.insert((is_override, required.clone())))
+        let required = if is_override { part.as_deref().map(|name| name.trim_start_matches('/')) } else { extension.as_deref() };
+        required.map(str::to_ascii_lowercase).filter(|required| !seen.insert((is_override, required.clone())))
     } else {
         replaced.then_some(key)
     };

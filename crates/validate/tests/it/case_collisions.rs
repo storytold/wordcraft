@@ -1794,6 +1794,64 @@ fn fix2_collided_manifest_duplicate_evidence_requires_a_stable_record() {
 }
 
 #[test]
+fn fix3_collided_manifest_duplicate_evidence_proves_unique_suffix_twins() {
+    let mut base = Doc::minimal();
+    base.remove("word/_rels/document.xml.rels");
+    let mut records: Vec<_> = base.entries.iter().map(|(name, body)| Record::new(name.as_str(), 0, body)).collect();
+    for i in 0..19_995 {
+        records.push(Record::new(format!("pad{i}/"), 0, b""));
+    }
+    records.push(Record::new("pad0/", 0, b"")); // Record 19,999.
+    let padding = records.len();
+    let twin = padding + 1;
+    let fresh = padding + 2;
+    let repeated = content_types_xml(&[("dat", "application/xml"); 2], &[]);
+    records.extend([Record::new("pad0/", 0, b""), Record::new("[content_types].xml", 0, &repeated), Record::new("new0/", 0, b"")]);
+
+    let validate = |records: &[Record], tail: [usize; 3]| {
+        let order: Vec<_> = (0..padding).chain(tail).collect();
+        validate_bytes(&build_with_cd_order(records, &order))
+    };
+    let duplicate_evidence = |report: &Report| {
+        (
+            report.findings.iter().filter(|f| f.rule == "CT-DUP-DEFAULT" && f.message.ends_with("extension dat")).count(),
+            report.checks_run.iter().filter(|&&rule| rule == "CT-DUP-DEFAULT").count(),
+        )
+    };
+    // Swap the two padding records with the twin fixed first at 20,001, then at 20,002.
+    let reports = [[padding, twin, fresh], [fresh, twin, padding], [padding, fresh, twin], [fresh, padding, twin]];
+    let reports = reports.map(|tail| validate(&records, tail));
+    assert_eq!(reports.each_ref().map(duplicate_evidence), [(1, 1); 4], "every order must report and credit the dat duplicate");
+    for [first, second] in reports.as_chunks::<2>().0 {
+        assert_eq!(serde_json::to_string(first).unwrap(), serde_json::to_string(second).unwrap(), "swapping padding must preserve the report");
+    }
+
+    // Now B's last record is still 20,002, but record 20,001 is another B rather than pad0.
+    records[padding] = Record::new("[content_types].xml", 0, content_types_xml(&[], &[]));
+    let report = validate(&records, [fresh, padding, twin]);
+    assert_eq!(duplicate_evidence(&report), (0, 0), "an earlier suffix record could use the manifest key");
+}
+
+#[test]
+fn fix3_collided_manifest_duplicate_extension_normalization_keeps_slashes() {
+    let base = Doc::minimal();
+    let evidence = [("/dat", "//DAT"), ("/dat", "dat"), ("dat", "DAT")].map(|(first, second)| {
+        let children = format!(
+            r#"<Default Extension="{first}" PartName="foo" ContentType="application/xml"/>
+               <Default Extension="{second}" PartName="bar" ContentType="application/xml"/>"#
+        );
+        let twin = String::from_utf8(content_types_xml(&[], &[])).unwrap().replace("</Types>", &format!("{children}</Types>"));
+        let reports = validate_cd_permutations(&base, &[("[content_types].xml", twin.into_bytes())]);
+        let report = &reports[0];
+        let findings: Vec<_> = report.findings.iter().filter(|f| f.rule.starts_with("CT-DUP-")).map(|f| f.message.clone()).collect();
+        let credits = report.checks_run.iter().filter(|rule| rule.starts_with("CT-DUP-")).count();
+        (findings, credits)
+    });
+    let dat = "[Content_Types].xml declares two Default entries for extension dat";
+    assert_eq!(evidence, [(vec![], 0), (vec![], 0), (vec![dat.to_string()], 1)]);
+}
+
+#[test]
 fn fix2_collided_manifest_nesting_is_local_to_each_twin() {
     let mut base = Doc::minimal();
     base.remove("[Content_Types].xml");
