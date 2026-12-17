@@ -134,6 +134,14 @@ fn field(value: Option<&str>) -> String {
     value.to_owned()
 }
 
+/// Preserve these OS names whose standard spelling contains punctuation rejected by `field`.
+fn os_field(value: Option<&str>) -> String {
+    match value {
+        Some(name @ ("Debian GNU/Linux" | "Pop!_OS")) => name.to_owned(),
+        _ => field(value),
+    }
+}
+
 /// Preserve the conventional CPU frequency suffix only when it is a bounded number and unit.
 fn cpu_field(value: Option<&str>) -> String {
     let Some(value) = value.filter(|s| s.chars().count() <= 160 && !s.chars().any(char::is_control)) else {
@@ -184,7 +192,7 @@ fn format_fields(info: &ReportFields) -> String {
     [
         format!("WordCraft version: {}", env!("CARGO_PKG_VERSION")),
         format!("Build: {}", field(sha)),
-        format!("OS: {}", field(info.os.as_deref())),
+        format!("OS: {}", os_field(info.os.as_deref())),
         format!("OS version: {}", field(info.os_version.as_deref())),
         format!("Architecture: {}", field(info.architecture.as_deref())),
         format!("CPU: {}", cpu_field(info.cpu.as_deref())),
@@ -270,6 +278,31 @@ mod tests {
         for private in ["Example @ name", "Example @ 1.2.3.4GHz", "Example @ /tmp", "Example@2GHz", "Example @ 2GHz\n", "example.com"] {
             assert_eq!(cpu_field(Some(private)), "Unknown");
         }
+    }
+
+    #[test]
+    fn os_names_preserve_only_recognized_distro_punctuation() {
+        for name in ["Debian GNU/Linux", "Pop!_OS"] {
+            let report = format_fields(&ReportFields { os: Some(name.into()), os_version: Some(name.into()), ..Default::default() });
+            assert!(report.contains(&format!("OS: {name}\n")));
+            assert!(report.contains("OS version: Unknown\n"));
+            assert_eq!(field(Some(name)), "Unknown");
+        }
+        for private in [
+            "/home/person",
+            "Debian GNU/Linux/secret",
+            "Pop!_OS@example.com",
+            "name@example.com",
+            "192.0.2.1",
+            "Debian GNU/Linux\n",
+            "Pop!_OS\0",
+            "C:\\Users\\person",
+        ] {
+            assert_eq!(os_field(Some(private)), "Unknown");
+        }
+        assert_eq!(os_field(Some(&"x".repeat(161))), "Unknown");
+        assert_eq!(os_field(None), "Unknown");
+        assert_eq!(os_field(Some("Windows")), "Windows");
     }
 
     #[test]
