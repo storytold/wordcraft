@@ -1686,3 +1686,54 @@ fn a_contents_table_and_a_caption_bring_the_styles_they_use() {
     let indent = |id: &str| s.doc.styles.get(id).and_then(|st| st.para.indent_left).unwrap_or(0.0);
     assert!(indent("TOC3") > indent("TOC2"), "a deeper level is indented further");
 }
+
+/// Caption numbers stored long enough to fill more than a page, then a bookmarked paragraph and a
+/// page reference to it, which may be edited when the document is protected.
+fn stale_numbers_before_a_bookmark() -> Session {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Figure \nTarget\nSee page "));
+    s.run("select.text", &json!({"text": "Target"})).unwrap();
+    s.run("insert.bookmark", &json!({"name": "T"})).unwrap();
+    s.run("select.text", &json!({"text": "See page"})).unwrap();
+    s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+    let mut add = |block, off, instr: &str, result: String| {
+        let field = InlineObject::Field { instr: instr.into(), result, locked: false, dirty: false, code: false, form: String::new() };
+        s.doc.insert_object(&Pos::body(block, off), field, &wordcraft_doc::CharProps::default()).unwrap();
+    };
+    add(2, "See page ".len(), "PAGEREF T", "9".into());
+    for _ in 0..100 {
+        add(0, "Figure ".len(), "SEQ Figure", "0".repeat(50));
+    }
+    s.touch();
+    s
+}
+
+#[test]
+fn update_fields_reads_pages_laid_out_with_the_new_numbers() {
+    let mut s = stale_numbers_before_a_bookmark();
+    assert!(s.layout().pages.len() > 1, "the stored numbers fill more than a page");
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(s.layout().pages.len(), 1, "the new numbers fit on the first page");
+    assert_eq!(fields(&s).last().unwrap().1, "1", "where the reference finds its target");
+}
+
+#[test]
+fn a_refused_update_leaves_no_layout_of_its_results() {
+    let mut s = stale_numbers_before_a_bookmark();
+    s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+    let e = s.run("references.updateFields", &json!({})).unwrap_err();
+    assert!(e.to_string().contains("only the editable regions"), "{e}");
+    assert!(s.layout().pages.len() > 1, "the pages still show the stored numbers");
+}
+
+#[test]
+fn a_field_refused_in_a_header_leaves_no_layout_with_it() {
+    let mut s = stale_numbers_before_a_bookmark();
+    s.run("insert.header", &json!({"text": "Head"})).unwrap();
+    s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+    s.run("insert.editHeader", &json!({})).unwrap();
+    s.touch();
+    let e = s.run("insert.field", &json!({"instr": "QUOTE", "result": "Refused"})).unwrap_err();
+    assert!(e.to_string().contains("only the editable regions"), "{e}");
+    let page = format!("{:?}", s.layout().pages[0]);
+    assert!(page.contains("Head") && !page.contains("Refused"), "{page}");
+}

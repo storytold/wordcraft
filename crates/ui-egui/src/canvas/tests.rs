@@ -4199,6 +4199,43 @@ fn text_cursor_by_shell_uses_painted_ibeam_only_on_native_windows() {
     assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Web)), Cursor::System(BehaviorCursorIcon::Text));
 }
 
+/// #7802: on native Windows the system crosshair is a monochrome XOR cursor that turns white over a
+/// white page, so every Draw tool that draws or erases on the page shows a painted pointer there.
+#[test]
+fn draw_tools_show_a_painted_pointer_over_the_page_on_windows() {
+    use craft::behavior::cursor::Cursor;
+    use craft::host::target::{Os, Runtime, ShellInfo};
+    use craft::ui::InstallSpec;
+    use std::sync::Arc;
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Page one")), Default::default());
+    app.run("view.commentsPane", json!({"value": false})).unwrap();
+    let mut h = crate::test_harness::builder_with(move || {
+        InstallSpec::new(ShellInfo::default().os(Os::Windows).runtime(Runtime::Native), Arc::new(craft::ui::testing::windows::NoWindows))
+    })
+    .with_size(egui::vec2(800.0, 1000.0))
+    .with_step_dt(1.0 / 60.0)
+    .build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.app_frame();
+    let on_page = h.state().canvas.shown.pages[0].rect.center();
+
+    for tool in ["draw.pen", "draw.pencil", "draw.highlighter", "draw.eraser", "draw.lasso"] {
+        h.state_mut().run(tool, json!({})).unwrap();
+        h.app_frame();
+        h.event(egui::Event::PointerMoved(on_page));
+        h.app_frame();
+        let cursor = craft::ui::runtime::cursor::current(&h.ctx);
+        assert!(matches!(cursor, Some(Cursor::Painted(_))), "{tool} over the page shows {cursor:?}, not a painted pointer");
+    }
+}
+
 /// #1455 (web): a browser can deliver a quick click, or a short drag, in one frame after a slow
 /// frame. With the Format Painter armed, the press and the release arriving together still paint
 /// the target and use the painter up. (Press and release in separate frames are covered by
