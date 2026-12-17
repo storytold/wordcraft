@@ -2212,7 +2212,9 @@ fn central_directory(reader: &mut ArchiveReader<'_>, limit: usize, selected: &Eo
     };
     let count = directory.count;
     let cd_off = directory.start;
-    if count > 1_000_000 || cd_off > reader.total_len() {
+    // A zero-entry directory reads no records, so its declared offset is never
+    // dereferenced: an out-of-range offset still describes the same empty directory.
+    if count > 1_000_000 || (count > 0 && cd_off > reader.total_len()) {
         return Ok(None);
     }
     let limit = u64::try_from(limit).unwrap_or(u64::MAX);
@@ -3772,5 +3774,27 @@ mod tests {
         assert_eq!(big_scratch.capacity(), MAX_REPLAY_SCRATCH_BYTES);
         assert!(big_reader.offered.iter().all(|&n| n <= MAX_REPLAY_SCRATCH_BYTES));
         assert!(big_reader.offered.contains(&MAX_REPLAY_SCRATCH_BYTES));
+    }
+
+    /// #10776 fix1: a zero-entry directory never dereferences its declared offset, while a
+    /// non-empty one keeps the offset bound.
+    #[test]
+    fn zero_entry_directory_ignores_out_of_range_offset_but_count_keeps_the_bound() {
+        let bytes = [0u8; 64];
+        let selection = |count| EocdSelection {
+            directory: Some(DirectoryView { start: 4096, count, zip64: false, footer_consistent: true }),
+            exact_end: true,
+            disputed: false,
+        };
+
+        let mut reader = ArchiveReader::Bytes(Cursor::new(&bytes[..]));
+        let dir = central_directory(&mut reader, 1024, &selection(0)).unwrap().expect("zero-entry directory parses");
+        assert_eq!(dir.start, 4096);
+        assert_eq!(dir.total, 0);
+        assert!(dir.consistent);
+        assert!(dir.names.is_empty() && dir.decoded_names.is_empty());
+
+        let mut reader = ArchiveReader::Bytes(Cursor::new(&bytes[..]));
+        assert!(central_directory(&mut reader, 1024, &selection(1)).unwrap().is_none(), "count > 0 keeps the offset bound");
     }
 }
