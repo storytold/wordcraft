@@ -257,15 +257,9 @@ const MAX_LOGGED_PART: usize = 2048;
 /// resolved one out of the line.
 fn refusal_line(error: &str, resolved: Option<&str>) -> String {
     let part = |text: &str| {
-        let mut out = String::new();
-        for (i, c) in text.char_indices() {
-            let shown = c.escape_debug().to_string();
-            if out.len() + shown.len() > MAX_LOGGED_PART {
-                return format!("{out}… ({} more bytes)", text.len() - i);
-            }
-            out.push_str(&shown);
-        }
-        out
+        let shown = text.escape_debug().to_string();
+        let Some(cut) = (0..=MAX_LOGGED_PART).rev().find(|&i| shown.is_char_boundary(i)).filter(|&i| i < shown.len()) else { return shown };
+        format!("{}… ({} more bytes)", shown.get(..cut).unwrap_or_default(), shown.len() - cut)
     };
     match resolved {
         Some(resolved) => format!("{} (resolved: {})", part(error), part(resolved)),
@@ -427,7 +421,7 @@ mod tests {
         assert!(line.ends_with(" (resolved: /work/secret\\n.txt)"), "{line}");
         let shown = line.split("… (").next().unwrap_or_default();
         assert!(shown.len() <= MAX_LOGGED_PART, "{} bytes", shown.len());
-        assert!(line.contains(&format!("… ({} more bytes)", padded.len() - shown.len())), "{line}");
+        assert!(line.contains(&format!("… ({} more bytes)", padded.escape_debug().to_string().len() - shown.len())), "{line}");
         assert!(!line.chars().any(char::is_control));
     }
 
