@@ -1261,7 +1261,7 @@ fn check_xml(pkg: &Package, acc: &mut Acc) -> XmlScan {
         }
     }
     flush_dml_coordinate_warnings(dml_coordinate_warnings, acc);
-    flush_malformed(malformed, acc);
+    flush_malformed(pkg, malformed, acc);
     if pooled_capped {
         let part = facts_pooled_part.as_deref().unwrap_or("an unknown part");
         acc.note(format!("the pooled story facts exceeded {} entries at {part}; later facts were not recorded", acc.limits.facts));
@@ -1861,13 +1861,17 @@ impl MalformedGrade {
 /// Record the held `XML-MALFORMED` findings, Corrupt first, then Error, then Warning, so a main
 /// or reachable part's finding is never displaced by a Warning from an unused part, whatever the
 /// part order or the budget.
-fn flush_malformed(mut pending: Vec<PendingMalformed>, acc: &mut Acc) {
+///
+/// The unused grade is a negative conclusion drawn from the parsed relationship inventory, so
+/// while any relationships part's inventory is incomplete it is reported as unestablished: the
+/// Warning is still emitted, but the run is marked incomplete.
+fn flush_malformed(pkg: &Package, mut pending: Vec<PendingMalformed>, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-MALFORMED";
-        collections: "type.Vec*1";
-        scope: "Held XML parse defects from every part, graded main, reachable or unused";
-        loss: "Per-rule finding budget";
-        fallback: "Record Corrupt and Error findings before Warnings so the budget never displaces them";
+        collections: "field.rels*1,type.Vec*2";
+        scope: "Held XML parse defects from every part, graded main, reachable or unused; the unused grade reads every relationships part's inventory completeness, including declarations dropped from any of them";
+        loss: "Per-rule finding budget; dropped relationship declarations";
+        fallback: "Record Corrupt and Error findings before Warnings so the budget never displaces them; while any inventory is incomplete, retain each unused Warning and mark the run incomplete, with a coverage note naming the part and, the first time, the incomplete sources (up to 50 named, the rest counted); later parts reference the earlier note";
         package_loss: "independent";
     }
 
@@ -1881,7 +1885,40 @@ fn flush_malformed(mut pending: Vec<PendingMalformed>, acc: &mut Acc) {
         match p.grade {
             MalformedGrade::Main => acc.add(&XML_MALFORMED, Some(p.name), p.message),
             MalformedGrade::Reachable => acc.add_graded(&XML_MALFORMED_REACHABLE, Some(p.name), p.message),
-            MalformedGrade::Unused => acc.add_graded(&XML_MALFORMED_UNUSED, Some(p.name), p.message),
+            MalformedGrade::Unused => {
+                let incomplete_sources: Vec<&str> = pkg.rels.iter().filter(|rp| !rp.inventory_complete).map(|rp| rp.name.as_str()).collect();
+                if !incomplete_sources.is_empty() {
+                    // Reachability is computed from the parsed relationship inventory; when any
+                    // relationships part lost declarations, absence from the reachable set does not
+                    // establish that this part is unused, so the Warning below is not a settled
+                    // conclusion: the run is marked incomplete — the same inventory gate
+                    // complete_internal_targets applies to its negative conclusions, and the same
+                    // outcome a malformed relationships part already produces for its own grade.
+                    // The note keeps that uncertainty visible in the report when another finding's
+                    // Error or Corrupt makes Fail take precedence over the Incomplete verdict.
+                    acc.set_incomplete();
+                    let name = &p.name;
+                    if !acc.reachability_sources_noted() {
+                        const MAX_NAMED_SOURCES: usize = 50;
+                        let shown = &incomplete_sources[..incomplete_sources.len().min(MAX_NAMED_SOURCES)];
+                        let suffix = if incomplete_sources.len() > MAX_NAMED_SOURCES {
+                            format!(" (and {} more)", incomplete_sources.len() - MAX_NAMED_SOURCES)
+                        } else {
+                            String::new()
+                        };
+                        acc.note(format!(
+                            "reachability of {name} is not established: {}{suffix} did not yield a complete relationship inventory; the unused grade rests on incomplete evidence",
+                            shown.join(", ")
+                        ));
+                        acc.mark_reachability_sources_noted();
+                    } else {
+                        acc.note(format!(
+                            "reachability of {name} is not established: the relationship inventory is incomplete (the incomplete sources are summarized in an earlier coverage note); the unused grade rests on incomplete evidence"
+                        ));
+                    }
+                }
+                acc.add_graded(&XML_MALFORMED_UNUSED, Some(p.name), p.message)
+            }
         }
     }
 }
@@ -8894,6 +8931,126 @@ mod budget_tests {
             stopped.findings
         );
         assert_eq!(stopped.verdict, Verdict::Fail, "an established Error outranks the stop's INCOMPLETE: {:?}", stopped.findings);
+    }
+
+    #[test]
+    fn malformed_unused_softening_requires_complete_relationship_inventory() {
+        // The reachable/unused boundary is computed from the parsed relationship inventory, so
+        // when a relationships part lost a declaration, absence from the reachable set proves
+        // nothing: the unused Warning is reported as unestablished (the run is marked
+        // incomplete), the same inventory gate complete_internal_targets applies to its
+        // negative conclusions.
+        let build = |doc_rels_part: Vec<u8>| {
+            tiny_zip(&[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels_part),
+                ("word/extra.xml", b"<extra><oops></extra>".to_vec()),
+            ])
+        };
+        let grade_of = |report: &Report| {
+            let findings: Vec<_> =
+                report.findings.iter().filter(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/extra.xml")).collect();
+            assert_eq!(findings.len(), 1, "{report:?}");
+            (findings[0].severity, findings[0].evidence)
+        };
+
+        // The only declaration reaching word/extra.xml is dropped (a Relationship with no Id),
+        // so the inventory of word/_rels/document.xml.rels is incomplete: the unused Warning
+        // is still emitted, but the run is marked incomplete instead of passing on an
+        // unestablished "unused" conclusion.
+        let dropped =
+            build(rels(r#"<Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="extra.xml"/>"#));
+        let report = validate_bytes(&dropped);
+        assert_eq!(grade_of(&report), (Severity::Warning, Evidence::Observed), "{report:?}");
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        assert!(
+            report
+                .coverage_notes
+                .iter()
+                .any(|n| n.contains("reachability of word/extra.xml is not established") && n.contains("word/_rels/document.xml.rels")),
+            "{report:?}"
+        );
+
+        // The same declaration with an Id binds, so the part is reachable on any inventory.
+        let bound = build(rels(
+            r#"<Relationship Id="rId7" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="extra.xml"/>"#,
+        ));
+        let report = validate_bytes(&bound);
+        assert_eq!(grade_of(&report), (Severity::Error, Evidence::Inferred), "{report:?}");
+
+        // No declaration at all and a complete inventory: the softening stands, and the
+        // run passes — the "unused" conclusion is established.
+        let report = validate_bytes(&build(doc_rels()));
+        assert_eq!(grade_of(&report), (Severity::Warning, Evidence::Observed), "{report:?}");
+        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+        assert!(report.coverage_notes.iter().all(|n| !n.contains("reachability of word/extra.xml")), "{report:?}");
+    }
+
+    /// Regression test for quadratic coverage-note blowup when many unused malformed parts appear
+    /// alongside many incomplete relationship inventories: the full incomplete-source list is
+    /// emitted only once (and bounded), while every unused malformed part still receives its
+    /// Warning finding and marks the run incomplete.
+    #[test]
+    fn malformed_unused_reachability_notes_bound_repeated_source_list() {
+        let filler = "a".repeat(101);
+        let mut owned: Vec<(String, Vec<u8>)> = vec![
+            ("[Content_Types].xml".to_string(), content_types()),
+            ("_rels/.rels".to_string(), package_rels()),
+            ("word/document.xml".to_string(), document()),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels()),
+        ];
+        for i in 0..120 {
+            owned.push((format!("word/_rels/{filler}{i:03}.rels"), vec![0xFF]));
+        }
+        let entries: Vec<(&str, Vec<u8>)> = owned.iter().map(|(name, data)| (name.as_str(), data.clone())).collect();
+        let report = validate_bytes(&tiny_zip(&entries));
+
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        let malformed_warnings: Vec<_> = report.findings.iter().filter(|f| f.rule == "XML-MALFORMED" && f.severity == Severity::Warning).collect();
+        assert_eq!(malformed_warnings.len(), 120, "findings: {:?}", report.findings);
+
+        let reachability_notes: Vec<_> = report.coverage_notes.iter().filter(|n| n.contains("reachability of")).collect();
+        assert_eq!(reachability_notes.len(), 120, "expected one reachability note per unused malformed part: {:?}", report.coverage_notes);
+
+        let full_list_notes: Vec<_> =
+            report.coverage_notes.iter().filter(|n| n.contains("did not yield a complete relationship inventory")).collect();
+        assert_eq!(full_list_notes.len(), 1, "expected exactly one full-list reachability note: {:?}", report.coverage_notes);
+
+        let total_note_bytes: usize = report.coverage_notes.iter().map(String::len).sum();
+        assert!(total_note_bytes < 100_000, "coverage notes grew to {total_note_bytes} bytes");
+    }
+
+    /// Regression test for quadratic coverage-note blowup when more than 50 relationship parts have
+    /// incomplete inventories: the first reachability coverage note truncates the named source
+    /// list to 50 entries and records how many additional sources were omitted.
+    #[test]
+    fn malformed_unused_reachability_note_truncates_long_source_list() {
+        let dropped_rel =
+            rels(r#"<Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="extra.xml"/>"#);
+        let mut owned: Vec<(String, Vec<u8>)> = vec![
+            ("[Content_Types].xml".to_string(), content_types()),
+            ("_rels/.rels".to_string(), package_rels()),
+            ("word/document.xml".to_string(), document()),
+            ("word/_rels/document.xml.rels".to_string(), doc_rels()),
+        ];
+        for i in 0..60 {
+            owned.push((format!("word/_rels/s{i:02}.rels"), dropped_rel.clone()));
+        }
+        owned.push(("word/extra.xml".to_string(), b"<extra><oops></extra>".to_vec()));
+        let entries: Vec<(&str, Vec<u8>)> = owned.iter().map(|(name, data)| (name.as_str(), data.clone())).collect();
+        let report = validate_bytes(&tiny_zip(&entries));
+
+        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+        let full_list_notes: Vec<_> = report.coverage_notes.iter().filter(|n| n.contains("did not yield")).collect();
+        assert_eq!(full_list_notes.len(), 1, "expected exactly one reachability source-list note: {:?}", report.coverage_notes);
+        let note = full_list_notes[0];
+        assert!(note.contains("(and 10 more)"), "expected truncation suffix in note: {note}");
+        assert!(note.contains("word/_rels/s00.rels"), "expected first incomplete source in note: {note}");
+        assert!(note.contains("word/_rels/s49.rels"), "expected 50th incomplete source in note: {note}");
+        assert!(!note.contains("word/_rels/s50.rels"), "expected 51st incomplete source to be omitted: {note}");
+        assert!(!note.contains("word/_rels/s59.rels"), "expected trailing incomplete source to be omitted: {note}");
     }
 
     /// An element with more declarations than the reader's per-element cap is well-formed XML: the
