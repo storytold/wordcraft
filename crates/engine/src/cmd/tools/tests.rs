@@ -3948,10 +3948,7 @@ fn compare_tokens_borrow_source_text_and_char_props_without_cloning() {
 #[test]
 fn compare_keeps_voiced_marks_and_variation_selectors_with_their_character() {
     let p = Paragraph::with_text("\u{FF76}\u{FF9E}abc \u{FF8A}\u{FF9F}def \u{304B}\u{3099}ghi", CharProps::default());
-    assert_eq!(
-        super::token_texts(&p, true),
-        ["\u{FF76}\u{FF9E}", "abc ", "\u{FF8A}\u{FF9F}", "def ", "\u{304B}\u{3099}", "ghi"]
-    );
+    assert_eq!(super::token_texts(&p, true), ["\u{FF76}\u{FF9E}", "abc ", "\u{FF8A}\u{FF9F}", "def ", "\u{304B}\u{3099}", "ghi"]);
     let p = Paragraph::with_text("\u{845B}\u{E0100}abc \u{8FBB}\u{FE00}def", CharProps::default());
     assert_eq!(super::token_texts(&p, true), ["\u{845B}\u{E0100}", "abc ", "\u{8FBB}\u{FE00}", "def"]);
 }
