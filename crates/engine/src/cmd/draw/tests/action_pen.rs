@@ -438,23 +438,51 @@ fn a_backwards_l_drawn_in_the_margin_stays_ink() {
     assert_eq!(super::ink(&s).len(), 1, "the stroke stays ink");
 }
 
+/// The layout's own last cluster of the first line of a wrapped word: its byte range and its box
+/// on the page. The stroke is aimed with this, not with the gesture map, so a test cannot pass by
+/// striking the character before it.
+fn last_cluster_of_first_line(s: &mut Session) -> (usize, usize, wordcraft_geom::Rect) {
+    let layout = s.layout();
+    let page = layout.pages.first().expect("a page");
+    let line = wordcraft_layout::hit::page_lines(page, StoryRef::Body).into_iter().next().expect("the first line");
+    let para = line.para;
+    let l = para.lines.get(line.li).expect("the line");
+    let k = l.c1.saturating_sub(1);
+    let cluster = para.clusters.get(k).expect("the line's last cluster");
+    let (left, right) = (l.cl_left(k).expect("the cluster's left edge"), l.cl_right(k).expect("its right edge"));
+    (cluster.start, cluster.end, wordcraft_geom::Rect::new(line.x + left, line.top, right - left, line.bottom - line.top))
+}
+
 /// A word wrapping mid-word leaves its last visible character without a caret stop, so a strike
-/// through that character must still delete it.
+/// through that character must still delete it — and only it.
 #[test]
 fn a_strike_through_the_last_visible_character_of_a_wrapped_line_deletes_it() {
     let text = "a".repeat(240);
     let mut s = session(&text);
-    let map = text_map(&mut s);
-    assert!(map.rows.len() >= 2, "the long word wraps over {} lines", map.rows.len());
-    let first = &map.rows[0];
-    let c: Vec<_> = first.cells.iter().collect();
-    let last = c.last().expect("the first line has characters");
-    // The last cell's rect spans the cluster; strike through its whole width.
-    let y = (first.top + first.bottom) / 2.0;
-    let pts = across(last.rect.x, last.rect.x + last.rect.w, y);
+    let (from, to, r) = last_cluster_of_first_line(&mut s);
+    assert_eq!(to - from, 1, "the first line ends in one character: {from}..{to}");
+    assert!(r.w > 0.0, "the cluster has a box of its own: {r:?}");
+    let pts = across(r.x, r.right(), r.y + r.h / 2.0);
     let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
     assert_eq!(out["gesture"], json!("delete"), "{out}");
-    assert_eq!(s.doc.plain_text(StoryRef::Body).len(), text.len() - 1, "exactly one character goes");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{}{}", &text[..from], &text[to..]), "exactly that cluster goes");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), text, "one undo step");
+}
+
+/// The same for a right-to-left word wrapping mid-word: its last cluster's leading caret is on
+/// its right, and a strike confined to that cluster deletes it, as on a left-to-right line.
+#[test]
+fn a_strike_through_the_last_visible_character_of_a_wrapped_right_to_left_line_deletes_it() {
+    let text = "א".repeat(240);
+    let mut s = session(&text);
+    let (from, to, r) = last_cluster_of_first_line(&mut s);
+    assert_eq!(to - from, "א".len(), "the first line ends in one Hebrew letter: {from}..{to}");
+    assert!(r.w > 0.0, "the cluster has a box of its own: {r:?}");
+    let pts = across(r.x, r.right(), r.y + r.h / 2.0);
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("delete"), "{out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), format!("{}{}", &text[..from], &text[to..]), "exactly that cluster goes");
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc.plain_text(StoryRef::Body), text, "one undo step");
 }
@@ -481,6 +509,111 @@ fn release_classifies_the_whole_stroke_the_preview_does() {
     let expected = preview.unwrap_or("ink");
     let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
     assert_eq!(out["gesture"].as_str(), Some(expected), "release reads the stroke the preview did: {out}");
+}
+
+/// The runs of word characters on a line, each with its byte range and its box.
+fn words_of(row: &action_pen::RowBox) -> Vec<(usize, usize, wordcraft_geom::Rect)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(c) = row.cells.get(i) {
+        if !c.ch.is_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while row.cells.get(i).is_some_and(|c| c.ch.is_alphanumeric()) {
+            i += 1;
+        }
+        let (Some(a), Some(b)) = (row.cells.get(start), row.cells.get(i.saturating_sub(1))) else { continue };
+        out.push((a.pos.off, b.end, a.rect.union(&b.rect)));
+    }
+    out
+}
+
+/// A join takes the gap between the two words the curve touches and nothing else: where that gap
+/// leaves the first line, the words of the next line lie in it and must stay.
+#[test]
+fn a_join_never_takes_the_words_between_the_two_it_touches() {
+    let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega alpha beta gamma delta";
+    let mut s = session(text);
+    let before = s.doc.plain_text(StoryRef::Body);
+    let map = text_map(&mut s);
+    assert!(map.rows.len() >= 2, "the paragraph wraps over {} lines", map.rows.len());
+    let (r0, r1) = (&map.rows[0], &map.rows[1]);
+    let (w0, w1) = (words_of(r0), words_of(r1));
+    assert!(w1.len() >= 2, "the second line has more than one word: {w1:?}");
+    // From the right of the first line, round the margin, to the right of the second: the curve
+    // touches the last word of each line and crosses no text.
+    let x0 = r0.right + 6.0;
+    let (y0, y1) = (r0.top + 2.0, r1.bottom + 4.0);
+    let pts = vec![[x0, y0], [x0 + 30.0, y0], [x0 + 30.0, y1], [r1.right + 6.0, y1]];
+    let layout = s.layout();
+    assert_eq!(action_pen::preview(&s, &layout, 0, &pts), None, "the gap holds the second line's words: no join");
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("ink"), "{out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), before, "nothing was joined");
+}
+
+/// A character's box is the glyph's own: where a right-to-left run is embedded in a
+/// left-to-right line, the caret before the run sits at the run's far edge, and a cross-out over
+/// the Hebrew must not take the Latin letters beside it.
+#[test]
+fn a_cross_out_over_an_embedded_right_to_left_run_takes_only_that_run() {
+    let mut s = session("xאבz");
+    let map = text_map(&mut s);
+    let row = &map.rows[0];
+    let hebrew: Vec<wordcraft_geom::Rect> = row.cells.iter().filter(|c| c.ch == 'א' || c.ch == 'ב').map(|c| c.rect).collect();
+    assert_eq!(hebrew.len(), 2, "the two Hebrew letters are mapped: {:?}", row.cells);
+    let x0 = hebrew.iter().map(|r| r.x).fold(f32::INFINITY, f32::min);
+    let x1 = hebrew.iter().map(|r| r.right()).fold(f32::NEG_INFINITY, f32::max);
+    assert!(x1 > x0, "the Hebrew run has width: {hebrew:?}");
+    let pts = across(x0 + 0.5, x1 - 0.5, row.top + (row.bottom - row.top) / 2.0);
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("delete"), "{out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "xz", "only the Hebrew run goes: {out}");
+}
+
+/// The ink fallback keeps the whole stroke: one longer than the ink's own point limit is sampled
+/// along its length, so its end is not lost to the limit.
+#[test]
+fn an_unrecognised_stroke_longer_than_the_ink_limit_keeps_its_end() {
+    let mut s = session("alpha beta gamma");
+    let mut pts: Vec<[f32; 2]> = (0..wordcraft_doc::freeform::MAX_POINTS)
+        .map(|i| [100.0 + (i % 200) as f32 * 0.5, 500.0 + (i / 200) as f32 * 0.02])
+        .collect();
+    pts.push([380.0, 560.0]);
+    let last = *pts.last().expect("a stroke");
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("ink"), "{out}");
+    let objs = super::ink(&s);
+    let [InlineObject::Shape { freeform: Some(f), .. }] = objs.as_slice() else { panic!("one stroke: {objs:?}") };
+    let (fx, fy) = (out["rect"][0].as_f64().unwrap() as f32, out["rect"][1].as_f64().unwrap() as f32);
+    let end = f.paths[0].pts.last().copied().expect("the stroke has an end");
+    assert!(
+        (end[0] + fx - last[0]).abs() < 0.5 && (end[1] + fy - last[1]).abs() < 0.5,
+        "the stroke's end is kept: {end:?} in a frame at ({fx}, {fy}), the stroke ended at {last:?}"
+    );
+}
+
+/// A backwards L inside a one-line content control breaks no paragraph there, as Enter does not:
+/// the control's closing marker stays in its own paragraph.
+#[test]
+fn a_backwards_l_inside_a_one_line_control_breaks_no_paragraph() {
+    let mut s = session("alpha beta gamma");
+    s.run("select.text", &json!({"text": "alpha"})).unwrap();
+    s.run("developer.plainText", &json!({"tag": "name"})).unwrap();
+    let before = s.doc.plain_text(StoryRef::Body);
+    let map = text_map(&mut s);
+    let row = &map.rows[0];
+    let inside = row.cells.iter().find(|c| c.ch == 'l').expect("the control's text is mapped");
+    let x = inside.x + inside.w / 2.0;
+    let mut pts = down(x, inside.y - 6.0, inside.bottom() + 10.0);
+    pts.extend(across(x, x - 26.0, inside.bottom() + 10.0).into_iter().skip(1));
+    let out = s.run("draw.actionPenStroke", &json!({"page": 0, "points": pts})).unwrap();
+    assert_eq!(out["gesture"], json!("newLine"), "{out}");
+    assert!(out["refused"].is_string(), "the control takes no paragraph break: {out}");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), before, "no paragraph was split");
+    assert_eq!(s.doc.para_paths(StoryRef::Body).len(), 1, "still one paragraph");
 }
 
 /// Ink to Shape converts an ordinary pen's straight stroke, but the Action Pen's fallback for a
