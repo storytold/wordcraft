@@ -377,6 +377,10 @@ install: libX11, libX11-xcb, libXcursor, libXi and libxkbcommon-x11 (on Debian a
 `libx11-6`, `libx11-xcb1`, `libxcursor1`, `libxi6` and `libxkbcommon-x11-0`). Without them the app
 opens on native Wayland, whatever the setting says, and logs which ones are missing.
 
+Where WordCraft's own title bar carries the window buttons, File › Options › General › Use system
+title bar gives the window the desktop's frame instead; `WORDCRAFT_TITLEBAR=app` or `=system`
+overrides both.
+
 **Arch Linux (AUR).** Community members maintain three AUR packages; the project doesn't publish
 to the AUR itself. Install one of them:
 | Package | What it installs | Choose it when |
