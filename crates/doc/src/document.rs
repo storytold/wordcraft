@@ -1038,12 +1038,41 @@ impl Document {
 
     /// Bookmark names in the body, in order.
     pub fn bookmarks(&self) -> Vec<(String, Pos)> {
+        self.bookmarks_in(StoryRef::Body)
+    }
+
+    /// Bookmark names in the body and the footnotes, endnotes and text boxes it shows
+    /// (body first, nested stories after their anchors), in that order. Headers,
+    /// footers and comments are excluded: they repeat on many pages
+    /// or have no page, so a bookmark there has no single destination. The hidden own
+    /// text of a linked text box chain's followers, and stories nested only in that
+    /// hidden text, are skipped too: only the head's story is drawn, in the anchored
+    /// boxes of the chain, each its share, so a follower edge follows its chain head,
+    /// whose text is what the chain draws. A name used in more than one story appears
+    /// once per story, body first, so a first-wins lookup prefers the body.
+    pub fn story_bookmarks(&self) -> Vec<(String, Pos)> {
+        let heads: std::collections::HashMap<u32, u32> = self
+            .text_box_chains()
+            .into_iter()
+            .flat_map(|c| {
+                let head = c[0];
+                c.into_iter().map(move |id| (id, head))
+            })
+            .collect();
+        let mut follow = |o: &InlineObject| match o {
+            InlineObject::NoteRef { .. } => notes_and_boxes(o),
+            _ => o.text_boxes().into_iter().map(|id| (*heads.get(&id).unwrap_or(&id), &[PartKind::TextBox][..])).collect(),
+        };
+        self.reachable(vec![StoryRef::Body], &mut follow).into_iter().flat_map(|story| self.bookmarks_in(story)).collect()
+    }
+
+    fn bookmarks_in(&self, story: StoryRef) -> Vec<(String, Pos)> {
         let mut out = Vec::new();
-        for path in self.para_paths(StoryRef::Body) {
-            if let Some(p) = self.para(StoryRef::Body, &path) {
+        for path in self.para_paths(story) {
+            if let Some(p) = self.para(story, &path) {
                 for (off, o) in p.objects_with_offsets() {
                     if let InlineObject::BookmarkStart { name } = o {
-                        out.push((name.clone(), Pos { story: StoryRef::Body, path: path.clone(), off }));
+                        out.push((name.clone(), Pos { story, path: path.clone(), off }));
                     }
                 }
             }
