@@ -24,6 +24,8 @@ How WordCraft looks and feels next to Word: ribbon, dialogs, panes, keyboard, mo
 Typing behaviour has its own checklist ([`typing-parity.md`](typing-parity.md)). All assets are our
 own (`AGENTS.md`: no Microsoft iconography, ever).
 
+> **Shape Format update** · 2026-12-17 · Shape Format › Arrange now includes the Group menu used by Layout and Picture Format (#7018).
+
 > **Editing update:** 2026-12-11 · Picture Format distinguishes Corrections, Color and Transparency with dedicated icons (#9595). Table Layout › Cell Size applies wheel steps during the gesture and uses the field’s displayed precision to recognize an unchanged value (#9394, #9593). Accept follows the Reviewing Pane’s insertion label for doubly marked text, except at the source of a tracked move (#10076). Get the Missing Fonts tells readers to check their browser after Download (#10175).
 
 Document title opens Rename Document; the account badge opens Options › General for user name and initials. Saved documents retain their format and refuse conflicting names; desktop renaming requires a filesystem that supports hard links. Web renaming changes the next download name. An unsaved document's name is only the name Save suggests: its Title property is left alone.
@@ -168,6 +170,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-12-12 | minor | Hovering Increase Font Size keeps the page and its selection toolbar in place when larger text would spill onto a second sheet (#10591). |
 | 2026-12-17 | trivial | File › Home and File › Open omit the Recent list and its empty message on the web. Templates and Browse remain available (#7338). |
 | 2026-12-12 | trivial | The Read Aloud player accepts a dragged or typed reading speed. Normal speed resets it to 1× (#10635). |
+| 2026-12-17 | trivial | The Group menu stays available after grouping shapes so the user can choose Ungroup on the same tab (#7018). |
 | 2026-11-23 | trivial | Selection: a double-click in a footnote or endnote selects the word and a triple-click the paragraph, as in the body; they were taken for leaving a header or footer, so nothing was selected and the caret went back to the body (#6290) |
 | 2026-11-17 | trivial | Review › Compare: the paragraphs taken from the revised document name the result's lists, the original's where the definitions match, instead of the ids they had in the revised document's own numbering, which named another list or none (#6900; `cmd::tools::tests::compare_stage0::a_revised_paragraph_keeps_its_list_in_the_result`) |
 | 2026-11-03 | trivial | Single replacement preserves selection-limited and cleared Navigation results (#4891); replacement movement and whole-story counts unchanged |
