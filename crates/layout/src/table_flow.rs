@@ -310,7 +310,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let bound = |remaining: f64| remaining as f32 + tl.rows.last().map_or(0.0, |r| r.edge);
     let (mut x, mut fragment_bottom) = if inline {
         let first = tl.rows.first().map_or((0.0, 0.0), |row| (row.height + row.edge, -merged_content_span(row, true).0));
-        inline_fragment(ctx, pb, (&tl, block), bound(remaining), first)
+        inline_fragment(ctx, pb, (&tl, block), bound(remaining), first, true)
     } else {
         None
     }
@@ -372,7 +372,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             }
             let ((first, leading), header_bottom) = first_painted_row(row, headers);
             let top = boundary.max(pb.y);
-            let start = fit_inline_fragment(ctx, pb, (&tl, block), (remaining + headers).max(first), (first, leading), (top, Some(x)))?;
+            let start = fit_inline_fragment(ctx, pb, (&tl, block), (remaining + headers).max(first), (first, leading), (top, Some(x)), false)?;
             let room = pb.bottom.min(start.bottom) - start.top - headers;
             // A band that reaches the page bottom still has to hold the painted content.
             (header_bottom <= headers + room + 0.01 && row_can_start(ctx.doc, t.rows.get(ri)?, row, room, pb.bottom - pb.top - headers, true))
@@ -386,8 +386,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             pb.advance(block, body_top);
             let top = pb.y;
             let ((first, leading), header_bottom) = first_painted_row(row, headers);
-            let (x, bottom) = if inline { inline_fragment(ctx, pb, (&tl, block), (remaining + headers).max(first), (first, leading)) } else { None }
-                .unwrap_or_else(|| (pb.col_x() + tl.x, f32::INFINITY));
+            let (x, bottom) =
+                if inline { inline_fragment(ctx, pb, (&tl, block), (remaining + headers).max(first), (first, leading), false) } else { None }
+                    .unwrap_or_else(|| (pb.col_x() + tl.x, f32::INFINITY));
             let room = pb.bottom.min(bottom) - pb.y - headers;
             // At an unobstructed region's top, retain the ordinary oversized-row fallback.
             // If a drawing shortened or moved the band, check the content and repeated headers.
@@ -766,8 +767,9 @@ fn inline_fragment(
     table: (&table::TableLayout, usize),
     remaining: f32,
     first: (f32, f32),
+    table_start: bool,
 ) -> Option<(f32, f32)> {
-    let start = fit_inline_fragment(ctx, pb, table, remaining, first, (pb.y, None))?;
+    let start = fit_inline_fragment(ctx, pb, table, remaining, first, (pb.y, None), table_start)?;
     pb.y = start.top;
     Some((start.x, start.bottom))
 }
@@ -780,6 +782,7 @@ fn fit_inline_fragment(
     remaining: f32,
     (first, leading): (f32, f32),
     (start_y, fixed_x): (f32, Option<f32>),
+    table_start: bool,
 ) -> Option<FragmentStart> {
     let left = pb.col_x();
     let right = left + pb.col_w();
@@ -802,10 +805,12 @@ fn fit_inline_fragment(
     let hits = |r: &Rect, y: f32, height: f32| reaches_column(r) && r.bottom() > y && r.y < y + height;
     let drawing = |kind: AreaKind| matches!(kind, AreaKind::Object | AreaKind::Tight);
     // A drawing anchored after the table, known early because it reaches above its anchor, only
-    // moves the table where it already covers the fragment's top. Cutting the table for it would
-    // push the anchor down, and the drawing with it.
+    // moves the table where it already covers the top of the table's first start. After a page,
+    // column or drawing break the table's rows stay put: moving them would push the anchor down,
+    // and the drawing with it.
     let early = pb.early.get(&pb.pages.len().saturating_sub(1)).map_or(&[][..], Vec::as_slice);
-    let applies = |i: usize, r: &Rect, y: f32| i >= pb.seeded || r.y <= y + 0.01 || early.get(i).is_none_or(|(anchor, ..)| *anchor <= block);
+    let applies =
+        |i: usize, r: &Rect, y: f32| i >= pb.seeded || (table_start && r.y <= y + 0.01) || early.get(i).is_none_or(|(anchor, ..)| *anchor <= block);
     if fixed_x.is_none() && !pb.excl.iter().enumerate().any(|(i, (r, _, _, _, kind))| drawing(*kind) && applies(i, r, y) && hits(r, y, height_at(y)))
     {
         return None;

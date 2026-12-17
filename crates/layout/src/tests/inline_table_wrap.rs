@@ -352,6 +352,58 @@ fn inline_table_is_not_cut_by_a_drawing_anchored_after_it() {
 }
 
 #[test]
+fn inline_table_continuation_is_not_moved_by_a_drawing_anchored_after_it() {
+    for (header, height, offset) in [(true, 220.0, -40.0), (false, 60.0, -40.0)] {
+        let build = |with_picture: bool| {
+            let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
+            let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { panic!("expected cover paragraph at body block 0") };
+            let mut picture = p.objects[0].clone();
+            let InlineObject::Image { w, h, float, .. } = &mut picture else { panic!("expected cover picture in the first inline object") };
+            (*w, *h) = (120.0, height);
+            float.v_rel = Anchor::Paragraph;
+            float.y = offset;
+            let mut anchor = text("Anchor");
+            if with_picture {
+                anchor.insert_object(0, picture, &Default::default()).unwrap();
+            }
+            let mut body: Vec<_> = (0..42).map(|i| para_block(text(&format!("Line {i}")))).collect();
+            let at = body.len();
+            body.push(para_block(anchor));
+            doc.body = body;
+            let width = doc.last_section.text_width();
+            let mut t = Table::new(3, 1, width);
+            t.props.style = None;
+            t.props.width = Some(width);
+            t.props.fixed = true;
+            for row in &mut t.rows {
+                row.cells[0].blocks = vec![para_block(text("Cell"))];
+                row.props.height = Some(20.0);
+                row.props.height_rule = HeightRule::Exact;
+            }
+            t.rows[0].props.header = header;
+            doc.insert_block(StoryRef::Body, &Path::top(at), Block::Table(t)).unwrap();
+            lay(&doc)
+        };
+        let (control, l) = (build(false), build(true));
+        assert_eq!(l.pages.len(), control.pages.len(), "header={header} height={height}");
+        for (page, layout) in l.pages.iter().enumerate() {
+            let table_rows = |l: &DocLayout| {
+                l.pages[page]
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        Placed::Cell { story: StoryRef::Body, table, row, rect, .. } if table.0 == [42] => Some((*row, rect.y)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert!(!layout.items.is_empty(), "page {page} is blank");
+            assert_eq!(table_rows(&l), table_rows(&control), "header={header} height={height} page={page}");
+        }
+    }
+}
+
+#[test]
 fn inline_table_fits_the_remainder_of_a_side_span_beside_a_footer_table() {
     let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
     let mut anchored = Table::new(1, 1, 75.0);
