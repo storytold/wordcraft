@@ -3095,3 +3095,17 @@ fn create_link_allows_empty_or_whitespace_destinations() {
         }
     }
 }
+
+#[test]
+fn create_link_refuses_manual_breaks() {
+    for br in [wordcraft_doc::para::LINE_BREAK, wordcraft_doc::para::PAGE_BREAK, wordcraft_doc::para::COLUMN_BREAK] {
+        let (mut s, _source, target) = create_link_fixture();
+        let br_str = br.to_string();
+        s.run("text.insert", &json!({"text": br_str})).unwrap();
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        let result = s.run("shape.link", &json!({"target": 1}));
+        assert_eq!(result, Err(CmdError::Failed("the text box to link to must be empty".into())), "break {br:?}");
+        assert!(s.doc.text_box_chains().is_empty());
+        assert_eq!(s.doc.plain_text(StoryRef::Part(target)), br_str);
+    }
+}

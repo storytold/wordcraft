@@ -1021,6 +1021,27 @@ fn paste_formatting_keeps_an_open_equation_open() {
     assert!(s.math.is_none(), "edit.pasteText closes the open equation");
 }
 
+/// A failed paste while editing an equation leaves the equation open with the caret and
+/// `math_left` unchanged.
+#[test]
+fn failed_paste_keeps_open_equation_and_caret() {
+    let mut s = session();
+    s.run("insert.equation", &json!({"linear": "x"})).unwrap();
+    let math_before = s.math.clone();
+    let sel_before = s.sel.clone();
+    assert!(math_before.is_some());
+
+    for id in ["edit.paste", "edit.pasteMerge"] {
+        assert!(s.run(id, &json!({})).is_err(), "{id} should fail with an empty clipboard");
+        assert_eq!(s.math, math_before, "{id} failure keeps the equation open");
+        assert_eq!(s.sel, sel_before, "{id} failure keeps the caret inside the equation");
+        assert!(!s.math_left, "{id} failure resets math_left");
+    }
+
+    s.run("edit.pasteText", &json!({"text": "y"})).unwrap();
+    assert!(s.math.is_none(), "a succeeding paste still closes the open equation");
+}
+
 /// Each run of the equation at `at` with whether it is bold.
 fn runs_bold(doc: &Document, at: &Pos) -> Vec<(String, bool)> {
     let Some(InlineObject::Equation { math, .. }) = doc.para_at(at).and_then(|p| p.object_at(at.off)) else { return Vec::new() };
