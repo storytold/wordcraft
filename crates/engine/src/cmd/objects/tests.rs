@@ -3170,9 +3170,14 @@ fn column_delete_reconnects_linked_text_box() {
     let b = s.run("insert.textBox", &json!({})).unwrap()["story"].as_u64().unwrap() as u32;
     s.run("select.objects", &json!({"index": 0})).unwrap();
     s.run("shape.link", &json!({"target": 1})).unwrap();
-    s.run("caret.set", &json!({"pos": Pos::body(1, wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
-    s.run("text.newParagraph", &json!({})).unwrap();
-    s.run("select.column", &json!({"anchor": Pos::body(1, 0), "focus": Pos::body(2, wordcraft_doc::para::OBJ.len_utf8())})).unwrap();
+    // Exercise column dispatch with exact paragraph ranges, independent of screen geometry.
+    let start = Pos::body(1, 0);
+    let end = Pos::body(1, wordcraft_doc::para::OBJ.len_utf8());
+    assert_eq!(s.doc.para_at(&start).unwrap().object_at(0).and_then(|o| o.text_boxes().first().copied()), Some(b));
+    let sel = crate::Selection { anchor: start.clone(), focus: end.clone() };
+    s.sel = sel.clone();
+    s.column = Some(crate::ColumnBlock { sel, anchor_x: 0.0, focus_x: 1.0, segments: vec![(start, end)], cells: None });
+    assert_eq!(s.column_segments().unwrap().len(), 1);
     s.run("text.delete", &json!({})).unwrap();
     assert!(!s.doc.parts.contains_key(&b));
     assert!(s.doc.parts.contains_key(&a));
@@ -3199,7 +3204,9 @@ fn table_deletion_reconnects_external_text_box() {
         s.run("shape.link", &json!({"target": 1})).unwrap();
         s.run("select.objects", &json!({"index": 1})).unwrap();
         s.run("table.selectTable", &json!({})).unwrap();
+        let table_path = s.cell_range().unwrap().table.clone();
         s.run(command, &json!({})).unwrap();
+        assert_eq!(s.doc.table(StoryRef::Body, &table_path).is_some(), command == "text.delete");
         assert!(s.doc.parts[&a].body.next.is_none());
         assert!(!s.doc.parts.contains_key(&b));
         s.run("edit.undo", &json!({})).unwrap();
