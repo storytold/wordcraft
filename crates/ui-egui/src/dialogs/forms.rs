@@ -335,7 +335,7 @@ pub struct TableForm {
     /// The interface unit the length fields show, set when the dialog opens; not part of the dialog's values.
     #[serde(skip)]
     unit: Option<wordcraft_geom::Unit>,
-    /// The text column's width in points when the dialog opened, to convert the preferred width between units.
+    /// The width in points of the column the table is laid in, to convert the preferred width between units.
     #[serde(skip)]
     pub(crate) text_width: f32,
 }
@@ -360,7 +360,11 @@ impl TableForm {
             .map(|(k, _)| k.to_string())
             .collect();
         let cell = t.rows.get(r).and_then(|x| x.cells.get(c)).map(|x| x.props.clone()).unwrap_or_default();
-        let tw = wordcraft_engine::cmd::page::sect(s).text_width();
+        let tw = {
+            // The table is laid out in a column, so a percentage is of that width, not the whole text area.
+            let sect = wordcraft_engine::cmd::page::sect(s);
+            sect.column_boxes().first().map_or_else(|| sect.text_width(), |(_, w)| *w)
+        };
         let width_pct = t.props.width_pct.filter(|p| *p > 0.0).map(|p| p.min(100.0));
         let width = width_pct.or(t.props.width.filter(|w| *w > 0.0));
         let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
@@ -398,8 +402,8 @@ impl TableForm {
         })
     }
 
-    /// Changes the preferred width's unit, converting `width` through the text column width: 300 points at
-    /// a 600-point text column is 50%. A text width that is zero or not finite converts as 100 points.
+    /// Changes the preferred width's unit, converting `width` through the column width: 300 points at
+    /// a 300-point column is 100%. A width that is zero or not finite converts as 100 points.
     pub fn switch_width_unit(&mut self, unit: &str) {
         let unit = if unit.is_empty() { "length" } else { unit };
         // An empty unit is a length: an old serialized form leaves the field out.
@@ -523,6 +527,15 @@ impl WordForm for TableProperties {
         Label::from(tl!("Table Properties").to_string())
     }
 
+    /// Restores what the fields round-trip drops: the interface unit, and the column width a
+    /// percentage converts through, so editing one field does not lose them.
+    fn prepare(&mut self, app: &WordApp) {
+        let s = &app.session;
+        self.form.unit = Some(s.units());
+        let sect = wordcraft_engine::cmd::page::sect(s);
+        self.form.text_width = sect.column_boxes().first().map_or_else(|| sect.text_width(), |(_, w)| *w);
+    }
+
     fn body(&mut self, ui: &mut Ui, cx: &mut FormCx<'_, '_>, asks: &mut Vec<Asks>) -> bool {
         let _ = (cx, asks);
         let f = &mut self.form;
@@ -536,23 +549,23 @@ impl WordForm for TableProperties {
             if f.width_unit.is_empty() {
                 f.width_unit = "length".into();
             }
-            let picked_unit = Select::new(tl!("Width in").to_string(), Bind::given(f.width_unit.clone()), &unit_entries)
-                .enabled(f.width_on)
-                .show(ui)
-                .events
-                .committed()
-                .cloned();
+            let picked_unit = labelled(ui, Label::from(tl!("Width in").to_string()), |name, ui| {
+                Select::new(name, Bind::given(f.width_unit.clone()), &unit_entries).enabled(f.width_on).show(ui)
+            })
+            .and_then(|shown| shown.events.committed().cloned());
             if let Some(unit) = picked_unit {
                 f.switch_width_unit(&unit);
             }
             if f.width_unit == "percent" {
                 let mut percent = Some(f64::from(f.width));
-                NumberField::new(tl!("Width").to_string(), Bind::bound(&mut percent))
-                    .id_salt("widthPct")
-                    .unit_kind(UnitKind::Percent)
-                    .range(1.0..=100.0)
-                    .enabled(f.width_on)
-                    .show(ui);
+                labelled(ui, Label::from(tl!("Width").to_string()), |name, ui| {
+                    NumberField::new(name, Bind::bound(&mut percent))
+                        .id_salt("widthPct")
+                        .unit_kind(UnitKind::Percent)
+                        .range(1.0..=100.0)
+                        .enabled(f.width_on)
+                        .show(ui);
+                });
                 if let Some(next) = percent {
                     f.width = next as f32;
                 }
