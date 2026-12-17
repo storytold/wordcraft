@@ -151,14 +151,16 @@ impl Session {
         let forced_tracking = spec.mutates && self.doc.settings.protection.as_deref() == Some("trackedChanges") && !self.doc.settings.track_changes;
         self.doc.settings.track_changes |= forced_tracking;
         self.note_for_macro_and_repeat(id, spec.mutates, params);
+        // Capture the math state and caret before `leave_math_for_command` runs, so a failed
+        // command that leaves an equation puts both (and `math_left`) back as they were.
+        let math_before = self.math.clone();
+        let sel_before_math_leave = self.sel.clone();
+        let math_left_before = self.math_left;
         // Typing, caret movement and selection outside the equation commands leave the equation.
         self.leave_math_for_command(id);
         // The undo stacks are snapshotted whole, not as a length: commands run nested commands,
         // whose checkpoints, undos and redos (and evictions at the limit) must be put back too.
         let ime_epoch_before = spec.mutates.then_some(self.ime_body_epoch);
-        // Commands may leave an equation (a whole-body replacement) even after they fail; put
-        // the editing session back with the document.
-        let math_before = spec.mutates.then(|| self.math.clone());
         // A header or footer edit can take its saved body selection before the protection check.
         let hf_return_before = spec.mutates.then(|| self.hf_return.clone()).flatten();
         let mut before_doc: Option<RunSnapshot> = if spec.mutates {
@@ -324,9 +326,6 @@ impl Session {
                 if let Some(epoch) = ime_epoch_before {
                     self.ime_body_epoch = epoch;
                 }
-                if let Some(math) = math_before {
-                    self.math = math;
-                }
                 if let Some(versions) = versions_before {
                     self.versions = versions;
                 }
@@ -353,6 +352,11 @@ impl Session {
                     if pushed {
                         self.join_anchor = false;
                     }
+                }
+                self.math = math_before;
+                self.math_left = math_left_before;
+                if self.math.is_some() {
+                    self.sel = sel_before_math_leave;
                 }
                 // The command failed, so the tracked move it would have dropped is still there:
                 // the paste after it is a move, as it was before the command.

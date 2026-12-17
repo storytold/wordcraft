@@ -15,6 +15,7 @@ mod complex;
 mod float_top;
 mod grid;
 mod header_legacy_float;
+mod inline_table_wrap;
 mod joined;
 mod keep_next_section;
 mod ligature;
@@ -7130,6 +7131,22 @@ fn line_numbers_follow_the_line_number_style() {
     assert!(styled.iter().all(|(size, color)| *size == 8.0 && *color == red), "{styled:?}");
 }
 
+/// A page break ending a paragraph keeps the paragraph mark with it, which Word draws on the
+/// break's line: the mark's line takes no line number. Word for Mac 16.114.4, a manuscript with
+/// `w:lnNumType w:countBy="1"` whose sections each end with a page break after their last text:
+/// the line numbers go on unbroken across each break.
+#[test]
+fn the_mark_kept_with_a_closing_page_break_takes_no_line_number() {
+    crate::test_fonts();
+    let mut d = Document::from_text("Text\u{000C}\nNext");
+    d.last_section.line_numbers = Some(Default::default());
+    let l = lay(&d);
+    // Line numbers per page: one beside "Text", one beside "Next" (2, not 3).
+    let numbers: Vec<usize> =
+        l.pages.iter().map(|pg| pg.items.iter().filter(|it| matches!(it, Placed::Lines { story, .. } if *story == DECOR_STORY)).count()).collect();
+    assert_eq!(numbers, [1, 1]);
+}
+
 /// #6018: German Word saves the "line number" style as `Zeilennummer`; the numbers still take
 /// its formatting, found by the built-in name.
 #[test]
@@ -7693,7 +7710,7 @@ fn split_row_rejects_a_hostile_cut() {
         height,
         items: vec![line(0.0), line(150.0)],
         bottom,
-        cells: vec![CellPart { top: 2.0, items: 0..2, end: Some(170.0), align: None }],
+        cells: vec![CellPart { top: 2.0, items: 0..2, content: 0..1, end: Some(170.0), align: None }],
         merge: Default::default(),
     };
     for cut in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0, 200.0] {
@@ -7708,8 +7725,8 @@ fn split_row_rejects_a_hostile_cut() {
     }
     // Cell ranges past the items are ignored.
     let mut r = row(200.0, 4.0);
-    r.cells.push(CellPart { top: 2.0, items: 5..9, end: None, align: None });
-    r.cells.push(CellPart { top: 2.0, items: std::ops::Range { start: 2, end: 1 }, end: None, align: None });
+    r.cells.push(CellPart { top: 2.0, items: 5..9, content: 5..5, end: None, align: None });
+    r.cells.push(CellPart { top: 2.0, items: std::ops::Range { start: 2, end: 1 }, content: 0..0, end: None, align: None });
     assert!(split_row(&r, 100.0).is_some());
 }
 
@@ -9699,11 +9716,52 @@ fn leading_spaces_keep_their_width_in_justified_lines() {
     }
 }
 
+/// On a justified line of many spaces a word may overrun it by less of its width than on one of
+/// few: Word for Mac 16.114.4, Georgia 11 pt, "the" after 50 one-letter words fits up to 0.3388
+/// of its width with the space before it, after 13 four-letter words up to 0.349.
+#[test]
+fn a_word_overruns_a_justified_line_of_many_spaces_by_less() {
+    let chr = wordcraft_doc::CharProps { font: Some("Source Sans 3".into()), size: Some(12.0), ..Default::default() };
+    let para = |text: &str, align: Align, right: f32| {
+        let mut d = Document::new();
+        d.settings.compat_mode = Some(15);
+        let mut p = wordcraft_doc::Paragraph::with_text(text, chr.clone());
+        p.props = ParaProps { align: Some(align), indent_right: Some(right), ..Default::default() };
+        d.body = vec![wordcraft_doc::para_block(p)];
+        d
+    };
+    let first = |d: &Document| {
+        let l = lay(d);
+        let para = l.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { Some(para) } else { None }).unwrap();
+        let line = &para.lines[0];
+        d.para(StoryRef::Body, &Path::top(0)).unwrap().text[line.start..line.stop].split_whitespace().count()
+    };
+    // Widths of "a", "the" and a space, from a left-aligned line.
+    let probe = para("a the", Align::Left, 0.0);
+    let l = lay(&probe);
+    let pl = l.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { Some(para) } else { None }).unwrap();
+    let a = pl.x_of(0, 1).unwrap() - pl.x_of(0, 0).unwrap();
+    let sw = pl.x_of(0, 2).unwrap() - pl.x_of(0, 1).unwrap();
+    let the = pl.x_of(0, 5).unwrap() - pl.x_of(0, 2).unwrap();
+    let n = 48;
+    // n words "a", then "the": n spaces in all, the one before "the" included.
+    let natural = n as f32 * a + n as f32 * sw + the;
+    let full = probe.last_section.text_width();
+    let text = format!("{} the {}", vec!["a"; n].join(" "), vec!["tail"; 30].join(" "));
+    let share = 0.3337 + 0.215 / n as f32;
+    assert!(share < 0.34 && n as f32 * sw * 0.25 > 0.36 * (the + sw), "the word, not the spaces, sets the limit");
+    // 0.345 of the word overruns by more than Word allows here (0.338), less than the old 0.355.
+    for (overrun, words) in [((share - 0.004) * (the + sw), n + 1), (0.345 * (the + sw), n)] {
+        let d = para(&text, Align::Justify, full - (natural - overrun));
+        assert_eq!(first(&d), words, "overrun {overrun:.2} of the word's {:.2}", the + sw);
+    }
+}
+
 /// Measured in Word for Mac (compatibility mode 15, justified paragraphs of one repeated word,
 /// the right indent leaving room for N words plus one more that fits only if the spaces shrink):
 /// the spaces give up at most a quarter of their width, and a word with the space before it may
-/// overrun the line by at most 0.355 of its own width ("nn" fitted with its line's spaces 14.5%
-/// shrunk, "nnnn" with 25%). WordCraft allowed 20% whatever the word, so long words wrapped too
+/// overrun the line by at most 0.3337 + 0.215 / n of its own width, n the line's spaces ("nn"
+/// fitted with its line's spaces 14.5% shrunk, "nnnn" with 25%). WordCraft allowed 20% whatever the word, so long words wrapped too
 /// early and short ones too late.
 #[test]
 fn justified_spaces_shrink_a_quarter_at_most_and_by_the_word() {
@@ -9732,7 +9790,7 @@ fn justified_spaces_shrink_a_quarter_at_most_and_by_the_word() {
         let w = pl.x_of(0, word.len()).unwrap() - pl.x_of(0, 0).unwrap();
         let sw = pl.x_of(0, word.len() + 1).unwrap() - pl.x_of(0, word.len()).unwrap();
         let spaces = n as f32 * sw;
-        let room = (0.25 * spaces).min(0.355 * (w + sw));
+        let room = (0.25 * spaces).min((0.3337 + 0.215 / n as f32) * (w + sw));
         let width = |overrun: f32| (n + 1) as f32 * w + spaces - overrun;
         let text = vec![word; 3 * n].join(" ");
         let full = probe.last_section.text_width();
@@ -13910,7 +13968,7 @@ fn a_split_row_moves_shading_below_the_cut_with_it() {
         height: 200.0,
         items: vec![line_row(0.0), line_row(150.0), fill(0.0, 200.0), fill(150.0, 50.0)],
         bottom: 0.0,
-        cells: vec![CellPart { top: 2.0, items: 0..4, end: None, align: None }],
+        cells: vec![CellPart { top: 2.0, items: 0..4, content: 0..3, end: None, align: None }],
         merge: Default::default(),
     };
     let (a, b) = split_row(&row, 100.0).expect("splits");
@@ -14466,6 +14524,33 @@ fn wrapped_shape_doc(kind: wordcraft_doc::para::ShapeKind, w: f32, h: f32, float
     };
     d.insert_object(&Pos::body(0, 0), shape, &Default::default()).unwrap();
     d
+}
+
+/// Before Word 2013's layout (compatibility mode 14 and below), text comes as close above and
+/// below a Tight or Through object as if its distances from text there were 0; Square keeps
+/// them, and so does every wrap in mode 15 (measured in Word, #6355).
+#[test]
+fn legacy_layout_ignores_the_distance_above_and_below_a_tight_object() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Float, ShapeKind, Wrap};
+    // A column-wide rectangle 60 pt below the paragraph's top: the lines above it, and the top
+    // of the first line below it.
+    let around = |mode: u32, wrap: Wrap, dist: f32| {
+        let float = Float { wrap, y: 60.0, dist_top: dist, dist_bottom: dist, ..Default::default() };
+        let mut d = wrapped_shape_doc(ShapeKind::Rectangle, 468.0, 100.0, float);
+        Arc::make_mut(&mut d.styles).default_chr.font = Some(WRAP_TEST_FONT.into());
+        d.settings.compat_mode = Some(mode);
+        let lines = line_spans(&lay(&d));
+        let above = lines.iter().filter(|l| l.0 < 60.0).count();
+        (above, lines.get(above).map_or(f32::NAN, |l| l.0))
+    };
+    for wrap in [Wrap::Tight, Wrap::Through] {
+        assert_eq!(around(14, wrap, 20.0), around(14, wrap, 0.0), "{wrap:?}, mode 14: the distances above and below don't count");
+        let (near, far) = (around(15, wrap, 0.0), around(15, wrap, 20.0));
+        assert!(far.0 < near.0 && far.1 > near.1 + 10.0, "{wrap:?}, mode 15: they do: {near:?} {far:?}");
+    }
+    let (near, far) = (around(14, Wrap::Square, 0.0), around(14, Wrap::Square, 20.0));
+    assert!(far.0 < near.0 && far.1 > near.1 + 10.0, "Square, mode 14: they do: {near:?} {far:?}");
 }
 
 #[test]
@@ -16328,6 +16413,85 @@ fn keep_with_next_moves_a_paragraph_only_when_it_would_fit() {
     assert_eq!(pages(fit + 1, kn.clone(), none.clone()), split, "doesn't fit anyway: breaks as usual");
     assert_eq!(pages(fit + 1, kl.clone(), none.clone()), [1, 1, 1, 1, 1, 1], "with keep lines together it moves whole");
     assert_eq!(pages(fit - 1, kn.clone(), kn.clone()), [1, 1, 1, 1, 1, 1], "a kept chain moves together");
+}
+
+/// #6919: keep with next can't hold a paragraph that holds a page (or column) break with the next
+/// one, which starts after the break wherever the paragraph goes. A Google Docs export puts its
+/// page breaks in Heading 1 paragraphs (kept with the next): moving one at the foot of a page to
+/// the next page left that page empty and the heading on the page after. With and without keep
+/// with next, such a paragraph lands on the same pages, at every place on the page, and so does
+/// a kept paragraph before it, which needs only the break's line beside it, not what follows.
+/// (A break line that doesn't fit at the foot of the page goes over either way, as in Word.)
+#[test]
+fn keep_with_next_never_moves_a_paragraph_holding_a_break() {
+    crate::test_fonts();
+    // Pages of the last paragraph before the break paragraph (a kept one with `chain`), the
+    // break paragraph's first and last lines, and the next paragraph.
+    let pages = |fillers: usize, brk: &str, keep: bool, chain: bool| {
+        let mut d = Document::new();
+        let para = |text: &str, keep_next: bool| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = ParaProps {
+                space_before: Some(0.0),
+                space_after: Some(0.0),
+                line_spacing: Some(wordcraft_doc::props::LineSpacing::Multiple(1.0)),
+                keep_next: keep_next.then_some(true),
+                ..Default::default()
+            };
+            wordcraft_doc::para_block(x)
+        };
+        d.body = (0..fillers).map(|i| para(&format!("F{i}"), chain && i + 1 == fillers)).collect();
+        d.body.push(para(brk, keep));
+        d.body.push(para("Heading", false));
+        let l = lay(&d);
+        let page = |block: usize, off: usize| l.caret(&Pos::body(block, off)).unwrap().page;
+        [page(fillers - 1, 0), page(fillers, 0), page(fillers, brk.len()), page(fillers + 1, 0)]
+    };
+    for brk in ["\u{C}", "\u{E}"] {
+        for chain in [false, true] {
+            for n in 20..80 {
+                assert_eq!(pages(n, brk, true, chain), pages(n, brk, false, chain), "{n} fillers, break {brk:?}, chain {chain}");
+            }
+        }
+    }
+}
+
+/// #6937 review: a kept heading before a kept paragraph that holds a break and is kept together
+/// counts that paragraph's bottom border, as the paragraph does when it moves whole: the heading
+/// goes over with it rather than staying alone at the foot of the page, at every place on the
+/// page, for a page and a column break.
+#[test]
+fn a_kept_heading_counts_the_border_of_a_kept_paragraph_holding_a_break() {
+    use wordcraft_doc::props::LineSpacing;
+    crate::test_fonts();
+    // Pages of the heading and of the break paragraph's first line.
+    let pages = |fillers: usize, brk: char| {
+        let mut d = Document::new();
+        let para = |text: &str, props: ParaProps| {
+            let mut x = wordcraft_doc::Paragraph::with_text(text, Default::default());
+            x.props = ParaProps { space_before: Some(0.0), space_after: Some(0.0), line_spacing: Some(LineSpacing::Exactly(12.0)), ..props };
+            wordcraft_doc::para_block(x)
+        };
+        d.body = (0..fillers).map(|i| para(&format!("F{i}"), ParaProps::default())).collect();
+        d.body.push(para("Heading", ParaProps { keep_next: Some(true), ..Default::default() }));
+        let bottom = Some(Border { space: 10.0, ..Border::single(4.0) });
+        let kept = ParaProps {
+            keep_next: Some(true),
+            keep_lines: Some(true),
+            borders: Some(Borders { bottom, ..Borders::default() }),
+            ..Default::default()
+        };
+        d.body.push(para(&format!("B{brk}tail"), kept));
+        d.body.push(para("After", ParaProps::default()));
+        let l = lay(&d);
+        (l.caret(&Pos::body(fillers, 0)).unwrap().page, l.caret(&Pos::body(fillers + 1, 0)).unwrap().page)
+    };
+    for brk in ['\u{C}', '\u{E}'] {
+        for n in 40..70 {
+            let (heading, b) = pages(n, brk);
+            assert_eq!(heading, b, "{n} fillers, break {brk:?}: the heading stays with B");
+        }
+    }
 }
 
 /// A kept heading goes with the paragraph after it when that paragraph cannot start on its
@@ -18712,7 +18876,7 @@ fn split_cell_moves_image_frame() {
             bottom: 4.0,
             edge: 0.0,
             items: vec![kept, image, frame],
-            cells: vec![CellPart { top, items: 0..3, end: Some(170.0), align: None }],
+            cells: vec![CellPart { top, items: 0..3, content: 0..1, end: Some(170.0), align: None }],
             merge: Default::default(),
         };
         let (first, rest) = split_row(&row, 100.0).unwrap();
@@ -20630,6 +20794,64 @@ fn a_hyphen_before_a_slash_is_a_break_opportunity_like_word() {
         return;
     }
     panic!("no width in the sweep wrapped the paragraph");
+}
+
+/// Word breaks after a hyphen before an opening guillemet ("Office «North Ural»-" / "«Branch»"),
+/// where UAX #14 keeps a hyphen with a quotation mark (LB19), so the first width that wraps breaks
+/// there instead of moving "Ural»-«Branch»" whole. A non-breaking hyphen (U+2011) gains no
+/// break: its first wrap is at the space.
+#[test]
+fn a_hyphen_before_an_opening_guillemet_is_a_break_opportunity_like_word() {
+    let first_wrap = |text: &str| -> Vec<String> {
+        for m in 100..=540 {
+            let mut d = Document::from_text(text);
+            d.last_section.margin_right = m as f32;
+            let l = lay(&d);
+            let lines: Vec<String> = l.pages[0]
+                .items
+                .iter()
+                .filter_map(|it| if let Placed::Lines { para, l0, l1, .. } = it { Some(&para.lines[*l0..*l1]) } else { None })
+                .flatten()
+                .map(|line| text[line.start..line.stop].to_string())
+                .collect();
+            if lines.len() >= 2 {
+                return lines;
+            }
+        }
+        panic!("no width in the sweep wrapped {text:?}");
+    };
+    assert_eq!(first_wrap("Office «North Ural»-«Branch»"), ["Office «North Ural»-", "«Branch»"]);
+    assert_eq!(first_wrap("Office North Ural-«Branch»"), ["Office North Ural-", "«Branch»"]);
+    assert_eq!(first_wrap("Office «North Ural»\u{2011}«Branch»"), ["Office «North ", "Ural»\u{2011}«Branch»"]);
+}
+
+/// In German and Danish quotes the « closes ("»Haupt-« und »Nebeneingang«"): a hyphen before it
+/// gains no break, so at no width does a line start with the closing « stranded from its hyphen.
+#[test]
+fn a_hyphen_before_a_closing_guillemet_is_not_a_break_opportunity() {
+    for text in ["Der Eingang »Haupt-« und", "Der Eingang »Haupt-«, dann"] {
+        let mut wrapped = false;
+        for m in 100..=540 {
+            let mut d = Document::from_text(text);
+            d.last_section.margin_right = m as f32;
+            let l = lay(&d);
+            let lines: Vec<String> = l.pages[0]
+                .items
+                .iter()
+                .filter_map(|it| if let Placed::Lines { para, l0, l1, .. } = it { Some(&para.lines[*l0..*l1]) } else { None })
+                .flatten()
+                .map(|line| text[line.start..line.stop].to_string())
+                .collect();
+            if lines.len() >= 4 {
+                break; // narrower than "»Haupt-«" itself: the word is split wherever it overflows
+            }
+            if lines.len() >= 2 {
+                wrapped = true;
+            }
+            assert!(lines.iter().all(|line| !line.starts_with('«')), "m={m}: a line starts with the closing «: {lines:?}");
+        }
+        assert!(wrapped, "no width in the sweep wrapped {text:?}");
+    }
 }
 
 /// A row of hyphens wraps at any hyphen in Word: after a gap, the row first fills the line and
@@ -23002,6 +23224,38 @@ fn a_caption_kept_with_a_table_counts_its_space_after() {
     }
 }
 
+/// A table's ODT top margin comes after the caption's own spacing (#8395).
+#[test]
+fn a_kept_caption_counts_the_tables_space_before() {
+    use wordcraft_doc::props::{HeightRule, LineSpacing};
+
+    for (space, expected_page) in [(None, 0), (Some(4.0), 0), (Some(8.0), 1), (Some(f32::INFINITY), 0)] {
+        let mut doc = Document::from_text("First\nSecond\nThird\nFourth\nFifth\nCaption");
+        // Six 18 pt lines, 4 pt after the caption and a 28 pt row leave 6 pt for the table's margin.
+        doc.last_section.page_h = doc.last_section.margin_top + 146.0 + doc.last_section.margin_bottom;
+        doc.format_paragraphs(&Pos::body(0, 0), &Pos::body(5, 0), &|p| {
+            p.line_spacing = Some(LineSpacing::Exactly(18.0));
+            p.space_before = Some(0.0);
+            p.space_after = Some(0.0);
+        })
+        .unwrap();
+        doc.format_paragraphs(&Pos::body(5, 0), &Pos::body(5, 0), &|p| {
+            p.keep_next = Some(true);
+            p.space_after = Some(4.0);
+        })
+        .unwrap();
+        let mut table = Table::new(1, 1, 468.0);
+        table.props.space_before = space;
+        table.rows[0].props.height_rule = HeightRule::Exact;
+        table.rows[0].props.height = Some(28.0);
+        doc.insert_block(StoryRef::Body, &Path::top(6), Block::Table(table)).unwrap();
+        let layout = lay(&doc);
+        let page = &layout.pages[expected_page];
+        assert!(page.items.iter().any(|it| matches!(it, Placed::Lines { path, .. } if *path == Path::top(5))), "caption, {space:?}");
+        assert!(page.items.iter().any(|it| matches!(it, Placed::Cell { row: 0, .. })), "first row, {space:?}");
+    }
+}
+
 /// Before Word 2013 layout (compatibility mode 15, measured in Word for Mac in modes 12 and 14) a
 /// row split across pages divides its cells' text at any line, the repeated header row may stay
 /// alone at the foot of a page, and a caption kept with the table keeps with the header row only.
@@ -23711,6 +23965,120 @@ fn body_text_wraps_around_a_page_anchored_text_frame() {
     let next = caret_after("notBeside", 720.0);
     assert_eq!(next.page, 1, "text after a frame that fills the page starts on the next page: {next:?}");
     assert!(next.top < 172.0, "text on the next page starts at its top: {}", next.top);
+}
+
+/// A page-anchored body frame with no width fits its text before right alignment.
+#[test]
+fn a_right_aligned_widthless_body_frame_fits_its_text() {
+    use wordcraft_doc::props::TextFrame;
+
+    crate::test_fonts();
+    let mut d = Document::from_text("Unframed\nImplicit\nExplicit\nFixed\nIn the flow");
+    d.last_section.page_w = 432.0;
+    d.last_section.page_h = 600.0;
+    (d.last_section.margin_left, d.last_section.margin_right) = (36.0, 36.0);
+    let page_frame = TextFrame { h_anchor: "page".into(), v_anchor: "page".into(), wrap: "none".into(), ..Default::default() };
+    for (block, frame) in [
+        (1, TextFrame { x_align: Some("right".into()), y: 110.0, ..page_frame.clone() }),
+        (2, TextFrame { x_align: Some("right".into()), y: 155.0, w: Some(80.0), ..page_frame.clone() }),
+        (3, TextFrame { x: 340.0, y: 205.0, w: Some(80.0), ..page_frame.clone() }),
+        (4, TextFrame { wrap: "around".into(), ..page_frame }),
+    ] {
+        d.para_mut(StoryRef::Body, &Path::top(block)).unwrap().props.frame = Some(frame);
+    }
+
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 1);
+    let caret = |block, off| l.caret(&Pos::body(block, off)).unwrap();
+    let near = |value: f32, expected: f32| assert!((value - expected).abs() < 0.5, "{value} should be near {expected}");
+    let implicit = caret(1, 0);
+    near(implicit.top, 110.0);
+    near(caret(1, "Implicit".len()).x, 432.0);
+    assert!(implicit.x > 372.0, "the short frame starts near the right edge: {implicit:?}");
+
+    let explicit = caret(2, 0);
+    near(explicit.x, 352.0);
+    near(explicit.top, 155.0);
+    let fixed = caret(3, 0);
+    near(fixed.x, 340.0);
+    near(fixed.top, 205.0);
+    let first = caret(0, 0);
+    let flowing = caret(4, 0);
+    near(first.x, 36.0);
+    near(flowing.x, first.x);
+    assert!(flowing.top > first.top && flowing.top < implicit.top, "the unpositioned frame stays in the body flow: {flowing:?}");
+}
+
+fn right_aligned_widthless_body_frame(text: &str, first_indent: f32, spacing: Option<f32>) -> DocLayout {
+    use wordcraft_doc::props::TextFrame;
+
+    crate::test_fonts();
+    let mut d = Document::from_text(text);
+    d.last_section.page_w = 432.0;
+    (d.last_section.margin_left, d.last_section.margin_right) = (36.0, 36.0);
+    let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.bidi = Some(false);
+    p.props.indent_first = Some(first_indent);
+    p.runs[0].props.spacing = spacing;
+    p.props.frame = Some(TextFrame {
+        h_anchor: "page".into(),
+        v_anchor: "page".into(),
+        x_align: Some("right".into()),
+        y: 110.0,
+        wrap: "none".into(),
+        ..Default::default()
+    });
+    lay(&d)
+}
+
+fn widthless_body_frame_geometry(l: &DocLayout) -> (&crate::para::ParaLayout, f32) {
+    l.pages[0]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Placed::Lines { path, para, x, .. } if *path == Path::top(0) => Some((para.as_ref(), *x)),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_widthless_body_frame_keeps_a_positive_first_line_indent_without_wrapping() {
+    let text = "alpha beta";
+    let l = right_aligned_widthless_body_frame(text, 36.0, None);
+    let start = l.caret(&Pos::body(0, 0)).unwrap();
+    let end = l.caret(&Pos::body(0, text.len())).unwrap();
+    let (_, frame_x) = widthless_body_frame_geometry(&l);
+    assert!((start.top - 110.0).abs() < 0.5, "{start:?}");
+    assert!((start.x - frame_x - 36.0).abs() < 0.5, "the first line keeps its indent: {start:?}");
+    assert!((end.top - start.top).abs() < 0.5, "the indent must leave room for both words: {start:?} to {end:?}");
+    assert!((end.x - 432.0).abs() < 0.5, "the text still reaches the right page edge: {end:?}");
+}
+
+#[test]
+fn a_widthless_body_frame_fits_the_visual_extent_of_a_mixed_bidi_line() {
+    let l = right_aligned_widthless_body_frame("abc אבג", 0.0, None);
+    let (para, x) = widthless_body_frame_geometry(&l);
+    assert_eq!(para.lines.len(), 1, "both runs fit on the same line");
+    let line = &para.lines[0];
+    assert!(line.vis.iter().any(crate::para::VisCl::is_rtl));
+    assert!(line.visual_end_x() > line.end_x() + 1.0, "the logical end is inside the visual line");
+    assert!((x + line.visual_end_x() - 432.0).abs() < 0.5, "the visual right edge reaches the page edge");
+}
+
+#[test]
+fn a_widthless_body_frame_measures_both_ends_of_a_negative_advance() {
+    for (spacing, negative) in [(None, false), (Some(-30.0), true)] {
+        // A single RTL letter in an LTR paragraph takes the visual-cluster measurement path.
+        let l = right_aligned_widthless_body_frame("ש", 0.0, spacing);
+        let (para, x) = widthless_body_frame_geometry(&l);
+        assert_eq!(para.lines.len(), 1);
+        let [cluster] = para.lines[0].vis.as_slice() else { panic!("expected one visual cluster") };
+        assert!(cluster.is_rtl() && cluster.w.abs() > 1.0);
+        assert_eq!(cluster.w < 0.0, negative, "cluster advance with spacing {spacing:?}");
+        let width = l.pages[0].w - x;
+        assert!((width - cluster.w.abs()).abs() < 0.5, "the frame width {width} should span the advance {}", cluster.w);
+    }
 }
 
 /// A page-anchored text frame is not content above the paragraph after it: a paragraph with a

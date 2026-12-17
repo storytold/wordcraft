@@ -1,7 +1,7 @@
 use super::ctx::{Ctx, Joining, page_anchored};
 use super::floats::{
-    AnchoredFloat, AreaKind, ObjFrame, ObjectPlacement, WrapArea, align_in, drawn_size, float_rect, floating, left_out_objects, place_objects,
-    rel_exclusions, wrap_area,
+    AnchoredFloat, AreaKind, ObjFrame, ObjectPlacement, WrapArea, align_in, drawing_wrap, drawn_size, float_rect, floating, left_out_objects,
+    place_objects, rel_exclusions, wrap_area,
 };
 use super::flow::again;
 use super::page::{PageFrame, margin_y};
@@ -365,7 +365,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                         legacy_reach.extend(legacy_reach_of(float, r));
                     } else {
                         let outline = ctx.wrap_outline(o, (r.w, r.h));
-                        excl.extend(wrap_area(r, float, outline.as_deref().map(Vec::as_slice)));
+                        excl.extend(wrap_area(r, &drawing_wrap(ctx.doc, float), outline.as_deref().map(Vec::as_slice)));
                     }
                     floats.insert(oi, AnchoredFloat::new(r));
                 }
@@ -475,11 +475,31 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
 }
 
 /// The width a text frame without one takes: its widest line, with the paragraph's indents.
-fn natural_width(pl: &ParaLayout) -> f32 {
-    let widest = (0..pl.lines.len())
-        .filter_map(|li| {
-            let l = pl.lines.get(li)?;
-            Some((pl.x_of(li, l.stop)? - pl.x_of(li, l.start)?).abs())
+pub(crate) fn natural_width(pl: &ParaLayout) -> f32 {
+    let widest = pl
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(li, line)| {
+            let text = if line.vis.is_empty() {
+                pl.x_of(li, line.start).zip(pl.x_of(li, line.stop)).map_or(0.0, |(start, end)| (end - start).abs())
+            } else {
+                // A logical end caret can sit inside the visual line when its last run reverses.
+                let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+                for cluster in &line.vis {
+                    let end = cluster.x + cluster.w;
+                    left = left.min(cluster.x.min(end));
+                    right = right.max(cluster.x.max(end));
+                }
+                if let Some((_, _, width)) = line.hyphen {
+                    let x = line.hyphen_x(width);
+                    left = left.min(x);
+                    right = right.max(x + width);
+                }
+                right - left
+            };
+            // The first line reserves this room again when laid out at the smaller width.
+            text + if li == 0 { pl.rp.indent_first.max(0.0) } else { 0.0 }
         })
         .fold(0.0f32, f32::max);
     widest + pl.rp.indent_left.max(0.0) + pl.rp.indent_right.max(0.0)
