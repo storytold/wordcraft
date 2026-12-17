@@ -301,6 +301,48 @@ fn numeric_pictures_read_formatted_amounts() {
 }
 
 #[test]
+fn numeric_pictures_preserve_recipient_units_and_labels() {
+    let cases = [
+        ("12 kg", "12 kg"),
+        ("12  Kg", "12  Kg"),
+        ("12\u{a0}KG", "12\u{a0}KG"),
+        ("1,234.5 kg", "1,234.5 kg"),
+        ("LOT 12", "LOT 12"),
+        ("12 e", "12 e"),
+        ("USD 12", "USD 12"),
+        ("12 zł", "12 zł"),
+        ("1,2", "1,2"),
+        ("12.346", "12.35"),
+        ("1,234.5", "1234.50"),
+        ("$1,234.5", "1234.50"),
+        ("(B/. 1,234.5)", "-1234.50"),
+        ("1.25E+2", "125.00"),
+        ("1,234e2", "123400.00"),
+        ("12%", "12%"),
+        ("", ""),
+    ];
+    let rows: Vec<_> = cases.iter().map(|(raw, _)| json!({"Amount": raw})).collect();
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"rows": rows})).unwrap();
+    s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+    s.run("insert.field", &json!({"instr": "MERGEFIELD Amount", "result": ""})).unwrap();
+    s.run("text.insert", &json!({"text": "|"})).unwrap();
+    s.run("insert.field", &json!({"instr": r#"MERGEFIELD Amount \# "0.00""#, "result": ""})).unwrap();
+
+    let expected: Vec<_> = cases.iter().map(|(raw, pictured)| format!("{raw}|{pictured}")).collect();
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    for (i, record) in expected.iter().enumerate() {
+        assert_eq!(s.doc.plain_text(StoryRef::Body), *record, "record {}", i + 1);
+        if i + 1 < expected.len() {
+            s.run("mailings.next", &json!({})).unwrap();
+        }
+    }
+    let result = s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(result["records"], cases.len());
+    assert_eq!(s.doc.plain_text(StoryRef::Body), expected.join("\n"));
+}
+
+#[test]
 fn merge_fields_match_spaces_and_underscores_in_recipient_headers() {
     let mut s = Session::new(Document::new());
     s.run("mailings.recipients", &json!({"csv": "First Name,last_name\nAda,Lovelace"})).unwrap();
@@ -359,6 +401,29 @@ fn rule_conditions_apply_the_tested_fields_numeric_picture() {
     }
     s.run("mailings.preview", &json!({"value": true})).unwrap();
     assert_eq!(s.doc.plain_text(StoryRef::Body), "rounded more");
+}
+
+#[test]
+fn pictured_merge_rules_distinguish_recipient_units_from_numbers() {
+    let mut s = Session::new(Document::new());
+    let rows = [json!({"Amount": "12 kg", "Label": "parcel"}), json!({"Amount": "12", "Label": "invoice"})];
+    s.run("mailings.recipients", &json!({"rows": rows})).unwrap();
+    s.run("mailings.start", &json!({"kind": "directory"})).unwrap();
+    for instr in [
+        r#"IF { MERGEFIELD Amount \# "0.00" } = "12 kg" "units:" "other:""#,
+        r#"SKIPIF { MERGEFIELD Amount \# "0.00" } = "12.00""#,
+        "MERGEFIELD Label",
+    ] {
+        s.run("insert.field", &json!({"instr": instr, "result": ""})).unwrap();
+    }
+    s.run("mailings.preview", &json!({"value": true})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "units:parcel");
+    s.run("mailings.next", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "other:invoice");
+
+    let result = s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(result["records"], 1);
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "units:parcel");
 }
 
 #[test]
