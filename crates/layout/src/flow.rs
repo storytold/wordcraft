@@ -1764,7 +1764,7 @@ fn chain_room(
                             // Measured with the look-ahead's counters (a list that started over
                             // at a section break), the live ones put back after.
                             let live = std::mem::replace(&mut ctx.counters, counters.clone());
-                            let need = table_start_need(ctx, t, block, width);
+                            let need = table_start_need(ctx, t, block, width, limit);
                             ctx.counters = live;
                             ctx.chain_table = Some((block, width.to_bits(), counters.clone(), (ctx.eq_count, ctx.fields.page_key()), need));
                             need
