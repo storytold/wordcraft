@@ -1880,11 +1880,54 @@ fn assert_all_revision_refs_valid(doc: &Document, label: &str) -> usize {
     count
 }
 
-/// #8129: Accept All / Reject All must not invalidate revision references that survive in
-/// preserved annotation properties (e.g., a Ruby guide in a header story carrying a Format record
-/// into the document's own revision table).
+/// #10736: metadata describes the appearance of a label or control, not a removable text range.
 #[test]
-fn accept_and_reject_all_keep_surviving_header_ruby_revision_valid() {
+fn bulk_resolution_reaches_table_controls_and_numbering_levels() {
+    use std::sync::Arc;
+    use wordcraft_doc::{
+        Block, CharProps, ContentControl, ControlKind, Revision, RevisionKind,
+        numbering::{AbstractNum, Level, Num},
+        props::PropChange,
+        table::Table,
+    };
+
+    let mut doc = Document::from_text("Body");
+    for kind in [RevisionKind::Format, RevisionKind::Insert, RevisionKind::Delete] {
+        doc.revisions.push(Revision::new(kind, "Editor", ""));
+    }
+    let old = CharProps { bold: Some(true), ..Default::default() };
+    let current = CharProps { italic: Some(true), ins: Some(1), del: Some(2), fmt_change: PropChange::boxed(0, old.clone()), ..Default::default() };
+    let mut control = ContentControl::new(ControlKind::RichText);
+    control.run_props = Some(current.clone());
+    let mut table = Table::new(1, 1, 240.0);
+    table.controls.open.push(control.clone());
+    table.rows[0].controls.open.push(control.clone());
+    table.rows[0].cells[0].controls.open.push(control);
+    doc.body.push(Arc::new(Block::Table(table)));
+    let level = Level { chr: current, ..Default::default() };
+    let numbering = Arc::make_mut(&mut doc.numbering);
+    numbering.abstracts.push(AbstractNum { id: 1, levels: vec![level.clone()], ..Default::default() });
+    numbering.nums.push(Num { id: 1, abstract_id: 1, level_overrides: vec![(0, level)], ..Default::default() });
+
+    for (cmd, want) in [("review.acceptAll", CharProps { italic: Some(true), ..Default::default() }), ("review.rejectAll", old)] {
+        let mut s = Session::new(doc.clone());
+        s.run(cmd, &json!({})).unwrap();
+        let t = s.doc.body[1].as_table().unwrap();
+        for wrap in [&t.controls, &t.rows[0].controls, &t.rows[0].cells[0].controls] {
+            assert_eq!(wrap.open[0].run_props.as_ref(), Some(&want), "{cmd}");
+        }
+        assert_eq!(s.doc.numbering.abstracts.last().unwrap().levels[0].chr, want, "{cmd}");
+        assert_eq!(s.doc.numbering.nums.last().unwrap().level_overrides[0].1.chr, want, "{cmd}");
+        assert!(s.doc.revisions.is_empty());
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc, doc, "{cmd}: one undo restores the metadata and revision table");
+    }
+}
+
+/// #8129, #10736: Compare keeps the header's own revision. Bulk review resolves
+/// the guide formatting as well as the body edit, leaving no stale references.
+#[test]
+fn accept_and_reject_all_resolve_header_ruby_formatting() {
     use wordcraft_doc::{
         CharProps, InlineObject, Paragraph, PartKind, Revision, RevisionKind, StoryRef, para::RubyAlign, para_block, props::PropChange,
     };
@@ -1920,24 +1963,25 @@ fn accept_and_reject_all_keep_surviving_header_ruby_revision_valid() {
         let mut s = Session::new(compared.doc.clone());
         s.run(cmd, &json!({})).unwrap();
         assert_eq!(s.doc.plain_text(StoryRef::Body), want_body, "{cmd}: body endpoint");
-        let surviving = assert_all_revision_refs_valid(&s.doc, cmd);
-        assert_eq!(surviving, 1, "{cmd}: header Ruby revision reference survives");
+        assert_eq!(assert_all_revision_refs_valid(&s.doc, cmd), 0);
+        assert!(s.doc.revisions.is_empty());
         let header = s.doc.parts.get(&header_id).expect("header preserved");
         let hp = header.blocks[0].as_para().expect("header paragraph");
         let InlineObject::Ruby { props, .. } = &hp.objects[0] else { panic!("expected Ruby") };
-        let rev_idx = props.fmt_change.as_ref().expect("Ruby fmt_change preserved").rev;
-        let rev = &s.doc.revisions[rev_idx as usize];
+        assert_eq!(props.bold, (cmd == "review.acceptAll").then_some(true));
+        s.run("edit.undo", &json!({})).unwrap();
+        let rev = &s.doc.revisions[4];
         assert_eq!(rev.kind, RevisionKind::Format);
         assert_eq!(rev.author, "HeaderOwner");
         assert_eq!(rev.date, "2026-11-29T00:00:00Z");
+        assert_eq!(s.doc, compared.doc);
     }
 }
 
-/// #8129: Surviving revision references across footer, footnote, comment, and text-box stories
-/// (including shared indices and ContentControl run_props) remain valid and compacted after both
-/// Accept All and Reject All, and repeated resolution is idempotent.
+/// #10736: shared revision ids in footer, footnote, comment and text-box
+/// properties resolve everywhere, and repeating the command is a no-op.
 #[test]
-fn accept_and_reject_all_keep_surviving_refs_across_other_stories() {
+fn accept_and_reject_all_resolve_payloads_across_other_stories() {
     use wordcraft_doc::{
         CharProps, Comment, ContentControl, ControlKind, InlineObject, Paragraph, PartKind, Revision, RevisionKind, StoryRef,
         para::{NoteKind, RubyAlign, ShapeKind},
@@ -1957,7 +2001,7 @@ fn accept_and_reject_all_keep_surviving_refs_across_other_stories() {
     };
 
     let mut doc = Document::from_text("");
-    // Indices 0..=7; only 2 (Footer/TextBox) and 5 (Footnote/Comment) survive resolution.
+    // Indices 0..=7; the guides and control share ids 2 and 5.
     doc.revisions.push(Revision::new(RevisionKind::Insert, "Unused0", "2026-11-20T00:00:00Z"));
     doc.revisions.push(Revision::new(RevisionKind::Delete, "Unused1", "2026-11-21T00:00:00Z"));
     doc.revisions.push(Revision::new(RevisionKind::Format, "FooterOwner", "2026-11-22T00:00:00Z"));
@@ -1987,6 +2031,21 @@ fn accept_and_reject_all_keep_surviving_refs_across_other_stories() {
     comment_para.insert_object(0, make_ruby(5), &CharProps::default()).unwrap();
     let comment_id = doc.add_part(PartKind::Comment, vec![para_block(comment_para)]);
     doc.comments.insert(1, Comment { author: "Alice".into(), part: comment_id, ..Default::default() });
+
+    let group = InlineObject::Group {
+        w: 12.0,
+        h: 12.0,
+        ch_w: 12.0,
+        ch_h: 12.0,
+        float: Default::default(),
+        canvas: None,
+        children: vec![wordcraft_doc::para::GroupChild { x: 0.0, y: 0.0, obj: make_ruby(2) }],
+    };
+    let mut grouped = Paragraph::new();
+    grouped.insert_object(0, group, &CharProps::default()).unwrap();
+    let blocks = vec![para_block(grouped)];
+    doc.endnote_separators.continuation_notice = Some(blocks.clone());
+    doc.glossary.push(wordcraft_doc::BuildingBlock { blocks, ..Default::default() });
 
     let body_p = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
     body_p.insert_text(body_p.len(), "Revised", &CharProps { ins: Some(6), ..Default::default() }).unwrap();
@@ -2020,14 +2079,14 @@ fn accept_and_reject_all_keep_surviving_refs_across_other_stories() {
         .unwrap();
     body_p.insert_object(0, InlineObject::CommentStart { id: 1 }, &CharProps::default()).unwrap();
     body_p.insert_object(body_p.len(), InlineObject::CommentEnd { id: 1 }, &CharProps::default()).unwrap();
-    assert_eq!(assert_all_revision_refs_valid(&doc, "before resolution"), 6);
+    assert_eq!(assert_all_revision_refs_valid(&doc, "before resolution"), 8);
 
     for (cmd, want_body) in [("review.acceptAll", "Revised body."), ("review.rejectAll", "Original body.")] {
         let mut s = Session::new(doc.clone());
         s.run(cmd, &json!({})).unwrap();
         assert_eq!(s.doc.plain_text(StoryRef::Body), want_body, "{cmd}: body endpoint");
-        assert_eq!(assert_all_revision_refs_valid(&s.doc, cmd), 4, "{cmd}: 4 surviving references");
-        assert_eq!(s.doc.revisions.len(), 2, "{cmd}: compacted to 2 distinct referenced revisions");
+        assert_eq!(assert_all_revision_refs_valid(&s.doc, cmd), 0);
+        assert!(s.doc.revisions.is_empty());
 
         let InlineObject::Ruby { props: footer_props, .. } = &s.doc.parts[&footer_id].blocks[0].as_para().unwrap().objects[0] else {
             panic!("expected footer Ruby");
@@ -2042,15 +2101,16 @@ fn accept_and_reject_all_keep_surviving_refs_across_other_stories() {
             panic!("expected comment Ruby");
         };
 
-        let footer_rev = footer_props.fmt_change.as_ref().unwrap().rev;
-        let tb_rev = tb_props.fmt_change.as_ref().unwrap().rev;
-        let fn_rev = fn_ctl.run_props.as_ref().unwrap().fmt_change.as_ref().unwrap().rev;
-        let cm_rev = cm_props.fmt_change.as_ref().unwrap().rev;
-
-        assert_eq!(footer_rev, tb_rev, "{cmd}: shared index preserved across footer and textbox");
-        assert_eq!(fn_rev, cm_rev, "{cmd}: shared index preserved across footnote and comment");
-        assert_eq!(s.doc.revisions[footer_rev as usize].author, "FooterOwner");
-        assert_eq!(s.doc.revisions[fn_rev as usize].author, "FootnoteOwner");
+        let want = (cmd == "review.acceptAll").then_some(true);
+        assert_eq!(footer_props.bold, want);
+        assert_eq!(tb_props.bold, want);
+        assert_eq!(cm_props.bold, want);
+        assert_eq!(fn_ctl.run_props.as_ref().unwrap().italic, want);
+        for blocks in [&s.doc.glossary[0].blocks, s.doc.endnote_separators.continuation_notice.as_ref().unwrap()] {
+            let InlineObject::Group { children, .. } = &blocks[0].as_para().unwrap().objects[0] else { panic!("expected group") };
+            let InlineObject::Ruby { props, .. } = &children[0].obj else { panic!("expected grouped Ruby") };
+            assert_eq!(props.bold, want);
+        }
 
         // Second pass must be idempotent.
         let after_first = s.doc.clone();
@@ -2139,6 +2199,7 @@ fn accept_and_reject_all_reach_fixed_point_with_buried_rev_in_invalid_outer_chan
             panic!("expected Ruby");
         };
         assert!(props.fmt_change.is_none(), "{cmd} sole: invalid outer fmt_change discarded");
+        assert_eq!(props.bold, Some(true), "an invalid snapshot cannot supply formatting");
 
         let after_first = s.doc.clone();
         s.run(cmd, &json!({})).unwrap();
@@ -2172,6 +2233,11 @@ fn accept_and_reject_all_reach_fixed_point_with_buried_rev_in_invalid_outer_chan
         ),
         ..Default::default()
     };
+    // Style defaults still need compaction (#8129). Share both ids with resolved
+    // guides to check that resolving an owner never discards another owner's record.
+    let styles = std::sync::Arc::make_mut(&mut mixed_doc.styles);
+    styles.default_chr = nested_invalid.clone();
+    styles.default_para.fmt_change = PropChange::boxed(3, Default::default());
     hdr_mixed.insert_object(0, make_ruby(outer_invalid), &CharProps::default()).unwrap();
     hdr_mixed.insert_object(hdr_mixed.len(), make_ruby(nested_invalid), &CharProps::default()).unwrap();
     let hdr_mixed_id = mixed_doc.add_part(PartKind::Header, vec![para_block(hdr_mixed)]);
@@ -2202,10 +2268,11 @@ fn accept_and_reject_all_reach_fixed_point_with_buried_rev_in_invalid_outer_chan
             panic!("expected footer Ruby");
         };
         assert!(p0.fmt_change.is_none(), "{cmd} mixed: invalid outer discarded");
-        let p1_outer = p1.fmt_change.as_ref().expect("valid outer retained");
+        assert!(p1.fmt_change.is_none() && pf.fmt_change.is_none(), "{cmd}: both guides resolved");
+        let p1_outer = s.doc.styles.default_chr.fmt_change.as_ref().expect("valid outer retained");
         assert_eq!(s.doc.revisions[p1_outer.rev as usize].author, "KeptOuter");
         assert!(p1_outer.old.fmt_change.is_none(), "{cmd} mixed: invalid middle and buried inner discarded");
-        let pf_outer = pf.fmt_change.as_ref().expect("valid footer ref retained");
+        let pf_outer = s.doc.styles.default_para.fmt_change.as_ref().expect("valid paragraph ref retained");
         assert_eq!(s.doc.revisions[pf_outer.rev as usize].author, "KeptOther");
 
         let after_first = s.doc.clone();

@@ -446,9 +446,8 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
             resolve_loose_blocks(blocks, resolution)?;
         }
     }
-    // Keep revision entries still referenced by surviving stories or metadata (e.g., Ruby or
-    // content-control run properties) and compact/remap the table; clear it directly when none
-    // survive.
+    resolve_metadata(&mut s.doc, accept);
+    // Compact references still needed elsewhere, such as in style defaults.
     retain_referenced_revisions(&mut s.doc);
     s.clamp_selection();
     sel_result(s)
@@ -643,89 +642,135 @@ fn remap_cell_props(mut c: &mut wordcraft_doc::props::CellProps, remap: &[Option
     changed
 }
 
-fn collect_leaf_object(obj: &InlineObject, f: &mut impl FnMut(u32) -> bool) {
-    match obj {
-        InlineObject::Ruby { props, .. } => collect_char(props, f),
-        InlineObject::ControlStart { control } => {
-            if let Some(rp) = &control.run_props {
-                collect_char(rp, f);
-            }
-        }
-        _ => {}
-    }
+fn revised(c: &wordcraft_doc::CharProps) -> bool {
+    c.ins.is_some() || c.del.is_some() || c.fmt_change.is_some()
 }
 
-fn collect_object(obj: &InlineObject, f: &mut impl FnMut(u32) -> bool) {
-    let InlineObject::Group { children, .. } = obj else {
-        collect_leaf_object(obj, f);
-        return;
-    };
+/// Check before making a shared paragraph writable, including inside drawing groups.
+fn revised_object(obj: &InlineObject) -> bool {
     let mut stack = Vec::new();
-    let mut cur = children.as_slice();
-    loop {
-        for ch in cur {
-            match &ch.obj {
-                InlineObject::Group { children: inner, .. } => {
-                    if !inner.is_empty() {
-                        stack.push(inner.as_slice());
+    let mut next = Some(obj);
+    while let Some(item) = next {
+        match item {
+            InlineObject::Ruby { props, .. } if revised(props) => return true,
+            InlineObject::ControlStart { control } if control.run_props.as_ref().is_some_and(revised) => return true,
+            InlineObject::Group { children, .. } => stack.extend(children.iter().map(|ch| &ch.obj)),
+            _ => {}
+        }
+        next = stack.pop();
+    }
+    false
+}
+
+/// A label, guide or control's character properties describe appearance. They
+/// have no text range to delete. Only the enclosing run can remove the object.
+struct Metadata<'a> {
+    accept: bool,
+    revisions: &'a [wordcraft_doc::Revision],
+}
+
+impl Metadata<'_> {
+    fn resolve(&self, c: &mut wordcraft_doc::CharProps) {
+        c.ins = None;
+        c.del = None;
+        // Never restore a snapshot whose revision is missing or of the wrong kind.
+        let valid =
+            c.fmt_change.as_ref().and_then(|ch| self.revisions.get(ch.rev as usize)).is_some_and(|r| r.kind == wordcraft_doc::RevisionKind::Format);
+        fmt_revisions::resolve_char(c, self.accept || !valid);
+    }
+
+    fn objects(&self, objects: &mut [InlineObject]) {
+        let mut stack = Vec::new();
+        for obj in objects {
+            let mut next = Some(obj);
+            while let Some(item) = next {
+                match item {
+                    InlineObject::Ruby { props, .. } => self.resolve(props),
+                    InlineObject::ControlStart { control } => {
+                        if let Some(props) = &mut control.run_props {
+                            self.resolve(props);
+                        }
+                    }
+                    InlineObject::Group { children, .. } => stack.extend(children.iter_mut().map(|ch| &mut ch.obj)),
+                    _ => {}
+                }
+                next = stack.pop();
+            }
+        }
+    }
+
+    fn controls(&self, wrap: &mut wordcraft_doc::ControlWrap) {
+        for c in &mut wrap.open {
+            if let Some(props) = &mut c.run_props {
+                self.resolve(props);
+            }
+        }
+    }
+
+    fn blocks(&self, blocks: &mut wordcraft_doc::Blocks) {
+        use wordcraft_doc::Block;
+        let mut stack = Vec::new();
+        let mut current = blocks;
+        loop {
+            for b in current {
+                if let Block::Para(p) = b.as_ref()
+                    && !p.objects.iter().any(revised_object)
+                {
+                    continue;
+                }
+                match std::sync::Arc::make_mut(b) {
+                    Block::Para(p) => {
+                        self.objects(&mut p.objects);
+                        p.touch();
+                    }
+                    Block::Table(t) => {
+                        self.controls(&mut t.controls);
+                        for row in &mut t.rows {
+                            self.controls(&mut row.controls);
+                            for cell in &mut row.cells {
+                                self.controls(&mut cell.controls);
+                                stack.push(&mut cell.blocks);
+                            }
+                        }
                     }
                 }
-                other => collect_leaf_object(other, f),
+            }
+            let Some(next) = stack.pop() else { break };
+            current = next;
+        }
+    }
+}
+
+fn resolve_metadata(doc: &mut wordcraft_doc::Document, accept: bool) {
+    let meta = Metadata { accept, revisions: &doc.revisions };
+    meta.blocks(&mut doc.body);
+    for part in doc.parts.values_mut() {
+        meta.blocks(&mut part.blocks);
+    }
+    for sep in [&mut doc.footnote_separators, &mut doc.endnote_separators] {
+        for blocks in [&mut sep.separator, &mut sep.continuation_separator, &mut sep.continuation_notice].into_iter().flatten() {
+            meta.blocks(blocks);
+        }
+    }
+    for bb in &mut doc.glossary {
+        meta.blocks(&mut bb.blocks);
+    }
+    let numbering = &doc.numbering;
+    if numbering.abstracts.iter().any(|a| a.levels.iter().any(|l| revised(&l.chr)))
+        || numbering.nums.iter().any(|n| n.level_overrides.iter().any(|(_, l)| revised(&l.chr)))
+    {
+        let numbering = std::sync::Arc::make_mut(&mut doc.numbering);
+        for abs in &mut numbering.abstracts {
+            for lvl in &mut abs.levels {
+                meta.resolve(&mut lvl.chr);
             }
         }
-        let Some(next) = stack.pop() else { break };
-        cur = next;
-    }
-}
-
-fn remap_leaf_object(obj: &mut InlineObject, remap: &[Option<u32>]) -> bool {
-    match obj {
-        InlineObject::Ruby { props, .. } => remap_char(props, remap),
-        InlineObject::ControlStart { control } => control.run_props.as_mut().is_some_and(|rp| remap_char(rp, remap)),
-        _ => false,
-    }
-}
-
-fn remap_object(obj: &mut InlineObject, remap: &[Option<u32>]) -> bool {
-    let InlineObject::Group { children, .. } = obj else {
-        return remap_leaf_object(obj, remap);
-    };
-    let mut changed = false;
-    let mut stack = Vec::new();
-    let mut cur = children.as_mut_slice();
-    loop {
-        for ch in cur {
-            match &mut ch.obj {
-                InlineObject::Group { children: inner, .. } => {
-                    if !inner.is_empty() {
-                        stack.push(inner.as_mut_slice());
-                    }
-                }
-                other => changed |= remap_leaf_object(other, remap),
+        for num in &mut numbering.nums {
+            for (_, lvl) in &mut num.level_overrides {
+                meta.resolve(&mut lvl.chr);
             }
         }
-        let Some(next) = stack.pop() else { break };
-        cur = next;
     }
-    changed
-}
-
-fn collect_controls(wrap: &wordcraft_doc::ControlWrap, f: &mut impl FnMut(u32) -> bool) {
-    for c in &wrap.open {
-        if let Some(rp) = &c.run_props {
-            collect_char(rp, f);
-        }
-    }
-}
-
-fn remap_controls(wrap: &mut wordcraft_doc::ControlWrap, remap: &[Option<u32>]) -> bool {
-    let mut changed = false;
-    for c in &mut wrap.open {
-        if let Some(rp) = &mut c.run_props {
-            changed |= remap_char(rp, remap);
-        }
-    }
-    changed
 }
 
 fn collect_para(p: &Paragraph, f: &mut impl FnMut(u32) -> bool) {
@@ -737,9 +782,6 @@ fn collect_para(p: &Paragraph, f: &mut impl FnMut(u32) -> bool) {
     if let Some(sec) = p.section.as_deref() {
         collect_section(sec, f);
     }
-    for obj in &p.objects {
-        collect_object(obj, f);
-    }
 }
 
 fn collect_table(table: &wordcraft_doc::table::Table, f: &mut impl FnMut(u32) -> bool) {
@@ -747,13 +789,10 @@ fn collect_table(table: &wordcraft_doc::table::Table, f: &mut impl FnMut(u32) ->
     let mut cur = table;
     loop {
         collect_table_props(&cur.props, f);
-        collect_controls(&cur.controls, f);
         for row in &cur.rows {
             collect_row_props(&row.props, f);
-            collect_controls(&row.controls, f);
             for cell in &row.cells {
                 collect_cell_props(&cell.props, f);
-                collect_controls(&cell.controls, f);
                 for b in &cell.blocks {
                     match b.as_ref() {
                         wordcraft_doc::Block::Para(p) => collect_para(p, f),
@@ -808,22 +847,16 @@ fn remap_blocks(blocks: &mut wordcraft_doc::Blocks, remap: &[Option<u32>]) {
                 if let Some(sec) = p.section.as_deref_mut() {
                     changed |= remap_section(sec, remap);
                 }
-                for obj in &mut p.objects {
-                    changed |= remap_object(obj, remap);
-                }
                 if changed {
                     p.touch();
                 }
             }
             wordcraft_doc::Block::Table(t) => {
                 remap_table_props(&mut t.props, remap);
-                remap_controls(&mut t.controls, remap);
                 for row in &mut t.rows {
                     remap_row_props(&mut row.props, remap);
-                    remap_controls(&mut row.controls, remap);
                     for cell in &mut row.cells {
                         remap_cell_props(&mut cell.props, remap);
-                        remap_controls(&mut cell.controls, remap);
                         stack.extend(cell.blocks.iter_mut());
                     }
                 }
@@ -897,44 +930,6 @@ fn remap_styles(styles: &mut std::sync::Arc<wordcraft_doc::styles::StyleSheet>, 
     }
 }
 
-fn collect_numbering(numbering: &wordcraft_doc::numbering::Numbering, f: &mut impl FnMut(u32) -> bool) {
-    for abs in &numbering.abstracts {
-        for lvl in &abs.levels {
-            collect_char(&lvl.chr, f);
-        }
-    }
-    for num in &numbering.nums {
-        for (_, lvl) in &num.level_overrides {
-            collect_char(&lvl.chr, f);
-        }
-    }
-}
-
-fn remap_numbering(numbering: &mut std::sync::Arc<wordcraft_doc::numbering::Numbering>, remap: &[Option<u32>]) {
-    let mut needs = false;
-    collect_numbering(numbering, &mut |idx| {
-        let next = lookup_rev(idx, remap);
-        if next != Some(idx) {
-            needs = true;
-        }
-        next.is_some()
-    });
-    if !needs {
-        return;
-    }
-    let numbering = std::sync::Arc::make_mut(numbering);
-    for abs in &mut numbering.abstracts {
-        for lvl in &mut abs.levels {
-            remap_char(&mut lvl.chr, remap);
-        }
-    }
-    for num in &mut numbering.nums {
-        for (_, lvl) in &mut num.level_overrides {
-            remap_char(&mut lvl.chr, remap);
-        }
-    }
-}
-
 fn collect_doc_revisions(doc: &wordcraft_doc::Document, f: &mut impl FnMut(u32) -> bool) {
     collect_blocks(&doc.body, f);
     collect_section(&doc.last_section, f);
@@ -950,7 +945,6 @@ fn collect_doc_revisions(doc: &wordcraft_doc::Document, f: &mut impl FnMut(u32) 
         collect_blocks(&bb.blocks, f);
     }
     collect_styles(&doc.styles, f);
-    collect_numbering(&doc.numbering, f);
 }
 
 fn rewrite_doc_revisions(doc: &mut wordcraft_doc::Document, remap: &[Option<u32>]) {
@@ -968,7 +962,6 @@ fn rewrite_doc_revisions(doc: &mut wordcraft_doc::Document, remap: &[Option<u32>
         remap_blocks(&mut bb.blocks, remap);
     }
     remap_styles(&mut doc.styles, remap);
-    remap_numbering(&mut doc.numbering, remap);
 }
 
 /// Retain only revision entries still referenced by `doc`, compacting `doc.revisions` and remapping
