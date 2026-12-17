@@ -6023,8 +6023,9 @@ fn a_tracked_page_break_is_one_undo_step() {
 #[test]
 fn undo_right_after_enter_undoes_only_the_autocorrect() {
     let mut s = typed("hello\n");
-    assert_eq!(texts(&s), ["Hello", ""]);
+    let exact = |s: &Session| paras(s).into_iter().map(|p| p.0).collect::<Vec<_>>();
+    assert_eq!(exact(&s), ["Hello", ""]);
     run(&mut s, "edit.undo", json!({}));
-    assert_eq!(texts(&s), ["hello", ""]);
+    assert_eq!(exact(&s), ["hello", ""]);
     assert_eq!(s.sel.focus, Pos::body(1, 0));
 }
