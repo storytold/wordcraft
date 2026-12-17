@@ -1,4 +1,6 @@
-use super::{ArtifactType, Draw, GraphicKind, Node, TagKind};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use super::{ArtifactType, DocPath, Document, Draw, GraphicKind, Node, NonZeroU32, StoryRef, TableHeaderScope, Tag, TagGroup, TagKind, TagTree};
 
 /// A chart's or diagram's alt text: its own, else what it is ("chart", "diagram").
 pub(crate) fn graphic_alt(alt: &str, kind: GraphicKind) -> &str {
@@ -32,21 +34,288 @@ pub(crate) fn figure_alt(alt: &str, kind: Option<GraphicKind>) -> &str {
     }
 }
 
-/// A structure element being collected (one per paragraph, in reading order).
+/// A structure element being collected (one per paragraph or figure).
 pub(crate) struct TagEntry {
     pub(crate) kind: TagKind,
     pub(crate) children: Vec<Node>,
+    /// Paragraph `(story, path)` this entry belongs to, used to nest table cell entries under `Table`/`TR`/`TH` or `TD`.
+    pub(crate) source: Option<(StoryRef, DocPath)>,
+    /// Where it is first read: the page (in the order pages are drawn) and the place there of
+    /// the item it came from (`Page::reading`). The tree is in this order, not the drawing order.
+    pub(crate) at: (usize, usize),
 }
 
 /// What the content being drawn is, for tagging.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Role {
+pub(crate) enum Role<'a> {
     /// Paragraph content of the structure entry at this index.
     Para(usize),
     /// Header/footer, decorations: not part of the structure.
     Artifact(ArtifactType),
-    /// A floating picture (its own Figure).
-    Figure,
+    /// A figure (its own `Figure`), optionally anchored to `(story, path)`.
+    Figure(Option<(StoryRef, &'a DocPath)>),
+}
+
+enum StructNode {
+    Leaf(TagGroup),
+    Table(TableNode),
+}
+
+struct TableNode {
+    story: StoryRef,
+    path: DocPath,
+    /// The page (`TagEntry::at`) of the last entry put in it.
+    page: usize,
+    rows: Vec<RowNode>,
+}
+
+struct RowNode {
+    index: usize,
+    cells: Vec<CellNode>,
+}
+
+struct CellNode {
+    index: usize,
+    children: Vec<StructNode>,
+}
+
+/// Build the PDF structure tree, nesting table cell entries under `Table` -> `TR` -> `TH` / `TD`.
+pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
+    let mut roots = Vec::new();
+    for e in tags {
+        let group = (!e.children.is_empty()).then(|| TagGroup::with_children(e.kind, e.children));
+        match (e.source, group) {
+            // A blank cell still gets its TD/TH, so the row keeps every column's position.
+            (Some((story, path)), group) if path.0.len() >= 4 => insert_into_nodes(&mut roots, story, &path, e.at.0, group),
+            (_, Some(group)) => roots.push(StructNode::Leaf(group)),
+            _ => {}
+        }
+    }
+    // Where each later part of a table split across pages starts, in reading order: a part's row
+    // spans stop where the next part starts.
+    let mut parts = Parts::default();
+    part_starts(doc, &roots, false, &mut parts);
+    for later in parts.starts.values_mut() {
+        later.pop_front();
+    }
+    parts.seen.clear();
+    let mut tree = TagTree::new().with_lang(doc.styles.default_chr.lang.clone());
+    for node in roots {
+        tree.push(into_tag_group(doc, node, false, &mut parts));
+    }
+    tree
+}
+
+/// The parts of tables split across pages, met in reading order.
+#[derive(Default)]
+struct Parts {
+    /// The first body row of each part of each table.
+    starts: HashMap<(StoryRef, DocPath), VecDeque<usize>>,
+    /// Tables met so far: one met again is a later part, whose header rows are repeated.
+    seen: HashSet<(StoryRef, DocPath)>,
+}
+
+/// `copy`: inside a repeated header row, drawn whole again on a later page, so not a part.
+fn part_starts(doc: &Document, nodes: &[StructNode], copy: bool, parts: &mut Parts) {
+    for node in nodes {
+        let StructNode::Table(t) = node else { continue };
+        let key = (t.story, t.path.clone());
+        let later = !parts.seen.insert(key.clone());
+        // A part starts at its first body row: header rows repeat at the top of each page.
+        let header_rows = doc.table(t.story, &t.path).map_or(0, |dt| dt.rows.iter().take_while(|r| r.props.header).count());
+        if !copy {
+            let first = t.rows.iter().map(|r| r.index).find(|&i| i >= header_rows).or_else(|| t.rows.first().map(|r| r.index)).unwrap_or(0);
+            parts.starts.entry(key).or_default().push_back(first);
+        }
+        for r in &t.rows {
+            let copy = copy || (later && r.index < header_rows);
+            for c in &r.cells {
+                part_starts(doc, &c.children, copy, parts);
+            }
+        }
+    }
+}
+
+fn insert_into_nodes(mut nodes: &mut Vec<StructNode>, story: StoryRef, path: &DocPath, page: usize, group: Option<TagGroup>) {
+    let mut k = 0usize;
+    while k.saturating_add(3) < path.0.len() {
+        let Some(prefix) = path.0.get(..=k) else { break };
+        let Some(&row_raw) = path.0.get(k + 1) else { break };
+        let Some(&cell_raw) = path.0.get(k + 2) else { break };
+        let table_path = DocPath(prefix.to_vec());
+        let row_idx = row_raw as usize;
+        let cell_idx = cell_raw as usize;
+
+        // Rows continued on a later page go in a table of their own when something was read
+        // after the table's earlier rows (a footer or header link), so they are read after it,
+        // as a continued paragraph is (#8928).
+        let table_pos = nodes
+            .iter()
+            .rposition(|n| matches!(n, StructNode::Table(t) if t.story == story && t.path == table_path))
+            .filter(|&pos| pos + 1 == nodes.len() || matches!(nodes.get(pos), Some(StructNode::Table(t)) if t.page == page));
+        let table_pos = match table_pos {
+            Some(pos) => pos,
+            None => {
+                nodes.push(StructNode::Table(TableNode { story, path: table_path, page, rows: Vec::new() }));
+                nodes.len() - 1
+            }
+        };
+        let Some(StructNode::Table(table)) = nodes.get_mut(table_pos) else { return };
+        table.page = page;
+
+        let row_pos = match table.rows.binary_search_by_key(&row_idx, |r| r.index) {
+            Ok(pos) => pos,
+            Err(pos) => {
+                table.rows.insert(pos, RowNode { index: row_idx, cells: Vec::new() });
+                pos
+            }
+        };
+        let Some(row) = table.rows.get_mut(row_pos) else { return };
+
+        let cell_pos = match row.cells.binary_search_by_key(&cell_idx, |c| c.index) {
+            Ok(pos) => pos,
+            Err(pos) => {
+                row.cells.insert(pos, CellNode { index: cell_idx, children: Vec::new() });
+                pos
+            }
+        };
+        let Some(cell) = row.cells.get_mut(cell_pos) else { return };
+
+        nodes = &mut cell.children;
+        k = k.saturating_add(3);
+    }
+    if let Some(group) = group {
+        nodes.push(StructNode::Leaf(group));
+    }
+}
+
+/// `copy` as for [`part_starts`], which met the tables in this same order.
+fn into_tag_group(doc: &Document, node: StructNode, copy: bool, parts: &mut Parts) -> TagGroup {
+    match node {
+        StructNode::Leaf(g) => g,
+        StructNode::Table(t) => {
+            let doc_table = doc.table(t.story, &t.path);
+            // Only the unbroken run of header rows at the top of the table are headers, as layout
+            // counts them (`take_while(|r| r.props.header)`); a row marked as a header further down
+            // is a body row, so its cells get TD and not TH.
+            let header_rows = doc_table.map(|dt| dt.rows.iter().take_while(|r| r.props.header).count()).unwrap_or(0);
+            // A table continued on a later page is split (`insert_into_nodes`): a row span stops
+            // where the table's next part starts, but still reaches this part's last row, which the
+            // next part holds too when that row breaks across the page.
+            let key = (t.story, t.path.clone());
+            let later = !parts.seen.insert(key.clone());
+            let next = if copy { None } else { parts.starts.get_mut(&key).and_then(VecDeque::pop_front) };
+            let until = next.map(|first| t.rows.last().map_or(first, |r| first.max(r.index.saturating_add(1))));
+            let mut covered = HashMap::new();
+            let row_nodes = t
+                .rows
+                .into_iter()
+                .map(|r| {
+                    let is_header = r.index < header_rows;
+                    let room = until.map_or(u32::MAX, |u| u32::try_from(u.saturating_sub(r.index).max(1)).unwrap_or(u32::MAX));
+                    let cx = RowContext { doc, table: doc_table, index: r.index, is_header, room, copy: copy || (later && is_header) };
+                    let cell_nodes = build_row_cells(&cx, r, parts, &mut covered);
+                    Node::Group(TagGroup::with_children(Tag::TR, cell_nodes))
+                })
+                .collect();
+            TagGroup::with_children(Tag::Table, row_nodes)
+        }
+    }
+}
+
+struct RowContext<'a> {
+    doc: &'a Document,
+    table: Option<&'a wordcraft_doc::Table>,
+    index: usize,
+    is_header: bool,
+    room: u32,
+    copy: bool,
+}
+
+/// Build a row's `TH`/`TD` cells, filling empty cells for columns absent from this table part (such
+/// as cells that stayed on an earlier page when a row breaks across pages) so later cells keep
+/// their column positions.
+fn build_row_cells(cx: &RowContext<'_>, r: RowNode, parts: &mut Parts, covered: &mut HashMap<usize, usize>) -> Vec<Node> {
+    let Some(dr) = cx.table.and_then(|dt| dt.rows.get(cx.index)) else {
+        return r.cells.into_iter().map(|c| build_cell_node(cx, c.index, None, c.children, None, parts, covered)).collect();
+    };
+    let mut present = r.cells.into_iter().peekable();
+    let mut cell_nodes = Vec::with_capacity(dr.cells.len());
+    let mut grid_col = dr.first_grid();
+    for (ci, dc) in dr.cells.iter().enumerate() {
+        let span = dc.span();
+        if let Some(c) = present.next_if(|c| c.index == ci) {
+            cell_nodes.push(build_cell_node(cx, ci, Some(dc), c.children, Some(grid_col), parts, covered));
+        } else {
+            let is_covered = dc.props.vmerge == wordcraft_doc::props::VMerge::Continue
+                && (grid_col..grid_col.saturating_add(span)).all(|g| covered.get(&g).is_some_and(|&end| cx.index < end));
+            if !is_covered {
+                cell_nodes.push(build_cell_node(cx, ci, Some(dc), Vec::new(), Some(grid_col), parts, covered));
+            }
+        }
+        grid_col = grid_col.saturating_add(span);
+    }
+    for c in present {
+        cell_nodes.push(build_cell_node(cx, c.index, None, c.children, None, parts, covered));
+    }
+    cell_nodes
+}
+
+fn build_cell_node(
+    cx: &RowContext<'_>,
+    ci: usize,
+    doc_cell: Option<&wordcraft_doc::Cell>,
+    children: Vec<StructNode>,
+    grid_col: Option<usize>,
+    parts: &mut Parts,
+    covered: &mut HashMap<usize, usize>,
+) -> Node {
+    let span = doc_cell.map_or(1, wordcraft_doc::Cell::span);
+    let col_span = doc_cell.and_then(|_| NonZeroU32::new(span as u32)).filter(|n| n.get() > 1);
+    let row_span = cx.table.and_then(|dt| cell_row_span(dt, cx.index, ci)).map(|n| n.min(cx.room)).and_then(NonZeroU32::new).filter(|n| n.get() > 1);
+    if let (Some(g0), Some(rs)) = (grid_col, row_span) {
+        let end = cx.index.saturating_add(rs.get() as usize);
+        for g in g0..g0.saturating_add(span) {
+            covered.entry(g).and_modify(|e| *e = (*e).max(end)).or_insert(end);
+        }
+    }
+    let tag: TagKind = if cx.is_header {
+        Tag::TH(TableHeaderScope::Column).with_col_span(col_span).with_row_span(row_span).into()
+    } else {
+        Tag::TD.with_col_span(col_span).with_row_span(row_span).into()
+    };
+    let children = children.into_iter().map(|ch| Node::Group(into_tag_group(cx.doc, ch, cx.copy, parts))).collect();
+    Node::Group(TagGroup::with_children(tag, children))
+}
+
+fn cell_row_span(table: &wordcraft_doc::Table, row_idx: usize, cell_idx: usize) -> Option<u32> {
+    let row = table.rows.get(row_idx)?;
+    let cell = row.cells.get(cell_idx)?;
+    if cell.props.vmerge != wordcraft_doc::props::VMerge::Restart {
+        return None;
+    }
+    let grid_col = row.first_grid().saturating_add(row.cells.get(..cell_idx)?.iter().map(wordcraft_doc::Cell::span).sum::<usize>());
+    let mut span = 1u32;
+    for next_row in table.rows.get(row_idx.saturating_add(1)..)? {
+        let mut g = next_row.first_grid();
+        let mut matched = false;
+        for nc in &next_row.cells {
+            if g == grid_col && nc.props.vmerge == wordcraft_doc::props::VMerge::Continue {
+                matched = true;
+                break;
+            }
+            g = g.saturating_add(nc.span());
+            if g > grid_col {
+                break;
+            }
+        }
+        if matched {
+            span = span.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    (span > 1).then_some(span)
 }
 
 #[cfg(test)]
