@@ -36,6 +36,8 @@
 > **ODT table spacing:** 2026-12-11 · Keep with next counts the space above an in-flow table (#8395).
 > **Floating anchor row segments:** 2026-11-07 · A floating anchor after a manual page/column break counts visible content on the far side of the same wrapped row. Marker-only cover anchors retain their previous-page rule. Synthetic picture spacing, placement and history controls; no new native Word measurement. Readiness estimates unchanged.
 
+> **Opening local files** · 2026-12-17 · The browser cannot reopen a local file from its name alone. WordCraft now leaves those names out of Recent (#7338).
+
 > **Browser export update:** 2026-12-11 · File › Export and File › Print send copies through the browser’s save service. The File page reports failed deliveries and warns if an export is already pending (#10291). Save As and saving a range of pages as PDF are separate actions.
 
 > **CLI path update:** 2026-11-04 · Options before a non-Unicode input filename no longer make the CLI reject that filename; text option values still require Unicode; `run --file` and `run --script` retain native paths. No ranked gap or readiness estimate changes.
@@ -280,6 +282,7 @@ Page Setup's margin, paper-size and document-grid number boxes scroll long text 
 | 2026-11-27 | trivial | #4 narrowed: a hidden end-of-cell mark after a cell's closing line break takes no room, with its space after, so such a row no longer grows by that line (a minimum height still applies) and pages flow closer to Word's (#5457) |
 | 2026-11-23 | trivial | Vertical text: a proportional font's ideographic comma or full stop stays in its own square instead of overlapping its neighbours (#6060); no ranked gap changed |
 | 2026-12-11 | trivial | #29 narrowed: a sentence holding an equation, copied from WordCraft and pasted into Word 365, keeps the equation as an equation in place (checked by hand, #1297); MathML on the clipboard is enough, no OMML needed. In LibreOffice 26.8 a Writer paste gives linear text (Writer makes no formula from MathML on the clipboard, whatever program put it there), and Import MathML from Clipboard in a formula gives the equation. Ink equations remain |
+| 2026-12-17 | trivial | The web app skips Recent when recording opened documents and hides names from older preferences (#7338). |
 | 2026-12-11 | trivial | Window placement checks the full frame at the right and bottom monitor edges (#8943). |
 | 2026-12-11 | trivial | Gap 19 narrowed. A kept caption moves with its ODT table when the top margin would push the first row onto the next page (#8395). |
 | 2026-11-08 | trivial | #4 narrowed: a cell's empty end mark pushed below the floating table it anchors adds no line unless it shows a number or bullet, shading or a border, or its float was raised above text before it in the cell (#5458); readiness estimates unchanged |
