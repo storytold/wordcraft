@@ -6933,6 +6933,7 @@ fn grouped_text_box_areas_turn_with_the_group_and_work_in_headers() {
         wrap: Default::default(),
         origin: Default::default(),
         group_boxes: vec![(wordcraft_geom::Rect::new(0.0, 40.0, 200.0, 60.0), id)],
+        host: None,
     };
     let mut g = group(wordcraft_geom::Rect::new(0.0, 0.0, 200.0, 100.0));
     g.turn(TextDirection::Down, 300.0, 50.0);
@@ -6962,6 +6963,7 @@ fn click_in_overlapping_grouped_text_boxes_enters_the_top_one() {
         wrap: Default::default(),
         origin: Default::default(),
         group_boxes: vec![(wordcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), low), (wordcraft_geom::Rect::new(50.0, 50.0, 100.0, 100.0), top)],
+        host: None,
     };
     let page = Page {
         items: vec![group(wordcraft_geom::Rect::new(100.0, 100.0, 150.0, 150.0))],
@@ -18840,6 +18842,7 @@ fn split_cell_moves_image_frame() {
             wrap: Wrap::Square,
             origin: wordcraft_geom::Point::new(3.0, 145.0),
             group_boxes: Vec::new(),
+            host: None,
         };
         let mut kept = image.clone();
         kept.translate(0.0, top - 150.0);
@@ -24577,4 +24580,31 @@ fn a_click_picks_the_object_drawn_on_top() {
         let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
         assert_eq!(l.object_at(0, x, y, 4.0).map(|o| o.pos()), Some(held), "box {wrap:?}");
     }
+    // Linked boxes show one story: a picture flowing on into a box in front of the text is drawn
+    // with that box, even where an earlier box of the chain, behind the text, lies under it too.
+    let mut d = Document::from_text("A\nB");
+    // The first box is as tall as the second, but its text (a wide bottom margin) is less than a
+    // line deep: the line with the picture goes on into the second box.
+    let a = text_box(&mut d, 1, "x", 300.0, 300.0, Float { wrap: Wrap::BehindText, ..page_float(100.0, 100.0) });
+    let b = text_box_at(&mut d, &Pos::body(1, 1), "", 300.0, 300.0, page_float(100.0, 100.0));
+    let body = &mut d.parts.get_mut(&a).unwrap().body;
+    body.next = Some(b);
+    body.inset = Some([0, 0, 0, 290 * 12_700]);
+    let held = d.split_paragraph(&Pos { story: StoryRef::Part(a), path: Path::top(0), off: 1 }).unwrap();
+    d.insert_object(&held, picture(50.0, 50.0, Float { wrap: Wrap::Inline, ..Default::default() }), &Default::default()).unwrap();
+    let l = lay(&d);
+    let r = l.object(&held, 0).map(|o| o.rect).expect("the picture is laid out");
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let first = l.pages[0].items.iter().find_map(|i| match i {
+        Placed::Object { rect, wrap: Wrap::BehindText, text_box: Some(_), .. } => Some(*rect),
+        _ => None,
+    });
+    let first = first.expect("the first box is laid out");
+    let copies = l.pages[0]
+        .items
+        .iter()
+        .filter(|i| matches!(i, Placed::Object { story, path, off, .. } if *story == held.story && *path == held.path && *off == held.off))
+        .count();
+    assert!(copies == 1 && first.contains(wordcraft_geom::Point::new(x, y)), "in the second box only, over the first: {r:?} {first:?}");
+    assert_eq!(l.object_at(0, x, y, 4.0).map(|o| o.pos()), Some(held), "linked");
 }

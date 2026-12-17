@@ -681,6 +681,7 @@ mod tests_warp_lookups {
             wrap: Default::default(),
             origin: Default::default(),
             group_boxes: Vec::new(),
+            host: None,
         }
     }
 

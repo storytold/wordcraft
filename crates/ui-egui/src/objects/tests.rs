@@ -1228,6 +1228,7 @@ fn nothing_to_snap_to() {
         wrap: Wrap::InFrontOfText,
         origin: GeomPoint::default(),
         group_boxes: Vec::new(),
+        host: None,
     };
     let mut pg = Page { w: 612.0, h: 792.0, markup: 0.0, body: GeomRect { x: f32::NAN, y: 72.0, w: 468.0, h: f32::INFINITY }, ..Page::default() };
     pg.items.push(placed_obj(GeomRect { x: f32::NAN, y: 200.0, w: 50.0, h: 20.0 }, Spin::default(), 0));
