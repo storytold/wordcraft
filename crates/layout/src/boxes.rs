@@ -163,11 +163,12 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
         Some(float) => {
             let place = FloatPlace { shift: table::float_offset_shift(ctx, t), modern: ctx.doc.settings.effective_compat_mode() >= 15 };
             let (rect, area) = box_float_table_rect(frame, width, *y, &layout, &float, place, float_tables);
-            exclusions.push((area, false, None, WrapText::BothSides, AreaKind::Table));
+            let kind = if in_cell { AreaKind::CellTable } else { AreaKind::Table };
+            exclusions.push((area, false, None, WrapText::BothSides, kind));
             float_tables.push(area);
             table_areas.push(area);
             if float.v_rel == Anchor::Page {
-                page_table_wraps.push((area, false, None, WrapText::BothSides, AreaKind::Table));
+                page_table_wraps.push((area, false, None, WrapText::BothSides, kind));
             }
             (rect.x, rect.y)
         }
