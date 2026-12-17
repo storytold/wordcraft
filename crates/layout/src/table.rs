@@ -60,20 +60,33 @@ pub(crate) struct PageEdge {
     pub(crate) top: Option<Option<Border>>,
     /// What replaces it at the bottom of one.
     pub(crate) bottom: Option<Option<Border>>,
+    /// The cell's own top and bottom borders as the row draws them, to tell them from a nested table's that can lie
+    /// on the same line.
+    own: (Option<Border>, Option<Border>),
+    /// The cell continues a vertical merge: its top edge is drawn with the merge ([`MergeEdges::top`]).
+    in_merge: bool,
     /// The room the row already keeps for its top border.
     band: f32,
 }
 
 impl PageEdge {
-    /// The edges of a cell spanning `x0..x1`; `None` when Word draws the row's own borders there on both sides.
-    fn of_cell((x0, x1): (f32, f32), top: Option<Option<Border>>, bottom: Option<Option<Border>>, band: f32) -> Option<Self> {
-        (top.is_some() || bottom.is_some()).then_some(Self { x0, x1, top, bottom, band })
+    /// The index in `items` of this cell's own `border` at `y` that `taken` doesn't hold yet, the items moved right
+    /// by `x`; it is taken.
+    pub(crate) fn find(&self, items: &[Placed], taken: &mut [bool], border: Option<Border>, (x, y): (f32, f32)) -> Option<usize> {
+        let border = border?;
+        let i = items.iter().zip(taken.iter()).position(|(it, &taken)| {
+            !taken
+                && matches!(it, Placed::Rule { x0, y0, x1, y1, border: b }
+                    if *b == border && (y0 - y).abs() < 0.01 && (y1 - y).abs() < 0.01
+                        && (x0 - x - self.x0).abs() < 0.01 && (x1 - x - self.x1).abs() < 0.01)
+        })?;
+        taken[i] = true;
+        Some(i)
     }
 
-    /// Whether `it` is this cell's horizontal border at `y`, the items moved right by `x`.
-    pub(crate) fn draws(&self, it: &Placed, x: f32, y: f32) -> bool {
-        matches!(it, Placed::Rule { x0, y0, x1, y1, .. }
-            if (y0 - y).abs() < 0.01 && (y1 - y).abs() < 0.01 && (x0 - x - self.x0).abs() < 0.01 && (x1 - x - self.x1).abs() < 0.01)
+    /// The cell's own bottom border, drawn as the row draws it.
+    pub(crate) fn own_bottom(&self) -> Option<Border> {
+        self.own.1
     }
 
     /// `border` drawn as this cell's edge at `y`.
@@ -83,51 +96,168 @@ impl PageEdge {
 }
 
 /// `row` as the first of a page, its cells opened with the table's top border ([`PageEdge`]); `None` when it draws
-/// the same there. The border takes its room above the text, as at the top of the table.
+/// the same there. The border takes its room above the text, as at the top of the table: the row grows by what it
+/// needs more than the row keeps, its content moves down by that, and what starts at its top (the cells' areas,
+/// shading, background pictures, side borders and own top borders) still does.
 pub(crate) fn at_page_top(row: &RowLayout) -> Option<RowLayout> {
-    let edges: Vec<(PageEdge, Option<Border>)> = row.merge.page.iter().filter_map(|e| e.top.map(|top| (*e, top))).collect();
-    if edges.is_empty() {
+    let edges = &row.merge.page;
+    if !edges.iter().any(|e| e.top.is_some()) {
         return None;
     }
-    let band = |b: &Option<Border>| b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
-    let down = edges.iter().map(|(e, top)| band(top) - e.band).fold(0.0, f32::max);
-    let mut items: Vec<Placed> = Vec::with_capacity(row.items.len());
-    for it in row.items.iter().filter(|it| !edges.iter().any(|(e, _)| e.draws(it, 0.0, 0.0))) {
-        let mut it = it.clone();
-        it.translate(0.0, down);
-        // What starts at the row's top still does.
-        match &mut it {
-            Placed::Rule { y0, y1, .. } if (*y0 - *y1).abs() > 0.01 => {
-                let start = if *y0 < *y1 { y0 } else { y1 };
-                if *start <= down + 0.01 {
-                    *start = 0.0;
+    let width = |b: Option<Border>| b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
+    let down = edges.iter().filter_map(|e| e.top.map(|top| width(top) - e.band)).fold(0.0, f32::max).max(0.0);
+    // Each cell's own top border in the row's items: replaced, or kept at the top.
+    let mut taken = vec![false; row.items.len()];
+    let own: Vec<Option<usize>> = edges.iter().map(|e| if e.in_merge { None } else { e.find(&row.items, &mut taken, e.own.0, (0.0, 0.0)) }).collect();
+    let areas: Vec<Rect> =
+        row.items.iter().filter_map(|it| if let Placed::Cell { rect, covered: false, .. } = it { Some(*rect) } else { None }).collect();
+    // The items by cell, so a border added to a cell stays with its cell's items when the row is split.
+    let n = row.items.len();
+    let tiled = !row.cells.is_empty()
+        && row.cells.first().is_some_and(|c| c.items.start == 0)
+        && row.cells.windows(2).all(|w| w[0].items.end == w[1].items.start)
+        && row.cells.last().is_some_and(|c| c.items.end == n);
+    let groups: Vec<std::ops::Range<usize>> = if tiled { row.cells.iter().map(|c| c.items.clone()).collect() } else { vec![0..n] };
+    let by_cell = tiled && edges.len() == row.cells.len();
+    let mut items: Vec<Placed> = Vec::with_capacity(n + edges.len());
+    // The index each item of the row has in the opened one.
+    let mut at = vec![0; n + 1];
+    for (g, range) in groups.iter().enumerate() {
+        for i in range.clone() {
+            at[i] = items.len();
+            let it = &row.items[i];
+            if let Some(k) = own.iter().position(|o| *o == Some(i)) {
+                match edges[k].top {
+                    Some(top) => items.extend(edges[k].rule(top, 0.0, 0.0)),
+                    None => items.push(it.clone()),
                 }
+                continue;
             }
-            Placed::Fill { rect, .. } | Placed::Cell { rect, .. } if rect.y <= down + 0.01 => {
-                rect.h += rect.y;
-                rect.y = 0.0;
-            }
-            _ => {}
+            items.push(opened(it, down, &areas));
         }
-        items.push(it);
+        // A cell without a border of its own there gets the table's.
+        for (k, e) in edges.iter().enumerate() {
+            if (!by_cell || k == g) && !e.in_merge && own[k].is_none() {
+                items.extend(e.top.and_then(|top| e.rule(top, 0.0, 0.0)));
+            }
+        }
+        at[range.end] = items.len();
     }
-    items.extend(edges.iter().filter_map(|(e, top)| e.rule(*top, 0.0, 0.0)));
+    // A continuing merge opens with the table's top border too, and its area grows with the row.
+    let mut taken = vec![false; row.merge.top.len()];
+    let merge_own: Vec<Option<usize>> =
+        edges.iter().map(|e| if e.in_merge { e.find(&row.merge.top, &mut taken, e.own.0, (0.0, 0.0)) } else { None }).collect();
+    let mut top: Vec<Placed> = Vec::with_capacity(row.merge.top.len() + edges.len());
+    for (i, it) in row.merge.top.iter().enumerate() {
+        if let Some(k) = merge_own.iter().position(|o| *o == Some(i)) {
+            top.extend(edges[k].top.map_or_else(|| Some(it.clone()), |b| edges[k].rule(b, 0.0, 0.0)));
+            continue;
+        }
+        top.push(match it {
+            Placed::Fill { rect, color } => Placed::Fill { rect: Rect::new(rect.x, rect.y, rect.w, rect.h + down), color: *color },
+            Placed::Clip { rect, spin, items } => {
+                let to = Rect::new(rect.x, rect.y, rect.w, rect.h + down);
+                Placed::Clip { rect: to, spin: *spin, items: regrown(items, *rect, to) }
+            }
+            _ => it.clone(),
+        });
+    }
+    for (k, e) in edges.iter().enumerate() {
+        if e.in_merge && merge_own[k].is_none() {
+            top.extend(e.top.and_then(|b| e.rule(b, 0.0, 0.0)));
+        }
+    }
     let height = row.height + down;
+    let cells = if tiled {
+        row.cells
+            .iter()
+            .map(|c| CellPart {
+                top: c.top + down,
+                items: at[c.items.start]..at[c.items.end],
+                content: at[c.content.start.min(n)]..at[c.content.end.min(n)],
+                end: c.end.map(|e| e + down),
+                align: c.align.clone(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // The border that opens it is now the row's own, and so is the room above its text.
+    let page = edges
+        .iter()
+        .map(|e| PageEdge { own: (e.top.map_or(e.own.0, |b| b.filter(Border::is_visible)), e.own.1), band: e.band + down, ..*e })
+        .collect();
     Some(RowLayout {
         height,
         items,
         bottom: row.bottom,
         edge: row.edge,
-        // Placed as it is and never split again.
-        cells: Vec::new(),
-        merge: MergeEdges {
-            top: row.merge.top.clone(),
-            end: at_y(&row.merge.end, height),
-            spans: row.merge.spans.clone(),
-            ends: row.merge.ends.clone(),
-            page: row.merge.page.clone(),
-        },
+        cells,
+        merge: MergeEdges { top, end: at_y(&row.merge.end, height), spans: row.merge.spans.clone(), ends: row.merge.ends.clone(), page },
     })
+}
+
+/// `it` moved down by `down` where a row opens a page ([`at_page_top`]); what starts at the row's top still does.
+/// `areas` are the cells' areas, which a background picture covers.
+fn opened(it: &Placed, down: f32, areas: &[Rect]) -> Placed {
+    if let Placed::Clip { rect, spin, items } = it
+        && areas.contains(rect)
+    {
+        let to = Rect::new(rect.x, rect.y, rect.w, rect.h + down);
+        return Placed::Clip { rect: to, spin: *spin, items: regrown(items, *rect, to) };
+    }
+    let mut it = it.clone();
+    it.translate(0.0, down);
+    match &mut it {
+        Placed::Rule { y0, y1, .. } if (*y0 - *y1).abs() > 0.01 => {
+            let start = if *y0 < *y1 { y0 } else { y1 };
+            if *start <= down + 0.01 {
+                *start = 0.0;
+            }
+        }
+        Placed::Fill { rect, .. } | Placed::Cell { rect, .. } if rect.y <= down + 0.01 => {
+            rect.h += rect.y;
+            rect.y = 0.0;
+        }
+        _ => {}
+    }
+    it
+}
+
+/// The pictures of a cell's background clipped to `from`, for the clip grown to `to` at its bottom: a stretched
+/// picture covers `to`, and tiles keep their grid and gain the rows that cover the rest.
+fn regrown(items: &[Placed], from: Rect, to: Rect) -> Vec<Placed> {
+    if let [Placed::Image { rect, .. }] = items
+        && *rect == from
+    {
+        let mut image = items[0].clone();
+        if let Placed::Image { rect, .. } = &mut image {
+            *rect = to;
+        }
+        return vec![image];
+    }
+    let mut out = items.to_vec();
+    let Some((last, step)) = items
+        .iter()
+        .filter_map(|it| if let Placed::Image { rect, .. } = it { Some((rect.y, rect.h)) } else { None })
+        .reduce(|a, b| if b.0 > a.0 { b } else { a })
+    else {
+        return out;
+    };
+    if !(step > 0.1) {
+        return out;
+    }
+    let row: Vec<&Placed> = items.iter().filter(|it| matches!(it, Placed::Image { rect, .. } if (rect.y - last).abs() < 0.01)).collect();
+    let mut y = last + step;
+    while y < to.bottom() - 0.01 && out.len() < MAX_TILES {
+        for it in &row {
+            let mut it = (*it).clone();
+            it.translate(0.0, y - last);
+            out.push(it);
+        }
+        y += step;
+    }
+    out
 }
 
 /// A cell of a [`RowLayout`].
@@ -1589,11 +1719,20 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     merge.top.push(Placed::Fill { rect: cont_rect, color: *color });
                 }
                 push_cell_picture(&mut merge.top, merge_picture.get(&c.g).copied(), cont_rect, story, path);
-                if let Some(e) = page_top.unwrap_or(b.top).filter(Border::is_visible) {
+                // Under a repeated header row too; at the top of a page `at_page_top` puts the table's in its place.
+                if let Some(e) = top {
                     merge.top.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
                 }
             }
-            merge.page.extend(PageEdge::of_cell((hx0, hx1), page_top.filter(|_| top_vis), page_bottom.filter(|_| last_of_merge), band));
+            merge.page.push(PageEdge {
+                x0: hx0,
+                x1: hx1,
+                top: page_top,
+                bottom: page_bottom.filter(|_| last_of_merge),
+                own: (top, bottom.filter(|_| last_of_merge)),
+                in_merge: !top_vis,
+                band,
+            });
             if let Some(e) = b.left.filter(Border::is_visible) {
                 items.push(Placed::Rule { x0, y0, x1: x0, y1, border: e });
             }

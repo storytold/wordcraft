@@ -421,9 +421,6 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         // A merged cell runs over the pages of its rows: on each its area is the rows there.
         let region = Some((pb.number, pb.col));
         let starts_fragment = body && last_region.get() != region;
-        // A table broken off opens again with its top border, unless a repeated header row is above.
-        let opened = (starts_fragment && !under_header.get()).then(|| table::at_page_top(row)).flatten();
-        let row = opened.as_ref().unwrap_or(row);
         under_header.set(!body);
         let limit = pb.bottom.min(bottom).max(y + row.height);
         if body {
@@ -488,16 +485,24 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                     rect.h = bottom - rect.y;
                 }
             }
-            // The table closes with its bottom border, in place of the one between rows.
+            // The table closes with its bottom border, in place of the cells' own between rows (not a nested
+            // table's on the same line).
             if let Some(from) = page_from.get().filter(|from| *from <= pg.items.len()) {
+                let mut taken = vec![false; pg.items.len() - from];
+                let mut drop = vec![false; pg.items.len()];
+                let mut closing = Vec::new();
                 for (edge, border) in edges.iter().filter_map(|e| e.bottom.map(|b| (e, b))) {
-                    let mut k = 0;
-                    pg.items.retain(|it| {
-                        k += 1;
-                        k <= from || !edge.draws(it, left, bottom)
-                    });
-                    pg.items.extend(edge.rule(border, left, bottom));
+                    if let Some(i) = edge.find(&pg.items[from..], &mut taken, edge.own_bottom(), (left, bottom)) {
+                        drop[from + i] = true;
+                    }
+                    closing.extend(edge.rule(border, left, bottom));
                 }
+                let mut k = 0;
+                pg.items.retain(|_| {
+                    k += 1;
+                    !drop[k - 1]
+                });
+                pg.items.extend(closing);
             }
             pg.items.extend(end);
         }
@@ -566,6 +571,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         let mut fresh = false;
         // Nothing but this table's header rows above it on a page it started at the top of.
         let under_top_headers = ri == first && table_at_top;
+        // The row (or the rest of it) as it opens a page, when it does.
+        let mut opened: Option<table::RowLayout> = None;
         // Each pass places the part of the row that fits, then breaks the page.
         for _ in 0..1000 {
             let bottom = pb.bottom.min(fragment_bottom);
@@ -574,6 +581,11 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 aligned = align_merge(ctx, ri, bottom - pb.y);
             }
             let cur = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
+            // A table broken off opens again with its top border, unless a repeated header row is above. The
+            // border's room counts in whether the row fits and where it splits.
+            let starts_fragment = last_region.get() != Some((pb.number, pb.col));
+            opened = if starts_fragment && !under_header.get() { table::at_page_top(cur) } else { None };
+            let cur = opened.as_ref().unwrap_or(cur);
             // Move the restart row with its content if only the row box fits above the drawing.
             // The merge's background can be split, but the restart paints its whole content.
             let defer_merge = obstructed && pb.y + merged_content_bottom(cur, false) > bottom + 0.01;
@@ -642,7 +654,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             }
             fresh = true;
         }
-        let last = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
+        let last = opened.as_ref().or(rest.as_ref()).or(aligned.as_ref()).unwrap_or(row);
         place(pb, last, (x, fragment_bottom), true);
         table_notes(ctx, pb, &last.items);
         remaining -= f64::from(row.height);
